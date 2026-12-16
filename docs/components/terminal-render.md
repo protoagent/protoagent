@@ -1,453 +1,454 @@
-# План: GPU-рендер встроенного терминала (canvas → shader)
+# Plan: GPU rendering for the embedded terminal (canvas → shader)
 
-Версия: 1.4 (2026-10-26) · Статус: сделано (фазы −1…4, 6, 7; не сделаны IME и два замера); фаза 5 — по запросу; Metal — M7
-Основание: `docs/components/terminal.md`, код `crates/ui/src/termw.rs`.
-Заменяет раздел «Ключевое решение» в `terminal.md` (растр в `image`-текстуру так и не
-был сделан; фактически рендер — canvas).
+Version: 1.4 (2026-10-26) · Status: done (phases −1…4, 6, 7; IME and two benchmarks not done); phase 5 — on demand; Metal — M7
+Basis: `docs/components/terminal.md`, code `crates/ui/src/termw.rs`.
+Replaces the "Key Decision" section in `terminal.md` (rasterizing to an `image` texture was never
+implemented; actual rendering is canvas).
 
 ---
 
-## 1. Зачем
+## 1. Why
 
-### Как было до плана (canvas, `termw.rs`)
+### How it worked before the plan (canvas, `termw.rs`)
 
-- Сетка — `iced::widget::canvas` (`views.rs:1211`), `canvas::Program` для `TerminalWidget`.
-- `build_lines` собирает строки в `Run` (одинаковый стиль подряд), `row_hash` — хэш строки,
-  у каждой строки свой `canvas::Cache`: не изменилась — не перерисовывается.
-- Изменённая строка: `draw_row` → `fill_rectangle` (фоны, подчёркивания) + `draw_text` →
-  `frame.fill_text` (cosmic-text шейпит, iced строит геометрию).
-- ASCII — одним `fill_text` с `Shaping::Basic`; **каждый не-ASCII символ — отдельный
-  `fill_text` с `Shaping::Advanced`** (запасной шрифт для ⏺ ✻ ⎿ имеет другую ширину).
-- Курсор, ссылка под Ctrl, скроллбар — отдельный слой (`draw_overlay`, `draw_cursor`).
-- Профайлер: `PROTOAGENT_UI_PROF=1` → `fps / max_gap / feed / build / draw / rows / key→frame`.
+- Grid — `iced::widget::canvas` (`views.rs:1211`), `canvas::Program` for `TerminalWidget`.
+- `build_lines` groups characters into `Run`s (consecutive identical style), `row_hash` — row hash,
+  each row has its own `canvas::Cache`: unchanged — not redrawn.
+- Changed row: `draw_row` → `fill_rectangle` (backgrounds, underlines) + `draw_text` →
+  `frame.fill_text` (cosmic-text shapes, iced builds geometry).
+- ASCII — single `fill_text` with `Shaping::Basic`; **each non-ASCII character — a separate
+  `fill_text` with `Shaping::Advanced`** (fallback font for ⏺ ✻ ⎿ has a different width).
+- Cursor, Ctrl-hover link, scrollbar — separate layer (`draw_overlay`, `draw_cursor`).
+- Profiler: `PROTOAGENT_UI_PROF=1` → `fps / max_gap / feed / build / draw / rows / key→frame`.
 
-### Где это дорого
+### Where this is expensive
 
-| Сценарий | Почему |
+| Scenario | Why |
 |---|---|
-| Поток вывода со сдвигом экрана | сдвиг на строку меняет **все** строки → все хэши разные → перешейп всего экрана |
-| Прокрутка истории (колесо) | то же: каждый шаг — полный экран |
-| Русский текст | каждая буква — отдельный вызов с Advanced-шейпингом |
-| Несколько видимых панелей | всё умножается на число панелей |
-| Визуальные эффекты (undercurl, плавный скролл, анимация курсора) | в canvas — тесселяция путей на CPU, дорого и неудобно |
+| Output stream with screen scrolling | shifting by a line changes **all** rows → all hashes differ → re-shape the entire screen |
+| History scrolling (wheel) | same: each step is a full screen |
+| Russian text | every letter is a separate call with Advanced shaping |
+| Multiple visible panes | everything multiplies by the number of panes |
+| Visual effects (undercurl, smooth scroll, cursor animation) | in canvas — path tessellation on CPU, expensive and awkward |
 
-### Что даёт shader
+### What a shader provides
 
-- Глиф растеризуется **один раз** и живёт в текстуре-атласе.
-- Кадр = массив инстансов «позиция, цвет, uv в атласе» → 2–3 draw call на весь экран.
-- Сдвиг/прокрутка = перезаливка массива (сотни КБ), без шейпинга. Кириллица = ASCII.
-- Эффекты — в фрагментном шейдере на уровне ячейки.
-- Так рисуют Alacritty, WezTerm, Ghostty, Zed. На macOS — Metal через wgpu.
+- A glyph is rasterized **once** and lives in an atlas texture.
+- Frame = array of instances "position, color, uv in atlas" → 2–3 draw calls for the whole screen.
+- Shift/scroll = re-uploading the array (hundreds of KB), no shaping. Cyrillic = ASCII.
+- Effects — in the fragment shader at the cell level.
+- This is how Alacritty, WezTerm, Ghostty, and Zed draw. On macOS — Metal via wgpu.
 
-### Не цели
+### Non-goals
 
-- Менять VT-движок (остаётся `alacritty_terminal`; см. §8 — граница для libghostty-vt).
-- Трогать дашборд: только виджет терминала.
-- Блоки вывода/переписывание содержимого агента (уровень 3–4).
-
----
-
-## 2. Gate: замер до начала работ (фаза 0)
-
-Делаем только если замер показывает проблему **или** начинается визуальная работа
-(эффекты из §6 на canvas делать не будем).
-
-**Сценарии** (Linux, release-сборка, `PROTOAGENT_UI_PROF=1`, окно 1920×1080, одна панель
-и две панели рядом):
-
-1. Поток: Claude Code генерирует длинный ответ (экран сдвигается).
-2. Прокрутка: колесо по истории 10К строк, вверх-вниз 10 секунд.
-3. Кириллица: `cat` файла с русским текстом на весь экран, затем прокрутка.
-4. Ввод: печать в TUI агента — `key→frame avg/max`.
-5. Синтетика: `yes "$(printf '%.0s─' {1..200})"` 5 секунд (box-drawing на весь экран).
-
-**Записываем** в таблицу §9: `fps`, `max_gap`, `frame avg/p95`, `build ms/s`, `draw ms/s`, `rows/s`, `key→frame`.
-
-> **Важно:** `build`/`draw` не включают раскладку текста — `fill_text` только записывает
-> команду, cosmic-text шейпит в `prepare` рендерера iced. Поэтому порог считается по
-> `frame` — интервалу между соседними кадрами с новым содержимым (при сплошном потоке это
-> полное время кадра). Нижняя граница `frame` — 8 мс: воркер будит UI не чаще.
-
-**Порог:** `frame p95` > 8 мс в любом сценарии, `max_gap` > 33 мс или
-`key→frame avg` > 16 мс → делаем. Иначе — откладываем до визуальной работы.
-
-**Стенд** (как гонялась фаза 0): профиль `bench` (`launch = "bash --norc"`) в
-`~/.protoagent/agents.d/`, проект и сессия `bench`, ввод —
-`cargo run --release -p protoagent-protocol --example term_input -- <сессия> '<команда>\n'`;
-поток агента — проигрывание 2 МБ лога Claude со скоростью 250 КБ/с.
-
-**Фикстуры для повторяемости:** лог демона (`~/.protoagent/logs/<id>.log`) — это
-сырые байты PTY. Берём 2–3 реальные сессии (claude, opencode, русский текст) и кладём
-обрезанные копии в `crates/ui/tests/fixtures/` — их же использует бенч в фазе 2.
+- Replacing the VT engine (`alacritty_terminal` stays; see §8 — boundary for libghostty-vt).
+- Touching the dashboard: only the terminal widget.
+- Output blocks / rewriting agent content (level 3–4).
 
 ---
 
-## 3. Архитектура
+## 2. Gate: pre-work benchmark (phase 0)
+
+Done only if the benchmark shows a problem **or** visual work begins
+(we will not implement effects from §6 on canvas).
+
+**Scenarios** (Linux, release build, `PROTOAGENT_UI_PROF=1`, 1920×1080 window, one pane
+and two side-by-side panes):
+
+1. Stream: Claude Code generates a long response (screen scrolls).
+2. Scroll: wheel over 10K lines of history, up and down for 10 seconds.
+3. Cyrillic: `cat` a file with Russian text across the full screen, then scroll.
+4. Input: typing in an agent TUI — `key→frame avg/max`.
+5. Synthetic: `yes "$(printf '%.0s─' {1..200})"` for 5 seconds (box-drawing across the full screen).
+
+**Record** in the §9 table: `fps`, `max_gap`, `frame avg/p95`, `build ms/s`, `draw ms/s`, `rows/s`, `key→frame`.
+
+> **Important:** `build`/`draw` do not include text layout — `fill_text` only records the
+> command, cosmic-text shapes in `prepare` of the iced renderer. Therefore the threshold is
+> measured on `frame` — the interval between adjacent frames with new content (under a
+> continuous stream this is the full frame time). The lower bound of `frame` is 8 ms: the
+> worker wakes the UI no more often.
+
+**Threshold:** `frame p95` > 8 ms in any scenario, `max_gap` > 33 ms, or
+`key→frame avg` > 16 ms → proceed. Otherwise — defer until visual work.
+
+**Harness** (how phase 0 was run): `bench` profile (`launch = "bash --norc"`) in
+`~/.protoagent/agents.d/`, project and session `bench`, input —
+`cargo run --release -p protoagent-protocol --example term_input -- <session> '<command>\n'`;
+agent stream — replaying a 2 MB Claude log at 250 KB/s.
+
+**Fixtures for repeatability:** daemon log (`~/.protoagent/logs/<id>.log`) is
+raw PTY bytes. Take 2–3 real sessions (claude, opencode, Russian text) and put
+trimmed copies into `crates/ui/tests/fixtures/` — the phase 2 bench uses the same ones.
+
+---
+
+## 3. Architecture
 
 ```
 TermShared (Arc<Mutex>) ── gen ──┐
                                  ▼
-  shader::Program::draw()  ──►  build_frame(): grid → FrameData (CPU, под локом, ~1 мс)
-     (по смене gen; иначе         │   bgs:    Vec<Rect{x,y,w,h,rgba}>      (слитые по строке)
-      отдаёт тот же Arc)          │   glyphs: Vec<GlyphRef{key, x,y, rgba, flags}>
+  shader::Program::draw()  ──►  build_frame(): grid → FrameData (CPU, under lock, ~1 ms)
+     (on gen change; otherwise    │   bgs:    Vec<Rect{x,y,w,h,rgba}>      (merged per row)
+      returns the same Arc)       │   glyphs: Vec<GlyphRef{key, x,y, rgba, flags}>
                                   │   decor:  Vec<Decor{x,y,w, style, rgba}>  (underline/strike/curl)
-                                  │   cursor: CursorInst (отдельно: мигание не трогает остальное)
+                                  │   cursor: CursorInst (separate: blinking doesn't touch the rest)
                                   ▼
   Primitive { pane_id, gen, Arc<FrameData>, cursor, viewport }
                                   │
          prepare(device, queue, storage, bounds, viewport)
-                                  │   Storage: Pipeline (один на всё окно)
-                                  │            GlyphAtlas (один на всё окно, общий для панелей)
-                                  │            PaneBuffers[pane_id] (инстанс-буферы панели)
-                                  │   gen изменился → key → uv (промах: растр + write_texture)
-                                  │                 → write_buffer инстансов
+                                  │   Storage: Pipeline (one per window)
+                                  │            GlyphAtlas (one per window, shared across panes)
+                                  │            PaneBuffers[pane_id] (pane instance buffers)
+                                  │   gen changed → key → uv (miss: rasterize + write_texture)
+                                  │               → write_buffer instances
                                   ▼
          render(encoder, storage, target, clip) → bg-pass → glyph-pass → decor/cursor
                                   │
-  canvas-оверлей поверх (stack!): hover-link, скроллбар — как сейчас, редко меняется
+  canvas overlay on top (stack!): hover-link, scrollbar — as before, rarely changes
 ```
 
-### Решения
+### Decisions
 
-| Вопрос | Решение | Почему |
+| Question | Decision | Why |
 |---|---|---|
-| Виджет | `iced::widget::shader` (`shader::Program` + `shader::Primitive`) | штатный путь iced для своего wgpu-кода |
-| Ввод | `shader::Program::update` — переносим логику из `canvas::Program::update` почти как есть | сигнатуры близки |
-| Растеризация глифов | `cosmic_text::SwashCache` через `iced::advanced::graphics::text` (cosmic-text 0.12 уже в дереве) | тот же `font_system()`, что у iced: JetBrains Mono уже загружен, фолбэк шрифтов бесплатно |
-| Атлас | `etagere` 0.2 (уже в дереве через iced), одна RGBA8-текстура 2048², флаг «цветной глиф» в инстансе | один формат на маски и эмодзи |
-| Переполнение атласа | очистить и перерастеризовать видимое | ponytail: рост текстуры — если упрёмся |
-| Ключ глифа | `(font_id, glyph_id, size_px_x10, bold/italic)` | моноширинная сетка — субпиксельный сдвиг по x не нужен |
-| Заливка инстансов | весь массив панели при смене `gen` | 200×60 ячеек × ~32 Б ≈ 400 КБ — дешевле, чем считать дельту; dirty-rows — только если замер покажет |
-| Фоны | прямоугольники, слитые по строке (как сейчас `Run`) | на порядок меньше инстансов, чем «по ячейке» |
-| Курсор и мигание | uniform/отдельный инстанс | мигание не пересобирает кадр |
-| Метрики ячейки | из шрифта (advance `M`, ascent/descent) × `scale_factor`, а не `FONT_SIZE * 0.6` | правильная ширина на любом DPI и шрифте |
-| Пиксельная сетка | позиции ячеек округляются до физических пикселей | нет «дрожания» и полос между ячейками |
-| Гамма | смешивание в линейном пространстве; при расхождении с текстом iced — подстройка контраста альфы | текст не должен выглядеть тоньше/жирнее остального UI |
-| Скрытые панели | `visible == false` → `draw` не вызывается вообще (как сейчас) | уже сделано в `perf/hidden-panes` |
-| Откат | `PROTOAGENT_TERM_RENDER=canvas` — старый путь живёт до фазы 7 | сравнение бок о бок и аварийный выход |
+| Widget | `iced::widget::shader` (`shader::Program` + `shader::Primitive`) | standard iced path for custom wgpu code |
+| Input | `shader::Program::update` — port logic from `canvas::Program::update` almost as-is | signatures are close |
+| Glyph rasterization | `cosmic_text::SwashCache` via `iced::advanced::graphics::text` (cosmic-text 0.12 already in tree) | same `font_system()` as iced: JetBrains Mono already loaded, font fallback for free |
+| Atlas | `etagere` 0.2 (already in tree via iced), single 2048² RGBA8 texture, "colored glyph" flag in instance | one format for masks and emoji |
+| Atlas overflow | clear and re-rasterize visible | later: grow texture — if we hit the limit |
+| Glyph key | `(font_id, glyph_id, size_px_x10, bold/italic)` | monospace grid — no subpixel x-offset needed |
+| Instance upload | entire pane array when `gen` changes | 200×60 cells × ~32 B ≈ 400 KB — cheaper than computing a delta; dirty-rows — only if benchmarks show it |
+| Backgrounds | rectangles merged per row (like current `Run`) | an order of magnitude fewer instances than "per cell" |
+| Cursor and blinking | uniform / separate instance | blinking does not rebuild the frame |
+| Cell metrics | from font (advance `M`, ascent/descent) × `scale_factor`, not `FONT_SIZE * 0.6` | accurate width at any DPI and font |
+| Pixel grid | cell positions rounded to physical pixels | no "jitter" or seams between cells |
+| Gamma | blending in linear space; if it diverges from iced text — alpha contrast tuning | text shouldn't look thinner/bolder than the rest of the UI |
+| Hidden panes | `visible == false` → `draw` not called at all (as before) | already done in `perf/hidden-panes` |
+| Rollback | `PROTOAGENT_TERM_RENDER=canvas` — old path stays until phase 7 | side-by-side comparison and emergency exit |
 
-### Раскладка кода
+### Code layout
 
 ```
-crates/ui/src/termw.rs          — фасад модуля, реэкспорты
+crates/ui/src/termw.rs          — module facade, re-exports
 crates/ui/src/termw/shared.rs   — TermShared
-crates/ui/src/termw/widget.rs   — виджет: ввод, мышь, ссылки
-crates/ui/src/termw/metrics.rs  — размер шрифта и геометрия ячейки
+crates/ui/src/termw/widget.rs   — widget: input, mouse, links
+crates/ui/src/termw/metrics.rs  — font size and cell geometry
 crates/ui/src/termw/frame.rs    — Snapshot/Run: grid → styled runs, colors (pure logic; build_frame in gpu.rs)
-crates/ui/src/termw/gpu.rs      — Program, build_frame, cursor; в `gpu/`: `encode.rs` (Primitive,
-                                  PaneBufs), `atlas.rs` (Atlas: растр, упаковка, uv), `pipeline.rs`
-                                  (Pipeline, шейдер `const SHADER`, WGSL), `tests.rs`
-crates/ui/src/termw/boxdraw.rs  — процедурные box-drawing / блоки (фаза 4)
+crates/ui/src/termw/gpu.rs      — Program, build_frame, cursor; in `gpu/`: `encode.rs` (Primitive,
+                                  PaneBufs), `atlas.rs` (Atlas: raster, packing, uv), `pipeline.rs`
+                                  (Pipeline, shader `const SHADER`, WGSL), `tests.rs`
+crates/ui/src/termw/boxdraw.rs  — procedural box-drawing / blocks (phase 4)
 ```
 
-`build_frame` не знает про wgpu, `gpu.rs` не знает про alacritty — это и есть граница
-для будущей замены движка (§8).
+`build_frame` knows nothing about wgpu, `gpu.rs` knows nothing about alacritty — this is
+the boundary for a future engine replacement (§8).
 
 ---
 
-## 4. Фазы
+## 4. Phases
 
-Оценки — рабочие дни одного разработчика.
+Estimates are working days for one developer.
 
-### Фаза −1. iced 0.13 → 0.14 (решить до фазы 1) — 1–2 дня
+### Phase −1. iced 0.13 → 0.14 (resolve before phase 1) — 1–2 days
 
-API `shader::Primitive` в 0.14 менялся (подготовка/хранилище пайплайна). Писать
-шейдерный путь дважды не хотим.
-- [x] обновить iced, починить ломающие изменения (`Widget::update(&Event)`, тема Oklch,
-      приоритет Shrink над Fill)
-- [x] сверить актуальный API `shader` и поправить §3 этого документа
-- [x] реактивная перерисовка 0.14
-- [ ] IME — не сделан (бэклог)
+The `shader::Primitive` API changed in 0.14 (pipeline preparation/storage). We don't want
+to write the shader path twice.
+- [x] upgrade iced, fix breaking changes (`Widget::update(&Event)`, Oklch theme,
+      Shrink priority over Fill)
+- [x] check current `shader` API and update §3 of this document
+- [x] reactive redraw in 0.14
+- [ ] IME — not done (backlog)
 
-Если 0.14 откладывается — пишем под 0.13 и закладываем 1 день на портирование.
+If 0.14 slips — write against 0.13 and budget 1 day for porting.
 
-### Фаза 0. Замер — 0.5 дня
-См. §2. Результат — заполненная таблица §9 и решение «делаем / откладываем».
+### Phase 0. Benchmark — 0.5 day
+See §2. Result — filled §9 table and "proceed / defer" decision.
 
-### Фаза 1. Спайк: фоны через shader — 1–2 дня (**gate**)
-- [x] `shader::Program` для терминала за флагом `PROTOAGENT_TERM_RENDER=gpu`
-- [x] pipeline: один instanced draw прямоугольников, uniform с размером viewport
-- [x] рисуем только фоны ячеек (цвета из `color_of`) — видно, что сетка совпадает
-- [x] **проверить слои**: палитра Ctrl+P, модалки, всплывашки iced рисуются **поверх**
-      терминала; клиппинг при ресайзе панелей и в инспекторе
-- [x] проверить на Linux (Vulkan, GL)
-- [ ] macOS (Metal) — в M7, `components/macos.md`
-- [x] перенос `update`/`mouse_interaction` из canvas — ввод, мышь, выделение работают
+### Phase 1. Spike: backgrounds via shader — 1–2 days (**gate**)
+- [x] `shader::Program` for terminal behind `PROTOAGENT_TERM_RENDER=gpu` flag
+- [x] pipeline: single instanced draw of rectangles, uniform with viewport size
+- [x] draw only cell backgrounds (colors from `color_of`) — verify grid alignment
+- [x] **verify layering**: Ctrl+P palette, modals, iced popups render **above** the
+      terminal; clipping on pane resize and in the inspector
+- [x] verify on Linux (Vulkan, GL)
+- [ ] macOS (Metal) — in M7, `components/macos.md`
+- [x] port `update`/`mouse_interaction` from canvas — input, mouse, selection work
 
-Gate: слои и клиппинг корректны. Если нет — разбор с iced (issue/обход через отдельный
-слой) до продолжения.
+Gate: layering and clipping are correct. If not — investigate with iced (issue / workaround
+via a separate layer) before proceeding.
 
-### Фаза 2. Атлас и текст — паритет с canvas — 3–4 дня
-- [x] `GlyphAtlas`: растр swash напрямую (маска и цветной; у `SwashCache` нет emboldening),
-      своя shelf-упаковка, `write_texture` только новых глифов
-- [ ] прогрев ASCII + кириллицы при старте — не сделан: глифы растрируются по первому
-      появлению
-- [x] `build_frame`: из `renderable_content()` — фоны (слитые), глифы, выделение
-      (`blend` с `SELECTION`), inverse, dim, hidden, bold/italic → свой шрифт
-- [x] фолбэк: символ без глифа в JetBrains Mono → шейпинг одного символа через
-      cosmic-text (Advanced) один раз → ключ глифа запасного шрифта в кэш
-- [x] широкие символы (`WIDE_CHAR`) — на две ячейки; глиф шире ячейки (⏺ из запасного
-      шрифта) — центрировать и ужимать по высоте ячейки, не сдвигая соседей
-- [x] DPI: `viewport.scale_factor()`, растр в физических пикселях, смена масштаба →
-      сброс атласа
-- [ ] бенч без GPU (не делали; кадр держится у нижней границы 8 мс, §9): `build_frame` на фикстурах из фазы 0 (полный экран 200×60) < 1 мс
-- [x] сравнение скриншотов canvas vs gpu на фикстурах — глазами, по чек-листу §7
+### Phase 2. Atlas and text — parity with canvas — 3–4 days
+- [x] `GlyphAtlas`: swash rasterization directly (mask and color; `SwashCache` lacks emboldening),
+      custom shelf-packing, `write_texture` only for new glyphs
+- [ ] warm-up of ASCII + Cyrillic at startup — not done: glyphs are rasterized on first
+      appearance
+- [x] `build_frame`: from `renderable_content()` — backgrounds (merged), glyphs, selection
+      (`blend` with `SELECTION`), inverse, dim, hidden, bold/italic → corresponding font
+- [x] fallback: character without a glyph in JetBrains Mono → single-char shaping via
+      cosmic-text (Advanced) once → fallback font glyph key into cache
+- [x] wide characters (`WIDE_CHAR`) — span two cells; glyph wider than cell (⏺ from fallback
+      font) — center and scale down to cell height without shifting neighbors
+- [x] DPI: `viewport.scale_factor()`, rasterization in physical pixels, scale change →
+      atlas reset
+- [ ] CPU-only bench (not done; frame stays near the 8 ms lower bound, §9): `build_frame` on phase 0 fixtures (full 200×60 screen) < 1 ms
+- [x] visual screenshot comparison canvas vs gpu on fixtures — by eye, per §7 checklist
 
-### Фаза 3. Курсор, оверлей, полировка паритета — 1–2 дня
-- [x] курсор: block / beam / underline / hollow (не в фокусе), символ под блочным
-      курсором — цветом фона; мигание — без пересборки кадра
-- [x] подчёркивание и зачёркивание — decor-инстансы
-- [x] оверлей: hover-link и скроллбар — canvas поверх через `stack!` (код `draw_overlay`
-      не меняется)
-- [x] ресайз панели, смена шрифта/размера, переключение панелей Ctrl+1…0
-- [x] `prof`: добавить `prepare ms`, `instances`, `atlas misses`
+### Phase 3. Cursor, overlay, parity polish — 1–2 days
+- [x] cursor: block / beam / underline / hollow (unfocused), character under block cursor
+      in background color; blinking without rebuilding the frame
+- [x] underline and strikethrough — decor instances
+- [x] overlay: hover-link and scrollbar — canvas on top via `stack!` (`draw_overlay` code
+      unchanged)
+- [x] pane resize, font/size change, switching panes Ctrl+1…0
+- [x] `prof`: add `prepare ms`, `instances`, `atlas misses`
 
-**Здесь gpu-путь становится путём по умолчанию**, canvas — за флагом.
+**Here the gpu path becomes the default path**, canvas stays behind the flag.
 
-### Фаза 4. Box-drawing и блоки процедурно — 1–2 дня
-Claude Code рисует рамки `╭─╮│╰╯`, `⎿`, блоки `█▀▄`. При `CELL_H` > высоты глифа
-вертикальные линии из шрифта рвутся, а соседние ячейки дают швы.
-- [x] `boxdraw.rs`: U+2500–257F (линии, скругления, двойные), U+2580–259F (блоки,
-      полутона), powerline U+E0B0–E0B3 — растр в атлас по размеру ячейки
-- [x] тест: пиксели на стыке соседних ячеек совпадают (нет щели)
+### Phase 4. Procedural box-drawing and blocks — 1–2 days
+Claude Code draws frames `╭─╮│╰╯`, `⎿`, blocks `█▀▄`. When `CELL_H` > glyph height,
+vertical lines from the font break and adjacent cells show seams.
+- [x] `boxdraw.rs`: U+2500–257F (lines, rounded corners, double), U+2580–259F (blocks,
+      shades), powerline U+E0B0–E0B3 — rasterized into atlas at cell size
+- [x] test: pixels at adjacent cell boundaries align (no gap)
 
-### Фаза 5. Визуальные возможности — по одной, 0.5–1 день каждая
-Включаются по мере надобности; каждая — отдельный PR.
-- [ ] стили подчёркивания: double / curl / dotted / dashed + цвет (`underline_color`)
-- [ ] минимальный контраст (как в Ghostty): fg подтягивается, если близок к bg
-- [ ] плавная прокрутка: дробный сдвиг по y в uniform, строки догружаются
-- [ ] анимация курсора (перемещение/мигание с затуханием)
-- [ ] подмена глифов агентов (⏺ ✻ ✔ → свои иконки) — таблица в `theme.rs`
-- [ ] лигатуры (JetBrains Mono `->`, `=>`): шейпинг строки целиком при смене строки,
-      сопоставление кластеров ячейкам; по умолчанию выключено
-- [ ] фоновые эффекты (градиент, затемнение неактивной панели) — uniform
+### Phase 5. Visual features — one at a time, 0.5–1 day each
+Enabled as needed; each in its own PR.
+- [ ] underline styles: double / curl / dotted / dashed + color (`underline_color`)
+- [ ] minimum contrast (like Ghostty): fg is adjusted if too close to bg
+- [ ] smooth scrolling: fractional y-offset in uniform, rows load incrementally
+- [ ] cursor animation (movement / fading blink)
+- [ ] agent glyph replacement (⏺ ✻ ✔ → custom icons) — table in `theme.rs`
+- [ ] ligatures (JetBrains Mono `->`, `=>`): whole-line shaping when line changes,
+      mapping clusters to cells; off by default
+- [ ] background effects (gradient, dimming inactive pane) — uniform
 
-### Фаза 6. Несколько панелей и ресурсы — 1 день
-- [x] атлас и pipeline общие, `PaneBuffers` по `pane_id`; закрытая панель — буферы
-      освобождаются (свип по поколению кадра)
-- [x] замер: 4 панели с потоком — сценарии §2, таблица §9
-- [x] память атласа и буферов — в `prof`
+### Phase 6. Multiple panes and resources — 1 day
+- [x] shared atlas and pipeline, `PaneBuffers` per `pane_id`; closed pane — buffers
+      freed (swept by frame generation)
+- [x] benchmark: 4 panes streaming — §2 scenarios, §9 table
+- [x] atlas and buffer memory — in `prof`
 
-### Фаза 7. Уборка — 0.5 дня
-- [x] удалить canvas-путь (`draw_row`, `draw_text`, canvas-курсор, кэши строк) и флаг
-      `PROTOAGENT_TERM_RENDER` — сделано сразу после фазы 6, без двухнедельной выдержки,
-      по решению пользователя; строки для кадра теперь строит `frame.rs` (`Snapshot` → `Run`)
-- [x] обновить `terminal.md`, `README.md` (статус M4), `PLAN.md`
+### Phase 7. Cleanup — 0.5 day
+- [x] remove canvas path (`draw_row`, `draw_text`, canvas cursor, row caches) and
+      `PROTOAGENT_TERM_RENDER` flag — done right after phase 6, without the two-week soak,
+      per user decision; frame rows are now built by `frame.rs` (`Snapshot` → `Run`)
+- [x] update `terminal.md`, `README.md` (M4 status), `PLAN.md`
 
-**Итого:** ядро (фазы −1…4, 6–7) — 9–15 дней; фаза 5 — по запросу.
+**Total:** core (phases −1…4, 6–7) — 9–15 days; phase 5 — on demand.
 
 ---
 
-## 5. Риски
+## 5. Risks
 
-| Риск | Вероятность | Митигация |
+| Risk | Likelihood | Mitigation |
 |---|---|---|
-| Слои/клиппинг shader-виджета в iced (модалки под терминалом, вылезание за панель) | средняя | gate в фазе 1; обход через отдельный слой/`stack!` |
-| API `shader` меняется между 0.13/0.14/0.15 | высокая | фаза −1; `gpu.rs` изолирован |
-| Текст выглядит иначе, чем в остальном UI (гамма, хинтинг) | средняя | линейное смешивание, подстройка контраста; сравнение скриншотов |
-| Метрики запасных шрифтов ломают сетку | средняя | глиф ужимается в ячейку, позиции от сетки, а не от advance |
-| Дробный DPI на Linux (1.25, 1.5) — размытость, щели | средняя | округление до физических пикселей, box-drawing процедурно |
-| Старые GPU/GL-бэкенд wgpu | низкая | только instanced quads и одна текстура — минимум требований; откат на canvas |
-| Цветные эмодзи | низкая | RGBA-атлас с флагом; при проблемах — монохромный фолбэк |
-| Регрессии ввода при переносе `update` | средняя | логика ввода не меняется, только тип события; ручной чек-лист §7 |
+| Shader widget layering/clipping in iced (modals behind terminal, overflowing pane) | medium | gate in phase 1; workaround via separate layer/`stack!` |
+| `shader` API changes between 0.13/0.14/0.15 | high | phase −1; `gpu.rs` is isolated |
+| Text looks different from the rest of the UI (gamma, hinting) | medium | linear blending, contrast tuning; screenshot comparison |
+| Fallback font metrics break the grid | medium | glyph is fitted into the cell, positions come from the grid, not advance |
+| Fractional DPI on Linux (1.25, 1.5) — blurriness, gaps | medium | rounding to physical pixels, procedural box-drawing |
+| Old GPUs / wgpu GL backend | low | only instanced quads and one texture — minimal requirements; fallback to canvas |
+| Color emoji | low | RGBA atlas with flag; monochrome fallback if issues arise |
+| Input regressions when porting `update` | medium | input logic unchanged, only event type; manual §7 checklist |
 
 ---
 
-## 6. Связь с другими планами
+## 6. Relation to other plans
 
-- **iced 0.14** — фаза −1 этого плана.
-- **Порт на macOS** — фаза 1 и 2 проверяются на Metal; ретина (scale 2.0) — основной
-  DPI-кейс на маке.
-- **Модель внимания** — кольцо/подсветка панели проще делать уже в shader.
-
----
-
-## 7. Приёмка
-
-Функциональная (вручную, на claude и opencode; Linux — пройдено, gpu-путь единственный; macOS — M7):
-- [x] вывод совпадает с canvas-путём на фикстурах: цвета, bold/italic/dim/inverse,
-      выделение, широкие символы, ⏺ ✻ ⎿, рамки без щелей
-- [x] курсор всех форм, мигание, фокус/не фокус
-- [x] выделение мышью и копирование, Ctrl+клик по ссылке, колесо в TUI и в истории
-- [x] ресайз, смена панелей, палитра и модалки поверх терминала
-- [x] reconnect с хвостом лога (tail_end → reset) рисуется корректно
-
-Производительность (сценарии §2, сравнение с baseline в §9):
-- [ ] полный сдвиг экрана 200×60: build + prepare < 2 мс — отдельно не мерили
-- [x] экран кириллицы стоит столько же, сколько ASCII (±20%)
-- [x] поток вывода: 60 fps, `max_gap` < 20 мс
-- [ ] `key→frame` avg < 10 мс, max < 20 мс — для gpu не мерили
-- [ ] 4 панели с потоком: 60 fps — замер ниже сделан профайлером, считавшим каждую панель
-      кадром (#380); перемерить
+- **iced 0.14** — phase −1 of this plan.
+- **macOS port** — phases 1 and 2 are verified on Metal; Retina (scale 2.0) is the main
+  DPI case on Mac.
+- **Attention model** — pane ring/highlight is easier to implement directly in the shader.
 
 ---
 
-## 8. Граница движка (для будущего libghostty-vt)
+## 7. Acceptance
 
-Сетку `alacritty_terminal` для кадра читает только `Snapshot::capture` в `termw/frame.rs` (плюс
-`cursor()` в `gpu.rs`). `build_frame` работает со снимком ячеек: символ, fg, bg, флаги, выделение.
-Переход на libghostty-vt = новая реализация снимка; атлас, шейдеры и остальной `gpu.rs` не меняются.
-Цвета в снимке пока типа alacritty (`VtColor`, `Flags`): эти типы придётся заменить вместе с ним.
-Триггеры перехода: стабильный релиз, агенты выводят картинки, нужен kitty clipboard; alacritty
-остаётся запасным бэкендом. Срок (проверено 2026-10-31): в Ghostty 1.4 стабильного libghostty-vt
-нет, API в работе, заметки к релизу ждут его к 1.5 (план: март 2027), см.
+Functional (manual, on claude and opencode; Linux — passed, gpu path is the only one; macOS — M7):
+- [x] output matches canvas path on fixtures: colors, bold/italic/dim/inverse,
+      selection, wide characters, ⏺ ✻ ⎿, gapless borders
+- [x] cursor in all shapes, blinking, focused/unfocused
+- [x] mouse selection and copy, Ctrl+click on links, scroll wheel in TUI and history
+- [x] resize, pane switching, palette and modals above terminal
+- [x] reconnect with log tail (tail_end → reset) renders correctly
+
+Performance (§2 scenarios, comparison with baseline in §9):
+- [ ] full 200×60 screen shift: build + prepare < 2 ms — not measured separately
+- [x] Cyrillic screen costs the same as ASCII (±20%)
+- [x] output stream: 60 fps, `max_gap` < 20 ms
+- [ ] `key→frame` avg < 10 ms, max < 20 ms — not measured for gpu
+- [ ] 4 panes streaming: 60 fps — benchmark below was recorded by the profiler counting each pane
+      as a frame (#380); re-measure
+
+---
+
+## 8. Engine boundary (for future libghostty-vt)
+
+Only `Snapshot::capture` in `termw/frame.rs` reads the `alacritty_terminal` grid for a frame (plus
+`cursor()` in `gpu.rs`). `build_frame` operates on a cell snapshot: character, fg, bg, flags, selection.
+Switching to libghostty-vt = a new snapshot implementation; the atlas, shaders, and the rest of `gpu.rs` stay unchanged.
+Snapshot colors currently use alacritty types (`VtColor`, `Flags`): those types will have to be replaced along with it.
+Switch triggers: stable release, agents output images, kitty clipboard is needed; alacritty
+remains the fallback backend. Timeline (checked 2026-10-31): Ghostty 1.4 has no stable libghostty-vt,
+API is in progress, release notes target it for 1.5 (planned: March 2027), see
 `docs/research/ghostty-1.4-render.md`.
 
 ---
 
-## 9. Замеры
+## 9. Benchmarks
 
-Фаза 0: 2026-10-26, Linux (GNOME, Wayland, Vulkan), release, `mailbox`, одна панель
-**286×63** ячеек, `PROTOAGENT_UI_PROF=1`. «Наш CPU» — `build+draw` на кадр; остальное
-время кадра — рендерер iced (раскладка текста).
+Phase 0: 2026-10-26, Linux (GNOME, Wayland, Vulkan), release, `mailbox`, single
+**286×63** cell pane, `PROTOAGENT_UI_PROF=1`. "Our CPU" — `build+draw` per frame; the rest of the
+frame time is the iced renderer (text layout).
 
-| Сценарий | Путь | fps | max_gap | frame avg / p95 | наш CPU, мс/кадр | rows/с | key→frame avg/max |
+| Scenario | Path | fps | max_gap | frame avg / p95 | our CPU, ms/frame | rows/s | key→frame avg/max |
 |---|---|---|---|---|---|---|---|
-| Поток (лог Claude, 250 КБ/с) | canvas | 59–100 | 21–45 мс | 11–18 / **20–36 мс** | ~0,4 | 940–2140 | — |
-| Прокрутка истории (колесо) | canvas | 30–35 | 157–253 мс | 16–25 / 21–31 мс | ~0,3 | 630–910 | — |
-| Кириллица (`cat` русских доков) | canvas | 34–43 | 53–65 мс | 24–30 / **51–56 мс** | ~0,6 | 1450–1640 | — |
-| ASCII (`seq`, ~10 МБ/с) | canvas | ~17 | — | 28–30 / 36–45 мс | ~0,4 | 820–880 | — |
-| Ввод в шелле | canvas | — | — | — | — | — | **4–6 / 8–22 мс** |
-| Box-drawing `yes` | canvas | 125 | 10–17 мс | 8 / 8,5 мс | ~0,4 | ~125 | — |
-| 2 панели, поток | canvas | не мерили: сплит запускает новую сессию агента; цена на панель складывается | | | | | |
-| *(те же строки для gpu после фазы 3)* | gpu | | | | | | |
+| Stream (Claude log, 250 KB/s) | canvas | 59–100 | 21–45 ms | 11–18 / **20–36 ms** | ~0.4 | 940–2140 | — |
+| History scroll (wheel) | canvas | 30–35 | 157–253 ms | 16–25 / 21–31 ms | ~0.3 | 630–910 | — |
+| Cyrillic (`cat` of Russian docs) | canvas | 34–43 | 53–65 ms | 24–30 / **51–56 ms** | ~0.6 | 1450–1640 | — |
+| ASCII (`seq`, ~10 MB/s) | canvas | ~17 | — | 28–30 / 36–45 ms | ~0.4 | 820–880 | — |
+| Shell input | canvas | — | — | — | — | — | **4–6 / 8–22 ms** |
+| Box-drawing `yes` | canvas | 125 | 10–17 ms | 8 / 8.5 ms | ~0.4 | ~125 | — |
+| 2 panes, stream | canvas | not measured: split starts a new agent session; per-pane cost adds up | | | | | |
+| *(same rows for gpu after phase 3)* | gpu | | | | | | |
 
-**Решение: делаем.** Поток агента, прокрутка и кириллица — `frame p95` 20–56 мс и
-`max_gap` до 65 мс при пороге 8/33 мс. Наш код на кадр — < 1 мс: всё время в раскладке
-текста iced, ровно то, что убирает GPU-путь. Ввод (4–6 мс) порог проходит.
+**Decision: proceed.** Agent stream, scrolling, and Cyrillic have `frame p95` 20–56 ms and
+`max_gap` up to 65 ms against an 8/33 ms threshold. Our code per frame is < 1 ms: all time is in iced
+text layout, which is exactly what the GPU path eliminates. Input (4–6 ms) passes the threshold.
 
-Заметки по замеру:
-- `yes` с одинаковыми строками — плохой стресс: после сдвига хэши строк совпадают,
-  перерисовывается ~1 строка/кадр. Для фазы 6 нужен вариант с разными строками.
-- Кириллица — худший сценарий из-за `fill_text` с `Advanced` на каждый не-ASCII символ.
-  Склейка символов, которые есть в основном шрифте, в один `Basic`-прогон — дешёвая правка
-  до GPU-пути.
-- Найден и исправлен баг демона: отставший attach-клиент (хаб отцепил) не получал EOF
-  и терминал замерзал навсегда (`crates/daemon/tests/attach_lag.rs`).
-- При ~10 МБ/с (`seq`) демон не успевает отдавать вывод: UI отцепляется и переподключается
-  каждые ~1,5 с (видно по `[restore]`) — на экране скачки. Отдельная задача —
-  пропускная способность attach.
+Benchmark notes:
+- `yes` with identical lines is a poor stress test: after scrolling, row hashes match,
+  so ~1 row/frame is redrawn. Phase 6 needs a variant with distinct lines.
+- Cyrillic is the worst case due to `fill_text` with `Advanced` for every non-ASCII character.
+  Merging characters present in the primary font into a single `Basic` run is a cheap fix
+  prior to the GPU path.
+- Found and fixed a daemon bug: a lagging attach client (detached by hub) did not receive EOF
+  and the terminal froze forever (`crates/daemon/tests/attach_lag.rs`).
+- At ~10 MB/s (`seq`), the daemon cannot keep up with output: the UI detaches and reconnects
+  every ~1.5 s (visible from `[restore]`) — causing jumps on screen. Attach throughput is a
+  separate task.
 
-### Фаза 2: canvas vs gpu (2026-10-26)
+### Phase 2: canvas vs gpu (2026-10-26)
 
-Тот же стенд, оба пути подряд при одинаковом окне — панель **93×46** (окно по умолчанию;
-полноэкранный прогон автоматически не получился). `frame` — интервал между соседними
-кадрами с новым содержимым; нижняя граница 8 мс (воркер будит UI не чаще).
+Same harness, both paths back-to-back with the same window — **93×46** pane (default window;
+automated fullscreen run didn't work). `frame` is the interval between adjacent frames with new
+content; lower bound is 8 ms (the worker wakes the UI no more often).
 
-| Сценарий | canvas fps | canvas frame avg / p95 | gpu fps | gpu frame avg / p95 |
+| Scenario | canvas fps | canvas frame avg / p95 | gpu fps | gpu frame avg / p95 |
 |---|---|---|---|---|
-| Поток (лог Claude, 250 КБ/с) | 95 | 10,6 / 15,3 мс | 101 | **10,0 / 10,2 мс** |
-| Кириллица | 69 | 14,6 / 29,0 мс | 124 | **8,1 / 9,3 мс** |
-| ASCII (`seq`) | 32 | 11,5 / 21,5 мс | 114 | **8,2 / 10,6 мс** |
-| Box-drawing (разные строки) | 121 | 8,2 / 10,6 мс | 120 | **8,4 / 9,2 мс** |
+| Stream (Claude log, 250 KB/s) | 95 | 10.6 / 15.3 ms | 101 | **10.0 / 10.2 ms** |
+| Cyrillic | 69 | 14.6 / 29.0 ms | 124 | **8.1 / 9.3 ms** |
+| ASCII (`seq`) | 32 | 11.5 / 21.5 ms | 114 | **8.2 / 10.6 ms** |
+| Box-drawing (distinct lines) | 121 | 8.2 / 10.6 ms | 120 | **8.4 / 9.2 ms** |
 
-GPU-путь держит кадр у нижней границы во всех сценариях; canvas деградирует с объёмом
-текста (на панели 93×120 кириллица у canvas — p95 60 мс, у gpu — 9,4 мс).
+The GPU path keeps frame time near the lower bound in all scenarios; canvas degrades with text
+volume (on a 93×120 pane, Cyrillic on canvas is p95 60 ms, on gpu — 9.4 ms).
 
-### Фаза 6: четыре панели (2026-10-26)
+### Phase 6: four panes (2026-10-26)
 
-Раскладка 2×2, каждая панель 40×22, поток во всех четырёх одновременно. Профайлер тогда
-считал кадром отрисовку каждой панели: `fps` завышен в число панелей, `max_gap` мерился между
-панелями одного кадра (занижен). С #380 кадр — одна отрисовка окна; таблицу надо перемерить.
+2×2 layout, each pane 40×22, streaming in all four simultaneously. Back then, the profiler
+counted each pane's draw as a frame: `fps` is inflated by the number of panes, `max_gap` was measured between
+panes of the same frame (underestimated). Since #380, a frame is one window draw; the table needs to be re-measured.
 
-| Сценарий | canvas p95 / max_gap | gpu p95 / max_gap |
+| Scenario | canvas p95 / max_gap | gpu p95 / max_gap |
 |---|---|---|
-| Поток (лог Claude, 250 КБ/с ×4) | 13,3 / 31 мс | **8,5 / 12 мс** |
-| Кириллица | 32,8 / 54 мс | **10,3 / 18,5 мс** |
-| ASCII (`seq`) | 40,9 мс | **8,9 мс** |
+| Stream (Claude log, 250 KB/s ×4) | 13.3 / 31 ms | **8.5 / 12 ms** |
+| Cyrillic | 32.8 / 54 ms | **10.3 / 18.5 ms** |
+| ASCII (`seq`) | 40.9 ms | **8.9 ms** |
 
-Ресурсы: ~400 глифов в атласе, буферы четырёх панелей — 865 КБ. Атлас уменьшен с 2048²
-(16 МБ, занято 2%) до 1024² (4 МБ); кадр, который его переполнил, удваивает текстуру (до
-4096², 64 МБ, или предела устройства) вместо очистки на каждом кадре (#306); на максимуме
-переполнение очищает атлас, а лишние глифы кадра пропускаются (#212). Буферы
-панели живут, пока она рисуется: `trim` после каждого кадра освобождает скрытые и закрытые.
+Resources: ~400 glyphs in the atlas, buffers for four panes — 865 KB. Atlas was shrunk from 2048²
+(16 MB, 2% used) to 1024² (4 MB); a frame that overflows it doubles the texture (up to
+4096², 64 MB, or device limit) instead of clearing every frame (#306); at the maximum,
+overflow clears the atlas and excess glyphs in the frame are skipped (#212). Pane buffers
+live while the pane is drawn: `trim` after each frame frees hidden and closed ones.
 
-### Кадр вне lock (2026-10-31)
+### Frame outside lock (2026-10-31)
 
-`Grid::draw` под lock только копирует видимые ячейки в `Snapshot` (буфер переиспользуется); `Frame`
-строится без lock и без `String`/`Vec` на каждый `Run`. Эквивалентность с прежней сборкой проверяет
+`Grid::draw` under the lock only copies visible cells into `Snapshot` (buffer is reused); `Frame`
+is built without the lock and without `String`/`Vec` per `Run`. Equivalence with the previous build is checked by
 `snapshot_frame_matches_direct_build`.
 
-Как мерили: `frame_lock_bench`, `#[ignore]`-тест в `gpu/tests.rs`, один код до и после, команда в его
-комментарии. Release, i9-11900KF, RTX 4070 SUPER, headless-устройство wgpu без окна и present;
-`prepare` — настоящий вызов, `queue.submit` пустой. Три прогона до и три после, в таблице
-второй; разброс p50 между прогонами — до ~10%, p99 шумнее. Машина не простаивала (load 2–6).
-Парсер: кусками 64 КиБ с паузой 200 мкс (вместо чтения сокета), кадр раз в 8 мс. Числа — p50 / p99, мс.
+How it was measured: `frame_lock_bench`, `#[ignore]` test in `gpu/tests.rs`, same code before and after, command in its
+comment. Release, i9-11900KF, RTX 4070 SUPER, headless wgpu device without window or present;
+`prepare` is a real call, `queue.submit` is empty. Three runs before and three after, the second is in the table;
+p50 spread between runs is up to ~10%, p99 is noisier. The machine was not idle (load 2–6).
+Parser: 64 KiB chunks with a 200 µs pause (instead of reading a socket), one frame every 8 ms. Numbers — p50 / p99, ms.
 
-| Экран | hold до | hold после | весь `draw` до | весь `draw` после | p99 ожидания воркера до → после | feed, МБ/с до → после |
+| Screen | hold before | hold after | total `draw` before | total `draw` after | worker wait p99 before → after | feed, MB/s before → after |
 |---|---|---|---|---|---|---|
-| plain 286×63 | 0,38 / 0,84 | 0,10 / 0,38 | 0,57 / 1,65 | 0,49 / 1,55 | 0,42 → 0,05 | 67 → 69 |
-| кириллица 286×63 | 0,40 / 0,92 | 0,09 / 0,39 | 0,53 / 1,24 | 0,40 / 1,23 | 0,40 → 0,03 | 95 → 97 |
-| цветной 286×63 | 2,05 / 4,49 | 0,09 / 0,36 | 2,12 / 4,50 | 0,56 / 1,15 | 2,66 → 0,03 | 96 → 118 |
-| цветной 120×80 | 1,11 / 2,56 | 0,05 / 0,23 | 1,19 / 2,69 | 0,31 / 0,81 | 1,59 → 0,001 | 103 → 115 |
+| plain 286×63 | 0.38 / 0.84 | 0.10 / 0.38 | 0.57 / 1.65 | 0.49 / 1.55 | 0.42 → 0.05 | 67 → 69 |
+| Cyrillic 286×63 | 0.40 / 0.92 | 0.09 / 0.39 | 0.53 / 1.24 | 0.40 / 1.23 | 0.40 → 0.03 | 95 → 97 |
+| colored 286×63 | 2.05 / 4.49 | 0.09 / 0.36 | 2.12 / 4.50 | 0.56 / 1.15 | 2.66 → 0.03 | 96 → 118 |
+| colored 120×80 | 1.11 / 2.56 | 0.05 / 0.23 | 1.19 / 2.69 | 0.31 / 0.81 | 1.59 → 0.001 | 103 → 115 |
 
-Без парсера и паузы: цветной 286×63 `draw` 1,73 / 3,98 → 0,42 / 0,86, plain 0,30 / 0,58 → 0,25 / 0,64.
-`prepare` не изменился: ~1,0 мс на 286×63, ~0,5 мс на 120×80, поэтому массив для глифов и `damage`
-этим замером не обоснованы. Ожидание lock UI-потоком (p50 ≤ 0,13 мс) почти не изменилось: его
-определяет `feed` куска.
+Without parser or pause: colored 286×63 `draw` 1.73 / 3.98 → 0.42 / 0.86, plain 0.30 / 0.58 → 0.25 / 0.64.
+`prepare` did not change: ~1.0 ms on 286×63, ~0.5 ms on 120×80, so a glyph array and `damage` are
+not justified by this measurement. The UI thread's lock wait (p50 ≤ 0.13 ms) barely changed: it
+is governed by chunk `feed`.
 
-### Реплей без голодания UI (2026-10-31)
+### Replay without UI starvation (2026-10-31)
 
-Если воркер берёт lock сразу снова (нет паузы, как при реплее большого лога), `std::sync::Mutex`
-несправедлив: UI ждал его 65–1400 мс (p50) и до 2,2 с (p99), 4–8 кадров за 4 с, load ~10.
-`termw::feed_chunks` теперь спит 1 мкс (реально — порядка таймерного slack ядра) после каждого куска.
-`yield_now` не рассчитан на это: UI спит на futex и не успевает проснуться. Кусок увеличен с 64 до
-128 КиБ: с 64 КиБ цена сна — 20–37% feed.
+If the worker immediately reacquires the lock (no pause, as when replaying a large log), `std::sync::Mutex`
+is unfair: the UI waited 65–1400 ms (p50) and up to 2.2 s (p99), 4–8 frames in 4 s, load ~10.
+`termw::feed_chunks` now sleeps 1 µs (in practice — around the kernel's timer slack) after each chunk.
+`yield_now` is not meant for this: the UI sleeps on a futex and doesn't wake up in time. Chunk size was increased from 64 to
+128 KiB: at 64 KiB the sleep cost was 20–37% of feed.
 
-`frame_lock_bench`, режимы `relock` (без уступки, тоже кусками 128 КиБ) и `feed_chunks`, один прогон
-при load 22–28 (другие сессии), поэтому `relock` здесь голодает слабее, чем на базовом замере.
+`frame_lock_bench`, `relock` mode (without yielding, also in 128 KiB chunks) and `feed_chunks`, one run
+at load 22–28 (other sessions), so `relock` starves less here than in the baseline run.
 
-| Экран | `lock wait` p99 relock → feed_chunks, мс | feed relock → feed_chunks, МБ/с |
+| Screen | `lock wait` p99 relock → feed_chunks, ms | feed relock → feed_chunks, MB/s |
 |---|---|---|
-| plain 286×63 | 52 → 12 | 32,4 → 28,0 |
-| кириллица 286×63 | 71 → 7 | 48,6 → 42,8 |
-| цветной 286×63 | 300 → 9 | 75,2 → 67,0 |
-| цветной 120×80 | 113 → 6 | 83,3 → 74,3 |
+| plain 286×63 | 52 → 12 | 32.4 → 28.0 |
+| Cyrillic 286×63 | 71 → 7 | 48.6 → 42.8 |
+| colored 286×63 | 300 → 9 | 75.2 → 67.0 |
+| colored 120×80 | 113 → 6 | 83.3 → 74.3 |
 
-Голодание — эффект времени, под нагрузкой обычный тест его не отличает; проверка — этот бенч.
+Starvation is a timing effect; under load a regular test cannot distinguish it; verification is this bench.
 
-### Damage tracking: повторный замер (2026-11-07)
+### Damage tracking: re-measurement (2026-11-07)
 
-Вопрос из #230: перестраивать и загружать только изменённые строки (`term.damage()`)? `frame_lock_bench`
-на `main`, release, Linux, i9-11900KF, RTX 4070 SUPER, headless wgpu, load ~1,4. p50 / p99, мс.
-На Mac — таблица ниже.
+Question from #230: rebuild and upload only changed rows (`term.damage()`)? `frame_lock_bench`
+on `main`, release, Linux, i9-11900KF, RTX 4070 SUPER, headless wgpu, load ~1.4. p50 / p99, ms.
+Mac table is below.
 
-| Экран | сборка кадра | `prepare` (encode + upload) | весь `draw`, парсер `gap` |
+| Screen | frame build | `prepare` (encode + upload) | total `draw`, `gap` parser |
 |---|---|---|---|
-| цветной 286×63, без парсера | 0,38 / 0,45 | 0,93 / 1,05 | — |
-| цветной 286×63, `gap` | 0,39 / 0,50 | 0,96 / 1,10 | 0,41 / 0,98 |
-| кириллица 286×63, `gap` | 0,21 / 0,35 | 0,99 / 1,36 | 0,37 / 0,86 |
-| цветной 120×80, без парсера | 0,20 / 0,26 | 0,50 / 0,58 | — |
+| colored 286×63, no parser | 0.38 / 0.45 | 0.93 / 1.05 | — |
+| colored 286×63, `gap` | 0.39 / 0.50 | 0.96 / 1.10 | 0.41 / 0.98 |
+| Cyrillic 286×63, `gap` | 0.21 / 0.35 | 0.99 / 1.36 | 0.37 / 0.86 |
+| colored 120×80, no parser | 0.20 / 0.26 | 0.50 / 0.58 | — |
 
-Тот же бенч на Mac (2026-11-29): `main`, release, Apple M1 (8 ядер, Metal), headless wgpu,
-load 3–6 (шла сборка), второй из двух прогонов.
+Same bench on Mac (2026-11-29): `main`, release, Apple M1 (8 cores, Metal), headless wgpu,
+load 3–6 (build running), second of two runs.
 
-| Экран | сборка кадра | `prepare` (encode + upload) | весь `draw`, парсер `gap` |
+| Screen | frame build | `prepare` (encode + upload) | total `draw`, `gap` parser |
 |---|---|---|---|
-| цветной 286×63, без парсера | 0,33 / 0,36 | 0,47 / 0,52 | — |
-| цветной 286×63, `gap` | 0,38 / 0,41 | 0,58 / 0,66 | 0,61 / 1,06 |
-| кириллица 286×63, `gap` | 0,26 / 0,29 | 1,05 / 2,03 | 0,39 / 0,88 |
-| цветной 120×80, без парсера | 0,18 / 0,20 | 0,26 / 0,30 | — |
+| colored 286×63, no parser | 0.33 / 0.36 | 0.47 / 0.52 | — |
+| colored 286×63, `gap` | 0.38 / 0.41 | 0.58 / 0.66 | 0.61 / 1.06 |
+| Cyrillic 286×63, `gap` | 0.26 / 0.29 | 1.05 / 2.03 | 0.39 / 0.88 |
+| colored 120×80, no parser | 0.18 / 0.20 | 0.26 / 0.30 | — |
 
-На M1 полная пересборка и загрузка дешевле, чем на i9 + RTX (~0,9 мс против ~1,4 мс); вывод
-ниже не меняется. Там же: `relock` голодает сильнее, чем на Linux (UI ждёт lock 1,2–4,3 с), а
-`feed_chunks` держит `draw` p99 < 1 мс; его `lock wait` p50 ~0,5 мс — сон в 1 мкс на macOS
-длится около полмиллисекунды, feed при этом не падает (185–246 МБ/с).
+On M1, a full rebuild and upload is cheaper than on i9 + RTX (~0.9 ms vs ~1.4 ms); the conclusion
+below does not change. Also there: `relock` starves worse than on Linux (UI waits for lock 1.2–4.3 s), while
+`feed_chunks` keeps `draw` p99 < 1 ms; its `lock wait` p50 ~0.5 ms — a 1 µs sleep on macOS
+lasts about half a millisecond, without dropping feed (185–246 MB/s).
 
-Полная пересборка и загрузка самой большой панели — ~1,4 мс на кадр (17% кадра при 120 Гц), на
-воркер не влияет (`worker wait` p99 ≤ 0,04 мс). Главный поток кадров — агент, который печатает, —
-прокручивает экран, а прокрутка в `alacritty_terminal` даёт полный damage: частичная загрузка не
-сэкономит именно там. Выигрыш был бы на эхе клавиши, где один кадр в 1,4 мс не заметен. Мигание
-курсора кадр не пересобирает вовсе: курсор — отдельный буфер панели со своим ключом (`gpu/encode.rs`,
-`cursor_drawn`), damage ему ничего не дал бы. TUI, которые перерисовывают экран на месте на
-alternate screen (opencode), дают частичный damage — замер ниже. Решение: damage
-tracking не делаем. Вернуться, если профиль реальной панели покажет `prepare` > 4 мс (половина
-кадра при 120 Гц) или 4K / несколько больших панелей упрутся в загрузку.
+A full rebuild and upload of the largest pane is ~1.4 ms per frame (17% of a frame at 120 Hz), with no
+impact on the worker (`worker wait` p99 ≤ 0.04 ms). The main frame stream — an agent printing output —
+scrolls the screen, and scrolling in `alacritty_terminal` produces full damage: partial upload would not
+save anything there. The gain would be on key echo, where a single 1.4 ms frame is unnoticeable. Cursor
+blinking does not rebuild the frame at all: the cursor is a separate pane buffer with its own key (`gpu/encode.rs`,
+`cursor_drawn`), so damage wouldn't help it either. TUIs that redraw the screen in place on the
+alternate screen (opencode) produce partial damage — benchmark below. Decision: do not implement damage
+tracking. Revisit if profiling of a real pane shows `prepare` > 4 ms (half a
+frame at 120 Hz) or 4K / multiple large panes hit an upload bottleneck.
 
-Открыто (#317):
-- [x] тот же `frame_lock_bench` на Mac (Metal), с железом в заголовке таблицы;
-- [x] alternate screen с перерисовкой на месте (opencode): доля строк в damage за кадр и
-      `prepare` при полной пересборке — ниже, на Linux; на Mac ещё не замерено.
+Open (#317):
+- [x] same `frame_lock_bench` on Mac (Metal), with hardware in the table header;
+- [x] alternate screen with in-place redraw (opencode): fraction of rows in damage per frame and
+      `prepare` under full rebuild — below, on Linux; not yet measured on Mac.
 
 #### Alternate screen, in-place redraw (2026-12-13)
 

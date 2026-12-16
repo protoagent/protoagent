@@ -513,21 +513,21 @@ input:invalid { border-color: var(--err); }
     { id: 'general', name: 'General', path: '~ · one-off questions', pinned: false, open: true },
     { id: 'xyro', name: 'xyro', path: '~/projects/xyro · main', pinned: false, open: false },
   ];
-  const Q_CC = '<span class="g">● Update(crates/ui/src/views.rs)</span>\n  ⎿  Updated <span class="b">crates/ui/src/views.rs</span> with 42 additions and 9 removals\n\n● Теперь прогоню тесты и clippy по UI.\n\n<span class="q"><span class="b">Bash command</span>\n\n  <span class="c">cargo clippy -p protoagent-ui --all-targets -- -D warnings</span>\n  Lint the UI crate\n\n<span class="b">Do you want to proceed?</span>\n<span class="sel">❯ 1. Yes</span>\n  2. Yes, and don\'t ask again for cargo clippy commands\n  3. No, and tell Claude what to do differently (esc)</span>';
-  const Q_WT = '● Тест удаления грязного worktree проходит. Остался вопрос по поведению.\n\n<span class="q">  Если в ветке задания есть коммиты, которых нет на remote,\n  сейчас worktree <span class="b">остаётся</span> на диске. Варианты:\n\n  <span class="b">A.</span> оставить как есть и писать причину в лог\n  <span class="b">B.</span> спрашивать пользователя в UI перед удалением\n  <span class="b">C.</span> пушить ветку и удалять worktree</span>';
-  const Q_MG = '<span class="g">● Write(migrations/0042_events_v2.sql)</span>\n  ⎿  Wrote 64 lines\n\n● Миграция готова. Для проверки нужно применить её к dev-базе.\n\n<span class="q"><span class="b">Bash command</span>\n\n  <span class="c">psql $DEV_DATABASE_URL -f migrations/0042_events_v2.sql</span>\n  Apply migration to the dev database\n\n<span class="b">Do you want to proceed?</span>\n<span class="sel">❯ 1. Yes</span>\n  2. Yes, and don\'t ask again for psql commands\n  3. No, and tell Claude what to do differently (esc)</span>';
+  const Q_CC = '<span class="g">● Update(crates/ui/src/views.rs)</span>\n  ⎿  Updated <span class="b">crates/ui/src/views.rs</span> with 42 additions and 9 removals\n\n● Now running UI tests and clippy.\n\n<span class="q"><span class="b">Bash command</span>\n\n  <span class="c">cargo clippy -p protoagent-ui --all-targets -- -D warnings</span>\n  Lint the UI crate\n\n<span class="b">Do you want to proceed?</span>\n<span class="sel">❯ 1. Yes</span>\n  2. Yes, and don\'t ask again for cargo clippy commands\n  3. No, and tell Claude what to do differently (esc)</span>';
+  const Q_WT = '● The dirty worktree removal test passes. One behavior question remains.\n\n<span class="q">  If the assignment branch has commits not on the remote,\n  the worktree currently <span class="b">stays</span> on disk. Options:\n\n  <span class="b">A.</span> keep it as is and log the reason\n  <span class="b">B.</span> prompt the user in the UI before deleting\n  <span class="b">C.</span> push the branch and delete the worktree</span>';
+  const Q_MG = '<span class="g">● Write(migrations/0042_events_v2.sql)</span>\n  ⎿  Wrote 64 lines\n\n● Migration is ready. Need to apply it to the dev database to verify.\n\n<span class="q"><span class="b">Bash command</span>\n\n  <span class="c">psql $DEV_DATABASE_URL -f migrations/0042_events_v2.sql</span>\n  Apply migration to the dev database\n\n<span class="b">Do you want to proceed?</span>\n<span class="sel">❯ 1. Yes</span>\n  2. Yes, and don\'t ask again for psql commands\n  3. No, and tell Claude what to do differently (esc)</span>';
   const T_SSH = '$ ssh-add ~/.ssh/id_ed25519\n<b>Could not open a connection to your authentication agent.</b>\n$ eval $(ssh-agent -s)\n<b>ssh-agent: /run/user/1000/ssh-agent.sock: Permission denied</b>';
   // why = slot 4: the one token that says why this session is in its state
   const sessions = [
-    { id: 'cc', pid: 'protoagent', name: 'Командный центр для терминала', st: 'wait', age: '2m', why: 'Wants to run cargo clippy -p protoagent-ui', agent: 'claude', branch: 'pa/command-center', prs: true, sub: [2, 3], cpu: 3, ram: '2.3 GB', q: Q_CC, ans: ['Yes', 'Yes, don\'t ask again for cargo clippy', 'No, tell Claude what to do'] },
-    { id: 'wt', pid: 'protoagent', name: 'Тесты для worktree', st: 'wait', age: '6m', why: 'Какой вариант выбрать? A / B / C', agent: 'claude', branch: 'pa/worktree-tests', role: 'Test writer', cpu: 0, ram: '410 MB', q: Q_WT, ans: ['A', 'B', 'C'] },
-    { id: 'rc', pid: 'protoagent', name: 'Отслеживание затрат ресурсов', st: 'run', age: '12m', why: 'Edit crates/core/src/stats.rs', agent: 'claude', branch: 'pa/resource-costs', role: 'Resource tracker', sub: [0, 2], cpu: 412, ram: '176 MB' },
-    { id: 'wp', pid: 'protoagent', name: 'Задержка при наборе в Warp', st: 'ready', age: '1h', why: 'PR #47 review required', agent: 'claude', branch: 'pa/warp-latency', seen: false, prs: [{ n: 47, t: 'Batch PTY writes', s: 'rv', ci: 'ok', add: 18, del: 6, age: '1h' }], cpu: 0, ram: '96 MB' },
-    { id: 'ap', pid: 'protoagent', name: 'Запуск приложения', st: 'done', age: '3h', why: 'No changes', agent: 'opencode', branch: 'main', cpu: 0, ram: '—' },
-    { id: 'mg', pid: 'meta', name: 'Миграция схемы событий', st: 'wait', age: '1m', why: 'Wants to run psql -f migrations/0042_events_v2.sql', agent: 'claude', branch: 'pa/events-v2', cpu: 1, ram: '520 MB', q: Q_MG, ans: ['Yes', 'Yes, don\'t ask again for psql', 'No, tell Claude what to do'] },
-    { id: 'au', pid: 'meta', name: 'Аудит PR команды', st: 'run', age: '8m', why: 'Reviewing cancore/web#819', agent: 'claude', branch: 'main', audit: true, sub: [4, 6], cpu: 22, ram: '310 MB' },
-    { id: 'idx', pid: 'meta', name: 'Индексы для отчётов', st: 'run', age: '4m', why: 'Bash cargo test -p reports', agent: 'opencode', branch: 'pa/report-indexes', cpu: 96, ram: '240 MB' },
-    { id: 'ssh', pid: 'general', name: 'Почему не стартует ssh-agent', st: 'err', age: '40s', why: 'Exited with code 1 after 40s', agent: 'claude', branch: '~', cpu: 0, ram: '—', tail: T_SSH },
+    { id: 'cc', pid: 'protoagent', name: 'Terminal command center', st: 'wait', age: '2m', why: 'Wants to run cargo clippy -p protoagent-ui', agent: 'claude', branch: 'pa/command-center', prs: true, sub: [2, 3], cpu: 3, ram: '2.3 GB', q: Q_CC, ans: ['Yes', 'Yes, don\'t ask again for cargo clippy', 'No, tell Claude what to do'] },
+    { id: 'wt', pid: 'protoagent', name: 'Worktree tests', st: 'wait', age: '6m', why: 'Which option to pick? A / B / C', agent: 'claude', branch: 'pa/worktree-tests', role: 'Test writer', cpu: 0, ram: '410 MB', q: Q_WT, ans: ['A', 'B', 'C'] },
+    { id: 'rc', pid: 'protoagent', name: 'Resource cost tracking', st: 'run', age: '12m', why: 'Edit crates/core/src/stats.rs', agent: 'claude', branch: 'pa/resource-costs', role: 'Resource tracker', sub: [0, 2], cpu: 412, ram: '176 MB' },
+    { id: 'wp', pid: 'protoagent', name: 'Typing latency in Warp', st: 'ready', age: '1h', why: 'PR #47 review required', agent: 'claude', branch: 'pa/warp-latency', seen: false, prs: [{ n: 47, t: 'Batch PTY writes', s: 'rv', ci: 'ok', add: 18, del: 6, age: '1h' }], cpu: 0, ram: '96 MB' },
+    { id: 'ap', pid: 'protoagent', name: 'App launch', st: 'done', age: '3h', why: 'No changes', agent: 'opencode', branch: 'main', cpu: 0, ram: '—' },
+    { id: 'mg', pid: 'meta', name: 'Events schema migration', st: 'wait', age: '1m', why: 'Wants to run psql -f migrations/0042_events_v2.sql', agent: 'claude', branch: 'pa/events-v2', cpu: 1, ram: '520 MB', q: Q_MG, ans: ['Yes', 'Yes, don\'t ask again for psql', 'No, tell Claude what to do'] },
+    { id: 'au', pid: 'meta', name: 'Team PR audit', st: 'run', age: '8m', why: 'Reviewing cancore/web#819', agent: 'claude', branch: 'main', audit: true, sub: [4, 6], cpu: 22, ram: '310 MB' },
+    { id: 'idx', pid: 'meta', name: 'Report indexes', st: 'run', age: '4m', why: 'Bash cargo test -p reports', agent: 'opencode', branch: 'pa/report-indexes', cpu: 96, ram: '240 MB' },
+    { id: 'ssh', pid: 'general', name: 'Why ssh-agent fails to start', st: 'err', age: '40s', why: 'Exited with code 1 after 40s', agent: 'claude', branch: '~', cpu: 0, ram: '—', tail: T_SSH },
   ];
   const CORES = 16;
   const st = { screen: 'project', ov: 'none', sel: 'cc', peek: 0, qf: 'all', prmode: 10, expanded: new Set(), pf: 'open', prq: '', ptab: 'sessions', rq: '', editRole: '', insp: false, sys: 'ok' };
@@ -715,10 +715,10 @@ input:invalid { border-color: var(--err); }
     document.querySelectorAll('[data-pane]').forEach(x => { x.hidden = x.dataset.pane !== st.ptab; });
   }
 
-  const HIST = [['claude', 'Задержка при наборе текста в Warp', '7e5555eb-651b', 'live'], ['claude', 'Задержка при наборе · fork', '49ebcef2-7fdd', 'yesterday', 1], ['claude', 'Конфликт в PR protoagent #6', '12e6243b-fd43', 'yesterday'],
-    ['claude', 'Дублирование сессий при спаме', '55bcb339-73f4', '2 days ago'], ['opencode', 'Update command request', 'ses_e96951c71', '3 days ago'], ['claude', 'Замена видеокарты на RTX 3090', '6aef6230-5acc', '4 days ago'],
-    ['opencode', 'Проверка работы', 'ses_e96ad134f', '4 days ago'], ['claude', 'Командный центр для терминала и сессий Claude', 'a80d9971-3aa1', '5 days ago'], ['claude', 'Рефакторинг handle по доменам', '1b77c0de-91fa', 'last week'],
-    ['claude', 'Watch-подписка демона', 'c3e1a2b4-77d0', 'last week'], ['opencode', 'Проверка', 'ses_e978b3a54', 'last week'], ['claude', 'Снимок экрана при attach', '9f0e1d2c-3b4a', '2 weeks ago']];
+  const HIST = [['claude', 'Typing latency in Warp', '7e5555eb-651b', 'live'], ['claude', 'Typing latency · fork', '49ebcef2-7fdd', 'yesterday', 1], ['claude', 'Conflict in PR protoagent #6', '12e6243b-fd43', 'yesterday'],
+    ['claude', 'Duplicate sessions on spam', '55bcb339-73f4', '2 days ago'], ['opencode', 'Update command request', 'ses_e96951c71', '3 days ago'], ['claude', 'GPU swap to RTX 3090', '6aef6230-5acc', '4 days ago'],
+    ['opencode', 'Smoke check', 'ses_e96ad134f', '4 days ago'], ['claude', 'Command center for terminal and Claude sessions', 'a80d9971-3aa1', '5 days ago'], ['claude', 'Refactor handle by domain', '1b77c0de-91fa', 'last week'],
+    ['claude', 'Daemon watch subscription', 'c3e1a2b4-77d0', 'last week'], ['opencode', 'Check', 'ses_e978b3a54', 'last week'], ['claude', 'Screenshot on attach', '9f0e1d2c-3b4a', '2 weeks ago']];
   const histRow = ([a, t, id, when, fork]) => `<div class="row" title="${id}">${ag(a)}<span class="tt">${fork ? '<span class="m3">└ </span>' : ''}${esc(t)}</span>
     <span class="m3" style="font-size:var(--t-meta)">${when === 'live' ? `${mark('run')} running in Warp` : when}</span><button class="btn s">${when === 'live' ? 'Fork' : 'Open'}</button></div>`;
   function renderHistory() {
@@ -730,20 +730,20 @@ input:invalid { border-color: var(--err); }
   }
 
   const roles = [
-    ['Test writer', 'claude', 'Покрывай тестами изменения в текущей ветке. Сначала интеграционные тесты демона, затем юнит-тесты. Не меняй прод-код без вопроса.', true, 'wt'],
-    ['Resource tracker', 'claude', 'Следи за затратами CPU/RAM сессий, собирай статистику по запускам в stats.json и предлагай лимиты.', true, 'rc'],
-    ['PR reviewer', 'claude', 'Проверь открытые PR проекта: корректность, тесты, CLAUDE.md. Оставляй ревью через gh pr review, не мержи.', true, null],
-    ['Release manager', 'claude', 'Собери changelog с прошлого тега, проверь CI на main, подготовь тег и черновик релиза.', true, null],
-    ['Refactor: UI', 'claude', 'Дроби большие функции в crates/ui, логику не меняй. Один PR на домен.', false, null],
-    ['Docs keeper', 'opencode', 'Синхронизируй docs/components с кодом после каждого мержа в main.', false, null],
-    ['Clippy fixer', 'claude', 'Прогоняй clippy на новом stable и чини предупреждения отдельными PR.', false, null],
-    ['Flaky hunter', 'claude', 'Прогоняй тесты демона в цикле, находи нестабильные, чини корень.', false, null],
-    ['Security audit', 'claude', 'Проверь unsafe, обработку путей, права файлов в ~/.protoagent. Отчёт в issue.', false, null],
-    ['Perf: terminal', 'claude', 'Профилируй рендер терминала при потоке 1 ГБ вывода, найди узкие места.', false, null],
-    ['Dependency bumps', 'opencode', 'Обнови зависимости workspace, прогоняй тесты, один PR на крейт.', false, null],
-    ['Issue triage', 'claude', 'Разбери новые issue: метки, дубли, воспроизведение.', false, null],
-    ['macOS port', 'claude', 'Работай по docs/PLAN.md M7: сборка и PTY на macOS.', false, null],
-    ['Fleet: TLS', 'claude', 'M6: транспорт TLS между нодами, pairing по коду.', false, null],
+    ['Test writer', 'claude', 'Cover changes in the current branch with tests. Start with daemon integration tests, then unit tests. Do not change production code without asking.', true, 'wt'],
+    ['Resource tracker', 'claude', 'Monitor session CPU/RAM usage, collect per-run statistics in stats.json, and suggest limits.', true, 'rc'],
+    ['PR reviewer', 'claude', 'Review open project PRs: correctness, tests, CLAUDE.md. Leave reviews via gh pr review, do not merge.', true, null],
+    ['Release manager', 'claude', 'Compile changelog since the last tag, verify CI on main, prepare the tag and release draft.', true, null],
+    ['Refactor: UI', 'claude', 'Split large functions in crates/ui without changing logic. One PR per domain.', false, null],
+    ['Docs keeper', 'opencode', 'Sync docs/components with code after each merge to main.', false, null],
+    ['Clippy fixer', 'claude', 'Run clippy on the new stable toolchain and fix warnings in separate PRs.', false, null],
+    ['Flaky hunter', 'claude', 'Run daemon tests in a loop, find flaky ones, and fix the root cause.', false, null],
+    ['Security audit', 'claude', 'Audit unsafe code, path handling, and file permissions in ~/.protoagent. Report findings in an issue.', false, null],
+    ['Perf: terminal', 'claude', 'Profile terminal rendering under a 1 GB output stream and identify bottlenecks.', false, null],
+    ['Dependency bumps', 'opencode', 'Update workspace dependencies, run tests, one PR per crate.', false, null],
+    ['Issue triage', 'claude', 'Triage new issues: labels, duplicates, reproduction.', false, null],
+    ['macOS port', 'claude', 'Work through docs/PLAN.md M7: macOS build and PTY.', false, null],
+    ['Fleet: TLS', 'claude', 'M6: TLS transport between nodes, code-based pairing.', false, null],
   ].map(([name, agent, prompt, star, sid], i) => ({ id: 'r' + i, name, agent, prompt, star, sid, last: ['yesterday', '2 days ago', '5 days ago', 'last week', 'never'][i % 5], worktree: i % 3 !== 2, mem: i % 4 === 0 ? '4G' : '' }));
   const PLAY = '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M5 3.5v9l7-4.5z"/></svg>';
   const PEN = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10.5 2.5l3 3-8 8H2.5v-3z"/></svg>';
@@ -782,7 +782,7 @@ input:invalid { border-color: var(--err); }
       + `<button class="btn quiet s r" data-insp="1">${st.insp ? 'Hide inspector' : 'Inspector'}<span class="kbd">Ctrl I</span></button>`;
     const head = s => `<div class="phd">${sessionRow(s, 'h', { right: `<span class="res" title="${s.cpu}% of one core">CPU ${cpuPct(s)} · RAM ${s.ram}</span>` })}</div>`;
     $('#pane-a').innerHTML = head(a) + `<pre class="term">${a.q}</pre>`;
-    $('#pane-b').innerHTML = head(b) + `<div class="progress"><i></i></div><pre class="term"><span class="g">● Read(crates/daemon/src/registry.rs)</span>\n  ⎿  Read 412 lines\n\n● Счётчики CPU берутся из cgroup <span class="c">cpu.stat</span>, добавлю\n  накопление по запускам в stats.json.\n\n<span class="g">● Update(crates/core/src/stats.rs)</span>\n  ⎿  Updated with 58 additions and 3 removals\n\n<span class="o">✻ Brewing… (1m 12s · ↓ 2.1k tokens)</span></pre>`;
+    $('#pane-b').innerHTML = head(b) + `<div class="progress"><i></i></div><pre class="term"><span class="g">● Read(crates/daemon/src/registry.rs)</span>\n  ⎿  Read 412 lines\n\n● CPU counters are read from cgroup <span class="c">cpu.stat</span>; adding\n  per-run accumulation in stats.json.\n\n<span class="g">● Update(crates/core/src/stats.rs)</span>\n  ⎿  Updated with 58 additions and 3 removals\n\n<span class="o">✻ Brewing… (1m 12s · ↓ 2.1k tokens)</span></pre>`;
   }
 
   function renderToday() {

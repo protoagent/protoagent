@@ -1,184 +1,184 @@
-# Ресерч: фабрика кода и мультиагентные воркфлоу в protoagent (2026-12-13)
+# Research: Code Factory and Multi-Agent Workflows in protoagent (2026-12-13)
 
-Откуда: исследование, как построить «фабрику кода» и собирать воркфлоу из разных агентов внутри `protoagent`,
-что делают аналоги на рынке (2025–2026) и как применить эти находки, чтобы кратно усилить продукт.
+Origin: research into how to build a "code factory" and compose workflows from multiple agents inside `protoagent`,
+what market peers are doing (2025–2026), and how to apply those findings to multiply the product's leverage.
 
-Основание: аудит кода `main` (`4501e34`) по крейтам `core`, `daemon`, `protocol`, `sys`, `ui`;
-сверка с [`../ARCHITECTURE.md`](../ARCHITECTURE.md), [`../ui/SYSTEM.md`](../ui/SYSTEM.md),
+Basis: code audit of `main` (`4501e34`) across crates `core`, `daemon`, `protocol`, `sys`, `ui`;
+cross-checked against [`../ARCHITECTURE.md`](../ARCHITECTURE.md), [`../ui/SYSTEM.md`](../ui/SYSTEM.md),
 [`../FACTORY.md`](../FACTORY.md) v0.3, [`../components/pipeline.md`](../components/pipeline.md),
 [`../components/verification.md`](../components/verification.md), [`../components/orchestration.md`](../components/orchestration.md).
 
-Статус: **исследование и предложения поверх `FACTORY.md` v0.3** (решения в план ещё не перенесены —
-см. открытые вопросы в §7).
+Status: **research and proposals on top of `FACTORY.md` v0.3** (decisions not yet promoted to the plan —
+see open questions in §7).
 
 ---
 
-## 1. Рынок 2025–2026: аналоги и паттерны
+## 1. Market 2025–2026: Peers and Patterns
 
-Рынок мультиагентной разработки разделился на пять архетипов: автономные «тёмные/индустриальные фабрики»,
-оркестраторы поверх issue-трекеров, локальные рои, облачные событийные раннеры и десктоп-воркспейсы.
+The multi-agent development market has split into five archetypes: autonomous "dark/industrial factories",
+orchestrators over issue trackers, local swarms, cloud event-driven runners, and desktop workspaces.
 
-### 1.1. Сравнительная таблица продуктов
+### 1.1. Product Comparison Table
 
-| Продукт / проект | Архетип | Описание воркфлоу | Агенты / модели | Изоляция | Верификация и контроль | Что стоит взять себе |
+| Product / Project | Archetype | Workflow Model | Agents / Models | Isolation | Verification & Control | What to Adopt |
 |---|---|---|---|---|---|---|
-| **StrongDM Software Factory / Attractor** | Dark Factory | **Graphviz DOT-граф** + NLSpecs (Markdown) | Multi-LLM | Облачные песочницы + **Digital Twin Universe (DTU)** | **Holdout-сценарии** вне доступа агента | Скрытые (holdout) проверки + поведенческая валидация |
-| **Factory.ai (Droids & Missions)** | Enterprise Code Factory | **Orchestrator → Milestones → Workers → Validators** | Multi-model routing (`--worker-model`, `--validator-model`) | Свежие изолированные сессии на милстоун | **Validation Contracts** + adversarial-валидаторы + JSON-артефакты | Свежий контекст на фазу + контракт валидации до начала кода |
-| **OpenAI Symphony** | Issue-Tracker Control Plane | `WORKFLOW.md` в репозитории + стейт-машина поверх Linear / GitHub | Codex / расширяемый harness | Изолированный workspace на тикет | Proof-of-work артефакты + PR-гейт | Трекер как control plane + **Proof-of-Work пакет в PR** |
-| **Gas Town + Beads** (Steve Yegge) | Индустриальный рой (Local OSS) | **Formulas** (TOML) → **Molecules** → **Beads** (Git/Dolt) → **Convoys** | Claude Code / CLI-агенты | Git worktree на воркера | **Witness** (watchdog) и **Refinery** (очередь мёржа и ребейзов) | **Refinery** — серийный rebase + перепроверка очереди PR |
-| **Warp Oz (Warp Factories)** | Гибридный оркестратор (Local + Cloud) | Parent/Child + асинхронный **Mailbox** + триггеры | **Harness-agnostic**: Warp, Claude Code, Codex | Локальный терминал + облако | Аудит-трейл, политики, cloud sandboxes | Кросс-машинная оркестрация (у нас — поверх своего SSH Fleet) |
-| **GitHub Agentic Workflows (`gh-aw`)** | Event-driven CI-фабрика | Markdown → компиляция в `.lock.yml` Actions | Copilot, Claude, Codex, Gemini | Firewalled containers, read-only токены | **Safe Outputs**: агент заявляет намерение, пишет доверенный шаг | Разделение «песочница без секретов → доверенный шаг с токеном» |
-| **Devin Playbooks & Dynamic Workflows** | Cloud Agent + Programmable Workflows | **Playbooks** (макросы) + **Dynamic Python Workflows** | Devin | Облачные VM | **Кэширование/replay** завершённых шагов | Кэш проверок по отпечатку состояния + библиотека пресетов |
-| **Cursor Automations / OpenAI Codex App** | IDE / Desktop Command Center | Триггеры (PR, Slack, PagerDuty, cron) + worktree-треды | Cursor / Codex | Cloud sandboxes / Git worktrees | Self-verification, Bugbot, UI-проверки | Триггеры шире issue-трекера (ревью-комментарии, CI, cron) |
-| **Paperclip AI** | Org Control Plane | Оргструктура, роли, **heartbeat-чеклисты** | Multi-agent | Внешние адаптеры | Жёсткие **бюджеты ($)**, approval rails | Дневные/проектные бюджеты `$` и рубильники |
-| **Conductor / Superset (Paradev) / Vibe Kanban** | Multi-Agent Desktop Workspace | Канбан / список воркспейсов «1 задача = 1 worktree = 1 агент» | Claude Code, Codex, OpenCode | Git worktree (Conductor Cloud — microVM) | Встроенный **Diff Viewer**, PR-статус, ручное ревью | Удобный встроенный **Diff Viewer**; но у них нет конвейерного FSM |
-| **LangGraph / Temporal / n8n / Dify** | Общие движки workflow | StateGraph (код) / визуальный канвас (n8n, Dify) | Любые LLM API | Нет нативной работы с worktree/PTY | `interrupt()`, `request_id`, typed reducers | `request_id` на запросах внимания; но drag-and-drop для кода проигрывает Git-файлам |
+| **StrongDM Software Factory / Attractor** | Dark Factory | **Graphviz DOT graph** + NLSpecs (Markdown) | Multi-LLM | Cloud sandboxes + **Digital Twin Universe (DTU)** | **Holdout scenarios** inaccessible to the agent | Hidden (holdout) checks + behavioral validation |
+| **Factory.ai (Droids & Missions)** | Enterprise Code Factory | **Orchestrator → Milestones → Workers → Validators** | Multi-model routing (`--worker-model`, `--validator-model`) | Fresh isolated sessions per milestone | **Validation Contracts** + adversarial validators + JSON artifacts | Fresh context per phase + validation contract before coding |
+| **OpenAI Symphony** | Issue-Tracker Control Plane | `WORKFLOW.md` in repo + state machine over Linear / GitHub | Codex / extensible harness | Isolated workspace per ticket | Proof-of-work artifacts + PR gate | Tracker as control plane + **Proof-of-Work bundle in PR** |
+| **Gas Town + Beads** (Steve Yegge) | Industrial Swarm (Local OSS) | **Formulas** (TOML) → **Molecules** → **Beads** (Git/Dolt) → **Convoys** | Claude Code / CLI agents | Git worktree per worker | **Witness** (watchdog) and **Refinery** (merge & rebase queue) | **Refinery** — serial rebase + re-check PR queue |
+| **Warp Oz (Warp Factories)** | Hybrid Orchestrator (Local + Cloud) | Parent/Child + async **Mailbox** + triggers | **Harness-agnostic**: Warp, Claude Code, Codex | Local terminal + cloud | Audit trail, policies, cloud sandboxes | Cross-machine orchestration (for us — over our SSH Fleet) |
+| **GitHub Agentic Workflows (`gh-aw`)** | Event-Driven CI Factory | Markdown → compiled to `.lock.yml` Actions | Copilot, Claude, Codex, Gemini | Firewalled containers, read-only tokens | **Safe Outputs**: agent declares intent, trusted step writes | Split "secretless sandbox → trusted step with token" |
+| **Devin Playbooks & Dynamic Workflows** | Cloud Agent + Programmable Workflows | **Playbooks** (macros) + **Dynamic Python Workflows** | Devin | Cloud VMs | **Caching/replay** of completed steps | Check caching by state fingerprint + preset library |
+| **Cursor Automations / OpenAI Codex App** | IDE / Desktop Command Center | Triggers (PR, Slack, PagerDuty, cron) + worktree threads | Cursor / Codex | Cloud sandboxes / Git worktrees | Self-verification, Bugbot, UI checks | Triggers beyond issue trackers (review comments, CI, cron) |
+| **Paperclip AI** | Org Control Plane | Org chart, roles, **heartbeat checklists** | Multi-agent | External adapters | Hard **budgets ($)**, approval rails | Daily/project `$` budgets and kill switches |
+| **Conductor / Superset (Paradev) / Vibe Kanban** | Multi-Agent Desktop Workspace | Kanban / workspace list "1 task = 1 worktree = 1 agent" | Claude Code, Codex, OpenCode | Git worktree (Conductor Cloud — microVM) | Built-in **Diff Viewer**, PR status, manual review | Convenient built-in **Diff Viewer**; but they lack a pipeline FSM |
+| **LangGraph / Temporal / n8n / Dify** | General Workflow Engines | StateGraph (code) / visual canvas (n8n, Dify) | Any LLM API | No native worktree/PTY support | `interrupt()`, `request_id`, typed reducers | `request_id` on attention requests; drag-and-drop loses to Git files for code |
 
-### 1.2. Пять подтверждённых выводов рынка
+### 1.2. Five Validated Market Takeaways
 
-1. **Декларативный файл в Git + детерминированный движок + визуальный инспектор** побеждают визуальные drag-and-drop редакторы (TOML, DOT, Markdown ревьюятся в PR и правятся агентами под контролем доверия).
-2. **Creator-Verifier Split + кросс-модельное ревью**: одиночная модель склонна к reward hacking. Надёжнее связка: механический гейт + независимые ревьюеры **другого семейства моделей** (без рассуждений автора) + скрытые holdout-проверки.
-3. **Узкое место фабрики — не генерация кода, а ревью и конфликты слияния.** Лечится серийной очередью мёржа (**Refinery**) и **Proof-of-Work** отчётом в PR.
-4. **Свежие сессии + Filesystem-as-State** (`task.md`, `handoff-*.md`, `contract.json`) побеждают один бесконечный чат с деградацией контекста.
-5. **Автономная фабрика без изоляции секретов и прав невозможна** (паттерн **Safe Outputs**: агенты без токенов, запись в GitHub — только в доверенном шаге).
+1. **A declarative file in Git + deterministic engine + visual inspector** beat visual drag-and-drop editors (TOML, DOT, and Markdown are reviewed in PRs and edited by agents under trust controls).
+2. **Creator-Verifier Split + cross-model review**: a single model is prone to reward hacking. A mechanical gate + independent reviewers from a **different model family** (without the author's reasoning) + hidden holdout checks is far more reliable.
+3. **The factory bottleneck is not code generation, but review and merge conflicts.** Solved by a serial merge queue (**Refinery**) and a **Proof-of-Work** report in the PR.
+4. **Fresh sessions + Filesystem-as-State** (`task.md`, `handoff-*.md`, `contract.json`) beat one endless chat with context degradation.
+5. **An autonomous factory without secret and permission isolation is untenable** (**Safe Outputs** pattern: agents run without tokens; GitHub writes happen only in a trusted step).
 
 ---
 
-## 2. Аудит `protoagent`: скрытые козыри и реальные разрывы
+## 2. `protoagent` Audit: Hidden Strengths and Real Gaps
 
-Аудит `main` (`4501e34`) показал, что в коде уже есть мощные примитивы, которые пока не сшиты с фабрикой:
+The audit of `main` (`4501e34`) showed that the codebase already contains strong primitives that are not yet wired into the factory:
 
-### 2.1. Что уже есть в коде (недоиспользованные активы)
+### 2.1. What Already Exists in Code (Underutilized Assets)
 
-- **Интерактивный `stream-json` рантайм + богатый UI ленты** (`daemon/src/manager/{spawn.rs, reader.rs}`, `core/src/feed.rs`, `ui/src/views/feed.rs::feed_pane`):
+- **Interactive `stream-json` runtime + rich feed UI** (`daemon/src/manager/{spawn.rs, reader.rs}`, `core/src/feed.rs`, `ui/src/views/feed.rs::feed_pane`):
   - `PtyChild::spawn_pipes`, `HeadlessStreamScanner` (`Init`, `TurnStart`, `TurnEnd`, `Ask`, `Cancel`, `Reply`), `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=true`.
-  - Интерактивные карточки разрешений (`AnswerPermission`), управляющие запросы (`interrupt`, `set_model`, `set_permission_mode`, `rewind_files`), inline-диффы (`POS`/`NEG`), `Fork` по UUID.
-  - **Разрыв:** в `core/src/pipeline/next.rs:464-467` шаг с `headless = true` не выставляет `NewAssignment.headless = true` — он запускается через PTY с одноразовым `-p` и не использует ни `spawn_pipes`, ни `feed_pane`, ни `rewind_files`.
-- **Нативный GitHub + Linear в демоне** (`core/src/github/`, `core/src/linear.rs`, `ui/src/components/pr.rs`):
-  - Пакетный GraphQL, `pr_detail`, `mergePullRequest` с `expectedHeadOid`, скачивание лога упавшего CI (`ci_log`), `LINEAR_API_KEY` из `<проект>/.env.proto`, готовые виджеты `pr_row`, `pr_bar`, `issue_row`, `linear_row`, `verdict`.
-  - **Разрыв:** опрос только pull-driven (по ссылкам существующих сессий); нет `list_issues` / `list_prs` по лейблам и проактивного intake-потока.
-- **Парсер стоимости и токенов** (`core/src/activity/{mod.rs, agy.rs}`, `core/src/pipeline/run.rs::step_result`):
-  - Для Claude `cost-state` уже даёт точный `totalCostUSD` и `modelUsage`; для `agy` токены по моделям уже извлекаются, но `cost_usd` захардкожен в `0.0` (нет таблицы цен).
-- **Готовый стоп-кран `Halt`** (`Request::Halt`, `spawn.rs::refuse_if_halted`, `views/fleet/node.rs`).
-- **Workspace `pane_grid` + Файл-браузер + `CodeEditor` (с Vim) + Markdown `Preview|Split|Source`** (`views/{terminal,files,files_editor}.rs`).
-  - **Разрыв:** нет отдельного встроенного **Git/PR Diff Viewer** (главный UX-пробел против Conductor / Superset / Vibe Kanban).
-- **SSH Fleet + `MoveSession` (`git bundle` + deflate-чанки по 2 МБ)** (`core/src/client/moves.rs`).
-- **Повторная проверка доверия worktree перед `run`-шагом** (`trust.rs::snapshot_in`, `daemon/src/pipelines/workers.rs::reverify_run_trust`).
+  - Interactive permission cards (`AnswerPermission`), control requests (`interrupt`, `set_model`, `set_permission_mode`, `rewind_files`), inline diffs (`POS`/`NEG`), `Fork` by UUID.
+  - **Gap:** in `core/src/pipeline/next.rs:464-467`, a step with `headless = true` does not set `NewAssignment.headless = true` — it launches through PTY with one-shot `-p` and uses neither `spawn_pipes`, nor `feed_pane`, nor `rewind_files`.
+- **Native GitHub + Linear in daemon** (`core/src/github/`, `core/src/linear.rs`, `ui/src/components/pr.rs`):
+  - Batched GraphQL, `pr_detail`, `mergePullRequest` with `expectedHeadOid`, failed CI log download (`ci_log`), `LINEAR_API_KEY` from `<project>/.env.proto`, ready-made widgets `pr_row`, `pr_bar`, `issue_row`, `linear_row`, `verdict`.
+  - **Gap:** polling is pull-driven only (from links in existing sessions); no `list_issues` / `list_prs` by labels and no proactive intake stream.
+- **Cost and token parser** (`core/src/activity/{mod.rs, agy.rs}`, `core/src/pipeline/run.rs::step_result`):
+  - For Claude, `cost-state` already provides exact `totalCostUSD` and `modelUsage`; for `agy`, per-model tokens are already extracted, but `cost_usd` is hardcoded to `0.0` (no pricing table).
+- **Ready-made `Halt` kill switch** (`Request::Halt`, `spawn.rs::refuse_if_halted`, `views/fleet/node.rs`).
+- **Workspace `pane_grid` + File browser + `CodeEditor` (with Vim) + Markdown `Preview|Split|Source`** (`views/{terminal,files,files_editor}.rs`).
+  - **Gap:** no dedicated built-in **Git/PR Diff Viewer** (main UX gap versus Conductor / Superset / Vibe Kanban).
+- **SSH Fleet + `MoveSession` (`git bundle` + 2 MB deflate chunks)** (`core/src/client/moves.rs`).
+- **Worktree trust re-verification before a `run` step** (`trust.rs::snapshot_in`, `daemon/src/pipelines/workers.rs::reverify_run_trust`).
 
-### 2.2. Главные разрывы прямо сейчас
+### 2.2. Top Gaps Right Now
 
-1. В самом репозитории `protoagent` до сих пор нет `.protoagent/pipelines/` — автоматизация крутится через ad-hoc роли `Issue Loop` и `PR Merger` в `.protoagent/roles.json` (`/loop 15m` с `--dangerously-skip-permissions`).
-2. Гетерогенность агентов в `core/src/agent.rs` несимметрична: `claude` и `agy` полноценно работают в конвейерах; `codex` не имеет `headless`, `pipeline_add_dir` и автодетекта session id (`DetectKind::None`); `opencode` имеет `user_prompt = false`.
-3. В `crates/sys` нет песочницы ОС (нет Seatbelt / bubblewrap), а в `server.rs` нет `ctl.sock` и разделения ролей клиента (`ERR_DENIED` зарезервирован в `protocol/src/lib.rs:1158`, но не используется).
-4. Метрики `core/src/pipeline/metrics.rs` написаны, но нигде не отображаются в UI/CLI; `needs-me` видит гейты/паузы только уже загруженных проектов.
-
----
-
-## 3. Позиционирование: как это усиливает продукт
-
-Ниша «менеджер терминальных сессий / worktree для агентов» быстро становится коммодити (Conductor, Superset/Paradev, Vibe Kanban, Codex App). Комбинация активов `protoagent` позволяет занять более сильную и почти свободную позицию:
-
-> **Local-First Heterogeneous Code Factory & Fleet Control Plane** — нативная система на Rust, где разработчик собирает верифицируемые конвейеры из **разных** семейств агентов (`claude` + `codex` + `agy` + `opencode`), гоняет их на **своём железе** (локаль + SSH Fleet), свободно переключается между `Headless Feed` и живым `PTY` и принимает PR с криптографической верификацией (`tree fingerprint`, `requires`, кросс-модельные `verdict`, встроенный `Diff Viewer`).
-
-Почему это устойчивый ров:
-- вендорские клиенты (Codex App, Claude Code) не станут равноправно оркестрировать конкурентов;
-- облачные фабрики (Factory.ai, Warp Oz, Devin) требуют облака и не работают поверх локального SSH Fleet;
-- локальные UI-обёртки (Conductor, Superset, Vibe Kanban) не имеют crash-only конечного автомата, tree-hash верификации и двустороннего `stream-json` control-протокола.
+1. The `protoagent` repo itself still has no `.protoagent/pipelines/` — automation runs via ad-hoc roles `Issue Loop` and `PR Merger` in `.protoagent/roles.json` (`/loop 15m` with `--dangerously-skip-permissions`).
+2. Agent heterogeneity in `core/src/agent.rs` is asymmetric: `claude` and `agy` work fully in pipelines; `codex` lacks `headless`, `pipeline_add_dir`, and session ID auto-detection (`DetectKind::None`); `opencode` has `user_prompt = false`.
+3. `crates/sys` has no OS sandbox (no Seatbelt / bubblewrap), and `server.rs` has no `ctl.sock` or client role separation (`ERR_DENIED` is reserved in `protocol/src/lib.rs:1158`, but unused).
+4. `core/src/pipeline/metrics.rs` metrics are written, but not displayed anywhere in UI/CLI; `needs-me` only sees gates/pauses for already-loaded projects.
 
 ---
 
-## 4. Семь продуктово-архитектурных рычагов применения к `protoagent`
+## 3. Positioning: How This Strengthens the Product
 
-Все предложения ниже спроектированы с соблюдением правил [`ARCHITECTURE.md`](../ARCHITECTURE.md) (без `tokio` в `daemon`/`core`, чистый `next`, замороженный `"v": 1` только через `#[serde(default)]`, `#[cfg(target_os)]` только в `crates/sys`) и [`SYSTEM.md`](../ui/SYSTEM.md) (ноль HTML, без анимаций, оттенок = только состояние).
+The "terminal session / worktree manager for agents" niche is quickly commoditizing (Conductor, Superset/Paradev, Vibe Kanban, Codex App). Combining `protoagent`'s assets secures a stronger, largely unoccupied position:
 
-### 4.1. Сшить конвейеры с `spawn_pipes` + `feed_pane` + Human Takeover
-- Перевести `headless = true` шаги на `NewAssignment.headless = true` (`spawn_pipes`) вместо PTY + `-p`:
-  - мгновенное детектирование `TurnEnd` / `Result` / `cost_usd` / `denials` из `HeadlessStreamScanner`;
-  - возврат `on_fail` через структурированный `headless_user_message` в stdin вместо хрупкого `\r` в PTY;
-  - автозакрытие шага при наличии `handoff-<step>.md` на `TurnEnd` (закрывает G5/A2 для headless-шагов).
-- В `views/run.rs` встроить `feed_pane` (живая лента с tool-диффами вместо 8-строчного хвоста) и кнопку **«Take over in terminal»**: мягкая остановка pipe-процесса → открытие той же сессии (`agent_session_id`) в обычном PTY через `--resume` во вкладке `pane_grid`.
-- Для Claude (`control_requests = true` + file checkpointing) — опция «Retry clean» с откатом файлов (`rewind_files`).
+> **Local-First Heterogeneous Code Factory & Fleet Control Plane** — a native Rust system where developers compose verifiable pipelines from **different** agent families (`claude` + `codex` + `agy` + `opencode`), run them on **their own hardware** (local + SSH Fleet), switch freely between `Headless Feed` and live `PTY`, and accept PRs with cryptographic verification (`tree fingerprint`, `requires`, cross-model `verdict`, built-in `Diff Viewer`).
 
-### 4.2. Гетерогенность (`AgentCaps` parity) + `parallel_group` + `StepCache`
-- **Выравнивание агентов (`core/src/agent.rs`)**:
-  - `codex`: поддержать `codex exec --json` (`headless = true`), автодетект session id из события `init` потока, парсер в `HeadlessStreamScanner` и `step_result`.
-  - `opencode`: поддержать `user_prompt = true` и `opencode run --format json` (`headless = true`).
-  - `core/src/activity/pricing.rs`: таблица цен по моделям (`~/.protoagent/pricing.toml` override) → единый учёт USD для Claude + Agy + Codex и лимит `max_usd` на прогон.
-- **Прагматичный параллелизм без ломки `"v": 1` (`parallel_group`)**:
-  - Новое опциональное поле `#[serde(default)] parallel_group: Option<String>` у `Step` (`spec.rs`).
-  - Подряд идущие шаги с одной группой (например, `review-codex` и `review-agy` с `verdict = true` и `requires = ["gate"]`) образуют read-only фазу на замороженном `Run.tree` (нулевые конфликты файлов).
-  - `Run.cursor: usize` сохраняется; `next.rs` работает с диапазоном `active_group() -> Range<usize>`, `Engine` меняет `in_flight` с `HashMap<PathBuf, Flight>` на `HashMap<(PathBuf, usize), Flight>`. Замечания всех упавших/отклонённых шагов группы склеиваются в один `feedback`.
-  - В UI (`pipeline_view.rs` + `components/pipeline.rs`): шаги одной группы рендерятся вертикальным стеком в одной колонке графа `136×76` с fork/join дугами в `Wires`.
-- **Кэш проверок (`StepCache`)**:
-  - Если `(step_spec_hash, tree_fingerprint, base_sha)` уже получил `Done` (и `verdict = ok`) в доверенном прогоне, шаг с `cacheable = true` может переиспользовать результат (`cached from run <id>`). Снимает двойную стоимость гейта/ревью между `issue` и `pr-merge` (вопрос `FACTORY.md` §5.3).
+Why this is a durable moat:
+- vendor clients (Codex App, Claude Code) will not orchestrate competitors as first-class equals;
+- cloud factories (Factory.ai, Warp Oz, Devin) require the cloud and do not run over a local SSH Fleet;
+- local UI wrappers (Conductor, Superset, Vibe Kanban) lack a crash-only state machine, tree-hash verification, and a bidirectional `stream-json` control protocol.
 
-### 4.3. Граница безопасности: `crates/sys/src/sandbox.rs` + `ctl.sock` (`Safe Outputs`)
-- `crates/sys/src/sandbox.rs` (весь OS-код внутри `sys`):
-  - `SandboxPolicy` → `bwrap` на Linux, `sandbox-exec` (Seatbelt) на macOS: read-only `/`, rw только на `worktree`, `run_dir` и кэши сборки, скрыты `~/.ssh`, `~/.config/gh`, `~/.protoagent` (кроме своего `ctl.sock` и `run_dir`), allowlist окружения без секретов.
-  - Поле `sandbox: Option<bool>` в профиле и шаге: `true` по умолчанию для `agent` и `run`, явно `sandbox = false` для доверенных `pr.sh`/`merge.sh` (подсвечивается в модалке доверия).
-- `ctl.sock` на сессию (`daemon/src/server.rs`):
+---
+
+## 4. Seven Product-Architectural Levers for `protoagent`
+
+All proposals below are designed to comply with [`ARCHITECTURE.md`](../ARCHITECTURE.md) (no `tokio` in `daemon`/`core`, pure `next`, frozen `"v": 1` via `#[serde(default)]` only, `#[cfg(target_os)]` only in `crates/sys`) and [`SYSTEM.md`](../ui/SYSTEM.md) (zero HTML, no animations, hue = state only).
+
+### 4.1. Wire Pipelines with `spawn_pipes` + `feed_pane` + Human Takeover
+- Move `headless = true` steps to `NewAssignment.headless = true` (`spawn_pipes`) instead of PTY + `-p`:
+  - instant detection of `TurnEnd` / `Result` / `cost_usd` / `denials` from `HeadlessStreamScanner`;
+  - `on_fail` loop-back via structured `headless_user_message` on stdin instead of brittle `\r` in PTY;
+  - auto-closing a step when `handoff-<step>.md` exists on `TurnEnd` (closes G5/A2 for headless steps).
+- Embed `feed_pane` in `views/run.rs` (live feed with tool diffs instead of an 8-line tail) plus a **"Take over in terminal"** button: graceful stop of the pipe process → opening the same session (`agent_session_id`) in a normal PTY via `--resume` in a `pane_grid` tab.
+- For Claude (`control_requests = true` + file checkpointing) — a "Retry clean" option that reverts files (`rewind_files`).
+
+### 4.2. Heterogeneity (`AgentCaps` parity) + `parallel_group` + `StepCache`
+- **Agent parity (`core/src/agent.rs`)**:
+  - `codex`: support `codex exec --json` (`headless = true`), session ID auto-detection from the stream's `init` event, parser in `HeadlessStreamScanner` and `step_result`.
+  - `opencode`: support `user_prompt = true` and `opencode run --format json` (`headless = true`).
+  - `core/src/activity/pricing.rs`: per-model pricing table (`~/.protoagent/pricing.toml` override) → unified USD accounting for Claude + Agy + Codex and a `max_usd` cap per run.
+- **Pragmatic parallelism without breaking `"v": 1` (`parallel_group`)**:
+  - New optional field `#[serde(default)] parallel_group: Option<String>` on `Step` (`spec.rs`).
+  - Consecutive steps sharing a group (e.g., `review-codex` and `review-agy` with `verdict = true` and `requires = ["gate"]`) form a read-only phase on a frozen `Run.tree` (zero file conflicts).
+  - `Run.cursor: usize` is preserved; `next.rs` operates on `active_group() -> Range<usize>`, and `Engine` changes `in_flight` from `HashMap<PathBuf, Flight>` to `HashMap<(PathBuf, usize), Flight>`. Findings from all failed/rejected steps in the group are concatenated into a single `feedback`.
+  - In UI (`pipeline_view.rs` + `components/pipeline.rs`): steps in the same group render as a vertical stack in one `136×76` graph column with fork/join arcs in `Wires`.
+- **Check cache (`StepCache`)**:
+  - If `(step_spec_hash, tree_fingerprint, base_sha)` already received `Done` (and `verdict = ok`) in a trusted run, a step with `cacheable = true` can reuse the result (`cached from run <id>`). Eliminates paying twice for gate/review across `issue` and `pr-merge` (`FACTORY.md` §5.3 question).
+
+### 4.3. Security Boundary: `crates/sys/src/sandbox.rs` + `ctl.sock` (`Safe Outputs`)
+- `crates/sys/src/sandbox.rs` (all OS-specific code inside `sys`):
+  - `SandboxPolicy` → `bwrap` on Linux, `sandbox-exec` (Seatbelt) on macOS: read-only `/`, rw only on `worktree`, `run_dir`, and build caches, hidden `~/.ssh`, `~/.config/gh`, `~/.protoagent` (except its own `ctl.sock` and `run_dir`), secret-free environment allowlist.
+  - `sandbox: Option<bool>` field on profile and step: `true` by default for `agent` and `run`, explicitly `sandbox = false` for trusted `pr.sh`/`merge.sh` (highlighted in the trust modal).
+- `ctl.sock` per session (`daemon/src/server.rs`):
   - `serve(..., role: ClientRole::{Human, Step { .. }, Supervisor { .. }})`.
-  - `Step` имеет право только на `Handoff` (с `verdict`/`blocked`), `RunLink`, `Notify` своего шага; `Approve`/`Skip`/`Trust`/`GithubMerge` → `ERR_DENIED`.
-- Полный снимок доверия (`A4`): включить в `trust.rs::Trusted` роли и профили `agents.d` + показ diff против доверенной копии в модалке UI.
+  - `Step` is only allowed `Handoff` (with `verdict`/`blocked`), `RunLink`, and `Notify` for its own step; `Approve`/`Skip`/`Trust`/`GithubMerge` → `ERR_DENIED`.
+- Full trust snapshot (`A4`): include roles and `agents.d` profiles in `trust.rs::Trusted`, plus show diff against the trusted copy in the UI modal.
 
-### 4.4. Встроенный Run/PR Diff Viewer + Proof-of-Work PR
-- Запрос `Request::GitDiff { workdir, base, head }` в демоне (работает и по SSH Fleet).
-- Вкладка `Diff` в `pane_grid` (и на шаге `Gate` в `views/run.rs`): сплит как в `views/files_editor.rs` (дерево файлов с `+N −N` + unified diff на базе `feed::diff_lines` и токенов `POS`/`NEG`), панель вердиктов ревьюеров и кнопки `Approve` / `Request Changes` (с возвратом по `on_fail`) / `Merge`.
-- Генератор Proof-of-Work (`protoagent run report <id> --markdown`): таблица шагов и моделей, вердикты, отпечаток дерева, стоимость `$`, длительность, ссылки на скриншоты (`ui-shots.sh`) — вставляется в тело PR шагом `pr.sh`.
+### 4.4. Built-in Run/PR Diff Viewer + Proof-of-Work PR
+- `Request::GitDiff { workdir, base, head }` in daemon (works over SSH Fleet too).
+- `Diff` tab in `pane_grid` (and on `Gate` steps in `views/run.rs`): split layout like `views/files_editor.rs` (file tree with `+N −N` + unified diff based on `feed::diff_lines` and `POS`/`NEG` tokens), reviewer verdict panel, and `Approve` / `Request Changes` (looping back via `on_fail`) / `Merge` buttons.
+- Proof-of-Work generator (`protoagent run report <id> --markdown`): table of steps and models, verdicts, tree fingerprint, `$` cost, duration, screenshot links (`ui-shots.sh`) — inserted into the PR body by the `pr.sh` step.
 
-### 4.5. Событийный Intake (`triggers.toml`) + «Refinery» (серийная очередь мёржа)
-- Расширить `core/src/github/` и `core/src/linear.rs` запросами очереди (`list_issues`, `list_prs`, `pr_review_comments`).
-- Декларативный `.protoagent/triggers.toml` (под доверием `trust.rs`) + поток `trigger-loop` (`std::thread`) в демоне:
-  - триггеры: `github.issues`, `linear.issues`, `github.prs`, `github.pr_changes_requested`, `cron`;
-  - глобальные лимиты: `max_concurrent_runs`, `daily_max_usd`, `max_consecutive_failures` (circuit breaker); уважает `Halt` и `.protoagent/PAUSE`;
-  - режим `serial = true` (**Refinery**) для `pr-merge`: обрабатывает PR строго по одному — `rebase origin/main` → `gate` → `policy` → `review` (или `StepCache`) → `--match-head-commit` merge, устраняя конфликты параллельных PR.
+### 4.5. Event-Driven Intake (`triggers.toml`) + "Refinery" (Serial Merge Queue)
+- Extend `core/src/github/` and `core/src/linear.rs` with queue queries (`list_issues`, `list_prs`, `pr_review_comments`).
+- Declarative `.protoagent/triggers.toml` (under `trust.rs` trust) + `trigger-loop` thread (`std::thread`) in daemon:
+  - triggers: `github.issues`, `linear.issues`, `github.prs`, `github.pr_changes_requested`, `cron`;
+  - global limits: `max_concurrent_runs`, `daily_max_usd`, `max_consecutive_failures` (circuit breaker); respects `Halt` and `.protoagent/PAUSE`;
+  - `serial = true` mode (**Refinery**) for `pr-merge`: processes PRs strictly one by one — `rebase origin/main` → `gate` → `policy` → `review` (or `StepCache`) → `--match-head-commit` merge, eliminating parallel PR conflicts.
 
-### 4.6. Распределённые конвейеры по SSH Fleet (`node = "..."`)
-- Опциональное поле `#[serde(default)] node: Option<String>` на шаге (`spec.rs`).
-- Исполнитель (`workers.rs`) перебрасывает состояние worktree на целевую ноду через `git bundle` по существующему SSH-туннелю `~/.protoagent/nodes/<node>.sock` (переиспользование механики `moves.rs`), выполняет шаг (`cargo test` на Linux-сервере, `ui-shots` на Mac) и возвращает результат.
+### 4.6. Distributed Pipelines Over SSH Fleet (`node = "..."`)
+- Optional field `#[serde(default)] node: Option<String>` on a step (`spec.rs`).
+- Executor (`workers.rs`) ships worktree state to the target node via `git bundle` over the existing SSH tunnel `~/.protoagent/nodes/<node>.sock` (reusing `moves.rs` mechanics), executes the step (`cargo test` on Linux server, `ui-shots` on Mac), and returns the result.
 
-### 4.7. «Первые 5 минут» (Init Factory) + Fleet Attention Inbox + Метрики
-- **Мастер «Init Factory»** (`protoagent pipelines init` + кнопка в пустой вкладке `Pipelines`): автодетект стека (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`) и установленных CLI-агентов → генерация готовых пресетов (`Solo Safe PR`, `Cross-Model Review`, `Autonomous Issue Factory`) + `steps/gate.sh` в один клик.
-- **Глобальная очередь внимания (`NeedItem` с `request_id`, `orchestration.md` `O4`)** в демоне по всему флоту + отчёт «Пока меня не было» (`protoagent report --since 12h`).
-- **Полоса метрик фабрики** в инспекторе `Pipelines` (из `metrics::aggregate` + `pricing` + `P7/V8`): `Merged rate`, `Avg cost / PR`, `Today spend / cap`, `Top failure`, запуск `Retro`.
+### 4.7. "First 5 Minutes" (Init Factory) + Fleet Attention Inbox + Metrics
+- **"Init Factory" wizard** (`protoagent pipelines init` + button in empty `Pipelines` tab): auto-detect stack (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`) and installed CLI agents → generate ready presets (`Solo Safe PR`, `Cross-Model Review`, `Autonomous Issue Factory`) + `steps/gate.sh` in one click.
+- **Global attention queue (`NeedItem` with `request_id`, `orchestration.md` `O4`)** in daemon across the entire fleet + "While I was away" report (`protoagent report --since 12h`).
+- **Factory metrics bar** in `Pipelines` inspector (from `metrics::aggregate` + `pricing` + `P7/V8`): `Merged rate`, `Avg cost / PR`, `Today spend / cap`, `Top failure`, launch `Retro`.
 
 ---
 
-## 5. Матрица приоритетов и план внедрения
+## 5. Priority Matrix and Rollout Plan
 
-| Приоритет | Блок | Продуктовый эффект | Сложность |
+| Priority | Block | Product Impact | Complexity |
 |---|---|---|---|
-| **P0** | `A1–A3` (`env`, надёжный handoff, cleanup) + `V1–V3` (`tree` + `requires`) | Надёжное ядро без зависаний, утечек процессов и устаревших проверок | Низкая–средняя |
-| **P0** | `A5` (`ctl.sock` + `sys/src/sandbox.rs`) + `A4` (полное доверие) | Настоящая изоляция секретов и прав («Safe Outputs») | Средняя |
-| **P0** | `V4` (`verdict`) + dogfood `.protoagent/pipelines/{issue,pr-merge}.toml` | Живая фабрика на самом `protoagent`, вывод ad-hoc `/loop` | Низкая |
-| **P1** | Сшивка headless-шагов с `spawn_pipes` + `feed_pane` + Human Takeover | Главный UX-скачок (90% кода уже написано!) | Средняя |
-| **P1** | `AgentCaps` parity (`codex`, `opencode`, `pricing.rs`) + `parallel_group` | Киллер-фича: кросс-модельные конвейеры и параллельный review council | Средняя |
-| **P1** | Встроенный Run/PR Diff Viewer + Proof-of-Work PR | Закрывает главный UX-пробел; ревью PR за 30 секунд | Средняя |
-| **P1** | Пресеты «Init Factory» + метрики в UI + `NeedItem` по флоту (`O4`) | Порог входа 2 минуты + управляемый Mission Control | Низкая–средняя |
-| **P2** | `triggers.toml` (GitHub + Linear) + `Refinery` + `StepCache` | Автономная фабрика 24/7 без merge-конфликтов | Средняя |
-| **P2–P3** | Fleet-шаги (`node = "..."`) + Holdout-тесты (`B8`) + `Retro`-петля | Уникальный ров: распределённая самонастраивающаяся фабрика | Средняя–высокая |
+| **P0** | `A1–A3` (`env`, reliable handoff, cleanup) + `V1–V3` (`tree` + `requires`) | Reliable core without hangs, leaked processes, or stale checks | Low–medium |
+| **P0** | `A5` (`ctl.sock` + `sys/src/sandbox.rs`) + `A4` (full trust) | Real secret and permission isolation ("Safe Outputs") | Medium |
+| **P0** | `V4` (`verdict`) + dogfood `.protoagent/pipelines/{issue,pr-merge}.toml` | Live factory on `protoagent` itself, retiring ad-hoc `/loop` | Low |
+| **P1** | Wiring headless steps with `spawn_pipes` + `feed_pane` + Human Takeover | Biggest UX leap (90% of code already written!) | Medium |
+| **P1** | `AgentCaps` parity (`codex`, `opencode`, `pricing.rs`) + `parallel_group` | Killer feature: cross-model pipelines and parallel review council | Medium |
+| **P1** | Built-in Run/PR Diff Viewer + Proof-of-Work PR | Closes top UX gap; review a PR in 30 seconds | Medium |
+| **P1** | "Init Factory" presets + UI metrics + fleet-wide `NeedItem` (`O4`) | 2-minute onboarding + controllable Mission Control | Low–medium |
+| **P2** | `triggers.toml` (GitHub + Linear) + `Refinery` + `StepCache` | 24/7 autonomous factory without merge conflicts | Medium |
+| **P2–P3** | Fleet steps (`node = "..."`) + Holdout tests (`B8`) + `Retro` loop | Unique moat: distributed self-tuning factory | Medium–high |
 
-### Рекомендуемый первый вертикальный срез
-1. Закрыть `A1–A3`, `V1–V3` в `core::pipeline` и `daemon::pipelines`.
-2. Подключить `spawn_pipes` + `feed_pane` + «Take over in terminal» для headless-шагов конвейера.
-3. Реализовать `ctl.sock` + `crates/sys/src/sandbox.rs` (`A5`) и `verdict = true` (`V4`).
-4. Завести `.protoagent/pipelines/issue.toml` и `pr-merge.toml` в этом репозитории и прогнать первые 10 реальных тикетов.
-5. По собранным метрикам (`runs --stats`) наращивать `AgentCaps` parity + `parallel_group`, `Diff Viewer`, `triggers.toml` + `Refinery`.
-
----
-
-## 6. Антицели (чего не делаем)
-
-1. **Без визуального drag-and-drop конструктора графов** — TOML + пресеты + `Edit TOML` + статический `pipeline_graph`.
-2. **Без переписывания `run.json` в произвольный DAG (`v: 2`)** — пока хватает `parallel_group` + дочерних прогонов (`Run.parent`) + серийного `Refinery`.
-3. **Без контейнерного раннера в ядре** — песочница ОС в `crates/sys/src/sandbox.rs`; Docker остаётся выбором конкретного `steps/gate.sh`.
-4. **Без ACP прямо сейчас** — дешевле и надёжнее расширить уже готовый `stream-json` на `codex` / `opencode`.
+### Recommended First Vertical Slice
+1. Close `A1–A3`, `V1–V3` in `core::pipeline` and `daemon::pipelines`.
+2. Wire `spawn_pipes` + `feed_pane` + "Take over in terminal" for headless pipeline steps.
+3. Implement `ctl.sock` + `crates/sys/src/sandbox.rs` (`A5`) and `verdict = true` (`V4`).
+4. Add `.protoagent/pipelines/issue.toml` and `pr-merge.toml` to this repository and run the first 10 real tickets.
+5. Using collected metrics (`runs --stats`), layer on `AgentCaps` parity + `parallel_group`, `Diff Viewer`, and `triggers.toml` + `Refinery`.
 
 ---
 
-## 7. Открытые решения (точка возврата)
+## 6. Non-Goals (What We Won't Build)
 
-Когда вернёмся к этой теме, нужно утвердить три решения (дальше — перенос в `FACTORY.md` v0.4 и нарезка issues):
-1. **Порядок P1 после P0:** что ставим первым — сшивку `spawn_pipes`/`feed_pane` + Takeover, кросс-модельность (`codex` + `parallel_group`) или встроенный `Diff Viewer`?
-2. **Формат `triggers.toml`:** хранить правила триггеров отдельным файлом `.protoagent/triggers.toml` или секцией `[trigger]` прямо внутри `.protoagent/pipelines/<name>.toml`?
-3. **Песочница на Linux/macOS (`O0`):** проверяем `bwrap` (требует установленный пакет или fallback-предупреждение) и доступ к Keychain на macOS для логина Claude vs токена `gh`.
+1. **No visual drag-and-drop graph builder** — TOML + presets + `Edit TOML` + static `pipeline_graph`.
+2. **No rewriting `run.json` into an arbitrary DAG (`v: 2`)** — `parallel_group` + child runs (`Run.parent`) + serial `Refinery` are enough for now.
+3. **No container runner in core** — OS sandbox in `crates/sys/src/sandbox.rs`; Docker remains a choice for a specific `steps/gate.sh`.
+4. **No ACP right now** — cheaper and more reliable to extend the existing `stream-json` support to `codex` / `opencode`.
+
+---
+
+## 7. Open Decisions (Revisit Point)
+
+When returning to this topic, three decisions need approval (then promote to `FACTORY.md` v0.4 and cut issues):
+1. **P1 order after P0:** what comes first — wiring `spawn_pipes`/`feed_pane` + Takeover, cross-model support (`codex` + `parallel_group`), or the built-in `Diff Viewer`?
+2. **`triggers.toml` format:** keep trigger rules in a separate `.protoagent/triggers.toml` file or as a `[trigger]` section directly inside `.protoagent/pipelines/<name>.toml`?
+3. **Linux/macOS sandbox (`O0`):** whether to require `bwrap` (package requirement vs fallback warning) and how to handle macOS Keychain access for Claude login vs `gh` token.

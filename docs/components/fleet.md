@@ -1,247 +1,246 @@
-# Компонент: `fleet` — сервер, ноды, подписки
+# Component: `fleet` — server, nodes, subscriptions
 
 Milestone: M6
-Зависимости: системный OpenSSH на клиенте, core/protocol/daemon. Новых крейтов нет.
+Dependencies: system OpenSSH on client, core/protocol/daemon. No new crates.
 
-**Решение 2026-10-31: транспорт — SSH-туннель к unix-сокету демона** (см. «План M6»).
-Разделы «Топология», «Pairing» и TLS ниже — исходный замысел; он отложен в backlog для нод без
-SSH-доступа.
+**Decision 2026-10-31: transport is an SSH tunnel to the daemon's unix socket** (see "M6 Plan").
+The "Topology", "Pairing", and TLS sections below reflect the original design; it is deferred to the backlog for nodes without SSH access.
 
-## Назначение
+## Purpose
 
-Превращает локальное приложение в распределённую систему: нода (машина с
-демоном) подключается к фолту, агенты запускаются на её ресурсах, UI агрегирует
-всех. Безопасность — первична: это контролируемая RCE-инфраструктура.
+Turns the local application into a distributed system: a node (a machine running
+the daemon) connects to the fleet, agents run on its resources, and the UI aggregates
+everything. Security comes first: this is a controlled RCE infrastructure.
 
-## Топология
-
-```
-UI (ноутбук) ──TLS──► нода home-server (protoagentd, TCP :7601)
-      └────────TLS───► нода gpu-box
-Ноды НЕ соединяются между собой (v1); агрегация — на стороне UI.
-```
-
-- Демон слушает `127.0.0.1` по умолчанию; `--listen [host]:port` — явно.
-- Рекомендация пользователям: tailnet/WireGuard (нет публичного экспоза).
-- За NAT (без VPN): reverse-connect ноды к UI-хабу — backlog.
-
-## Pairing (безопасный онбординг)
+## Topology
 
 ```
-нодa: protoagent pair
-  → генерирует одноразовый токен (TTL 5 мин) + self-signed CA/server cert
-  → печатает: host, порт, токен, SHA-256 fingerprint
-UI: «Добавить ноду» → host:port + токен
-  → TLS handshake (pin fingerprint) → расход токена → выдача client-cert (mTLS)
+UI (laptop) ──TLS──► node home-server (protoagentd, TCP :7601)
+      └───────TLS──► node gpu-box
+Nodes do NOT connect to each other (v1); aggregation happens on the UI side.
+```
+
+- The daemon listens on `127.0.0.1` by default; `--listen [host]:port` overrides it explicitly.
+- User recommendation: tailnet/WireGuard (no public exposure).
+- Behind NAT (no VPN): reverse-connect from node to UI hub — backlog.
+
+## Pairing (secure onboarding)
+
+```
+node: protoagent pair
+  → generates one-time token (TTL 5 min) + self-signed CA/server cert
+  → prints: host, port, token, SHA-256 fingerprint
+UI: "Add node" → host:port + token
+  → TLS handshake (pin fingerprint) → consume token → issue client-cert (mTLS)
   → nodes.json: {node_id, host, cert, acl}
 ```
 
-- Повторный токен невалиден; unpair отзывает сертификат (CRL-список в nodes.json).
-- ACL ноды: whitelist профилей и корневых папок, разрешённых удалённо.
+- Reusing a token is invalid; unpair revokes the certificate (CRL list in `nodes.json`).
+- Node ACL: whitelist of profiles and root directories allowed remotely.
 
-## Протокол поверх (см. components/protocol, 4.7)
+## Wire Protocol (see components/protocol, 4.7)
 
-- Один мультиплексированный коннект на ноду; подписки:
-  `Subscribe{topics:[sessions,stats,artifacts,status]}` → TopicEvent-поток.
-- Output-стриминг: cursor-attach + zstd + батчинг (≤16КБ/≤30мс), heartbeat 5с,
-  реконнект с cursor → ноль потерь и без re-tail.
-- Роутинг в UI: события тегированы `node_id` — состояние фолта =
-  Map<node_id, NodeState>.
+- One multiplexed connection per node; subscriptions:
+  `Subscribe{topics:[sessions,stats,artifacts,status]}` → TopicEvent stream.
+- Output streaming: cursor-attach + zstd + batching (≤16KB/≤30ms), 5s heartbeat,
+  reconnect with cursor → zero loss and no re-tail.
+- UI routing: events are tagged with `node_id` — fleet state =
+  `Map<node_id, NodeState>`.
 
-## Управление удалённой сессией
+## Remote Session Management
 
-- Все существующие экшены (create/ensure/stop/…) адресуются
-  `{node, …}` — демпон ноды исполняет локально (PTY, cgroups, логи — на ноде).
-- Артефакты — на ноде, стримятся подпиской (не дублируются).
-- Команды UI «открыть в терминале» на удалённой ноде: локальный внешний
-  терминал → `attach --node <id>` (туннель через клиентский коннект UI).
+- All existing actions (create/ensure/stop/…) are addressed to
+  `{node, …}` — the node daemon executes locally (PTY, cgroups, logs stay on the node).
+- Artifacts stay on the node and are streamed via subscription (not duplicated).
+- UI "open in terminal" commands on a remote node: local external
+  terminal → `attach --node <id>` (tunneled through the UI client connection).
 
-## Наблюдаемость ноды
+## Node Observability
 
-stats-подписка (1с): CPU/RAM/диски, RSS демона, по сессиям — cgroup-метрики
-(4.5.6), зомби, gap-счётчики. Дашборд: гейджи на карточке ноды + алерты
-при приближении к бюджетам.
+stats subscription (1s): CPU/RAM/disks, daemon RSS, per-session cgroup metrics
+(4.5.6), zombies, gap counters. Dashboard: gauges on the node card + alerts
+when approaching budgets.
 
-## Тесты
+## Tests
 
-- Pairing: happy-path, повторный токен, TTL, unpair отзыв, неверный fingerprint.
-- Обрыв: kill -9 коннекта mid-stream → реконнект с cursor → байт-в-байт то же
-  состояние (golden-сравнение конкатенации).
-- ACL: запрещённый профиль → Denied; аудит-лог пишет actor/action.
-- WAN-эмуляция (tc netem 100мс/2% loss): стриминг жив, курсор восстанавливает.
+- Pairing: happy-path, reused token, TTL, unpair revocation, wrong fingerprint.
+- Disconnect: `kill -9` of connection mid-stream → reconnect with cursor → byte-for-byte
+  identical state (golden comparison of concatenation).
+- ACL: disallowed profile → Denied; audit log records actor/action.
+- WAN emulation (`tc netem` 100ms/2% loss): streaming stays alive, cursor recovers.
 
-## План M6
+## M6 Plan
 
-Статус: этапы 1–6 сделаны. Выше — исходный замысел; где он расходится с этим разделом, действует
-этот раздел.
-Сценарий: на каждой машине свой демон (и, если нужно, свой UI); UI на этой машине подключается
-к удалённым демонам по SSH и управляет их сессиями так же, как локальными.
+Status: stages 1–6 are done. Above is the original design; wherever it diverges from this section,
+this section takes precedence.
+Scenario: each machine runs its own daemon (and, if needed, its own UI); the UI on this machine connects
+to remote daemons over SSH and manages their sessions just like local ones.
 
-### Что есть и чего нет
+### What exists and what does not
 
-| Тема | Замысел | Код |
+| Topic | Original design | Code |
 |---|---|---|
-| Транспорт | TCP+TLS, `--listen` | SSH-туннель к unix-сокету демона (Р5); сетевого листенера нет |
-| Auth, pairing, ACL, аудит | токен/сертификат | нет и не нужно при SSH: вся защита — права 0700 на дом и `authorized_keys` ноды; `Hello.auth` не читается |
-| Cursor-attach | M6 | есть (`after_off`) |
-| Heartbeat | 5с | у watch свой; канал держит `ServerAliveInterval` ssh |
-| Подписки, Ping, zstd, батчинг | есть | нет; `watch` закрывает топики sessions/status и посессионные метрики |
-| Статистика ноды | CPU/RAM/диски | `machine` + посессионные метрики, гейджи на экране ноды |
-| Чтение заданий, git, GitHub | через протокол | только демон ноды: `projects` / `project` / `assignments`, ветки — `git` ноды, GitHub — её токеном |
-| Выбор ноды | `{node, …}` в экшенах | нода = сокет (`Connection::connect_to`), в `Request` поля нет; CLI `--node` |
-| UI | рельс нод | рельс и экран нод, диалог «добавить ноду», `App.nodes: BTreeMap<NodeId, NodeView>` |
+| Transport | TCP+TLS, `--listen` | SSH tunnel to daemon unix socket (D5); no network listener |
+| Auth, pairing, ACL, audit | token/certificate | none and not needed with SSH: all protection is 0700 permissions on home dir and node `authorized_keys`; `Hello.auth` is ignored |
+| Cursor-attach | M6 | implemented (`after_off`) |
+| Heartbeat | 5s | `watch` has its own; channel kept alive by ssh `ServerAliveInterval` |
+| Subscriptions, Ping, zstd, batching | yes | no; `watch` covers sessions/status topics and per-session metrics |
+| Node stats | CPU/RAM/disks | `machine` + per-session metrics, gauges on the node screen |
+| Reading assignments, git, GitHub | via protocol | node daemon only: `projects` / `project` / `assignments`, branches via node `git`, GitHub via node token |
+| Node selection | `{node, …}` in actions | node = socket (`Connection::connect_to`), no field in `Request`; CLI `--node` |
+| UI | node rail | node rail and node screen, "Add node" dialog, `App.nodes: BTreeMap<NodeId, NodeView>` |
 
-### Противоречия в документах
+### Contradictions in the docs
 
-1. **Слушатель по умолчанию.** fleet.md и PLAN 3.10: демон «слушает 127.0.0.1 по умолчанию».
-   Сейчас TCP нет вовсе, а TCP на localhost доступен всем локальным пользователям, в отличие
-   от сокета в доме 0700. См. Р1.
-2. **`nodes.json` на двух сторонах.** `{…, cert, acl}` и «CRL в nodes.json» описаны в файле
-   клиента, но ACL и отзыв исполняет нода: клиенту, которого отзывают, доверять нельзя. Нужны
-   два файла: `nodes.json` у клиента (кого я знаю) и `clients.json` на ноде (кого я пускаю,
-   ACL). Этап 1 реализует только первый, без `cert` и `acl`. С SSH (Р5) `clients.json` не нужен:
-   кого нода пускает, решает её `authorized_keys`.
-3. **Отзыв:** PLAN — «отзыв пары токенов», fleet.md — сертификат и CRL. С SSH отзыв — удалить
-   ключ клиента из `authorized_keys` ноды.
-4. **«Ноль потерь» и «байт-в-байт»** неверны: при отставании > 512КБ протокол шлёт `Gap` +
-   снапшот (protocol.md). Обещать можно «экран восстанавливается», а не «лог без дыр».
-5. **Мультиплекс против «wire не меняется».** PLAN 4.7 и fleet.md хотят один коннект на ноду,
-   но attach и watch занимают коннект целиком. См. Р4.
-6. **`Cursor = (file_gen, byte_off)`** в protocol.md: фактический cursor — один u64 по всем
-   сегментам, и этого хватает; цель устарела.
-7. **Зависимость `tokio-rustls`:** демон и протокол блокирующие, tokio в них нет. Отпало вместе с
-   TLS (Р5).
-8. **ACL по профилям не ограничивает выполнение.** `ensure.env`, `NewAssignment.args`,
-   `workdir` и `input` дают запуск произвольных команд в разрешённом профиле (`env` — вплоть
-   до `LD_PRELOAD`, `input` — прямой ввод в PTY). Обещание «whitelist профилей» без запрета этих
-   полей ложно. См. Р3.
+1. **Default listener.** `fleet.md` and PLAN 3.10: daemon "listens on 127.0.0.1 by default".
+   Currently there is no TCP at all, and TCP on localhost is accessible to all local users, unlike
+   a socket in a 0700 home directory. See D1.
+2. **`nodes.json` on two sides.** `{…, cert, acl}` and "CRL in nodes.json" are described in the
+   client file, yet ACL and revocation are enforced by the node: a client being revoked cannot be trusted. Two
+   files are needed: `nodes.json` on the client (who I know) and `clients.json` on the node (who I allow,
+   ACL). Stage 1 implements only the first, without `cert` and `acl`. With SSH (D5), `clients.json` is not needed:
+   who the node admits is decided by its `authorized_keys`.
+3. **Revocation:** PLAN says "revoking a token pair", `fleet.md` says certificate and CRL. With SSH, revocation means removing
+   the client key from the node's `authorized_keys`.
+4. **"Zero loss" and "byte-for-byte"** are incorrect: when lagging > 512KB the protocol sends `Gap` +
+   snapshot (`protocol.md`). What can be promised is "the screen recovers", not "a gapless log".
+5. **Multiplexing vs "wire stays unchanged".** PLAN 4.7 and `fleet.md` want one connection per node,
+   but `attach` and `watch` occupy an entire connection. See D4.
+6. **`Cursor = (file_gen, byte_off)`** in `protocol.md`: the actual cursor is a single `u64` across all
+   segments, and that is sufficient; that goal is obsolete.
+7. **`tokio-rustls` dependency:** the daemon and protocol are blocking and do not use tokio. Dropped along with
+   TLS (D5).
+8. **Profile-based ACL does not restrict execution.** `ensure.env`, `NewAssignment.args`,
+   `workdir`, and `input` allow running arbitrary commands in an allowed profile (`env` even allows
+   `LD_PRELOAD`, `input` writes directly to the PTY). Promising a "profile whitelist" without forbidding these
+   fields is false. See D3.
 
 
-### Транспорт: SSH-туннель к unix-сокету
+### Transport: SSH tunnel to unix socket
 
-- **На ноде ничего не слушает сеть.** Демон, как и сейчас, открыт только на unix-сокете в доме 0700.
-- **Клиент держит на каждую ноду один процесс** `ssh -N -L <local.sock>:<remote.sock> <host>` с
-  `BatchMode=yes` (ключ из ssh-agent или `~/.ssh/config`, без запроса пароля),
-  `ExitOnForwardFailure=yes`, `StreamLocalBindUnlink=yes`, `ServerAliveInterval=5`. Heartbeat из
-  замысла даёт SSH. Ключ хоста проверяет сам ssh по `known_hosts`, эти опции мы не трогаем.
-- **Локальный конец** — `~/.protoagent/nodes/<id>.sock`. Для клиента это обычный сокет:
-  `Connection` открывает его по пути, а wire не меняется.
-- **Каждый `Connection` — отдельный канал в той же SSH-сессии**, так что attach и watch по коннекту
-  на поток получают мультиплекс бесплатно.
-- **Обрыв.** Клиент перезапускает ssh с backoff, attach переподключается по cursor (это уже есть).
-- **Сжатие**: `ssh -C`, если замеры на WAN покажут, что нужно; своего zstd нет.
-- **Путь к удалённому сокету.** `-L` не раскрывает `~`. При добавлении ноды клиент выполняет
-  `ssh <host> protoagent node-info`: команда поднимает демон (`connect_or_spawn`) и печатает
-  абсолютный путь сокета и версию протокола. Путь сохраняется в `nodes.json`.
-- **Версии.** `protoagent` должен быть в `PATH` неинтерактивного ssh. При несовпадении протокола
-  `Hello` отказывает, и UI пишет «обновите protoagent на ноде».
+- **Nothing listens on the network on the node.** As before, the daemon is exposed only on a unix socket in a 0700 home directory.
+- **The client keeps one process per node:** `ssh -N -L <local.sock>:<remote.sock> <host>` with
+  `BatchMode=yes` (key from `ssh-agent` or `~/.ssh/config`, no password prompt),
+  `ExitOnForwardFailure=yes`, `StreamLocalBindUnlink=yes`, `ServerAliveInterval=5`. SSH provides the
+  heartbeat from the original design. Host key verification is handled by ssh via `known_hosts`; we do not touch those options.
+- **Local endpoint** is `~/.protoagent/nodes/<id>.sock`. To the client it is an ordinary socket:
+  `Connection` opens it by path, and the wire protocol stays unchanged.
+- **Each `Connection` is a separate channel in the same SSH session**, so `attach` and `watch` get one-connection-per-stream
+  multiplexing for free.
+- **Disconnect.** The client restarts ssh with backoff, and `attach` reconnects by cursor (already implemented).
+- **Compression**: `ssh -C` if WAN benchmarks show it is needed; there is no custom zstd.
+- **Remote socket path.** `-L` does not expand `~`. When adding a node, the client runs
+  `ssh <host> protoagent node-info`: the command starts the daemon (`connect_or_spawn`) and prints the
+  absolute socket path and protocol version. The path is saved in `nodes.json`.
+- **Versions.** `protoagent` must be in `PATH` of non-interactive ssh. On protocol mismatch,
+  `Hello` rejects the connection and the UI shows "update protoagent on node".
 
-### Безопасность
+### Security
 
-- Граница доверия — SSH-доступ к аккаунту на ноде: у того, кто может зайти по SSH, и так есть
-  всё. Демон не отличает канал из туннеля от локального клиента, потому что к сокету
-  подключается sshd от имени того же пользователя. Поэтому `Origin`, ACL и аудит на ноде ничего
-  не добавляют; они уходят в backlog вместе с TLS.
-- Нет своей криптографии, листенера и pairing-токенов, отдельное ревью TLS не нужно.
-- Сокет туннеля лежит в доме 0700. Доступ к нему означает управление нодой, ровно как с
-  локальным сокетом.
-- `nodes.json`: `id`, ssh-хост (подходит alias из `~/.ssh/config`), абсолютный путь удалённого
-  сокета. Ключей и секретов в файле нет. Поля `port` и `fingerprint` из этапа 1 убраны
-  (формат v2).
+- Trust boundary is SSH access to the account on the node: anyone who can SSH in already has
+  everything. The daemon does not distinguish a tunneled channel from a local client, because `sshd`
+  connects to the socket as the same user. Therefore `Origin`, ACL, and auditing on the node add
+  nothing; they move to the backlog together with TLS.
+- No custom cryptography, listener, or pairing tokens; no separate TLS review is needed.
+- The tunnel socket lives in a 0700 home directory. Access to it grants control of the node, just like the
+  local socket.
+- `nodes.json`: `id`, ssh host (an alias from `~/.ssh/config` works), absolute path of the remote
+  socket. No keys or secrets in the file. The `port` and `fingerprint` fields from stage 1 were removed
+  (v2 format).
 
-### Git и GitHub: считает нода, своими ключами
+### Git and GitHub: computed by the node, with its own keys
 
-- Всё, что UI сейчас делает с путём проекта (`repo_of`, `branch_of`, PR и статус ревью,
-  ветки сессий), для удалённого проекта выполняет демон ноды и отдаёт через протокол.
-- Доступ к GitHub — только ключи самой ноды: цепочка `github::token_from` на ноде
-  (`GITHUB_TOKEN`, `GH_TOKEN`, `gh auth token`, git credentials). Агенты делают push её SSH-ключами.
-  Токен клиента по сети не ходит и на ноду не попадает.
-- Нода без токена отдаёт пустые данные GitHub с причиной «на ноде нет токена GitHub». Фолбэка
-  на токен клиента нет.
-- Локальная нода: тот же запрос к своему демону, в UI один путь кода (этап 3).
-- Сделано (этап 3): ветки сессий приходят в `project` (`ProjectSnapshot.branches`, `git` ноды);
-  `github {urls, heads, focused}` — опрос GitHub нодой: кэш `~/.protoagent/cache/github.json`,
-  интервалы `github::plan` и пауза по rate limit живут в демоне, ответ — `core::github::View`
-  (`viewer`, `problem`, `rate`, `entries`, `remotes`). `problem: {"kind":"no_token"}` — это
-  «No GitHub token on <node>». Действия: `github_pr` (mergeability, упавший job),
-  `github_merge {url, head_oid}` (нода перечитывает PR и мержит, `expectedHeadOid` = то, что
-  подтвердил пользователь), `github_ci_log {url, lines}` (хвост лога). UI спрашивает `github`
-  каждый Tick и сам в GitHub не ходит. Демон без этих запросов (или упавший) — UI показывает последнее известное и состояние «демон
-  недоступен», сам в GitHub не ходит (локальный опросчик убран на этапе 4).
-  «No GitHub token on <node>» показывают инспектор и экран ноды.
+- Everything the UI currently does with a project path (`repo_of`, `branch_of`, PR and review status,
+  session branches) is executed for a remote project by the node daemon and returned over the protocol.
+- GitHub access uses only the node's own keys: the `github::token_from` chain on the node
+  (`GITHUB_TOKEN`, `GH_TOKEN`, `gh auth token`, git credentials). Agents push using its SSH keys.
+  The client's token never travels over the network and never reaches the node.
+- A node without a token returns empty GitHub data with the reason "No GitHub token on node". There is no
+  fallback to the client's token.
+- Local node: the same request to its own daemon, single code path in the UI (stage 3).
+- Done (stage 3): session branches arrive in `project` (`ProjectSnapshot.branches`, node `git`);
+  `github {urls, heads, focused}` — GitHub polling by the node: cache `~/.protoagent/cache/github.json`,
+  `github::plan` intervals and rate-limit pause live in the daemon, response is `core::github::View`
+  (`viewer`, `problem`, `rate`, `entries`, `remotes`). `problem: {"kind":"no_token"}` renders as
+  "No GitHub token on <node>". Actions: `github_pr` (mergeability, failed job),
+  `github_merge {url, head_oid}` (the node re-reads the PR and merges, `expectedHeadOid` = what the
+  user confirmed), `github_ci_log {url, lines}` (log tail). The UI queries `github` on
+  every Tick and never contacts GitHub directly. If the daemon lacks these requests (or crashed), the UI shows the last known data and a "daemon
+  unavailable" state without hitting GitHub itself (the local poller was removed in stage 4).
+  "No GitHub token on <node>" is shown in the inspector and on the node screen.
 
-### Этапы (один этап — один PR)
+### Stages (one stage — one PR)
 
-Размеры — оценка строк без тестов и документов.
+Sizes are estimated lines excluding tests and docs.
 
-| # | Что | Размер | Зависит от |
+| # | What | Size | Depends on |
 |---|---|---|---|
-| 1 | `core::nodes` (`nodes.json`), `ERR_DENIED`, этот план | ~170, сделано | — |
-| 2 | Чтение через протокол: запросы списка заданий, проектов, профилей вместо файлов | ~500, сделано | 1 |
-| 3 | Git и GitHub через протокол: считает нода, её токеном (раздел выше) | ~400, сделано | 2 |
-| 4 | Туннель: `nodes.json` под SSH, `protoagent node add/rm/ls` и `node-info`, процесс ssh на ноду с перезапуском, `Connection` по пути, `--node` в CLI | ~300, сделано | 2 |
-| 5 | UI: рельс нод, `Map<node_id, NodeState>`, диалог «добавить ноду» (ssh-хост и имя: пусто — id из хоста; занятое или неверное имя выключает Add), отказ ноды гасит только её карточку; `protoagent node rename` (#325) | ~800, сделано | 3, 4 |
-| 6 | Статистика машины в протоколе (`machine`, `protoagent node info`) и гейджи на экране ноды | ~250, сделано | 4, параллельно с 5 |
+| 1 | `core::nodes` (`nodes.json`), `ERR_DENIED`, this plan | ~170, done | — |
+| 2 | Reading over protocol: requests for assignments, projects, profiles instead of direct files | ~500, done | 1 |
+| 3 | Git and GitHub over protocol: computed by node with its own token (section above) | ~400, done | 2 |
+| 4 | Tunnel: `nodes.json` for SSH, `protoagent node add/rm/ls` and `node-info`, ssh process per node with restart, `Connection` by path, `--node` in CLI | ~300, done | 2 |
+| 5 | UI: node rail, `Map<node_id, NodeState>`, "add node" dialog (ssh host and name: empty derives id from host; taken or invalid name disables Add), node failure dims only its card; `protoagent node rename` (#325) | ~800, done | 3, 4 |
+| 6 | Machine stats in protocol (`machine`, `protoagent node info`) and gauges on the node screen | ~250, done | 4, parallel with 5 |
 
-Тесты без настоящего SSH: нода — второй демон на другом пути сокета (так её и видит клиент), а
-`ssh` подменяется фейковым бинарём, как `gh` в `token_chain_from_env_and_fake_binaries`.
+Tests without real SSH: the node is a second daemon on another socket path (which is how the client sees it), and
+`ssh` is replaced with a fake binary, like `gh` in `token_chain_from_env_and_fake_binaries`.
 
-Backlog: TLS и pairing для нод без SSH (Р2, Р6 и бывший этап 4), `Origin`/default-deny/ACL/аудит
-(бывший этап 3, нужен вместе с TLS), zstd и батчинг (если `ssh -C` не хватит), reverse-connect
-из-за NAT.
+Backlog: TLS and pairing for nodes without SSH (D2, D6, and former stage 4), `Origin`/default-deny/ACL/audit
+(former stage 3, needed together with TLS), zstd and batching (if `ssh -C` is not enough), reverse-connect
+across NAT.
 
-### Перенос сессии
+### Session Move
 
-Сессия Claude или `agy` (`AgentCaps::movable`) переезжает с ноды на эту машину:
-`protoagent move <name> --from <node>`, в UI —
-«Move to…» в меню `⋯` сессии (есть хотя бы ещё одна нода): диалог выбирает целевую ноду и проект на ней (диалог и прогресс — SPEC 4.10). Демоны друг к другу не ходят, байты везёт клиент
-(`core::client::moves::move_session`, запросы `move_*` в protocol.md).
+A Claude or `agy` (`AgentCaps::movable`) session moves from a node to this machine:
+`protoagent move <name> --from <node>`, or in the UI via
+"Move to…" in the session `⋯` menu (when at least one more node exists): a dialog picks the target node and project on it (dialog and progress — SPEC 4.10). Daemons do not talk to each other; the client ferries the bytes
+(`core::client::moves::move_session`, `move_*` requests in `protocol.md`).
 
-1. `move_plan` на исходной: ветка worktree, `origin`, грязный ли checkout, размер разговора.
-   Проект здесь ищется по тому же `origin` среди recents (`project_for_remote`; GitHub — по
-   owner/repo, иначе по URL), не нашёлся — `--dest`.
-2. `move_export`: сессия останавливается; грязный worktree — `git add -A` и коммит
-   `WIP: moved to <to>` (`--no-verify`, без подписи); ветка — `git bundle` сверх `origin`;
-   для Claude — transcript и папка сабагентов, для `agy` — снимок `conversations/<id>.db` через
-   `VACUUM INTO`, каталог `brain/<id>/` и метаданные строки из `conversation_summaries.db`.
-3. Файлы пакета кусками по 2 МБ, сжатыми deflate (быстрый уровень) и в base64:
-   `move_read_packed` у исходной → `move_write_packed` у целевой; если обе умеют, сжатый кусок
-   идёт дальше как есть. Демон без capability `move_read_packed` — старые `move_read`/`move_write`
-   по 512 КБ. Чтение идёт в отдельном потоке на 4 куска вперёд, так что обмены с обеими нодами
-   перекрываются. Итог копирования (байты, байты по каждому проводу, время) — строка в Activity UI
-   и в выводе CLI; демоны пишут в лог время шагов export (stop, wip commit, bundle, conversation)
-   и import (fetch origin, branch, worktree, conversation, start).
-4. `move_import` на целевой: недостающие коммиты — `git fetch origin` (без запроса пароля),
-   ветка из bundle под тем же именем (git откажет, если она здесь есть с другими коммитами или
-   checked out), новый worktree в `<repo>-wt/<slug>`, разговор распаковывается в хранилище агента
-   (для Claude — папка нового cwd, для `agy` — `conversations/<id>.db`, `brain/<id>/` и upsert в
-   `conversation_summaries.db` с обновлённым `workspace_uris`),
-   задание с новым id (имя, `agent_session_id`, args, role, title сохраняются), старт через resume.
-5. Исходному заданию ставится `moved_to: <имя этой машины>`; оно остаётся остановленным со
-   своим worktree. Start на исходной ноде снимает метку. UI убирает такое задание из списков в
-   History («moved to <имя>»), как закрытое; Open там возобновляет его.
+1. `move_plan` on source: worktree branch, `origin`, whether checkout is dirty, conversation size.
+   The local project is matched by the same `origin` among recents (`project_for_remote`; GitHub by
+   `owner/repo`, otherwise by URL), or `--dest` if not found.
+2. `move_export`: session is stopped; dirty worktree → `git add -A` and commit
+   `WIP: moved to <to>` (`--no-verify`, unsigned); branch → `git bundle` on top of `origin`;
+   for Claude — transcript and subagents folder, for `agy` — snapshot of `conversations/<id>.db` via
+   `VACUUM INTO`, `brain/<id>/` directory, and metadata row from `conversation_summaries.db`.
+3. Package files in 2 MB chunks, deflate-compressed (fast level) and base64-encoded:
+   `move_read_packed` on source → `move_write_packed` on target; if both support it, the compressed chunk
+   is forwarded as-is. A daemon without `move_read_packed` capability falls back to legacy 512 KB `move_read`/`move_write`.
+   Reading runs on a separate thread 4 chunks ahead so transfers with both nodes
+   overlap. Copy summary (bytes, bytes per wire, elapsed time) is logged as a line in UI Activity
+   and in CLI output; daemons log timing for export (stop, wip commit, bundle, conversation)
+   and import (fetch origin, branch, worktree, conversation, start) steps.
+4. `move_import` on target: missing commits via `git fetch origin` (non-interactive, no password prompt),
+   branch created from bundle under the same name (git rejects if it already exists here with different commits or
+   is checked out), new worktree at `<repo>-wt/<slug>`, conversation unpacked into the agent's store
+   (for Claude — directory of the new cwd, for `agy` — `conversations/<id>.db`, `brain/<id>/`, and upsert into
+   `conversation_summaries.db` with updated `workspace_uris`),
+   assignment created with a new id (name, `agent_session_id`, args, role, title preserved), started via resume.
+5. Source assignment gets `moved_to: <this machine's name>`; it stays stopped with
+   its worktree. Start on the source node clears the marker. The UI hides such assignments from lists under
+   History ("moved to <name>"), like closed ones; Open there resumes it.
 
-Ограничения: профили с `AgentCaps::movable` (Claude и `agy`); сессия без worktree
-переносит только разговор, код и незакоммиченные правки остаются на ноде; шаг конвейера не
-переносится; перенос обратно на ноду, где ветка ещё checked out в старом worktree, git отклонит.
-Сбой после шага 2: исходная сессия остановлена, но не помечена, Start её возобновляет.
+Limitations: profiles with `AgentCaps::movable` (Claude and `agy`); a session without a worktree
+moves only the conversation, leaving code and uncommitted edits on the node; pipeline steps do not
+move; moving back to a node where the branch is still checked out in the old worktree is rejected by git.
+Failure after step 2: the source session is stopped but unmarked; Start resumes it.
 
-### Приёмка
+### Acceptance
 
-- Агент работает на удалённой машине; его вывод, артефакты, ветка и PR видны в локальном дашборде.
-- `kill` процесса ssh: туннель поднимается снова, attach продолжает по cursor, экран
-  восстанавливается. Это «экран восстанавливается», а не «лог байт-в-байт», см. противоречие 4.
-- Выключенная нода гасит только свою карточку.
-- Токен GitHub клиента не попадает на ноду.
+- An agent runs on a remote machine; its output, artifacts, branch, and PR appear in the local dashboard.
+- Killing (`kill`) the ssh process: the tunnel comes back up, attach continues by cursor, and the screen
+  recovers. This is "the screen recovers", not "byte-for-byte log" — see contradiction 4.
+- A down node dims only its own card.
+- The client's GitHub token never reaches the node.
 
-### Решения
+### Decisions
 
-| # | Вопрос | Решение |
+| # | Question | Decision |
 |---|---|---|
-| Р1 | Что слушает демон по умолчанию | **Решено:** только unix-сокет; сетевого листенера нет вовсе |
-| Р2 | Модель ключей TLS | Отпало вместе с TLS; если вернётся — взаимный пин самоподписанных |
-| Р3 | Что значит ACL | Следует из Р5: клиент с SSH-доступом — владелец аккаунта, ACL в backlog |
-| Р4 | Мультиплекс или коннект на поток | Следует из Р5: коннект на поток, мультиплексирует SSH |
-| Р5 | Свой TLS или SSH-туннель | **Решено 2026-10-31: SSH-туннель** |
-| Р6 | Кто открывает pairing | Отпало: pairing нет |
-| Р7 | Git и GitHub удалённых проектов | **Решено 2026-10-31:** считает нода и отдаёт через протокол, ключами и токеном самой ноды |
+| D1 | What does the daemon listen on by default | **Decided:** unix socket only; no network listener at all |
+| D2 | TLS key model | Dropped with TLS; if it returns — mutual pinning of self-signed certs |
+| D3 | What ACL means | Follows from D5: an SSH client owns the account; ACL is in the backlog |
+| D4 | Multiplex vs connection per stream | Follows from D5: connection per stream, multiplexed by SSH |
+| D5 | Custom TLS or SSH tunnel | **Decided 2026-10-31: SSH tunnel** |
+| D6 | Who initiates pairing | Dropped: no pairing |
+| D7 | Git and GitHub for remote projects | **Decided 2026-10-31:** computed by the node and returned over protocol using the node's own keys and token |

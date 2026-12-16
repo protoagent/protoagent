@@ -1,27 +1,27 @@
-# Компонент: `protocol` — wire-протокол v2
+# Component: `protocol` — wire protocol v2
 
-Milestone: M1 (фрейминг+handshake+cursor), затем watch, задания, коды ошибок / M6 (TLS, подписки, сжатие)
-Зависимости: serde, serde_json, thiserror, anyhow, crossbeam-channel, libc; zstd (M6)
+Milestone: M1 (framing+handshake+cursor), then watch, assignments, error codes / M6 (TLS, subscriptions, compression)
+Dependencies: serde, serde_json, thiserror, anyhow, crossbeam-channel, libc; zstd (M6)
 
-## Назначение
+## Purpose
 
-Единственный язык общения демон ↔ клиенты (CLI, UI). Требования:
-(1) remote-ready: фрейминг, cursor, auth-поле, подписки; (2) дешёвый на
-горячем пути (output-стриминг — тысячи сообщений/сек на сессию).
-`client.rs` — блокирующий клиент (`Connection`, `AttachStream`, `WatchStream`,
-автостарт демона).
+The sole communication language between daemon ↔ clients (CLI, UI). Requirements:
+(1) remote-ready: framing, cursor, auth field, subscriptions; (2) cheap on the
+hot path (output streaming — thousands of messages/sec per session).
+`client.rs` — blocking client (`Connection`, `AttachStream`, `WatchStream`,
+daemon auto-start).
 
-## Режим работы (единственный)
+## Operating mode (single)
 
-| Транспорт | Фрейминг | Кто использует |
+| Transport | Framing | Used by |
 |---|---|---|
-| unix-сокет (M1) / TCP+TLS (M6) | u32-LE length-prefix + флаги | все клиенты (Rust) |
+| unix socket (M1) / TCP+TLS (M6) | u32-LE length-prefix + flags | all clients (Rust) |
 
-Кодек один; line-delimited v1 не поддерживается.
+Single codec; line-delimited v1 is not supported.
 
-Handshake первым фреймом: клиент шлёт `Hello{proto, client, auth}`, сервер
-отвечает `HelloAck{proto, server}`. `proto != PROTO_VERSION` (2) → ack с
-`server: "incompatible (want 2)"` и закрытие коннекта. `auth` пока игнорируется (M6).
+Handshake as the first frame: client sends `Hello{proto, client, auth}`, server
+replies `HelloAck{proto, server}`. `proto != PROTO_VERSION` (2) → ack with
+`server: "incompatible (want 2)"` and connection closes. `auth` is ignored for now (M6).
 
 `HelloAck.caps` (optional, since #614): which of the requests named in
 `protoagent_protocol::cap` this daemon knows — today `assignments`, `linear`, `hook`,
@@ -33,94 +33,94 @@ fallbacks (e.g. `client/moves.rs`, the UI's `list_dirs`) have no name and keep
 try-then-fallback. Wrapping a new request in `lacks()` requires adding its `cap` constant and its
 name to `cap::ALL` first (pinned by `hello_ack_caps_wire_shape`).
 
-## Фактические сообщения (v2, `crates/protocol/src/lib.rs`)
+## Actual messages (v2, `crates/protocol/src/lib.rs`)
 
-Запрос — JSON-фрейм `{"id": N, "action": "<snake_case>", ...params}`:
+Request — JSON frame `{"id": N, "action": "<snake_case>", ...params}`:
 
 ```
 list | health
 create  {name, profile, workdir, env}
-ensure  {name, profile, workdir, session_id?, env, fork_from?}  // create-or-resume, лог O_APPEND
+ensure  {name, profile, workdir, session_id?, env, fork_from?}  // create-or-resume, O_APPEND log
 stop | delete | artifacts {name}
-read_file {path, offset, len}        // кусок файла ноды до READ_CHUNK (1 МБ), base64 (`FileChunk`)
-write_file {path, data, expected_mtime_ms?} // атомарная запись файла ноды до MAX_WRITE_FILE (2 МБ), base64, возвращает `FileEntry`; при расхождении mtime — `ERR_CONFLICT`
-list_files {path, offset?, limit?}   // записи каталога ноды с метаданными (`FileListing`, лимит `LIST_FILES_LIMIT = 2000`)
-stat_file {path}                     // метаданные одного пути на ноде (`FileEntry`, через `symlink_metadata`)
-create_dir {path}                    // создать папку на ноде
-rename_path {from, to}               // переименовать/перенести (без перезаписи существующего `to`)
-delete_path {path, recursive?}       // удалить файл/симлинк/папку (отказывает на `/` и `$HOME`)
-find_files {root, limit?}            // рекурсивный список файлов проекта (`FindFilesResult`, учитывает `.gitignore`)
-search_files {root, query, case_sensitive?, regex?, include_glob?, limit?} // поиск подстроки/regex по проекту (с glob-фильтром) или внутри одного большого файла (`SearchFilesResult`)
-replace_in_files {root, query, replacement, case_sensitive?, regex?, include_glob?, paths?} // атомарная замена по проекту (`ReplaceFilesResult`)
-git_file_diff {path}                 // изменённые строки файла относительно `HEAD` и unified diff (`GitFileDiffResult`)
-git_repo_status {root}               // статусы working tree (`M`/`A`/`U`/`D`/`R`) репозитория (`GitRepoStatusResult`)
-git_revert_file {path}               // откат отслеживаемого файла к `HEAD` (`git checkout HEAD -- <file>`)
-halt {on}         // on: гасит все сессии и запрещает любой запуск до halt {on: false}; флаг — в health.halted
+read_file {path, offset, len}        // chunk of node file up to READ_CHUNK (1 MB), base64 (`FileChunk`)
+write_file {path, data, expected_mtime_ms?} // atomic write of node file up to MAX_WRITE_FILE (2 MB), base64, returns `FileEntry`; on mtime mismatch — `ERR_CONFLICT`
+list_files {path, offset?, limit?}   // node directory entries with metadata (`FileListing`, limit `LIST_FILES_LIMIT = 2000`)
+stat_file {path}                     // metadata for one path on node (`FileEntry`, via `symlink_metadata`)
+create_dir {path}                    // create directory on node
+rename_path {from, to}               // rename/move (without overwriting existing `to`)
+delete_path {path, recursive?}       // delete file/symlink/directory (refuses `/` and `$HOME`)
+find_files {root, limit?}            // recursive project file list (`FindFilesResult`, respects `.gitignore`)
+search_files {root, query, case_sensitive?, regex?, include_glob?, limit?} // substring/regex search across project (with glob filter) or inside a single large file (`SearchFilesResult`)
+replace_in_files {root, query, replacement, case_sensitive?, regex?, include_glob?, paths?} // atomic replace across project (`ReplaceFilesResult`)
+git_file_diff {path}                 // changed lines of file relative to `HEAD` and unified diff (`GitFileDiffResult`)
+git_repo_status {root}               // repository working tree statuses (`M`/`A`/`U`/`D`/`R`) (`GitRepoStatusResult`)
+git_revert_file {path}               // revert tracked file to `HEAD` (`git checkout HEAD -- <file>`)
+halt {on}         // on: kills all sessions and forbids any launch until halt {on: false}; flag is in health.halted
 restart {name, profile?} | signal {name, sig}
 input {name, data} | resize {name, cols, rows}
 assignment_new    {workdir, spec: NewAssignment, start, fork_from?}
 assignment_open   {workdir, key}
 assignment_update {workdir, key, patch: AssignmentPatch}
 assignment_delete {workdir, key}
-assignment_order  {workdir, ids}    // ручной порядок сессий (`assignments/.order.json`); списки проекта идут в нём, новые сверху
-projects                             // General + недавние проекты с заданиями
-project_forget {workdir}             // убрать проект из recents; папка и данные остаются
-assignments {workdir}                // задания одного проекта как записаны (то, что нужно CLI)
-project {workdir, open?, summarize?} // проект: задания, артефакты, статистика, профили, роли, ветки сессий, резюме; open → в recents; summarize → нода делает резюме затихших сессий
-github {urls?, heads?: [{cwd, branch}], focused?}  // статус PR/issue, считает нода своим токеном
-github_pr {url}                      // mergeability, метод, упавший Actions job — свежо
-github_merge {url, head_oid}         // merge токеном ноды, только при этом head (необратимо)
-github_ci_log {url, lines}           // упавший job и хвост его лога, безопасный для терминала
-machine                              // нагрузка машины ноды: Machine (гейджи на карточке)
+assignment_order  {workdir, ids}    // manual session order (`assignments/.order.json`); project lists follow it, new ones on top
+projects                             // General + recent projects with assignments
+project_forget {workdir}             // remove project from recents; folder and data stay
+assignments {workdir}                // assignments of a single project as stored (what CLI needs)
+project {workdir, open?, summarize?} // project: assignments, artifacts, stats, profiles, roles, session branches, summaries; open → into recents; summarize → node summarizes quiet sessions
+github {urls?, heads?: [{cwd, branch}], focused?}  // PR/issue status, computed by node with its token
+github_pr {url}                      // mergeability, method, failed Actions job — fresh
+github_merge {url, head_oid}         // merge with node token, only at this head (irreversible)
+github_ci_log {url, lines}           // failed job and tail of its log, terminal-safe
+machine                              // node machine load: Machine (gauges on card)
 pipelines {workdir} | runs {workdir} // pipeline.md §6
 run_start {workdir, pipeline, task, trust?, headless?}
 run_action {workdir, run, verb, reason?}  // verb: approve|reject|retry|skip|pause|resume|abort
 run_delete {workdir, run}
 handoff {name, blocked?}             // `protoagent handoff` from a step session
-notify {name, kind, message?}        // хук агента: kind wait|stop|clear (daemon.md, «Ожидание пользователя»)
-screen {name, lines}                 // последние строки экрана сессии: [ScreenLine], сегменты {text, fg?, bold?…}
-activity {workdir, key}              // transcript задания ходами: [core::activity::Turn] | null
-move_plan {workdir, key}             // перенос, шаг 1 на исходной ноде: MovePlan, ничего не меняет
-move_export {workdir, key, to}       // шаг 2: стоп, WIP-коммит грязного worktree, пакет → MovePackage
-move_read {token, name, off}         // ≤ MOVE_CHUNK (512 КБ) байт файла пакета: Vec<u8>, пусто в конце
-move_write {token, name, off, data}  // запись куска файла пакета на целевой ноде
-move_read_packed {token, name, off}  // ≤ MOVE_CHUNK_PACKED (2 МБ) байт файла пакета: deflate + base64 (pack_chunk)
-move_write_packed {token, name, off, data} // move_write с data из pack_chunk (cap `move_read_packed`)
-move_import {workdir, package}       // последний шаг на целевой: распаковка, старт; новое задание
-watch                                // коннект → поток SessionsUpdate
-attach  {name, after_off}            // коннект → поток вывода
+notify {name, kind, message?}        // agent hook: kind wait|stop|clear (daemon.md, "Waiting for user")
+screen {name, lines}                 // last screen lines of session: [ScreenLine], segments {text, fg?, bold?…}
+activity {workdir, key}              // assignment transcript by turns: [core::activity::Turn] | null
+move_plan {workdir, key}             // move, step 1 on source node: MovePlan, changes nothing
+move_export {workdir, key, to}       // step 2: stop, WIP commit of dirty worktree, package → MovePackage
+move_read {token, name, off}         // ≤ MOVE_CHUNK (512 KB) bytes of package file: Vec<u8>, empty at end
+move_write {token, name, off, data}  // write chunk of package file on target node
+move_read_packed {token, name, off}  // ≤ MOVE_CHUNK_PACKED (2 MB) bytes of package file: deflate + base64 (pack_chunk)
+move_write_packed {token, name, off, data} // move_write with data from pack_chunk (cap `move_read_packed`)
+move_import {workdir, package}       // final step on target: unpack, start; new assignment
+watch                                // connect → SessionsUpdate stream
+attach  {name, after_off}            // connect → output stream
 ```
 
-Ответ — `{"id", "ok", "error"?, "code"?, "data"?}`. `data` для create/ensure —
-`SessionInfo` (в т.ч. `agent_session_id`: id, назначенный профилем при
-запуске, напр. `claude --session-id`, и метрики сессии); для `assignment_*` —
-задание в том виде, как его записал демон; для `projects` / `project` —
-`core::project::ProjectSummary` / `ProjectSnapshot` (клиенты не читают файлы проектов сами);
-для `github` — `core::github::View` (`viewer {login, source}`, `problem` — `{"kind":"no_token"}` /
-`bad_token` / `unreachable` + `detail`, `rate`, `entries` по ключу цели, `remotes`), для
-`github_pr` — `PrDetail`, для `github_ci_log` — `CiLog {job, tail}`; для `assignments` —
-`Vec<core::store::Assignment>`; для `pipelines` — pipelines с ошибками разбора, для `runs` —
-`Vec<core::pipeline::Run>`, для `run_start` — `Run` (форматы — pipeline.md); для `machine` — `Machine {cpu_pct, cores, mem_used, mem_total, disk_used, disk_total, disk_path, load1, uptime_s, agents}` (байты; `cpu_pct` 0..100 по всей машине, среднее с прошлого `machine`, на первом — за ~1 с; `disk_path` — PROTOAGENT_HOME ноды; `agents` — запущенные сессии; чего ОС не даёт — 0); ошибка GitHub — текстом в
-`error`. Токен по протоколу не ходит ни в одну сторону. `code` — машиночитаемый вид ошибки,
-клиенты не парсят текст: `ERR_NOT_FOUND = "not_found"` (сессии нет), `ERR_UNTRUSTED =
-"untrusted"` (`run_start` pipeline, чьи команды человек не подтвердил: текст перечисляет команды,
-повтор — с `trust: true`) и `ERR_CONFLICT = "conflict"` (`write_file`, если `mtime_ms` файла на
-диске изменился с момента открытия); на клиенте — `DaemonError` / `is_not_found()` / `is_conflict()`. Неразбираемый
-запрос → ответ с `id: 0`.
+Response — `{"id", "ok", "error"?, "code"?, "data"?}`. `data` for create/ensure is
+`SessionInfo` (including `agent_session_id`: id assigned by the profile at
+launch, e.g. `claude --session-id`, and session metrics); for `assignment_*` —
+the assignment as written by the daemon; for `projects` / `project` —
+`core::project::ProjectSummary` / `ProjectSnapshot` (clients do not read project files themselves);
+for `github` — `core::github::View` (`viewer {login, source}`, `problem` — `{"kind":"no_token"}` /
+`bad_token` / `unreachable` + `detail`, `rate`, `entries` by target key, `remotes`),
+for `github_pr` — `PrDetail`, for `github_ci_log` — `CiLog {job, tail}`; for `assignments` —
+`Vec<core::store::Assignment>`; for `pipelines` — pipelines with parse errors, for `runs` —
+`Vec<core::pipeline::Run>`, for `run_start` — `Run` (formats — pipeline.md); for `machine` — `Machine {cpu_pct, cores, mem_used, mem_total, disk_used, disk_total, disk_path, load1, uptime_s, agents}` (bytes; `cpu_pct` 0..100 across the whole machine, average since last `machine`, on first call — over ~1 s; `disk_path` — node's PROTOAGENT_HOME; `agents` — running sessions; 0 for anything the OS does not provide); GitHub error — as text in
+`error`. Tokens never travel over the protocol in either direction. `code` is a machine-readable error kind
+so clients don't parse text: `ERR_NOT_FOUND = "not_found"` (session missing), `ERR_UNTRUSTED =
+"untrusted"` (`run_start` of a pipeline whose commands a human hasn't confirmed: text lists the commands,
+retry with `trust: true`), and `ERR_CONFLICT = "conflict"` (`write_file`, if `mtime_ms` of the file on
+disk changed since it was opened); on client — `DaemonError` / `is_not_found()` / `is_conflict()`. Unparseable
+request → response with `id: 0`.
 
-Перенос сессии (fleet.md, «Перенос сессии») идёт через клиента: демоны друг к другу не ходят.
-Пакет лежит в `<home>/moves/<token>/`: `repo.bundle` (ветка worktree `--not --remotes=origin`;
-нет файла — всё уже на origin, хватает `head`) и `convo/` (transcript и папка `<sid>/` из папки
-Claude). Файлы идут кусками `move_read` → `move_write`: `Vec<u8>` в JSON — до 4 байт на байт,
-кусок 512 КБ укладывается в `MAX_FRAME` (4 МБ), лимит фрейма не менялся. Имя файла и токен от
-клиента не выходят из папки пакета. Брошенный пакет удаляется через сутки. Старый демон не знает
-`move_*`: клиент пишет «update protoagent on <node>».
+Session move (fleet.md, "Session move") goes through the client: daemons do not talk to each other.
+The package lives in `<home>/moves/<token>/`: `repo.bundle` (worktree branch `--not --remotes=origin`;
+if absent — everything is already on origin, `head` suffices) and `convo/` (transcript and `<sid>/` directory from the
+Claude folder). Files go in chunks `move_read` → `move_write`: `Vec<u8>` in JSON is up to 4 bytes per byte,
+a 512 KB chunk fits within `MAX_FRAME` (4 MB), frame limit unchanged. File name and token from the
+client cannot escape the package folder. An abandoned package is deleted after 24 hours. An old daemon does not know
+`move_*`: the client says "update protoagent on <node>".
 
-### Watch-коннект
+### Watch connection
 
-После `watch` → ack, сразу `SessionsUpdate{sessions}` (полный список, не diff),
-дальше — при каждом изменении реестра (статус, сессия добавлена/удалена, stats
-раз в секунду); одинаковый список не повторяется, кроме heartbeat через 5с после последней записи.
+After `watch` → ack, immediately `SessionsUpdate{sessions}` (full list, not a diff),
+then on every registry change (status, session added/removed, stats
+once per second); identical lists are not repeated, except a heartbeat 5s after the last write.
 
 `SessionsUpdate.projects_gen` (optional, since #146): a counter the daemon bumps on every
 assignment request, discovery write, new artifact (PTY output, or a change in a live
@@ -129,19 +129,19 @@ projects only when it moves, plus a 30 s safety reload while focused. Backward c
 old client ignores the field; a new client of an old daemon sees no field and polls every 2 s.
 The counter restarts with the daemon; the client compares per watch connection.
 
-### Attach-коннект
+### Attach connection
 
-После `attach` коннект становится выделенным:
+After `attach` the connection becomes dedicated:
 
 ```
-сервер → ack {ok}
-       → [Gap{dropped}]            // если cursor протух
-       → binary-фреймы хвоста (≤32КБ)
-       → {"type":"tail_end","offset":N}   // N = длина истории; cursor клиента
-       → [{"type":"status",...}; закрытие, если сессия уже не running]
-       → live: binary-фреймы вывода (накопленное склеивается, ≤~256КБ), {"type":"size","cols","rows"}
+server → ack {ok}
+       → [Gap{dropped}]            // if cursor is stale
+       → binary tail frames (≤32KB)
+       → {"type":"tail_end","offset":N}   // N = history length; client cursor
+       → [{"type":"status",...}; closes if session is no longer running]
+       → live: binary output frames (accumulated data coalesced, ≤~256KB), {"type":"size","cols","rows"}
          … {"type":"status","status","exit_code"}
-клиент → binary-фреймы = ввод в PTY; JSON {"type":"resize","cols","rows"}
+client → binary frames = PTY input; JSON {"type":"resize","cols","rows"}
 ```
 
 - PTY size has one owner, the daemon. Every resize (from any attach stream or `Request::Resize`)
@@ -152,51 +152,51 @@ The counter restarts with the daemon; the client compares per watch connection.
   into it (UI `TermShared::reclaim`, CLI `attach_loop`) or its window gains focus. An old client
   skips the unknown event; against an old daemon no `size` comes and the grid keeps its own size.
 
-- Хвост: `after_off = 0` или cursor протух → snapshot экрана сессии (режимы,
-  история, ячейки, курсор — escape-последовательности); иначе — пропущенные
-  байты лога.
-- Cursor = длина сохранённой истории (все сегменты лога, удалённые ротацией
-  тоже). Протух — если `after_off > total` или отставание > 512КБ →
-  `Gap` + snapshot, клиент сбрасывает экран.
-- Хвост, offset и подписка берутся атомарно (под локом лога) — без дыр и дублей.
-- Медленный подписчик (в очереди > 4МБ) отключается, сокет закрывается; клиент
-  (UI и CLI) переподключается с cursor и добирает пропущенное из лога —
-  продюсер никогда не ждёт.
+- Tail: `after_off = 0` or stale cursor → session screen snapshot (modes,
+  history, cells, cursor — escape sequences); otherwise — missed
+  log bytes.
+- Cursor = length of saved history (including log segments deleted by rotation).
+  Stale — if `after_off > total` or lag > 512KB →
+  `Gap` + snapshot, client resets screen.
+- Tail, offset, and subscription are taken atomically (under the log lock) — no gaps or duplicates.
+- Slow subscriber (queue > 4MB) is disconnected, socket closes; client
+  (UI and CLI) reconnects with cursor and catches up from the log —
+  the producer never waits.
 
-## Транспорт
+## Transport
 
-Только unix-сокет. `Connection::connect_to(path)` открывает любой сокет демона: локальный
-(`connect()` = `connect_to(sock_path())`) или локальный конец SSH-туннеля к ноде
-(`~/.protoagent/nodes/<id>.sock`, `core::client::tunnel`). Wire одинаковый; каждый коннект — свой канал
-SSH. Версия ноды проверяется до туннеля: `protoagent node-info` печатает `proto`.
+Unix socket only. `Connection::connect_to(path)` opens any daemon socket: local
+(`connect()` = `connect_to(sock_path())`) or the local end of an SSH tunnel to a node
+(`~/.protoagent/nodes/<id>.sock`, `core::client::tunnel`). Wire is identical; each connection is its own
+SSH channel. Node version is checked before the tunnel: `protoagent node-info` prints `proto`.
 
-## Запланировано (M6), в коде нет
+## Planned (M6), not in code
 
 ```rust
-// цель, а не факт:
+// target, not fact:
 enum Event { Stats{..}, Artifact{..}, TopicEvent{topic, payload} }
 Request::Subscribe{ topics }, Request::Ping, Cursor = (file_gen, byte_off)
-// коды ошибок сверх not_found/untrusted: already_exists, not_running, budget_exceeded, daemon_busy
-// denied: константа ERR_DENIED есть, демон её пока не шлёт
+// error codes beyond not_found/untrusted: already_exists, not_running, budget_exceeded, daemon_busy
+// denied: constant ERR_DENIED exists, daemon does not send it yet
 ```
 
-- flags bit1: zstd-сжатие payload; батчинг ≤16КБ/≤30мс; heartbeat на attach.
+- flags bit1: zstd payload compression; batching ≤16KB/≤30ms; heartbeat on attach.
 
-## Фрейминг v2
+## Framing v2
 
 ```
 [u32 LE len][u8 flags][payload]
-flags bit0: payload — сырые байты (вывод/ввод PTY), иначе JSON
+flags bit0: payload is raw bytes (PTY output/input), otherwise JSON
 ```
-- Лимит фрейма: 4 МБ (`MAX_FRAME`); превышение — ошибка, коннект рвётся.
-- Фрейм пишется одним `write`. Сырые байты во фреймах, без base64.
+- Frame limit: 4 MB (`MAX_FRAME`); exceeding it is an error, connection drops.
+- A frame is written in a single `write`. Raw bytes in frames, no base64.
 
-## Тесты
+## Tests
 
-- `crates/protocol/tests/protocol_tests.rs`: roundtrip фрейминга, лимит размера,
-  flatten-парсинг запроса, сериализация cursor-параметров, строки статусов,
-  маркеры чужой сессии в env; doctests в `lib.rs`.
-- `crates/daemon/tests/`: `e2e.rs` (attach через настоящий сокет — tail_end{offset},
-  status, реконнект по cursor без повторов), `error_codes.rs` (`not_found`),
-  `watch.rs`, `projects.rs` (чтение `projects` / `project`), `waiting.rs` (`notify`), `screen.rs`,
-`pipeline.rs` и `run_steps.rs` (pipeline-запросы, `untrusted`), `node_tunnel.rs` (тот же wire через туннель), `machine.rs` (`machine`), `github.rs` (ветки и GitHub нодой, фейковые GitHub и git), `github_no_token.rs` (`no_token`), `attach_modes.rs`, `attach_lag.rs`, `inv_slow_client.rs` (Gap + хвост).
+- `crates/protocol/tests/protocol_tests.rs`: framing roundtrip, size limit,
+  flatten request parsing, cursor param serialization, status strings,
+  foreign session markers in env; doctests in `lib.rs`.
+- `crates/daemon/tests/`: `e2e.rs` (attach over real socket — tail_end{offset},
+  status, reconnect by cursor without duplicates), `error_codes.rs` (`not_found`),
+  `watch.rs`, `projects.rs` (reading `projects` / `project`), `waiting.rs` (`notify`), `screen.rs`,
+`pipeline.rs` and `run_steps.rs` (pipeline requests, `untrusted`), `node_tunnel.rs` (same wire over tunnel), `machine.rs` (`machine`), `github.rs` (branches and GitHub by node, fake GitHub and git), `github_no_token.rs` (`no_token`), `attach_modes.rs`, `attach_lag.rs`, `inv_slow_client.rs` (Gap + tail).

@@ -1,337 +1,337 @@
-# План: оркестрация агентов и внимание человека
+# Plan: Agent Orchestration and Human Attention
 
-Версия: 0.1 (2026-11-07) · Статус: план, кода нет
-Связи: [`pipeline.md`](pipeline.md) (движок конвейеров), [`../FACTORY.md`](../FACTORY.md) 0.3 (фабрика,
-дыры G1–G19, этапы A/B, `pr-merge`), [`../ui/SYSTEM.md`](../ui/SYSTEM.md) §5 (needs-me), [`verification.md`](verification.md)
-(отпечаток, `requires`, вердикты — §8).
-Основание: разбор кода `origin/main` 90a4ebd (2026-11-07), исследование аналогов (§2).
-
----
-
-## 1. Цель и рамка
-
-Пять вопросов, на которые отвечает план:
-
-1. **Конвейеры:** как их создавать и править — человек, агент, UI.
-2. **Связь агентов и сессий:** как передаётся контекст, кто кого порождает, где это видно.
-3. **Граф и циклы:** параллельные ветки, слияние, повтор до условия, остановка.
-4. **Управляющие сессии:** агент, который ведёт другие сессии и прогоны, и границы его прав.
-5. **Внимание человека:** что и когда требует меня, как это не теряется и не захлёстывает.
-
-Принцип, сквозной для всех пяти: **решает детерминированный движок и exit code, LLM предлагает**.
-Агент может написать конвейер, запустить прогон, дать оценку — но переход, доверие и необратимое
-делает движок по правилам или человек.
-
-**Не цели v0.1:** DAG в движке (§5.3 — только если данные покажут), визуальный редактор
-конвейеров, вложенные супервизоры, шаги на нодах fleet, opencode в agent-шагах.
+Version: 0.1 (2026-11-07) · Status: plan, no code
+Links: [`pipeline.md`](pipeline.md) (pipeline engine), [`../FACTORY.md`](../FACTORY.md) 0.3 (factory,
+gaps G1–G19, stages A/B, `pr-merge`), [`../ui/SYSTEM.md`](../ui/SYSTEM.md) §5 (needs-me), [`verification.md`](verification.md)
+(fingerprint, `requires`, verdicts — §8).
+Basis: code analysis of `origin/main` 90a4ebd (2026-11-07), survey of prior art (§2).
 
 ---
 
-## 2. Аналоги: что подтверждено
+## 1. Goal and Scope
 
-Проверены (3 голоса из 3, источники — документация вендоров):
+Five questions this plan answers:
 
-| Ось | Claude Code (agent teams, workflows, SDK) | LangGraph | Temporal | Что берём |
+1. **Pipelines:** how they are created and edited — human, agent, UI.
+2. **Agent and session linkage:** how context is passed, who spawns whom, where it is visible.
+3. **Graph and loops:** parallel branches, merging, retry until condition, stopping.
+4. **Controlling sessions:** an agent that drives other sessions and runs, and the boundaries of its permissions.
+5. **Human attention:** what requires my input and when, how it doesn't get lost or overwhelm me.
+
+Cross-cutting principle for all five: **the deterministic engine and exit codes decide; the LLM proposes**.
+An agent can write a pipeline, start a run, or give an assessment — but transitions, trust, and irreversible
+actions are performed by the engine according to rules, or by a human.
+
+**Non-goals for v0.1:** DAG in the engine (§5.3 — only if data warrants it), visual pipeline
+editor, nested supervisors, steps on fleet nodes, opencode in agent steps.
+
+---
+
+## 2. Prior Art: What Is Confirmed
+
+Verified (3 of 3 votes; sources — vendor documentation):
+
+| Axis | Claude Code (agent teams, workflows, SDK) | LangGraph | Temporal | What we adopt |
 |---|---|---|---|---|
-| Описание | JS-скрипт, который **пишет сам агент**, хранится в `.claude/workflows/`, запускается командой; следующий шаг решает скрипт | граф в коде (`StateGraph`) | workflow в коде | агент пишет TOML, человек доверяет, движок исполняет (§3) |
-| Контекст | промпт при старте + задачи + почта; истории лида тиммейт не получает; общий worktree, правки затираются | общий типизированный state, у канала свой reducer | — | явные артефакты шага; ветка = свой worktree (§4) |
-| Граф/цикл | задачи с зависимостями, захват файловым lock; лимиты: 16 параллельно, 1000 агентов на прогон | fan-out списком узлов, `Send` — динамический map-reduce; без reducer параллельная запись — ошибка | retry policy на шаг, завершённое не повторяется | параллель = несколько прогонов, слияние явным шагом; жёсткие лимиты (§5) |
-| Супервизор | лид фиксирован, вложенных команд нет; сообщение агента помечено «не от человека»; разрешения тиммейтов подтверждает человек у лида; **планы тиммейтов одобряются автоматически** (не копируем) | — | — | плоская иерархия, метка происхождения, агент не закрывает человеческий гейт (§6) |
-| Человек | хуки `TaskCompleted`/`TeammateIdle` с exit 2 возвращают причину; посреди workflow ввода нет | `interrupt()` + checkpoint; на resume узел выполняется **заново** | сигнал с `request_id`; ответ с чужим id отбрасывается; durable-таймер ожидания с явным `timeout` | id у каждого запроса внимания, таймаут гейта с явным итогом, к человеку только рискованное (§7) |
+| Definition | JS script **written by the agent itself**, stored in `.claude/workflows/`, launched by command; script decides the next step | graph in code (`StateGraph`) | workflow in code | agent writes TOML, human trusts, engine executes (§3) |
+| Context | prompt at start + tasks + mail; teammate does not receive lead's history; shared worktree, edits overwrite each other | shared typed state, per-channel reducer | — | explicit step artifacts; branch = own worktree (§4) |
+| Graph/loop | tasks with dependencies, claimed via file lock; limits: 16 parallel, 1000 agents per run | fan-out via node list, `Send` for dynamic map-reduce; without a reducer, parallel writes error | per-step retry policy, completed steps do not rerun | parallel = multiple runs, explicit merge step; hard limits (§5) |
+| Supervisor | lead is fixed, no nested teams; agent message tagged "not from human"; teammate permissions approved by human via lead; **teammate plans auto-approved** (we do not copy this) | — | — | flat hierarchy, origin tag, agent cannot close a human gate (§6) |
+| Human | `TaskCompleted`/`TeammateIdle` hooks with exit 2 return a reason; no mid-workflow input | `interrupt()` + checkpoint; on resume the node runs **from scratch** | signal with `request_id`; mismatched id is dropped; durable wait timer with explicit `timeout` | id per attention request, gate timeout with explicit outcome, only risky actions go to human (§7) |
 
-Не подтверждено (данных нет или источник один): Conductor, Claude Squad, Crystal, Vibe Kanban,
+Unconfirmed (no data or single source): Conductor, Claude Squad, Crystal, Vibe Kanban,
 Terragon, Factory, OpenHands, Devin, Copilot coding agent, Cursor background agents, Amp, CrewAI,
-BMAD, Archon. Отказ Sculptor от worktree в пользу контейнеров опровергнут (1-2). Ось «UX очереди
-внимания» у аналогов не покрыта вовсе — это §11 п. 1.
+BMAD, Archon. Sculptor's move away from worktrees in favor of containers was refuted (1-2). The "attention
+queue UX" axis is not covered by prior art at all — see §11 item 1.
 
-Источники: code.claude.com/docs/en/{agent-teams,workflows,agent-sdk/overview};
+Sources: code.claude.com/docs/en/{agent-teams,workflows,agent-sdk/overview};
 docs.langchain.com/oss/python/langgraph/graph-api; docs.temporal.io/ai-cookbook/human-in-the-loop-python;
 temporal.io/blog/temporal-langgraph-plugin-durable-execution.
 
 ---
 
-## 3. Создание и правка конвейеров
+## 3. Creating and Editing Pipelines
 
-**Есть:** TOML `.protoagent/pipelines/<name>.toml`, `spec::parse` с ошибками по шагу, снимок
-конвейера и ролей в прогоне, доверие — побайтная копия TOML и `steps/` (`pipeline/trust.rs`).
-Редактора нет нигде.
+**Existing:** TOML `.protoagent/pipelines/<name>.toml`, `spec::parse` with per-step errors, snapshot
+of the pipeline and roles in the run, trust — byte-for-byte copy of TOML and `steps/` (`pipeline/trust.rs`).
+No editor exists anywhere.
 
-**Решение:** TOML остаётся единственным источником. Три пути правки, один механизм приёма:
+**Decision:** TOML remains the single source of truth. Three editing paths, one acceptance mechanism:
 
-| Кто правит | Как | Приём |
+| Who edits | How | Acceptance |
 |---|---|---|
-| человек | редактор, `$EDITOR` из UI | `RunStart` требует доверия, если файл изменился (есть) |
-| агент | обычная правка файла; роль-шаблон «автор конвейера» с договором формата | то же доверие; агент доверие поставить не может (O3) |
-| UI | без визуального редактора; ошибки `parse`, граф, **diff против доверенной копии** при запросе доверия | кнопка «Доверять» только у человека |
+| human | editor, `$EDITOR` from UI | `RunStart` requires trust if the file changed (exists) |
+| agent | normal file edit; "pipeline author" role template with format contract | same trust; agent cannot grant trust (O3) |
+| UI | no visual editor; `parse` errors, graph view, **diff against trusted copy** on trust prompt | "Trust" button available to human only |
 
-Нужно:
-- `protoagent pipelines check <file>` — `parse` + проверка путей `run`-скриптов, вывод
-  `SpecError`. Агент гоняет его сам до сдачи; это его «гейт» при написании конвейера.
-- Diff в диалоге доверия: человек одобряет изменение, а не файл целиком.
-- A4 (FACTORY): в снимок доверия входят профили `agents.d` и args ролей. Без этого конвейер,
-  написанный агентом, — обход доверия (G11).
+Needed:
+- `protoagent pipelines check <file>` — `parse` + validation of `run` script paths, outputs
+  `SpecError`. The agent runs it itself before handoff; this is its "gate" when authoring a pipeline.
+- Diff in the trust dialog: the human approves the change, not the whole file.
+- A4 (FACTORY): the trust snapshot includes `agents.d` profiles and role args. Without this, an
+  agent-authored pipeline is a trust bypass (G11).
 
-Визуальный редактор не делаем: аналоги, где это подтверждено, описывают workflow кодом, а агент
-пишет TOML быстрее, чем человек тянет стрелки.
-
----
-
-## 4. Связь агентов и сессий
-
-**Есть:** handoff файлом `handoff-<step>.md` + `protoagent handoff` с durable ack; подстановки
-`{task}`, `{handoff}`, `{feedback}`, `{run_dir}` — пути; связь шага с прогоном — только
-`Assignment.run`; `fork_from` у `AssignmentNew`/`Ensure` (форк разговора Claude) — конвейер его
-не использует; окружение сессии — `PROTOAGENT_SESSION`, `PROTOAGENT_HOME`.
-
-**Решения:**
-1. **Контекст передаётся артефактом, не историей.** Handoff-файл остаётся основным каналом
-   (как у Claude Code agent teams: тиммейт не наследует историю лида). Форк разговора —
-   опция шага, а не умолчание: `context = "fork:<step id>"` для случаев «продолжи ту же мысль»
-   (ревью-фикс одного автора). Поле TOML новое и необязательное.
-2. **Родословная сессий.** `Assignment.parent: Option<String>` (`serde(default)`, как `run`):
-   кто породил — прогон, шаг, супервизор или человек. UI рисует дерево в инспекторе;
-   `ls --tree` в CLI. Это основа для §6 (права по происхождению) и для отчётов §7.
-3. **Окружение шага** — A1 (FACTORY): `PROTOAGENT_RUN_DIR/STEP/ATTEMPT/TASK/BRANCH`.
-4. **Изоляция:** параллельные ветки — всегда свой worktree. Общий checkout для двух живых
-   прогонов — предупреждение (A10). Урок agent teams: общий workspace затирает правки.
+We are not building a visual editor: prior art where confirmed defines workflows in code, and an agent
+writes TOML faster than a human drags arrows.
 
 ---
 
-## 5. Граф и циклы
+## 4. Linking Agents and Sessions
 
-**Есть:** линейный автомат (`Run.cursor: usize`), цикл только как возврат `on_fail` →
-`go_back` с feedback; лимиты `max_attempts`, `timeout`, `max_minutes`; `next` чистый и
-идемпотентный, `run.json` пишет один поток.
+**Existing:** file handoff `handoff-<step>.md` + `protoagent handoff` with durable ack; substitutions
+`{task}`, `{handoff}`, `{feedback}`, `{run_dir}` are paths; step-to-run link is only
+`Assignment.run`; `fork_from` on `AssignmentNew`/`Ensure` (Claude conversation fork) — not used by
+pipelines; session env — `PROTOAGENT_SESSION`, `PROTOAGENT_HOME`.
 
-### 5.1. Циклы — уже есть, не хватает остановки
-
-Цикл «делай, пока проверка не пройдёт» = agent-шаг + run-шаг с `on_fail`. Новой конструкции не
-нужно. Не хватает трёх стопов:
-- **по деньгам** — `max_usd` прогона (B5, ждёт учёта стоимости B4);
-- **по отсутствию прогресса** — feedback возврата совпал с предыдущим → пауза, не попытка (B6);
-- **глобальный предохранитель** — лимит живых сессий на демон (как 1000 агентов на прогон в
-  Claude Code workflows), чтобы супервизор (§6) не размножал прогоны без конца.
-
-### 5.2. Параллель — несколько прогонов + шаг слияния
-
-Fan-out без изменения движка: шаг (или супервизор) запускает N прогонов `protoagent run`, каждый
-в своём worktree. Fan-in — run-шаг `protoagent runs wait <id>...`: ждёт конца всех, выходит 0,
-если все `Done`. Слияние результатов — следующий agent-шаг, которому в `{task}` даны handoff и
-ветки детей. Это «reducer» LangGraph, только явный и в виде шага.
-
-Нужно: `RunStart{parent_run}` и `Run.parent` (родословная прогонов), CLI `runs wait`,
-лимит детей на прогон.
-
-Слабое место (red-team): слияние N веток — самая трудная часть, и план её не решает. Дети
-стартуют от HEAD, правят пересекающиеся файлы, шаг слияния получает конфликты. Пока это не
-проверено руками (O8), fan-out — только для задач с непересекающимися файлами; ожидание детей
-в run-шаге требует `timeout` больше дефолтных 30 минут.
-
-### 5.3. DAG в движке — отложено
-
-Цена (по коду): `cursor` → множество активных шагов, переписать `cur()`-ветки `next.rs`,
-`tick`, `render_prompt` для нескольких предков, гейт держит часы ветки, `run.json` → `"v": 2`,
-граф UI не в один ряд. Делаем, только если после 5.2 видно, что прогоны-дети мешают (UI, учёт,
-пауза всей группы). Тогда: `needs = [...]` у шага, слияние — явный шаг, без условий в TOML.
+**Decisions:**
+1. **Context is passed via artifacts, not history.** The handoff file remains the primary channel
+   (as in Claude Code agent teams: a teammate does not inherit the lead's history). Conversation fork is
+   a step option, not the default: `context = "fork:<step id>"` for "continue the same train of thought"
+   cases (single-author review-fix). New optional TOML field.
+2. **Session lineage.** `Assignment.parent: Option<String>` (`serde(default)`, like `run`):
+   who spawned it — a run, a step, a supervisor, or a human. UI renders a tree in the inspector;
+   `ls --tree` in the CLI. This underpins §6 (origin-based permissions) and §7 reports.
+3. **Step environment** — A1 (FACTORY): `PROTOAGENT_RUN_DIR/STEP/ATTEMPT/TASK/BRANCH`.
+4. **Isolation:** parallel branches — always separate worktrees. Shared checkout for two live
+   runs — warning (A10). Lesson from agent teams: a shared workspace overwrites edits.
 
 ---
 
-## 6. Управляющие сессии (супервизор)
+## 5. Graph and Loops
 
-**Есть:** отдельного механизма нет; любая сессия через CLI может `new`, `run`, `runs`,
-`run approve|skip|…`, `handoff`; через протокол — `Input`, `Screen`, `Stop`, `GithubMerge`.
-Демон человека от агента **не отличает** (G10): `Hello.auth` игнорируется, peer credentials не
-читаются. Сырой `Input` не проверяет `idle && !waiting`, а `\r` в `waiting` одобряет диалог прав.
+**Existing:** linear state machine (`Run.cursor: usize`), loop only via `on_fail` →
+`go_back` with feedback; limits `max_attempts`, `timeout`, `max_minutes`; `next` is pure and
+idempotent, `run.json` has a single writer thread.
 
-**Модель:** супервизор — обычная сессия агента с ролью `supervisor`, без особого кода в демоне.
-Ведёт других только через CLI. Иерархия плоская: супервизор не порождает супервизоров.
+### 5.1. Loops — already exist, missing stop conditions
 
-### 6.1. Кто клиент: сокет сессии + песочница (O1, O1b)
+A "work until check passes" loop = agent step + run step with `on_fail`. No new construct is
+needed. Three stop conditions are missing:
+- **cost cap** — `max_usd` per run (B5, waits on cost tracking B4);
+- **no-progress cap** — return feedback matches the previous one → pause instead of another attempt (B6);
+- **global fuse** — limit on live sessions per daemon (like 1000 agents per run in
+  Claude Code workflows), so a supervisor (§6) cannot spawn runs endlessly.
 
-Решение 2026-11-07. Происхождение по pid (peer pid → обход ppid) отклонено: агент под тем же uid
-обходит его через `--node B`, `ssh B protoagent …`, `ssh localhost`, двойной `fork` + `setsid`
-или прямое подключение к `~/.protoagent/nodes/<id>.sock` — на ноде peer сокета `sshd`
-(`client/tunnel.rs`, `ssh -N -L`). Отдельный uid или контейнер для агентов отклонены: ломают
-поток работы (права на worktree, свой логин Claude, привилегии на запуск).
+### 5.2. Parallelism — multiple runs + merge step
 
-**Сокет на сессию (O1).** Демон открывает каждой сессии агента и шага свой сокет
-`<session_dir>/ctl.sock` и передаёт путь в `PROTOAGENT_CTL`. Кто клиент — определяет сокет, к
-которому он подключился, а не pid. Набор запросов на этом сокете задаёт роль сессии:
-- шаг: `Handoff`, `Notify` своего шага;
-- супервизор: плюс `new`, `run`, `runs`, `screen`, `send`, `stop`/`abort` своих детей (§6.2).
+Fan-out without changing the engine: a step (or supervisor) starts N `protoagent run` runs, each
+in its own worktree. Fan-in — a run step `protoagent runs wait <id>...`: waits for all to finish, exits 0
+if all are `Done`. Merging results — a follow-up agent step whose `{task}` receives the children's
+handoffs and branches. This is LangGraph's "reducer", just explicit and modeled as a step.
 
-Главный сокет демона — канал человека: UI, CLI в терминале, профиль `shell`, удалённый UI через
-туннель. Fleet и `shell` работают как сейчас. CLI при заданном `PROTOAGENT_CTL` ходит в него.
+Needed: `RunStart{parent_run}` and `Run.parent` (run lineage), CLI `runs wait`,
+per-run child limit.
 
-**Песочница (O1b).** Сам по себе O1 защищает от ошибки честного агента, но не от агента, которого
-заставили (prompt injection): главный сокет и ssh ему доступны. Поэтому сессии агентов
-запускаются в песочнице ОС — Seatbelt (`sandbox-exec`) на macOS, bubblewrap на Linux:
-- запрещены чтение и `connect` к `~/.protoagent/` (кроме своего `run_dir` и `ctl.sock`),
-  `~/.ssh`, `SSH_AUTH_SOCK`, `~/.config/gh` и ключи облаков;
-- разрешены worktree прогона, `run_dir`, кэши сборки (`~/.cargo`, `~/.npm` и т. п. — список
-  в профиле), исходящий TCP (API модели, реестры пакетов);
-- окружение — allowlist (`PATH`, `HOME`, `LANG`, ключ модели, `PROTOAGENT_CTL`), без
-  `GH_TOKEN` и облачных переменных (G18).
+Weak spot (red-team): merging N branches is the hardest part, and this plan does not solve it. Children
+start from HEAD, edit overlapping files, and the merge step hits conflicts. Until verified manually
+(O8), fan-out is only for tasks touching disjoint files; waiting for children in a run step requires a
+`timeout` higher than the default 30 minutes.
 
-Одним механизмом закрываются: fleet-обход (ключей и сокета туннеля нет), G10 (главного сокета
-нет), G18 (секретов нет). Песочница — свойство профиля: `sandbox = true` у `claude`, `opencode`
-и у run-шагов (гейт гоняет тесты, написанные агентом: это тоже чужой код); `sandbox = false`
-у `shell` и у явно отмеченных доверенных шагов (`pr.sh`, ему нужен токен GitHub).
+### 5.3. DAG in the engine — deferred
 
-### 6.2. Права по происхождению (O2)
+Cost (from code): `cursor` → set of active steps, rewrite `cur()` branches in `next.rs`,
+`tick`, `render_prompt` for multiple predecessors, a gate holds a branch's clock, `run.json` → `"v": 2`,
+UI graph no longer single-row. Do this only if after 5.2 child runs prove painful (UI, accounting,
+pausing the whole group). Then: `needs = [...]` on a step, merge as an explicit step, no conditionals in TOML.
 
-| Действие | Человек | Сессия шага | Супервизор |
+---
+
+## 6. Controlling Sessions (Supervisor)
+
+**Existing:** no dedicated mechanism; any session via CLI can call `new`, `run`, `runs`,
+`run approve|skip|…`, `handoff`; via protocol — `Input`, `Screen`, `Stop`, `GithubMerge`.
+The daemon **does not distinguish** human from agent (G10): `Hello.auth` is ignored, peer credentials
+are not read. Raw `Input` does not check `idle && !waiting`, and `\r` during `waiting` approves a permission dialog.
+
+**Model:** a supervisor is an ordinary agent session with role `supervisor`, with no special daemon code.
+It drives others solely via the CLI. The hierarchy is flat: a supervisor does not spawn supervisors.
+
+### 6.1. Client identity: per-session socket + sandbox (O1, O1b)
+
+Decision 2026-11-07. Pid-based provenance (peer pid → walking ppid) is rejected: an agent under the same uid
+bypasses it via `--node B`, `ssh B protoagent …`, `ssh localhost`, double `fork` + `setsid`,
+or direct connection to `~/.protoagent/nodes/<id>.sock` — on the node the socket peer is `sshd`
+(`client/tunnel.rs`, `ssh -N -L`). A separate uid or container for agents is rejected: it breaks the
+workflow (worktree permissions, user's Claude login, launch privileges).
+
+**Per-session socket (O1).** The daemon opens a dedicated socket `<session_dir>/ctl.sock` for each agent
+and step session and passes its path in `PROTOAGENT_CTL`. Client identity is determined by the socket
+connected to, not pid. The allowed request set on that socket is fixed by the session's role:
+- step: `Handoff`, `Notify` for its own step;
+- supervisor: plus `new`, `run`, `runs`, `screen`, `send`, `stop`/`abort` for its children (§6.2).
+
+The daemon's main socket is the human channel: UI, terminal CLI, `shell` profile, remote UI over
+tunnel. Fleet and `shell` work as before. When `PROTOAGENT_CTL` is set, the CLI connects to it.
+
+**Sandbox (O1b).** O1 alone protects against mistakes by an honest agent, not a compromised one
+(prompt injection): the main socket and ssh are still reachable. Therefore agent sessions run in an
+OS sandbox — Seatbelt (`sandbox-exec`) on macOS, bubblewrap on Linux:
+- read and `connect` denied for `~/.protoagent/` (except own `run_dir` and `ctl.sock`),
+  `~/.ssh`, `SSH_AUTH_SOCK`, `~/.config/gh`, and cloud credentials;
+- allowed: run worktree, `run_dir`, build caches (`~/.cargo`, `~/.npm`, etc. — list
+  in profile), outbound TCP (model API, package registries);
+- environment — allowlist (`PATH`, `HOME`, `LANG`, model key, `PROTOAGENT_CTL`), without
+  `GH_TOKEN` or cloud env vars (G18).
+
+One mechanism closes: fleet bypass (no keys or tunnel socket), G10 (no main socket),
+G18 (no secrets). Sandboxing is a profile property: `sandbox = true` on `claude`, `opencode`,
+and run steps (a gate runs agent-written tests: that is untrusted code too); `sandbox = false`
+on `shell` and explicitly marked trusted steps (`pr.sh`, which needs a GitHub token).
+
+### 6.2. Origin-based permissions (O2)
+
+| Action | Human | Step session | Supervisor |
 |---|---|---|---|
-| `handoff` своего шага | — | да | да |
-| `new`, `run`, `runs`, `screen` | да | нет | да (лимиты §5.1) |
-| `send` в чужую сессию | да | нет | только при `idle && !waiting`, текст помечен «от агента <id>» |
-| `run approve/reject/skip`, доверие, `RunStart{trust}` | да | нет | нет |
-| `Stop`/`abort` своих детей | да | нет | да |
-| `GithubMerge`, `rm` | да | нет | нет |
+| `handoff` for own step | — | yes | yes |
+| `new`, `run`, `runs`, `screen` | yes | no | yes (limits §5.1) |
+| `send` to another session | yes | no | only when `idle && !waiting`, text tagged "from agent <id>" |
+| `run approve/reject/skip`, trust, `RunStart{trust}` | yes | no | no |
+| `Stop`/`abort` own children | yes | no | yes |
+| `GithubMerge`, `rm` | yes | no | no |
 
-Метка происхождения у `Input` (как в agent teams: «сообщение от другой сессии») — в истории сессии
-и в начале текста, чтобы агент-получатель не принимал её за человека.
+Origin tag on `Input` (as in agent teams: "message from another session") — both in session history
+and prepended to the text, so the receiving agent does not mistake it for a human.
 
-### 6.3. Что даёт супервизор
+### 6.3. What the supervisor provides
 
-Ведёт очередь тикетов, раскладывает задачу на прогоны (§5.2), следит за `runs`, отвечает детям на
-вопросы, не связанные с правами (`send`), собирает отчёт (§7.3). Гейты и доверие — нет.
+Manages the ticket queue, fans out work into runs (§5.2), monitors `runs`, answers children's
+non-permission questions (`send`), and compiles a report (§7.3). Gates and trust — no.
 
 ---
 
-## 7. Внимание человека
+## 7. Human Attention
 
-**Есть:** needs-me = `waiting ∪ error ∪ (ready и не просмотрена)`; гейт прогона → Waiting,
-пауза → Error; десктоп-уведомления по переходам сессий. **Дефекты** (по коду):
-- `Action::Notify` движка ничего не делает: у гейта нет сессии, ожидание на неработающей
-  сессии возвращает `false` — остаётся `eprintln`;
-- прогоны приходят в UI только в снимке **загруженного** проекта: гейт неоткрытого проекта
-  needs-me не видит (`views/rail.rs:32-34`);
-- уведомлений по гейтам и паузам нет;
-- время в `waiting` идёт в таймаут шага (G7).
+**Existing:** needs-me = `waiting ∪ error ∪ (ready and unviewed)`; run gate → Waiting,
+pause → Error; desktop notifications on session transitions. **Defects** (in code):
+- engine's `Action::Notify` does nothing: a gate has no session, waiting on an inactive
+  session returns `false` — falls back to `eprintln`;
+- runs arrive in the UI only inside snapshots of a **loaded** project: a gate on an unopened project
+  is invisible to needs-me (`views/rail.rs:32-34`);
+- no notifications for gates and pauses;
+- time in `waiting` counts toward step timeout (G7).
 
-### 7.1. Запрос внимания как объект (O4)
+### 7.1. Attention request as a first-class object (O4)
 
 `NeedItem { id, origin, kind: Gate|Pause|Permission|Question|Review, run?, session?, since,
-deadline?, risk }`. Каждый демон держит список своей ноды по всем проектам (а не UI из снимков
-загруженных проектов) и шлёт его в `Watch`; UI сводит списки нод в одну очередь. Ответ человека несёт `id`; ответ на неактуальный id отклоняется (Temporal `request_id`) —
-защита от устаревшего клика и от подставного одобрения.
+deadline?, risk }`. Each daemon holds its node's list across all projects (rather than the UI deriving it
+from snapshots of loaded projects) and pushes it over `Watch`; the UI merges node lists into one queue.
+Human responses carry `id`; responses for a stale id are rejected (Temporal `request_id`) —
+protection against stale clicks and spoofed approvals.
 
-### 7.2. Меньше запросов, понятнее порядок
+### 7.2. Fewer requests, clearer ordering
 
-- **К человеку только рискованное:** гейты ставятся на критичные пути (`critical.sh`, FACTORY
-  §5.2), а не после каждого шага.
-- **Таймаут ожидания с явным итогом** у гейта (`gate_timeout`, результат `timeout` → пауза или
-  abort по полю шага), часы шага при этом стоят (A6).
-- **Порядок:** блокирующий прогон гейт > диалог прав > вопрос агента > ошибка/пауза > готово
-  к просмотру; внутри — по возрасту.
-- **Уведомления:** гейт и пауза — сразу; `ready` — пачкой, не чаще раза в N минут.
+- **Only risky actions go to the human:** gates are placed on critical paths (`critical.sh`, FACTORY
+  §5.2), not after every step.
+- **Wait timeout with explicit outcome** on a gate (`gate_timeout`, result `timeout` → pause or
+  abort per step field), with the step clock paused while waiting (A6).
+- **Ordering:** blocking run gate > permission prompt > agent question > error/pause > ready
+  for review; ties broken by age.
+- **Notifications:** gate and pause — immediately; `ready` — batched, at most once per N minutes.
 
-### 7.3. Отчёт вместо слежки
+### 7.3. Report instead of babysitting
 
-`protoagent report [--since 12h]`: прогоны (done/failed/paused), PR, стоимость (после B4), что
-ждёт меня, с `id` для ответа. Для UI — тот же отчёт как экран «пока меня не было». Супервизор
-пишет свою сводку туда же как артефакт.
+`protoagent report [--since 12h]`: runs (done/failed/paused), PRs, cost (after B4), what is
+waiting on me, with `id` to reply. For the UI — the same report as a "while you were away" screen.
+The supervisor writes its summary there as an artifact as well.
 
 ---
 
-## 8. Верификация и обратная связь
+## 8. Verification and Feedback
 
-[`verification.md`](verification.md) v0.2 даёт движку примитивы проверки. Здесь — как они
-встраиваются в оркестрацию и как из них получается обратная связь, по которой конвейеры
-становятся надёжнее.
+[`verification.md`](verification.md) v0.2 gives the engine verification primitives. Here is how they
+integrate into orchestration and form the feedback loop that makes pipelines more reliable.
 
-### 8.1. Что берём из verification.md
+### 8.1. What we take from verification.md
 
-| Примитив | Роль в оркестрации |
+| Primitive | Role in orchestration |
 |---|---|
-| P1 отпечаток дерева, P2 `requires` | «проверено» привязано к содержимому; шаг не стартует на устаревшей проверке. Работает и для слияния веток (§5.2): шаг слияния меняет дерево → гейт устарел → перезапуск |
-| P3 вердикт `ok`/`reject` + замечания | структурная обратная связь агента-ревьюера; замечания идут автору через `go_back` |
-| P4 контекст ревью | ревьюер видит `{task}` и `{base}`, а не рассуждения автора |
-| P5 политика, P6 конвейер по лейблу | правила и классы тикетов — проект, не движок |
-| P7 тикет → PR → мёрж → откат | единственная метрика, которую агент не подгонит |
-| P8 commit status, `.protoagent/PAUSE` | сигнал без мёртвого CI; аварийная остановка — для внимания (§7) |
+| P1 tree fingerprint, P2 `requires` | "verified" is bound to content; a step won't start on a stale check. Also works for branch merging (§5.2): merge step changes the tree → gate is stale → re-run |
+| P3 verdict `ok`/`reject` + findings | structured feedback from a reviewer agent; findings go to the author via `go_back` |
+| P4 review context | reviewer sees `{task}` and `{base}`, not the author's reasoning |
+| P5 policy, P6 pipeline by label | rules and ticket classes belong to the project, not the engine |
+| P7 ticket → PR → merge → revert | the one metric an agent cannot game |
+| P8 commit status, `.protoagent/PAUSE` | signal without dead CI; emergency stop surfaces to attention (§7) |
 
-### 8.2. Согласовано 2026-11-07
+### 8.2. Agreed 2026-11-07
 
-1. **Личность клиента.** A5 = `ctl.sock` сессии + песочница (§6.1), во всех трёх документах.
-   Вердикт приходит через `ctl.sock` шага, демон берёт шаг из сокета (O1); подделку из другой
-   сессии закрывает песочница (O1b). V4 зависит от A2 и A5 = O1, O1b.
-2. **Мёрж — цель v1.** Конвейер `pr-merge` (FACTORY §5.3) проверяет любой PR и мёржит, если всё
-   прошло: `gate`, `policy`, вердикт `review`, `critical` свежие по отпечатку (`requires`),
-   `--match-head-commit`. `merge.sh` — доверенный шаг без песочницы (ему нужен токен);
-   супервизору `GithubMerge` запрещён (§6.2). Роль `Issue Loop`, мёржащая в обход, выводится (B11).
-3. **Ревью — шаг с вердиктом** (`verdict = true`) в `issue` и `pr-merge`; `handoff --blocked`
-   остаётся для «не могу продолжить», а не для оценки.
+1. **Client identity.** A5 = per-session `ctl.sock` + sandbox (§6.1), aligned across all three docs.
+   Verdict arrives via the step's `ctl.sock`, daemon identifies the step from the socket (O1); spoofing
+   from another session is blocked by the sandbox (O1b). V4 depends on A2 and A5 = O1, O1b.
+2. **Merge is the v1 target.** The `pr-merge` pipeline (FACTORY §5.3) checks any PR and merges if all
+   pass: `gate`, `policy`, `review` verdict, `critical` fresh by fingerprint (`requires`),
+   `--match-head-commit`. `merge.sh` is a trusted unsandboxed step (needs token);
+   `GithubMerge` is forbidden to the supervisor (§6.2). The `Issue Loop` role that merges directly is retired (B11).
+3. **Review is a verdict step** (`verdict = true`) in `issue` and `pr-merge`; `handoff --blocked`
+   remains for "cannot continue", not for evaluation.
 
-### 8.3. Петля обратной связи
+### 8.3. Feedback loop
 
 ```
-прогоны ──▶ run.json (причины по префиксу, вердикты, stale, skips) ──▶ runs --stats
-   ▲                                                                       │
-   │  человек доверяет diff (§3)  ◀── предложение правки TOML/steps ◀── ретро-шаг
+runs ──▶ run.json (prefixed reasons, verdicts, stale, skips) ──▶ runs --stats
+  ▲                                                                   │
+  │  human trusts diff (§3)  ◀── TOML/steps edit proposal ◀── retro step
 ```
 
-- **Сигналы от агентов:** вердикты и замечания ревью (P3), `handoff --blocked` с причиной,
-  провалы гейта и политики с причиной.
-- **Сигналы от человека:** `skip`, `reject` гейта, правки после агента.
-- **Сигналы от реальности:** откаты и переоткрытия (P7/V8), стоимость (B4).
-- **Ретро (O12):** роль `retro` — agent-шаг или ручной запуск по `runs --stats` за период.
-  Пишет предложение: правку TOML, `steps/*.sh`, промпта роли или `CLAUDE.md`, с метрикой,
-  которую оно должно сдвинуть. Предложение проходит `pipelines check` и доверие человека по diff;
-  самому агенту доверие не поставить (O2). Через N прогонов сравнение метрики до и после.
-- **Чего не делаем:** правки движка (V1–V6) ретро не предлагает — их вносит человек
+- **Signals from agents:** review verdicts and findings (P3), `handoff --blocked` with reason,
+  gate and policy failures with reason.
+- **Signals from humans:** `skip`, gate `reject`, post-agent edits.
+- **Signals from reality:** reverts and reopens (P7/V8), cost (B4).
+- **Retro (O12):** `retro` role — an agent step or manual run over `runs --stats` for a period.
+  Writes a proposal: an edit to TOML, `steps/*.sh`, a role prompt, or `CLAUDE.md`, with the metric
+  it is expected to move. The proposal goes through `pipelines check` and human diff trust;
+  the agent cannot grant trust itself (O2). After N runs, compare the metric before and after.
+- **What we do not do:** retro does not propose engine changes (V1–V6) — those are made by a human
   (verification §5).
 
-## 9. Этапы
+## 9. Stages
 
-Каждый пункт — отдельный issue, ветка, PR, `./scripts/ci.sh`. Ссылки A/B — этапы FACTORY §7.
+Each item is a separate issue, branch, PR, `./scripts/ci.sh`. A/B references are FACTORY §7 stages.
 
-| # | Что | Зависит | Тест |
+| # | What | Depends on | Test |
 |---|---|---|---|
-| O0 | Проверка песочницы руками на маке и Linux: Claude Code (логин, API, хуки), `cargo test`, git в worktree внутри профиля; что ломается | — | список разрешений профиля в §6.1; ответ на §11 п. 5 |
-| O1 | `ctl.sock` на сессию, `PROTOAGENT_CTL`, набор запросов по роли; CLI идёт в него, если задан | — | `run approve` через `ctl.sock` шага → отказ; `handoff` через главный сокет из шага не нужен |
-| O1b | Песочница сессий (Seatbelt / bubblewrap), `sandbox` у профиля и шага, окружение-allowlist | O0, O1 | из сессии шага `connect` к главному сокету, `~/.ssh`, `nodes/*.sock` → отказ; `--node B run approve` → отказ |
-| O2 | Права по таблице §6.2 — наборы запросов `ctl.sock` по роли; вместе с O1b закрывает G10 и G18 (это A5 FACTORY) | O1 | `run approve` из сессии шага → ошибка |
-| O3 | `pipelines check`; diff в диалоге доверия; A4 | A4 | битый TOML → `SpecError` с шагом; правка роли снимает доверие |
-| O4 | `NeedItem` в демоне, по флоту, с id; Notify движка пишет в него; ответ по id | — | гейт непрогруженного проекта виден; старый id отклонён |
-| O5 | Уведомления и порядок §7.2; `gate_timeout` | O4, A6 | гейт → уведомление; истёк → итог `timeout` |
-| O6 | `Assignment.parent`, `Run.parent`, дерево в инспекторе, `ls --tree` | — | сессии прогона видны под ним |
-| O7 | CLI `send` с guard и меткой, `screen`, `new --prompt --role` | O2 | `send` в `waiting` → отказ |
-| O8 | `runs wait`, лимит детей и живых сессий | O6 | 3 дочерних прогона → wait выходит после всех |
-| O9 | Роль `supervisor` и шаблон; ручная проверка на 3 тикетах | O2, O7, O8 | — |
-| O10 | `report` CLI + экран | O4, B4 | — |
-| O11 | `context = "fork:<step>"` | A1 | шаг продолжает разговор указанного шага |
-| O12 | Роль `retro`: `runs --stats` за период → предложение правки конвейера с целевой метрикой | V6, O3 | — |
+| O0 | Manual sandbox verification on macOS and Linux: Claude Code (login, API, hooks), `cargo test`, git in worktree inside profile; see what breaks | — | profile allowlist in §6.1; answer to §11 item 5 |
+| O1 | Per-session `ctl.sock`, `PROTOAGENT_CTL`, per-role request set; CLI uses it when set | — | `run approve` over step's `ctl.sock` → denied; `handoff` via main socket from a step disallowed |
+| O1b | Session sandbox (Seatbelt / bubblewrap), `sandbox` on profile and step, env allowlist | O0, O1 | from step session `connect` to main socket, `~/.ssh`, `nodes/*.sock` → denied; `--node B run approve` → denied |
+| O2 | Permissions per table §6.2 — `ctl.sock` request sets by role; together with O1b closes G10 and G18 (this is FACTORY A5) | O1 | `run approve` from a step session → error |
+| O3 | `pipelines check`; diff in trust dialog; A4 | A4 | broken TOML → `SpecError` with step; role edit invalidates trust |
+| O4 | `NeedItem` in daemon, fleet-wide, with id; engine Notify writes to it; reply by id | — | gate on unloaded project is visible; stale id rejected |
+| O5 | Notifications and ordering §7.2; `gate_timeout` | O4, A6 | gate → notification; expired → outcome `timeout` |
+| O6 | `Assignment.parent`, `Run.parent`, tree in inspector, `ls --tree` | — | run sessions appear underneath it |
+| O7 | CLI `send` with guard and tag, `screen`, `new --prompt --role` | O2 | `send` while `waiting` → denied |
+| O8 | `runs wait`, child and live-session limits | O6 | 3 child runs → wait exits after all complete |
+| O9 | `supervisor` role and template; manual verification on 3 tickets | O2, O7, O8 | — |
+| O10 | `report` CLI + screen | O4, B4 | — |
+| O11 | `context = "fork:<step>"` | A1 | step continues the specified step's conversation |
+| O12 | `retro` role: `runs --stats` over a period → pipeline edit proposal with target metric | V6, O3 | — |
 
-Порядок: O0 → O1 → O2 → O1b (это и есть главный блокер фабрики: без O1b — никакого B7) → O4 → O5; O3 параллельно; O6 → O7 → O8 →
-O9; O10 после B4. Верификация: V1 → V2 → V3 не ждут O-этапов (дают `stale` без LLM); V4 (вердикты) — после O1 и O1b; O12 — после V6. DAG (§5.3) — решение после O9 по опыту.
+Order: O0 → O1 → O2 → O1b (this is the main factory blocker: no B7 without O1b) → O4 → O5; O3 in parallel; O6 → O7 → O8 →
+O9; O10 after B4. Verification: V1 → V2 → V3 do not wait on O-stages (yield `stale` without LLM); V4 (verdicts) — after O1 and O1b; O12 — after V6. DAG (§5.3) — decide after O9 based on experience.
 
 ---
 
-## 10. Риски
+## 10. Risks
 
-| Риск | Митигация |
+| Risk | Mitigation |
 |---|---|
-| Агент одобряет гейт через `--node`, `ssh` или прямой `connect` к главному сокету | песочница (O1b): нет сокетов, ключей и `SSH_AUTH_SOCK`; до O1b фабрика только под присмотром |
-| Песочница ломает работу агента (кэши, git, логин Claude) | O0 до кода; профиль расширяется по списку, а не открывается целиком |
-| Seatbelt (`sandbox-exec`) помечен Apple как устаревший | работает в текущей macOS; при удалении — контейнер для агентов (сейчас отклонён, §6.1) |
-| Супервизор размножает прогоны и деньги | лимит детей, живых сессий, `max_usd` (B5) |
-| Человек тонет в уведомлениях | к человеку только рискованное; `ready` пачкой; отчёт вместо слежки |
-| Агент правит свой конвейер и доверие | доверие ставит только `Human` (O2); снимок включает профили и роли (O3) |
-| Форк разговора тянет ошибочный контекст дальше | форк — опция, по умолчанию свежая сессия с артефактами |
+| Agent approves gate via `--node`, `ssh`, or direct `connect` to main socket | sandbox (O1b): no sockets, keys, or `SSH_AUTH_SOCK`; before O1b run factory supervised only |
+| Sandbox breaks agent work (caches, git, Claude login) | O0 before code; profile expands by allowlist rather than opening everything |
+| Seatbelt (`sandbox-exec`) marked deprecated by Apple | works on current macOS; if removed — container for agents (currently rejected, §6.1) |
+| Supervisor spawns runs and burns money | limits on children, live sessions, `max_usd` (B5) |
+| Human drowns in notifications | only risky actions go to human; `ready` batched; report instead of babysitting |
+| Agent edits its own pipeline and trust | only `Human` grants trust (O2); snapshot includes profiles and roles (O3) |
+| Conversation fork carries erroneous context forward | fork is opt-in, default is fresh session with artifacts |
 
-## 11. Открытые вопросы
+## 11. Open Questions
 
-1. Как ближайшие локальные аналоги (Conductor, Claude Squad, Crystal, Vibe Kanban) устроили
-   inbox, ревью и слияние веток? Исследование 2026-11-07 подтверждённых данных не дало — обзор
-   аналогов 2025–2026 и выводы для `protoagent` добавлены в [`../research/code-factory.md`](../research/code-factory.md) (§1, §4).
-2. Неинтерактивные шаги через `claude -p --output-format stream-json` вместо PTY: дешевле и
-   структурнее, но шаг перестаёт быть живой сессией, в которую можно войти. Стоит ли?
-   Разбор формата и альтернатив: `research/structured-output.md`.
-3. Супервизор — роль-сессия (этот план) или режим движка (детерминированный код)? План выбирает
-   сессию; пересмотреть после O9.
-4. Где граница «рискованного» для гейтов: только `critical.sh` или ещё класс риска на тикете
-   (FACTORY §9 п. 3)?
-5. macOS: Claude Code хранит логин в Keychain, токен `gh` может лежать там же. Можно ли в
-   Seatbelt дать доступ к одному и закрыть другое, или токен `gh` переносить из Keychain? (O0)
+1. How did the closest local peers (Conductor, Claude Squad, Crystal, Vibe Kanban) design their
+   inbox, review, and branch merging? The 2026-11-07 research yielded no confirmed data — a survey of
+   2025–2026 peers and takeaways for `protoagent` were added to [`../research/code-factory.md`](../research/code-factory.md) (§1, §4).
+2. Non-interactive steps via `claude -p --output-format stream-json` instead of PTY: cheaper and
+   more structured, but the step stops being a live session you can attach to. Is it worth it?
+   Format breakdown and alternatives: `research/structured-output.md`.
+3. Is supervisor a session role (this plan) or an engine mode (deterministic code)? The plan picks
+   a session; revisit after O9.
+4. Where is the boundary of "risky" for gates: `critical.sh` only, or also a risk class on the ticket
+   (FACTORY §9 item 3)?
+5. macOS: Claude Code stores its login in Keychain, and the `gh` token may live there too. Can
+   Seatbelt allow access to one while blocking the other, or should the `gh` token be moved out of Keychain? (O0)

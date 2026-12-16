@@ -1,290 +1,290 @@
-# UI protoagent — ТЗ и экраны
+# protoagent UI — Specification and Screens
 
-Версия: 1.3 (2026-11-07: сверено с кодом)
-Основание: `docs/PLAN.md` §3.9 (дашборд Warp+), `docs/components/ui.md`, `fleet.md`.
-Вид и правила: `docs/ui/SYSTEM.md` (дизайн-система B4), макеты `docs/ui/mockup/b4.html`,
+Version: 1.3 (2026-11-07: verified against code)
+Basis: `docs/PLAN.md` §3.9 (Warp+ dashboard), `docs/components/ui.md`, `fleet.md`.
+Look and rules: `docs/ui/SYSTEM.md` (B4 design system), mockups `docs/ui/mockup/b4.html`,
 `fleet.html`, `pipeline.html` (`docs/ui/mockup/README.md`).
 
-Решения (2026-10-24, обсуждение):
-- Объём: полное видение §3.9 **без fleet**; fleet (M6) — только зарезервированное
-  место в каркасе (секция «Nodes» в рельсе). (Сделано позже: fleet, см. 4.8.)
-- Формат макетов: HTML-прототип как спека-артефакт (сам продукт — ноль HTML).
-  (Первый прототип заменён макетами B4 в `docs/ui/mockup/`.)
-- Терминальная зона v1: **один терминал на экран**, возврат к таблице; сплиты — backlog.
-  (Сделано позже: вкладки × сплиты через `pane_grid`, см. 4.3.)
-- Must-have v1: командная палитра, артефакты (чипы), ресурсы/бюджеты, глобальная сводка на Home.
+Decisions (2026-10-24, discussion):
+- Scope: full §3.9 vision **without fleet**; fleet (M6) is only a reserved slot
+  in the shell (the "Nodes" section in the rail). (Implemented later: fleet, see 4.8.)
+- Mockup format: HTML prototype as a spec artifact (the product itself uses zero HTML).
+  (The initial prototype was replaced by the B4 mockups in `docs/ui/mockup/`.)
+- Terminal area v1: **one terminal per screen**, return to table; splits are in the backlog.
+  (Implemented later: tabs × splits via `pane_grid`, see 4.3.)
+- Must-have v1: command palette, artifacts (chips), resources/budgets, global summary on Home.
 
-Решения v1.1 (2026-10-24, итерация по прототипу):
-- **Язык UI — английский** (и в моке, и в продукте). Русский — только во внутренней документации.
-- **Создание = сразу терминал.** Кнопки «Новое задание» больше нет: жмёшь
-  «New terminal» → выбираешь агента → терминал открыт → пишешь запрос прямо в TUI агента.
-- **Два вида сессий**: с ролью (assignment — именованная обёртка, как в PLAN §3.2)
-  и **ad-hoc** — без роли, для произвольных запросов; имя выдаётся автоматически
-  (`<agent>-xxxx`: `claude-xxxx`, `shell-xxxx`), роль можно присвоить позже («Pin as role»).
-- **Дефолтный проект General** (общий): всегда существует, не привязан к папке
-  проекта (workdir `~`), туда попадают ad-hoc-сессии «вне проектов».
+Decisions v1.1 (2026-10-24, prototype iteration):
+- **UI language is English** (both in the mockups and in the product). Russian is for internal documentation only.
+- **Creation = straight to terminal.** There is no "New task" button anymore: press
+  "New terminal" → pick an agent → terminal opens → type the prompt directly in the agent's TUI.
+- **Two session kinds**: role-based (assignment — a named wrapper, as in PLAN §3.2)
+  and **ad-hoc** — without a role, for arbitrary queries; the name is generated automatically
+  (`<agent>-xxxx`: `claude-xxxx`, `shell-xxxx`), and a role can be assigned later ("Pin as role").
+- **Default General project**: always exists, not bound to a project directory
+  (workdir `~`), holds "out-of-project" ad-hoc sessions.
 
 ---
 
-## 1. Дизайн-принципы
+## 1. Design Principles
 
-| Принцип | Следствие в UI |
+| Principle | UI Implication |
 |---|---|
-| Ноль HTML/DOM | iced/wgpu, GPU-рендер, 60 fps на потоке вывода |
-| Keyboard-first | всё действие доступно с клавиатуры; палитра `Ctrl+P` — главная навигация |
-| Нулевой церемониал входа | вопрос начинается с терминала, имя/роль — опциональны и позже |
-| Отказ — событие, не авария | failed/oom-killed/runaway — бейдж + одна кнопка восстановления |
-| Пустые состояния учат | каждый экран подсказывает следующий шаг |
-| Токены, не хардкод | палитра `theme.rs` (фон `#050505`, зелёный `#b4fa72`, красный `#ff8272`, синий `#19aad8`), плотности compact/comfortable, шрифт JetBrains Mono (бандл) |
-| Изоляция (§4.5) | UI-процесс disposable; сессии живут в демоне; реконнект без потерь |
+| Zero HTML/DOM | iced/wgpu, GPU rendering, 60 fps on output stream |
+| Keyboard-first | every action is keyboard-accessible; `Ctrl+P` palette is the primary navigation |
+| Zero entry ceremony | a question starts with a terminal; name/role are optional and added later |
+| Failure is an event, not a crash | failed/oom-killed/runaway — badge + single recovery button |
+| Empty states teach | every screen hints at the next step |
+| Tokens, not hardcoding | `theme.rs` palette (background `#050505`, green `#b4fa72`, red `#ff8272`, blue `#19aad8`), compact/comfortable densities, JetBrains Mono font (bundled) |
+| Isolation (§4.5) | UI process is disposable; sessions live in the daemon; lossless reconnect |
 
-## 2. Модель сессий (v1.1)
+## 2. Session Model (v1.1)
 
-| | Assignment (роль) | Ad-hoc сессия |
+| | Assignment (role) | Ad-hoc session |
 |---|---|---|
-| Имя | даёт пользователь, уникально в папке | авто `<agent>-xxxx`: `claude-xxxx`, `shell-xxxx`, переименовывается при pin |
-| Хранение | `<проект>/.protoagent/assignments/<id>.json` | та же схема; маркер `adhoc: true` |
-| Проект | привязана к папке проекта | обычно General (`~`), можно и в проекте |
-| Когда создавалась | осознанная задача | «просто спросить», фиксация — задним числом |
-| Пин | — | «Pin as role» → имя + роль, session id сохраняется |
+| Name | user-provided, unique per directory | auto `<agent>-xxxx`: `claude-xxxx`, `shell-xxxx`, renamed on pin |
+| Storage | `<project>/.protoagent/assignments/<id>.json` | same schema; `adhoc: true` marker |
+| Project | bound to project directory | usually General (`~`), can also be in a project |
+| When created | deliberate task | "just ask", formalized retroactively |
+| Pin | — | "Pin as role" → name + role, session id preserved |
 
-- **General** — дефолтный псевдо-проект: существует всегда, карточка первая
-  (звёздочка + бейдж `default`), path `~`; задания — в `~/.protoagent/assignments/`
-  (та же схема assignments — переиспользуем весь механизм без исключений).
-- Открытие любой сессии = идемпотентный `ensure` (resume с тем же session id).
+- **General** is the default pseudo-project: always exists, first card
+  (star + `default` badge), path `~`; assignments live in `~/.protoagent/assignments/`
+  (same assignments schema — reuse the entire mechanism without exceptions).
+- Opening any session = idempotent `ensure` (resume with the same session id).
 
-## 3. Каркас (shell)
+## 3. Shell
 
 ```
 ┌────────────────────────────────────────────────────────────────────┐
 │ header: p protoagent · [⌕ Search] · ◯2 waiting ◆1 error · [+ New session] · ↻ · ⚙ · daemon
 ├────────┬──────────────────────────────────────────────┬────────────┤
-│ rail   │ центр: Today | Project | Terminal | Run |    │ инспектор  │
-│ (ноды) │        PR | Node | Settings                  │ artifacts  │
-│ проекты│                                              │ resources  │
-│ сессии │                                              │ activity   │
+│ rail   │ center: Today | Project | Terminal | Run |   │ inspector  │
+│ (nodes)│         PR | Node | Settings                 │ artifacts  │
+│projects│                                              │ resources  │
+│sessions│                                              │ activity   │
 └────────┴──────────────────────────────────────────────┴────────────┘
 ```
 
-Экраны — `Screen` в `crates/ui/src/main.rs`.
+Screens — `Screen` in `crates/ui/src/main.rs`.
 
-- **Header** (`views/header.rs`): логотип (клик — Today); поле поиска-палитры (`Ctrl+P`); счётчик внимания
-  `◯ N waiting ◆ N error ■ N ready` (needs-me, `SYSTEM.md` §5), клик — очередь;
-  `+ New session` (агент, терминал открывается сразу); `↻` — перезапуск UI; `⚙` — настройки;
-  статус демона (`Start`, если остановлен; `Restart (sessions resume)` на старой сборке).
-  Клик по статусу демона (с fleet — по «N of M nodes») открывает поповер halt: сколько сессий
-  работает и `Stop all sessions`, а когда остановлены все ноды — «All sessions stopped» и
-  `Resume work` (команда идёт на все доступные ноды). Halt — режим отдельной ноды: с fleet в
-  поповере после `Open nodes` идёт блок на каждую ноду в порядке рельса — имя, плашка
-  `Sessions allowed` / `Sessions blocked`, своя кнопка `Stop` / `Resume` и строка
-  `N running · 10 claude · 2 shell` (`App::node_load`); недоступная нода — `unreachable` без
-  кнопки. Статус в шапке — `N of M nodes · K stopped` или `· all stopped`. Пока остановлены все,
-  статус — `□ daemon · all stopped`, `+ New session` скрыт, баннер `All sessions stopped ·
-  Resume work`; пока остановлена часть — баннер `Sessions blocked on <node>` с `Resume work`
-  только для неё.
-- **Рельс** (сворачиваемый): дерево проект → сессии с StateMark, бейдж проекта — число
-  needs-me. Settings → «Hide projects without sessions in the rail» прячет пустые проекты
-  (открытый и закреплённые остаются). С fleet верхний уровень — ноды (`docs/ui/FLEET-DESIGN.md`), без удалённых нод
-  уровня нод нет.
-- **Инспектор** справа: контекст выбранной сессии; виден на вкладке Sessions, в терминале — по `Ctrl+I`.
-- Ширины рельса и инспектора тянутся мышью; вид окна сохраняется в `~/.protoagent/ui.json`.
-- Статус-бара нет: хоткеи — шпаргалка `?` и настройки.
-- Демон недоступен: баннер «Daemon is not running — [Start daemon]» над контентом.
+- **Header** (`views/header.rs`): logo (click → Today); search/palette field (`Ctrl+P`); attention counter
+  `◯ N waiting ◆ N error ■ N ready` (needs-me, `SYSTEM.md` §5), click → queue;
+  `+ New session` (agent, terminal opens immediately); `↻` — restart UI; `⚙` — settings;
+  daemon status (`Start` if stopped; `Restart (sessions resume)` on an older build).
+  Clicking the daemon status (with fleet — clicking "N of M nodes") opens the halt popover: how many sessions
+  are running and `Stop all sessions`, and when all nodes are stopped — "All sessions stopped" and
+  `Resume work` (the command goes to all reachable nodes). Halt is a per-node mode: with fleet, the
+  popover lists a block per node after `Open nodes` in rail order — name,
+  `Sessions allowed` / `Sessions blocked` badge, its own `Stop` / `Resume` button, and a line
+  `N running · 10 claude · 2 shell` (`App::node_load`); an unreachable node shows `unreachable` with no
+  button. Header status is `N of M nodes · K stopped` or `· all stopped`. While all are stopped,
+  status is `□ daemon · all stopped`, `+ New session` is hidden, banner `All sessions stopped ·
+  Resume work`; while some are stopped — banner `Sessions blocked on <node>` with `Resume work`
+  for that node only.
+- **Rail** (collapsible): project → sessions tree with StateMark, project badge is the
+  needs-me count. Settings → "Hide projects without sessions in the rail" hides empty projects
+  (the open project and pinned ones stay). With fleet, the top level is nodes (`docs/ui/FLEET-DESIGN.md`); without remote nodes
+  there is no node level.
+- **Inspector** on the right: context of the selected session; visible on the Sessions tab, toggled in terminal via `Ctrl+I`.
+- Rail and inspector widths are mouse-resizable; window layout is saved to `~/.protoagent/ui.json`.
+- No status bar: hotkeys are in the `?` cheatsheet and settings.
+- Daemon unavailable: banner "Daemon is not running — [Start daemon]" above content.
 
-## 4. Экраны
+## 4. Screens
 
-### 4.1 Today (главная)
-Заменила Launchpad (`docs/ui/REDESIGN.md`, решение 3), `views/home.rs`.
-- **Needs you** — needs-me по всем проектам: сессии и прогоны (гейт, пауза).
-- **Pull requests for you** — PR сессий, которые ждут меня (CI failing первым).
-- **Projects** — General (★ `default`, workdir `~`) и проекты: счётчики состояний, `Open`;
-  корзина (у проекта без живых сессий, не у General) — модалка «Remove project?»: проект уходит
-  из recents ноды, папка и данные остаются; `Add project` (и `+` в рельсе, и `Ctrl ⇧ N` / `Cmd ⇧ N`) — двухшаговый диалог `Projects` (список проектов + `Open folder…` через системный диалог папки + шаг создания новой папки с опциональным `git init`). Папка без `.protoagent/` → модалка инициализации.
-- Пустые состояния: «No sessions yet» / «All clear».
+### 4.1 Today (Home)
+Replaced Launchpad (`docs/ui/REDESIGN.md`, decision 3), `views/home.rs`.
+- **Needs you** — needs-me across all projects: sessions and runs (gate, pause).
+- **Pull requests for you** — PRs of sessions waiting on me (CI failing first).
+- **Projects** — General (★ `default`, workdir `~`) and projects: state counters, `Open`;
+  trash icon (on a project with no live sessions, not General) — "Remove project?" modal: the project leaves
+  the node's recents, folder and data stay intact; `Add project` (and `+` in rail, and `Ctrl ⇧ N` / `Cmd ⇧ N`) — two-step `Projects` dialog (project list + `Open folder…` via system folder picker + new folder creation step with optional `git init`). A folder without `.protoagent/` → initialization modal.
+- Empty states: "No sessions yet" / "All clear".
 
 ### 4.2 Project
-Шапка: breadcrumb, имя, путь. Вкладки (`ProjectTab`): **Sessions · Roles · Pipelines · History**.
-- **Sessions**: полоса запуска (агент + настройки запуска: модель, effort, права claude,
-  git worktree на сессию, лимит RAM, доп. аргументы — `LaunchOpts`, `persist.rs`) → `Start` →
-  сессия создана и открыта, запрос пишется в TUI. Таблица — SessionRow standard
-  (`SYSTEM.md` §4): состояние, «почему», CPU · RAM, действия по состоянию + `⋯` (Pin, Stop,
-  Restart, удалить с подтверждением). Прогон пайплайна — строка прогона, под ней сессия
-  текущего шага с отступом. Под таблицей — Recent (разговоры агента без задания →
-  `Open` / `Fork`), `All history` ведёт на вкладку History.
-- **Roles**: роли проекта, `+ New role`, редактор роли (настройки запуска).
-- **Pipelines** (`views/run.rs`): пайплайны проекта (`Edit TOML`), поле задачи и `Run`,
-  шаги, список прогонов. Пусто — «No pipelines yet».
-- **History**: закрытые сессии и разговоры агентов в папке → `Open` (resume) / `Fork`; иконка корзины (`ICON_TRASH`) с подтверждением (у закрытой — как Delete сессии; у разговора — удаляет его из хранилища агента: транскрипт Claude, архив в opencode; у живого разговора кнопки нет).
-- Live: статусы пушит демон; файлы (задания, артефакты) — опрос.
-- Бюджет: `Set limits` → инспектор Resources → модалка предложения → профиль проекта
+Header: breadcrumb, name, path. Tabs (`ProjectTab`): **Sessions · Roles · Pipelines · History**.
+- **Sessions**: launch bar (agent + launch options: model, effort, claude permissions,
+  per-session git worktree, RAM limit, extra args — `LaunchOpts`, `persist.rs`) → `Start` →
+  session created and opened, prompt typed in TUI. Table is SessionRow standard
+  (`SYSTEM.md` §4): state, "why", CPU · RAM, state actions + `⋯` (Pin, Stop,
+  Restart, delete with confirmation). A pipeline run is a run row with the current step's session
+  indented below it. Below the table — Recent (agent conversations without an assignment →
+  `Open` / `Fork`), `All history` goes to the History tab.
+- **Roles**: project roles, `+ New role`, role editor (launch options).
+- **Pipelines** (`views/run.rs`): project pipelines (`Edit TOML`), task input and `Run`,
+  steps, list of runs. Empty — "No pipelines yet".
+- **History**: closed sessions and agent conversations in the folder → `Open` (resume) / `Fork`; trash icon (`ICON_TRASH`) with confirmation (for a closed session — same as Delete session; for a conversation — deletes it from agent storage: Claude transcript, opencode archive; live conversations have no button).
+- Live: statuses pushed by daemon; files (assignments, artifacts) — polled.
+- Budget: `Set limits` → inspector Resources → proposal modal → project profile
   (`agents.d/budget-<agent>.toml`).
-- runaway: инлайн-вопрос «Kill / Continue» — план (детекта runaway нет).
+- runaway: inline "Kill / Continue" prompt — planned (no runaway detection yet).
 
-### 4.3 Run (экран прогона)
-Макет `docs/ui/mockup/pipeline.html`, код `views/run.rs`, `components/pipeline.rs`,
+### 4.3 Run (pipeline run screen)
+Mockup `docs/ui/mockup/pipeline.html`, code `views/run.rs`, `components/pipeline.rs`,
 `pipeline_view.rs`, `app/runs.rs`.
-- Breadcrumb `Pipelines / <pipeline>`, мета прогона, `Pause` / `Abort`.
-- Граф: шаги в одну строку (агент, команда, гейт), возвраты — дуги снизу, текущий шаг
-  выделен; рамка цветом состояния — только когда шаг ждёт меня. Без анимации (`SYSTEM.md` §9).
-- Панель текущего шага: гейт — `Approve` / `Reject…` и handoff; упавший шаг — `Retry` /
-  `Skip` / `Open terminal` и хвост вывода; пауза — `Resume`; итог — «Run finished / aborted /
-  failed». Рядом — история шагов.
-- Тот же блок открывается карточкой из очереди (peek прогона).
+- Breadcrumb `Pipelines / <pipeline>`, run metadata, `Pause` / `Abort`.
+- Graph: steps in a single row (agent, command, gate), back-edges as arcs below, current step
+  highlighted; state-colored border only when the step is waiting on me. No animation (`SYSTEM.md` §9).
+- Current step panel: gate — `Approve` / `Reject…` and handoff; failed step — `Retry` /
+  `Skip` / `Open terminal` and output tail; paused — `Resume`; terminal state — "Run finished / aborted /
+  failed". Alongside — step history.
+- The same block opens as a card from the queue (run peek).
 
-### 4.4 Terminal (встроенный; группы с вкладками, как editor groups VS Code)
-- Окно делится на группы (`pane_grid`), у каждой своя полоска вкладок; одна сессия — в одной
-  вкладке. Показанная вкладка — фон терминала и линия сверху (яркая в активной группе); ✕ на каждой
-  вкладке (и средняя кнопка мыши) — закрыть вкладку = отсоединиться, агент работает дальше; последняя вкладка закрывает группу.
-  Раскладка восстанавливается при старте, вкладки удалённых нод тоже (нода хранится в `ui.json`);
-  `ui.json` прежнего формата (вкладка на сессию) сливается в группы первой вкладки.
-- Клик по сессии (рейл, таблица) — превью, как в VS Code: временная вкладка активной группы с
-  приглушённым курсивным именем, следующий клик её заменяет. Вкладка остаётся, когда в ней печатают, по
-  двойному клику (на вкладке или строке рейла), при перетаскивании и при явном открытии (палитра,
-  Open to the right). Правый клик по вкладке: Keep open, Close others, Close all.
-- Открытая сессия помечена в рейле номером своей группы (по порядку слева направо, сверху вниз);
-  номер яркий, пока её вкладка на экране.
-- Вкладку перетаскивают на другую вкладку (встаёт перед ней, полоса слева показывает место) или на
-  пустой конец ленты (встаёт последней), в своей группе или в чужой; строку рейла — так же.
-- Группы с прямыми углами, лента вкладок от края группы. Имена вкладок сужаются, чтобы лента
-  влезла; когда и узкие не влезают, лента прокручивается плавно, по пикселю (щелчок колеса — 40 px,
-  тачпад — свой ход), активная вкладка остаётся на виду; поверх краёв — счётчики скрытых
-  `‹N` / `N›` (клик — соседняя скрытая вкладка).
-- Пока сессию тащат, под курсором — плашка с её состоянием и именем.
-- Раскладка (палитра, раздел Layout): пресеты «single group», «2 / 3 columns», «2 rows», «grid
-  2×2» перестраивают группы, не трогая терминалы (лишние группы сливаются в последнюю, недостающие
-  берут вкладки из самой полной); «even group sizes»; «Focus group N»; «Move tab to group N / a
-  new group» — и в меню вкладки.
-- Любой ввод в панель (клавиши, вставка, черновик и ответы ленты) оставляет её превью-вкладку.
-- Группу можно вынести в отдельное окно ОС: «Move group to a new window» в меню вкладки и в
-  палитре. В таком окне — только его группы (вкладки, сплиты, перетаскивание внутри окна, команды
-  раскладки); заголовок — имя показанной сессии. Фокус окна отдаёт клавиши его группе. Окно, где
-  закрыли последнюю вкладку, закрывается само; закрыть окно — его вкладки возвращаются в главное
-  (агенты работают дальше). Номера групп в рейле идут через все окна. Перетащить вкладку между
-  окнами нельзя (iced). При перезапуске окна групп открываются снова, со своими группами.
-- Свёрнутый проект в рейле показывает в заголовке номера групп, где открыты его сессии.
-- Неактивная вкладка, чья сессия ждёт пользователя, — с линией сверху цвета ожидания; счётчик
-  скрытых вкладок того же цвета, если среди них есть ждущая.
-- Открыть сессию явно — вкладкой активной группы; рядом — меню строки (рейл, таблица) → Open to the
-  right / Open below, или ⇧+клик: новая группа справа (сессия из другой группы переезжает туда с
-  терминалом). Вкладки группы листаются `Ctrl+Tab`; в одной группе — сессии разных нод.
-- Вкладку (или сессию из рейла) можно перетащить на группу: центр — вкладкой в неё, край —
-  новая группа с этой стороны; подсвечено место, куда она встанет. Группа, оставшаяся без
-  вкладок, закрывается; отпустить вне зон — отмена.
-- Шапка панели — SessionRow header (`SYSTEM.md` §4), статус соединения
-  (`reconnecting…` и т. п.), меню `⋯`: Pin as role (только ad-hoc), Restart (resume),
-  Copy session id, сплиты, Close pane. Удалённая сессия — пилюля ноды; обрыв туннеля —
-  карточка поверх замершего вывода, ввод на паузе.
-- Виджет: alacritty_terminal-сетка, GPU-рендер (`docs/components/terminal-render.md`),
-  truecolor, скроллбэк 10К, выделение мышью, мышь в TUI (SGR), Ctrl+клик по ссылке;
-  ввод → PTY; resize → PTY.
-- Reconnect (§3.5 PLAN): ensure → снимок экрана от демона → `tail_end` → SIGWINCH ping-pong.
-  Упавшая сессия не перезапускается открытием терминала: только явный Restart.
+### 4.4 Terminal (embedded; tab groups, like VS Code editor groups)
+- The window is split into groups (`pane_grid`), each with its own tab strip; one session is in one
+  tab. Shown tab — terminal background and top line (bright in the active group); ✕ on each
+  tab (and middle mouse button) — close tab = detach, agent keeps running; last tab closes the group.
+  Layout is restored on startup, including remote node tabs (node is stored in `ui.json`);
+  legacy `ui.json` (one tab per session) merges into the first tab's group.
+- Clicking a session (rail, table) — preview, like in VS Code: temporary tab in the active group with
+  muted italic name, replaced by the next click. The tab stays open when typed into, on
+  double-click (on tab or rail row), on drag, and on explicit open (palette,
+  Open to the right). Right-click on tab: Keep open, Close others, Close all.
+- An open session is marked in the rail with its group number (ordered left-to-right, top-to-bottom);
+  the number is bright while its tab is visible on screen.
+- A tab can be dragged onto another tab (inserts before it, left bar shows target slot) or onto the
+  empty end of a strip (appends last), in its own group or another; rail rows work the same way.
+- Groups have square corners, tab strip starts at the group edge. Tab names shrink so the strip
+  fits; when even narrow tabs don't fit, the strip scrolls smoothly per pixel (wheel tick — 40 px,
+  touchpad — native delta), keeping the active tab visible; edge overlays show hidden counts
+  `‹N` / `N›` (click → adjacent hidden tab).
+- While dragging a session, a pill under the cursor shows its state and name.
+- Layout (palette, Layout section): presets "single group", "2 / 3 columns", "2 rows", "grid
+  2×2" rearrange groups without touching terminals (excess groups merge into the last one, missing ones
+  pull tabs from the fullest group); "even group sizes"; "Focus group N"; "Move tab to group N / a
+  new group" — also in the tab context menu.
+- Any input into a pane (keystrokes, paste, draft, and strip replies) keeps its preview tab open.
+- A group can be moved to a separate OS window: "Move group to a new window" in the tab menu and
+  palette. Such a window holds only its own groups (tabs, splits, intra-window drag, layout
+  commands); window title — name of the shown session. Window focus routes keys to its group. A window
+  whose last tab is closed closes itself; closing the window returns its tabs to the main window
+  (agents keep running). Group numbers in the rail span across all windows. Dragging tabs between
+  windows is not supported (iced). On restart, group windows reopen with their groups.
+- A collapsed project in the rail shows in its header the group numbers where its sessions are open.
+- An inactive tab whose session is waiting for the user has a top line in the waiting color; the hidden
+  tab counter uses the same color if any hidden tab is waiting.
+- Explicit session open — tab in the active group; side-by-side — row menu (rail, table) → Open to the
+  right / Open below, or ⇧+click: new group on the right (a session from another group moves there with its
+  terminal). Group tabs cycle with `Ctrl+Tab`; a single group can hold sessions from different nodes.
+- A tab (or session from the rail) can be dropped onto a group: center — as a tab in it, edge —
+  new group on that side; the drop target is highlighted. A group left with no
+  tabs closes; dropping outside zones cancels.
+- Pane header — SessionRow header (`SYSTEM.md` §4), connection status
+  (`reconnecting…`, etc.), `⋯` menu: Pin as role (ad-hoc only), Restart (resume),
+  Copy session id, splits, Close pane. Remote session — node pill; tunnel drop —
+  overlay card on top of frozen output, input paused.
+- Widget: alacritty_terminal grid, GPU rendering (`docs/components/terminal-render.md`),
+  truecolor, 10K scrollback, mouse selection, mouse in TUI (SGR), Ctrl+click on links;
+  input → PTY; resize → PTY.
+- Reconnect (§3.5 PLAN): ensure → screen snapshot from daemon → `tail_end` → SIGWINCH ping-pong.
+  A crashed session does not restart on terminal open: only explicit Restart.
 
-### 4.5 Инспектор (правая панель)
-Шапка — выбранная сессия (SessionRow header). Когда у сессии есть резюме (`core::summary`:
-одно-два предложения от Claude Haiku по ленте Activity), оно стоит на месте шапки, до 4 строк
-(`SYSTEM.md` §4). Резюме делает демон ноды для затихших сессий открытых проектов, пока в
-настройках включено «Session summaries» (по умолчанию да, ~$0.003 за резюме). Вкладки:
-- **Artifacts**: PR (строки как на GitHub, `SYSTEM.md` §1a), задачи Linear, ссылки и файлы
-  строками с иконкой сайта или расширением (`SYSTEM.md` § 4, Row); фильтр по виду; клик →
+### 4.5 Inspector (right panel)
+Header — selected session (SessionRow header). When a session has a summary (`core::summary`:
+one or two sentences from Claude Haiku over the Activity feed), it replaces the header, up to 4 lines
+(`SYSTEM.md` §4). Summaries are generated by the node daemon for quiet sessions in open projects while
+"Session summaries" is enabled in settings (default on, ~$0.003 per summary). Tabs:
+- **Artifacts**: PRs (GitHub-style rows, `SYSTEM.md` §1a), Linear issues, links, and files
+  as rows with site icon or extension (`SYSTEM.md` § 4, Row); filter by kind; click →
   `protoagent_sys::open_url` (Linux/macOS).
-- **Resources**: CPU, RAM (RSS дерева процессов), процессы, итоги, лимиты и `Set limits…`.
-  oom-счётчик и индикатор приближения к лимиту — план.
-- **Activity** (`views/inspector/activity.rs`): transcript агента (`core::activity`, запрос
-  `activity` к демону ноды, опрос на тике, пока вкладка открыта). Пока выводится всё, что даёт
-  transcript; что оставить — решение владельца после обкатки. Сверху вниз:
-  - «While you were away» — последний `system/away_summary` Claude (с переносом строк);
-  - «Total time» — сумма ходов (`system/turn_duration`), из неё команды, ожидание меня, время
-    модели и инструментов (`cost-state`; модель считается по параллельным вызовам и может
-    превышать итог), сообщения, отправленные, пока агент был занят (`queue-operation`);
-  - «Cost» — стоимость и токены (вход с долей из кэша, выход), по моделям; контекст сейчас
-    (вход последнего вызова) и модель; режим разрешений (`⚠` у `bypassPermissions`);
-  - «Asked, failed, shipped» — вопросы мне с ответом и ожиданием, упавшие команды, остановки
-    мной (Esc), отказы предохранителя (`permissionDecision: reject`), PR из `gh` и из `pr-link`;
-  - «Changed N files» — `+N −N`, включая правки через Bash (`bashEditDiff`; больше 10 файлов
-    за команду — смена ветки или слияние, пропускается);
-  - «Subagents» — из их собственных transcript и `.meta.json`: описание, тип, файлы, команды,
-    время или `running`;
-  - «Skills and sources» — запущенные скиллы и страницы WebFetch;
-  - «Turns» — ходы, новые сверху: промпт (`›` человек, `/` команда, `⟲` фоновая задача),
-    время, длительность и выходные токены, правки, вопросы, PR, субагенты, самая долгая
-    команда (≥ 10 с), остальное счётчиками, первая строка ответа. Чтение не показывается
-    поштучно. Упавшая команда — нейтральный ✗ и 600 (цвет только у состояний, `SYSTEM.md` §1).
-- Упавшая сессия: блок ошибки с хвостом вывода и Restart.
+- **Resources**: CPU, RAM (process tree RSS), processes, totals, limits, and `Set limits…`.
+  oom counter and approaching-limit indicator — planned.
+- **Activity** (`views/inspector/activity.rs`): agent transcript (`core::activity`,
+  `activity` request to node daemon, polled on tick while the tab is open). Currently renders everything
+  the transcript provides; what to keep will be decided by the owner after dogfooding. Top to bottom:
+  - "While you were away" — latest Claude `system/away_summary` (with line wrapping);
+  - "Total time" — sum of turns (`system/turn_duration`), broken down into commands, waiting on me,
+    model and tool time (`cost-state`; model time sums parallel calls and may
+    exceed total), messages sent while the agent was busy (`queue-operation`);
+  - "Cost" — cost and tokens (input with cache share, output), per model; current context
+    (last call input) and model; permission mode (`⚠` for `bypassPermissions`);
+  - "Asked, failed, shipped" — questions to me with answer and wait time, failed commands, user stops
+    (Esc), guardrail rejections (`permissionDecision: reject`), PRs from `gh` and `pr-link`;
+  - "Changed N files" — `+N −N`, including edits via Bash (`bashEditDiff`; more than 10 files
+    in one command is a branch switch or merge, skipped);
+  - "Subagents" — from their own transcripts and `.meta.json`: description, type, files, commands,
+    duration or `running`;
+  - "Skills and sources" — invoked skills and WebFetch pages;
+  - "Turns" — turns, newest first: prompt (`›` human, `/` command, `⟲` background task),
+    time, duration and output tokens, edits, questions, PRs, subagents, longest
+    command (≥ 10 s), the rest as counters, first line of response. File reads are not shown
+    individually. Failed command — neutral ✗ and 600 (color is reserved for states, `SYSTEM.md` §1).
+- Crashed session: error block with output tail and Restart.
 
-### 4.6 PR сессии (`Ctrl+Shift+P`)
-`views/prs.rs`: шапка «N Open / N Merged», поиск, строки PR; действия Merge (с
-подтверждением) / Review / Send log / Open (`REDESIGN.md`, решение 1).
+### 4.6 Session PRs (`Ctrl+Shift+P`)
+`views/prs.rs`: header "N Open / N Merged", search, PR rows; actions Merge (with
+confirmation) / Review / Send log / Open (`REDESIGN.md`, decision 1).
 
-### 4.7 Очередь и peek
-Очередь (`Ctrl+Shift+Q`, клик по счётчику шапки) — needs-me списком (`views/queue.rs`);
-`Ctrl+Shift+J/K` — следующий / предыдущий элемент с peek. Peek сессии: вопрос и варианты /
-хвост и Restart / PR. Peek прогона: панель текущего шага (4.3), `Enter` — экран Run.
+### 4.7 Queue and peek
+Queue (`Ctrl+Shift+Q`, click on header counter) — needs-me list (`views/queue.rs`);
+`Ctrl+Shift+J/K` — next / previous item with peek. Session peek: question and options /
+tail and Restart / PR. Run peek: current step panel (4.3), `Enter` — Run screen.
 
 ### 4.8 Node (fleet, M6)
-`views/fleet/node.rs`, `docs/ui/FLEET-DESIGN.md`: экран ноды — состояние, плашка `Sessions allowed` /
-`Sessions blocked` и кнопка `Stop sessions` / `Resume work` для этой ноды, факты (сессии по
-агентам, задержка, версия, токен), гейджи, если нода их отдаёт, её проекты и сессии; диалоги add / remove node
-и новой сессии на ноде.
+`views/fleet/node.rs`, `docs/ui/FLEET-DESIGN.md`: node screen — state, `Sessions allowed` /
+`Sessions blocked` badge and `Stop sessions` / `Resume work` button for this node, facts (sessions by
+agent, latency, version, token), gauges if the node reports them, its projects and sessions; add / remove node
+and new session on node dialogs.
 
-### 4.9 Командная палитра (`Ctrl+P`)
-- Список действий `Item {section, label, msg}`, поиск — подстрока в названии/секции.
-- Разделы (`app/palette.rs`): Attention (первой, если есть упавшие сессии), Screens,
-  Sessions, Earlier (разговоры агента без задания → adopt), Actions, Nodes (с fleet), View.
-- Управление: стрелки/Enter/Esc.
+### 4.9 Command Palette (`Ctrl+P`)
+- Action list `Item {section, label, msg}`, search — substring match in label/section.
+- Sections (`app/palette.rs`): Attention (first if there are crashed sessions), Screens,
+  Sessions, Earlier (agent conversations without an assignment → adopt), Actions, Nodes (with fleet), View.
+- Controls: arrows/Enter/Esc.
 
-### 4.10 Модалки и настройки
-Модалки: Pin as role, подтверждение удаления, инициализация проекта, предложение бюджета,
-настройки запуска, перенос сессии.
-- **Move to…** (`⋯` сессии, если нод больше одной; выбор ноды чипами и проекта списком, `docs/components/fleet.md`): абзац о том,
-  что переедет (разговор; ветка worktree, грязный — WIP-коммитом; без worktree код остаётся на
-  ноде), поле локального клона — найден по `origin` или пустое, Move неактивна без пути и плана.
-  После Move диалог показывает шаги Stop and pack → Copy (МБ) → Start here; Hide закрывает его,
-  перенос идёт дальше. Готово — новая сессия открывается здесь, исходная уходит в History;
-  ошибка — строкой в диалоге (закрыт — в журнал событий). Настройки (`⚙`, `Ctrl+,`) — страницы General (размер интерфейса, шрифт
-терминала, плотность, десктоп-уведомления, резюме сессий, headless-шаги конвейеров
-(эксперимент, по умолчанию выкл., `components/pipeline.md` §3.5) и др.) и Keyboard shortcuts.
+### 4.10 Modals and Settings
+Modals: Pin as role, delete confirmation, project initialization, budget proposal,
+launch options, session move.
+- **Move to…** (session `⋯`, when there is more than one node; node selection via chips and project via list, `docs/components/fleet.md`): paragraph explaining
+  what moves (conversation; worktree branch, dirty state via WIP commit; without a worktree, code stays on the
+  node), local clone field — found by `origin` or empty, Move disabled without a path and plan.
+  After Move, the dialog shows steps Stop and pack → Copy (MB) → Start here; Hide closes it,
+  the move continues in the background. Done — new session opens here, original moves to History;
+  error — inline line in dialog (if closed — in event log). Settings (`⚙`, `Ctrl+,`) — General pages (UI scale, terminal
+  font, density, desktop notifications, session summaries, headless pipeline steps
+  (experimental, off by default, `components/pipeline.md` §3.5), etc.) and Keyboard shortcuts.
 
-### 4.11 Клавиши
-Источник правды — `crates/ui/src/keys_table.rs` (пресеты linux и macOS, настраиваются);
-группы — `SYSTEM.md` §8, устройство — `docs/components/keys.md`.
+### 4.11 Keys
+Source of truth — `crates/ui/src/keys_table.rs` (linux and macOS presets, customizable);
+groups — `SYSTEM.md` §8, implementation — `docs/components/keys.md`.
 
-### 4.12 Внимание: план
-План, не реализовано — `docs/components/orchestration.md` §7:
-- needs-me как объект `NeedItem` от демона по всем проектам ноды (сейчас прогоны видны
-  только у загруженных проектов) — §7.1;
-- уведомления по гейтам и паузам прогонов (сейчас — только по переходам сессий), порядок
-  и таймаут гейта — §7.2;
-- экран «пока меня не было» (`protoagent report`) — §7.3;
-- секция Attention палитры гейтов и пауз прогонов не видит (только упавшие сессии).
+### 4.12 Attention: Planned
+Planned, not implemented — `docs/components/orchestration.md` §7:
+- needs-me as a `NeedItem` object from the daemon across all projects on the node (currently runs are visible
+  only for loaded projects) — §7.1;
+- notifications for run gates and pauses (currently only for session transitions), ordering,
+  and gate timeout — §7.2;
+- "while you were away" screen (`protoagent report`) — §7.3;
+- the palette's Attention section does not see run gates and pauses (only crashed sessions).
 
-## 5. Потоки
+## 5. Flows
 
-- **A. Просто спросить** (главный): `Ctrl+T` (или `+ New session`) →
-  терминал открыт → печатает запрос в TUI → ответ. Ноль форм.
-- **B. Вопрос стал задачей**: ad-hoc сессия → `Pin as role` → имя →
-  стала role-assignment в `assignments/`, session id сохранён; роль с настройками
-  сессии появилась на вкладке Roles.
-- **B2. Роль**: вкладка Roles → `+ New role` (настройки запуска подставлены из текущих) →
-  Save & start. Повторный старт открывает живую сессию роли. Поиск ролей у каждого проекта свой.
-- **C. Возврат**: Today / рельс → клик по сессии → attach к живой сессии с полной историей.
-- **D. Меня ждут**: счётчик шапки / `Ctrl+Shift+J` → peek → ответ, Restart или действие PR;
-  гейт прогона → Approve / Reject.
-- **E. Пайплайн**: Pipelines → задача → `Run` → экран Run; гейт и пауза приходят в needs-me.
-- **F. Сбой агента**: error → блок ошибки + «Restart (resume)». oom-killed — план.
-- **G. Runaway** (план): инлайн-вопрос «Kill / Continue».
-- **H. Крах UI**: сессии не замечают; повторное открытие = attach.
+- **A. Just ask** (primary): `Ctrl+T` (or `+ New session`) →
+  terminal open → type query in TUI → response. Zero forms.
+- **B. Question became a task**: ad-hoc session → `Pin as role` → name →
+  becomes a role-assignment in `assignments/`, session id preserved; role with session
+  settings appears on the Roles tab.
+- **B2. Role**: Roles tab → `+ New role` (launch options prefilled from current) →
+  Save & start. Re-starting opens the role's live session. Each project has its own role search.
+- **C. Return**: Today / rail → click session → attach to live session with full history.
+- **D. Waiting on me**: header counter / `Ctrl+Shift+J` → peek → answer, Restart, or PR action;
+  run gate → Approve / Reject.
+- **E. Pipeline**: Pipelines → task → `Run` → Run screen; gate and pause arrive in needs-me.
+- **F. Agent failure**: error → error block + "Restart (resume)". oom-killed — planned.
+- **G. Runaway** (planned): inline "Kill / Continue" prompt.
+- **H. UI crash**: sessions don't notice; reopening = attach.
 
-## 6. Не-цели v1
-Редактор кода, web/мобильный клиент, шаблоны заданий.
-(Сделано позже, раньше было здесь: десктоп-уведомления — `crates/ui/src/notify.rs`;
-git worktree на сессию — настройка запуска `worktree`.)
+## 6. Non-Goals v1
+Code editor, web/mobile client, assignment templates.
+(Implemented later, previously listed here: desktop notifications — `crates/ui/src/notify.rs`;
+per-session git worktree — `worktree` launch option.)
 
-## 7. Приёмка UI (дополняет PLAN M3/M4)
-1. Полный цикл PLAN §8 без консоли (в новой модели: `Ctrl+T` → вопрос → ответ).
-2. Ctrl+P находит любое действие ≤3 нажатий.
-3. PR-ссылка от агента появляется в инспекторе и в строке таблицы ≤5 с (poll-цикл).
-4. (план: демон пока не выдаёт oom-killed) oom-killed → одна кнопка → сессия resume с тем же agent session id.
-5. Предложение лимита применяется в один клик и попадает в профиль проекта.
-6. Обрыв/подъём демона в терминале → панель «Start daemon» → восстановление без потери истории.
-7. Ad-hoc сессия пинится в role-assignment без потери session id и истории.
+## 7. UI Acceptance Criteria (extends PLAN M3/M4)
+1. Full PLAN §8 cycle without console (in the new model: `Ctrl+T` → question → answer).
+2. Ctrl+P finds any action in ≤3 keystrokes.
+3. PR link from agent appears in inspector and table row in ≤5 s (poll loop).
+4. (planned: daemon does not report oom-killed yet) oom-killed → one button → session resumes with the same agent session id.
+5. Limit proposal applies in one click and lands in the project profile.
+6. Daemon drop/restart in terminal → "Start daemon" banner → recovery without losing history.
+7. Ad-hoc session pins into a role-assignment without losing session id or history.

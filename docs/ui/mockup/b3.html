@@ -401,7 +401,7 @@ body { font-variant-numeric: tabular-nums; }
     <button data-ov="none" aria-pressed="true">None</button><button data-ov="inbox">Attention</button><button data-ov="peek">Peek</button>
   </div>
   <div class="grp" id="g-prm"><span>PRs in session</span><button data-prmode="10" aria-pressed="true">10</button><button data-prmode="47">47</button></div>
-  <span class="note">Alt ↑↓ — по всем сессиям · Ctrl 1–9 — сессия по номеру (зажми Ctrl) · Ctrl ⇧ J — следующая ждущая · Пробел — peek · ⋮⋮ тянет проект</span>
+  <span class="note">Alt ↑↓ — all sessions · Ctrl 1–9 — session by number (hold Ctrl) · Ctrl ⇧ J — next waiting · Space — peek · ⋮⋮ drags project</span>
 </div>
 
 <div class="stage">
@@ -455,10 +455,10 @@ body { font-variant-numeric: tabular-nums; }
         <div class="tbl live" id="live"></div>
         <div style="display:flex;align-items:baseline;gap:10px;margin-top:4px"><span class="lbl">Recent</span><span class="faint" style="font-size:12px">Open resumes it here · Fork copies a live one</span><button class="more" data-ptab="history" style="margin-left:auto">All history →</button></div>
         <div class="tbl hist">
-          <div class="tr" title="7e5555eb-651b…"><span class="ag claude" title="claude">✻</span><span><span style="font-weight:500">Задержка при наборе текста в Warp</span></span><span style="font-size:12px;color:var(--green-t)">● live in Warp</span><button class="btn sm">Fork</button></div>
-          <div class="tr" title="49ebcef2-7fdd…"><span class="ag claude" title="claude">✻</span><span><span class="tree">└</span>Задержка при наборе · fork</span><span class="faint" style="font-size:12px">yesterday</span><button class="btn sm">Open</button></div>
-          <div class="tr" title="12e6243b-fd43…"><span class="ag claude" title="claude">✻</span><span>Конфликт в PR protoagent #6</span><span class="faint" style="font-size:12px">yesterday</span><button class="btn sm">Open</button></div>
-          <div class="tr" title="55bcb339-73f4…"><span class="ag claude" title="claude">✻</span><span>Дублирование сессий при спаме</span><span class="faint" style="font-size:12px">2 days ago</span><button class="btn sm">Open</button></div>
+          <div class="tr" title="7e5555eb-651b…"><span class="ag claude" title="claude">✻</span><span><span style="font-weight:500">Typing latency in Warp</span></span><span style="font-size:12px;color:var(--green-t)">● live in Warp</span><button class="btn sm">Fork</button></div>
+          <div class="tr" title="49ebcef2-7fdd…"><span class="ag claude" title="claude">✻</span><span><span class="tree">└</span>Typing latency · fork</span><span class="faint" style="font-size:12px">yesterday</span><button class="btn sm">Open</button></div>
+          <div class="tr" title="12e6243b-fd43…"><span class="ag claude" title="claude">✻</span><span>Conflict in PR protoagent #6</span><span class="faint" style="font-size:12px">yesterday</span><button class="btn sm">Open</button></div>
+          <div class="tr" title="55bcb339-73f4…"><span class="ag claude" title="claude">✻</span><span>Duplicate sessions on spam</span><span class="faint" style="font-size:12px">2 days ago</span><button class="btn sm">Open</button></div>
           <div class="tr" title="ses_e96951c71…"><span class="ag opencode" title="opencode">oc</span><span>Update command request</span><span class="faint" style="font-size:12px">3 days ago</span><button class="btn sm">Open</button></div>
         </div>
         </div>
@@ -469,18 +469,18 @@ body { font-variant-numeric: tabular-nums; }
         <div class="ppane" data-ptab-pane="history" hidden>
         <div class="rbar"><input id="hq" placeholder="Search past conversations" autocomplete="off"><span class="faint" style="font-size:12px">12 conversations · Open resumes it here · Fork copies a live one</span></div>
         <div class="tbl hist" id="hist-all">
-          <div class="tr" title="7e5555eb-651b…"><span class="ag claude" title="claude">✻</span><span><span style="font-weight:500">Задержка при наборе текста в Warp</span></span><span style="font-size:12px;color:var(--green-t)">● live in Warp</span><button class="btn sm">Fork</button></div>
-          <div class="tr" title="49ebcef2-7fdd…"><span class="ag claude" title="claude">✻</span><span><span class="tree">└</span>Задержка при наборе · fork</span><span class="faint" style="font-size:12px">yesterday</span><button class="btn sm">Open</button></div>
-          <div class="tr" title="12e6243b-fd43…"><span class="ag claude" title="claude">✻</span><span>Конфликт в PR protoagent #6</span><span class="faint" style="font-size:12px">yesterday</span><button class="btn sm">Open</button></div>
-          <div class="tr" title="55bcb339-73f4…"><span class="ag claude" title="claude">✻</span><span>Дублирование сессий при спаме</span><span class="faint" style="font-size:12px">2 days ago</span><button class="btn sm">Open</button></div>
+          <div class="tr" title="7e5555eb-651b…"><span class="ag claude" title="claude">✻</span><span><span style="font-weight:500">Typing latency in Warp</span></span><span style="font-size:12px;color:var(--green-t)">● live in Warp</span><button class="btn sm">Fork</button></div>
+          <div class="tr" title="49ebcef2-7fdd…"><span class="ag claude" title="claude">✻</span><span><span class="tree">└</span>Typing latency · fork</span><span class="faint" style="font-size:12px">yesterday</span><button class="btn sm">Open</button></div>
+          <div class="tr" title="12e6243b-fd43…"><span class="ag claude" title="claude">✻</span><span>Conflict in PR protoagent #6</span><span class="faint" style="font-size:12px">yesterday</span><button class="btn sm">Open</button></div>
+          <div class="tr" title="55bcb339-73f4…"><span class="ag claude" title="claude">✻</span><span>Duplicate sessions on spam</span><span class="faint" style="font-size:12px">2 days ago</span><button class="btn sm">Open</button></div>
           <div class="tr" title="ses_e96951c71…"><span class="ag opencode" title="opencode">oc</span><span>Update command request</span><span class="faint" style="font-size:12px">3 days ago</span><button class="btn sm">Open</button></div>
-          <div class="tr" title="6aef6230-5acc…"><span class="ag claude" title="claude">✻</span><span>Замена видеокарты на RTX 3090</span><span class="faint" style="font-size:12px">4 days ago</span><button class="btn sm">Open</button></div>
-          <div class="tr" title="ses_e96ad134f…"><span class="ag opencode" title="opencode">oc</span><span>Проверка работы</span><span class="faint" style="font-size:12px">4 days ago</span><button class="btn sm">Open</button></div>
-          <div class="tr" title="a80d9971-3aa1…"><span class="ag claude" title="claude">✻</span><span>Командный центр для терминала и сессий Claude</span><span class="faint" style="font-size:12px">5 days ago</span><button class="btn sm">Open</button></div>
-          <div class="tr" title="1b77c0de-91fa…"><span class="ag claude" title="claude">✻</span><span>Рефакторинг handle по доменам</span><span class="faint" style="font-size:12px">last week</span><button class="btn sm">Open</button></div>
-          <div class="tr" title="c3e1a2b4-77d0…"><span class="ag claude" title="claude">✻</span><span>Watch-подписка демона</span><span class="faint" style="font-size:12px">last week</span><button class="btn sm">Open</button></div>
-          <div class="tr" title="ses_e978b3a54…"><span class="ag opencode" title="opencode">oc</span><span>Проверка</span><span class="faint" style="font-size:12px">last week</span><button class="btn sm">Open</button></div>
-          <div class="tr" title="9f0e1d2c-3b4a…"><span class="ag claude" title="claude">✻</span><span>Снимок экрана при attach</span><span class="faint" style="font-size:12px">2 weeks ago</span><button class="btn sm">Open</button></div>
+          <div class="tr" title="6aef6230-5acc…"><span class="ag claude" title="claude">✻</span><span>GPU swap to RTX 3090</span><span class="faint" style="font-size:12px">4 days ago</span><button class="btn sm">Open</button></div>
+          <div class="tr" title="ses_e96ad134f…"><span class="ag opencode" title="opencode">oc</span><span>Smoke check</span><span class="faint" style="font-size:12px">4 days ago</span><button class="btn sm">Open</button></div>
+          <div class="tr" title="a80d9971-3aa1…"><span class="ag claude" title="claude">✻</span><span>Command center for terminal and Claude sessions</span><span class="faint" style="font-size:12px">5 days ago</span><button class="btn sm">Open</button></div>
+          <div class="tr" title="1b77c0de-91fa…"><span class="ag claude" title="claude">✻</span><span>Refactor handle by domain</span><span class="faint" style="font-size:12px">last week</span><button class="btn sm">Open</button></div>
+          <div class="tr" title="c3e1a2b4-77d0…"><span class="ag claude" title="claude">✻</span><span>Daemon watch subscription</span><span class="faint" style="font-size:12px">last week</span><button class="btn sm">Open</button></div>
+          <div class="tr" title="ses_e978b3a54…"><span class="ag opencode" title="opencode">oc</span><span>Check</span><span class="faint" style="font-size:12px">last week</span><button class="btn sm">Open</button></div>
+          <div class="tr" title="9f0e1d2c-3b4a…"><span class="ag claude" title="claude">✻</span><span>Screenshot on attach</span><span class="faint" style="font-size:12px">2 weeks ago</span><button class="btn sm">Open</button></div>
         </div>
         </div>
       </section>
@@ -495,18 +495,18 @@ body { font-variant-numeric: tabular-nums; }
       <!-- TERMINAL -->
       <section data-view="terminal" style="display:flex;flex-direction:column;min-height:0;flex:1" hidden>
         <div class="tabs">
-          <button class="tab on"><span class="dot wait"></span>Командный центр + Затраты</button>
-          <button class="tab"><span class="dot rev"></span>Задержка в Warp</button>
-          <button class="tab"><span class="dot err"></span>Почему не стартует ssh-agent</button>
+          <button class="tab on"><span class="dot wait"></span>Command center + Costs</button>
+          <button class="tab"><span class="dot rev"></span>Warp latency</button>
+          <button class="tab"><span class="dot err"></span>Why ssh-agent fails to start</button>
           <button class="btn quiet sm itog" data-insp="1" title="Show the inspector (Ctrl I)">◨ Inspector</button>
         </div>
         <div class="panes">
           <div class="pane ring">
-            <div class="ph"><span class="dot wait"></span><b>Командный центр для терминала</b><span class="subag on" style="font-family:var(--mono);font-size:12px" title="2 of 3 subagents running">↳ 2/3</span><span class="pill wait"><span class="dot wait"></span>waiting 2m</span><span class="st"><span title="3% of one core · 16 cores">CPU 0.2%</span><span>RAM 2.3 GB</span></span></div>
+            <div class="ph"><span class="dot wait"></span><b>Terminal command center</b><span class="subag on" style="font-family:var(--mono);font-size:12px" title="2 of 3 subagents running">↳ 2/3</span><span class="pill wait"><span class="dot wait"></span>waiting 2m</span><span class="st"><span title="3% of one core · 16 cores">CPU 0.2%</span><span>RAM 2.3 GB</span></span></div>
 <pre class="term"><span class="g">● Update(crates/ui/src/views.rs)</span>
   ⎿  Updated <span class="b">crates/ui/src/views.rs</span> with 42 additions and 9 removals
 
-● Теперь прогоню тесты и clippy по UI.
+● Now running UI tests and clippy.
 
 <span class="q"><span class="b">Bash command</span>
 
@@ -519,13 +519,13 @@ body { font-variant-numeric: tabular-nums; }
   3. No, and tell Claude what to do differently (esc)</span></pre>
           </div>
           <div class="pane">
-            <div class="ph"><span class="dot run"></span><b>Отслеживание затрат ресурсов</b><span class="pill run"><span class="dot run"></span>running</span><span class="st"><span title="412% of one core · 16 cores">CPU 26%</span><span>RAM 176 MB</span></span></div>
+            <div class="ph"><span class="dot run"></span><b>Resource cost tracking</b><span class="pill run"><span class="dot run"></span>running</span><span class="st"><span title="412% of one core · 16 cores">CPU 26%</span><span>RAM 176 MB</span></span></div>
             <div class="progress"><i></i></div>
 <pre class="term"><span class="g">● Read(crates/daemon/src/registry.rs)</span>
   ⎿  Read 412 lines
 
-● Счётчики CPU берутся из cgroup <span class="c">cpu.stat</span>, добавлю
-  накопление по запускам в stats.json.
+● CPU counters are read from cgroup <span class="c">cpu.stat</span>; adding
+  per-run accumulation in stats.json.
 
 <span class="g">● Update(crates/core/src/stats.rs)</span>
   ⎿  Updated with 58 additions and 3 removals
@@ -537,7 +537,7 @@ body { font-variant-numeric: tabular-nums; }
     </main>
 
     <aside class="insp">
-      <div class="ictx"><b id="ix-name">Командный центр для терминала и сессий Claude</b>
+      <div class="ictx"><b id="ix-name">Command center for terminal and Claude sessions</b>
         <div class="row" id="ix-row"></div></div>
       <div class="itabs"><button class="on">Artifacts<span class="n" id="art-tab">12</span></button><button>Resources</button><button>Events<span class="n">12</span></button></div>
       <div class="ipane">
@@ -591,19 +591,19 @@ body { font-variant-numeric: tabular-nums; }
     { id: 'general', name: 'General', path: '~ · one-off questions', pinned: false, open: true },
     { id: 'xyro', name: 'xyro', path: '~/projects/xyro · main', pinned: false, open: false },
   ];
-  const Q_CC = '<span class="g">● Update(crates/ui/src/views.rs)</span>\n  ⎿  Updated <span class="b">crates/ui/src/views.rs</span> with 42 additions and 9 removals\n\n● Теперь прогоню тесты и clippy по UI.\n\n<span class="q"><span class="b">Bash command</span>\n\n  <span class="c">cargo clippy -p protoagent-ui --all-targets -- -D warnings</span>\n  Lint the UI crate\n\n<span class="b">Do you want to proceed?</span>\n<span class="sel">❯ 1. Yes</span>\n  2. Yes, and don\'t ask again for cargo clippy commands\n  3. No, and tell Claude what to do differently (esc)</span>';
-  const Q_WT = '● Тест удаления грязного worktree проходит. Остался вопрос по поведению.\n\n  Если в ветке задания есть коммиты, которых нет на remote,\n  сейчас worktree <span class="b">остаётся</span> на диске. Варианты:\n\n  <span class="b">A.</span> оставить как есть и писать причину в лог\n  <span class="b">B.</span> спрашивать пользователя в UI перед удалением\n  <span class="b">C.</span> пушить ветку автоматически и удалять worktree\n\n<span class="q">Какой вариант выбрать? Отвечу и продолжу.</span>';
-  const Q_MG = '<span class="g">● Write(migrations/0042_events_v2.sql)</span>\n  ⎿  Wrote 64 lines\n\n● Миграция готова. Для проверки нужно применить её к dev-базе.\n\n<span class="q"><span class="b">Bash command</span>\n\n  <span class="c">psql $DEV_DATABASE_URL -f migrations/0042_events_v2.sql</span>\n  Apply migration to the dev database\n\n<span class="b">Do you want to proceed?</span>\n<span class="sel">❯ 1. Yes</span>\n  2. Yes, and don\'t ask again for psql commands\n  3. No, and tell Claude what to do differently (esc)</span>';
+  const Q_CC = '<span class="g">● Update(crates/ui/src/views.rs)</span>\n  ⎿  Updated <span class="b">crates/ui/src/views.rs</span> with 42 additions and 9 removals\n\n● Now running UI tests and clippy.\n\n<span class="q"><span class="b">Bash command</span>\n\n  <span class="c">cargo clippy -p protoagent-ui --all-targets -- -D warnings</span>\n  Lint the UI crate\n\n<span class="b">Do you want to proceed?</span>\n<span class="sel">❯ 1. Yes</span>\n  2. Yes, and don\'t ask again for cargo clippy commands\n  3. No, and tell Claude what to do differently (esc)</span>';
+  const Q_WT = '● The dirty worktree removal test passes. One behavior question remains.\n\n  If the assignment branch has commits not on the remote,\n  the worktree currently <span class="b">stays</span> on disk. Options:\n\n  <span class="b">A.</span> keep it as is and log the reason\n  <span class="b">B.</span> prompt the user in the UI before deleting\n  <span class="b">C.</span> push the branch automatically and delete the worktree\n\n<span class="q">Which option should I pick? Reply and I\'ll continue.</span>';
+  const Q_MG = '<span class="g">● Write(migrations/0042_events_v2.sql)</span>\n  ⎿  Wrote 64 lines\n\n● Migration is ready. Need to apply it to the dev database to verify.\n\n<span class="q"><span class="b">Bash command</span>\n\n  <span class="c">psql $DEV_DATABASE_URL -f migrations/0042_events_v2.sql</span>\n  Apply migration to the dev database\n\n<span class="b">Do you want to proceed?</span>\n<span class="sel">❯ 1. Yes</span>\n  2. Yes, and don\'t ask again for psql commands\n  3. No, and tell Claude what to do differently (esc)</span>';
   const sessions = [
-    { id: 'cc', pid: 'protoagent', name: 'Командный центр для терминала', st: 'wait', when: '2m', meta: ['<span class="add">+1.4k</span>', '<span class="del">−290</span>'], prs: true, sub: { active: 2, total: 3 }, agent: 'claude', sid: '8992da63', cpu: 3, ram: '2.3 GB', q: Q_CC, ans: ['Yes', 'Yes, don\'t ask again for cargo clippy', 'No, tell Claude what to do'], msg: 'Wants to run: cargo clippy -p protoagent-ui' },
-    { id: 'wt', pid: 'protoagent', name: 'Тесты для worktree', st: 'wait', when: '6m', meta: ['pa/worktree-tests', '<span class="add">+92</span>', '<span class="del">−4</span>'], agent: 'claude', sid: '3f1c09ab', cpu: 0, ram: '410 MB', q: Q_WT, ans: ['A', 'B', 'C'], msg: 'Какой вариант выбрать? A / B / C' },
-    { id: 'rc', pid: 'protoagent', name: 'Отслеживание затрат ресурсов', st: 'run', sub: { active: 0, total: 2 }, when: '12m', meta: ['pa/resource-costs', '<span class="add">+58</span>', '<span class="del">−3</span>'], agent: 'claude', sid: 'b551de9d', cpu: 412, ram: '176 MB' },
-    { id: 'wp', pid: 'protoagent', name: 'Задержка при наборе в Warp', st: 'rev', when: '1h', meta: ['PR ready'], prs: [{ n: 47, t: 'Batch PTY writes', s: 'rv', ci: 'ok', add: 18, del: 6, when: 'in review 1h' }], agent: 'claude', sid: '7e5555eb', cpu: 0, ram: '96 MB', msg: 'Finished with changes · PR #47 ready for review' },
-    { id: 'mg', pid: 'meta', name: 'Миграция схемы событий', st: 'wait', when: '1m', meta: ['pa/events-v2', '<span class="add">+311</span>', '<span class="del">−120</span>'], agent: 'claude', sid: 'c04e77d1', cpu: 1, ram: '520 MB', q: Q_MG, ans: ['Yes', 'Yes, don\'t ask again for psql', 'No, tell Claude what to do'], msg: 'Wants to run: psql … -f migrations/0042_events_v2.sql' },
-    { id: 'au', pid: 'meta', name: 'Аудит PR команды', st: 'run', when: '8m', meta: [], audit: true, sub: { active: 4, total: 6 }, agent: 'claude', sid: '9a7b3c2e', cpu: 22, ram: '310 MB' },
-    { id: 'idx', pid: 'meta', name: 'Индексы для отчётов', st: 'run', when: '4m', meta: ['pa/report-indexes', '<span class="add">+17</span>'], agent: 'opencode', sid: 'ses_a1b2c3', cpu: 96, ram: '240 MB' },
-    { id: 'ssh', pid: 'general', name: 'Почему не стартует ssh-agent', st: 'err', when: 'exit 1', meta: ['~', 'failed after 40s'], agent: 'claude', sid: '5d2e8f10', cpu: 0, ram: '—', msg: 'Exited with code 1 after 40s', tail: '$ ssh-add ~/.ssh/id_ed25519\n<span class="e">Could not open a connection to your authentication agent.</span>\n$ eval $(ssh-agent -s)\n<span class="e">ssh-agent: /run/user/1000/ssh-agent.sock: Permission denied</span>\n<span class="e">Error: exit status 1</span>' },
-    { id: 'ap', pid: 'protoagent', name: 'Запуск приложения', st: 'done', when: '3h', meta: ['main', 'no changes'], agent: 'opencode', sid: 'ses_e978b3', cpu: 0, ram: '—', msg: 'Done · no changes' },
+    { id: 'cc', pid: 'protoagent', name: 'Terminal command center', st: 'wait', when: '2m', meta: ['<span class="add">+1.4k</span>', '<span class="del">−290</span>'], prs: true, sub: { active: 2, total: 3 }, agent: 'claude', sid: '8992da63', cpu: 3, ram: '2.3 GB', q: Q_CC, ans: ['Yes', 'Yes, don\'t ask again for cargo clippy', 'No, tell Claude what to do'], msg: 'Wants to run: cargo clippy -p protoagent-ui' },
+    { id: 'wt', pid: 'protoagent', name: 'Worktree tests', st: 'wait', when: '6m', meta: ['pa/worktree-tests', '<span class="add">+92</span>', '<span class="del">−4</span>'], agent: 'claude', sid: '3f1c09ab', cpu: 0, ram: '410 MB', q: Q_WT, ans: ['A', 'B', 'C'], msg: 'Which option to pick? A / B / C' },
+    { id: 'rc', pid: 'protoagent', name: 'Resource cost tracking', st: 'run', sub: { active: 0, total: 2 }, when: '12m', meta: ['pa/resource-costs', '<span class="add">+58</span>', '<span class="del">−3</span>'], agent: 'claude', sid: 'b551de9d', cpu: 412, ram: '176 MB' },
+    { id: 'wp', pid: 'protoagent', name: 'Typing latency in Warp', st: 'rev', when: '1h', meta: ['PR ready'], prs: [{ n: 47, t: 'Batch PTY writes', s: 'rv', ci: 'ok', add: 18, del: 6, when: 'in review 1h' }], agent: 'claude', sid: '7e5555eb', cpu: 0, ram: '96 MB', msg: 'Finished with changes · PR #47 ready for review' },
+    { id: 'mg', pid: 'meta', name: 'Events schema migration', st: 'wait', when: '1m', meta: ['pa/events-v2', '<span class="add">+311</span>', '<span class="del">−120</span>'], agent: 'claude', sid: 'c04e77d1', cpu: 1, ram: '520 MB', q: Q_MG, ans: ['Yes', 'Yes, don\'t ask again for psql', 'No, tell Claude what to do'], msg: 'Wants to run: psql … -f migrations/0042_events_v2.sql' },
+    { id: 'au', pid: 'meta', name: 'Team PR audit', st: 'run', when: '8m', meta: [], audit: true, sub: { active: 4, total: 6 }, agent: 'claude', sid: '9a7b3c2e', cpu: 22, ram: '310 MB' },
+    { id: 'idx', pid: 'meta', name: 'Report indexes', st: 'run', when: '4m', meta: ['pa/report-indexes', '<span class="add">+17</span>'], agent: 'opencode', sid: 'ses_a1b2c3', cpu: 96, ram: '240 MB' },
+    { id: 'ssh', pid: 'general', name: 'Why ssh-agent fails to start', st: 'err', when: 'exit 1', meta: ['~', 'failed after 40s'], agent: 'claude', sid: '5d2e8f10', cpu: 0, ram: '—', msg: 'Exited with code 1 after 40s', tail: '$ ssh-add ~/.ssh/id_ed25519\n<span class="e">Could not open a connection to your authentication agent.</span>\n$ eval $(ssh-agent -s)\n<span class="e">ssh-agent: /run/user/1000/ssh-agent.sock: Permission denied</span>\n<span class="e">Error: exit status 1</span>' },
+    { id: 'ap', pid: 'protoagent', name: 'App launch', st: 'done', when: '3h', meta: ['main', 'no changes'], agent: 'opencode', sid: 'ses_e978b3', cpu: 0, ram: '—', msg: 'Done · no changes' },
   ];
   const AG = { claude: '✻', opencode: 'oc' };
   // CPU as a share of the machine: 100% = every core busy
@@ -883,26 +883,26 @@ body { font-variant-numeric: tabular-nums; }
 
   // ── roles: saved session templates of a project; the rail shows only what runs ──
   const roles = [
-    ['Test writer', 'claude', 'Покрывай тестами изменения в текущей ветке. Сначала интеграционные тесты демона, затем юнит-тесты. Не меняй прод-код без вопроса.', true, 'wt'],
-    ['Resource tracker', 'claude', 'Следи за затратами CPU/RAM сессий, собирай статистику по запускам в stats.json и предлагай лимиты.', true, 'rc'],
-    ['PR reviewer', 'claude', 'Проверь открытые PR проекта: корректность, тесты, CLAUDE.md. Оставляй ревью через gh pr review, не мержи.', true, null],
-    ['Release manager', 'claude', 'Собери changelog с прошлого тега, проверь CI на main, подготовь тег и черновик релиза.', true, null],
-    ['Refactor: UI', 'claude', 'Дроби большие функции в crates/ui, логику не меняй. Один PR на домен.', false, null],
-    ['Docs keeper', 'opencode', 'Синхронизируй docs/components с кодом после каждого мержа в main.', false, null],
-    ['Clippy fixer', 'claude', 'Прогоняй clippy на новом stable и чини предупреждения отдельными PR.', false, null],
-    ['Flaky hunter', 'claude', 'Прогоняй тесты демона в цикле, находи нестабильные, чини корень.', false, null],
-    ['Security audit', 'claude', 'Проверь unsafe, обработку путей, права файлов в ~/.protoagent. Отчёт в issue.', false, null],
-    ['Perf: terminal', 'claude', 'Профилируй рендер терминала при потоке 1 ГБ вывода, найди узкие места.', false, null],
-    ['Dependency bumps', 'opencode', 'Обнови зависимости workspace, прогоняй тесты, один PR на крейт.', false, null],
-    ['Issue triage', 'claude', 'Разбери новые issue: метки, дубли, воспроизведение.', false, null],
-    ['macOS port', 'claude', 'Работай по docs/PLAN.md M7: сборка и PTY на macOS.', false, null],
-    ['Fleet: TLS', 'claude', 'M6: транспорт TLS между нодами, pairing по коду.', false, null],
-    ['Packaging', 'opencode', 'AppImage и .deb для релизов, проверка install.sh.', false, null],
-    ['Benchmarks', 'claude', 'criterion-бенчи для RotatingLog и hub.', false, null],
-    ['Onboarding doc', 'opencode', 'Перепиши README для новичка: установка, первый запуск, роли.', false, null],
-    ['Theme tokens', 'claude', 'Перенеси токены Radix slate в crates/ui/src/theme.rs.', false, null],
-    ['Accessibility', 'claude', 'Проверь контраст и фокус клавиатуры во всех экранах.', false, null],
-    ['Log analyzer', 'claude', 'Разбери daemon.err за неделю, сгруппируй ошибки, заведи задачи.', false, null],
+    ['Test writer', 'claude', 'Cover changes in the current branch with tests. Start with daemon integration tests, then unit tests. Do not change production code without asking.', true, 'wt'],
+    ['Resource tracker', 'claude', 'Monitor session CPU/RAM usage, collect per-run statistics in stats.json, and suggest limits.', true, 'rc'],
+    ['PR reviewer', 'claude', 'Review open project PRs: correctness, tests, CLAUDE.md. Leave reviews via gh pr review, do not merge.', true, null],
+    ['Release manager', 'claude', 'Compile changelog since the last tag, verify CI on main, prepare the tag and release draft.', true, null],
+    ['Refactor: UI', 'claude', 'Split large functions in crates/ui without changing logic. One PR per domain.', false, null],
+    ['Docs keeper', 'opencode', 'Sync docs/components with code after each merge to main.', false, null],
+    ['Clippy fixer', 'claude', 'Run clippy on the new stable toolchain and fix warnings in separate PRs.', false, null],
+    ['Flaky hunter', 'claude', 'Run daemon tests in a loop, find flaky ones, and fix the root cause.', false, null],
+    ['Security audit', 'claude', 'Audit unsafe code, path handling, and file permissions in ~/.protoagent. Report findings in an issue.', false, null],
+    ['Perf: terminal', 'claude', 'Profile terminal rendering under a 1 GB output stream and identify bottlenecks.', false, null],
+    ['Dependency bumps', 'opencode', 'Update workspace dependencies, run tests, one PR per crate.', false, null],
+    ['Issue triage', 'claude', 'Triage new issues: labels, duplicates, reproduction.', false, null],
+    ['macOS port', 'claude', 'Work through docs/PLAN.md M7: macOS build and PTY.', false, null],
+    ['Fleet: TLS', 'claude', 'M6: TLS transport between nodes, code-based pairing.', false, null],
+    ['Packaging', 'opencode', 'AppImage and .deb for releases, verify install.sh.', false, null],
+    ['Benchmarks', 'claude', 'Criterion benchmarks for RotatingLog and hub.', false, null],
+    ['Onboarding doc', 'opencode', 'Rewrite README for newcomers: installation, first launch, roles.', false, null],
+    ['Theme tokens', 'claude', 'Port Radix slate tokens to crates/ui/src/theme.rs.', false, null],
+    ['Accessibility', 'claude', 'Verify contrast and keyboard focus across all screens.', false, null],
+    ['Log analyzer', 'claude', 'Review the past week of daemon.err, group errors, and file issues.', false, null],
   ].map(([name, agent, prompt, star, sid], i) => ({ id: 'r' + i, pid: 'protoagent', name, agent, prompt, star, sid, last: sid ? '' : ['yesterday', '2 days ago', '5 days ago', 'last week', 'never'][i % 5], worktree: i % 3 !== 2, mem: i % 4 === 0 ? '4G' : '' }));
   sessions.find(s => s.id === 'wt').role = 'Test writer';
   sessions.find(s => s.id === 'rc').role = 'Resource tracker';

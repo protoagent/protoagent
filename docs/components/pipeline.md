@@ -1,63 +1,63 @@
-# Конвейеры (pipelines)
+# Pipelines
 
-Версия: 0.3 (2026-11-07) · Статус: движок влит (трекер #180); что не доделано — §9
-Связи: [`../FACTORY.md`](../FACTORY.md) (§3.1 что есть, §4 разрывы G1–G19, §7 задачи A1–A10),
-[`verification.md`](verification.md) (`requires`, `verdict`, задачи V1–V6),
-[`orchestration.md`](orchestration.md) (§6.1 `ctl.sock` сессии и песочница: O1, O1b, O2).
+Version: 0.3 (2026-11-07) · Status: engine merged (tracker #180); remaining work — §9
+Related: [`../FACTORY.md`](../FACTORY.md) (§3.1 current state, §4 gaps G1–G19, §7 tasks A1–A10),
+[`verification.md`](verification.md) (`requires`, `verdict`, tasks V1–V6),
+[`orchestration.md`](orchestration.md) (§6.1 session `ctl.sock` and sandbox: O1, O1b, O2).
 
-**Изменения против 0.2:**
-- документ описывает код, а не план; задачи T0–T11 сведены в таблицу (§9);
-- `Handoff` — durable ack после записи `run.json`, а не `try_send` с немедленным ответом (§4);
-- движок просыпается раз в 1 с, канал — `std::sync::mpsc::sync_channel` (§4);
-- `Notify` — строка в логе демона; needs-me читает прогоны из снимка проекта (§4, §8; #177);
-- сверки файла handoff на `Stop`, окружения run-шага и обхода проектов для восстановления `runs.json` в коде нет: отмечены
-  как разрывы со ссылками на задачи A (§9);
-- правило: run-шаги идемпотентны (§3.4, G8);
-- поля `requires` и `verdict` — план (§3.1, verification.md).
-
----
-
-## 1. Цель
-
-Собирать в проекте **любой конвейер** из шагов: агент, команда или скрипт, решение человека.
-Следующий шаг стартует сам, а человек вмешивается там, где нужен. Каждый шаг — живая сессия:
-её видно во встроенном терминале, в неё можно войти, и она переживает рестарт демона.
-
-**Не цели v1:**
-- параллельные шаги (DAG);
-- условия и выражения в TOML;
-- библиотека шагов между проектами;
-- автодеплой; автомёрж — не функция движка: его делает конвейер `pr-merge` (FACTORY §5.3);
-- редактор конвейеров в UI;
-- учёт стоимости;
-- шаги на других нодах fleet;
-- opencode в шаге `agent` (§11).
+**Changes since 0.2:**
+- document describes the code rather than a plan; tasks T0–T11 are summarized in a table (§9);
+- `Handoff` is a durable ack after `run.json` is written, rather than `try_send` with an immediate reply (§4);
+- engine wakes up once per 1 s, channel is `std::sync::mpsc::sync_channel` (§4);
+- `Notify` is a log line in the daemon; needs-me reads runs from the project snapshot (§4, §8; #177);
+- handoff file check on `Stop`, run-step environment, and project scanning to recover `runs.json` are not in the code: marked
+  as gaps with links to A-tasks (§9);
+- rule: run steps are idempotent (§3.4, G8);
+- `requires` and `verdict` fields are planned (§3.1, verification.md).
 
 ---
 
-## 2. Карта кода
+## 1. Goal
 
-| Что | Где |
+Assemble **any pipeline** in a project from steps: agent, command or script, human decision.
+The next step starts automatically, and a human intervenes where needed. Each step is a live session:
+it is visible in the built-in terminal, can be attached to, and survives a daemon restart.
+
+**Non-goals for v1:**
+- parallel steps (DAG);
+- conditions and expressions in TOML;
+- cross-project step library;
+- auto-deploy; auto-merge is not an engine feature: it is handled by the `pr-merge` pipeline (FACTORY §5.3);
+- pipeline editor in the UI;
+- cost accounting;
+- steps on other fleet nodes;
+- opencode in an `agent` step (§11).
+
+---
+
+## 2. Code Map
+
+| What | Where |
 |---|---|
-| Спецификация, разбор, `list`, `resolve_roles`, `duration_opt` | `core/src/pipeline/spec.rs` |
+| Spec, parsing, `list`, `resolve_roles`, `duration_opt` | `core/src/pipeline/spec.rs` |
 | `Run`, `StepRun`, `StepState`, `HistoryItem` | `core/src/pipeline/run.rs` |
 | `Event`, `Action` | `core/src/pipeline/mod.rs` |
-| Автомат `next`, `render_prompt`, `STEP_CONTRACT`, `HANDOFF_ALLOW` | `core/src/pipeline/next.rs` |
-| Доверие | `core/src/pipeline/trust.rs` |
-| Метрики ретро `aggregate` | `core/src/pipeline/metrics.rs` |
-| Запросы, поток движка, watcher | `daemon/src/pipelines.rs` |
-| Задания шагов (`assignment_new_step`), профиль `sh` | `daemon/src/assignments.rs`, `core/src/profiles.rs` |
-| Протокол, CLI | `protocol/src/lib.rs`, `cli/src/main.rs` |
-| UI: граф, экран прогона, needs-me | `ui/src/pipeline_view.rs`, `ui/src/views/run.rs`, `ui/src/app/runs.rs`, `ui/src/views/queue.rs` |
-| Тесты | `core/tests/fixtures/pipeline/`, `core/tests/pipeline_metrics.rs`, `daemon/tests/pipeline.rs` |
+| State machine `next`, `render_prompt`, `STEP_CONTRACT`, `HANDOFF_ALLOW` | `core/src/pipeline/next.rs` |
+| Trust | `core/src/pipeline/trust.rs` |
+| Retro metrics `aggregate` | `core/src/pipeline/metrics.rs` |
+| Requests, engine thread, watcher | `daemon/src/pipelines.rs` |
+| Step assignments (`assignment_new_step`), `sh` profile | `daemon/src/assignments.rs`, `core/src/profiles.rs` |
+| Protocol, CLI | `protocol/src/lib.rs`, `cli/src/main.rs` |
+| UI: graph, run screen, needs-me | `ui/src/pipeline_view.rs`, `ui/src/views/run.rs`, `ui/src/app/runs.rs`, `ui/src/views/queue.rs` |
+| Tests | `core/tests/fixtures/pipeline/`, `core/tests/pipeline_metrics.rs`, `daemon/tests/pipeline.rs` |
 
 ---
 
-## 3. Модель
+## 3. Model
 
-### 3.1. Конвейер — файл в проекте
+### 3.1. A Pipeline Is a File in the Project
 
-`<проект>/.protoagent/pipelines/<name>.toml`:
+`<project>/.protoagent/pipelines/<name>.toml`:
 
 ```toml
 name = "feature"
@@ -101,72 +101,72 @@ run = "gh pr checks --watch --fail-fast"
 on_fail = "code"
 ```
 
-Ровно одно из полей `role` / `agent` / `run` / `gate` задаёт вид шага.
+Exactly one of `role` / `agent` / `run` / `gate` specifies the step kind.
 
-| Поле | Виды | Смысл |
+| Field | Kinds | Meaning |
 |---|---|---|
-| `id` | все | уникален в конвейере, `[a-z0-9-]+` |
-| `role` | agent | роль из `roles.json` по id или имени; снимок ролей берётся при старте прогона |
-| `agent`, `args`, `prompt`, `mem_max` | agent | встроенная роль, те же поля, что у `Role` |
-| `run` | run | команда для `sh -c` в worktree прогона |
-| `gate` | gate | текст вопроса человеку |
-| `timeout` | agent, run | `"90s"`, `"20m"`, `"2h"`, больше 0; по умолчанию agent 120m, run 30m |
-| `on_fail` | agent, run, gate | id **более раннего** шага, куда вернуться |
-| `max_attempts` | с `on_fail` | сколько раз можно вернуться в цель `on_fail` (счётчик `attempt` цели), по умолчанию 3 |
+| `id` | all | unique within the pipeline, `[a-z0-9-]+` |
+| `role` | agent | role from `roles.json` by id or name; roles snapshot is taken at run start |
+| `agent`, `args`, `prompt`, `mem_max` | agent | inline role, same fields as `Role` |
+| `run` | run | command for `sh -c` in the run's worktree |
+| `gate` | gate | question text for the human |
+| `timeout` | agent, run | `"90s"`, `"20m"`, `"2h"`, greater than 0; default agent 120m, run 30m |
+| `on_fail` | agent, run, gate | id of an **earlier** step to loop back to |
+| `max_attempts` | with `on_fail` | how many times execution can loop back to the `on_fail` target (target's `attempt` counter), default 3 |
 
-**План (verification.md P2, P3; задачи V1, V3, V4), в коде нет:**
-- `requires = ["gate", "review"]` — шаг стартует, только если перечисленные более ранние шаги
-  завершены и их результат не устарел; ссылка вперёд — ошибка `BadRequires`; `Skip` человеком
-  засчитывается;
-- `verdict = true` — только у agent-шага: шаг закрывается `protoagent handoff --verdict ok|reject
-  --finding "…"`, `handoff` без вердикта — провал `no verdict`. Вердикт приходит через `ctl.sock`
-  шага (orchestration.md §6.1), поэтому V4 ждёт A2 и A5.
+**Planned (verification.md P2, P3; tasks V1, V3, V4), not in code:**
+- `requires = ["gate", "review"]` — the step starts only if the listed earlier steps
+  are done and their output is not stale; a forward reference is a `BadRequires` error; human `Skip`
+  counts;
+- `verdict = true` — agent steps only: the step closes with `protoagent handoff --verdict ok|reject
+  --finding "…"`, `handoff` without a verdict fails with `no verdict`. The verdict arrives over the step's
+  `ctl.sock` (orchestration.md §6.1), so V4 waits on A2 and A5.
 
-**Что считается провалом шага:**
-- agent: `protoagent handoff --blocked`, выход сессии без handoff, `timeout`;
-- run: ненулевой exit code, выход без кода, `timeout`;
+**What counts as a step failure:**
+- agent: `protoagent handoff --blocked`, session exit without handoff, `timeout`;
+- run: non-zero exit code, exit without code, `timeout`;
 - gate: Reject;
-- любой шаг: ошибка действия движка (`CreateStep`, `OpenStep`, …) становится `Event::Blocked`.
+- any step: an engine action error (`CreateStep`, `OpenStep`, …) becomes `Event::Blocked`.
 
-Провал при `on_fail` возвращает прогон назад (attempt цели + 1). Без `on_fail`, или когда
-`max_attempts` исчерпан, прогон встаёт на **паузу** (а не падает): человек выбирает retry, skip или
-abort. Превышение `max_minutes` (плюс время удержания, §4) — прогон `Failed`, текущий шаг
-останавливается.
+Failure with `on_fail` loops the run back (target attempt + 1). Without `on_fail`, or when
+`max_attempts` is exhausted, the run **pauses** (rather than failing): the human chooses retry, skip, or
+abort. Exceeding `max_minutes` (plus held time, §4) marks the run `Failed`, and the current step
+is stopped.
 
-### 3.2. Подстановки и окружение
+### 3.2. Substitutions and Environment
 
-Промпт agent-шага — шаблон. Подставляются **пути**, а не содержимое файлов:
+An agent step prompt is a template. **Paths** are substituted, not file contents:
 
-| Подстановка | Значение |
+| Substitution | Value |
 |---|---|
 | `{task}` | `<run_dir>/task.md` |
-| `{handoff}` | `<run_dir>/handoff-<step>.md` ближайшего более раннего `Done`-шага с сессией (gate пропускается) или `""`. Если это run-шаг, файла может не быть (G3 → A1) |
-| `{feedback}` | `<run_dir>/feedback-<step>-<attempt>.md` при `attempt > 0`, иначе `""` |
+| `{handoff}` | `<run_dir>/handoff-<step>.md` of the nearest earlier `Done` step with a session (gates are skipped) or `""`. If that is a run step, the file may not exist (G3 → A1) |
+| `{feedback}` | `<run_dir>/feedback-<step>-<attempt>.md` when `attempt > 0`, otherwise `""` |
 | `{run_dir}` | `<workdir>/.protoagent/runs/<run_id>` |
 
-К промпту дописывается **договор шага** (`STEP_CONTRACT`):
+The **step contract** (`STEP_CONTRACT`) is appended to the prompt:
 > When the step is complete, write a summary for the next step to `<run_dir>/handoff-<step>.md`
 > and run `protoagent handoff`. If you cannot complete it, run
 > `protoagent handoff --blocked "<reason>"`.
 
-Агентам с `AgentCaps::user_prompt` (Claude и `agy`) рендерится промпт шага и добавляется
-`--add-dir <run_dir>` (`pipeline_add_dir`), а для Claude ещё `--allowedTools 'Bash(protoagent handoff:*)'`
-(`pipeline_allowed_tools`): агент работает в worktree, а `run_dir` лежит вне его; без `--add-dir`
-режим `acceptEdits` / `accept-edits` спросит права на запись handoff, а для `agy` в ролях/шагах
-конвейера нужен `--mode auto` или `--dangerously-skip-permissions` для запуска `protoagent handoff`.
-Оба флага variadic, поэтому `cmd_suffix` ставит промпт **перед** args (для `agy` — `-i` или `-p`
-в headless-шаге). Другим агентам (opencode) промпт и договор не рендерятся (§11, вопрос 1).
+For agents with `AgentCaps::user_prompt` (Claude and `agy`), the step prompt is rendered and
+`--add-dir <run_dir>` (`pipeline_add_dir`) is added, and for Claude also `--allowedTools 'Bash(protoagent handoff:*)'`
+(`pipeline_allowed_tools`): the agent runs in the worktree while `run_dir` lives outside it; without `--add-dir`,
+`acceptEdits` / `accept-edits` mode prompts for permission to write the handoff, and `agy` in pipeline roles/steps
+needs `--mode auto` or `--dangerously-skip-permissions` to run `protoagent handoff`.
+Both flags are variadic, so `cmd_suffix` places the prompt **before** args (for `agy`, `-i` or `-p`
+in a headless step). For other agents (opencode), the prompt and contract are not rendered (§11, question 1).
 
-**Окружение run-шага — план (G2 → A1, V5), в коде нет:** `PROTOAGENT_RUN_DIR`, `PROTOAGENT_STEP`,
-`PROTOAGENT_ATTEMPT`, `PROTOAGENT_TASK`, `PROTOAGENT_BRANCH`, ставятся в `manager/spawn.rs` по
-`Assignment.step` (решение #175). Пока их нет, скрипт не знает папку прогона: не прочтёт
-`task.md` и feedback (G4) и не напишет свой handoff.
+**Run-step environment — planned (G2 → A1, V5), not in code:** `PROTOAGENT_RUN_DIR`, `PROTOAGENT_STEP`,
+`PROTOAGENT_ATTEMPT`, `PROTOAGENT_TASK`, `PROTOAGENT_BRANCH`, set in `manager/spawn.rs` from
+`Assignment.step` (decision #175). Until these exist, a script does not know the run directory: it cannot read
+`task.md` and feedback (G4) or write its own handoff.
 
-### 3.3. Прогон на диске
+### 3.3. Run on Disk
 
-`<проект>/.protoagent/runs/<run_id>/` (в `.gitignore` проекта, его пишет `store.rs`). Единственный
-писатель `run.json` — поток движка (§4); `RunStart` пишет первый `run.json` до того, как движок
-узнал путь.
+`<project>/.protoagent/runs/<run_id>/` (in the project's `.gitignore`, written by `store.rs`). The sole
+writer of `run.json` is the engine thread (§4); `RunStart` writes the initial `run.json` before the engine
+knows the path.
 
 ```
 run.json                 state (§5), "v": 1
@@ -175,64 +175,64 @@ handoff-<step>.md        written by an agent (a script once A1 lands)
 feedback-<step>-<n>.md   written by the engine on a loop: what failed + last 200 lines
 ```
 
-`~/.protoagent/runs.json` — пути к `run.json` незавершённых прогонов, пишет только движок; прогон
-уходит из него на `Done` / `Failed` / `Aborted` и при удалении. Если файл потерян, незавершённые
-прогоны после рестарта **не поднимаются**: обхода проектов нет (`pipelines.rs::recover`).
+`~/.protoagent/runs.json` — paths to `run.json` of unfinished runs, written only by the engine; a run
+is removed from it on `Done` / `Failed` / `Aborted` and on deletion. If the file is lost, unfinished
+runs **do not come back** after a restart: there is no project scan (`pipelines.rs::recover`).
 
-### 3.4. Шаги как задания
+### 3.4. Steps as Assignments
 
-**Каждый** шаг agent и run — обычное задание с полем `run = <run_id>`:
-- agent: `Role` (из снимка ролей или встроенная) → `assignment()`, плюс `run`, `worktree` и
-  `branch` прогона;
-- run: `agent = "sh"`, `prompt = <команда>`. Встроенный профиль `sh` (`launch = "sh -c"`,
-  `resume = ""`, `detect.kind = "none"`) получает команду через `cmd_suffix`; человеку для своих
-  сессий он не предлагается. Вывод — обычный лог, его можно открыть в терминале. Бюджеты, группы
-  процессов и reaper работают как у любой сессии.
+**Every** agent and run step is a regular assignment with `run = <run_id>`:
+- agent: `Role` (from the roles snapshot or inline) → `assignment()`, plus the run's `run`, `worktree`, and
+  `branch`;
+- run: `agent = "sh"`, `prompt = <command>`. The built-in `sh` profile (`launch = "sh -c"`,
+  `resume = ""`, `detect.kind = "none"`) receives the command via `cmd_suffix`; it is not offered to humans
+  for their own sessions. Output is a regular log that can be opened in the terminal. Budgets, process
+  groups, and the reaper work like any other session.
 
-Имя задания шага: `"{pipeline}·{run_id[..4]}: {step}"`.
+Step assignment name: `"{pipeline}·{run_id[..4]}: {step}"`.
 
-Задания с `run`:
-- не подпадают под правило «одна живая сессия на роль»;
-- не создают свой worktree и не удаляют его при удалении;
-- не поднимаются `resume_on_start`: их поднимает движок (§4).
+Assignments with `run`:
+- are exempt from the "one live session per role" rule;
+- do not create their own worktree and do not delete it on deletion;
+- are not started by `resume_on_start`: the engine brings them up (§4).
 
-**Run-шаги идемпотентны (G8).** После краха демона run-шаг выполняется заново с нуля: у `sh` нет
-resume. Команда или скрипт run-шага обязаны выдерживать повтор: `gh pr view || gh pr create`,
-повторный push безопасен, деплой сверяет версию. Кодом это не закрывается; так написаны
-`steps/*.sh` фабрики (`pr.sh`, FACTORY §5.2).
+**Run steps are idempotent (G8).** After a daemon crash, a run step restarts from scratch: `sh` has no
+resume. A run step's command or script must tolerate re-execution: `gh pr view || gh pr create`,
+repeated push is safe, deploy checks the version. Code does not enforce this; that is how the factory's
+`steps/*.sh` are written (`pr.sh`, FACTORY §5.2).
 
-### 3.5. Headless-шаги
+### 3.5. Headless Steps
 
-`headless = true` у шага `agent`/`role` агента с `AgentCaps::headless` (Claude и `agy`): движок ставит
-`spec.headless = true` у задания шага — демон запускает процесс через `PtyChild::spawn_pipes` с
-`AgentKind::headless_interactive_args` (у Claude — `-p --input-format stream-json --output-format
-stream-json --verbose --replay-user-messages --include-partial-messages --permission-prompt-tool stdio`,
-у `agy` — `--input-format stream-json --output-format stream-json`), отправляет промпт в stdin и
-пишет NDJSON в лог сессии. Бюджеты, reaper и правила завершения (handoff — `Done`, выход без
-handoff — провал, timeout) те же, что у обычного шага. `parse` отклоняет флаг у неподдерживаемых
-агентов и у `run`/`gate`.
+`headless = true` on an `agent`/`role` step for an agent with `AgentCaps::headless` (Claude and `agy`): the engine sets
+`spec.headless = true` on the step assignment — the daemon spawns the process via `PtyChild::spawn_pipes` with
+`AgentKind::headless_interactive_args` (for Claude: `-p --input-format stream-json --output-format
+stream-json --verbose --replay-user-messages --include-partial-messages --permission-prompt-tool stdio`;
+for `agy`: `--input-format stream-json --output-format stream-json`), sends the prompt on stdin, and
+writes NDJSON to the session log. Budgets, reaper, and completion rules (handoff → `Done`, exit without
+handoff → failure, timeout) are the same as for a regular step. `parse` rejects the flag on unsupported
+agents and on `run`/`gate`.
 
-- **Согласие.** Включено по умолчанию (`prefs.headless_steps = true`, можно отключить в Settings);
-  согласие `RunStart { headless }` пишется в `Run.headless` и переживает рестарт демона; без него
-  шаг идёт в терминале, как обычный.
-- **Разрешения и UI.** Вопросы `can_use_tool` перехватывает `HeadlessStreamScanner` и кладёт в
-  `Session::asks` → очередь внимания (`needs_me` / peek) и `feed_pane`, где оператор отвечает
-  кнопками, а открытие сессии шага показывает полную headless-ленту. Для автономных шагов без
-  участия человека роли по-прежнему можно дать `--permission-mode acceptEdits` или `dontAsk` с
-  явным `--allowedTools` (`research/context-permissions.md`).
-- **Итог шага.** `step_result` читает последнее событие `result` из хвоста лога (стоимость,
-  ходы, длительность, `is_error`, число `permission_denials`); `step_results` собирает их для
-  headless-шагов показанных прогонов, снимок проекта несёт `step_results` по id задания. Итог
-  считается при чтении, а не пишется в `run.json`: `result` приходит после `handoff`, а писатель
-  `run.json` — только движок. Экран прогона дописывает итог к последнему `handoff`/`failed`
-  шага в History: `handoff · $0.0054 · 7 turns · 1 denied`.
+- **Consent.** Enabled by default (`prefs.headless_steps = true`, can be disabled in Settings);
+  `RunStart { headless }` consent is persisted in `Run.headless` and survives a daemon restart; without it,
+  the step runs in the terminal as usual.
+- **Permissions and UI.** `can_use_tool` prompts are intercepted by `HeadlessStreamScanner` and placed into
+  `Session::asks` → the attention queue (`needs_me` / peek) and `feed_pane`, where the operator responds
+  with buttons, and opening the step session shows the full headless feed. For autonomous steps without
+  human involvement, a role can still be given `--permission-mode acceptEdits` or `dontAsk` with
+  explicit `--allowedTools` (`research/context-permissions.md`).
+- **Step summary.** `step_result` reads the last `result` event from the tail of the log (cost,
+  turns, duration, `is_error`, count of `permission_denials`); `step_results` collects them for
+  headless steps of displayed runs, and the project snapshot carries `step_results` by assignment id. The summary
+  is computed on read rather than written to `run.json`: `result` arrives after `handoff`, and only the engine
+  writes `run.json`. The run screen appends the summary to the step's last `handoff`/`failed` entry
+  in History: `handoff · $0.0054 · 7 turns · 1 denied`.
 
-Проверено экспериментом (Haiku, конвейер из одного шага): 15 с от старта до `done`, $0.005;
-провал без handoff ставит прогон на паузу; составная команда с неразрешённой частью отклонена.
+Verified experimentally (Haiku, single-step pipeline): 15 s from start to `done`, $0.005;
+failing without handoff pauses the run; a compound command with a disallowed part is rejected.
 
 ---
 
-## 4. Движок в демоне
+## 4. Engine in the Daemon
 
 ```
 conn thread: Event (RunStart→Recover, RunAction) ──┐
@@ -246,247 +246,246 @@ worker completions (Done, internal) ──────────────�
                                                                            └─ cleanup pool (2): Stop, Delete
 ```
 
-- **Один поток движка — единственный писатель `run.json` и `runs.json`**, своя блокировка для них
-  не нужна. Блокирующие действия вынесены в два ленивых пула воркеров с ограниченными очередями
-  (`bounded(256)`): `engine-step-*` (4 потока: `CreateWorktree`, `CreateStep`, `OpenStep`) и
-  `engine-clean-*` (2 потока: `Stop`, `Delete`). Воркеры не пишут `run.json` — они возвращают
-  результат движку по внутреннему каналу `Done`, так что медленный `git worktree add`, `Stop`
-  (до 5–13 с) или `RunDelete` одного прогона не блокируют тики и `handoff` других прогонов.
-  Задания создаются через `assignment_new_step` / `assignment_open`, которые сами берут
-  `assign_lock` и `spawn_lock`. Внешняя очередь создаётся в `Manager::new`, поэтому запросы,
-  пришедшие до старта потока, ждут в ней.
-- **Сериализация внутри прогона:** для одного `run.json` одновременно исполняется не более одного
-  шагового действия (`in_flight`); последующие действия цепочки (`CreateWorktree` → `CreateStep` →
-  `OpenStep`) и отложенный `RunDelete` ждут его завершения, а дубликаты (`Recover`) отбрасываются.
-  Если прогон был прерван (`Abort`) или шаг пропущен пока шёл `OpenStep`, движок сразу отправляет
-  `Stop` открытой сессии по приходу `Done::StepOpened`.
-- **Очередь полна** → `try_send` возвращает ошибку «pipeline engine is busy» (тест
-  `inv_pipeline_queue_flood`). Watcher при полной очереди пробуждение пропускает: движок и так
-  посмотрит на сессии.
-- **Ответы:** `RunStart` и `RunAction` — сразу после постановки в очередь. `RunDelete` ждёт
-  результата до 120 с. **`Handoff` — durable ack:** демон отвечает, когда новый `run.json` записан,
-  но до исполнения действий, и ждёт до 30 с. Подтверждённый handoff переживает `kill -9`. CLI
-  `handoff` ждёт ответа 1 с и всегда выходит с кодом 0: медленный ответ или ошибку агент не видит
+- **A single engine thread is the sole writer of `run.json` and `runs.json`**, so no separate lock is
+  needed for them. Blocking actions are offloaded to two lazy worker pools with bounded queues
+  (`bounded(256)`): `engine-step-*` (4 threads: `CreateWorktree`, `CreateStep`, `OpenStep`) and
+  `engine-clean-*` (2 threads: `Stop`, `Delete`). Workers do not write `run.json` — they return
+  results to the engine over an internal `Done` channel, so a slow `git worktree add`, `Stop`
+  (up to 5–13 s), or `RunDelete` on one run does not block ticks or `handoff` for other runs.
+  Assignments are created via `assignment_new_step` / `assignment_open`, which acquire
+  `assign_lock` and `spawn_lock` themselves. The external queue is created in `Manager::new`, so requests
+  arriving before the thread starts wait in it.
+- **Per-run serialization:** at most one step action (`in_flight`) executes at a time for a given `run.json`;
+  subsequent actions in the chain (`CreateWorktree` → `CreateStep` → `OpenStep`) and a deferred `RunDelete`
+  wait for it to finish, and duplicate `Recover` requests are dropped.
+  If a run was aborted (`Abort`) or a step was skipped while `OpenStep` was in flight, the engine immediately sends
+  `Stop` to the opened session when `Done::StepOpened` arrives.
+- **Queue full** → `try_send` returns the error "pipeline engine is busy" (test
+  `inv_pipeline_queue_flood`). When the queue is full, the watcher skips the wakeup: the engine will inspect
+  sessions anyway.
+- **Replies:** `RunStart` and `RunAction` reply immediately after enqueueing. `RunDelete` waits for
+  completion up to 120 s. **`Handoff` is a durable ack:** the daemon replies once the new `run.json` is written,
+  before executing actions, and waits up to 30 s. An acknowledged handoff survives `kill -9`. The `handoff`
+  CLI waits 1 s for a reply and always exits 0: the agent does not see a slow reply or error
   (G6 → A2).
-- **Пробуждения:** сообщение, изменение реестра (`Wake` от `pipeline-watch`) или тик 1 с. На
-  каждом пробуждении `tick()` отдаёт каждому активному прогону `Event::Now` и `Event::Session`
-  текущего `Running`-шага (`alive`, `idle`, `waiting`, `exit_code`). Запись на диск — только если
-  изменилось что-то кроме `now`.
-- **Таймеры** решает `next` по `Run.now`: шаг — `since + timeout`, прогон —
-  `created_at + max_minutes + held_secs`. Пауза и открытый gate «держат» часы (`held_since`); при
-  `Resume` / `Approve` / `Reject` / `Retry` / `Skip` время удержания прибавляется к `held_secs` и
-  сдвигает `since` текущего шага. Время, пока сессия `waiting`, в `timeout` шага идёт (G7 → A6).
-- **Двухфазный старт шага:** `CreateStep` → `assignment_new_step` → исполнитель пишет
-  `Starting { assignment }` → `OpenStep` → `assignment_open` → `Running`. Повторно открываемое
-  задание (возврат, `Retry`) переводит в `Starting` сам `next`. `OpenStep` исполняется, только если
-  шаг всё ещё `Starting` с тем же заданием. Крах между файлом задания и `Starting` оставляет лишнее
-  задание (G17 → A7).
-- **Завершение agent-шага** — только событием `Handoff` (или `Blocked`). Сверки
-  `handoff-<step>.md` на `Stop` нет: агент, забывший `protoagent handoff`, держит шаг до таймаута
-  (G5 → A2). Выход сессии agent-шага без handoff — провал.
-- **`Input`** (feedback при возврате) `next` выпускает только на `Session { alive, idle, !waiting }`;
-  исполнитель перепроверяет `idle && !waiting` прямо перед отправкой, иначе возвращает текст в
+- **Wakeups:** a message, a registry change (`Wake` from `pipeline-watch`), or the 1 s tick. On
+  each wakeup, `tick()` delivers `Event::Now` and `Event::Session` for the current `Running` step
+  (`alive`, `idle`, `waiting`, `exit_code`) to every active run. Writes to disk happen only when
+  something other than `now` changed.
+- **Timers** are evaluated by `next` using `Run.now`: step — `since + timeout`, run —
+  `created_at + max_minutes + held_secs`. Pausing and an open gate "hold" the clock (`held_since`); on
+  `Resume` / `Approve` / `Reject` / `Retry` / `Skip`, the held duration is added to `held_secs` and
+  shifts the current step's `since`. Time spent while a session is `waiting` counts toward the step `timeout` (G7 → A6).
+- **Two-phase step start:** `CreateStep` → `assignment_new_step` → executor writes
+  `Starting { assignment }` → `OpenStep` → `assignment_open` → `Running`. Re-opening an
+  assignment (loop-back, `Retry`) transitions to `Starting` inside `next` itself. `OpenStep` executes only if
+  the step is still `Starting` with the same assignment. A crash between writing the assignment file and `Starting`
+  leaves an orphan assignment (G17 → A7).
+- **Agent step completion** happens only via `Handoff` (or `Blocked`). There is no check for
+  `handoff-<step>.md` on `Stop`: an agent that forgets `protoagent handoff` holds the step until timeout
+  (G5 → A2). An agent step session exiting without handoff is a failure.
+- **`Input`** (loop-back feedback) is emitted by `next` only on `Session { alive, idle, !waiting }`;
+  the executor re-checks `idle && !waiting` right before sending, otherwise returning the text to
   `pending_input`.
-- **`Notify`** — только строка в логе демона. Needs-me берёт gate и паузу не отсюда, а из
-  прогонов в снимке проекта (§8); отметка внимания на уровне ноды — план O4
+- **`Notify`** is only a log line in the daemon. Needs-me gets gates and pauses from
+  runs in the project snapshot (§8), not from here; node-level attention tracking is planned in O4
   (`orchestration.md` §7.1, #343).
-- **Восстановление:** поток движка стартует **после** `resume_on_start` (`server.rs`), читает
-  `runs.json`, заново открывает `Running`-шаги, чья сессия остановлена крахом (`Stopped`, код −1),
-  и отдаёт каждому прогону `Event::Recover`. Прогон стартует тем же `Recover` сразу после
+- **Recovery:** the engine thread starts **after** `resume_on_start` (`server.rs`), reads
+  `runs.json`, re-opens `Running` steps whose session stopped from a crash (`Stopped`, code −1),
+  and sends `Event::Recover` to each run. A new run starts with the same `Recover` right after
   `RunStart`.
-- **Сессии шагов** движок останавливает только у текущего шага: при `Abort`, `Skip` и таймауте.
-  Сессии завершённых шагов живут (нужны для возвратов) и после конца прогона (G9 → A3).
+- **Step sessions:** the engine stops only the current step's session on `Abort`, `Skip`, and timeout.
+  Completed step sessions stay alive (needed for loop-backs) even after the run finishes (G9 → A3).
 
 ---
 
-## 5. Типы (`core::pipeline`)
+## 5. Types (`core::pipeline`)
 
-Источник правды — код: `spec.rs`, `run.rs`, `mod.rs`. Здесь — то, что нужно, чтобы читать
+Source of truth is the code: `spec.rs`, `run.rs`, `mod.rs`. Below is what you need to read
 `run.json`.
 
 - `Pipeline { name, description, worktree, max_minutes, steps }`, `Step { id, kind, timeout,
   on_fail, max_attempts }`, `StepKind::{Role, Agent, Run, Gate}` (`untagged`).
-- `parse(toml, roles)` — два прохода: сначала `toml::Table` (ошибки называют шаг и поле), потом
-  serde и дефолты. `SpecError`: `Toml`, `NoSteps`, `BadId`, `DuplicateId`, `NoKind`, `ManyKinds`,
+- `parse(toml, roles)` — two passes: first `toml::Table` (errors name the step and field), then
+  serde and defaults. `SpecError`: `Toml`, `NoSteps`, `BadId`, `DuplicateId`, `NoKind`, `ManyKinds`,
   `OnFailForward`, `UnknownRole`, `BadTimeout`.
-- `Run { v: 1, id, pipeline (снимок), roles (снимок), workdir, worktree, branch, state, cursor,
+- `Run { v: 1, id, pipeline (snapshot), roles (snapshot), workdir, worktree, branch, state, cursor,
   steps, history (≤ 500), created_at, now, held_secs, held_since }`.
 - `RunState`: `running`, `paused`, `done`, `failed`, `aborted`.
-- `StepRun { attempt, state, pending_input, prev_assignment }`; `StepState` (тег `state`):
+- `StepRun { attempt, state, pending_input, prev_assignment }`; `StepState` (`state` tag):
   `pending`, `starting`, `running`, `gate`, `done`, `failed`.
-- `HistoryItem { at, step, attempt, event, detail }`; события: `started`, `handoff`, `exited`,
+- `HistoryItem { at, step, attempt, event, detail }`; events: `started`, `handoff`, `exited`,
   `failed`, `gate`, `approved`, `rejected`, `returned`, `retry`, `skipped`, `paused`, `resumed`,
   `aborted`, `done`.
 - `Event`: `Handoff`, `Blocked`, `Session`, `Approve`, `Reject`, `Retry`, `Skip`, `Pause`, `Resume`,
   `Abort`, `Now`, `Recover`. `Action`: `CreateWorktree`, `CreateStep`, `OpenStep`, `Input`, `Stop`,
   `WriteFeedback`, `Notify`.
-- `next(&Run, &Event) -> (Run, Vec<Action>)` — чистая функция: без IO и часов. Событие не для
-  текущего шага — no-op; повтор события даёт тот же результат, что одно событие.
+- `next(&Run, &Event) -> (Run, Vec<Action>)` — pure function: no IO or clock access. An event not for
+  the current step is a no-op; repeating an event yields the same result as a single event.
 
-Возврат по `on_fail`: `WriteFeedback`, шаги между целью и текущим сбрасываются в `Pending`, их
-задание запоминается в `prev_assignment`, и повторный старт открывает его, а не создаёт новое.
-Цель — agent-шаг → текст «Step `x` failed … Read feedback, fix it, then run `protoagent handoff`»
-кладётся в `pending_input`.
+Loop-back on `on_fail`: `WriteFeedback`, steps between the target and current step are reset to `Pending`, their
+assignment is saved in `prev_assignment`, and restarting re-opens it rather than creating a new one.
+If the target is an agent step, the text "Step `x` failed … Read feedback, fix it, then run `protoagent handoff`"
+is placed into `pending_input`.
 
 ---
 
-## 6. Протокол и CLI
+## 6. Protocol and CLI
 
-Ответы — JSON `core::pipeline::Run`; протокол от `core` не зависит, как с `ProjectSnapshot`.
+Replies are JSON `core::pipeline::Run`; `protocol` does not depend on `core`, just like `ProjectSnapshot`.
 
-| Запрос | Ответ |
+| Request | Reply |
 |---|---|
-| `Pipelines { workdir }` | список конвейеров проекта с ошибками разбора |
-| `RunStart { workdir, pipeline, task, trust, headless? }` | `Run`; без доверия — `ERR_UNTRUSTED` (§7); `headless` — согласие на headless-шаги (§3.5) |
-| `Runs { workdir }` | `Vec<Run>` (CLI; UI берёт прогоны из снимка проекта) |
-| `RunAction { workdir, run, verb, reason }` | `ok`; verb: `approve`, `reject`, `retry`, `skip`, `pause`, `resume`, `abort`; `reason` для `reject` |
-| `RunDelete { workdir, run }` | `ok`: удаление заданий шагов (и `prev_assignment`), worktree по правилам `remove_worktree`, папки |
-| `Handoff { name, blocked }` | `ok` после записи `run.json` (§4) |
+| `Pipelines { workdir }` | list of project pipelines with parse errors |
+| `RunStart { workdir, pipeline, task, trust, headless? }` | `Run`; without trust — `ERR_UNTRUSTED` (§7); `headless` — consent for headless steps (§3.5) |
+| `Runs { workdir }` | `Vec<Run>` (CLI; the UI reads runs from the project snapshot) |
+| `RunAction { workdir, run, verb, reason }` | `ok`; verb: `approve`, `reject`, `retry`, `skip`, `pause`, `resume`, `abort`; `reason` for `reject` |
+| `RunDelete { workdir, run }` | `ok`: deletes step assignments (and `prev_assignment`), worktree per `remove_worktree` rules, run directory |
+| `Handoff { name, blocked }` | `ok` after `run.json` is written (§4) |
 
-`Assignment.run: String` (`serde(default, skip_serializing_if)`); в `NewAssignment` поля нет: шаги
-создаёт только движок.
+`Assignment.run: String` (`serde(default, skip_serializing_if)`); `NewAssignment` omits the field: only the engine
+creates steps.
 
 CLI:
 - `protoagent pipelines`;
 - `protoagent run <pipeline> "<task>" | --task-file F [--trust]`;
 - `protoagent runs`;
 - `protoagent run <approve|reject|retry|skip|pause|resume|abort|rm> <run>`;
-- `protoagent handoff [--blocked "<reason>"]` — сессия из `PROTOAGENT_SESSION`, выход всегда 0,
-  ожидание 1 с.
+- `protoagent handoff [--blocked "<reason>"]` — session from `PROTOAGENT_SESSION`, always exits 0,
+  waits 1 s.
 
-Любой клиент сокета, в том числе сессия шага, может выполнить `run approve` своего gate или
-`run … --trust`: сокет не различает человека и агента (G10 → A5 = orchestration.md §6.1).
+Any socket client, including a step session, can run `run approve` on its own gate or
+`run … --trust`: the socket does not distinguish human from agent (G10 → A5 = orchestration.md §6.1).
 
 ---
 
-## 7. Доверие к конвейерам
+## 7. Pipeline Trust
 
-Шаг `run` — произвольная команда из файла репозитория. Поэтому:
-- команды выполняются только по явному `RunStart`;
-- `RunStart` сравнивает текст TOML и `.protoagent/steps/`-скриптов, упомянутых в `run`, с копией,
-  которую человек подтвердил: `~/.protoagent/trusted/<FNV-1a пути TOML>.json`. Хранится весь текст,
-  сравнение побайтное;
-- не совпало → `ERR_UNTRUSTED`, команды и скрипты перечислены в тексте ошибки. UI показывает их в
-  модалке и по подтверждению шлёт `RunStart { trust: true }`; CLI — `--trust`.
+A `run` step is an arbitrary command from a repository file. Therefore:
+- commands execute only on an explicit `RunStart`;
+- `RunStart` compares the text of the TOML and any `.protoagent/steps/` scripts referenced in `run` against
+  the copy approved by the human: `~/.protoagent/trusted/<FNV-1a of TOML path>.json`. The full text is stored,
+  compared byte-for-byte;
+- on mismatch → `ERR_UNTRUSTED`, with commands and scripts listed in the error message. The UI shows them in
+  a modal and sends `RunStart { trust: true }` on confirmation; the CLI uses `--trust`.
 
-Не входят в снимок: проектные профили `.protoagent/agents.d` (могут задать произвольный `launch`) и
-args ролей из `roles.json` (G11 → A4).
+Excluded from the snapshot: project profiles in `.protoagent/agents.d` (can specify an arbitrary `launch`) and
+role args from `roles.json` (G11 → A4).
 
 ---
 
 ## 8. UI
 
-Сделано по макету `docs/ui/mockup/pipeline.html` (#177, U1–U6):
-- прогоны и конвейеры приходят в `ProjectSnapshot`, отдельного запроса `Runs` UI не делает;
-- вкладка **Pipelines**: список с ошибками разбора, превью графа, запуск с задачей, модалка
-  доверия;
-- **экран прогона**: граф шагов (узлы — виджеты в `row!`, рёбра и дуги возвратов — canvas под
-  ними), панель шага, действия `RunAction`;
-- прогон — **одна строка** в таблице сессий;
-- **needs-me из двух источников**: сессии и прогоны (`RunState::Paused` или текущий `Gate`) с
-  кнопками Approve / Reject или Retry / Skip / Abort;
-- без анимации: перерисовка, только когда прогон изменился.
+Implemented per mockup `docs/ui/mockup/pipeline.html` (#177, U1–U6):
+- runs and pipelines arrive in `ProjectSnapshot`; the UI makes no separate `Runs` request;
+- **Pipelines** tab: list with parse errors, graph preview, start with task, trust modal;
+- **run screen**: step graph (nodes are widgets in `row!`, edges and loop-back arcs are a canvas beneath
+  them), step panel, `RunAction` buttons;
+- a run is **one row** in the sessions table;
+- **needs-me from two sources**: sessions and runs (`RunState::Paused` or a current `Gate`) with
+  Approve / Reject or Retry / Skip / Abort buttons;
+- no animations: repaints only when the run changes.
 
-Показа метрик `aggregate` в UI нет. Итог headless-шага (§3.5) — в History экрана прогона.
+`aggregate` metrics are not displayed in the UI. Headless step summaries (§3.5) appear in History on the run screen.
 
 ---
 
-## 9. Статус и что осталось
+## 9. Status and Remaining Work
 
-Задачи v0.2 (трекер #180):
+Tasks for v0.2 (tracker #180):
 
-| T | Что | Issue → PR | Статус |
+| T | What | Issue → PR | Status |
 |---|---|---|---|
-| T0 | проверки на живом Claude | #169 | результаты в §12; доверие к папке worktree → A8 |
-| T1 | типы и фикстуры | #170 → #184 | влито |
-| T2 | разбор и валидация | #171 → #186 | влито |
-| T3 | автомат `next` (+ удержание часов, `pending_input`, повтор задания) | #172, #190 → #187, #199 | влито |
-| T4 | задания шагов, профиль `sh` | #173, #191 → #188, #202 | влито |
-| T5, T9 | протокол, CLI, `handoff` | #174 → #189 | влито; `ERR_NOT_IMPLEMENTED` не понадобился |
-| T6 | движок | #175 → #204 | влито; окружение шага → A1, сирота в `CreateStep` → A7 |
-| T7 | доверие | #176 → #200, #204 | влито; снимок неполон → A4 |
-| T8 | UI | #177 (U1–U6) → #205, #207–#211 | влито; метрик в UI нет |
-| T10 | e2e и `kill -9` | #178 → #206 | влито (`daemon/tests/pipeline.rs`) |
-| T11 | метрики ретро | #179 → #201 | влито; потребитель — только тесты |
+| T0 | checks against live Claude | #169 | results in §12; worktree folder trust → A8 |
+| T1 | types and fixtures | #170 → #184 | merged |
+| T2 | parsing and validation | #171 → #186 | merged |
+| T3 | `next` state machine (+ held clock, `pending_input`, assignment reuse) | #172, #190 → #187, #199 | merged |
+| T4 | step assignments, `sh` profile | #173, #191 → #188, #202 | merged |
+| T5, T9 | protocol, CLI, `handoff` | #174 → #189 | merged; `ERR_NOT_IMPLEMENTED` not needed |
+| T6 | engine | #175 → #204 | merged; step env → A1, orphan in `CreateStep` → A7 |
+| T7 | trust | #176 → #200, #204 | merged; incomplete snapshot → A4 |
+| T8 | UI | #177 (U1–U6) → #205, #207–#211 | merged; no metrics in UI |
+| T10 | e2e and `kill -9` | #178 → #206 | merged (`daemon/tests/pipeline.rs`) |
+| T11 | retro metrics | #179 → #201 | merged; tests are the only consumer |
 
-Разрывы кода (подробно — FACTORY §4, задачи — FACTORY §7):
+Code gaps (details — FACTORY §4, tasks — FACTORY §7):
 
-| G | Что | Задача |
+| G | What | Task |
 |---|---|---|
-| G2, G3, G4 | нет окружения run-шага; `{handoff}` может указывать на несуществующий файл; run-шаг не получает feedback | A1 (verification.md V5) |
-| G5, G6 | нет сверки handoff-файла; CLI молчит о сбое handoff | A2 |
-| G9 | сессии завершённых шагов и прогона не останавливаются | A3 |
-| G11 | доверие не покрывает `agents.d` и args ролей | A4 |
-| G10, G18 | сокет не различает человека и агента; агент наследует секреты окружения | A5 = orchestration.md §6.1 (O1, O1b, O2) |
-| G7 | `waiting` съедает `timeout` шага | A6 |
-| G17 | лишнее задание после краха в `CreateStep` | A7 |
-| G13 | диалог доверия Claude к папке worktree | A8 |
-| G12 | два прогона в одном checkout без worktree | A10 |
-| G8 | повтор run-шага после краха | правило §3.4, кодом не закрывается |
+| G2, G3, G4 | no run-step environment; `{handoff}` may point to a missing file; run step receives no feedback | A1 (verification.md V5) |
+| G5, G6 | no handoff-file check; CLI stays silent on handoff failure | A2 |
+| G9 | sessions of completed steps and finished runs are not stopped | A3 |
+| G11 | trust does not cover `agents.d` and role args | A4 |
+| G10, G18 | socket does not distinguish human from agent; agent inherits env secrets | A5 = orchestration.md §6.1 (O1, O1b, O2) |
+| G7 | `waiting` consumes the step `timeout` | A6 |
+| G17 | orphan assignment after crash in `CreateStep` | A7 |
+| G13 | Claude trust dialog for the worktree directory | A8 |
+| G12 | two runs in the same checkout without worktree | A10 |
+| G8 | re-running a run step after a crash | rule §3.4, not enforced in code |
 
-Новые поля шага `requires`, `verdict` и метрики вердиктов — verification.md V1–V6.
+New step fields `requires`, `verdict`, and verdict metrics — verification.md V1–V6.
 
-**Ретро** — agent-шаг в конвейере пользователя, отдельной функциональности нет. `aggregate(runs)`
-считает только по `run.json`, часов не читает: `states` по состоянию; `steps[id].attempts` /
-`max_attempts`; `steps[id].secs` от `started`/`gate` до следующей записи шага; `failures` —
-`detail` записей `failed` с подсчётом (отклонённый gate пишет `rejected` и `failed` — считается один раз); `pauses` / `paused_secs`. Защита от правки
-агентом `.protoagent/` — run-шаг после ретро:
+**Retro** is an agent step in the user's pipeline; there is no dedicated feature. `aggregate(runs)`
+reads only `run.json`, without touching the clock: `states` by state; `steps[id].attempts` /
+`max_attempts`; `steps[id].secs` from `started`/`gate` to the next record for the step; `failures` —
+`detail` of `failed` entries with counts (a rejected gate logs `rejected` and `failed` — counted once); `pauses` / `paused_secs`. Guard against an agent modifying
+`.protoagent/` — a run step after retro:
 
 ```toml
 [[step]]
 id = "retro"
 agent = "claude"
-prompt = "Прочитай метрики прогонов и предложи улучшения конвейера в {handoff}. Не правь .protoagent/."
+prompt = "Read the run metrics and suggest pipeline improvements in {handoff}. Do not edit .protoagent/."
 
 [[step]]
 id = "retro-guard"
-# падает, если агент тронул roles.json, pipelines/ или что-то ещё в .protoagent/
+# fails if the agent touched roles.json, pipelines/, or anything else in .protoagent/
 run = "git diff --quiet -- .protoagent/ && test -z \"$(git ls-files --others --exclude-standard -- .protoagent/)\""
 ```
 
 ---
 
-## 10. Риски
+## 10. Risks
 
-| Риск | Митигация |
+| Risk | Mitigation |
 |---|---|
-| Агент говорит «готово», а сделал не то | run-шаги проверки, решает exit code; gate; позже `requires` и `verdict` (verification.md) |
-| Бесконечный цикл | `max_attempts` (по умолчанию 3), `timeout` шага, `max_minutes` прогона |
-| Handoff потерян (крах) | durable ack: ответ после записи `run.json`; `Recover` |
-| Handoff не дошёл (очередь полна, агент забыл вызвать) | **открыто**: CLI выходит 0 молча, сверки файла нет — шаг висит до таймаута (G5, G6 → A2) |
-| Двойной старт шага | двухфазный `Starting`; `next` игнорирует события не текущего шага; `ensure` под `spawn_lock` |
-| Двойной побочный эффект run-шага после краха | правило «run-шаги идемпотентны» (§3.4, G8) |
-| Ввод попал в диалог прав | `Input` только при `idle && !waiting`, проверка прямо перед отправкой |
-| Чужой репозиторий с командами | подтверждённая копия текста (§7); дыра через `agents.d` и роли — A4 |
-| Агент сам одобряет свой gate | **открыто**: сокет не различает клиента (G10 → A5) |
-| Путь от агента | у `handoff` нет путей, движок знает их сам |
-| Reaper забирает код выхода | команд в обход сессий нет: run-шаг — задание и сессия |
-| Процессы копятся | **открыто**: сессии завершённых шагов живут (G9 → A3) |
+| Agent says "done" but did the wrong thing | verification run steps, exit code decides; gate; later `requires` and `verdict` (verification.md) |
+| Infinite loop | `max_attempts` (default 3), step `timeout`, run `max_minutes` |
+| Handoff lost (crash) | durable ack: reply after writing `run.json`; `Recover` |
+| Handoff did not arrive (queue full, agent forgot to call) | **open**: CLI exits 0 silently, no file check — step hangs until timeout (G5, G6 → A2) |
+| Double step start | two-phase `Starting`; `next` ignores events not for the current step; `ensure` under `spawn_lock` |
+| Double side effect of run step after crash | "run steps are idempotent" rule (§3.4, G8) |
+| Input lands in permissions dialog | `Input` only on `idle && !waiting`, re-checked right before sending |
+| Untrusted repo with commands | approved copy of text (§7); loophole via `agents.d` and roles — A4 |
+| Agent approves its own gate | **open**: socket does not distinguish clients (G10 → A5) |
+| Path supplied by agent | `handoff` takes no paths; the engine knows them itself |
+| Reaper steals exit code | no commands outside sessions: a run step is an assignment and a session |
+| Processes accumulate | **open**: completed step sessions stay alive (G9 → A3) |
 
-## 11. Открытые вопросы
+## 11. Open Questions
 
-1. opencode в agent-шаге: сейчас не-Claude агенту промпт и договор шага не передаются. Старт без
-   промпта и первое сообщение через `Input` после старта — делать в v1?
-2. Результат прогона — PR, который открывает шаг конвейера (как в примере), или ветка?
+1. opencode in an agent step: currently non-Claude agents do not receive the prompt or step contract. Start without
+   a prompt and send the first message via `Input` after startup — do this in v1?
+2. Is the run output a PR opened by a pipeline step (as in the example), or a branch?
 
-Закрыт: `.protoagent/runs/` не попадает в git — `store.rs` пишет `.protoagent/.gitignore` с `/runs/`.
+Closed: `.protoagent/runs/` stays out of git — `store.rs` writes `.protoagent/.gitignore` with `/runs/`.
 
-## 12. Результаты T0
+## 12. T0 Results
 
-Проверено 2026-11-06 на Claude Code 2.1.310 (macOS), `--model haiku`. Пункты 1–3 и 6 — через
-`claude -p` (там вопрос о правах становится отказом), 4–5 — в интерактивной сессии в PTY, ввод как
-у `Action::Input` (текст, затем отдельно `\r`), события снимались хуками `Stop` / `Notification` /
-`UserPromptSubmit`. У каждой проверки прав был контрольный прогон.
+Tested on 2026-11-06 on Claude Code 2.1.310 (macOS), `--model haiku`. Items 1–3 and 6 via
+`claude -p` (where permission prompts become denials), 4–5 in an interactive PTY session, input as
+in `Action::Input` (text, then separate `\r`), events captured via `Stop` / `Notification` /
+`UserPromptSubmit` hooks. Every permission check had a control run.
 
-| # | Проверка | Результат |
+| # | Check | Result |
 |---|---|---|
-| 1 | `--add-dir <run_dir>` + `acceptEdits`, запись `handoff-x.md` вне worktree | **Да**, без вопроса. Контроль без `--add-dir`: запись отклонена. |
-| 2 | `protoagent handoff` при `--allowedTools 'Bash(protoagent handoff:*)'` | **Да**, без вопроса. Контроль без allowlist: «This command requires approval». Allowlist добавлен в args agent-шага (§3.2). |
-| 3 | Промпт 7,8 КБ (`'`, `"`, `$`, `` ` ``, `\`, `;`, `&&`, переводы строк) через `sh -c` в кавычках `shell_quote` | **Да**: argv совпадает побайтово (`cmp`), Claude видит маркеры в начале и в конце. |
-| 4 | `Input` + `\r` в `idle`-сессию / в `waiting` (диалог прав) | `idle`: уходит сообщение (`UserPromptSubmit`, затем `Stop`). `waiting`: текст теряется, а `\r` **выбирает подсвеченный «1. Yes» и одобряет команду**. Ограничение `idle && !waiting` обязательно. |
-| 5 | `Stop` после прерывания по Esc | **Не приходит** (12 с после Esc только `UserPromptSubmit`). Сессия остаётся не `idle` до следующего хода, и `pending_input` ждёт. Это безопасная сторона: Esc нажимает человек у терминала, его следующий ход закончится `Stop`. |
-| 6 | `--add-dir` перед позиционным промптом | **Ошибка подтвердилась**: `claude -p --add-dir /r 'prompt'` → «Input must be provided…», промпт ушёл в каталоги. С промптом перед args всё работает. Исправлено в `Assignment::cmd_suffix`: промпт идёт перед args во всех сессиях. |
+| 1 | `--add-dir <run_dir>` + `acceptEdits`, writing `handoff-x.md` outside worktree | **Yes**, no prompt. Control without `--add-dir`: write denied. |
+| 2 | `protoagent handoff` with `--allowedTools 'Bash(protoagent handoff:*)'` | **Yes**, no prompt. Control without allowlist: "This command requires approval". Allowlist added to agent step args (§3.2). |
+| 3 | 7.8 KB prompt (`'`, `"`, `$`, `` ` ``, `\`, `;`, `&&`, newlines) via `sh -c` quoted with `shell_quote` | **Yes**: argv matches byte-for-byte (`cmp`), Claude sees markers at the start and end. |
+| 4 | `Input` + `\r` in `idle` session / in `waiting` (permissions dialog) | `idle`: message goes through (`UserPromptSubmit`, then `Stop`). `waiting`: text is lost, and `\r` **selects the highlighted "1. Yes" and approves the command**. The `idle && !waiting` guard is mandatory. |
+| 5 | `Stop` after interrupting with Esc | **Does not fire** (for 12 s after Esc only `UserPromptSubmit`). Session stays non-`idle` until the next turn, and `pending_input` waits. That fails safe: a human at the terminal presses Esc, and their next turn ends with `Stop`. |
+| 6 | `--add-dir` before positional prompt | **Bug confirmed**: `claude -p --add-dir /r 'prompt'` → "Input must be provided…", prompt was parsed as directories. Putting the prompt before args fixes it. Fixed in `Assignment::cmd_suffix`: prompt goes before args in all sessions. |
 
-Не проверено: диалог доверия к новой папке по умолчанию стоит на «No, exit», и `\r` закрывает
-Claude. Наследует ли worktree прогона доверие репозитория — неизвестно; если нет, agent-шаг встанет
-на этом диалоге (G13 → A8).
+Not tested: the trust dialog for a new directory defaults to "No, exit", and `\r` closes
+Claude. Whether a run's worktree inherits repository trust is unknown; if not, an agent step will stall
+on that dialog (G13 → A8).

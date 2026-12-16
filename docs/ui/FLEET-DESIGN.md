@@ -1,109 +1,109 @@
-# Дизайн UI фолта (M6, этапы 4–6)
+# Fleet UI Design (M6, Stages 4–6)
 
-Макет: `docs/ui/mockup/fleet.html` (полоса сверху переключает состояния, `#имя` в адресе — тоже).
-Основа — `docs/ui/SYSTEM.md` и `b4.html`: `:root`, шрифты и все классы компонентов скопированы
-из `b4.html` без изменений. Транспорт и границы — `docs/components/fleet.md` (план M6).
+Mockup: `docs/ui/mockup/fleet.html` (the top bar switches states, `#name` in the URL hash does too).
+Foundation — `docs/ui/SYSTEM.md` and `b4.html`: `:root`, fonts, and all component classes are copied
+from `b4.html` unchanged. Transport and boundaries — `docs/components/fleet.md` (M6 plan).
 
-## Решения
+## Decisions
 
-1. **Нода — верхний уровень рельса.** Дерево `нода → проект → сессия`. Шапка ноды (NodeHeader)
-   — StateMark + имя хоста моноширинным (это идентификатор) + справа причину, если нода не в
-   порядке. Локальная машина — такая же нода с подписью `this machine`, чтобы был один путь
-   кода (fleet.md, «Локальная нода»). Номера Ctrl 1–0 идут сквозь все ноды.
-2. **Рельс не показывает машинные метрики.** По § 6 рельс владеет «где я и в каком состоянии».
-   CPU/RAM/диск/нагрузка, задержка, версия, источник токена GitHub — на экране ноды, куда ведёт
-   клик по шапке ноды. В шапке приложения вместо `daemon · 36 MB` — `● 3 of 4 nodes`; клик ведёт
-   к худшей ноде.
-3. **Цвет ноды — по правилу «оттенок = состояние».** `--ok` ● — подключена; `--err` ◆ — только
-   когда нужен я (auth failed, outdated); всё временное или ожидаемое (connecting,
-   reconnecting, offline) — нейтральная `·` `--done` и слово серым. Ноутбук, ушедший в сон, не
-   должен краснеть.
-4. **Мёртвая нода гасит только себя.** Её проекты и сессии в рельсе и таблица на экране ноды —
-   `opacity .5` (тот же приём, что `.app.offline` в B4), шапка ноды остаётся контрастной и
-   говорит почему. У сессий вместо возраста — `last known`. Сессии мёртвой ноды не входят в
-   `needs_me`: на их вопрос сейчас не ответить, счётчик в шапке не врёт.
-5. **Где работает сессия** — пилюля `gpu-box · 64 ms` в шапке панели терминала (на месте
-   CPU/RAM; ресурсы удалённой сессии — во вкладке Resources) и первая строка Artifacts в
-   инспекторе: `Runs on gpu-box` + путь worktree на ноде, клик — экран ноды. PR подписаны
-   `via gpu-box`: их считает нода своим токеном.
-6. **Обрыв туннеля посреди сессии.** Вывод панели замирает под скримом, карточка: «Tunnel to
-   gpu-box dropped · attempt 3, next in 8s · агент работает дальше · экран вернётся», Retry now.
-   Ввод в панель на это время отключён (пишем это прямо). После переподключения — тост
-   `Back on gpu-box · screen restored, 2.1 MB of output skipped` (честно про `Gap`, см.
-   противоречие 4 в fleet.md: «экран восстанавливается», а не «лог без дыр»).
-7. **Добавление ноды — диалог, а не мастер.** Одно поле `SSH host` + подсказки из
-   `~/.ssh/config` (уже добавленные — неактивны). Проверка показывает 4 шага
-   (`ssh`, `node-info`, версия протокола, токен GitHub) и останавливается на первом упавшем с
-   одной причиной и одной командой. Ключ хоста protoagent **не принимает сам** (BatchMode,
-   known_hosts не трогаем): показываем отпечаток и «Open shell: ssh host», где пользователь
-   отвечает `yes` сам. Пароль не спрашиваем — только ключ из агента.
-8. **Действия ноды**: `Open shell` — кнопка на экране ноды, остальное в меню `⋯`: Restart
-   daemon (сессии ставятся на паузу и продолжаются — демон crash-only), Reconnect tunnel (новый
-   ssh, на ноде ничего не перезапускается), Copy ssh target, Remove node. Удаление обратимо
-   (на ноде ничего не удаляется, сессии работают), поэтому кнопка обычная primary, а не
-   danger-исключение из `EXCEPTIONS`.
-9. **Новая сессия** — один список «проект on нода» с фильтром; текущий проект выбран; недоступные
-   ноды видны, но неактивны со словом состояния; у удалённых — загрузка CPU/RAM, чтобы выбрать
-   свободную машину. Кнопка называет ноду: `Start on build-01`.
+1. **Node is the top level of the rail.** Tree `node → project → session`. Node header (NodeHeader)
+   — StateMark + monospace hostname (it is an identifier) + reason on the right if the node is
+   unhealthy. The local machine is a node just like any other, labeled `this machine`, to keep a single
+   code path (fleet.md, "Local node"). Ctrl 1–0 numbers run across all nodes.
+2. **The rail does not show machine metrics.** Per § 6, the rail owns "where am I and in what state".
+   CPU/RAM/disk/load, latency, version, GitHub token source live on the node screen, reached by
+   clicking the node header. In the app header, instead of `daemon · 36 MB` — `● 3 of 4 nodes`; clicking
+   jumps to the worst node.
+3. **Node color follows the "hue = state" rule.** `--ok` ● — connected; `--err` ◆ — only
+   when I am needed (auth failed, outdated); anything transient or expected (connecting,
+   reconnecting, offline) — neutral `·` `--done` and gray word. A laptop going to sleep should
+   not turn red.
+4. **A dead node dims only itself.** Its projects and sessions in the rail and the table on the node screen —
+   `opacity .5` (same technique as `.app.offline` in B4); the node header stays high-contrast and
+   says why. Sessions show `last known` instead of age. Sessions of a dead node are excluded from
+   `needs_me`: their prompts cannot be answered right now, so the header counter does not lie.
+5. **Where a session runs** — `gpu-box · 64 ms` pill in the terminal pane header (in place of
+   CPU/RAM; remote session resources are in the Resources tab) and the first line of Artifacts in
+   the inspector: `Runs on gpu-box` + worktree path on the node, clicking opens the node screen. PRs are labeled
+   `via gpu-box`: the node computes them with its own token.
+6. **Tunnel drop mid-session.** Pane output freezes under a scrim, card: "Tunnel to
+   gpu-box dropped · attempt 3, next in 8s · agent keeps running · screen will return", Retry now.
+   Input into the pane is disabled meanwhile (we state this explicitly). After reconnect — toast
+   `Back on gpu-box · screen restored, 2.1 MB of output skipped` (honest about `Gap`, see
+   contradiction 4 in fleet.md: "screen is restored", not "gapless log").
+7. **Adding a node — a dialog, not a wizard.** Single field `SSH host` + suggestions from
+   `~/.ssh/config` (already added ones are disabled). The check shows 4 steps
+   (`ssh`, `node-info`, protocol version, GitHub token) and stops at the first failure with
+   one reason and one command. protoagent **never accepts a host key itself** (BatchMode,
+   known_hosts untouched): we show the fingerprint and "Open shell: ssh host", where the user
+   answers `yes` themselves. No password prompts — agent keys only.
+8. **Node actions**: `Open shell` — button on the node screen, the rest in the `⋯` menu: Restart
+   daemon (sessions pause and resume — daemon is crash-only), Reconnect tunnel (new
+   ssh, nothing restarts on the node), Copy ssh target, Remove node. Removal is reversible
+   (nothing is deleted on the node, sessions keep running), so the button is a normal primary, not a
+   danger exception in `EXCEPTIONS`.
+9. **New session** — single "project on node" list with filter; current project preselected; unreachable
+   nodes are visible but disabled with their state word; remote nodes show CPU/RAM load to pick a
+   free machine. The button names the node: `Start on build-01`.
 
-## Состояния ноды
+## Node States
 
-| Состояние | Слово | Знак | Рельс | Экран ноды | Сессии | Действие |
+| State | Word | Mark | Rail | Node screen | Sessions | Action |
 |---|---|---|---|---|---|---|
-| connected | connected | ● `--ok` | обычный | гейджи живые | живые | — |
-| connecting | connecting | · `--done` | обычный, слово справа | скелетон гейджей | — | Cancel |
-| reconnecting | reconnecting · 3 | · `--done` | приглушено | StateBlock: попытка, следующая через N с | last known, ввод на паузе | Retry now |
-| offline | offline · 14m | · `--done` | приглушено | StateBlock: последняя ошибка ssh, last seen | last known | Retry now |
-| auth failed | auth failed | ◆ `--err` | приглушено, слово `--err-t` | StateBlock error: вывод ssh + `ssh-copy-id` | last known | Test again |
-| version mismatch | outdated | ◆ `--err` | приглушено, слово `--err-t` | StateBlock error: версии + команда обновления | last known | Copy command, Test again |
-| нет токена GitHub | — (нода в порядке) | ● `--ok` | обычный | StateBlock: `gh auth login` на ноде | живые, PR пустые с причиной | — |
+| connected | connected | ● `--ok` | normal | live gauges | live | — |
+| connecting | connecting | · `--done` | normal, word on right | gauge skeleton | — | Cancel |
+| reconnecting | reconnecting · 3 | · `--done` | dimmed | StateBlock: attempt, next in N s | last known, input paused | Retry now |
+| offline | offline · 14m | · `--done` | dimmed | StateBlock: last ssh error, last seen | last known | Retry now |
+| auth failed | auth failed | ◆ `--err` | dimmed, `--err-t` word | StateBlock error: ssh output + `ssh-copy-id` | last known | Test again |
+| version mismatch | outdated | ◆ `--err` | dimmed, `--err-t` word | StateBlock error: versions + update command | last known | Copy command, Test again |
+| no GitHub token | — (node is healthy) | ● `--ok` | normal | StateBlock: `gh auth login` on node | live, PRs empty with reason | — |
 
-Состояния проверки при добавлении: ssh config (подсказки) · testing · success · no protoagent
-(команда установки и PATH для неинтерактивного ssh) · unknown host key · permission denied.
+Check states when adding: ssh config (suggestions) · testing · success · no protoagent
+(install command and PATH for non-interactive ssh) · unknown host key · permission denied.
 
-## Компоненты
+## Components
 
-Переиспользованы без изменений: StateMark, StateWord, SessionRow (compact / standard / header),
-Row, StateBlock (empty / error), Card, Button / IconButton, Kbd, Field, `.lsum`-пилюля,
-оверлей `.ov` с `.foot`-подсказками, скрим, Toast, вкладки инспектора, `.tbl`, рельс `.pgrp/.ph`.
+Reused unchanged: StateMark, StateWord, SessionRow (compact / standard / header),
+Row, StateBlock (empty / error), Card, Button / IconButton, Kbd, Field, `.lsum` pill,
+`.ov` overlay with `.foot` hints, scrim, Toast, inspector tabs, `.tbl`, rail `.pgrp/.ph`.
 
-Новые (только токены B4, новых токенов **нет**):
+New (B4 tokens only, **no** new tokens):
 
-| Компонент | Что | Почему не существующий |
+| Component | What | Why not an existing one |
 |---|---|---|
-| NodeHeader (`.nh`, `.ngrp`) | строка ноды в рельсе, уровень выше `.ph` | у `.ph` нет StateMark и причины; нода — состояние системы, а не проект |
-| Gauge (`.gauge`, `.bar`) | метка · значение 15/600 · полоса 3px · подпись | та же полоса, что ресурсы в SessionRow, вынесена из `.sr.s` в общий класс |
-| NodeFacts (`.facts`) | строка фактов под гейджами | — |
-| NodeGlyph (`node_glyph`) | иконка ноды из `NODE_ICONS` (иначе первая буква имени) перед именем сессии во вкладке, в ячейке `H_CTL_S` в шапке панели, в NodeHeader и в Runs on; слово состояния рядом, когда нода не live | пилюля `.where` с идентификатором занимала место во вкладке; эмодзи зависят от системных шрифтов |
-| PaneHold (`.pane .hold`) | скрим внутри панели + карточка | глобальный скрим перекрыл бы и живые панели |
-| Dialog (`.dlg`) | рамка `.peek` шириной 560 с шапкой и подвалом | peek привязан к сессии |
-| Step (`.step`) | строка шага проверки | — |
-| Menu (`.menu`) | поповер из Row | в B4 меню строки было только в коде |
+| NodeHeader (`.nh`, `.ngrp`) | node row in rail, one level above `.ph` | `.ph` has no StateMark or reason; a node is system state, not a project |
+| Gauge (`.gauge`, `.bar`) | label · value 15/600 · 3px bar · caption | same bar as resources in SessionRow, extracted from `.sr.s` into a shared class |
+| NodeFacts (`.facts`) | facts line under gauges | — |
+| NodeGlyph (`node_glyph`) | node icon from `NODE_ICONS` (or first letter of name) before session name in tab, in `H_CTL_S` cell in pane header, in NodeHeader, and in Runs on; state word next to it when node is not live | `.where` pill with identifier took up space in tabs; emojis depend on system fonts |
+| PaneHold (`.pane .hold`) | scrim inside pane + card | a global scrim would cover live panes too |
+| Dialog (`.dlg`) | `.peek` frame 560 wide with header and footer | peek is bound to a session |
+| Step (`.step`) | verification step row | — |
+| Menu (`.menu`) | popover from Row | in B4, row menu existed only in code |
 
-Расширение правила § 1: `--ok` теперь разрешён в StateMark ноды (рельс, экран ноды, шаги
-проверки), а не только в шапке. В `theme::tests::tokens_stay_in_their_owners` это значит
-добавить NodeHeader/Step во владельцев `OK`.
+Extension of rule § 1: `--ok` is now allowed in a node's StateMark (rail, node screen, verification
+steps), not just in the header. In `theme::tests::tokens_stay_in_their_owners`, this means
+adding NodeHeader/Step to the owners of `OK`.
 
-## Клавиатура
+## Keyboard
 
-Новых глобальных клавиш нет (`keys.md`: одна клавиша — одно действие, О не используем).
-Alt ↑↓ и Ctrl 1–0 идут сквозь ноды; Enter на шапке ноды открывает её экран. Команды ноды —
-в палитре Ctrl P: `Add node`, `Open shell on <node>`, `Restart daemon on <node>`,
-`Reconnect <node>`, `Remove node <node>`. В диалогах: ↑↓ — выбор, Enter — тест / старт,
-Tab — к агенту, Esc — закрыть.
+No new global keys (`keys.md`: one key — one action, O is not used).
+Alt ↑↓ and Ctrl 1–0 traverse across nodes; Enter on a node header opens its screen. Node commands —
+in the Ctrl P palette: `Add node`, `Open shell on <node>`, `Restart daemon on <node>`,
+`Reconnect <node>`, `Remove node <node>`. In dialogs: ↑↓ — select, Enter — test / start,
+Tab — to agent, Esc — close.
 
-## Вопросы — решены (сверено с кодом 2026-11-07)
+## Questions — Resolved (verified against code 2026-11-07)
 
-Все пять закрыты по рекомендации:
+All five closed as recommended:
 
-1. **Уровень нод при одной локальной ноде** — не показывается: рельс как в B4, уровень нод
-   появляется с первой удалённой нодой (`App::has_fleet`, `crates/ui/src/app/fleet.rs`;
+1. **Node level with a single local node** — hidden: rail matches B4, node level
+   appears with the first remote node (`App::has_fleet`, `crates/ui/src/app/fleet.rs`;
    `views/rail.rs`).
-2. **Ввод в панель во время reconnect** — блокируется: вывод замирает под скримом, карточка
-   «Tunnel to … dropped … Typing is paused until then» (`views/fleet.rs`, `views/terminal.rs`).
-3. **Сессии мёртвой ноды и `needs_me`** — не входят (`views/rail.rs`); при уходе ноды с
-   waiting-сессиями — событие и одно уведомление (`node_changed`, `app/fleet.rs`).
-4. **Своя клавиша «к ноде» / «открыть shell»** — нет, только палитра (секция Nodes,
+2. **Pane input during reconnect** — blocked: output freezes under scrim, card
+   "Tunnel to … dropped … Typing is paused until then" (`views/fleet.rs`, `views/terminal.rs`).
+3. **Dead node sessions and `needs_me`** — excluded (`views/rail.rs`); when a node goes down with
+   waiting sessions — an event and one notification (`node_changed`, `app/fleet.rs`).
+4. **Dedicated hotkey "to node" / "open shell"** — none, palette only (Nodes section,
    `app/palette.rs`).
-5. **Метрики машины** — экран ноды показывает факты всегда, гейджи — когда нода их отдаёт
+5. **Machine metrics** — node screen always shows facts, gauges — when the node provides them
    (`gauges`, `views/fleet/node.rs`).

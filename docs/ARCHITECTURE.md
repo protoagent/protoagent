@@ -1,91 +1,90 @@
-# Правила разработки protoagent
+# protoagent Development Rules
 
-Сводка обязательных правил. Источники — `PLAN.md` §2, §4, §4.5, §5 и документы компонентов;
-при расхождении первичен профильный документ, а этот файл надо поправить.
-Карта кода и документов — [`INDEX.md`](INDEX.md).
+Summary of mandatory rules. Sources — `PLAN.md` §2, §4, §4.5, §5 and component docs;
+if there is a discrepancy, the component doc is authoritative and this file must be updated.
+Map of code and docs — [`INDEX.md`](INDEX.md).
 
-## 1. Границы процессов и крейтов
+## 1. Process and Crate Boundaries
 
-1. **Демон + тонкие клиенты.** Жизненный цикл сессий, PTY, файлы заданий, движок конвейеров,
-   опрос GitHub — только в демоне. UI и CLI — виды поверх сокета, их можно убить в любой момент.
-2. **Один писатель на файл.** Файлы заданий пишет только демон (`assignments.rs`, под
-   `Manager::assign_lock`); `run.json` — только поток `engine`. Клиенты шлют запросы и не читают
-   файлы заданий напрямую.
-3. **Весь OS-зависимый код — в `crates/sys`.** `#[cfg(target_os)]` вне `sys` запрещён (исключения —
-   мелочи UI, перечисленные в `components/macos.md`). То, что macOS не умеет, деградирует явно и
-   задокументированно, а не молча.
-4. **`core` — синхронная библиотека без tokio**: работает в демоне, CLI и UI, тестируется синхронно.
-   Чистая логика отделена от IO (пример — `pipeline/next.rs`: без IO и часов).
-5. **В демоне нет async-рантайма** — только `std::thread`. `tokio::process` конфликтует с
-   reaper-циклом `waitpid(-1)`. tokio — только в UI.
-6. **UI ходит к демону только через `crates/ui/src/daemon.rs`** (`Daemon::for_node`); к клиенту
-   демона — через `core::client`.
-7. **Ноль HTML** в продукте. HTML — только макеты в `docs/ui/mockup/`.
+1. **Daemon + thin clients.** Session lifecycle, PTY, assignment files, pipeline engine,
+   GitHub polling — only in the daemon. UI and CLI are views over a socket; they can be killed at any time.
+2. **One writer per file.** Assignment files are written only by the daemon (`assignments.rs`, under
+   `Manager::assign_lock`); `run.json` — only by the `engine` thread. Clients send requests and do not read
+   assignment files directly.
+3. **All OS-specific code — in `crates/sys`.** `#[cfg(target_os)]` outside `sys` is forbidden (exceptions —
+   minor UI items listed in `components/macos.md`). What macOS does not support degrades explicitly and
+   in a documented way, never silently.
+4. **`core` is a synchronous library without tokio**: runs in the daemon, CLI, and UI, and is tested synchronously.
+   Pure logic is separated from IO (e.g., `pipeline/next.rs`: no IO and no clock).
+5. **No async runtime in the daemon** — only `std::thread`. `tokio::process` conflicts with the
+   `waitpid(-1)` reaper loop. tokio — only in the UI.
+6. **UI talks to the daemon only via `crates/ui/src/daemon.rs`** (`Daemon::for_node`); to the daemon
+   client — via `core::client`.
+7. **Zero HTML** in the product. HTML is only for mockups in `docs/ui/mockup/`.
 
-## 2. Данные и протокол
+## 2. Data and Protocol
 
-1. **Папка проекта — источник правды** (`<проект>/.protoagent/`); глобального индекса заданий
-   нет.
-2. **Форматы v1 заморожены** (`PLAN.md` §5): поля не удалять и не переименовывать; новое —
-   только опциональные поля с serde-default. Миграций нет.
-3. **Протокол v2**: фрейм `[u32 LE len][u8 flags][payload]`. Транспорт меняется, wire-формат — нет.
-   Изменения — назад-совместимые аддоны; новый запрос — вариант `enum Request` + описание в
+1. **Project directory is the source of truth** (`<project>/.protoagent/`); there is no global assignment
+   index.
+2. **v1 formats are frozen** (`PLAN.md` §5): never remove or rename fields; additions must be
+   optional fields with serde defaults. No migrations.
+3. **Protocol v2**: frame `[u32 LE len][u8 flags][payload]`. Transport may change, wire format does not.
+   Changes are backwards-compatible additions; a new request is an `enum Request` variant + description in
    `components/protocol.md`.
-4. **Идемпотентный resume**: открытие задания всегда приводит к «запущена с тем же agent
-   session id». `ensure` рестартует без потери лога.
+4. **Idempotent resume**: opening an assignment always results in "running with the same agent
+   session id". `ensure` restarts without losing the log.
 
-## 3. Изоляция и устойчивость (`PLAN.md` §4.5)
+## 3. Isolation and Resilience (`PLAN.md` §4.5)
 
-1. Отказ одной сессии не трогает ни другие сессии, ни демон, ни UI.
-2. **Ни одной неограниченной очереди.** Ring-буфер на сессию, ротация лога, очередь подписчика
-   ограничена объёмом; продюсер никогда не ждёт, отстающий клиент получает `gap` и перечитывает tail.
-   Канал `unbounded()` допустим, только если объём в нём ограничен иначе — счётчиком байт
-   (`hub.rs`, `LAG_LIMIT`) или тем, что продюсер — действия пользователя (команды терминала в UI).
-3. **Ноль зомби.** Демон — subreaper, единственный reaper-поток; никаких «spawn и забыл».
-   Короткоживущие дети (git, gh и т. п.) — через общий `spawn_own` из `sys`. Stop: SIGTERM группе →
-   таймаут → SIGKILL → wait.
-4. **Crash-only.** Состояние на диске, сессии поднимаются через resume. Падение любого процесса —
-   штатная операция, а не авария.
-5. Порядок локов — doc-комментарий `Registry`; check-then-spawn — под `Manager::spawn_lock`.
-6. Инварианты 4.5.7 держат тесты `crates/daemon/tests/inv_*.rs`; ломать их нельзя.
+1. Failure of one session affects neither other sessions, nor the daemon, nor the UI.
+2. **No unbounded queues.** Ring buffer per session, log rotation, subscriber queue
+   bounded by volume; the producer never waits, and a lagging client receives `gap` and re-reads the tail.
+   An `unbounded()` channel is allowed only if its volume is bounded otherwise — by a byte counter
+   (`hub.rs`, `LAG_LIMIT`) or because the producer is user actions (terminal commands in the UI).
+3. **Zero zombies.** The daemon is a subreaper with a single reaper thread; no "spawn and forget".
+   Short-lived children (git, gh, etc.) go through the shared `spawn_own` from `sys`. Stop: SIGTERM to group →
+   timeout → SIGKILL → wait.
+4. **Crash-only.** State on disk, sessions recover via resume. Any process crashing is a
+   normal operation, not an emergency.
+5. Lock order — doc comment on `Registry`; check-then-spawn — under `Manager::spawn_lock`.
+6. Invariants 4.5.7 are enforced by `crates/daemon/tests/inv_*.rs`; they must never be broken.
 
 ## 4. UI
 
-1. **В UI-потоке нет блокирующего IO.** IO — через `Task::perform` и потоки-воркеры; в `update`/
-   `view` приходят только готовые `Msg`. Каждый терминал — свой воркер (`termworker.rs`).
-2. Группа состояния = своя структура + свой `Msg` + свой обработчик (`Prefs`/`PrefMsg`,
-   `RailDrag`/`DragMsg`, …). Узлы и проекты адресуются типами из `ids.rs`, не строками.
-3. **Дизайн-система `docs/ui/SYSTEM.md` обязательна для кода.** Цвет вне токенов `theme.rs` —
-   ошибка. Оттенок значит только состояние; это держит тест
+1. **No blocking IO on the UI thread.** IO goes through `Task::perform` and worker threads; `update`/
+   `view` only receive ready `Msg`s. Each terminal has its own worker (`termworker.rs`).
+2. State group = its own struct + its own `Msg` + its own handler (`Prefs`/`PrefMsg`,
+   `RailDrag`/`DragMsg`, …). Nodes and projects are addressed using types from `ids.rs`, not strings.
+3. **Design system `docs/ui/SYSTEM.md` is mandatory for code.** Any color outside `theme.rs` tokens is
+   a bug. Hue means only state; this is enforced by the test
    `theme::tests::tokens_stay_in_their_owners`.
-4. Экраны собираются из `components/`, новых одноразовых виджетов не плодить.
-5. Текст однострочный по умолчанию (`t()`, `fit` для длинного) — правила iced в `ui/REDESIGN.md`.
-6. Клавиши — только из таблицы `keys_table.rs`, не хардкодом.
-7. Необратимые действия (merge и т. п.) — только явным действием пользователя с подтверждением.
-8. Проверка изменений вида — `scripts/ui-shots.sh` до/после.
+4. Screens are composed from `components/`; do not create one-off widgets.
+5. Text is single-line by default (`t()`, `fit` for long text) — iced rules in `ui/REDESIGN.md`.
+6. Keybindings come only from `keys_table.rs`, never hardcoded.
+7. Irreversible actions (merge, etc.) require an explicit user action with confirmation.
+8. Verify visual changes with `scripts/ui-shots.sh` before/after.
 
-## 5. Код
+## 5. Code
 
-1. `lock().unwrap()` (и `RwLock`/`Condvar`) — оставляем: отравленный мьютекс = баг, демон
-   crash-only. Любой другой `unwrap()` вне тестов — `?`, значение по умолчанию или
-   `expect("почему не может упасть")`.
-2. Каждый `unsafe` — с комментарием `// SAFETY:`; если покрывают std или `nix` — используем их.
-3. Ошибки: `thiserror`, когда вызывающий различает варианты (протокол, коды ошибок демона);
-   иначе `anyhow::Result` с `.context(...)` — так устроен `core`.
-4. Новые зависимости — только если без них не обойтись; сначала workspace-зависимости.
-5. Комментарии, коммиты, заголовки и описания PR — **на английском**. Существующие русские
-   комментарии не трогаем. Документация в `docs/` — на русском.
-6. Модуль начинается с `//!`-комментария: что в нём и чьё это (из них собран `INDEX.md`).
+1. `lock().unwrap()` (and `RwLock`/`Condvar`) stay: a poisoned mutex is a bug, and the daemon is
+   crash-only. Any other `unwrap()` outside tests — use `?`, a default value, or
+   `expect("why it cannot fail")`.
+2. Every `unsafe` block needs a `// SAFETY:` comment; if std or `nix` covers it, use those.
+3. Errors: `thiserror` when the caller distinguishes variants (protocol, daemon error codes);
+   otherwise `anyhow::Result` with `.context(...)` — that is how `core` is structured.
+4. New dependencies — only when unavoidable; check workspace dependencies first.
+5. Code, comments, documentation (`docs/`), commit messages, PR titles, and PR descriptions: **English only**.
+6. Every module begins with a `//!` doc comment: what it contains and who owns it (`INDEX.md` is built from these).
 
-## 6. Процесс
+## 6. Process
 
-1. Перед PR: `./scripts/ci.sh` (fmt, clippy `--all-targets -D warnings`, тесты, сборка без `sqlite`, тяжёлые
-   инварианты). В GitHub Actions (`.github/workflows/ci.yml`) те же `fmt` / `clippy --all-targets` /
-   `test` / сборка без `sqlite`
-   гоняются на `ubuntu-latest` и `macos-latest`.
-2. Ветка на задачу: `fix/issue-N-…`, `docs/…`, `refactor/…`, `test/…`; мёрж через PR в `main`.
-3. Изменил поведение — поправь профильный документ в `docs/` в том же PR; добавил модуль или
-   документ — обнови `INDEX.md`.
-4. Баг-фикс — с регрессионным тестом там, где это возможно.
-5. Параллельные сессии агентов работают в одном checkout: делай ветку в `git worktree`,
-   индексируй файлы явными путями, никогда `git add -A`.
+1. Before PR: `./scripts/ci.sh` (fmt, clippy `--all-targets -D warnings`, tests, build without `sqlite`, heavy
+   invariants). In GitHub Actions (`.github/workflows/ci.yml`), the same `fmt` / `clippy --all-targets` /
+   `test` / build without `sqlite`
+   run on `ubuntu-latest` and `macos-latest`.
+2. Branch per task: `fix/issue-N-…`, `docs/…`, `refactor/…`, `test/…`; merge via PR into `main`.
+3. Changed behavior — update the relevant doc in `docs/` in the same PR; added a module or
+   doc — update `INDEX.md`.
+4. Bug fix — include a regression test wherever possible.
+5. Parallel agent sessions share one checkout: create a branch in `git worktree`,
+   stage files by explicit paths, never `git add -A`.

@@ -1,122 +1,122 @@
-# Ресерч: сигналы агента — протокол Warp `cli-agent` и хуки Claude Code (2026-10-28)
+# Research: Agent Signals — Warp `cli-agent` Protocol and Claude Code Hooks (2026-10-28)
 
-Откуда: разбор бага «две одинаковые сессии, одна waiting, другая running» (PR #61). Проверено на
-Claude Code 2.1.311 и плагине `claude-code-warp` 2.4.0 (`~/.claude/plugins/cache/claude-code-warp`).
-Помечено **[проверено]** — видели в коде/логах/живой сессии; **[гипотеза]** — надо проверить.
+Origin: investigation of the bug "two identical sessions, one waiting, one running" (PR #61). Verified on
+Claude Code 2.1.311 and the `claude-code-warp` 2.4.0 plugin (`~/.claude/plugins/cache/claude-code-warp`).
+Marked **[verified]** — observed in code/logs/live session; **[hypothesis]** — needs verification.
 
-## 1. Как устроен плагин Warp
+## 1. How the Warp Plugin Works
 
-Плагин — обычный набор хуков Claude Code (`hooks/hooks.json`) + bash-скрипты на `jq`.
-Ничего своего у Claude для Warp нет: всё, что видит Warp, идёт через хуки. **[проверено]**
+The plugin is a standard set of Claude Code hooks (`hooks/hooks.json`) + bash scripts using `jq`.
+Claude has no custom integration for Warp: everything Warp sees goes through hooks. **[verified]**
 
-| Хук Claude | Матчер | Событие `warp://cli-agent` | Поля сверх общих |
+| Claude Hook | Matcher | `warp://cli-agent` Event | Fields Beyond Common |
 |---|---|---|---|
 | `SessionStart` | `startup\|resume` | `session_start` | `plugin_version` |
 | `UserPromptSubmit` | — | `prompt_submit` | — |
 | `PostToolUse` | — | `tool_complete` | `tool_name` |
-| `PermissionRequest` | — | `permission_request` | `summary` («Wants to run Bash: cargo test»), `tool_name`, `tool_input` |
+| `PermissionRequest` | — | `permission_request` | `summary` ("Wants to run Bash: cargo test"), `tool_name`, `tool_input` |
 | `Notification` | `idle_prompt\|agent_needs_input` | `idle_prompt` / … | `message` |
-| `Stop` | — | `stop` | `query` (последний промпт), `response` (≤200 симв.), `transcript_path`, `background_task_count`, `session_cron_count` |
-| `StopFailure` | — | `stop_failure` | ошибка API |
+| `Stop` | — | `stop` | `query` (last prompt), `response` (≤200 chars), `transcript_path`, `background_task_count`, `session_cron_count` |
+| `StopFailure` | — | `stop_failure` | API error |
 
-Общие поля: `{v, agent:"claude", event, session_id, cwd, project}`.
+Common fields: `{v, agent:"claude", event, session_id, cwd, project}`.
 
-**Доставка** — OSC 777 в терминал: `ESC ] 777 ; notify ; warp://cli-agent ; {json} BEL`.
-- Claude ≥ 2.1.141: хук печатает в stdout `{"terminalSequence": "<OSC>"}`, Claude сам выводит
-  последовательность в свой терминал (разрешены только OSC уведомлений/заголовка: 0, 1, 2, 9, 99, 777).
-- Старее — скрипт пишет прямо в `/dev/tty`.
+**Delivery** — OSC 777 to the terminal: `ESC ] 777 ; notify ; warp://cli-agent ; {json} BEL`.
+- Claude ≥ 2.1.141: the hook prints `{"terminalSequence": "<OSC>"}` to stdout, and Claude outputs the
+  sequence to its terminal itself (only notification/title OSCs are allowed: 0, 1, 2, 9, 99, 777).
+- Older versions — the script writes directly to `/dev/tty`.
 
-**Включение** — только по окружению, без проверки терминала:
-`WARP_CLI_AGENT_PROTOCOL_VERSION` (версия протокола; плагин берёт `min(свою, Warp)`) и
-`WARP_CLIENT_VERSION` (отсекает сломанные сборки Warp). Legacy-ветка смотрит `TERM_PROGRAM=WarpTerminal`.
+**Activation** — via environment variables only, without checking the terminal:
+`WARP_CLI_AGENT_PROTOCOL_VERSION` (protocol version; the plugin takes `min(own, Warp)`) and
+`WARP_CLIENT_VERSION` (filters out broken Warp builds). The legacy branch checks `TERM_PROGRAM=WarpTerminal`.
 
-**Что Warp из этого строит**: системные уведомления («задача готова: промпт → ответ», «ждёт ввода»,
-«просит разрешение») и индикатор статуса во вкладке (Running / Blocked / Done).
+**What Warp builds from this**: system notifications ("task done: prompt → response", "waiting for input",
+"asking for permission") and the tab status indicator (Running / Blocked / Done).
 
-### Почему сломало нас
+### Why It Broke Us
 
-Демон, запущенный из Warp, отдавал агентам `TERM_PROGRAM` и `WARP_*` → плагин включался внутри
-нашего терминала → каждое событие (≈300 за сессию, из них 180 `tool_complete`) приходило как OSC 777,
-а `OscNotify` считал любое OSC 777 «агент ждёт». Исправлено в PR #61: окружение терминала-родителя
-не передаётся агентам, `warp://` — не уведомление. **[проверено]**
+A daemon launched from Warp passed `TERM_PROGRAM` and `WARP_*` to agents → the plugin activated inside
+our terminal → every event (≈300 per session, 180 of them `tool_complete`) arrived as OSC 777,
+and `OscNotify` treated any OSC 777 as "agent is waiting". Fixed in PR #61: the parent terminal's
+environment is not passed to agents, and `warp://` is not a notification. **[verified]**
 
-## 2. Что вообще отдают хуки Claude (2.1.311)
+## 2. What Claude Hooks Expose Overall (2.1.311)
 
-Это шире, чем использует Warp и мы сейчас (`Stop`, `UserPromptSubmit`, `Notification`). **[проверено по схемам в бинарнике]**
+This is broader than what Warp and our current setup (`Stop`, `UserPromptSubmit`, `Notification`) use. **[verified against schemas in the binary]**
 
-- **События**: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `PermissionRequest`,
+- **Events**: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `PermissionRequest`,
   `PermissionDenied`, `Notification`, `UserPromptSubmit`, `SessionStart`, `SessionEnd`, `Stop`,
   `StopFailure`, `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact`, `TaskCreated`,
   `TaskCompleted`, `TeammateIdle`, `CwdChanged`, `FileChanged`, …
-- **Типы `Notification`** (матчер): `permission_prompt`, `worker_permission_prompt`, `idle_prompt`,
+- **`Notification` types** (matcher): `permission_prompt`, `worker_permission_prompt`, `idle_prompt`,
   `elicitation_dialog`, `elicitation_url_dialog`, `agent_needs_input`, `agent_completed`,
   `auth_success`, `push_notification`, `quota_auto_resume_*`, …
-- **`Stop` / `SubagentStop`**: `last_assistant_message`, `background_tasks` (фоновая работа в полёте),
-  `session_crons` (CronCreate / ScheduleWakeup / `/loop`, которые разбудят сессию позже).
-  Схема прямо говорит: это чтобы отличать «сессия закончила» от «сессия на паузе до фоновой работы».
+- **`Stop` / `SubagentStop`**: `last_assistant_message`, `background_tasks` (background work in flight),
+  `session_crons` (CronCreate / ScheduleWakeup / `/loop` that will wake the session later).
+  The schema explicitly states: this distinguishes "session finished" from "session paused pending background work".
 - **`SessionStart`**: `source` = `startup|resume|clear|compact|fork`, `model`, `session_title`,
   `seconds_since_last_response`, `context_tokens`, `prompt_cache_likely_expired`.
-- **`PermissionRequest`**: `tool_name`, `tool_input`, `permission_suggestions`. Ответ хука может
-  **решить за пользователя**: `{"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+- **`PermissionRequest`**: `tool_name`, `tool_input`, `permission_suggestions`. The hook response can
+  **decide on behalf of the user**: `{"hookSpecificOutput": {"hookEventName": "PermissionRequest",
   "decision": {"behavior": "allow"|"deny", "message"?, "updatedInput"?}}}`.
 - **`PostToolUse`**: `tool_name`, `tool_input`, `tool_response`, `duration_ms`.
-- **`StopFailure`**: `error`, `error_details` — ход оборвался ошибкой (API, лимит), процесс жив.
+- **`StopFailure`**: `error`, `error_details` — turn aborted with an error (API, rate limit), process is still alive.
 - **`SubagentStart/Stop`**: `agent_id`, `agent_type`, `agent_transcript_path`.
 
-## 3. Как мы могли бы это использовать
+## 3. How We Could Use This
 
-От дешёвого к дорогому. Везде — наши хуки через `--settings` (`{hooks}` в профиле) и
-`protoagent notify` в сокет демона, а не OSC через терминал: прямой канал, без `jq`, без плагинов.
+From cheapest to most expensive. Everywhere — our own hooks via `--settings` (`{hooks}` in the profile) and
+`protoagent notify` to the daemon socket, rather than OSC over the terminal: direct channel, no `jq`, no plugins.
 
-### 3.1 Точные переходы статуса — S, высокая ценность
-Сейчас waiting снимается любым нажатием клавиши — эвристика.
-- `PostToolUse` / `PermissionDenied` после `permission_prompt` → разрешение дано/отклонено →
-  снова running. Так делает Warp (Blocked → Running по `tool_complete`).
-- `StopFailure` → новое состояние «ошибка хода» (красная точка, текст ошибки) при живом процессе.
-- `SessionEnd` → агент вышел сам (а не упал).
+### 3.1 Accurate Status Transitions — S, high value
+Currently, waiting is cleared by any keypress — a heuristic.
+- `PostToolUse` / `PermissionDenied` after `permission_prompt` → permission granted/denied →
+  running again. This is how Warp does it (Blocked → Running on `tool_complete`).
+- `StopFailure` → new "turn error" state (red dot, error text) while the process is alive.
+- `SessionEnd` → agent exited cleanly (rather than crashing).
 
-### 3.2 «На паузе», а не «ждёт» — S
-`Stop` с непустыми `background_tasks` / `session_crons` = агент сам проснётся. Показывать
-«paused · 2 bg» серо-синим, а не жёлтым waiting: тебе туда идти не надо.
+### 3.2 "Paused" Instead of "Waiting" — S
+`Stop` with non-empty `background_tasks` / `session_crons` = the agent will wake up on its own. Show
+"paused · 2 bg" in slate blue rather than yellow waiting: you do not need to go there.
 
-### 3.3 Текст для очереди внимания и peek (фаза C) — S–M
-Вместо разбора экрана:
-- `PermissionRequest` → «Wants to run **Bash**: `cargo test --workspace`» прямо в карточке;
-- `Stop` → последний промпт и ответ (`last_assistant_message` уже приходит в `waiting_msg`).
+### 3.3 Text for the Attention Queue and Peek (Phase C) — S–M
+Instead of screen scraping:
+- `PermissionRequest` → "Wants to run **Bash**: `cargo test --workspace`" directly in the card;
+- `Stop` → last prompt and response (`last_assistant_message` already arrives in `waiting_msg`).
 
-### 3.4 Одобрение из UI — L, самая сильная фича
-Блокирующий хук `PermissionRequest`: `protoagent notify` ждёт ответа демона (пользователь нажал
-Allow / Deny в очереди внимания) и печатает `decision`. Сессии не надо открывать вообще.
-Риски: таймаут хука (что отвечать, если UI закрыт — ничего, пусть Claude спросит в терминале);
-гонка с ответом в самом терминале; безопасность — одобрять может только локальный пользователь.
-**[гипотеза]**: поведение Claude, когда хук не дал решения, — проверить.
+### 3.4 Approval from UI — L, strongest feature
+Blocking `PermissionRequest` hook: `protoagent notify` waits for the daemon's response (the user clicked
+Allow / Deny in the attention queue) and prints `decision`. No need to open the session at all.
+Risks: hook timeout (what to answer if the UI is closed — nothing, let Claude prompt in the terminal);
+race with answering in the terminal itself; security — only the local user may approve.
+**[hypothesis]**: Claude's behavior when the hook gives no decision — needs verification.
 
-### 3.5 Субагенты без опроса файлов — S
-`SubagentStart` / `SubagentStop` вместо подсчёта `subagents/agent-*.jsonl` по mtime (фаза A, #53):
-точные `active/total`, тип субагента, без 10-секундного окна.
+### 3.5 Subagents Without File Polling — S
+`SubagentStart` / `SubagentStop` instead of counting `subagents/agent-*.jsonl` by mtime (Phase A, #53):
+exact `active/total`, subagent type, no 10-second window.
 
-### 3.6 Текущее действие во второй строке рельса — S
-`PreToolUse` → «Bash: cargo test», «Edit: rail.rs». Чем занят агент, видно без открытия терминала.
+### 3.6 Current Action on the Rail's Second Line — S
+`PreToolUse` → "Bash: cargo test", "Edit: rail.rs". Shows what the agent is doing without opening the terminal.
 
-### 3.7 Надёжная привязка session id — S
-`SessionStart` даёт `session_id` + `source`. После `/clear` или `compact` id у Claude меняется —
-сейчас мы это ловим по файлам; хук скажет сразу.
+### 3.7 Reliable Session ID Binding — S
+`SessionStart` provides `session_id` + `source`. After `/clear` or `compact`, Claude's id changes —
+currently we catch this via files; the hook will tell us immediately.
 
-### 3.8 Протокол Warp как универсальный адаптер — M, **[гипотеза]**
-Warp продвигает `cli-agent` как общий протокол (поле `agent`). Если у других CLI-агентов
-(opencode, codex, gemini) есть такие же интеграции, демон может выставлять агенту
-`WARP_CLI_AGENT_PROTOCOL_VERSION=1` + `WARP_CLIENT_VERSION` и разбирать `warp://cli-agent` JSON
-из вывода — статусы для агентов без наших хуков (у opencode их сейчас нет вовсе).
-Минусы: зависит от установленного плагина и `jq`; фальшивое окружение Warp может включить у агента
-другое Warp-поведение; версия протокола — их, не наша. Сначала проверить, кто ещё это шлёт.
+### 3.8 Warp Protocol as a Universal Adapter — M, **[hypothesis]**
+Warp promotes `cli-agent` as a common protocol (the `agent` field). If other CLI agents
+(opencode, codex, gemini) have similar integrations, the daemon can set
+`WARP_CLI_AGENT_PROTOCOL_VERSION=1` + `WARP_CLIENT_VERSION` on the agent and parse `warp://cli-agent` JSON
+from output — statuses for agents without our hooks (opencode currently has none at all).
+Downsides: depends on an installed plugin and `jq`; spoofing the Warp environment might enable
+other Warp behavior in the agent; the protocol version is theirs, not ours. First check who else emits it.
 
-### 3.9 Мелочь: заголовок вкладки через `terminalSequence`
-Наш хук может вернуть OSC 2 — Claude выведет заголовок (например, тему сессии) в свой терминал.
+### 3.9 Minor: Tab Title via `terminalSequence`
+Our hook can return OSC 2 — Claude will output the title (e.g., the session topic) to its terminal.
 
-## 4. Предложение
+## 4. Proposal
 
-1. Сразу после PR #61 — 3.1 + 3.2 + 3.5 одним PR: новые хуки в `claude_hooks()`, новые
-   `NotifyKind` (`ToolDone`, `Failure`, `Subagent{start,stop}`), поля `SessionInfo`.
-2. 3.3 + 3.6 — вместе с фазой C (очередь внимания, peek).
-3. 3.4 — отдельный дизайн после фазы C.
-4. 3.8 — только проверка: какие агенты шлют `warp://cli-agent`.
+1. Right after PR #61 — 3.1 + 3.2 + 3.5 in one PR: new hooks in `claude_hooks()`, new
+   `NotifyKind` (`ToolDone`, `Failure`, `Subagent{start,stop}`), `SessionInfo` fields.
+2. 3.3 + 3.6 — together with Phase C (attention queue, peek).
+3. 3.4 — separate design after Phase C.
+4. 3.8 — verification only: which agents emit `warp://cli-agent`.

@@ -1,94 +1,94 @@
-# Компонент: `cli` — консольный клиент
+# Component: `cli` — CLI client
 
 Milestone: M1
-Зависимости: clap (derive), crossterm (raw mode, события клавиш), anyhow, serde_json, core, protocol
+Dependencies: clap (derive), crossterm (raw mode, key events), anyhow, serde_json, core, protocol
 
-## Назначение
+## Purpose
 
-Консольный клиент для скриптов/CI и терминального attach. Бинарь
-`protoagent`; демон — отдельный бинарь `protoagentd` рядом, UI —
-`protoagent-ui`. Задания меняет только демон (запросы `assignment_*`);
-всё чтение (`ls`, `id`, `attach`, `log`, `signal`) — у демона (`assignments`, `projects`), файлов
-задания CLI не читает. `--node <id>` направляет любую команду, которая говорит с демоном, в демон
-ноды через SSH-туннель (fleet.md, «Транспорт»); `--workdir` — папка проекта (на ноде — путь ноды).
+CLI client for scripts/CI and terminal attach. The binary is
+`protoagent`; the daemon is a separate `protoagentd` binary next to it, and the UI is
+`protoagent-ui`. Only the daemon mutates assignments (`assignment_*` requests);
+all reads (`ls`, `id`, `attach`, `log`, `signal`) go through the daemon (`assignments`, `projects`)—the CLI
+does not read assignment files directly. `--node <id>` routes any command that talks to the daemon to the node's daemon
+over an SSH tunnel (fleet.md, "Transport"); `--workdir` is the project directory (on a node, a path on that node).
 
-## Команды (`crates/cli/src/main.rs`)
+## Commands (`crates/cli/src/main.rs`)
 
 ```
 protoagent init [-n name] [-d description]
-protoagent new  [-a agent=claude] [-n name] [-d dir] [--no-attach] [--worktree]   # нужен init; имя по умолч. <agent>-<4 символа>; --worktree — git worktree на ветке pa/<name>
+protoagent new  [-a agent=claude] [-n name] [-d dir] [--no-attach] [--worktree]   # requires init; default name <agent>-<4 chars>; --worktree — git worktree on branch pa/<name>
 protoagent open <name|id> [--no-attach]          # ensure + attach
-protoagent attach <name|id>                      # интерактивный raw-attach
-protoagent ls [-a|--all] [--json]                # --all — проекты из глобального индекса
+protoagent attach <name|id>                      # interactive raw attach
+protoagent ls [-a|--all] [--json]                # --all — projects from global index
 protoagent rm <name|id>
 protoagent set-id <name|id> <session-id>
 protoagent id   <name|id>
-protoagent log <name|id>                         # поток вывода без raw-режима, до завершения сессии
-protoagent signal <name|id> [sig=15]             # сигнал группе процессов сессии
-protoagent halt [on|off]                         # остановить все сессии и запретить запуск / снять; без аргумента — состояние
-protoagent notify [--kind wait|stop|clear] [message]   # из хука агента: сессия ждёт пользователя / нет
-protoagent pipelines                             # pipelines проекта с ошибками разбора (JSON)
-protoagent run <pipeline> "<task>" | --task-file F [--trust] [--headless]   # старт run (JSON); --headless — шаги headless без TUI (эксперимент)
+protoagent log <name|id>                         # output stream without raw mode, until session exit
+protoagent signal <name|id> [sig=15]             # signal to the session process group
+protoagent halt [on|off]                         # stop all sessions and disallow launching / clear; without arg — state
+protoagent notify [--kind wait|stop|clear] [message]   # from agent hook: session is waiting for user / not
+protoagent pipelines                             # project pipelines with parse errors (JSON)
+protoagent run <pipeline> "<task>" | --task-file F [--trust] [--headless]   # start run (JSON); --headless — headless steps without TUI (experimental)
 protoagent run <approve|reject|retry|skip|pause|resume|abort|rm> <run> [reason]
-protoagent runs                                  # runs проекта (JSON)
-protoagent handoff [--blocked <reason>]          # из шага pipeline: шаг сделан / заблокирован
-protoagent move <name|id> --from <node> [--dest <dir>]   # перенос сессии с ноды сюда (fleet.md, «Перенос сессии»); --workdir — проект на ноде, по умолч. поиск по всем
-protoagent daemon [--restart]                    # protoagentd в foreground / перезапуск с resume
-protoagent node add <id> <ssh-host>              # проверка по шагам (ssh, protoagent, версия, сокет) и запись в nodes.json
-protoagent node rm <id>                          # туннели к ноде во всех процессах закрываются за ~1с
-protoagent node rename <id> <new-id>             # новое имя ноды; туннель переоткрывается под ним, на ноде ничего не меняется
+protoagent runs                                  # project runs (JSON)
+protoagent handoff [--blocked <reason>]          # from pipeline step: step done / blocked
+protoagent move <name|id> --from <node> [--dest <dir>]   # move session from node to here (fleet.md, "Session transfer"); --workdir — project on node, defaults to searching all
+protoagent daemon [--restart]                    # protoagentd in foreground / restart with resume
+protoagent node add <id> <ssh-host>              # step-by-step check (ssh, protoagent, version, socket) and write to nodes.json
+protoagent node rm <id>                          # tunnels to the node in all processes close within ~1s
+protoagent node rename <id> <new-id>             # new node name; tunnel reopens under it, nothing changes on the node
 protoagent node ls
-protoagent node info <id>                        # те же шаги для известной ноды
-protoagent node-info                             # JSON {socket, proto, version}; зовёт `node add` по ssh
+protoagent node info <id>                        # same checks for a known node
+protoagent node-info                             # JSON {socket, proto, version}; invoked by `node add` over ssh
 ```
 
-Общие флаги: `--node <id>` (не у `init`, `sync`, `daemon`, `notify`, `move`, `node*`) и `--workdir <dir>`.
-С `--node` CLI держит свой процесс `ssh` на время команды и гасит его на выходе.
+Common flags: `--node <id>` (not on `init`, `sync`, `daemon`, `notify`, `move`, `node*`) and `--workdir <dir>`.
+With `--node`, the CLI keeps its own `ssh` process running for the duration of the command and terminates it on exit.
 
-`new` для агентов с `AgentCaps::default_bypass` (`claude`, `agy`) добавляет `SKIP_PERMISSIONS` (как UI по умолчанию).
+`new` adds `SKIP_PERMISSIONS` for agents with `AgentCaps::default_bypass` (`claude`, `agy`), matching the UI default.
 
-`notify` и `handoff` зовёт агент из своей сессии: сессию берут из `PROTOAGENT_SESSION` (без неё —
-ничего не делают), демона не поднимают, ждут его не дольше 1с и всегда выходят с 0 — хук не
-должен ломать агента.
-Pipelines, runs и шаги — `pipeline.md`.
+`notify` and `handoff` are called by the agent from its session: they read the session from `PROTOAGENT_SESSION` (no-op
+without it), do not spawn the daemon, wait for it for at most 1s, and always exit with 0—a hook must
+not break the agent.
+Pipelines, runs, and steps — see `pipeline.md`.
 
-Коды выхода: 0 ok, 1 ошибка операции (`error: …` в stderr), 2 usage (clap).
-`--json` — у `ls` (serde, задания или проекты индекса); `pipelines`, `runs` и `run <pipeline>`
-печатают JSON всегда.
+Exit codes: 0 ok, 1 operation error (`error: …` on stderr), 2 usage (clap).
+`--json` is supported by `ls` (serde, assignments or index projects); `pipelines`, `runs`, and `run <pipeline>`
+always print JSON.
 
-## Attach (интерактивный)
+## Attach (interactive)
 
-- crossterm: raw mode включается перед потоком и выключается после выхода из
-  цикла; Drop-guard нет — паника оставит терминал в raw.
-- Ввод — события клавиш crossterm, переведённые в байты: символы, Ctrl+буква,
-  Enter/Backspace/Tab/Esc, стрелки, Home/End; прочие клавиши и Ctrl+Shift
-  не передаются. Resize терминала → `resize`.
-- Детач: `Ctrl-]`; статус сессии от демона → печатаем и выходим; `Gap` → очистка экрана.
-- Разрыв коннекта → реконнект с cursor раз в секунду, пока не `Ctrl-]`. Клавиши, нажатые во время
-  реконнекта, отбрасываются, а не копятся до возврата (решение по FLEET-DESIGN: ввод блокируется).
+- crossterm: raw mode is enabled before streaming and disabled after exiting the
+  loop; there is no Drop guard—a panic leaves the terminal in raw mode.
+- Input consists of crossterm key events translated into bytes: characters, Ctrl+letter,
+  Enter/Backspace/Tab/Esc, arrow keys, Home/End; other keys and Ctrl+Shift
+  are not forwarded. Terminal resize → `resize`.
+- Detach: `Ctrl-]`; session status from the daemon → print and exit; `Gap` → clear screen.
+- Connection drop → reconnect with cursor every second until `Ctrl-]`. Keys pressed during
+  reconnect are dropped rather than queued until reconnection (per FLEET-DESIGN decision: input is blocked).
 
-## Автостарт демона
+## Daemon autostart
 
-`core::client::daemon::connect_fresh()` → `client::connect_or_spawn()`: сокет не
-отвечает → spawn `protoagentd` рядом с бинарём (своя группа процессов,
-stdin/stdout → null, stderr → `~/.protoagent/daemon.err`) → poll до 4с.
-Демон со старого бинаря: без running-сессий — перезапускается сам, иначе
-предупреждение про `protoagent daemon --restart`. Коннекты короткие, на
-команду; attach — отдельный выделенный коннект.
+`core::client::daemon::connect_fresh()` → `client::connect_or_spawn()`: if the socket does not
+respond → spawn `protoagentd` next to the binary (own process group,
+stdin/stdout → null, stderr → `~/.protoagent/daemon.err`) → poll up to 4s.
+Daemon from an older binary: if no sessions are running, it restarts itself; otherwise,
+a warning about `protoagent daemon --restart`. Connections are short-lived, per
+command; attach uses a dedicated connection.
 
-## Вывод
+## Output
 
-- Таблицы `ls` — `println!` с фиксированной шириной колонок, без цветов и спиннеров.
+- `ls` tables use `println!` with fixed column widths, without colors or spinners.
 
-## Тесты
+## Tests
 
-- `crates/cli/tests/cli.rs` — реальный бинарь `protoagent` против реального `protoagentd` в
-  temp-доме (свои `PROTOAGENT_HOME` и `HOME` на тест, через `Command::env`): `init`,
-  `new -a <fake> --no-attach` → `ls` / `ls --json` → `rm`, `new` без `init`, `--node` у локальной
-  команды, `node ls` на пустом доме, `sync`, `run` несуществующего pipeline (ошибка называет файл),
-  `handoff` (всегда 0; без демона быстро сдаётся и не поднимает его). Агент — фейковый профиль (`[detect] kind = "none"`,
-  `sleep`). Демон тест собирает (`cargo build -p protoagent-daemon`, рядом с CLI) и запускает сам;
-  guard `Cleanup` гасит его SIGTERM. `tests/recent.rs` — `init` пишет проект в `recent.json`.
-- Запросы, которые CLI шлёт, покрыты и в `crates/daemon/tests/` (`assignments.rs`, `e2e.rs`,
-  `error_codes.rs`) и `crates/core/tests/core_tests.rs` (store, индекс).
-- Запланировано: снапшоты help/ошибок clap; `log`/`signal`/рестарт демона; pty-тест attach.
+- `crates/cli/tests/cli.rs` — real `protoagent` binary against real `protoagentd` in a
+  temp home (separate `PROTOAGENT_HOME` and `HOME` per test via `Command::env`): `init`,
+  `new -a <fake> --no-attach` → `ls` / `ls --json` → `rm`, `new` without `init`, `--node` on a local
+  command, `node ls` on an empty home, `sync`, `run` of a nonexistent pipeline (error names the file),
+  `handoff` (always 0; gives up quickly without daemon and does not spawn it). Agent is a fake profile (`[detect] kind = "none"`,
+  `sleep`). The test builds the daemon (`cargo build -p protoagent-daemon`, next to CLI) and starts it itself;
+  a `Cleanup` guard terminates it with SIGTERM. `tests/recent.rs` — `init` writes the project to `recent.json`.
+- Requests sent by the CLI are also covered in `crates/daemon/tests/` (`assignments.rs`, `e2e.rs`,
+  `error_codes.rs`) and `crates/core/tests/core_tests.rs` (store, index).
+- Planned: clap help/error snapshots; `log`/`signal`/daemon restart; PTY attach test.
