@@ -54,10 +54,11 @@ jobs:
         run: |
           mkdir -p dist/desktop dist/node
           install -m755 target/release/protoagent target/release/protoagentd target/release/protoagent-ui dist/desktop/
-          install -m644 packaging/protoagent.desktop packaging/protoagent.svg README.md dist/desktop/
+          install -m644 packaging/protoagent.desktop packaging/protoagent.svg LICENSE README.md dist/desktop/
           tar -C dist/desktop -czf "dist/protoagent-${TAG}-x86_64-unknown-linux-gnu.tar.gz" .
 
           install -m755 target/release/protoagent target/release/protoagentd dist/node/
+          install -m644 LICENSE dist/node/
           tar -C dist/node -czf "dist/protoagent-node-${TAG}-x86_64-unknown-linux-gnu.tar.gz" .
       - uses: actions/upload-artifact@v4
         with:

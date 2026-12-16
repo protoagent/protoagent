@@ -13,6 +13,7 @@ C="$APP/Contents"
 install -d "$C/MacOS" "$C/Resources"
 # install replaces the file: a running daemon keeps its old binary and the window offers a restart
 install -m755 "$BIN_DIR/protoagent" "$BIN_DIR/protoagentd" "$BIN_DIR/protoagent-ui" "$C/MacOS/"
+install -m644 LICENSE "$C/Resources/LICENSE"
 sed "s/@VERSION@/$VERSION/g" packaging/Info.plist > "$C/Info.plist"
 
 # icon: the Linux svg with the margin of the Mac icon grid (the body is ~80% of the canvas)
