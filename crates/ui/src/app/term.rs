@@ -153,7 +153,7 @@ impl App {
             match msg {
                 TermMsg::Paste | TermMsg::CtrlV => {
                     if let Ok(mut cb) = arboard::Clipboard::new() {
-                        if let Ok(text) = cb.get_text() {
+                        if let Some(text) = cb.get_text().ok().filter(|s| !s.is_empty()) {
                             if let Some(t) = self.ws.terms.get_mut(&k) {
                                 t.draft_editor
                                     .perform(iced::widget::text_editor::Action::Edit(
@@ -164,6 +164,16 @@ impl App {
                                 t.draft = t.draft_editor.text();
                             }
                         } else if let Ok(img) = cb.get_image() {
+                            // `agy` stream-json only accepts text content, not Anthropic base64
+                            // image blocks — upload/save the PNG on the session's node and paste
+                            // its path into the composer instead.
+                            let is_agy = self.find(&k).is_some_and(|(_, a)| {
+                                protoagent_core::agent::AgentKind::from_name(&a.agent)
+                                    == protoagent_core::agent::AgentKind::Agy
+                            });
+                            if is_agy {
+                                return paste_image(k, img);
+                            }
                             if let (Some(t), Ok(att)) =
                                 (self.ws.terms.get_mut(&k), encode_clipboard_png(&img))
                             {
@@ -172,6 +182,27 @@ impl App {
                         }
                     }
                 }
+                TermMsg::PastePath(_, res) => match res {
+                    Ok(path) => {
+                        if let Some(t) = self.ws.terms.get_mut(&k) {
+                            let mut paste = String::new();
+                            let cur = t.draft_editor.text();
+                            if !cur.is_empty() && !cur.ends_with(' ') && !cur.ends_with('\n') {
+                                paste.push(' ');
+                            }
+                            paste.push_str(&path);
+                            paste.push(' ');
+                            t.draft_editor
+                                .perform(iced::widget::text_editor::Action::Edit(
+                                    iced::widget::text_editor::Edit::Paste(std::sync::Arc::new(
+                                        paste,
+                                    )),
+                                ));
+                            t.draft = t.draft_editor.text();
+                        }
+                    }
+                    Err(e) => self.push_event(&format!("image paste failed: {e}"), None),
+                },
                 TermMsg::FileDropped(path) => {
                     if let Some(t) = self.ws.terms.get_mut(&k) {
                         let rel = path
@@ -258,16 +289,66 @@ impl App {
                             }
                         }
                     }
-                    let supports_ctrl = self.find(&session).is_some_and(|(_, a)| {
-                        protoagent_core::agent::AgentKind::from_name(&a.agent)
-                            .caps()
-                            .control_requests
+                    let agent_info = self.find(&session).map(|(_, a)| {
+                        (
+                            protoagent_core::agent::AgentKind::from_name(&a.agent),
+                            a.args.clone(),
+                        )
                     });
-                    if supports_ctrl {
-                        if let Some(t) = self.ws.terms.get_mut(&session) {
-                            t.init_requested = true;
+                    if let Some((kind, args)) = agent_info {
+                        if kind.caps().control_requests {
+                            if let Some(t) = self.ws.terms.get_mut(&session) {
+                                t.init_requested = true;
+                            }
+                            return self.handle_term(TermMsg::FeedModels(session));
                         }
-                        return self.handle_term(TermMsg::FeedModels(session));
+                        if kind == protoagent_core::agent::AgentKind::Agy {
+                            let effort_levels: Vec<String> =
+                                ["none", "low", "medium", "high", "xhigh", "max"]
+                                    .into_iter()
+                                    .map(String::from)
+                                    .collect();
+                            let pairs: Vec<(String, String)> = if self.launch.agy_models.is_empty()
+                            {
+                                [
+                                    ("gemini-4-neon", "Neon"),
+                                    ("gemini-4-carbon", "Carbon"),
+                                    ("gemini-4-argon", "Argon"),
+                                    ("gemini-3.8-flash", "Flash"),
+                                ]
+                                .into_iter()
+                                .map(|(v, l)| (v.to_string(), l.to_string()))
+                                .collect()
+                            } else {
+                                self.launch.agy_models.clone()
+                            };
+                            let models: Vec<crate::workspace::ModelOpt> = pairs
+                                .into_iter()
+                                .map(|(value, label)| crate::workspace::ModelOpt {
+                                    resolved: value.clone(),
+                                    value,
+                                    label,
+                                    effort_levels: effort_levels.clone(),
+                                })
+                                .collect();
+                            let flag_val = |flag: &str| -> Option<String> {
+                                args.windows(2)
+                                    .find(|w| w[0] == flag)
+                                    .map(|w| w[1].clone())
+                            };
+                            if let Some(t) = self.ws.terms.get_mut(&session) {
+                                t.init_requested = true;
+                                if t.models.is_empty() {
+                                    t.models = models;
+                                }
+                                if t.model.is_none() {
+                                    t.model = flag_val("--model");
+                                }
+                                if t.effort.is_none() {
+                                    t.effort = flag_val("--effort");
+                                }
+                            }
+                        }
                     }
                 }
                 Task::none()

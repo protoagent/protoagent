@@ -1359,6 +1359,9 @@ pub struct AssignmentPatch {
     /// the session moved to this node (the client's name for it); empty clears the mark
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved_to: Option<String>,
+    /// CLI flags passed to the agent (e.g. `--model`, `--effort`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
 }
 
 /// A session branch in [`Request::Github`]: the PRs opened from `branch` of the checkout `cwd`.
