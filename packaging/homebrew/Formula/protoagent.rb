@@ -1,6 +1,6 @@
 class Protoagent < Formula
   desc "Native desktop app and daemon for managing CLI coding agent sessions"
-  homepage "https://github.com/mikeshukshin/protoagent"
+  homepage "https://protoagent.app"
   version "@VERSION@"
   license "GPL-3.0-only"
 
@@ -8,7 +8,7 @@ class Protoagent < Formula
 
   on_linux do
     on_intel do
-      url "https://github.com/mikeshukshin/protoagent/releases/download/@TAG@/protoagent-@TAG@-x86_64-unknown-linux-gnu.tar.gz"
+      url "https://github.com/protoagent/protoagent/releases/download/@TAG@/protoagent-@TAG@-x86_64-unknown-linux-gnu.tar.gz"
       sha256 "@SHA_LINUX@"
     end
   end

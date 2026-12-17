@@ -137,7 +137,7 @@ jobs:
       - if: steps.tap_auth.outputs.configured == 'true'
         uses: actions/checkout@v4
         with:
-          repository: mikeshukshin/homebrew-tap
+          repository: protoagent/homebrew-tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: tap
       - if: steps.tap_auth.outputs.configured == 'true'

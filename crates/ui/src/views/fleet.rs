@@ -91,7 +91,7 @@ pub(super) fn look(app: &App, id: &NodeId) -> Look {
 /// `cargo install` puts both in `~/.cargo/bin`, next to each other, as the CLI expects.
 pub(super) fn install_cmd(host: &str) -> String {
     format!(
-        "ssh {host} cargo install --locked --git https://github.com/mikeshukshin/protoagent protoagent-cli protoagent-daemon"
+        "ssh {host} cargo install --locked --git https://github.com/protoagent/protoagent protoagent-cli protoagent-daemon"
     )
 }
 

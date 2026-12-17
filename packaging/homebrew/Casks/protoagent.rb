@@ -2,10 +2,10 @@ cask "protoagent" do
   version "@VERSION@"
   sha256 "@SHA_MACOS@"
 
-  url "https://github.com/mikeshukshin/protoagent/releases/download/@TAG@/protoagent-@TAG@-aarch64-apple-darwin.zip"
+  url "https://github.com/protoagent/protoagent/releases/download/@TAG@/protoagent-@TAG@-aarch64-apple-darwin.zip"
   name "protoagent"
   desc "Native desktop app for managing CLI coding agent sessions"
-  homepage "https://github.com/mikeshukshin/protoagent"
+  homepage "https://protoagent.app"
 
   depends_on macos: ">= :monterey"
   depends_on arch: :arm64

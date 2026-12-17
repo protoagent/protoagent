@@ -16,10 +16,31 @@ Written in Rust. GPL-3.0-only license, see [`LICENSE`](LICENSE) (bundled JetBrai
 
 ## Install
 
-Requirements: Rust 1.89 or newer ([rustup](https://rustup.rs)), git, and at least one agent CLI
-on `PATH`, installed and logged in.
+Requirements: git and at least one agent CLI on `PATH`, installed and logged in.
 
-### Linux
+### Homebrew (macOS & Linux)
+
+```sh
+# macOS (installs protoagent.app + CLI on PATH)
+brew install --cask --no-quarantine protoagent/tap/protoagent
+
+# Linux
+brew install protoagent/tap/protoagent
+```
+
+### Prebuilt binaries (Linux & macOS)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/protoagent/protoagent/main/scripts/install-release.sh | sh
+# Remote SSH node (headless: protoagent + protoagentd only):
+curl -fsSL https://raw.githubusercontent.com/protoagent/protoagent/main/scripts/install-release.sh | sh -s -- --node
+```
+
+### Build from source
+
+Requires Rust 1.89 or newer ([rustup](https://rustup.rs)).
+
+#### Linux
 
 ```sh
 # Debian/Ubuntu build dependencies
@@ -27,7 +48,7 @@ sudo apt install -y build-essential pkg-config git curl libxkbcommon-dev libwayl
 # Fedora: sudo dnf install gcc pkg-config git curl libxkbcommon-devel wayland-devel
 # Arch:   sudo pacman -S base-devel git curl libxkbcommon wayland
 
-git clone https://github.com/mikeshukshin/protoagent.git
+git clone https://github.com/protoagent/protoagent.git
 cd protoagent
 ./scripts/install.sh
 ```
@@ -37,7 +58,7 @@ into `$PREFIX/bin` (default `PREFIX=~/.local`, so `~/.local/bin`), plus a `.desk
 `~/.local/share` (`XDG_DATA_HOME`). Make sure `~/.local/bin` is on `PATH`. To update: `git pull`
 and run the script again.
 
-### macOS
+#### macOS
 
 Install the Xcode Command Line Tools (`xcode-select --install`) and Rust, clone the repo, then:
 
