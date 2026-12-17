@@ -7,7 +7,7 @@ views over a unix socket. Sessions outlive the window: close it, reopen it, and 
 live session with its output history. On top of sessions: pipelines of steps
 (agent → check → human decision) and remote nodes over SSH.
 
-Written in Rust. GPL-3.0-only license, see [`LICENSE`](LICENSE) (bundled JetBrains Mono and Geist fonts are under SIL OFL 1.1).
+Written in Rust. Website & downloads: [protoagent.app](https://protoagent.app). GPL-3.0-only license, see [`LICENSE`](LICENSE) (bundled JetBrains Mono and Geist fonts are under SIL OFL 1.1).
 
 ## Platforms
 
@@ -31,9 +31,9 @@ brew install protoagent/tap/protoagent
 ### Prebuilt binaries (Linux & macOS)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/protoagent/protoagent/main/scripts/install-release.sh | sh
+curl -fsSL https://protoagent.app/install.sh | sh
 # Remote SSH node (headless: protoagent + protoagentd only):
-curl -fsSL https://raw.githubusercontent.com/protoagent/protoagent/main/scripts/install-release.sh | sh -s -- --node
+curl -fsSL https://protoagent.app/install.sh | sh -s -- --node
 ```
 
 ### Build from source
