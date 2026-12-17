@@ -34,3 +34,4 @@ pub mod stats;
 pub mod store;
 pub mod summary;
 pub mod time;
+pub mod update;

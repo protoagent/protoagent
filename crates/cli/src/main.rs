@@ -145,6 +145,15 @@ enum Cmd {
         #[arg(long)]
         restart: bool,
     },
+    /// check for or install the latest protoagent release
+    Update {
+        /// only check whether a newer release is available
+        #[arg(long)]
+        check: bool,
+        /// install a specific release tag (e.g. v0.8.8)
+        #[arg(long)]
+        version: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -614,6 +623,34 @@ fn node_cmd(home: &Path, cmd: NodeCmd) -> Result<()> {
     Ok(())
 }
 
+fn update_cmd(check: bool, version: Option<String>) -> Result<()> {
+    use protoagent_core::update::{self, UpdateOutcome};
+    let current = protoagent_protocol::VERSION;
+    if check {
+        match update::check_latest_cached(current, true)? {
+            Some(rel) => println!(
+                "update available: {} (current: {current})\n{}",
+                rel.tag, rel.url
+            ),
+            None => println!("up to date ({current})"),
+        }
+        return Ok(());
+    }
+    match update::apply_update(version.as_deref())? {
+        UpdateOutcome::Updated { tag } => {
+            println!("updated to {tag}");
+            if protoagent_protocol::client::daemon_pid().is_some() {
+                println!("run `protoagent daemon --restart` to restart the daemon (sessions will resume)");
+            }
+        }
+        UpdateOutcome::UpToDate(v) => println!("already up to date ({v})"),
+        UpdateOutcome::Manual { command, reason } => {
+            println!("cannot auto-update ({reason}); run:\n  {command}");
+        }
+    }
+    Ok(())
+}
+
 impl Cmd {
     /// Whether the global `--node` applies: only the commands that talk to a daemon. No `_`
     /// arm on purpose, so a new subcommand has to decide here.
@@ -639,7 +676,8 @@ impl Cmd {
             | Cmd::Move { .. }
             | Cmd::Node { .. }
             | Cmd::NodeInfo
-            | Cmd::Daemon { .. } => false,
+            | Cmd::Daemon { .. }
+            | Cmd::Update { .. } => false,
         }
     }
 }
@@ -660,6 +698,7 @@ fn run(cli: Cli) -> Result<()> {
     let connect = connect_with_daemon_autostart;
     match cli.command {
         Cmd::Init { name, description } => init(&home, name, description),
+        Cmd::Update { check, version } => update_cmd(check, version),
         Cmd::New {
             agent,
             name,

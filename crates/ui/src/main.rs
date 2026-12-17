@@ -194,8 +194,17 @@ pub enum NeedKey {
     Run(ProjectKey, String),
 }
 
+/// State of the background self-update check and apply flow.
+#[derive(Debug, Clone, Default)]
+pub struct UpdateState {
+    pub available: Option<protoagent_core::update::ReleaseInfo>,
+    pub busy: bool,
+    pub note: Option<String>,
+}
+
 pub struct App {
     pub screen: Screen,
+    pub update: UpdateState,
     /// what each node's daemon provides (`app/daemon.rs`): the local node, then the remote
     /// nodes of `nodes.json` (`App::fleet_tick`)
     pub nodes: BTreeMap<NodeId, app::NodeView>,
@@ -266,6 +275,7 @@ impl Default for App {
     fn default() -> Self {
         Self {
             screen: Screen::Home,
+            update: UpdateState::default(),
             nodes: BTreeMap::from([(NodeId::local(), app::NodeView::default())]),
             fl: app::FleetUi::default(),
             states: HashMap::new(),
@@ -360,6 +370,18 @@ impl App {
                         .collect()
                 },
                 |models| Msg::View(ViewMsg::AgyModelsLoaded(models)),
+            ));
+        }
+        if !cfg!(test) && std::env::var("PROTOAGENT_UI_SHOT").is_err() {
+            tasks.push(perform(
+                || {
+                    protoagent_core::update::check_latest_cached(
+                        protoagent_protocol::VERSION,
+                        false,
+                    )
+                    .map_err(|e| format!("{e:#}"))
+                },
+                |r| Msg::Window(WindowMsg::UpdateChecked(r, false)),
             ));
         }
         if let Ok(path) = std::env::var("PROTOAGENT_UI_SHOT") {

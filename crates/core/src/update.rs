@@ -1,0 +1,544 @@
+//! Self-update check and installer for prebuilt GitHub Releases.
+//!
+//! Checks `protoagent/protoagent` latest release (cached 12h in `~/.protoagent/update-check.json`),
+//! detects how the running binary was installed (standalone, Homebrew Cask/Formula, or dev build),
+//! and downloads + SHA256-verifies + atomically replaces the binaries.
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const REPO: &str = "protoagent/protoagent";
+const CACHE_TTL_SECS: u64 = 12 * 3600;
+const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
+
+/// A published GitHub release newer than the running binary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseInfo {
+    pub tag: String,
+    pub version: String,
+    pub url: String,
+}
+
+/// How the running protoagent binary was installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallKind {
+    HomebrewCask,
+    HomebrewFormula,
+    DevBuild,
+    Standalone {
+        bin_dir: PathBuf,
+        app_bundle: Option<PathBuf>,
+        node_only: bool,
+    },
+}
+
+/// Result of [`apply_update`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateOutcome {
+    Updated { tag: String },
+    UpToDate(String),
+    Manual { command: String, reason: String },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct UpdateCache {
+    checked_at: u64,
+    latest: ReleaseInfo,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhRelease {
+    tag_name: String,
+    html_url: String,
+}
+
+/// Parses `vX.Y.Z`, `X.Y.Z`, or `X.Y.Z+<commits>.g<hash>` into `(major, minor, patch)`.
+pub fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
+    let core = s.trim().strip_prefix('v').unwrap_or(s.trim());
+    let core = core.split(['+', '-']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Returns true when `latest` is strictly newer than `current`.
+pub fn is_newer(latest: &str, current: &str) -> bool {
+    match (parse_semver(latest), parse_semver(current)) {
+        (Some(l), Some(c)) => l > c,
+        _ => false,
+    }
+}
+
+/// Release archive filename for a given `(tag, os, arch, node_only)` tuple.
+pub fn asset_name(tag: &str, os: &str, arch: &str, node_only: bool) -> Option<String> {
+    match (os, arch, node_only) {
+        ("linux", "x86_64", false) => {
+            Some(format!("protoagent-{tag}-x86_64-unknown-linux-gnu.tar.gz"))
+        }
+        ("linux", "x86_64", true) => Some(format!(
+            "protoagent-node-{tag}-x86_64-unknown-linux-gnu.tar.gz"
+        )),
+        ("macos", "aarch64", _) => Some(format!("protoagent-{tag}-aarch64-apple-darwin.zip")),
+        _ => None,
+    }
+}
+
+/// Extracts the expected lowercase hex SHA256 digest for `asset` from `SHA256SUMS.txt`.
+pub fn parse_sha256sums(text: &str, asset: &str) -> Option<String> {
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let sum = it.next()?;
+        let name = it.next()?;
+        if name == asset || name.strip_prefix('*') == Some(asset) {
+            return Some(sum.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Infers how the running binary was installed from its canonical path.
+pub fn detect_install_kind(exe: &Path) -> InstallKind {
+    let s = exe.to_string_lossy();
+    if s.contains("/target/debug/") || s.contains("/target/release/") {
+        return InstallKind::DevBuild;
+    }
+    if s.contains("/Cellar/protoagent/") {
+        return InstallKind::HomebrewFormula;
+    }
+    if s.contains("/Caskroom/protoagent/") {
+        return InstallKind::HomebrewCask;
+    }
+    if let Some(app_bundle) = find_app_bundle(exe) {
+        if app_bundle == Path::new("/Applications/protoagent.app")
+            && (Path::new("/opt/homebrew/Caskroom/protoagent").exists()
+                || Path::new("/usr/local/Caskroom/protoagent").exists())
+        {
+            return InstallKind::HomebrewCask;
+        }
+        let bin_dir = exe
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| app_bundle.join("Contents/MacOS"));
+        return InstallKind::Standalone {
+            bin_dir,
+            app_bundle: Some(app_bundle),
+            node_only: false,
+        };
+    }
+    let bin_dir = exe
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let node_only = !bin_dir.join("protoagent-ui").exists();
+    InstallKind::Standalone {
+        bin_dir,
+        app_bundle: None,
+        node_only,
+    }
+}
+
+fn find_app_bundle(exe: &Path) -> Option<PathBuf> {
+    let mut cur = exe;
+    while let Some(parent) = cur.parent() {
+        if parent.file_name().and_then(|n| n.to_str()) == Some("protoagent.app") {
+            return Some(parent.to_path_buf());
+        }
+        cur = parent;
+    }
+    None
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn cache_path() -> PathBuf {
+    protoagent_protocol::client::home().join("update-check.json")
+}
+
+fn http_agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .user_agent(format!("protoagent/{}", protoagent_protocol::VERSION))
+        .build()
+        .into()
+}
+
+/// Fetches the latest GitHub release metadata directly (no cache).
+pub fn fetch_latest() -> Result<ReleaseInfo> {
+    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    let mut resp = http_agent(Duration::from_secs(10))
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .context("request latest release from GitHub")?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        bail!("GitHub releases API returned HTTP {status}");
+    }
+    let raw = resp
+        .body_mut()
+        .read_to_string()
+        .context("read GitHub release response")?;
+    let gh: GhRelease = serde_json::from_str(&raw).context("parse GitHub release JSON")?;
+    let version = gh
+        .tag_name
+        .strip_prefix('v')
+        .unwrap_or(&gh.tag_name)
+        .to_string();
+    Ok(ReleaseInfo {
+        tag: gh.tag_name,
+        version,
+        url: gh.html_url,
+    })
+}
+
+/// Checks if a newer release is available, using a 12-hour on-disk cache unless `force` is true.
+pub fn check_latest_cached(current: &str, force: bool) -> Result<Option<ReleaseInfo>> {
+    let path = cache_path();
+    let now = now_secs();
+    if !force {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(cache) = serde_json::from_str::<UpdateCache>(&raw) {
+                if now.saturating_sub(cache.checked_at) < CACHE_TTL_SECS {
+                    return Ok(is_newer(&cache.latest.tag, current).then_some(cache.latest));
+                }
+            }
+        }
+    }
+
+    let latest = fetch_latest()?;
+    let cache = UpdateCache {
+        checked_at: now,
+        latest: latest.clone(),
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&cache) {
+        let _ = std::fs::write(&path, json);
+    }
+    Ok(is_newer(&latest.tag, current).then_some(latest))
+}
+
+/// Downloads and installs `target_tag` (or the latest release when `None`).
+pub fn apply_update(target_tag: Option<&str>) -> Result<UpdateOutcome> {
+    let current = protoagent_protocol::VERSION;
+    let tag = match target_tag {
+        Some(t) => {
+            if t.starts_with('v') {
+                t.to_string()
+            } else {
+                format!("v{t}")
+            }
+        }
+        None => {
+            let latest = fetch_latest()?;
+            if !is_newer(&latest.tag, current) {
+                return Ok(UpdateOutcome::UpToDate(current.to_string()));
+            }
+            latest.tag
+        }
+    };
+
+    let exe = std::env::current_exe().context("resolve current executable")?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    match detect_install_kind(&exe) {
+        InstallKind::DevBuild => Ok(UpdateOutcome::Manual {
+            command: "git pull && ./scripts/install.sh".into(),
+            reason: "running from a local cargo build".into(),
+        }),
+        InstallKind::HomebrewCask => run_brew_upgrade(
+            &["upgrade", "--cask", "--no-quarantine", "protoagent"],
+            "brew upgrade --cask --no-quarantine protoagent",
+            &tag,
+        ),
+        InstallKind::HomebrewFormula => {
+            run_brew_upgrade(&["upgrade", "protoagent"], "brew upgrade protoagent", &tag)
+        }
+        InstallKind::Standalone {
+            bin_dir,
+            app_bundle,
+            node_only,
+        } => {
+            install_standalone(&tag, &bin_dir, app_bundle.as_deref(), node_only)?;
+            let _ = std::fs::remove_file(cache_path());
+            Ok(UpdateOutcome::Updated { tag })
+        }
+    }
+}
+
+fn run_brew_upgrade(args: &[&str], display_cmd: &str, tag: &str) -> Result<UpdateOutcome> {
+    let status = Command::new("brew").args(args).status();
+    match status {
+        Ok(s) if s.success() => {
+            let _ = std::fs::remove_file(cache_path());
+            Ok(UpdateOutcome::Updated {
+                tag: tag.to_string(),
+            })
+        }
+        _ => Ok(UpdateOutcome::Manual {
+            command: display_cmd.into(),
+            reason: "installed via Homebrew".into(),
+        }),
+    }
+}
+
+fn install_standalone(
+    tag: &str,
+    bin_dir: &Path,
+    app_bundle: Option<&Path>,
+    node_only: bool,
+) -> Result<()> {
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let asset = asset_name(tag, os, arch, node_only)
+        .with_context(|| format!("no prebuilt release archive for {os}/{arch}"))?;
+    let base = format!("https://github.com/{REPO}/releases/download/{tag}");
+
+    let work = std::env::temp_dir().join(format!(
+        "protoagent-update-{}-{}",
+        std::process::id(),
+        now_secs()
+    ));
+    std::fs::create_dir_all(&work).context("create temp update dir")?;
+    let res = (|| -> Result<()> {
+        let sums_url = format!("{base}/SHA256SUMS.txt");
+        let sums_text = download_text(&sums_url).context("download SHA256SUMS.txt")?;
+        let expected = parse_sha256sums(&sums_text, &asset)
+            .with_context(|| format!("checksum for {asset} missing in SHA256SUMS.txt"))?;
+
+        let archive_path = work.join(&asset);
+        let asset_url = format!("{base}/{asset}");
+        download_file(&asset_url, &archive_path).with_context(|| format!("download {asset}"))?;
+
+        let actual = sha256_file(&archive_path)?;
+        if actual != expected {
+            bail!("checksum mismatch for {asset}: expected {expected}, got {actual}");
+        }
+
+        let unpack = work.join("unpack");
+        std::fs::create_dir_all(&unpack)?;
+
+        if let Some(app_dst) = app_bundle {
+            let status = Command::new("ditto")
+                .args(["-x", "-k"])
+                .arg(&archive_path)
+                .arg(&unpack)
+                .status()
+                .context("run ditto")?;
+            if !status.success() {
+                bail!("ditto failed with {status}");
+            }
+            let app_src = unpack.join("protoagent.app");
+            if !app_src.is_dir() {
+                bail!("archive did not contain protoagent.app");
+            }
+            let backup = app_dst.with_extension("app.old");
+            let _ = std::fs::remove_dir_all(&backup);
+            if app_dst.exists() {
+                std::fs::rename(app_dst, &backup).context("backup existing protoagent.app")?;
+            }
+            if let Err(e) = move_dir(&app_src, app_dst) {
+                if backup.exists() {
+                    let _ = std::fs::rename(&backup, app_dst);
+                }
+                return Err(e).context("install new protoagent.app");
+            }
+            let _ = std::fs::remove_dir_all(&backup);
+            let lsreg = Path::new("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister");
+            if lsreg.exists() {
+                let _ = Command::new(lsreg).arg("-f").arg(app_dst).status();
+            }
+        } else {
+            let status = Command::new("tar")
+                .arg("-xzf")
+                .arg(&archive_path)
+                .arg("-C")
+                .arg(&unpack)
+                .status()
+                .context("run tar")?;
+            if !status.success() {
+                bail!("tar failed with {status}");
+            }
+            std::fs::create_dir_all(bin_dir)?;
+            let mut bins = vec!["protoagent", "protoagentd"];
+            if !node_only {
+                bins.push("protoagent-ui");
+            }
+            for b in bins {
+                let src = unpack.join(b);
+                let status = Command::new("install")
+                    .arg("-m755")
+                    .arg(&src)
+                    .arg(bin_dir.join(b))
+                    .status()
+                    .with_context(|| format!("install {b}"))?;
+                if !status.success() {
+                    bail!("install {b} failed with {status}");
+                }
+            }
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&work);
+    res
+}
+
+fn move_dir(src: &Path, dst: &Path) -> Result<()> {
+    if std::fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    let status = Command::new("ditto")
+        .arg(src)
+        .arg(dst)
+        .status()
+        .context("copy protoagent.app with ditto")?;
+    if !status.success() {
+        bail!("ditto copy failed with {status}");
+    }
+    Ok(())
+}
+
+fn download_text(url: &str) -> Result<String> {
+    let mut resp = http_agent(Duration::from_secs(30)).get(url).call()?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        bail!("HTTP {status} from {url}");
+    }
+    resp.body_mut()
+        .read_to_string()
+        .context("read text response")
+}
+
+fn download_file(url: &str, dest: &Path) -> Result<()> {
+    let mut resp = http_agent(Duration::from_secs(180)).get(url).call()?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        bail!("HTTP {status} from {url}");
+    }
+    let bytes = resp
+        .body_mut()
+        .with_config()
+        .limit(MAX_ASSET_BYTES)
+        .read_to_vec()
+        .context("read release archive")?;
+    let mut f = std::fs::File::create(dest)?;
+    f.write_all(&bytes)?;
+    Ok(())
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let out = if let Ok(o) = Command::new("sha256sum").arg(path).output() {
+        o
+    } else {
+        Command::new("shasum")
+            .args(["-a", "256"])
+            .arg(path)
+            .output()
+            .context("run shasum -a 256 (sha256sum not found)")?
+    };
+    if !out.status.success() {
+        bail!("sha256 checksum command failed with {}", out.status);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let sum = text
+        .split_whitespace()
+        .next()
+        .context("empty sha256 output")?;
+    Ok(sum.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_compare_handles_v_prefix_and_dev_suffix() {
+        assert_eq!(parse_semver("v0.8.8"), Some((0, 8, 8)));
+        assert_eq!(parse_semver("0.8.8+4.gabcdef"), Some((0, 8, 8)));
+        assert_eq!(parse_semver("bad"), None);
+
+        assert!(is_newer("v0.8.9", "0.8.8"));
+        assert!(is_newer("v0.9.0", "0.8.9+12.g1234"));
+        assert!(is_newer("v1.0.0", "0.9.9"));
+        assert!(!is_newer("v0.8.8", "0.8.8"));
+        assert!(!is_newer("v0.8.7", "0.8.8"));
+    }
+
+    #[test]
+    fn parse_sha256sums_finds_matching_asset() {
+        let sums = "\
+aaaa1111  protoagent-v0.8.8-aarch64-apple-darwin.zip\n\
+BBBB2222 *protoagent-v0.8.8-x86_64-unknown-linux-gnu.tar.gz\n";
+        assert_eq!(
+            parse_sha256sums(sums, "protoagent-v0.8.8-aarch64-apple-darwin.zip").as_deref(),
+            Some("aaaa1111")
+        );
+        assert_eq!(
+            parse_sha256sums(sums, "protoagent-v0.8.8-x86_64-unknown-linux-gnu.tar.gz").as_deref(),
+            Some("bbbb2222")
+        );
+        assert_eq!(parse_sha256sums(sums, "missing.tar.gz"), None);
+    }
+
+    #[test]
+    fn detect_install_kind_classifies_paths() {
+        assert_eq!(
+            detect_install_kind(Path::new("/home/u/protoagent/target/release/protoagent")),
+            InstallKind::DevBuild
+        );
+        assert_eq!(
+            detect_install_kind(Path::new(
+                "/home/linuxbrew/.linuxbrew/Cellar/protoagent/0.8.8/bin/protoagent"
+            )),
+            InstallKind::HomebrewFormula
+        );
+        assert_eq!(
+            detect_install_kind(Path::new(
+                "/opt/homebrew/Caskroom/protoagent/0.8.8/protoagent.app/Contents/MacOS/protoagent"
+            )),
+            InstallKind::HomebrewCask
+        );
+        assert_eq!(
+            detect_install_kind(Path::new(
+                "/Users/u/Applications/protoagent.app/Contents/MacOS/protoagent-ui"
+            )),
+            InstallKind::Standalone {
+                bin_dir: PathBuf::from("/Users/u/Applications/protoagent.app/Contents/MacOS"),
+                app_bundle: Some(PathBuf::from("/Users/u/Applications/protoagent.app")),
+                node_only: false,
+            }
+        );
+    }
+
+    #[test]
+    fn asset_name_matches_release_workflow() {
+        assert_eq!(
+            asset_name("v0.8.8", "linux", "x86_64", false).as_deref(),
+            Some("protoagent-v0.8.8-x86_64-unknown-linux-gnu.tar.gz")
+        );
+        assert_eq!(
+            asset_name("v0.8.8", "linux", "x86_64", true).as_deref(),
+            Some("protoagent-node-v0.8.8-x86_64-unknown-linux-gnu.tar.gz")
+        );
+        assert_eq!(
+            asset_name("v0.8.8", "macos", "aarch64", false).as_deref(),
+            Some("protoagent-v0.8.8-aarch64-apple-darwin.zip")
+        );
+        assert_eq!(asset_name("v0.8.8", "windows", "x86_64", false), None);
+    }
+}
