@@ -352,6 +352,22 @@ pub(super) fn where_text(app: &App, node: &NodeId) -> Option<&'static str> {
     (!v.live()).then(|| v.state.word())
 }
 
+/// Width in px of `node_glyph(app, node, size, _)`, or `0.0` when `node_glyph` returns `None`.
+pub(super) fn node_glyph_width(app: &App, node: &NodeId, size: f32) -> f32 {
+    if !node.is_local() && app.fl.fleet.get(node).is_none() {
+        return 0.0;
+    }
+    let (_, icon) = app.node_look(node);
+    match components::node_icon(icon) {
+        Some(_) => size,
+        None if node.is_local() => 0.0,
+        None => {
+            let letter = (app.node_host(node).chars().next()).map(|c| c.to_uppercase().to_string());
+            components::text_width(letter.as_deref().unwrap_or(""), T_META, theme::MONO_SEMI)
+        }
+    }
+}
+
 /// A node's mark at `size`: its icon (`NODE_ICONS`), else a remote's first letter of its name.
 /// None on this machine without an icon, and on an unknown node.
 pub(crate) fn node_glyph<'a>(

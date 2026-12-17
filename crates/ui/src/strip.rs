@@ -30,13 +30,15 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// Lay out tabs whose names take `names` px (uncut, cut to `name_min`) in `width`: the
-    /// widest name cap (`name_min..=name_max`) that fits them all, else `name_min` and a scroll.
-    pub fn new(m: Metrics, width: f32, names: &[(f32, f32)]) -> Self {
+    /// Lay out tabs whose names take `names` px (`(uncut, cut to name_min, extra per-tab chrome)`)
+    /// in `width`: the widest name cap (`name_min..=name_max`) that fits them all, else `name_min`
+    /// and a scroll.
+    pub fn new(m: Metrics, width: f32, names: &[(f32, f32, f32)]) -> Self {
         // a cut name ends in "…" and may be narrower than its cap
         let tab = |i: usize, cap: f32| {
-            let (full, at_min) = names[i];
+            let (full, at_min, extra) = names[i];
             m.chrome
+                + extra
                 + if cap <= m.name_min {
                     at_min
                 } else {
@@ -169,20 +171,28 @@ mod tests {
 
     #[test]
     fn names_shrink_until_the_minimum() {
-        let l = Layout::new(M, 1000.0, &[(200.0, 40.0); 2]);
+        let l = Layout::new(M, 1000.0, &[(200.0, 40.0, 0.0); 2]);
         assert_eq!(l.name, 180.0);
-        let l = Layout::new(M, 600.0, &[(200.0, 40.0); 5]);
+        let l = Layout::new(M, 600.0, &[(200.0, 40.0, 0.0); 5]);
         assert_eq!(l.name, 40.0);
         assert!(!l.overflows());
         // short names leave room for the long one: 400 - 2 * (80 + 20) - 80 = 120
-        let l = Layout::new(M, 400.0, &[(20.0, 20.0), (20.0, 20.0), (300.0, 40.0)]);
+        let l = Layout::new(
+            M,
+            400.0,
+            &[(20.0, 20.0, 0.0), (20.0, 20.0, 0.0), (300.0, 40.0, 0.0)],
+        );
         assert!((l.name - 120.0).abs() <= 0.5, "{}", l.name);
+        // extra per-tab chrome (e.g. remote node glyph) triggers overflow instead of clipping
+        let l = Layout::new(M, 600.0, &[(200.0, 40.0, 22.0); 5]);
+        assert!(l.overflows());
+        assert_eq!(l.max_offset(), 110.0);
     }
 
     /// 400 px, names at 40: tabs of 120, 720 in all.
     #[test]
     fn an_overflowing_strip_scrolls_by_the_pixel() {
-        let l = Layout::new(M, 400.0, &[(200.0, 40.0); 6]);
+        let l = Layout::new(M, 400.0, &[(200.0, 40.0, 0.0); 6]);
         assert!(l.overflows());
         assert_eq!(l.max_offset(), 320.0);
         assert_eq!((l.hidden(0.0, true), l.hidden(0.0, false)), (0..0, 3..6));
@@ -194,7 +204,7 @@ mod tests {
 
     #[test]
     fn a_scroll_holds_until_another_tab_is_active() {
-        let l = Layout::new(M, 400.0, &[(200.0, 40.0); 6]);
+        let l = Layout::new(M, 400.0, &[(200.0, 40.0, 0.0); 6]);
         let mut s = Strips::<u8>::default();
         assert_eq!(s.offset(&1, &l, 4), 200.0, "the active tab in view");
         for _ in 0..3 {

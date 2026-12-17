@@ -216,14 +216,19 @@ fn tab_strip<'a>(
     focused: bool,
     width: f32,
 ) -> El<'a> {
-    // shortcut: a remote tab's where-pill is not counted, so such a strip may clip a little
-    let names: Vec<(f32, f32)> = (grp.tabs.iter())
+    let names: Vec<(f32, f32, f32)> = (grp.tabs.iter())
         .map(|k| {
             let (name, font) = tab_label(app, k);
             let cut = components::cut(&name, STRIP.name_min, T_BODY, font);
+            let glyph = super::fleet::node_glyph_width(app, &k.node, theme::ICON_BTN_S);
+            let mut extra = if glyph > 0.0 { SP2 + glyph } else { 0.0 };
+            if let Some(w) = super::fleet::where_text(app, &k.node) {
+                extra += SP2 + components::text_width(w, T_META, SANS);
+            }
             (
                 components::text_width(&name, T_BODY, font),
                 components::text_width(&cut, T_BODY, font),
+                extra,
             )
         })
         .collect();
