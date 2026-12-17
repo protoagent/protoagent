@@ -1,12 +1,12 @@
 #!/usr/bin/env sh
 # Download and install a prebuilt protoagent release from GitHub Releases.
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/mikeshukshin/protoagent/main/scripts/install-release.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/protoagent/protoagent/main/scripts/install-release.sh | sh
 #   curl -fsSL ... | sh -s -- --node             # headless remote node (protoagent + protoagentd only)
 #   curl -fsSL ... | sh -s -- --version v0.8.3   # pin a specific tag
 set -eu
 
-REPO="${PROTOAGENT_REPO:-mikeshukshin/protoagent}"
+REPO="${PROTOAGENT_REPO:-protoagent/protoagent}"
 PREFIX="${PREFIX:-$HOME/.local}"
 APPS_DIR="${APPS_DIR:-$HOME/Applications}"
 NODE_ONLY=0

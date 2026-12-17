@@ -7,7 +7,7 @@
 	<key>CFBundleDisplayName</key>
 	<string>protoagent</string>
 	<key>CFBundleIdentifier</key>
-	<string>dev.protoagent.app</string>
+	<string>app.protoagent</string>
 	<key>CFBundleExecutable</key>
 	<string>protoagent-ui</string>
 	<key>CFBundleIconFile</key>
