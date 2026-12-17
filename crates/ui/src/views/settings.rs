@@ -60,7 +60,7 @@ pub(super) fn settings(app: &App, page: SettingsPage) -> El<'_> {
     let body = match page {
         SettingsPage::General => general(app),
         SettingsPage::Shortcuts => shortcuts(app),
-        SettingsPage::About => about(),
+        SettingsPage::About => about(app),
     };
     let head = row![
         semi(page.label(), T_PAGE, FG),
@@ -581,7 +581,7 @@ fn app_icon() -> iced::widget::image::Handle {
     .clone()
 }
 
-fn about<'a>() -> El<'a> {
+fn about<'a>(app: &'a App) -> El<'a> {
     // snapshots pin the screen: the version changes on every commit and release
     let version = if cfg!(test) {
         "0.0.0"
@@ -614,7 +614,7 @@ fn about<'a>() -> El<'a> {
     .width(Length::Fill)
     .style(|_| surface(RAISED, theme::LINE, R_L));
 
-    let details = vec![
+    let mut details = vec![
         line(
             "Author",
             row![
@@ -662,12 +662,47 @@ fn about<'a>() -> El<'a> {
                     Kind::Quiet,
                     Msg::Window(WindowMsg::CopyText(version.into(), "version copied")),
                 ),
+                btn(
+                    if app.update.busy {
+                        "Checking…"
+                    } else {
+                        "Check for updates"
+                    },
+                    Kind::Normal,
+                    true,
+                    None,
+                    Msg::Window(WindowMsg::CheckUpdate(true)),
+                ),
             ]
             .spacing(SP2)
             .align_y(Alignment::Center),
         ),
         line("License", t(license, T_BODY, FG)),
     ];
+    if let Some(rel) = &app.update.available {
+        let label = if app.update.busy {
+            "Updating…".to_string()
+        } else {
+            format!("Update to {}", rel.tag)
+        };
+        details.push(line(
+            "Update",
+            row![
+                t(format!("{} available", rel.tag), T_BODY, FG_2),
+                btn(
+                    &label,
+                    Kind::Primary,
+                    true,
+                    None,
+                    Msg::Window(WindowMsg::ApplyUpdate),
+                ),
+            ]
+            .spacing(SP2)
+            .align_y(Alignment::Center),
+        ));
+    } else if let Some(note) = &app.update.note {
+        details.push(line("Update", t(note.clone(), T_BODY, FG_2)));
+    }
 
     column![hero, section("Project", details)]
         .spacing(SP4)

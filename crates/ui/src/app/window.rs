@@ -59,6 +59,15 @@ pub enum WindowMsg {
     CloseRequested(iced::window::Id),
     /// a window got the OS focus
     Focused(iced::window::Id),
+    /// check GitHub Releases for a newer version (`force` bypasses the 12h cache)
+    CheckUpdate(bool),
+    UpdateChecked(
+        Result<Option<protoagent_core::update::ReleaseInfo>, String>,
+        bool,
+    ),
+    /// download and install the available release, then restart the UI
+    ApplyUpdate,
+    UpdateApplied(Result<protoagent_core::update::UpdateOutcome, String>),
 }
 
 impl WindowMsg {
@@ -341,6 +350,86 @@ impl App {
                 self.save_ui();
                 crate::daemon::drop_tunnels();
                 iced::exit()
+            }
+            WindowMsg::CheckUpdate(force) => {
+                if self.update.busy {
+                    return Task::none();
+                }
+                self.update.busy = true;
+                self.update.note = Some("Checking for updates…".into());
+                perform(
+                    move || {
+                        protoagent_core::update::check_latest_cached(
+                            protoagent_protocol::VERSION,
+                            force,
+                        )
+                        .map_err(|e| format!("{e:#}"))
+                    },
+                    move |r| Msg::Window(WindowMsg::UpdateChecked(r, force)),
+                )
+            }
+            WindowMsg::UpdateChecked(res, manual) => {
+                self.update.busy = false;
+                match res {
+                    Ok(Some(rel)) => {
+                        self.update.note = None;
+                        self.update.available = Some(rel);
+                    }
+                    Ok(None) => {
+                        self.update.available = None;
+                        if manual {
+                            self.update.note = Some("Up to date".into());
+                        }
+                    }
+                    Err(e) => {
+                        if manual {
+                            self.update.note = Some(format!("Update check failed: {e}"));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            WindowMsg::ApplyUpdate => {
+                if self.update.busy {
+                    return Task::none();
+                }
+                let tag = self.update.available.as_ref().map(|r| r.tag.clone());
+                self.update.busy = true;
+                self.update.note = Some("Downloading update…".into());
+                perform(
+                    move || {
+                        protoagent_core::update::apply_update(tag.as_deref())
+                            .map_err(|e| format!("{e:#}"))
+                    },
+                    |r| Msg::Window(WindowMsg::UpdateApplied(r)),
+                )
+            }
+            WindowMsg::UpdateApplied(res) => {
+                self.update.busy = false;
+                match res {
+                    Ok(protoagent_core::update::UpdateOutcome::Updated { tag }) => {
+                        self.update.available = None;
+                        self.update.note = Some(format!("Updated to {tag}, restarting…"));
+                        self.push_event(&format!("updated to {tag}"), None);
+                        Task::done(Msg::Window(WindowMsg::RestartUi))
+                    }
+                    Ok(protoagent_core::update::UpdateOutcome::UpToDate(v)) => {
+                        self.update.available = None;
+                        self.update.note = Some(format!("Already up to date ({v})"));
+                        Task::none()
+                    }
+                    Ok(protoagent_core::update::UpdateOutcome::Manual { command, reason }) => {
+                        let _ = set_clipboard(command.clone());
+                        self.update.note = Some(format!("{reason} — copied: {command}"));
+                        self.push_event(&format!("run: {command}"), None);
+                        Task::none()
+                    }
+                    Err(e) => {
+                        self.update.note = Some(format!("Update failed: {e}"));
+                        self.push_event(&format!("update failed: {e}"), None);
+                        Task::none()
+                    }
+                }
             }
         }
     }

@@ -88,35 +88,59 @@ pub(super) fn header(app: &App) -> El<'_> {
         .into()
     };
 
+    let mut items: Vec<El> = vec![
+        // the panel itself shows whether it is open: the toggle stays borderless
+        icon_btn(
+            ICON_PANEL_L,
+            Kind::Quiet,
+            Msg::Layout(LayoutMsg::ToggleRail),
+        )
+        .into(),
+        icon_btn(
+            ICON_FOLDER,
+            Kind::Quiet,
+            Msg::Files(crate::FilesMsg::Toggle),
+        )
+        .into(),
+        brand.into(),
+        container(search).padding(Padding::ZERO.left(SP4)).into(),
+        space::horizontal().into(),
+        attention(app),
+    ];
+    if let Some(rel) = &app.update.available {
+        let label = if app.update.busy {
+            "Updating…".to_string()
+        } else {
+            format!("Update {}", rel.tag)
+        };
+        items.push(
+            btn(
+                &label,
+                Kind::Normal,
+                true,
+                None,
+                Msg::Window(WindowMsg::ApplyUpdate),
+            )
+            .into(),
+        );
+    }
+    items.extend([
+        status,
+        new,
+        icon_btn(ICON_RESTART, Kind::Quiet, Msg::Window(WindowMsg::RestartUi)).into(),
+        icon_btn(ICON_GEAR, Kind::Quiet, Msg::Modal(ModalMsg::OpenSettings)).into(),
+        icon_btn(
+            ICON_PANEL_R,
+            Kind::Quiet,
+            Msg::Layout(LayoutMsg::ToggleInspector),
+        )
+        .into(),
+    ]);
+
     container(
-        row![
-            // the panel itself shows whether it is open: the toggle stays borderless
-            icon_btn(
-                ICON_PANEL_L,
-                Kind::Quiet,
-                Msg::Layout(LayoutMsg::ToggleRail)
-            ),
-            icon_btn(
-                ICON_FOLDER,
-                Kind::Quiet,
-                Msg::Files(crate::FilesMsg::Toggle)
-            ),
-            brand,
-            container(search).padding(Padding::ZERO.left(SP4)),
-            space::horizontal(),
-            attention(app),
-            status,
-            new,
-            icon_btn(ICON_RESTART, Kind::Quiet, Msg::Window(WindowMsg::RestartUi)),
-            icon_btn(ICON_GEAR, Kind::Quiet, Msg::Modal(ModalMsg::OpenSettings)),
-            icon_btn(
-                ICON_PANEL_R,
-                Kind::Quiet,
-                Msg::Layout(LayoutMsg::ToggleInspector)
-            ),
-        ]
-        .spacing(SP2)
-        .align_y(Alignment::Center),
+        Row::with_children(items)
+            .spacing(SP2)
+            .align_y(Alignment::Center),
     )
     .height(theme::H_HEADER)
     .padding(Padding::from([0.0, SP3]).left(SP2))
