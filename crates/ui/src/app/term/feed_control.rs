@@ -282,12 +282,7 @@ fn set_cli_flag(args: &[String], flag: &str, value: &str) -> Vec<String> {
 
 /// Updates an `agy` assignment's CLI `args` on its daemon and restarts the session so it resumes
 /// the same conversation with the new `--model` / `--effort`.
-fn agy_apply_args<F>(
-    session: SessionKey,
-    workdir: String,
-    args: Vec<String>,
-    wrap: F,
-) -> Task<Msg>
+fn agy_apply_args<F>(session: SessionKey, workdir: String, args: Vec<String>, wrap: F) -> Task<Msg>
 where
     F: FnOnce(SessionKey, Result<(), String>) -> TermMsg + Send + 'static,
 {

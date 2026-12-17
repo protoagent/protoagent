@@ -332,9 +332,7 @@ impl App {
                                 })
                                 .collect();
                             let flag_val = |flag: &str| -> Option<String> {
-                                args.windows(2)
-                                    .find(|w| w[0] == flag)
-                                    .map(|w| w[1].clone())
+                                args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
                             };
                             if let Some(t) = self.ws.terms.get_mut(&session) {
                                 t.init_requested = true;
