@@ -304,6 +304,14 @@ impl App {
         // a feed pane takes text in its input line; raw keys would corrupt the agent's stdin
         let feed = self.ws.focused_key().is_some_and(|k| self.shows_feed(k));
         if ctx == Ctx::Terminal && feed {
+            if m == keyboard::Modifiers::CTRL
+                && matches!(
+                    latin.as_ref().unwrap_or(&key),
+                    Key::Character(c) if c.eq_ignore_ascii_case("v")
+                )
+            {
+                return Task::done(Msg::Term(TermMsg::Paste));
+            }
             if let Some(k) = self.ws.focused_key().cloned() {
                 if key == Key::Named(Named::Tab) && m == keyboard::Modifiers::SHIFT {
                     let supports_ctrl = self.find(&k).is_some_and(|(_, a)| {

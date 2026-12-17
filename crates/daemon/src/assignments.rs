@@ -212,6 +212,9 @@ impl Manager {
         if let Some(to) = patch.moved_to {
             a.moved_to = to;
         }
+        if let Some(args) = patch.args {
+            a.args = args;
+        }
         store.save(&a)?;
         Ok(a)
     }

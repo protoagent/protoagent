@@ -398,7 +398,16 @@ pub(crate) fn composer<'a>(
                         k_bind.clone(),
                     ))));
                 }
-                Binding::from_key_press(kp)
+                if kp.modifiers.command()
+                    && !kp.modifiers.alt()
+                    && matches!(kp.physical_key, key::Physical::Code(key::Code::KeyV))
+                {
+                    return Some(Binding::Custom(Msg::Term(TermMsg::Paste)));
+                }
+                match Binding::from_key_press(kp) {
+                    Some(Binding::Paste) => Some(Binding::Custom(Msg::Term(TermMsg::Paste))),
+                    other => other,
+                }
             })
             .style(|_, _| text_editor::Style {
                 background: Color::TRANSPARENT.into(),
@@ -422,6 +431,7 @@ pub(crate) fn composer<'a>(
         });
     let mut effort_opts: Vec<String> = selected_model
         .as_ref()
+        .or_else(|| pane.models.first())
         .map(|m| m.effort_levels.clone())
         .unwrap_or_default();
     if let Some(cur_e) = pane.effort.as_ref() {
@@ -458,6 +468,7 @@ pub(crate) fn composer<'a>(
     } else {
         pane.models.clone()
     };
+    let has_models = !model_opts.is_empty();
     let model_picker = pick_list(model_opts, selected_model, set_model)
         .placeholder("model")
         .on_open(Msg::Term(TermMsg::FeedModels(key.clone())))
@@ -592,7 +603,12 @@ pub(crate) fn composer<'a>(
                 .align_y(Alignment::Center),
             );
         }
-        if !current_model.is_empty() {
+        if has_models {
+            toolbar = toolbar.push(model_picker);
+            if let Some(eff) = effort_picker {
+                toolbar = toolbar.push(eff);
+            }
+        } else if !current_model.is_empty() {
             toolbar = toolbar.push(t(short_model(&current_model), fs(T_CAP), FG_3));
         }
     }
