@@ -54,13 +54,7 @@ pub(crate) fn auto_scroll_delta(cursor_y: f32, viewport: Rectangle) -> f32 {
 /// Maximum interval between clicks to count as a double- or triple-click.
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(450);
 
-/// Translucent highlight color drawn behind selected text.
-const SELECTION_BG: Color = Color {
-    r: 0.35,
-    g: 0.56,
-    b: 0.92,
-    a: 0.32,
-};
+use crate::theme::SELECTION_BG;
 
 /// Active selection range in content coordinates (inside `scrollable`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1013,9 +1007,9 @@ mod tests {
         std::env::set_var("ICED_TEST_BACKEND", "tiny-skia");
         let content = iced::widget::column![
             selectable_rich::<(), TestMsg>(vec![Span::new("First selectable paragraph")])
-                .size(16.0),
+                .size(crate::theme::T_TITLE),
             selectable_rich::<(), TestMsg>(vec![Span::new("Second selectable paragraph")])
-                .size(16.0),
+                .size(crate::theme::T_TITLE),
         ]
         .spacing(8.0);
         let el: Element<'_, TestMsg, Theme, iced::Renderer> =
@@ -1052,7 +1046,7 @@ mod tests {
         let content = selectable_rich::<String, TestMsg>(vec![
             Span::new("click here").link("https://example.com".to_string())
         ])
-        .size(16.0)
+        .size(crate::theme::T_TITLE)
         .on_link_click(TestMsg::Link);
         let el: Element<'_, TestMsg, Theme, iced::Renderer> =
             selection_area(test_session(), content, TestMsg::Select).into();

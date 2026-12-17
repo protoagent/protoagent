@@ -118,6 +118,8 @@ pub const EXT_SHELL: Color = color(0x5e, 0xc4, 0xb6);
 pub const EXT_MEDIA: Color = color(0xd6, 0x84, 0xd6);
 /// Link tint in rendered Markdown documents.
 pub const MD_LINK: Color = color(0x6a, 0xb4, 0xf8);
+/// Translucent highlight color drawn behind selected text in the headless feed.
+pub const SELECTION_BG: Color = rgba(0x59, 0x8f, 0xeb, 0.32);
 
 // ——— B4: type sizes (weights: SANS 400, SANS_SEMI 600) ———
 /// the caption under a session header's name (state, age, why)
@@ -361,6 +363,7 @@ mod tests {
             "ERR_T",
             "row_menu: Delete… destructive action",
         ),
+        ("views/feed/tool.rs", "ERR", "failed tool call output text"),
     ];
 
     const STATE: &[&str] = &[

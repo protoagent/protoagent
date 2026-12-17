@@ -214,10 +214,7 @@ fn find_next_url(s: &str, from: usize) -> Option<(usize, usize)> {
 }
 
 fn trim_url_trailing(mut url: &str) -> &str {
-    loop {
-        let Some(last) = url.chars().next_back() else {
-            break;
-        };
+    while let Some(last) = url.chars().next_back() {
         let strip = match last {
             '.' | ',' | ';' | ':' | '!' | '?' => true,
             ')' => url.matches(')').count() > url.matches('(').count(),
