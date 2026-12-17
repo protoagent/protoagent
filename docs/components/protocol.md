@@ -125,7 +125,8 @@ once per second); identical lists are not repeated, except a heartbeat 5s after 
 `SessionsUpdate.projects_gen` (optional, since #146): a counter the daemon bumps on every
 assignment request, discovery write, new artifact (PTY output, or a change in a live
 session's transcript artifacts, checked by the watchdog every 2 s) and session-registry change. The UI reloads
-projects only when it moves, plus a 30 s safety reload while focused. Backward compatible: an
+the open projects (the current one and the selected session's) only when it moves, plus a 30 s safety
+reload while focused; a project that becomes open again is reloaded at once. Backward compatible: an
 old client ignores the field; a new client of an old daemon sees no field and polls every 2 s.
 The counter restarts with the daemon; the client compares per watch connection.
 
