@@ -3,21 +3,6 @@
 
 use super::*;
 
-fn next_url_start(text: &str) -> Option<(usize, usize)> {
-    match (text.find("http://"), text.find("https://")) {
-        (Some(a), Some(b)) => {
-            if a <= b {
-                Some((a, "http://".len()))
-            } else {
-                Some((b, "https://".len()))
-            }
-        }
-        (Some(a), None) => Some((a, "http://".len())),
-        (None, Some(b)) => Some((b, "https://".len())),
-        (None, None) => None,
-    }
-}
-
 pub(super) fn estimate_block_height(block: &MdBlock) -> f32 {
     match block {
         MdBlock::Heading { level, .. } => match level {
@@ -471,43 +456,11 @@ impl Builder {
     }
 
     fn emit_text_with_autolinks(&mut self, text: &str) {
-        let mut rest = text;
-        while let Some((pos, scheme_len)) = next_url_start(rest) {
-            if pos > 0 {
-                let run = self.make_inline(rest[..pos].to_string(), false);
-                self.emit_inline(run);
+        for seg in super::split_autolinks(text) {
+            let mut run = self.make_inline(seg.text.to_string(), false);
+            if seg.is_url {
+                run.link = Some(seg.text.to_string());
             }
-            let after = &rest[pos..];
-            let end = after
-                .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
-                .unwrap_or(after.len());
-            let mut url = &after[..end];
-            while let Some(last) = url.chars().last() {
-                let trim = match last {
-                    '.' | ',' | ';' | ':' | '!' | '?' | '}' => true,
-                    ')' => url.matches(')').count() > url.matches('(').count(),
-                    ']' => url.matches(']').count() > url.matches('[').count(),
-                    _ => false,
-                };
-                if trim {
-                    url = &url[..url.len() - last.len_utf8()];
-                } else {
-                    break;
-                }
-            }
-            if url.len() > scheme_len {
-                let mut run = self.make_inline(url.to_string(), false);
-                run.link = Some(url.to_string());
-                self.emit_inline(run);
-                rest = &after[url.len()..];
-            } else {
-                let run = self.make_inline(after[..end].to_string(), false);
-                self.emit_inline(run);
-                rest = &after[end..];
-            }
-        }
-        if !rest.is_empty() {
-            let run = self.make_inline(rest.to_string(), false);
             self.emit_inline(run);
         }
     }
