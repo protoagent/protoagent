@@ -21,6 +21,7 @@ struct RolloutMeta {
     id: Option<String>,
     cwd: Option<String>,
     canon_cwd: Option<PathBuf>,
+    is_subagent: bool,
     title: Option<String>,
     turns: u32,
 }
@@ -115,6 +116,7 @@ fn read_rollout_meta(path: &Path) -> RolloutMeta {
             id: None,
             cwd: None,
             canon_cwd: None,
+            is_subagent: false,
             title: None,
             turns: 0,
         };
@@ -123,6 +125,7 @@ fn read_rollout_meta(path: &Path) -> RolloutMeta {
     let mut line = String::new();
     let mut id: Option<String> = None;
     let mut cwd: Option<String> = None;
+    let mut is_subagent = false;
     let mut event_title: Option<String> = None;
     let mut response_title: Option<String> = None;
     let mut event_turns: u32 = 0;
@@ -155,6 +158,9 @@ fn read_rollout_meta(path: &Path) -> RolloutMeta {
                         .as_str()
                         .filter(|s| !s.is_empty())
                         .map(String::from);
+                }
+                if !p["source"]["subagent"].is_null() {
+                    is_subagent = true;
                 }
             }
             Some("event_msg") => {
@@ -198,6 +204,7 @@ fn read_rollout_meta(path: &Path) -> RolloutMeta {
         id,
         cwd,
         canon_cwd,
+        is_subagent,
         title,
         turns,
     }
@@ -312,7 +319,7 @@ pub(super) fn snapshot(profile: &Profile, workdir: &str) -> Marker {
     let mut matching: Vec<(String, i64)> = Vec::new();
     for (path, mtime_ns, size) in rollout_files(&dir) {
         let meta = rollout_meta(&path, mtime_ns, size);
-        if matches_workdir(&meta, norm, canon.as_deref()) {
+        if !meta.is_subagent && matches_workdir(&meta, norm, canon.as_deref()) {
             matching.push((path.to_string_lossy().into_owned(), mtime_ns));
         }
     }
@@ -350,7 +357,7 @@ pub(super) fn probe(profile: &Profile, workdir: &str, before: &Marker) -> Result
         if known.contains(id) {
             continue;
         }
-        if !matches_workdir(&meta, norm, canon.as_deref()) {
+        if meta.is_subagent || !matches_workdir(&meta, norm, canon.as_deref()) {
             continue;
         }
         if !live.get(id).is_none_or(|h| h == "protoagent") {
@@ -373,7 +380,7 @@ pub(super) fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSessio
         .into_iter()
         .filter_map(|(path, mtime_ns, size)| {
             let meta = rollout_meta(&path, mtime_ns, size);
-            if !matches_workdir(&meta, norm, canon.as_deref()) {
+            if meta.is_subagent || !matches_workdir(&meta, norm, canon.as_deref()) {
                 return None;
             }
             let id = meta.id?;
@@ -543,6 +550,53 @@ mod tests {
 
         delete_session(&profile, "/proj/a", "old-id").unwrap();
         assert!(!session_exists(&profile, "/proj/a", "old-id"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn excludes_subagent_threads_from_history_and_discovery() {
+        let root = temp_dir("subagent");
+        let profile = codex_profile(&root);
+
+        let before = snapshot(&profile, "/proj/a");
+
+        // Subagent worker thread sharing the project workdir must be ignored by probe and history.
+        write_rollout(
+            &root,
+            "2026/12/18/rollout-2026-12-18T10-00-01-worker-id.jsonl",
+            &[
+                json!({
+                    "type": "session_meta",
+                    "payload": {
+                        "id": "worker-id",
+                        "cwd": "/proj/a",
+                        "source": {"subagent": {"thread_spawn": {"parent_thread_id": "parent-id", "depth": 1}}}
+                    }
+                }),
+                json!({"type": "event_msg", "payload": {"type": "user_message", "message": "Worker fixture 01"}}),
+            ],
+        );
+        assert!(probe(&profile, "/proj/a", &before).unwrap().is_none());
+        assert!(list_sessions(&profile, "/proj/a").is_empty());
+
+        // Top-level CLI thread is discovered and listed.
+        write_rollout(
+            &root,
+            "2026/12/18/rollout-2026-12-18T10-00-00-parent-id.jsonl",
+            &[
+                json!({"type": "session_meta", "payload": {"id": "parent-id", "cwd": "/proj/a", "source": "cli"}}),
+                json!({"type": "event_msg", "payload": {"type": "user_message", "message": "Top-level fixture chat"}}),
+            ],
+        );
+        assert_eq!(
+            probe(&profile, "/proj/a", &before).unwrap().as_deref(),
+            Some("parent-id")
+        );
+        let listed = list_sessions(&profile, "/proj/a");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "parent-id");
+        assert_eq!(listed[0].title, "Top-level fixture chat");
 
         let _ = std::fs::remove_dir_all(&root);
     }
