@@ -6,6 +6,7 @@ mod clipboard;
 mod feed_cards;
 mod feed_compose;
 mod feed_control;
+mod feed_strategy;
 mod requests;
 use clipboard::*;
 use requests::*;
@@ -47,7 +48,9 @@ pub enum TermMsg {
     FeedFilesLoaded(SessionKey, Vec<String>),
     /// remote `@file` suggestions returned by `file_suggestions` control request (falls back to `list_files`)
     FeedRemoteFilesLoaded(SessionKey, String, Result<serde_json::Value, String>),
-    /// set reasoning effort level (`low` / `medium` / `high` / `max`) via `apply_flag_settings`
+    /// set active model via the session's [`feed_strategy::FeedStrategy`]
+    FeedSetModel(SessionKey, String),
+    /// set reasoning effort level (`low` / `medium` / `high` / `max`) via the session's strategy
     FeedSetEffort(SessionKey, String),
     /// reply to `apply_flag_settings` for effort level
     FeedEffortSet(SessionKey, String, Result<serde_json::Value, String>),
@@ -249,7 +252,6 @@ impl App {
             }
             TermMsg::Widget(session, m) => self.on_term_widget(session, m),
             TermMsg::Conn(session, c) => {
-                let mut auto_init = false;
                 if let Some(t) = self.ws.terms.get_mut(&session) {
                     if let Conn::Exited { status, code } = &c {
                         let text = format!("session {status} (code {code})");
@@ -257,99 +259,9 @@ impl App {
                         self.push_event(&text, Some(session));
                         return Task::none();
                     }
-                    if matches!(c, Conn::Connected) && !t.init_requested {
-                        auto_init = true;
-                    }
                     t.conn = c;
                 }
-                if auto_init && self.shows_feed(&session) {
-                    // Pre-seed `/` commands from the project's `.claude/` snapshot so autocomplete
-                    // works immediately before `initialize` replies.
-                    if let Some(proj) = self.ws.terms.get(&session).map(|t| t.project.clone()) {
-                        let pre: Vec<crate::workspace::SlashCmd> = self
-                            .states
-                            .get(&proj)
-                            .map(|s| {
-                                s.commands
-                                    .iter()
-                                    .filter(|c| c.kind != "agent")
-                                    .map(|c| crate::workspace::SlashCmd {
-                                        name: c.name.clone(),
-                                        description: c.description.clone(),
-                                        argument_hint: String::new(),
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        if !pre.is_empty() {
-                            if let Some(t) = self.ws.terms.get_mut(&session) {
-                                if t.commands.is_empty() {
-                                    t.commands = pre;
-                                }
-                            }
-                        }
-                    }
-                    let agent_info = self.find(&session).map(|(_, a)| {
-                        (
-                            protoagent_core::agent::AgentKind::from_name(&a.agent),
-                            a.args.clone(),
-                        )
-                    });
-                    if let Some((kind, args)) = agent_info {
-                        if kind.caps().control_requests {
-                            if let Some(t) = self.ws.terms.get_mut(&session) {
-                                t.init_requested = true;
-                            }
-                            return self.handle_term(TermMsg::FeedModels(session));
-                        }
-                        if kind == protoagent_core::agent::AgentKind::Agy {
-                            let effort_levels: Vec<String> =
-                                ["none", "low", "medium", "high", "xhigh", "max"]
-                                    .into_iter()
-                                    .map(String::from)
-                                    .collect();
-                            let pairs: Vec<(String, String)> = if self.launch.agy_models.is_empty()
-                            {
-                                [
-                                    ("gemini-4-neon", "Neon"),
-                                    ("gemini-4-carbon", "Carbon"),
-                                    ("gemini-4-argon", "Argon"),
-                                    ("gemini-3.8-flash", "Flash"),
-                                ]
-                                .into_iter()
-                                .map(|(v, l)| (v.to_string(), l.to_string()))
-                                .collect()
-                            } else {
-                                self.launch.agy_models.clone()
-                            };
-                            let models: Vec<crate::workspace::ModelOpt> = pairs
-                                .into_iter()
-                                .map(|(value, label)| crate::workspace::ModelOpt {
-                                    resolved: value.clone(),
-                                    value,
-                                    label,
-                                    effort_levels: effort_levels.clone(),
-                                })
-                                .collect();
-                            let flag_val = |flag: &str| -> Option<String> {
-                                args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
-                            };
-                            if let Some(t) = self.ws.terms.get_mut(&session) {
-                                t.init_requested = true;
-                                if t.models.is_empty() {
-                                    t.models = models;
-                                }
-                                if t.model.is_none() {
-                                    t.model = flag_val("--model");
-                                }
-                                if t.effort.is_none() {
-                                    t.effort = flag_val("--effort");
-                                }
-                            }
-                        }
-                    }
-                }
-                Task::none()
+                self.maybe_init_feed(&session)
             }
             TermMsg::Key(bytes) => {
                 if let Some(t) = self.ws.focused() {
@@ -500,7 +412,8 @@ impl App {
             | TermMsg::FeedRemoveAttachment(..)
             | TermMsg::FeedHistory(..)
             | TermMsg::FeedSend(..)) => self.handle_feed_compose(msg),
-            msg @ (TermMsg::FeedSetEffort(..)
+            msg @ (TermMsg::FeedSetModel(..)
+            | TermMsg::FeedSetEffort(..)
             | TermMsg::FeedEffortSet(..)
             | TermMsg::FeedCycleMode(..)
             | TermMsg::FeedStop(..)
@@ -577,6 +490,78 @@ impl App {
             Task::none()
         }
     }
+
+    /// Purely derives composer model catalog and CLI defaults (`--model`, `--effort`) from
+    /// `App` + `Assignment` via the agent's [`feed_strategy::FeedStrategy`].
+    pub(crate) fn composer_defaults(&self, a: &Assignment) -> crate::views::feed::ComposerDefaults {
+        let kind = protoagent_core::agent::AgentKind::from_name(&a.agent);
+        let catalogs = feed_strategy::ModelCatalogs {
+            agy: &self.launch.agy_models,
+        };
+        feed_strategy::for_agent(kind).composer_defaults(a, catalogs)
+    }
+
+    /// Initializes feed composer metadata (slash commands, and `initialize` control request for
+    /// agents with `control_requests`) once both the session's project state and connection are
+    /// ready. Called from both `TermMsg::Conn` and `NavMsg::ProjectLoaded` so event order does
+    /// not matter.
+    pub(in crate::app) fn maybe_init_feed(&mut self, session: &SessionKey) -> Task<Msg> {
+        let Some((already_init, connected, proj)) = self.ws.terms.get(session).map(|t| {
+            (
+                t.init_requested,
+                matches!(t.conn, Conn::Connected),
+                t.project.clone(),
+            )
+        }) else {
+            return Task::none();
+        };
+        if already_init || !self.shows_feed(session) {
+            return Task::none();
+        }
+        // Pre-seed `/` commands from the project's `.claude/` snapshot so autocomplete
+        // works immediately before `initialize` replies.
+        let pre: Vec<crate::workspace::SlashCmd> = self
+            .states
+            .get(&proj)
+            .map(|s| {
+                s.commands
+                    .iter()
+                    .filter(|c| c.kind != "agent")
+                    .map(|c| crate::workspace::SlashCmd {
+                        name: c.name.clone(),
+                        description: c.description.clone(),
+                        argument_hint: String::new(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !pre.is_empty() {
+            if let Some(t) = self.ws.terms.get_mut(session) {
+                if t.commands.is_empty() {
+                    t.commands = pre;
+                }
+            }
+        }
+        let Some(kind) = self
+            .find(session)
+            .map(|(_, a)| protoagent_core::agent::AgentKind::from_name(&a.agent))
+        else {
+            return Task::none();
+        };
+        if feed_strategy::for_agent(kind).supports_live_catalog() {
+            if !connected {
+                return Task::none();
+            }
+            if let Some(t) = self.ws.terms.get_mut(session) {
+                t.init_requested = true;
+            }
+            return self.handle_term(TermMsg::FeedModels(session.clone()));
+        }
+        if let Some(t) = self.ws.terms.get_mut(session) {
+            t.init_requested = true;
+        }
+        Task::none()
+    }
 }
 
 /// Saves a clipboard image as a PNG where the session's agent can read it (on its node),
@@ -619,5 +604,85 @@ mod tests {
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn composer_defaults_derived_systemically_for_all_agents() {
+        use super::*;
+        let mut app = App::default();
+
+        // Agy: fallback catalog + CLI flags, then live refresh via AgyModelsLoaded.
+        let agy = Assignment {
+            id: "agy1".into(),
+            agent: "agy".into(),
+            headless: true,
+            args: vec![
+                "--model".into(),
+                "gemini-4-neon".into(),
+                "--effort".into(),
+                "high".into(),
+            ],
+            ..Default::default()
+        };
+        let d = app.composer_defaults(&agy);
+        assert!(!d.models.is_empty());
+        assert!(!d.models[0].effort_levels.is_empty());
+        assert_eq!(d.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(d.effort.as_deref(), Some("high"));
+
+        let _ = app.update(Msg::View(ViewMsg::AgyModelsLoaded(vec![(
+            "gemini-4-custom".into(),
+            "Custom".into(),
+        )])));
+        let d2 = app.composer_defaults(&agy);
+        assert_eq!(d2.models.len(), 1);
+        assert_eq!(d2.models[0].value, "gemini-4-custom");
+        assert!(!d2.models[0].effort_levels.is_empty());
+
+        // Claude: immediate fallback catalog + CLI flags before `initialize` replies.
+        let claude = Assignment {
+            id: "c1".into(),
+            agent: "claude".into(),
+            headless: true,
+            args: vec![
+                "--model".into(),
+                "opus".into(),
+                "--effort".into(),
+                "max".into(),
+            ],
+            ..Default::default()
+        };
+        let dc = app.composer_defaults(&claude);
+        assert!(dc.models.iter().any(|m| m.value == "opus"));
+        assert_eq!(dc.model.as_deref(), Some("opus"));
+        assert_eq!(dc.effort.as_deref(), Some("max"));
+
+        // Codex: model catalog + `-c model_reasoning_effort=<v>` parsed via LaunchOpts.
+        let codex = Assignment {
+            id: "x1".into(),
+            agent: "codex".into(),
+            args: vec![
+                "--model".into(),
+                "gpt-5-codex".into(),
+                "-c".into(),
+                "model_reasoning_effort=medium".into(),
+            ],
+            ..Default::default()
+        };
+        let dx = app.composer_defaults(&codex);
+        assert!(dx.models.iter().any(|m| m.value == "gpt-5-codex"));
+        assert_eq!(dx.model.as_deref(), Some("gpt-5-codex"));
+        assert_eq!(dx.effort.as_deref(), Some("medium"));
+
+        // Generic: empty defaults.
+        let generic = Assignment {
+            id: "g1".into(),
+            agent: "bash".into(),
+            ..Default::default()
+        };
+        let dg = app.composer_defaults(&generic);
+        assert!(dg.models.is_empty());
+        assert!(dg.model.is_none());
+        assert!(dg.effort.is_none());
     }
 }

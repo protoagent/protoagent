@@ -722,7 +722,18 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
                 protoagent_core::agent::AgentKind::from_name(&a.agent)
             })
             .caps();
-        let body = super::feed::feed_pane(t, busy, caps, app.prefs.feed_font, app.prefs.feed_width);
+        let defaults = app
+            .find(&t.session)
+            .map(|(_, a)| app.composer_defaults(a))
+            .unwrap_or_default();
+        let body = super::feed::feed_pane(
+            t,
+            busy,
+            caps,
+            &defaults,
+            app.prefs.feed_font,
+            app.prefs.feed_width,
+        );
         return match super::fleet::hold(app, &t.session.node) {
             Some(h) => iced::widget::stack![body, h].into(),
             None => body,
