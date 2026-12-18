@@ -263,7 +263,7 @@ Linear: https://linear.app/cancore/issue/BUG-1972
     );
 }
 
-/// The rail's session menu: Open to the right / below on top.
+/// The rail's session menu: Open on top.
 #[test]
 fn rail_menu() {
     let mut app = live(Screen::Home);

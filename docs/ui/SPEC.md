@@ -140,7 +140,7 @@ Mockup `docs/ui/mockup/pipeline.html`, code `views/run.rs`, `components/pipeline
 - Clicking a session (rail, table) — preview, like in VS Code: temporary tab in the active group with
   muted italic name, replaced by the next click. The tab stays open when typed into, on
   double-click (on tab or rail row), on drag, and on explicit open (palette,
-  Open to the right). Right-click on tab: Keep open, Close others, Close all.
+  row menu → Open). Right-click on tab: Keep open, Close others, Close all.
 - An open session is marked in the rail with its group number (ordered left-to-right, top-to-bottom);
   the number is bright while its tab is visible on screen.
 - A tab can be dragged onto another tab (inserts before it, left bar shows target slot) or onto the
@@ -164,8 +164,7 @@ Mockup `docs/ui/mockup/pipeline.html`, code `views/run.rs`, `components/pipeline
 - A collapsed project in the rail shows in its header the group numbers where its sessions are open.
 - An inactive tab whose session is waiting for the user has a top line in the waiting color; the hidden
   tab counter uses the same color if any hidden tab is waiting.
-- Explicit session open — tab in the active group; side-by-side — row menu (rail, table) → Open to the
-  right / Open below, or ⇧+click: new group on the right (a session from another group moves there with its
+- Explicit session open — tab in the active group; side-by-side — drag-and-drop onto a group edge, or ⇧+click: new group on the right (a session from another group moves there with its
   terminal). Group tabs cycle with `Ctrl+Tab`; a single group can hold sessions from different nodes.
 - A tab (or session from the rail) can be dropped onto a group: center — as a tab in it, edge —
   new group on that side; the drop target is highlighted. A group left with no
