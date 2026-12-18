@@ -78,11 +78,21 @@ fn session_ids(pid: i32) -> Vec<String> {
                     ids.push(w[1].clone());
                 }
             }
+        } else if prog == "codex" {
+            for w in args.windows(2) {
+                if w[0] == "resume" && !w[1].starts_with('-') && !w[1].is_empty() {
+                    ids.push(w[1].clone());
+                }
+            }
         }
     }
     // agent child processes: session id in environment
     let env = protoagent_sys::env(pid).unwrap_or_default();
-    for prefix in ["CLAUDE_CODE_SESSION_ID=", "ANTIGRAVITY_CONVERSATION_ID="] {
+    for prefix in [
+        "CLAUDE_CODE_SESSION_ID=",
+        "ANTIGRAVITY_CONVERSATION_ID=",
+        "CODEX_THREAD_ID=",
+    ] {
         if let Some(id) = env.iter().find_map(|kv| kv.strip_prefix(prefix)) {
             if !id.is_empty() {
                 ids.push(id.to_string());

@@ -30,7 +30,7 @@ depend on `daemon`.
 - `store.rs` — assignment files, index, recents; `project.rs` — project snapshot for clients
 - `agent.rs` — CLI agent families (`AgentKind`) and their domain capabilities (`AgentCaps`)
 - `profiles.rs` — agent profiles (TOML, layers); `roles.rs` — project roles (`roles.json`)
-- `detect/` — agent session id detection, history and live sessions (`claude`, `agy`, `opencode`, `live`); `extract.rs` — artifacts from output (ANSI-strip + regex + OSC 8/9/99/777/7501)
+- `detect/` — agent session id detection, history and live sessions (`claude`, `agy`, `codex`, `opencode`, `live`); `extract.rs` — artifacts from output (ANSI-strip + regex + OSC 8/9/99/777/7501)
 - `activity/` — Claude and `agy` transcripts by turns and notable steps (Activity tab); `summary.rs` — Haiku session summaries
 - `budgets.rs` — cgroups/prlimit; `stats.rs` — resource accounting; `time.rs`, `paths.rs`, `menu.rs`
 - `pipeline/` — `spec.rs` (pipeline TOML), `run.rs` (`run.json`), `next.rs` (pure transition

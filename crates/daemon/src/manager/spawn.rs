@@ -458,20 +458,30 @@ mod tests {
     #[test]
     fn codex_starts_with_a_literal_prompt_and_resumes_by_id() {
         let p = Profile::builtin("codex").expect("builtin codex profile");
+        let hooks = protoagent_core::profiles::codex_hooks();
         let a = Assignment {
             agent: "codex".into(),
-            args: vec!["--no-alt-screen".into()],
+            args: vec!["--model".into(), "gpt-5-codex".into()],
             prompt: "-v review".into(),
             ..Default::default()
         };
         let (_, cmd, first) = build_command(&p, "", None, Some(&a), |_| false).unwrap();
-        assert_eq!(cmd, wrapped(&p, "codex '--no-alt-screen' -- '-v review'"));
+        assert_eq!(
+            cmd,
+            wrapped(
+                &p,
+                &format!("codex --no-alt-screen {hooks} '--model' 'gpt-5-codex' -- '-v review'")
+            )
+        );
         assert!(first.is_none());
 
         let (_, cmd, _) = build_command(&p, "saved-id", None, Some(&a), |_| true).unwrap();
         assert_eq!(
             cmd,
-            wrapped(&p, "codex resume 'saved-id' '--no-alt-screen'")
+            wrapped(
+                &p,
+                &format!("codex resume 'saved-id' --no-alt-screen {hooks} '--model' 'gpt-5-codex'")
+            )
         );
         assert!(build_command(&p, "--last", None, Some(&a), |_| true).is_err());
     }

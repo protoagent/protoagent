@@ -87,7 +87,11 @@ enum Cmd {
     },
     /// an agent hook's JSON from stdin, forwarded to the daemon as is; the session comes from
     /// PROTOAGENT_SESSION. Always exits 0: a hook must never break the agent.
-    Hook,
+    /// Internal: report a hook event from an agent (Claude stdin JSON or Codex notify arg).
+    Hook {
+        /// Optional JSON payload passed as a CLI argument (Codex `notify`).
+        payload: Option<String>,
+    },
     /// `halt on` stops every session of the daemon and blocks all starts until `halt off`;
     /// without an argument prints whether work is halted
     Halt {
@@ -186,7 +190,10 @@ fn main() {
             let (kind, message) = (kind.clone(), message.clone());
             Some(("notify", Box::new(move || notify(&kind, message))))
         }
-        Cmd::Hook => Some(("hook", Box::new(|| notify("wait", None)))),
+        Cmd::Hook { payload } => {
+            let payload = payload.clone();
+            Some(("hook", Box::new(move || hook_cmd(payload))))
+        }
         Cmd::Handoff { blocked } => {
             let blocked = blocked.clone();
             Some(("handoff", Box::new(move || handoff(blocked))))
@@ -208,6 +215,27 @@ fn main() {
         eprintln!("error: {e:#}");
         std::process::exit(1);
     }
+}
+
+fn hook_cmd(payload: Option<String>) -> Result<()> {
+    let Some(raw) = payload else {
+        return notify("wait", None);
+    };
+    let Ok(name) = std::env::var("PROTOAGENT_SESSION") else {
+        return Ok(()); // not started by protoagent
+    };
+    let mut conn = Connection::connect()?;
+    let hook = protoagent_protocol::Request::Hook {
+        name: name.clone(),
+        raw: raw.clone(),
+    };
+    if let Some(r) = send_hook(&mut conn, &hook) {
+        return r;
+    }
+    if let Some((kind, message, worker)) = hook_fallback(&raw) {
+        conn.call(&notify_request(name, kind, message, worker)?)?;
+    }
+    Ok(())
 }
 
 fn notify(kind: &str, message: Option<String>) -> Result<()> {
@@ -338,7 +366,13 @@ fn hook_fallback(raw: &str) -> Option<(&'static str, String, bool)> {
     let worker = v["agent_id"].as_str().is_some_and(|a| !a.is_empty())
         || ["worker_permission_prompt", "agent_needs_input"]
             .contains(&v["notification_type"].as_str().unwrap_or_default());
-    Some(match v["hook_event_name"].as_str()? {
+    let Some(event) = v["hook_event_name"].as_str() else {
+        if v["type"].as_str() == Some("agent-turn-complete") {
+            return Some(("done", text("last-assistant-message"), false));
+        }
+        return None;
+    };
+    Some(match event {
         "Notification" => ("wait", text("message"), worker),
         "PermissionRequest" => (
             "wait",
@@ -671,7 +705,7 @@ impl Cmd {
             | Cmd::Runs => true,
             Cmd::Init { .. }
             | Cmd::Notify { .. }
-            | Cmd::Hook
+            | Cmd::Hook { .. }
             | Cmd::Handoff { .. }
             | Cmd::Move { .. }
             | Cmd::Node { .. }
@@ -726,7 +760,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Log { name } => log(&mut connect()?, &wd, &name),
         Cmd::Signal { name, sig } => signal(&mut connect()?, &wd, &name, sig),
         Cmd::Halt { to } => halt(&mut connect()?, to.as_deref()),
-        Cmd::Notify { .. } | Cmd::Hook | Cmd::Handoff { .. } => Ok(()), // handled in main: always exit 0
+        Cmd::Notify { .. } | Cmd::Hook { .. } | Cmd::Handoff { .. } => Ok(()), // handled in main: always exit 0
         Cmd::Pipelines => print_json(&connect()?.pipelines(&wd).map_err(pipeline_err)?),
         Cmd::Runs => print_json(&connect()?.runs(&wd).map_err(pipeline_err)?),
         Cmd::Run {

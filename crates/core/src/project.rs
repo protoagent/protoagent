@@ -526,6 +526,7 @@ pub fn cached_artifacts_for(
             v.extend(crate::extract::agy_artifact_files(path));
             v
         }
+        TranscriptFormat::Codex => vec![path.to_path_buf()],
     };
     let stamps: Stamps = files
         .iter()

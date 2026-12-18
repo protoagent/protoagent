@@ -60,7 +60,7 @@ struct Profile {
   name: String, description: String,
   launch: String, resume: String, fork: String, // templates: {session_id}, {workdir}
   env: BTreeMap<String,String>, shell: Option<String>,
-  detect: DetectCfg,                       // kind: DetectKind {Sqlite|FileGlob|Agy|None}, db, dir
+  detect: DetectCfg,                       // kind: DetectKind {Sqlite|FileGlob|Agy|Codex|None}, db, dir
   budgets: Budgets,                        // memory_max/memory_high: Option<String> ("none" = track without limit), pids_max
   extract: ExtractCfg,                     // enabled, extra regexes {regex,label}
 }
@@ -70,9 +70,10 @@ Domain capabilities of CLI agent families (prompt passing method, permission fla
 `--model`/`--effort` support, headless, OSC 7501) are centralized in `agent.rs` (`AgentKind` / `AgentCaps`).
 
 `agy` — Antigravity CLI (`launch = "agy"`, `resume = "agy --resume {session_id}"`, `AGY_CLI_OSC7501=on`,
-detect `agy` via `conversation_summaries.db`). `codex` — OpenAI Codex CLI (`launch = "codex"`, detect `none`:
-conversation id is unknown at launch; `resume = "codex resume {session_id}"` works after binding
-id via `protoagent set-id`, ids like `--last` are rejected; first prompt goes after flags and `--`); effort is passed as `-c model_reasoning_effort=<v>`. `shell` — user's login shell (`exec "${SHELL:-/bin/sh}" -l`, detect `none`, restart
+detect `agy` via `conversation_summaries.db`). `codex` — OpenAI Codex CLI (`launch = "codex"`,
+`resume = "codex resume {session_id}"`, detect `codex` via rollout JSONL files under
+`$CODEX_HOME/sessions` or `~/.codex/sessions`, ids like `--last` are rejected; first prompt goes
+after flags and `--`; effort is passed as `-c model_reasoning_effort=<v>`). `shell` — user's login shell (`exec "${SHELL:-/bin/sh}" -l`, detect `none`, restart
 opens a new shell). `sh` — only pipeline command steps (`sh -c`), cannot be picked for a session or
 role (`profiles::pickable`).
 

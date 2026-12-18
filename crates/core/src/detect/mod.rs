@@ -1,10 +1,11 @@
 //! Session id detection, conversation history and live-process scanning across agent backends.
 //!
 //! Dispatches on [`DetectKind`]: Claude (`claude.rs`), OpenCode (`opencode.rs`), Antigravity CLI
-//! (`agy.rs`), and process-table liveness (`live.rs`).
+//! (`agy.rs`), OpenAI Codex CLI (`codex.rs`), and process-table liveness (`live.rs`).
 
 mod agy;
 mod claude;
+mod codex;
 mod live;
 #[cfg(feature = "sqlite")]
 mod opencode;
@@ -21,6 +22,7 @@ pub use agy::{
     load_cached_agy_models, parse_agy_models, refresh_agy_models, AgyModel, AgySubagent,
 };
 pub use claude::{claude_dir, claude_transcript};
+pub use codex::codex_transcript;
 pub use live::live_sessions;
 
 /// Snapshot of the agent's store before launch — used to find the NEW session id.
@@ -55,6 +57,7 @@ pub struct AgentSession {
 pub fn session_exists(profile: &Profile, workdir: &str, session_id: &str) -> bool {
     match profile.detect.kind {
         DetectKind::FileGlob => claude::session_exists(profile, workdir, session_id),
+        DetectKind::Codex => codex::session_exists(profile, workdir, session_id),
         #[cfg(feature = "sqlite")]
         DetectKind::Sqlite => opencode::session_exists(&profile.detect.db, session_id),
         #[cfg(feature = "sqlite")]
@@ -71,6 +74,7 @@ pub fn session_exists(profile: &Profile, workdir: &str, session_id: &str) -> boo
 pub fn snapshot(profile: &Profile, workdir: &str) -> Marker {
     match profile.detect.kind {
         DetectKind::FileGlob => claude::snapshot(profile, workdir),
+        DetectKind::Codex => codex::snapshot(profile, workdir),
         #[cfg(feature = "sqlite")]
         DetectKind::Sqlite => opencode::snapshot(&profile.detect.db, workdir),
         #[cfg(feature = "sqlite")]
@@ -125,6 +129,8 @@ pub fn discover_until(
                 claude::dir_for(profile, workdir)
                     .to_string_lossy()
                     .to_string()
+            } else if profile.detect.kind == DetectKind::Codex {
+                codex::dir_for(profile).to_string_lossy().to_string()
             } else {
                 before.path.clone()
             };
@@ -150,6 +156,7 @@ pub fn discover_until(
 fn probe(profile: &Profile, workdir: &str, before: &Marker) -> Result<Option<String>> {
     match profile.detect.kind {
         DetectKind::FileGlob => claude::probe(profile, workdir, before),
+        DetectKind::Codex => codex::probe(profile, workdir, before),
         #[cfg(feature = "sqlite")]
         DetectKind::Sqlite => opencode::probe(workdir, before),
         #[cfg(feature = "sqlite")]
@@ -167,6 +174,7 @@ fn probe(profile: &Profile, workdir: &str, before: &Marker) -> Result<Option<Str
 pub fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSession> {
     let mut out = match profile.detect.kind {
         DetectKind::FileGlob => claude::list_sessions(profile, workdir),
+        DetectKind::Codex => codex::list_sessions(profile, workdir),
         #[cfg(feature = "sqlite")]
         DetectKind::Sqlite => opencode::list_sessions(&profile.detect.db, workdir),
         #[cfg(feature = "sqlite")]
@@ -200,6 +208,7 @@ pub fn delete_session(profile: &Profile, workdir: &str, id: &str) -> Result<()> 
     );
     match profile.detect.kind {
         DetectKind::FileGlob => claude::delete_session(profile, workdir, id),
+        DetectKind::Codex => codex::delete_session(profile, workdir, id),
         #[cfg(feature = "sqlite")]
         DetectKind::Sqlite => opencode::delete_session(&profile.detect.db, workdir, id),
         #[cfg(not(feature = "sqlite"))]
@@ -214,6 +223,7 @@ pub fn delete_session(profile: &Profile, workdir: &str, id: &str) -> Result<()> 
 pub fn session_titles(profile: &Profile, sessions: &[(&str, &str)]) -> Vec<(String, String)> {
     match profile.detect.kind {
         DetectKind::FileGlob => claude::session_titles(profile, sessions),
+        DetectKind::Codex => codex::session_titles(profile, sessions),
         #[cfg(feature = "sqlite")]
         DetectKind::Sqlite => opencode::session_titles(&profile.detect.db, sessions),
         #[cfg(feature = "sqlite")]
@@ -232,6 +242,7 @@ pub fn session_titles(profile: &Profile, sessions: &[(&str, &str)]) -> Vec<(Stri
 pub fn session_turns(profile: &Profile, sessions: &[(&str, &str)]) -> Vec<(String, u32)> {
     match profile.detect.kind {
         DetectKind::FileGlob => claude::session_turns(profile, sessions),
+        DetectKind::Codex => codex::session_turns(profile, sessions),
         DetectKind::Agy => agy::session_turns(sessions),
         DetectKind::Sqlite | DetectKind::None => Vec::new(),
     }
@@ -262,6 +273,7 @@ pub fn transcript_path(profile: &Profile, cwd: &str, session_id: &str) -> Option
     match profile.detect.kind {
         DetectKind::FileGlob => Some(claude_transcript(&profile.detect.dir, cwd, session_id)),
         DetectKind::Agy => Some(crate::paths::agy_transcript_path(session_id)),
+        DetectKind::Codex => codex_transcript(profile, session_id),
         DetectKind::Sqlite | DetectKind::None => None,
     }
 }
