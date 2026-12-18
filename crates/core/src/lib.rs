@@ -18,6 +18,7 @@ pub mod activity;
 pub mod agent;
 pub mod budgets;
 pub mod client;
+pub mod command_tracker;
 pub mod detect;
 pub mod extract;
 pub mod favicon;
