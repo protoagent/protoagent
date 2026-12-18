@@ -498,9 +498,137 @@ impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
             st.drawn_gen.set(s.gen);
         }
         let mut overlay = canvas::Frame::new(renderer, size);
+        if is_software_backend() {
+            draw_software_grid(&mut overlay, &s, size);
+        }
         draw_overlay(&mut overlay, &s, size);
         prof::add(&prof::DRAW_NS, t_draw);
         vec![overlay.into_geometry()]
+    }
+}
+
+/// True when the UI runs on iced's CPU `tiny-skia` renderer (where `iced::widget::shader`
+/// produces no output, so the canvas draws the terminal grid directly).
+pub fn is_software_backend() -> bool {
+    std::env::var("ICED_BACKEND")
+        .map(|v| v.eq_ignore_ascii_case("tiny-skia"))
+        .unwrap_or(false)
+}
+
+/// CPU fallback terminal renderer for `ICED_BACKEND=tiny-skia`: paints the terminal background,
+/// cell backgrounds, styled text runs, and cursor onto the canvas frame.
+fn draw_software_grid(frame: &mut canvas::Frame, s: &TermShared, size: Size) {
+    frame.fill_rectangle(Point::ORIGIN, size, BG);
+
+    let cw = cell_w();
+    let ch = cell_h();
+    let rows = s.rows();
+    let mut snap = frame::Snapshot::default();
+    snap.capture(s, rows);
+
+    let mut cur_row: Option<usize> = None;
+    let mut cur_run: Option<frame::Run> = None;
+    let mut text_buf = String::new();
+
+    let flush = |frame: &mut canvas::Frame,
+                 row: Option<usize>,
+                 run: &mut Option<frame::Run>,
+                 buf: &mut String| {
+        let (Some(r), Some(rn)) = (row, run.take()) else {
+            buf.clear();
+            return;
+        };
+        let x = PAD_X + rn.col as f32 * cw;
+        let y = PAD_Y + r as f32 * ch;
+        let w = rn.len as f32 * cw;
+        if rn.bg != BG {
+            frame.fill_rectangle(Point::new(x, y), Size::new(w, ch), rn.bg);
+        }
+        if !buf.trim().is_empty() {
+            let mut font = crate::theme::MONO;
+            if rn.bold {
+                font.weight = iced::font::Weight::Bold;
+            }
+            if rn.italic {
+                font.style = iced::font::Style::Italic;
+            }
+            frame.fill_text(canvas::Text {
+                content: std::mem::take(buf),
+                position: Point::new(x, y),
+                color: rn.fg,
+                size: iced::Pixels(font_size()),
+                font,
+                ..canvas::Text::default()
+            });
+        } else {
+            buf.clear();
+        }
+        if rn.underline {
+            frame.fill_rectangle(Point::new(x, y + ch - 2.0), Size::new(w, 1.0), rn.fg);
+        }
+        if rn.strike {
+            frame.fill_rectangle(Point::new(x, y + ch * 0.5), Size::new(w, 1.0), rn.fg);
+        }
+    };
+
+    for cell in &snap.cells {
+        if cell
+            .flags
+            .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER)
+        {
+            continue;
+        }
+        let vrow = (cell.point.line.0 + snap.display_offset) as usize;
+        let (run, c) = frame::Run::of(cell, snap.selection);
+        let wide = cell
+            .flags
+            .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR);
+        let cell_len = if wide { 2 } else { 1 };
+        let same_run = cur_row == Some(vrow)
+            && cur_run.is_some_and(|r| {
+                r.col + r.len == run.col
+                    && r.fg == run.fg
+                    && r.bg == run.bg
+                    && r.bold == run.bold
+                    && r.italic == run.italic
+                    && r.underline == run.underline
+                    && r.strike == run.strike
+            });
+        if same_run {
+            if let Some(r) = cur_run.as_mut() {
+                r.len += cell_len;
+            }
+            text_buf.push(c);
+        } else {
+            flush(frame, cur_row, &mut cur_run, &mut text_buf);
+            cur_row = Some(vrow);
+            cur_run = Some(frame::Run {
+                len: cell_len,
+                ..run
+            });
+            text_buf.push(c);
+        }
+    }
+    flush(frame, cur_row, &mut cur_run, &mut text_buf);
+
+    // Cursor (visible when at bottom of scrollback and terminal has SHOW_CURSOR)
+    if snap.display_offset == -(s.crop() as i32) {
+        let cursor = s.term.renderable_content().cursor;
+        if cursor.shape != alacritty_terminal::vte::ansi::CursorShape::Hidden {
+            let vrow = cursor.point.line.0 + snap.display_offset;
+            if vrow >= 0 && (vrow as usize) < rows {
+                let cx = PAD_X + cursor.point.column.0 as f32 * cw;
+                let cy = PAD_Y + vrow as f32 * ch;
+                frame.fill_rectangle(
+                    Point::new(cx, cy),
+                    Size::new(cw, ch),
+                    iced::Color {
+                        a: 0.45,
+                        ..crate::theme::FG
+                    },
+                );
+            }
+        }
     }
 }
 

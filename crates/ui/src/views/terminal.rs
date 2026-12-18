@@ -739,12 +739,6 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
             crate::term_cmd(&id, crate::TermCmd::Wake);
         }
         let id = id.clone();
-        // shader draws the grid; the canvas on top handles input, the hover link and the scrollbar
-        let grid = iced::widget::shader(gpu::Grid {
-            shared: Arc::clone(&shared),
-        })
-        .width(Length::Fill)
-        .height(Length::Fill);
         // canvas defaults to 100×100 px — stretch to fill the area
         let canvas: El = iced::Element::new(
             iced::widget::canvas(TerminalWidget::new(
@@ -756,6 +750,16 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
             .height(Length::Fill),
         )
         .map(move |m: TermWidgetMsg| Msg::Term(TermMsg::Widget(id.clone(), m)));
+        if crate::termw::is_software_backend() {
+            // tiny-skia ignores `shader` widgets; the canvas draws the grid directly
+            return canvas;
+        }
+        // shader draws the grid; the canvas on top handles input, the hover link and the scrollbar
+        let grid = iced::widget::shader(gpu::Grid {
+            shared: Arc::clone(&shared),
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
         iced::widget::stack![grid, canvas].into()
     });
     // the node's tunnel is down: the output freezes under the pane's own scrim
