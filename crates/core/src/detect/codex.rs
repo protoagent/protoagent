@@ -265,10 +265,20 @@ fn cache_id_path(root: &Path, session_id: &str, path: &Path) {
 
 /// Finds the rollout file matching `session_id` under `profile`'s Codex sessions directory.
 pub fn codex_transcript(profile: &Profile, session_id: &str) -> Option<PathBuf> {
+    codex_transcript_in(&profile.detect.dir, session_id)
+}
+
+/// Finds the rollout file matching `session_id` under `detect_dir` (empty = default Codex
+/// sessions directory).
+pub fn codex_transcript_in(detect_dir: &str, session_id: &str) -> Option<PathBuf> {
     if session_id.is_empty() {
         return None;
     }
-    let root = dir_for(profile);
+    let root = if detect_dir.is_empty() {
+        paths::codex_sessions_dir()
+    } else {
+        PathBuf::from(detect_dir)
+    };
     // O(1) cache hit if the file still exists on disk.
     {
         let mut guard = id_path_cache().lock().unwrap();

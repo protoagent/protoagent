@@ -75,6 +75,9 @@ pub struct ProjectSnapshot {
     /// bytes on disk: logs, artifacts, stats, JSON — by assignment id
     #[serde(default)]
     pub data_bytes: HashMap<String, u64>,
+    /// client-specific storage locations and sizes on disk, by assignment id
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub storage: HashMap<String, Vec<protoagent_protocol::StorageEntry>>,
     /// global profiles with the project's overrides
     #[serde(default)]
     pub profiles: Vec<Profile>,
@@ -168,6 +171,7 @@ pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> 
         .iter()
         .map(|a| (a.id.clone(), store.data_bytes(&a.id)))
         .collect();
+    let storage = collect_storage(&profiles, &assignments);
     let roles = crate::roles::load(&abs);
     let summaries = (assignments.iter())
         .filter_map(|a| Some((a.id.clone(), crate::summary::load(Path::new(&abs), &a.id)?)))
@@ -195,7 +199,37 @@ pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> 
         peaks,
         cpu_hist,
         data_bytes,
+        storage,
     })
+}
+
+fn collect_storage(
+    profiles: &[Profile],
+    assignments: &[Assignment],
+) -> HashMap<String, Vec<protoagent_protocol::StorageEntry>> {
+    assignments
+        .iter()
+        .filter(|a| !a.agent_session_id.is_empty())
+        .filter_map(|a| {
+            let profile = profiles.iter().find(|p| p.name == a.agent);
+            let kind = profile
+                .map(crate::agent::AgentKind::for_profile)
+                .unwrap_or_else(|| crate::agent::AgentKind::from_name(&a.agent));
+            let cwd = if a.worktree.is_empty() {
+                a.workdir.as_str()
+            } else {
+                a.worktree.as_str()
+            };
+            let ctx = crate::storage::SessionStorageCtx {
+                cwd,
+                agent_session_id: &a.agent_session_id,
+                detect_dir: profile.map_or("", |p| p.detect.dir.as_str()),
+                detect_db: profile.map_or("", |p| p.detect.db.as_str()),
+            };
+            let entries = crate::storage::measure(kind, &ctx);
+            (!entries.is_empty()).then(|| (a.id.clone(), entries))
+        })
+        .collect()
 }
 
 /// Scan `.claude/{commands,skills,agents}`, `.agent/skills`, and user-level `~/.claude/` +

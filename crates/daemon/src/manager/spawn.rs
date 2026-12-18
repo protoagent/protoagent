@@ -138,6 +138,7 @@ impl Manager {
         };
         let session = Arc::new(Session {
             detect_dir: profile.detect.dir.clone(),
+            detect_db: profile.detect.db.clone(),
             headless,
             kind: protoagent_core::agent::AgentKind::for_profile(profile),
             echo,

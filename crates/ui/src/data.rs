@@ -46,6 +46,8 @@ pub struct ProjectState {
     pub cpu_hist: HashMap<String, u64>,
     /// disk usage per assignment (bytes): logs, artifacts, stats, JSON
     pub data_bytes: HashMap<String, u64>,
+    /// client-specific storage locations and sizes on disk, by assignment id
+    pub storage: HashMap<String, Vec<protoagent_protocol::StorageEntry>>,
     pub profiles: Vec<ProfileInfo>,
     /// conversations from agent stores for this folder not yet linked to an
     /// assignment: (profile, session) — can be opened (resume)
@@ -388,6 +390,7 @@ pub(crate) fn state_from(
         peaks: snap.peaks,
         cpu_hist: snap.cpu_hist,
         data_bytes: snap.data_bytes,
+        storage: snap.storage,
         profiles,
         history,
         titles: snap.titles,
