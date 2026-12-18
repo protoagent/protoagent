@@ -139,96 +139,22 @@ fn autolink_spans(spans: Vec<InlineSpan>) -> Vec<InlineSpan> {
 }
 
 fn split_bare_urls(span: InlineSpan, out: &mut Vec<InlineSpan>) {
-    let s = span.text.as_str();
-    let mut cursor = 0;
-
-    while let Some((start, end)) = find_next_url(s, cursor) {
-        if start > cursor {
-            out.push(InlineSpan {
-                text: s[cursor..start].to_string(),
-                link: None,
-                ..span.clone()
-            });
-        }
-        let url = &s[start..end];
+    let mut iter = crate::components::markdown::split_autolinks(span.text.as_str());
+    let Some(first) = iter.next() else {
+        out.push(span);
+        return;
+    };
+    if !first.is_url && first.text.len() == span.text.len() {
+        out.push(span);
+        return;
+    }
+    for seg in std::iter::once(first).chain(iter) {
         out.push(InlineSpan {
-            text: url.to_string(),
-            link: Some(url.to_string()),
+            text: seg.text.to_string(),
+            link: seg.is_url.then(|| seg.text.to_string()),
             ..span.clone()
         });
-        cursor = end;
     }
-
-    if cursor == 0 {
-        out.push(span);
-    } else if cursor < s.len() {
-        out.push(InlineSpan {
-            text: s[cursor..].to_string(),
-            link: None,
-            ..span
-        });
-    }
-}
-
-fn find_next_url(s: &str, from: usize) -> Option<(usize, usize)> {
-    let mut search = from;
-    while search < s.len() {
-        let rest = &s[search..];
-        let rel = match (rest.find("https://"), rest.find("http://")) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => return None,
-        };
-        let start = search + rel;
-        let scheme_len = if s[start..].starts_with("https://") {
-            "https://".len()
-        } else {
-            "http://".len()
-        };
-
-        // Don't match if immediately preceded by an ASCII alphanumeric char.
-        if let Some(prev) = s[..start].chars().next_back() {
-            if prev.is_ascii_alphanumeric() {
-                search = start + scheme_len;
-                continue;
-            }
-        }
-
-        let mut end = s.len();
-        for (off, ch) in s[start..].char_indices() {
-            if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '`') {
-                end = start + off;
-                break;
-            }
-        }
-
-        let trimmed = trim_url_trailing(&s[start..end]);
-        let trimmed_end = start + trimmed.len();
-        if trimmed.len() > scheme_len {
-            return Some((start, trimmed_end));
-        }
-        search = start + scheme_len;
-    }
-    None
-}
-
-fn trim_url_trailing(mut url: &str) -> &str {
-    while let Some(last) = url.chars().next_back() {
-        let strip = match last {
-            '.' | ',' | ';' | ':' | '!' | '?' => true,
-            ')' => url.matches(')').count() > url.matches('(').count(),
-            ']' => url.matches(']').count() > url.matches('[').count(),
-            '}' => url.matches('}').count() > url.matches('{').count(),
-            _ => false,
-        };
-        if strip {
-            url = &url[..url.len() - last.len_utf8()];
-        } else {
-            break;
-        }
-    }
-    url
 }
 
 fn parse_blocks<'a>(parser: &mut Parser<'a>, stop_on: Option<TagEnd>) -> Vec<MdBlock> {

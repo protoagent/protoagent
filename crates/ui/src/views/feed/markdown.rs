@@ -11,18 +11,23 @@ use crate::views::El;
 use crate::{Msg, TermMsg, WindowMsg};
 use iced::widget::text::{Span, Wrapping};
 use iced::widget::{column, container, row, scrollable, space, Column, Row};
-use iced::{Alignment, Background, Border, Color, Length, Padding};
+use iced::{Alignment, Background, Length, Padding};
+use protoagent_ui_lib::components::markdown::style;
 use protoagent_ui_lib::components::{icon_btn_s, surface, t, Kind, ICON_COPY};
 use protoagent_ui_lib::feed_md::{InlineSpan, MdBlock, TableAlign};
 use protoagent_ui_lib::theme::{
-    DEPTH, FG, FG_2, FG_3, ITALIC, LINE, LINE_2, MONO, MONO_SEMI, RAISED, RUN, R_M, R_S, SANS,
+    DEPTH, FG, FG_2, FG_3, ITALIC, LINE, LINE_2, MONO, MONO_SEMI, RAISED, RUN, R_M, SANS,
     SANS_SEMI, SP1, SP2, SP3, SP_XS, T_BODY, T_CAP, T_HEAD, T_META, T_PAGE, T_TITLE,
 };
 
 /// Render a list of parsed [`MdBlock`]s.
 pub(crate) fn render_blocks<'a>(node: &crate::NodeId, blocks: &[MdBlock]) -> El<'a> {
+    render_blocks_spaced(node, blocks, style::BLOCK_SPACING)
+}
+
+fn render_blocks_spaced<'a>(node: &crate::NodeId, blocks: &[MdBlock], spacing: f32) -> El<'a> {
     Column::with_children(blocks.iter().map(|b| render_block(node, b)))
-        .spacing(SP2)
+        .spacing(spacing)
         .width(Length::Fill)
         .into()
 }
@@ -35,9 +40,7 @@ fn render_block<'a>(node: &crate::NodeId, block: &MdBlock) -> El<'a> {
                 2 => fs(T_HEAD),
                 _ => fs(T_TITLE),
             };
-            container(render_inlines(node, spans, size, true))
-                .padding(Padding::ZERO.top(SP1))
-                .into()
+            style::heading_block(*level, render_inlines(node, spans, size, true))
         }
         MdBlock::Paragraph(spans) => render_inlines(node, spans, fs(T_BODY), false),
         MdBlock::CodeBlock { lang, lines } => code_block(lang, lines),
@@ -47,25 +50,18 @@ fn render_block<'a>(node: &crate::NodeId, block: &MdBlock) -> El<'a> {
             rows,
         } => render_table(node, alignments, headers, rows),
         MdBlock::List { start, items } => {
-            Column::with_children(items.iter().enumerate().map(|(n, item)| {
-                let mark = match item.task {
-                    Some(true) => "[x]".to_string(),
-                    Some(false) => "[ ]".to_string(),
-                    None => match start {
-                        Some(s) => format!("{}.", s + n as u64),
-                        None => "•".to_string(),
-                    },
-                };
+            let has_tasks = items.iter().any(|i| i.task.is_some());
+            let rows = items.iter().enumerate().map(|(n, item)| {
+                let marker = style::list_marker(item.task, *start, n, fs(T_BODY));
                 row![
-                    container(t(mark, fs(T_BODY), FG_3)).padding([0.0, SP_XS]),
-                    render_blocks(node, &item.blocks),
+                    marker,
+                    render_blocks_spaced(node, &item.blocks, style::LIST_SUBBLOCK_SPACING)
                 ]
                 .spacing(SP2)
+                .width(Length::Fill)
                 .into()
-            }))
-            .spacing(SP1)
-            .padding(Padding::ZERO.left(SP1))
-            .into()
+            });
+            style::list_container(rows, has_tasks)
         }
         MdBlock::Quote(inner) => row![
             container(space::vertical())
@@ -100,18 +96,8 @@ fn render_inlines<'a>(
     let out: Vec<Span<'static, String>> = spans
         .iter()
         .map(|s| {
-            let mut sp = Span::new(s.text.clone());
-            if s.code {
-                sp = sp
-                    .font(MONO)
-                    .color(FG)
-                    .background(RAISED)
-                    .border(Border {
-                        color: Color::TRANSPARENT,
-                        width: 0.0,
-                        radius: R_S.into(),
-                    })
-                    .padding(Padding::from([0.0, 4.0]));
+            let mut sp = if s.code {
+                style::inline_code_span(s.text.clone(), size, heading || s.bold)
             } else {
                 let font = if heading || s.bold {
                     SANS_SEMI
@@ -127,8 +113,8 @@ fn render_inlines<'a>(
                 } else {
                     FG
                 };
-                sp = sp.font(font).color(color);
-            }
+                Span::new(s.text.clone()).font(font).color(color)
+            };
             if s.strike {
                 sp = sp.strikethrough(true);
             }
@@ -143,7 +129,7 @@ fn render_inlines<'a>(
     selectable_rich(out)
         .selection(current_selection())
         .size(size)
-        .line_height(1.45)
+        .line_height(style::LINE_HEIGHT)
         .color(FG)
         .wrapping(Wrapping::Word)
         .on_link_click(move |url: String| Msg::Window(WindowMsg::open_on(&node, url)))

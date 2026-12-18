@@ -195,6 +195,74 @@ fn feed_agy() {
     );
 }
 
+/// Text-rich feed response showcasing the unified Markdown typography (headings, links,
+/// inline code pills, bullet lists, task checkboxes, and blockquote).
+#[test]
+fn feed_typography() {
+    let t = workspace::TermScreen::new(ProjectKey::local("/p"), SessionKey::local("agy-typo"));
+    let md = "\
+Linear: https://linear.app/cancore/issue/BUG-1972
+
+## Summary
+
+- Ticket: `BUG-1972`
+- Why: mainnet swap fb2299ba (EVM-EVM, Base): taker locked 10.5525 USDT with the right hashlock but receiver `0x9c711c25...e19a` instead of maker `0x617b...884c` (= `swap.sender`). The counter receiver came from `order.initiator.ethAddress`, which goes stale once the maker re-links a wallet.
+
+## What
+
+- EVM-EVM: `assertEvmCounterLockable` takes the counter receiver from `swap.sender` — the address the backend pays the counter claim to (`counter-claim-runner.ts:235`).
+- Safety net kept on the chosen receiver: not an EVM address -> refused before the wallet popup.
+
+## Quality Gates Checklist (`CONTRIBUTING.md`)
+
+- [x] Comments: why-only in English (CAN-2777) — no \"what the code does\" comments
+- [x] File size (LOC): `npm run loc:check` passed
+- [x] Type safety (no any): `npm run any:check` passed
+- [ ] Local stand verification: ~ waived: n/a — logic proven by unit tests
+
+> Visual proof waived: guard-only change in `counter-lock-guards.ts`.";
+
+    let st = ["DO", "NE"].concat();
+    let events = [
+        serde_json::json!({
+            "event": "init",
+            "conversation_id": "c1",
+            "init": {"cwd": "/work", "model": "gemini-3-pro", "permission_mode": "accept-edits"}
+        }),
+        serde_json::json!({
+            "event": "user",
+            "message": {"content": "Summarize the fix for BUG-1972"}
+        }),
+        serde_json::json!({
+            "event": "step_update",
+            "step_update": {"step_index": 1, "state": st, "step_type": "agent_response", "text_delta": md}
+        }),
+        serde_json::json!({
+            "event": "result",
+            "result": {"status": "SUCCESS", "usage": {"input_tokens": 12400, "context_window": 1000000}}
+        }),
+    ];
+    let stream = events
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    protoagent_ui_lib::termw::feed_chunks(&t.shared, stream.as_bytes());
+    check_el(
+        "feed-typography",
+        (900.0, 960.0),
+        views::feed::feed_pane(
+            &t,
+            true,
+            protoagent_core::agent::AgentKind::Agy.caps(),
+            &views::feed::ComposerDefaults::default(),
+            crate::persist::default_feed_font(),
+            crate::persist::default_feed_width(),
+        ),
+    );
+}
+
 /// The rail's session menu: Open to the right / below on top.
 #[test]
 fn rail_menu() {
