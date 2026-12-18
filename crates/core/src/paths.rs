@@ -118,6 +118,17 @@ pub fn agy_summaries_db_path() -> PathBuf {
     agy_data_dir().join("conversation_summaries.db")
 }
 
+/// OpenAI Codex CLI sessions directory (`$CODEX_HOME/sessions` or `~/.codex/sessions`).
+pub fn codex_sessions_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("CODEX_HOME") {
+        if !v.is_empty() {
+            return Path::new(&v).join("sessions");
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    Path::new(&home).join(".codex").join("sessions")
+}
+
 /// Per-conversation SQLite database of an `agy` session (`conversations/<id>.db`).
 pub fn agy_conversation_db_path(id: &str) -> PathBuf {
     agy_data_dir()

@@ -152,7 +152,7 @@ const CODEX_CAPS: AgentCaps = AgentCaps {
     headless: false,
     pipeline_add_dir: false,
     pipeline_allowed_tools: false,
-    has_transcript: false,
+    has_transcript: true,
     movable: false,
     echoes_input: false,
     control_requests: false,
@@ -218,6 +218,7 @@ impl AgentKind {
         match profile.detect.kind {
             DetectKind::FileGlob => Self::Claude,
             DetectKind::Agy => Self::Agy,
+            DetectKind::Codex => Self::Codex,
             DetectKind::Sqlite => Self::Opencode,
             DetectKind::None => Self::from_name(&profile.name),
         }

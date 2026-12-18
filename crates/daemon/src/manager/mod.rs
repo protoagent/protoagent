@@ -463,14 +463,12 @@ impl Manager {
         )
     }
 
-    /// `protoagent hook`: an agent hook's JSON as the agent sent it.
-    /// shortcut: always read as Claude's, the only profile with hooks; pick the adapter by
-    /// the session's profile when a second one gets hooks.
+    /// `protoagent hook`: an agent hook's JSON as the agent sent it (Claude Code or Codex CLI).
     pub fn hook(&self, name: &str, raw: &str) -> anyhow::Result<()> {
-        if let Some(sid) = crate::hooks::claude_session_id(raw) {
+        if let Some(sid) = crate::hooks::session_id(raw) {
             self.follow_session_id(name, &sid)?;
         }
-        self.turn_event(name, crate::hooks::claude(raw))
+        self.turn_event(name, crate::hooks::parse(raw))
     }
 
     /// The agent now writes to conversation `sid` (after `/clear`, a new transcript): the

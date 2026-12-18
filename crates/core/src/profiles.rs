@@ -37,6 +37,7 @@ pub enum DetectKind {
     Sqlite,
     FileGlob,
     Agy,
+    Codex,
     #[default]
     None,
 }
@@ -118,17 +119,17 @@ kind = "agy"
 db = "{agy_db}"
 "#;
 
-/// OpenAI Codex CLI. Its session id is not known at launch: a conversation resumes once its
-/// id is linked with `protoagent set-id`.
-// shortcut: the id is linked by hand; detect it when the PTY runner can identify the thread.
+/// OpenAI Codex CLI. Conversations are stored as rollout JSONL files under
+/// `~/.codex/sessions/YYYY/MM/DD/rollout-<timestamp>-<id>.jsonl`.
 pub const CODEX_TOML: &str = r#"
 name = "codex"
 description = "OpenAI Codex CLI"
-launch = "codex"
-resume = "codex resume {session_id}"
+launch = "codex --no-alt-screen {codex_hooks}"
+resume = "codex resume {session_id} --no-alt-screen {codex_hooks}"
 
 [detect]
-kind = "none"
+kind = "codex"
+dir = "{codex_dir}"
 "#;
 
 /// A plain terminal: the user's login shell ($SHELL; launchd sets it for GUI apps too).
@@ -194,7 +195,11 @@ impl Profile {
         self.detect.dir = self
             .detect
             .dir
-            .replace("{claude_dir}", &protoagent_core_paths_claude_projects());
+            .replace("{claude_dir}", &protoagent_core_paths_claude_projects())
+            .replace(
+                "{codex_dir}",
+                &crate::paths::codex_sessions_dir().to_string_lossy(),
+            );
         for v in self.env.values_mut() {
             *v = expand_tilde(v);
         }
@@ -208,9 +213,13 @@ impl Profile {
             bail!("profile {}: launch is required", self.name);
         }
         match self.detect.kind {
-            DetectKind::FileGlob => {
+            DetectKind::FileGlob | DetectKind::Codex => {
                 if self.detect.dir.is_empty() {
-                    bail!("profile {}: file-glob detect requires dir", self.name);
+                    bail!(
+                        "profile {}: {:?} detect requires dir",
+                        self.name,
+                        self.detect.kind
+                    );
                 }
             }
             DetectKind::Sqlite | DetectKind::Agy => {
@@ -255,6 +264,29 @@ fn fill(template: &str, session_id: &str) -> String {
         .replace("{session_id}", &crate::budgets::shell_quote(session_id))
         .replace("{workdir}", "\"$PWD\"")
         .replace("{hooks}", &claude_hooks())
+        .replace("{codex_hooks}", &codex_hooks())
+}
+
+/// `{codex_hooks}`: Codex CLI config overrides that report turn completion to `protoagent hook`
+/// and enable OSC 9 terminal notifications without touching `~/.codex/config.toml`.
+pub fn codex_hooks() -> String {
+    let bin = protoagent_protocol::client::sibling_bin("protoagent")
+        .ok()
+        .filter(|p| p.exists())
+        .map_or_else(
+            || "protoagent".to_string(),
+            |p| p.to_string_lossy().to_string(),
+        );
+    let notify_val = serde_json::json!([bin, "hook"]).to_string();
+    format!(
+        "-c {} -c {} -c {} -c {}",
+        crate::budgets::shell_quote(&format!("notify={notify_val}")),
+        crate::budgets::shell_quote(
+            r#"tui.notifications=["agent-turn-complete","approval-requested"]"#
+        ),
+        crate::budgets::shell_quote(r#"tui.notification_method="osc9""#),
+        crate::budgets::shell_quote(r#"tui.notification_condition="always""#),
+    )
 }
 
 /// `{hooks}`: Claude Code hooks that report waiting to the daemon (`protoagent notify`),

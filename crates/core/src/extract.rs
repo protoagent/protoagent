@@ -1143,6 +1143,10 @@ struct FileScan {
     calls: std::collections::HashMap<String, (serde_json::Value, String)>,
     /// `agy` `run_command` lines awaiting their `GENERIC` exit-code output, in FIFO order
     agy_cmds: std::collections::VecDeque<String>,
+    /// `codex` session working directory from `session_meta.payload.cwd`
+    codex_cwd: String,
+    /// `codex` shell tool calls awaiting their `*_output`: `call_id` → command string
+    codex_cmds: std::collections::HashMap<String, String>,
     /// the agent's last text so far, ts: the answer if no tool call follows
     last_text: Option<(String, String)>,
     /// images of the turn's last run of image `Read`s: shown to the user with the answer
@@ -1157,12 +1161,14 @@ pub enum TranscriptFormat {
     #[default]
     Claude,
     Agy,
+    Codex,
 }
 
 impl From<crate::agent::AgentKind> for TranscriptFormat {
     fn from(kind: crate::agent::AgentKind) -> Self {
         match kind {
             crate::agent::AgentKind::Agy => Self::Agy,
+            crate::agent::AgentKind::Codex => Self::Codex,
             _ => Self::Claude,
         }
     }
@@ -1273,6 +1279,173 @@ impl Scan {
             }
         }
     }
+
+    fn codex_lines(&mut self, data: &str, st: &mut FileScan) {
+        for line in data.lines() {
+            // Fast pre-filter: skip lines that cannot carry session_meta, response_item or
+            // event_msg, and skip high-volume token_count events without JSON parsing.
+            if (!line.contains("\"session_meta\"")
+                && !line.contains("\"response_item\"")
+                && !line.contains("\"event_msg\""))
+                || (line.contains("\"event_msg\"")
+                    && (line.contains("\"type\":\"token_count\"")
+                        || line.contains("\"type\": \"token_count\"")))
+            {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let ts = v["timestamp"].as_str().unwrap_or_default().to_string();
+            let p = &v["payload"];
+            match v["type"].as_str() {
+                Some("session_meta") => {
+                    if let Some(cwd) = p["cwd"].as_str().filter(|s| !s.is_empty()) {
+                        st.codex_cwd = cwd.to_string();
+                    }
+                }
+                Some("response_item") => match p["type"].as_str() {
+                    Some("function_call" | "custom_tool_call") => {
+                        st.last_text = None;
+                        let name = p["name"].as_str().unwrap_or_default();
+                        let call_id = p["call_id"].as_str().unwrap_or_default();
+                        let raw_args = p["arguments"]
+                            .as_str()
+                            .or_else(|| p["input"].as_str())
+                            .unwrap_or_default();
+                        if name == "apply_patch" {
+                            let patch = serde_json::from_str::<serde_json::Value>(raw_args)
+                                .ok()
+                                .and_then(|j| {
+                                    j["patch"]
+                                        .as_str()
+                                        .or_else(|| j["input"].as_str())
+                                        .map(String::from)
+                                })
+                                .unwrap_or_else(|| raw_args.to_string());
+                            for pl in patch.lines() {
+                                let (is_add, rel) =
+                                    if let Some(r) = pl.strip_prefix("*** Add File: ") {
+                                        (true, r.trim())
+                                    } else if let Some(r) = pl.strip_prefix("*** Update File: ") {
+                                        (false, r.trim())
+                                    } else {
+                                        continue;
+                                    };
+                                if rel.is_empty() {
+                                    continue;
+                                }
+                                let rel = rel.trim_start_matches("./");
+                                let full = if rel.starts_with('/') || st.codex_cwd.is_empty() {
+                                    rel.to_string()
+                                } else {
+                                    format!("{}/{}", st.codex_cwd.trim_end_matches('/'), rel)
+                                };
+                                self.add("file", format!("file://{full}"), &full, &ts, is_add);
+                            }
+                        } else if matches!(name, "shell" | "exec_command" | "shell_command")
+                            && !call_id.is_empty()
+                        {
+                            if let Some(cmd) = codex_shell_cmd(raw_args, &p["arguments"]) {
+                                if st.codex_cmds.len() >= 256 {
+                                    st.codex_cmds.clear();
+                                }
+                                st.codex_cmds.insert(call_id.to_string(), cmd);
+                            }
+                        }
+                    }
+                    Some("function_call_output" | "custom_tool_call_output") => {
+                        let call_id = p["call_id"].as_str().unwrap_or_default();
+                        let output = p["output"].as_str().unwrap_or_default();
+                        if let Some(cmd) = st.codex_cmds.remove(call_id) {
+                            let is_err = codex_output_failed(output);
+                            self.shell(&cmd, &st.codex_cwd, output, is_err, &ts);
+                        } else {
+                            self.pushed(output, &ts);
+                        }
+                    }
+                    Some("message") => match p["role"].as_str() {
+                        Some("assistant") => {
+                            if let Some(text) = codex_message_text(&p["content"]) {
+                                st.last_text = Some((text, ts));
+                            }
+                        }
+                        Some("user") => {
+                            if let Some((text, t)) = st.last_text.take() {
+                                self.answer(&text, &t);
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                },
+                Some("event_msg") => match p["type"].as_str() {
+                    Some("user_message") => {
+                        if let Some((text, t)) = st.last_text.take() {
+                            self.answer(&text, &t);
+                        }
+                    }
+                    Some("agent_message") => {
+                        if let Some(msg) = p["message"].as_str().filter(|s| !s.trim().is_empty()) {
+                            st.last_text = Some((msg.to_string(), ts));
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+}
+
+fn codex_shell_cmd(raw_args: &str, args_val: &serde_json::Value) -> Option<String> {
+    let parsed;
+    let obj = if args_val.is_object() {
+        args_val
+    } else {
+        parsed = serde_json::from_str::<serde_json::Value>(raw_args).ok()?;
+        &parsed
+    };
+    if let Some(s) = obj["command"].as_str().or_else(|| obj["cmd"].as_str()) {
+        return (!s.is_empty()).then(|| s.to_string());
+    }
+    if let Some(arr) = obj["command"].as_array() {
+        let parts: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+        if !parts.is_empty() {
+            return Some(parts.join(" "));
+        }
+    }
+    None
+}
+
+fn codex_output_failed(output: &str) -> bool {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(output) {
+        if let Some(code) = v["metadata"]["exit_code"]
+            .as_i64()
+            .or_else(|| v["exit_code"].as_i64())
+        {
+            return code != 0;
+        }
+    }
+    output
+        .lines()
+        .find_map(|l| l.strip_prefix("Process exited with code "))
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .is_some_and(|code| code != 0)
+}
+
+fn codex_message_text(content: &serde_json::Value) -> Option<String> {
+    if let Some(s) = content.as_str() {
+        return (!s.trim().is_empty()).then(|| s.to_string());
+    }
+    let arr = content.as_array()?;
+    let joined: String = arr
+        .iter()
+        .filter(|item| matches!(item["type"].as_str(), Some("output_text" | "text")))
+        .filter_map(|item| item["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!joined.trim().is_empty()).then_some(joined)
 }
 
 impl Transcript {
@@ -1327,6 +1500,7 @@ impl Transcript {
         let feed_chunk = |scan: &mut Scan, st: &mut FileScan, chunk: &str| match self.format {
             TranscriptFormat::Claude => scan.lines(chunk, st, true),
             TranscriptFormat::Agy => scan.agy_lines(chunk, st),
+            TranscriptFormat::Codex => scan.codex_lines(chunk, st),
         };
         feed_chunk(
             &mut self.scan,
@@ -1353,6 +1527,7 @@ impl Transcript {
                     }
                 }
             }
+            TranscriptFormat::Codex => {}
         }
         // `git remote` answers found in subagent transcripts outlive the view (`REPOS_TTL`)
         self.scan.repos.extend(std::mem::take(&mut view.repos));
@@ -1717,6 +1892,52 @@ mod transcript_tests {
             !urls.contains(&"file:///s/old.png".to_string()),
             "earlier run replaced: {urls:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_transcript_extracts_patches_shell_prs_and_links() {
+        let dir = std::env::temp_dir().join(format!("pa-codex-tr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let transcript = dir.join("rollout-test.jsonl");
+        let lines = [
+            serde_json::json!({"timestamp": "2026-12-18T10:00:00Z", "type": "session_meta", "payload": {"id": "c1", "cwd": "/repo"}}),
+            serde_json::json!({"timestamp": "2026-12-18T10:00:01Z", "type": "response_item", "payload": {
+                "type": "custom_tool_call",
+                "name": "apply_patch",
+                "call_id": "call-1",
+                "input": "*** Begin Patch\n*** Update File: src/lib.rs\n*** Add File: src/new.rs\n*** End Patch"
+            }}),
+            serde_json::json!({"timestamp": "2026-12-18T10:00:02Z", "type": "response_item", "payload": {
+                "type": "function_call",
+                "name": "shell",
+                "call_id": "call-2",
+                "arguments": r#"{"command":["gh","pr","create"]}"#
+            }}),
+            serde_json::json!({"timestamp": "2026-12-18T10:00:03Z", "type": "response_item", "payload": {
+                "type": "function_call_output",
+                "call_id": "call-2",
+                "output": "https://github.com/org/repo/pull/42\n"
+            }}),
+            serde_json::json!({"timestamp": "2026-12-18T10:00:04Z", "type": "response_item", "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Opened https://github.com/org/repo/pull/42 and see [docs](https://docs.rs/serde)"}]
+            }}),
+        ];
+        let data: String = lines.iter().map(|v| format!("{v}\n")).collect();
+        std::fs::write(&transcript, data).unwrap();
+        let mut tr = Transcript::for_format(TranscriptFormat::Codex);
+        let arts = tr.update(&transcript);
+        let urls: Vec<_> = arts.iter().map(|a| a.url.as_str()).collect();
+        assert!(urls.contains(&"file:///repo/src/lib.rs"), "{urls:?}");
+        assert!(urls.contains(&"file:///repo/src/new.rs"), "{urls:?}");
+        assert!(
+            urls.contains(&"https://github.com/org/repo/pull/42"),
+            "{urls:?}"
+        );
+        assert!(urls.contains(&"https://docs.rs/serde"), "{urls:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
