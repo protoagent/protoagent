@@ -391,11 +391,65 @@ fn install_standalone(
                     bail!("install {b} failed with {status}");
                 }
             }
+            if !node_only {
+                if let Some(share) = xdg_data_home() {
+                    install_linux_desktop_assets(&unpack, &share)?;
+                }
+            }
         }
         Ok(())
     })();
     let _ = std::fs::remove_dir_all(&work);
     res
+}
+
+fn xdg_data_home() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
+        if !dir.is_empty() {
+            return Some(PathBuf::from(dir));
+        }
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share"))
+}
+
+fn install_linux_desktop_assets(unpack: &Path, share: &Path) -> Result<()> {
+    let desktop_src = unpack.join("protoagent.desktop");
+    if desktop_src.is_file() {
+        let apps_dir = share.join("applications");
+        std::fs::create_dir_all(&apps_dir)?;
+        let status = Command::new("install")
+            .arg("-m644")
+            .arg(&desktop_src)
+            .arg(apps_dir.join("protoagent.desktop"))
+            .status()
+            .context("install protoagent.desktop")?;
+        if !status.success() {
+            bail!("install protoagent.desktop failed with {status}");
+        }
+        let _ = Command::new("update-desktop-database")
+            .arg(&apps_dir)
+            .status();
+    }
+    let icon_src = unpack.join("protoagent.svg");
+    if icon_src.is_file() {
+        let hicolor = share.join("icons/hicolor");
+        let icons_dir = hicolor.join("scalable/apps");
+        std::fs::create_dir_all(&icons_dir)?;
+        let status = Command::new("install")
+            .arg("-m644")
+            .arg(&icon_src)
+            .arg(icons_dir.join("protoagent.svg"))
+            .status()
+            .context("install protoagent.svg")?;
+        if !status.success() {
+            bail!("install protoagent.svg failed with {status}");
+        }
+        let _ = Command::new("gtk-update-icon-cache")
+            .args(["-f", "-t"])
+            .arg(&hicolor)
+            .status();
+    }
+    Ok(())
 }
 
 fn move_dir(src: &Path, dst: &Path) -> Result<()> {
@@ -540,5 +594,30 @@ BBBB2222 *protoagent-v0.8.8-x86_64-unknown-linux-gnu.tar.gz\n";
             Some("protoagent-v0.8.8-aarch64-apple-darwin.zip")
         );
         assert_eq!(asset_name("v0.8.8", "windows", "x86_64", false), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn install_linux_desktop_assets_copies_desktop_and_icon() {
+        let root =
+            std::env::temp_dir().join(format!("protoagent-update-test-{}", std::process::id()));
+        let unpack = root.join("unpack");
+        let share = root.join("share");
+        std::fs::create_dir_all(&unpack).unwrap();
+        std::fs::write(unpack.join("protoagent.desktop"), "[Desktop Entry]\n").unwrap();
+        std::fs::write(unpack.join("protoagent.svg"), "<svg/>\n").unwrap();
+
+        install_linux_desktop_assets(&unpack, &share).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(share.join("applications/protoagent.desktop")).unwrap(),
+            "[Desktop Entry]\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(share.join("icons/hicolor/scalable/apps/protoagent.svg"))
+                .unwrap(),
+            "<svg/>\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
