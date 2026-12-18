@@ -1,20 +1,26 @@
 //! The PR tab's chrome: the header (status, title, branches, actions), the review bar and the tab bar.
 
 use super::*;
-use iced::widget::{column, row};
+use iced::widget::text::{Span, Wrapping};
+use iced::widget::{column, rich_text, row};
 
 pub(super) fn pr_header<'a>(app: &'a App, st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
     let key = &st.key;
-    let title_row = row![
-        pr_state_badge(ov.state),
-        fit(ov.title.clone(), T_HEAD, FG, SANS_SEMI),
-        t(format!("#{}", ov.number), T_TITLE, FG_3).font(MONO),
-    ]
-    .spacing(SP2)
-    .align_y(Alignment::Center)
-    .width(Length::Fill);
+    let title_row: El<'a> = rich_text::<(), _, _, _>([
+        Span::new(ov.title.clone()).font(SANS_SEMI).color(FG),
+        Span::new(format!("  #{}", ov.number))
+            .font(MONO)
+            .size(T_TITLE)
+            .color(FG_3),
+    ])
+    .size(T_HEAD)
+    .line_height(iced::widget::text::LineHeight::Relative(1.3))
+    .wrapping(Wrapping::Word)
+    .width(Length::Fill)
+    .into();
 
     let meta_row = row![
+        pr_state_badge(ov.state),
         t(format!("{} → {}", ov.head_ref, ov.base_ref), T_META, FG_2).font(MONO),
         t("·", T_META, FG_3),
         t(format!("by {}", ov.author), T_META, FG_3),
@@ -23,7 +29,7 @@ pub(super) fn pr_header<'a>(app: &'a App, st: &'a PrTabState, ov: &'a PrOverview
         t(format!("−{}", ov.deletions), T_META, NEG).font(MONO_SEMI),
         t(format!("({} files)", ov.changed_files), T_META, FG_3),
     ]
-    .spacing(SP1)
+    .spacing(SP2)
     .align_y(Alignment::Center)
     .wrap();
 
@@ -105,14 +111,9 @@ pub(super) fn pr_header<'a>(app: &'a App, st: &'a PrTabState, ov: &'a PrOverview
     ));
 
     container(
-        row![
-            column![title_row, meta_row]
-                .spacing(SP1)
-                .width(Length::Fill),
-            actions,
-        ]
-        .spacing(SP3)
-        .align_y(Alignment::Center),
+        column![title_row, meta_row, actions.wrap()]
+            .spacing(SP2)
+            .width(Length::Fill),
     )
     .padding([SP3, SP4])
     .width(Length::Fill)
@@ -206,7 +207,8 @@ pub(super) fn tab_bar<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
         let on = st.tab == tab;
         let count: Option<String> = match tab {
             PrViewerTab::Overview => {
-                let n = ov.comments.len() + ov.threads.len();
+                let reviews = ov.reviews.iter().filter(|rv| is_visible_review(rv)).count();
+                let n = ov.comments.len() + ov.threads.len() + reviews;
                 (n > 0).then(|| n.to_string())
             }
             PrViewerTab::Files => {
@@ -219,6 +221,7 @@ pub(super) fn tab_bar<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
             }
             PrViewerTab::Checks => Some(ov.checks.len().to_string()),
             PrViewerTab::Commits => Some(ov.commits.len().to_string()),
+            PrViewerTab::Status => (!ov.reviews.is_empty()).then(|| ov.reviews.len().to_string()),
         };
         let fg = if on { FG } else { FG_3 };
         let bg = if on { PICKED } else { iced::Color::TRANSPARENT };

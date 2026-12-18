@@ -426,6 +426,123 @@ fn pr_menu() {
 }
 
 #[test]
+fn pr_viewer_overview() {
+    use crate::app::{PrTabState, PrViewerMsg};
+    use crate::PrKey;
+    use protoagent_core::github::{PrCheckRun, PrComment, PrOverview, PrReview, State};
+
+    let mut app = live(Screen::Home);
+    let url = "https://github.com/Cancore-io/frontend/pull/1405".to_string();
+    let key = PrKey::from_url(NodeId::local(), &url).expect("valid PR url");
+    let tab_key = SessionKey::pr(&key);
+    app.ws.open(&ProjectKey::local(""), &tab_key, None);
+    app.screen = Screen::Terminal;
+    app.pr_viewer.open.insert(
+        key.clone(),
+        PrTabState::new(key.clone(), url.clone(), None, String::new()),
+    );
+
+    let body = "\
+Linear: https://linear.app/cancore/issue/BUG-1972
+
+## Summary
+
+- Ticket: `BUG-1972`
+- Why: mainnet swap fb2299ba (EVM-EVM, Base): taker locked 10.5525 USDT with the right hashlock but receiver `0x9c711c25...e19a` instead of maker `0x617b...884c` (= `swap.sender`). The counter receiver came from `order.initiator.ethAddress`, which goes stale once the maker re-links a wallet.
+
+## What
+
+- EVM-EVM: `assertEvmCounterLockable` takes the counter receiver from `swap.sender` — the address the backend pays the counter claim to (`counter-claim-runner.ts:235`).
+- Safety net kept on the chosen receiver: not an EVM address -> refused before the wallet popup.
+
+## Quality Gates Checklist (`CONTRIBUTING.md`)
+
+- [x] Comments: why-only in English (CAN-2777) — no \"what the code does\" comments
+- [x] File size (LOC): `npm run loc:check` passed
+- [x] Type safety (no any): `npm run any:check` passed
+- [ ] Local stand verification: ~ waived: n/a — logic proven by unit tests
+";
+
+    let ov = PrOverview {
+        id: "PR_1405".into(),
+        number: 1405,
+        url,
+        title: "fix(wallet): bound external-party setup steps so a stalled call ends cleanly".into(),
+        body: body.into(),
+        state: State::Open,
+        is_draft: false,
+        mergeable: "MERGEABLE".into(),
+        review_decision: "CHANGES_REQUESTED".into(),
+        author: "mikeshukshin".into(),
+        head_ref: "agent/BUG-1970-setup-deadline".into(),
+        base_ref: "dev".into(),
+        head_oid: "abc1234".into(),
+        base_oid: "def5678".into(),
+        additions: 50,
+        deletions: 8,
+        changed_files: 3,
+        created_at: "2026-12-18T12:00:00Z".into(),
+        updated_at: "2026-12-18T14:00:00Z".into(),
+        merged_at: String::new(),
+        merge_method: Some("MERGE".into()),
+        labels: Vec::new(),
+        reviews: vec![
+            PrReview {
+                id: "rv1".into(),
+                author: "mikeshukshin".into(),
+                state: "COMMENTED".into(),
+                body: String::new(),
+                submitted_at: "2026-12-18T13:00:00Z".into(),
+            },
+            PrReview {
+                id: "rv2".into(),
+                author: "neketok".into(),
+                state: "CHANGES_REQUESTED".into(),
+                body: "Please also guard `forceTokenRefresh` timeout errors so they surface a clear retryable message.".into(),
+                submitted_at: "2026-12-18T13:20:00Z".into(),
+            },
+            PrReview {
+                id: "rv3".into(),
+                author: "htempestwork".into(),
+                state: "CHANGES_REQUESTED".into(),
+                body: "Looks good overall, one small thing: `withDeadline` should clear its timer on resolve to avoid keeping Jest handles open.".into(),
+                submitted_at: "2026-12-18T13:45:00Z".into(),
+            },
+        ],
+        comments: vec![PrComment {
+            id: "c1".into(),
+            author: "linear".into(),
+            body: "Linked issue https://linear.app/cancore/issue/BUG-1970 — customer reported infinite spinner after signing.".into(),
+            created_at: "2026-12-18T12:15:00Z".into(),
+        }],
+        threads: Vec::new(),
+        files: Vec::new(),
+        commits: Vec::new(),
+        checks: (0..31)
+            .map(|i| PrCheckRun {
+                name: format!("check-{i}"),
+                workflow: "ci".into(),
+                status: "COMPLETED".into(),
+                conclusion: "SUCCESS".into(),
+                ..Default::default()
+            })
+            .collect(),
+    };
+
+    let _ = app.update(Msg::PrViewer(PrViewerMsg::OverviewLoaded(
+        key.clone(),
+        Box::new(Ok(ov)),
+    )));
+    check("pr-viewer-overview", &app);
+
+    let _ = app.update(Msg::PrViewer(PrViewerMsg::SetTab(
+        key,
+        crate::app::PrViewerTab::Status,
+    )));
+    check("pr-viewer-status", &app);
+}
+
+#[test]
 fn settings_screens() {
     check(
         "settings-general",

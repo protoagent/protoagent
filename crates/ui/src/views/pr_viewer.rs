@@ -77,6 +77,7 @@ pub(super) fn panel<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
             PrViewerTab::Files => files_tab(st, ov),
             PrViewerTab::Checks => checks_tab(st, ov),
             PrViewerTab::Commits => commits_tab(st, ov),
+            PrViewerTab::Status => status_tab(ov),
         };
         let mut root = column![pr_header(app, st, ov)];
         if st.review_open {

@@ -1,7 +1,45 @@
 //! Overview tab: the description and the conversation; review thread cards, also shown inline in Files.
 
 use super::*;
+use crate::theme::ICON_S;
 use iced::widget::{column, row};
+use protoagent_core::github::{PrComment, PrReview};
+
+pub(super) fn is_visible_review(rv: &PrReview) -> bool {
+    !rv.body.trim().is_empty()
+        || matches!(
+            rv.state.as_str(),
+            "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"
+        )
+}
+
+fn review_action_label(state: &str) -> &'static str {
+    match state {
+        "APPROVED" => "approved",
+        "CHANGES_REQUESTED" => "requested changes",
+        "DISMISSED" => "dismissed review",
+        _ => "commented",
+    }
+}
+
+fn status_row<'a>(key_label: &'static str, value: El<'a>) -> El<'a> {
+    row![t(key_label, T_META, FG_3), space::horizontal(), value]
+        .spacing(SP2)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
+}
+
+fn status_badge<'a>(
+    icon_name: &'static str,
+    color: iced::Color,
+    text: impl Into<String>,
+) -> El<'a> {
+    row![oi(icon_name, color, ICON_S), semi(text, T_META, color)]
+        .spacing(SP1)
+        .align_y(Alignment::Center)
+        .into()
+}
 
 pub(super) fn thread_card<'a>(st: &'a PrTabState, th: &'a PrThread, show_loc: bool) -> El<'a> {
     let key = &st.key;
@@ -120,12 +158,12 @@ pub(super) fn overview_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a>
     };
     left = left.push(
         boxed(
-            column![label("Description"), desc_body].spacing(SP2),
+            column![label("Description"), desc_body].spacing(SP3),
             RAISED,
             LINE,
             R_L,
         )
-        .padding(SP3)
+        .padding(SP4)
         .width(Length::Fill),
     );
 
@@ -156,32 +194,97 @@ pub(super) fn overview_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a>
         }
     }
 
-    // Top-level conversation comments
-    if !ov.comments.is_empty() {
-        left = left.push(label(format!("Conversation ({})", ov.comments.len())));
-        for c in &ov.comments {
-            let body: El<'a> = match st.comment_docs.get(&c.id) {
-                Some(doc) => view_markdown_blocks(doc, |url| Msg::Window(WindowMsg::OpenUrl(url))),
-                None => t(c.body.clone(), T_BODY, FG_2).into(),
-            };
-            left = left.push(
-                boxed(
-                    column![
-                        row![
-                            semi(c.author.clone(), T_META, FG),
-                            t(data::ago(&c.created_at), T_CAP, FG_3),
-                        ]
-                        .spacing(SP2),
-                        body,
+    // Chronological conversation timeline: issue comments + PR reviews
+    enum TimelineItem<'a> {
+        Comment(&'a PrComment),
+        Review(&'a PrReview),
+    }
+    impl<'a> TimelineItem<'a> {
+        fn timestamp(&self) -> &str {
+            match self {
+                Self::Comment(c) => &c.created_at,
+                Self::Review(rv) => &rv.submitted_at,
+            }
+        }
+    }
+
+    let mut timeline: Vec<TimelineItem<'a>> =
+        ov.comments.iter().map(TimelineItem::Comment).collect();
+    timeline.extend(
+        ov.reviews
+            .iter()
+            .filter(|rv| is_visible_review(rv))
+            .map(TimelineItem::Review),
+    );
+    timeline.sort_by(|a, b| a.timestamp().cmp(b.timestamp()));
+
+    if !timeline.is_empty() {
+        left = left.push(label(format!("Conversation ({})", timeline.len())));
+        for item in timeline {
+            match item {
+                TimelineItem::Comment(c) => {
+                    let body: El<'a> = match st.comment_docs.get(&c.id) {
+                        Some(doc) => {
+                            view_markdown_blocks(doc, |url| Msg::Window(WindowMsg::OpenUrl(url)))
+                        }
+                        None => t(c.body.clone(), T_BODY, FG_2).into(),
+                    };
+                    left = left.push(
+                        boxed(
+                            column![
+                                row![
+                                    semi(c.author.clone(), T_META, FG),
+                                    t(data::ago(&c.created_at), T_CAP, FG_3),
+                                ]
+                                .spacing(SP2)
+                                .align_y(Alignment::Center),
+                                hline(),
+                                body,
+                            ]
+                            .spacing(SP2),
+                            RAISED,
+                            LINE,
+                            R_L,
+                        )
+                        .padding(SP3)
+                        .width(Length::Fill),
+                    );
+                }
+                TimelineItem::Review(rv) => {
+                    let head = row![
+                        semi(rv.author.clone(), T_META, FG),
+                        verdict(
+                            Verdict::from_review(&rv.state),
+                            review_action_label(&rv.state).to_string(),
+                        ),
+                        space::horizontal(),
+                        t(data::ago(&rv.submitted_at), T_CAP, FG_3),
                     ]
-                    .spacing(SP2),
-                    RAISED,
-                    LINE,
-                    R_L,
-                )
-                .padding(SP3)
-                .width(Length::Fill),
-            );
+                    .spacing(SP2)
+                    .align_y(Alignment::Center);
+
+                    let mut card_col = column![head].spacing(SP2);
+                    if !rv.body.trim().is_empty() {
+                        let body: El<'a> = match st.comment_docs.get(&rv.id) {
+                            Some(doc) => view_markdown_blocks(doc, |url| {
+                                Msg::Window(WindowMsg::OpenUrl(url))
+                            }),
+                            None => t(rv.body.clone(), T_BODY, FG_2).into(),
+                        };
+                        card_col = card_col.push(hline()).push(body);
+                    }
+                    let border_col = match rv.state.as_str() {
+                        "CHANGES_REQUESTED" => NEG,
+                        "APPROVED" => POS,
+                        _ => LINE,
+                    };
+                    left = left.push(
+                        boxed(card_col, RAISED, border_col, R_L)
+                            .padding(SP3)
+                            .width(Length::Fill),
+                    );
+                }
+            }
         }
     }
 
@@ -218,50 +321,103 @@ pub(super) fn overview_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a>
         .width(Length::Fill),
     );
 
-    // Right metadata summary card
-    let mut meta = Column::new().spacing(SP3).width(Length::Fixed(240.0));
-    let mut status_col = column![label("Status")].spacing(SP1);
+    scroll(container(left).padding(SP4).width(Length::Fill))
+}
+
+pub(super) fn status_tab<'a>(ov: &'a PrOverview) -> El<'a> {
+    let mut col = Column::new().spacing(SP3).width(Length::Fill);
+
+    let mut status_col = column![label("Status")].spacing(SP2);
+    let mut has_status = false;
     if !ov.review_decision.is_empty() {
-        status_col = status_col.push(t(
-            format!(
-                "Review: {}",
-                ov.review_decision.to_lowercase().replace('_', " ")
-            ),
-            T_META,
-            FG_2,
-        ));
+        let val = match ov.review_decision.as_str() {
+            "APPROVED" => status_badge("check", POS, "Approved"),
+            "CHANGES_REQUESTED" => status_badge("diff", NEG, "Changes requested"),
+            "REVIEW_REQUIRED" => status_badge("dot", FG_2, "Review required"),
+            other => t(other.to_lowercase().replace('_', " "), T_META, FG_2).into(),
+        };
+        status_col = status_col.push(status_row("Review", val));
+        has_status = true;
     }
     if !ov.mergeable.is_empty() {
-        status_col = status_col.push(t(
-            format!("Mergeable: {}", ov.mergeable.to_lowercase()),
-            T_META,
-            FG_2,
-        ));
+        let val = match ov.mergeable.as_str() {
+            "MERGEABLE" => status_badge("check", POS, "Ready"),
+            "CONFLICTING" => status_badge("x", NEG, "Conflicts"),
+            _ => status_badge("dot", FG_3, "Checking…"),
+        };
+        status_col = status_col.push(status_row("Merge", val));
+        has_status = true;
+    }
+    if !ov.checks.is_empty() {
+        let total = ov.checks.len();
+        let failed = ov
+            .checks
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.conclusion.as_str(),
+                    "FAILURE" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE" | "CANCELLED"
+                )
+            })
+            .count();
+        let running = ov
+            .checks
+            .iter()
+            .filter(|c| c.status != "COMPLETED" && c.conclusion.is_empty())
+            .count();
+        let passed = ov
+            .checks
+            .iter()
+            .filter(|c| c.conclusion == "SUCCESS")
+            .count();
+        let val = if failed > 0 {
+            status_badge("x", NEG, format!("{failed} failed"))
+        } else if running > 0 {
+            status_badge("dot", FG_2, format!("{running} running"))
+        } else {
+            status_badge("check", POS, format!("{passed}/{total} passed"))
+        };
+        status_col = status_col.push(status_row("Checks", val));
+        has_status = true;
     }
     if let Some(m) = &ov.merge_method {
-        status_col = status_col.push(t(format!("Method: {m}"), T_META, FG_3));
+        let pretty = match m.as_str() {
+            "MERGE" => "Merge commit",
+            "SQUASH" => "Squash",
+            "REBASE" => "Rebase",
+            other => other,
+        };
+        status_col = status_col.push(status_row("Method", t(pretty, T_META, FG_2).into()));
+        has_status = true;
     }
-    meta = meta.push(
-        boxed(status_col, RAISED, LINE, R_L)
-            .padding(SP3)
-            .width(Length::Fill),
-    );
+    if has_status {
+        col = col.push(
+            boxed(status_col, RAISED, LINE, R_L)
+                .padding(SP4)
+                .width(Length::Fill),
+        );
+    }
 
     if !ov.reviews.is_empty() {
         let mut rv_col = column![label("Reviews")].spacing(SP2);
         for rv in &ov.reviews {
-            rv_col = rv_col.push(row![
-                semi(rv.author.clone(), T_META, FG),
-                space::horizontal(),
-                verdict(
-                    Verdict::from_review(&rv.state),
-                    rv.state.to_lowercase().replace('_', " "),
-                ),
-            ]);
+            rv_col = rv_col.push(
+                row![
+                    fit(rv.author.clone(), T_META, FG, SANS_SEMI),
+                    t(data::ago(&rv.submitted_at), T_CAP, FG_3),
+                    verdict(
+                        Verdict::from_review(&rv.state),
+                        rv.state.to_lowercase().replace('_', " "),
+                    ),
+                ]
+                .spacing(SP3)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            );
         }
-        meta = meta.push(
+        col = col.push(
             boxed(rv_col, RAISED, LINE, R_L)
-                .padding(SP3)
+                .padding(SP4)
                 .width(Length::Fill),
         );
     }
@@ -275,22 +431,35 @@ pub(super) fn overview_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a>
                     .style(|_| surface(OVERLAY, LINE_2, R_S)),
             );
         }
-        meta = meta.push(
+        col = col.push(
             boxed(
                 column![label("Labels"), lb_row.wrap()].spacing(SP2),
                 RAISED,
                 LINE,
                 R_L,
             )
-            .padding(SP3)
+            .padding(SP4)
+            .width(Length::Fill),
+        );
+    }
+
+    if !has_status && ov.reviews.is_empty() && ov.labels.is_empty() {
+        col = col.push(
+            boxed(
+                t("No status information available.", T_META, FG_3),
+                RAISED,
+                LINE,
+                R_L,
+            )
+            .padding(SP4)
             .width(Length::Fill),
         );
     }
 
     scroll(
-        row![left, meta]
-            .spacing(SP4)
+        container(col)
             .padding(SP4)
-            .width(Length::Fill),
+            .width(Length::Fill)
+            .max_width(680.0),
     )
 }

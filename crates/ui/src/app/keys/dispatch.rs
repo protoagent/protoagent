@@ -600,6 +600,12 @@ fn pr_viewer_key(
             PrViewerTab::Commits,
         )));
     }
+    if is_ch("5") {
+        return Some(Msg::PrViewer(PrViewerMsg::SetTab(
+            pr_key,
+            PrViewerTab::Status,
+        )));
+    }
     if is_ch("j") {
         return Some(Msg::PrViewer(PrViewerMsg::StepSelection(pr_key, 1)));
     }
