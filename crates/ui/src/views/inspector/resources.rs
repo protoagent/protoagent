@@ -44,6 +44,28 @@ fn h5<'a>(s: &str, first: bool) -> El<'a> {
         .into()
 }
 
+fn storage_section_title(kind: protoagent_core::agent::AgentKind) -> &'static str {
+    use protoagent_core::agent::AgentKind;
+    match kind {
+        AgentKind::Claude => "Claude storage",
+        AgentKind::Agy => "Agy storage",
+        AgentKind::Codex => "Codex storage",
+        AgentKind::Opencode => "OpenCode storage",
+        AgentKind::Generic => "Agent storage",
+    }
+}
+
+fn entry_open_target(entry: &protoagent_protocol::StorageEntry) -> String {
+    if entry.is_dir {
+        return entry.path.clone();
+    }
+    std::path::Path::new(&entry.path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| entry.path.clone())
+}
+
 pub(super) fn resources<'a>(
     p: &'a ProjectState,
     a: &'a Assignment,
@@ -94,15 +116,22 @@ pub(super) fn resources<'a>(
             Msg::Files(crate::FilesMsg::OpenAt(node.clone(), dir))
         }
     };
-    if let Some(i) = live.filter(|i| !i.tmp_dir.is_empty()) {
-        col = col.push(kv("Temp folder", bytes(i.tmp_bytes))).push(
-            area(
-                fit(i.tmp_dir.clone(), T_META, FG_2, MONO),
-                false,
-                open_dir(i.tmp_dir.clone()),
-            )
-            .width(Length::Fill),
-        );
+    let storage: &[protoagent_protocol::StorageEntry] = live
+        .map(|i| i.storage.as_slice())
+        .filter(|s| !s.is_empty())
+        .or_else(|| p.storage.get(&a.id).map(Vec::as_slice))
+        .unwrap_or(&[]);
+    if storage.is_empty() {
+        if let Some(i) = live.filter(|i| !i.tmp_dir.is_empty()) {
+            col = col.push(kv("Temp folder", bytes(i.tmp_bytes))).push(
+                area(
+                    fit(i.tmp_dir.clone(), T_META, FG_2, MONO),
+                    false,
+                    open_dir(i.tmp_dir.clone()),
+                )
+                .width(Length::Fill),
+            );
+        }
     }
 
     // the daemon's cwd is set for any worktree session; the assignment field may be empty
@@ -122,6 +151,21 @@ pub(super) fn resources<'a>(
                 )
                 .width(Length::Fill),
             );
+    }
+
+    if !storage.is_empty() {
+        let kind = protoagent_core::agent::AgentKind::from_name(&a.agent);
+        col = col.push(h5(storage_section_title(kind), false));
+        for entry in storage {
+            col = col.push(kv(&entry.label, bytes(entry.bytes))).push(
+                area(
+                    fit(entry.path.clone(), T_META, FG_2, MONO),
+                    false,
+                    open_dir(entry_open_target(entry)),
+                )
+                .width(Length::Fill),
+            );
+        }
     }
 
     // ── limits

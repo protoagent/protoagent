@@ -70,9 +70,12 @@ pub struct Session {
     pub arts_sig: AtomicU64,
     pub extracted_path: PathBuf,
     pub stats_path: PathBuf,
-    /// the profile's `detect.dir` template: where Claude keeps this session's transcript
-    /// ("" = Claude's default folder; set by spawn, the watchdog reads it)
+    /// the profile's `detect.dir` template: where Claude/Codex keeps this session's transcript
+    /// ("" = default folder; set by spawn, the watchdog reads it)
     pub detect_dir: String,
+    /// the profile's `detect.db` path: where Agy/OpenCode keeps its database
+    /// ("" = default location; set by spawn, the watchdog reads it)
+    pub detect_db: String,
     /// headless stream-json session over pipes: output is NDJSON, not VT100 terminal bytes
     pub headless: bool,
     /// the agent family, for its capabilities (`AgentCaps`); spawn sets it from the profile
@@ -184,6 +187,7 @@ impl Session {
             extracted_path: data.join(format!("{name}.extracted.json")),
             stats_path: data.join(format!("{name}.stats.json")),
             detect_dir: String::new(),
+            detect_db: String::new(),
             headless: false,
             kind: protoagent_core::agent::AgentKind::from_name(profile_name),
             echo: Arc::default(),

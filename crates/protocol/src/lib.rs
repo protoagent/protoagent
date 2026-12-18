@@ -130,6 +130,28 @@ impl Status {
     }
 }
 
+/// Category of a client-specific storage location on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageKind {
+    Artifacts,
+    Conversation,
+    Temp,
+    #[serde(other)]
+    Other,
+}
+
+/// A client-specific storage location (folder or file) and its measured size on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageEntry {
+    pub kind: StorageKind,
+    pub label: String,
+    pub path: String,
+    pub bytes: u64,
+    #[serde(default)]
+    pub is_dir: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub id: String,
@@ -189,6 +211,9 @@ pub struct SessionInfo {
     pub tmp_dir: String,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub tmp_bytes: u64,
+    /// Client-specific storage locations and their sizes on disk (populated by the daemon watchdog).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub storage: Vec<StorageEntry>,
     /// Size of the session's worktree (`cwd`), bytes; 0 = no worktree or not measured yet.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub worktree_bytes: u64,

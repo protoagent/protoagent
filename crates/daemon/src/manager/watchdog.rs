@@ -78,7 +78,7 @@ impl Manager {
             .spawn(move || {
                 let mut last_metrics_push = std::time::Instant::now();
                 for tick in 0u64..=u64::MAX {
-                    let mut tmp_jobs = Vec::new();
+                    let mut storage_jobs = Vec::new();
                     let mut wt_jobs = Vec::new();
                     let mut sub_jobs = Vec::new();
                     let mut sub_agy_jobs = Vec::new();
@@ -139,20 +139,14 @@ impl Manager {
                             let mut info = s.info.lock().unwrap();
                             info.shmem_kb = u.shmem_kb;
                             info.scope = scope.map(|p| p.display().to_string()).unwrap_or_default();
-                            let kind =
-                                protoagent_core::agent::AgentKind::from_name(&s.profile_name);
+                            let kind = s.kind;
                             // walking the tree is expensive — once every 10 s and without locks
                             if tick % 10 == 0 && !info.agent_session_id.is_empty() {
-                                let tmp = match kind {
-                                    protoagent_core::agent::AgentKind::Agy => {
-                                        protoagent_core::detect::agy_data_dir_from_db(&s.detect_dir)
-                                            .join("brain")
-                                            .join(&info.agent_session_id)
-                                            .join("scratch")
-                                    }
-                                    _ => claude_tmp_dir(&info),
-                                };
-                                tmp_jobs.push((Arc::clone(s), tmp));
+                                storage_jobs.push((
+                                    Arc::clone(s),
+                                    info.cwd().to_string(),
+                                    info.agent_session_id.clone(),
+                                ));
                             }
                             // a worktree may hold a build dir: walk it once a minute
                             if tick % 60 == 0 && !info.cwd.is_empty() {
@@ -164,7 +158,7 @@ impl Manager {
                                     protoagent_core::agent::AgentKind::Agy => {
                                         let data_dir =
                                             protoagent_core::detect::agy_data_dir_from_db(
-                                                &s.detect_dir,
+                                                &s.detect_db,
                                             );
                                         let t = data_dir
                                             .join("brain")
@@ -205,12 +199,20 @@ impl Manager {
                             exits.clear();
                         }
                     }
-                    for (s, dir) in tmp_jobs {
-                        if dir.is_dir() {
-                            let n = protoagent_core::stats::dir_size(&dir);
-                            let mut info = s.info.lock().unwrap();
+                    for (s, cwd, agent_session_id) in storage_jobs {
+                        let ctx = protoagent_core::storage::SessionStorageCtx {
+                            cwd: &cwd,
+                            agent_session_id: &agent_session_id,
+                            detect_dir: &s.detect_dir,
+                            detect_db: &s.detect_db,
+                        };
+                        let entries = protoagent_core::storage::measure(s.kind, &ctx);
+                        let legacy = protoagent_core::storage::legacy_tmp(s.kind, &entries);
+                        let mut info = s.info.lock().unwrap();
+                        info.storage = entries;
+                        if let Some((dir, n)) = legacy {
+                            info.tmp_dir = dir;
                             info.tmp_bytes = n;
-                            info.tmp_dir = dir.display().to_string();
                         }
                     }
                     for (s, dir) in wt_jobs {
@@ -349,6 +351,7 @@ fn artifacts_changed(
 }
 
 /// Claude's tmp dir of a session: under its cwd (a worktree), not the assignment workdir.
+#[cfg(test)]
 fn claude_tmp_dir(info: &SessionInfo) -> PathBuf {
     protoagent_core::stats::claude_tmp_dir(info.cwd(), &info.agent_session_id)
 }
