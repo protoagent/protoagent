@@ -227,10 +227,14 @@ fn extract_response_user_text(content: &serde_json::Value) -> Option<&str> {
     None
 }
 
-/// Strips whitespace and skips empty or XML-wrapped context/instruction blocks.
+/// Strips whitespace and skips empty, XML-wrapped context blocks, or Codex-injected
+/// `# AGENTS.md instructions for …` blocks.
 fn clean_prompt(s: &str) -> Option<&str> {
     let trimmed = s.trim();
-    if trimmed.is_empty() || trimmed.starts_with('<') {
+    if trimmed.is_empty()
+        || trimmed.starts_with('<')
+        || trimmed.starts_with("# AGENTS.md instructions for ")
+    {
         return None;
     }
     Some(trimmed)
@@ -597,6 +601,44 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, "parent-id");
         assert_eq!(listed[0].title, "Top-level fixture chat");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skips_injected_agents_md_context_in_response_item_fallback() {
+        let root = temp_dir("agents-md");
+        let profile = codex_profile(&root);
+
+        write_rollout(
+            &root,
+            "2026/12/18/rollout-2026-12-18T10-00-00-thread-1.jsonl",
+            &[
+                json!({"type": "session_meta", "payload": {"id": "thread-1", "cwd": "/proj/a", "source": "cli"}}),
+                json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "# AGENTS.md instructions for /proj/a\n\n<INSTRUCTIONS>\nUse the test conventions.\n</INSTRUCTIONS>"}]
+                    }
+                }),
+                json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Summarize the test fixture"}]
+                    }
+                }),
+            ],
+        );
+
+        let listed = list_sessions(&profile, "/proj/a");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "thread-1");
+        assert_eq!(listed[0].title, "Summarize the test fixture");
+        assert_eq!(listed[0].turns, 1);
 
         let _ = std::fs::remove_dir_all(&root);
     }
