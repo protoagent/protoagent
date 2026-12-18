@@ -2,6 +2,7 @@
 //! (`~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`).
 
 use super::{Activity, ModelUsage, Origin, Step, Subagent, Turn, Usage};
+use crate::command_tracker::CommandTracker;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
@@ -51,12 +52,59 @@ fn pr_from_cmd(cmd: &str, content: &str) -> Option<(u64, String, String)> {
     } else {
         return None;
     };
-    let url = content
-        .split_whitespace()
-        .find(|w| w.starts_with("https://github.com/") && w.contains("/pull/"))?;
-    let url = url.trim_end_matches(['.', ',', ';', ')', '"', '\'']);
-    let number: u64 = url.rsplit('/').next()?.parse().ok()?;
-    Some((number, url.to_string(), action.to_string()))
+    let (number, url) = content.split_whitespace().find_map(|w| {
+        let w = w.trim_end_matches(['.', ',', ';', ')', '"', '\'']);
+        let (kind, base) = crate::extract::gh_target(w)?;
+        if kind != "pr" {
+            return None;
+        }
+        let number: u64 = base.rsplit('/').next()?.parse().ok()?;
+        Some((number, base))
+    })?;
+    Some((number, url, action.to_string()))
+}
+
+pub(crate) fn parse_bg_task_id(content: &str) -> Option<&str> {
+    const PREFIX: &str = "Tool is running as a background task with task id: ";
+    content.lines().find_map(|line| {
+        let (_, rest) = line.split_once(PREFIX)?;
+        rest.split_whitespace().next().filter(|id| !id.is_empty())
+    })
+}
+
+pub(crate) fn parse_bg_task_results(content: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    let mut rest = content;
+    loop {
+        let block = if let Some(after) = rest.strip_prefix("[Message] ") {
+            after
+        } else if let Some(idx) = rest.find("\n[Message] ") {
+            &rest[idx + "\n[Message] ".len()..]
+        } else {
+            break;
+        };
+        let next = block.find("\n[Message] ");
+        let (chunk, next_rest) = match next {
+            Some(idx) => (&block[..idx], &block[idx..]),
+            None => (block, ""),
+        };
+        if let Some((header, body)) = chunk.split_once('\n') {
+            if let Some((_, after_id)) = header.split_once("content=Task id \"") {
+                if let Some((task_id, tail)) = after_id.split_once('"') {
+                    if tail.starts_with(" finished with result:") && !task_id.is_empty() {
+                        let body = body.trim_end();
+                        let body = body
+                            .strip_suffix("</SYSTEM_MESSAGE>")
+                            .unwrap_or(body)
+                            .trim_end();
+                        out.push((task_id, body));
+                    }
+                }
+            }
+        }
+        rest = next_rest;
+    }
+    out
 }
 
 pub(crate) fn parse_exit_code(content: &str) -> Option<i32> {
@@ -126,6 +174,13 @@ fn push_edit(steps: &mut Vec<Step>, file: String, added: usize, removed: usize, 
     });
 }
 
+struct PendingCmd {
+    turn_idx: usize,
+    step_idx: usize,
+    started: String,
+    cmd: String,
+}
+
 /// Parses an `agy` `transcript.jsonl` into the shared [`Activity`] feed.
 pub fn read(data: &str) -> Activity {
     let mut turns: Vec<Turn> = Vec::new();
@@ -135,8 +190,8 @@ pub fn read(data: &str) -> Activity {
     let mut latest_model = String::new();
     let mut latest_context = 0u64;
 
-    // Pending tool steps waiting for their corresponding `GENERIC` result step.
-    let mut pending_cmds: Vec<(usize, usize, String, String)> = Vec::new();
+    // Pending tool steps waiting for their corresponding `GENERIC` or `SYSTEM_MESSAGE` result.
+    let mut cmds: CommandTracker<PendingCmd> = CommandTracker::new();
     let mut pending_asks: Vec<(usize, usize)> = Vec::new();
 
     for line in data.lines() {
@@ -240,7 +295,12 @@ pub fn read(data: &str) -> Activity {
                                     secs: None,
                                     failed: false,
                                 });
-                                pending_cmds.push((turn_idx, step_idx, at.clone(), cmd));
+                                cmds.push_fifo(PendingCmd {
+                                    turn_idx,
+                                    step_idx,
+                                    started: at.clone(),
+                                    cmd,
+                                });
                             }
                             "ask_question" => {
                                 let q = first_question_text(args);
@@ -292,20 +352,20 @@ pub fn read(data: &str) -> Activity {
                 }
                 let content = v["content"].as_str().unwrap_or_default();
                 if let Some(code) = parse_exit_code(content) {
-                    if let Some((ti, si, started, cmd)) = pending_cmds.first().cloned() {
-                        pending_cmds.remove(0);
-                        if let Some(Step::Command { secs, failed, .. }) =
-                            turns.get_mut(ti).and_then(|t| t.steps.get_mut(si))
+                    if let Some(p) = cmds.complete_fifo() {
+                        if let Some(Step::Command { secs, failed, .. }) = turns
+                            .get_mut(p.turn_idx)
+                            .and_then(|t| t.steps.get_mut(p.step_idx))
                         {
                             *failed = code != 0;
-                            *secs = match (crate::time::secs(&started), crate::time::secs(&at)) {
+                            *secs = match (crate::time::secs(&p.started), crate::time::secs(&at)) {
                                 (Some(a), Some(b)) if b >= a => Some((b - a) as u64),
                                 _ => Some(0),
                             };
                         }
                         if code == 0 {
-                            if let Some((number, url, action)) = pr_from_cmd(&cmd, content) {
-                                if let Some(turn) = turns.get_mut(ti) {
+                            if let Some((number, url, action)) = pr_from_cmd(&p.cmd, content) {
+                                if let Some(turn) = turns.get_mut(p.turn_idx) {
                                     turn.steps.push(Step::Pr {
                                         number,
                                         url,
@@ -315,12 +375,14 @@ pub fn read(data: &str) -> Activity {
                             }
                         }
                     }
-                } else if content.contains("Tool is running as a background task")
-                    || content.contains("Encountered error in tool execution")
-                {
-                    if !pending_cmds.is_empty() {
-                        pending_cmds.remove(0);
+                } else if content.contains("Tool is running as a background task") {
+                    if let Some(id) = parse_bg_task_id(content) {
+                        cmds.defer_fifo(id);
+                    } else {
+                        cmds.drop_fifo();
                     }
+                } else if content.contains("Encountered error in tool execution") {
+                    cmds.drop_fifo();
                 } else if content.contains("\nA1: ") || content.starts_with("A1: ") {
                     if let Some((ti, si)) = pending_asks.first().copied() {
                         pending_asks.remove(0);
@@ -333,6 +395,43 @@ pub fn read(data: &str) -> Activity {
                                 .unwrap_or_default();
                             if !a1.is_empty() {
                                 *answer = Some(clip(a1));
+                            }
+                        }
+                    }
+                }
+            }
+            Some("SYSTEM_MESSAGE") => {
+                let content = v["content"].as_str().unwrap_or_default();
+                for (task_id, body) in parse_bg_task_results(content) {
+                    let Some(code) = parse_exit_code(body) else {
+                        continue;
+                    };
+                    let Some(p) = cmds.complete_deferred(task_id) else {
+                        continue;
+                    };
+                    if !at.is_empty() {
+                        if let Some(slot) = last_at.get_mut(p.turn_idx) {
+                            *slot = at.clone();
+                        }
+                    }
+                    if let Some(Step::Command { secs, failed, .. }) = turns
+                        .get_mut(p.turn_idx)
+                        .and_then(|t| t.steps.get_mut(p.step_idx))
+                    {
+                        *failed = code != 0;
+                        *secs = match (crate::time::secs(&p.started), crate::time::secs(&at)) {
+                            (Some(a), Some(b)) if b >= a => Some((b - a) as u64),
+                            _ => Some(0),
+                        };
+                    }
+                    if code == 0 {
+                        if let Some((number, url, action)) = pr_from_cmd(&p.cmd, body) {
+                            if let Some(turn) = turns.get_mut(p.turn_idx) {
+                                turn.steps.push(Step::Pr {
+                                    number,
+                                    url,
+                                    action,
+                                });
                             }
                         }
                     }
@@ -627,6 +726,57 @@ mod tests {
             Step::Pr {
                 number: 77,
                 url: "https://github.com/acme/app/pull/77".into(),
+                action: "created".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn background_command_finishing_in_system_message_updates_step_and_emits_pr() {
+        let sys_content = concat!(
+            "<SYSTEM_MESSAGE>\n",
+            "[Message] timestamp=2026-11-29T05:00:12Z sender=conv/task-358 priority=MESSAGE_PRIORITY_HIGH content=Task id \"conv/task-358\" finished with result:\n",
+            "Duration: 10s\n",
+            "Command exited with code 0.\n\n",
+            "Command output:\n",
+            "remote: Create a pull request for 'feat' on GitHub by visiting:\n",
+            "remote:      https://github.com/acme/app/pull/new/feat\n",
+            "To github.com:acme/app.git\n",
+            " * [new branch]      feat -> feat\n",
+            "\r\u{28fe}\rhttps://github.com/acme/app/pull/731\r\n",
+            "\nLog: file:///tmp/task-358.log\n",
+            "</SYSTEM_MESSAGE>",
+        );
+        let sys_line = serde_json::json!({
+            "step_index": 3,
+            "type": "SYSTEM_MESSAGE",
+            "created_at": "2026-11-29T05:00:12Z",
+            "content": sys_content,
+        })
+        .to_string();
+        let data = [
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-11-29T05:00:00Z","content":"<USER_REQUEST>\nopen stacked pr\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-11-29T05:00:01Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"git push -u origin feat && gh pr create --title x\""}}]}"#,
+            r#"{"step_index":2,"type":"GENERIC","created_at":"2026-11-29T05:00:02Z","content":"Tool is running as a background task with task id: conv/task-358"}"#,
+            &sys_line,
+        ]
+        .join("\n");
+
+        let feed = read(&data);
+        let steps = &feed.turns[0].steps;
+        assert_eq!(
+            steps[0],
+            Step::Command {
+                text: "git push -u origin feat && gh pr create --title x".into(),
+                secs: Some(11),
+                failed: false,
+            }
+        );
+        assert_eq!(
+            steps[1],
+            Step::Pr {
+                number: 731,
+                url: "https://github.com/acme/app/pull/731".into(),
                 action: "created".into(),
             }
         );
