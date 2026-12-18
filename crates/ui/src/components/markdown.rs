@@ -315,4 +315,33 @@ name = "protoagent"
         assert_eq!(heading_slug("Hello, World!"), "hello-world");
         assert_eq!(heading_slug("  Шаг 1: Настройка  "), "шаг-1-настройка");
     }
+
+    #[test]
+    fn autolinks_bare_urls_and_preserves_balanced_parens() {
+        let doc = MdDoc::parse(
+            "Linear: https://linear.app/cancore/issue/BUG-1972. \
+             (http://example.com/a(b)) [site](https://example.com) https:// ",
+        );
+        let MdBlock::Paragraph(inlines) = &doc.blocks[0] else {
+            panic!("expected Paragraph block");
+        };
+        let links: Vec<(&str, &str)> = inlines
+            .iter()
+            .filter_map(|i| i.link.as_deref().map(|u| (i.text.as_str(), u)))
+            .collect();
+        assert_eq!(
+            links,
+            vec![
+                (
+                    "https://linear.app/cancore/issue/BUG-1972",
+                    "https://linear.app/cancore/issue/BUG-1972",
+                ),
+                ("http://example.com/a(b)", "http://example.com/a(b)"),
+                ("site", "https://example.com"),
+            ]
+        );
+        let full: String = inlines.iter().map(|i| i.text.as_str()).collect();
+        assert!(full.contains("BUG-1972. (http://example.com/a(b))"));
+        assert!(full.ends_with("https://"));
+    }
 }

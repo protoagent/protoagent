@@ -2,6 +2,8 @@
 //! and task checkboxes.
 
 use super::*;
+use crate::components::oi;
+use crate::theme::{OVERLAY, SP_S};
 
 /// Resolved local image asset for a Markdown `![alt](url)` node.
 #[derive(Debug, Clone)]
@@ -74,7 +76,7 @@ where
         compact: true,
         _marker: std::marker::PhantomData,
     };
-    render_blocks(&doc.blocks, &ctx, SP2)
+    render_blocks(&doc.blocks, &ctx, SP3)
 }
 
 pub(super) struct RenderCtx<'c, M, FLink, FImg, FCopy, FTask> {
@@ -141,9 +143,10 @@ where
             let mut sp = Span::new(r.text.clone()).font(font).color(color);
             if r.code {
                 sp = sp
-                    .background(RAISED)
-                    .padding(Padding::from([1.0, 4.0]))
-                    .border(iced::border::rounded(R_S));
+                    .size((size * 0.85).max(10.0))
+                    .background(OVERLAY)
+                    .padding(Padding::from([0.0, 5.0]))
+                    .border(iced::border::rounded(R_S).width(1.0).color(LINE_2));
             }
             if r.strike {
                 sp = sp.strikethrough(true);
@@ -157,6 +160,7 @@ where
 
     rich_text(spans)
         .size(size)
+        .line_height(iced::widget::text::LineHeight::Relative(1.5))
         .color(base_color)
         .wrapping(Wrapping::Word)
         .on_link_click(on_link)
@@ -193,15 +197,28 @@ where
             };
             let color = if *level <= 4 { FG } else { FG_2 };
             let text_el = render_inlines(inlines, size, color, true, ctx.on_link);
-            if !ctx.compact && *level <= 2 {
-                Column::new()
-                    .spacing(SP1)
-                    .push(text_el)
-                    .push(hline())
+            if *level <= 2 {
+                container(
+                    Column::new()
+                        .spacing(SP_S)
+                        .push(text_el)
+                        .push(hline())
+                        .width(Length::Fill),
+                )
+                .padding(Padding {
+                    top: SP3,
+                    ..Padding::ZERO
+                })
+                .width(Length::Fill)
+                .into()
+            } else {
+                container(text_el)
+                    .padding(Padding {
+                        top: SP2,
+                        ..Padding::ZERO
+                    })
                     .width(Length::Fill)
                     .into()
-            } else {
-                text_el
             }
         }
         MdBlock::Paragraph(inlines) => render_inlines(inlines, T_BODY, FG, false, ctx.on_link),
@@ -277,10 +294,9 @@ where
                 let marker: Element<'a, M> = match (item.task, &item.task_range, ctx.on_toggle_task)
                 {
                     (Some(done), Some(range), Some(on_toggle)) => {
-                        let glyph = if done { "[x]" } else { "[ ]" };
-                        let col = if done { POS } else { FG_3 };
-                        button(t(glyph, T_META, col).font(MONO))
-                            .padding([0.0, 2.0])
+                        let box_el = task_checkbox(done);
+                        button(box_el)
+                            .padding([2.0, 2.0])
                             .style(|_, st| button::Style {
                                 background: Some(
                                     if matches!(
@@ -299,20 +315,24 @@ where
                             .on_press(on_toggle(range.clone()))
                             .into()
                     }
-                    (Some(true), _, _) => container(t("[x]", T_META, POS).font(MONO))
-                        .width(Length::Fixed(26.0))
-                        .into(),
-                    (Some(false), _, _) => container(t("[ ]", T_META, FG_3).font(MONO))
-                        .width(Length::Fixed(26.0))
+                    (Some(done), _, _) => container(task_checkbox(done))
+                        .padding(Padding {
+                            top: 3.0,
+                            ..Padding::ZERO
+                        })
+                        .width(Length::Fixed(18.0))
                         .into(),
                     (None, _, _) => {
-                        let s = match start {
-                            Some(n) => format!("{}.", n + idx as u64),
-                            None => "•".to_string(),
+                        let (s, w) = match start {
+                            Some(n) => (format!("{}.", n + idx as u64), 22.0),
+                            None => ("•".to_string(), 14.0),
                         };
-                        container(t(s, T_BODY, FG_3))
-                            .width(Length::Fixed(20.0))
-                            .into()
+                        container(
+                            t(s, T_BODY, FG_2)
+                                .line_height(iced::widget::text::LineHeight::Relative(1.5)),
+                        )
+                        .width(Length::Fixed(w))
+                        .into()
                     }
                 };
                 row![marker, render_blocks(&item.blocks, ctx, SP1)]
@@ -320,9 +340,13 @@ where
                     .width(Length::Fill)
                     .into()
             }))
-            .spacing(SP1)
+            .spacing(SP_S)
             .padding(Padding {
-                left: if ctx.compact { 0.0 } else { SP2 },
+                left: if items.iter().any(|i| i.task.is_some()) {
+                    0.0
+                } else {
+                    SP2
+                },
                 ..Padding::ZERO
             })
             .width(Length::Fill)
@@ -374,6 +398,24 @@ where
                     .into()
             }
         }
+    }
+}
+
+fn task_checkbox<'a, M: 'a>(done: bool) -> Element<'a, M> {
+    if done {
+        container(oi("check", CANVAS, 10.0))
+            .width(Length::Fixed(14.0))
+            .height(Length::Fixed(14.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(|_| surface(POS, POS, R_S))
+            .into()
+    } else {
+        container(space())
+            .width(Length::Fixed(14.0))
+            .height(Length::Fixed(14.0))
+            .style(|_| surface(Color::TRANSPARENT, LINE_2, R_S))
+            .into()
     }
 }
 

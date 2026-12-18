@@ -33,10 +33,17 @@ pub enum PrViewerTab {
     Files,
     Checks,
     Commits,
+    Status,
 }
 
 impl PrViewerTab {
-    pub const ALL: [Self; 4] = [Self::Overview, Self::Files, Self::Checks, Self::Commits];
+    pub const ALL: [Self; 5] = [
+        Self::Overview,
+        Self::Files,
+        Self::Checks,
+        Self::Commits,
+        Self::Status,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -44,6 +51,7 @@ impl PrViewerTab {
             Self::Files => "Files",
             Self::Checks => "Checks",
             Self::Commits => "Commits",
+            Self::Status => "Status",
         }
     }
 }
@@ -139,7 +147,12 @@ pub struct PrTabState {
 }
 
 impl PrTabState {
-    fn new(key: PrKey, url: String, session: Option<SessionKey>, workdir: String) -> Self {
+    pub(crate) fn new(
+        key: PrKey,
+        url: String,
+        session: Option<SessionKey>,
+        workdir: String,
+    ) -> Self {
         Self {
             key,
             url,
