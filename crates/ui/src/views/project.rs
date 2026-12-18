@@ -627,27 +627,17 @@ pub(super) fn row_menu<'a>(
         lifecycle = lifecycle.push(close());
     }
     let mut c = column![].width(192).spacing(1);
-    // the pane header's session is in a pane already: its own `⋯` splits
+    // the pane header's session is in a pane already: no Open needed there
     if full {
-        let beside = |axis| {
-            Msg::Session(SessionMsg::OpenBeside {
-                project: project.clone(),
-                session: session.clone(),
-                axis,
-            })
-        };
         c = c
             .push(item(
-                "Open to the right",
-                Some(components::ICON_SPLIT_R),
+                "Open",
+                Some(components::ICON_TERM),
                 false,
-                beside(iced::widget::pane_grid::Axis::Vertical),
-            ))
-            .push(item(
-                "Open below",
-                Some(components::ICON_SPLIT_D),
-                false,
-                beside(iced::widget::pane_grid::Axis::Horizontal),
+                Msg::Session(SessionMsg::OpenTerminal {
+                    project: project.clone(),
+                    session: session.clone(),
+                }),
             ))
             .push(container(components::hline()).padding([SP1, 0.0]));
     }
