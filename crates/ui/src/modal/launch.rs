@@ -207,7 +207,7 @@ pub(super) fn launch_chips<'a>(
 }
 
 /// Model chips for an agent family (UI-owned labels; domain flags stay in `protoagent_core`).
-pub(super) fn model_chips(
+pub(crate) fn model_chips(
     kind: crate::persist::AgentKind,
     agy_models: &[(String, String)],
 ) -> Vec<(String, String)> {
@@ -245,6 +245,29 @@ pub(super) fn model_chips(
             ("gpt-5", "GPT-5"),
         ]),
         AgentKind::Opencode | AgentKind::Generic => Vec::new(),
+    }
+}
+
+/// Effort chips `(cli_value, label)` for an agent family.
+pub(crate) fn effort_chips(
+    kind: crate::persist::AgentKind,
+) -> &'static [(&'static str, &'static str)] {
+    use crate::persist::AgentKind;
+    match kind {
+        AgentKind::Codex => &[
+            ("", "Auto"),
+            ("low", "Low"),
+            ("medium", "Med"),
+            ("high", "High"),
+        ],
+        _ => &[
+            ("", "Auto"),
+            ("low", "Low"),
+            ("medium", "Med"),
+            ("high", "High"),
+            ("xhigh", "XHigh"),
+            ("max", "Max"),
+        ],
     }
 }
 
@@ -308,23 +331,7 @@ pub(crate) fn launch_fields(
         out.push(field("Model", &refs, &launch.model, |o, v| o.model = v));
     }
     if caps.supports_effort {
-        let opts: &[(&str, &str)] = if kind == AgentKind::Codex {
-            &[
-                ("", "Auto"),
-                ("low", "Low"),
-                ("medium", "Med"),
-                ("high", "High"),
-            ]
-        } else {
-            &[
-                ("", "Auto"),
-                ("low", "Low"),
-                ("medium", "Med"),
-                ("high", "High"),
-                ("xhigh", "XHigh"),
-                ("max", "Max"),
-            ]
-        };
+        let opts = effort_chips(kind);
         out.push(field("Effort", opts, &launch.effort, |o, v| o.effort = v));
     }
     if let Some(perms) = caps.permissions {

@@ -6,28 +6,25 @@ use super::*;
 impl App {
     pub(in crate::app) fn handle_feed_control(&mut self, msg: TermMsg) -> Task<Msg> {
         match msg {
+            TermMsg::FeedSetModel(session, model) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    t.model = Some(model.clone());
+                }
+                let Some((p, a)) = self.find(&session) else {
+                    return Task::none();
+                };
+                let kind = protoagent_core::agent::AgentKind::from_name(&a.agent);
+                feed_strategy::for_agent(kind).set_model(session, &p.path, a, model)
+            }
             TermMsg::FeedSetEffort(session, level) => {
                 if let Some(t) = self.ws.terms.get_mut(&session) {
                     t.effort = Some(level.clone());
                 }
-                let agy_ctx = self.find(&session).and_then(|(p, a)| {
-                    let kind = protoagent_core::agent::AgentKind::from_name(&a.agent);
-                    (kind == protoagent_core::agent::AgentKind::Agy)
-                        .then(|| (p.path.clone(), a.args.clone()))
-                });
-                if let Some((workdir, args)) = agy_ctx {
-                    let new_args = set_cli_flag(&args, "--effort", &level);
-                    let lvl = level;
-                    return agy_apply_args(session, workdir, new_args, move |s, r| {
-                        TermMsg::FeedEffortSet(s, lvl, r.map(|_| serde_json::Value::Null))
-                    });
-                }
-                let req = serde_json::json!({
-                    "subtype": "apply_flag_settings",
-                    "settings": { "effortLevel": level },
-                });
-                let lvl = level;
-                control(session, req, move |s, r| TermMsg::FeedEffortSet(s, lvl, r))
+                let Some((p, a)) = self.find(&session) else {
+                    return Task::none();
+                };
+                let kind = protoagent_core::agent::AgentKind::from_name(&a.agent);
+                feed_strategy::for_agent(kind).set_effort(session, &p.path, a, level)
             }
             TermMsg::FeedEffortSet(session, level, res) => {
                 if let Err(e) = res {
@@ -64,31 +61,12 @@ impl App {
                     Some(t) if !t.stopping => t.stopping = true,
                     _ => return Task::none(),
                 }
-                let use_control = self.find(&session).is_some_and(|(_, a)| {
-                    protoagent_core::agent::AgentKind::from_name(&a.agent)
-                        .caps()
-                        .control_requests
-                });
-                let d = Daemon::for_node(&session.node);
-                let id = session.id.clone();
-                perform(
-                    move || {
-                        d.with_conn(|c| {
-                            if use_control {
-                                c.interrupt(&id)
-                            } else {
-                                // Agy does not support `control_request` interrupt; send SIGINT.
-                                c.signal(&id, 2)
-                            }
-                        })
-                    },
-                    move |r| {
-                        Msg::Term(TermMsg::FeedStopped(
-                            session,
-                            r.map_err(|e| format!("{e:#}")),
-                        ))
-                    },
-                )
+                let kind = self
+                    .find(&session)
+                    .map_or(protoagent_core::agent::AgentKind::Generic, |(_, a)| {
+                        protoagent_core::agent::AgentKind::from_name(&a.agent)
+                    });
+                feed_strategy::for_agent(kind).stop(session)
             }
             TermMsg::FeedStopped(session, r) => {
                 if let Some(t) = self.ws.terms.get_mut(&session) {
@@ -148,11 +126,16 @@ impl App {
                 Task::none()
             }
             TermMsg::FeedModels(session) => {
-                if !self
-                    .ws
-                    .terms
-                    .get(&session)
-                    .is_some_and(|t| t.models.is_empty())
+                let supports_live = self.find(&session).is_some_and(|(_, a)| {
+                    let kind = protoagent_core::agent::AgentKind::from_name(&a.agent);
+                    feed_strategy::for_agent(kind).supports_live_catalog()
+                });
+                if !supports_live
+                    || !self
+                        .ws
+                        .terms
+                        .get(&session)
+                        .is_some_and(|t| t.models.is_empty())
                 {
                     return Task::none();
                 }
@@ -180,27 +163,6 @@ impl App {
                 Task::none()
             }
             TermMsg::FeedControl(session, request) => {
-                let agy_ctx = self.find(&session).and_then(|(p, a)| {
-                    let kind = protoagent_core::agent::AgentKind::from_name(&a.agent);
-                    (kind == protoagent_core::agent::AgentKind::Agy)
-                        .then(|| (p.path.clone(), a.args.clone()))
-                });
-                if let Some((workdir, args)) = agy_ctx {
-                    if request["subtype"].as_str() == Some("set_model") {
-                        let model = request["model"].as_str().unwrap_or_default().to_string();
-                        if let Some(t) = self.ws.terms.get_mut(&session) {
-                            t.model = Some(model.clone());
-                        }
-                        let new_args = set_cli_flag(&args, "--model", &model);
-                        return agy_apply_args(session, workdir, new_args, move |s, r| {
-                            TermMsg::FeedControlled(
-                                s,
-                                r.map(|_| serde_json::json!({ "model": model })),
-                            )
-                        });
-                    }
-                    return Task::none();
-                }
                 control(session, request, TermMsg::FeedControlled)
             }
             TermMsg::FeedControlled(session, r) => {
@@ -261,28 +223,37 @@ impl App {
     }
 }
 
-/// Replaces `flag <old>` in `args` with `flag <value>`, or appends it if absent.
-fn set_cli_flag(args: &[String], flag: &str, value: &str) -> Vec<String> {
-    let mut out = Vec::with_capacity(args.len() + 2);
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == flag {
-            i += if i + 1 < args.len() { 2 } else { 1 };
-            continue;
-        }
-        out.push(args[i].clone());
-        i += 1;
-    }
-    if !value.is_empty() {
-        out.push(flag.to_string());
-        out.push(value.to_string());
-    }
-    out
+/// Interrupts a session either via `control_request` (`use_control = true`) or SIGINT.
+pub(super) fn stop_session(session: SessionKey, use_control: bool) -> Task<Msg> {
+    let d = Daemon::for_node(&session.node);
+    let id = session.id.clone();
+    perform(
+        move || {
+            d.with_conn(|c| {
+                if use_control {
+                    c.interrupt(&id)
+                } else {
+                    c.signal(&id, 2)
+                }
+            })
+        },
+        move |r| {
+            Msg::Term(TermMsg::FeedStopped(
+                session,
+                r.map_err(|e| format!("{e:#}")),
+            ))
+        },
+    )
 }
 
-/// Updates an `agy` assignment's CLI `args` on its daemon and restarts the session so it resumes
-/// the same conversation with the new `--model` / `--effort`.
-fn agy_apply_args<F>(session: SessionKey, workdir: String, args: Vec<String>, wrap: F) -> Task<Msg>
+/// Updates a non-`control_requests` assignment's CLI `args` on its daemon and restarts the
+/// session so it resumes the same conversation with the new model / effort.
+pub(super) fn apply_args_and_restart<F>(
+    session: SessionKey,
+    workdir: String,
+    args: Vec<String>,
+    wrap: F,
+) -> Task<Msg>
 where
     F: FnOnce(SessionKey, Result<(), String>) -> TermMsg + Send + 'static,
 {

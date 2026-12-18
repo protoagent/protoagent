@@ -101,7 +101,16 @@ impl App {
                     self.screen = Screen::Project(key);
                     self.selected = None;
                 }
-                Task::none()
+                let pending: Vec<SessionKey> = self
+                    .ws
+                    .terms
+                    .iter()
+                    .filter(|(_, t)| !t.init_requested)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                let tasks: Vec<Task<Msg>> =
+                    pending.iter().map(|s| self.maybe_init_feed(s)).collect();
+                Task::batch(tasks)
             }
             NavMsg::ProjectError(e) => {
                 self.push_event(&e, None);

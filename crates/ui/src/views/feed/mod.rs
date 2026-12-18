@@ -81,11 +81,14 @@ pub(super) fn read_width() -> f32 {
     LOOK.with(|l| l.get().1)
 }
 
+pub(crate) use composer::ComposerDefaults;
+
 /// A headless session's pane body.
 pub(crate) fn feed_pane<'a>(
     pane: &'a TermScreen,
     busy: bool,
     caps: &protoagent_core::agent::AgentCaps,
+    defaults: &ComposerDefaults,
     font: f32,
     width: f32,
 ) -> El<'a> {
@@ -216,6 +219,7 @@ pub(crate) fn feed_pane<'a>(
         suggestion.as_deref(),
         busy,
         caps.control_requests,
+        defaults,
     );
 
     container(column![list, comp])

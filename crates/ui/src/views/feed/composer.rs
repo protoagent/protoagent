@@ -274,7 +274,18 @@ pub(crate) fn apply_completion(pane: &mut TermScreen, replacement: &str) {
     pane.complete_dismissed = None;
 }
 
+/// Assignment-derived model catalog and CLI defaults for agents that do not report them
+/// over `control_request` (e.g. `agy`). Derived directly from `App` at view time so there
+/// is no imperative init race with `Conn::Connected` or `NavMsg::ProjectLoaded`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ComposerDefaults {
+    pub models: Vec<ModelOpt>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
 /// Render the floating completion / MCP popup + VS Code-style multiline composer dock.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn composer<'a>(
     pane: &'a TermScreen,
     (model, mode, used, window): (String, String, u64, u64),
@@ -283,6 +294,7 @@ pub(crate) fn composer<'a>(
     suggestion: Option<&str>,
     busy: bool,
     controls: bool,
+    defaults: &ComposerDefaults,
 ) -> El<'a> {
     let key = &pane.session;
     let query = active_query(&pane.draft_editor)
@@ -417,8 +429,18 @@ pub(crate) fn composer<'a>(
                 selection: PICKED,
             });
 
-    let current_model = pane.model.clone().unwrap_or(model);
-    let selected_model = (pane.models.iter())
+    let catalog: &[ModelOpt] = if !pane.models.is_empty() {
+        &pane.models
+    } else {
+        &defaults.models
+    };
+    let current_model = pane
+        .model
+        .clone()
+        .or_else(|| defaults.model.clone())
+        .unwrap_or(model);
+    let current_effort = pane.effort.clone().or_else(|| defaults.effort.clone());
+    let selected_model = (catalog.iter())
         .find(|m| m.resolved == current_model || m.value == current_model)
         .cloned()
         .or_else(|| {
@@ -431,10 +453,10 @@ pub(crate) fn composer<'a>(
         });
     let mut effort_opts: Vec<String> = selected_model
         .as_ref()
-        .or_else(|| pane.models.first())
+        .or_else(|| catalog.first())
         .map(|m| m.effort_levels.clone())
         .unwrap_or_default();
-    if let Some(cur_e) = pane.effort.as_ref() {
+    if let Some(cur_e) = current_effort.as_ref() {
         if !cur_e.is_empty() && !effort_opts.iter().any(|e| e == cur_e) {
             effort_opts.push(cur_e.clone());
         }
@@ -443,7 +465,7 @@ pub(crate) fn composer<'a>(
         let key = key.clone();
         row![
             icon(ICON_SPARK, 11.0, FG_3),
-            pick_list(effort_opts, pane.effort.clone(), move |lvl: String| {
+            pick_list(effort_opts, current_effort, move |lvl: String| {
                 Msg::Term(TermMsg::FeedSetEffort(key.clone(), lvl))
             })
             .placeholder("effort")
@@ -458,24 +480,23 @@ pub(crate) fn composer<'a>(
     });
     let set_model = {
         let key = key.clone();
-        move |m: ModelOpt| {
-            let r = json!({"subtype": "set_model", "model": m.value});
-            Msg::Term(TermMsg::FeedControl(key.clone(), r))
-        }
+        move |m: ModelOpt| Msg::Term(TermMsg::FeedSetModel(key.clone(), m.value))
     };
-    let model_opts = if pane.models.is_empty() {
+    let model_opts = if catalog.is_empty() {
         selected_model.iter().cloned().collect()
     } else {
-        pane.models.clone()
+        catalog.to_vec()
     };
     let has_models = !model_opts.is_empty();
-    let model_picker = pick_list(model_opts, selected_model, set_model)
+    let mut model_picker = pick_list(model_opts, selected_model, set_model)
         .placeholder("model")
-        .on_open(Msg::Term(TermMsg::FeedModels(key.clone())))
         .width(Length::Shrink)
         .text_size(fs(T_CAP))
         .padding([3.0, SP2])
         .style(|_, s| subtle_picker_style(s));
+    if controls {
+        model_picker = model_picker.on_open(Msg::Term(TermMsg::FeedModels(key.clone())));
+    }
 
     let cur_mode = pane.mode.clone().unwrap_or(mode);
     let set_mode = {
