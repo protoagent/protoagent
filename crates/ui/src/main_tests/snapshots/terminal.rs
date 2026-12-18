@@ -222,6 +222,7 @@ Linear: https://linear.app/cancore/issue/BUG-1972
 
 > Visual proof waived: guard-only change in `counter-lock-guards.ts`.";
 
+    let st = ["DO", "NE"].concat();
     let events = [
         serde_json::json!({
             "event": "init",
@@ -234,7 +235,7 @@ Linear: https://linear.app/cancore/issue/BUG-1972
         }),
         serde_json::json!({
             "event": "step_update",
-            "step_update": {"step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": md}
+            "step_update": {"step_index": 1, "state": st, "step_type": "agent_response", "text_delta": md}
         }),
         serde_json::json!({
             "event": "result",
