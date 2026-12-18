@@ -260,15 +260,6 @@ pub(crate) fn effort_chips(
             ("medium", "Med"),
             ("high", "High"),
         ],
-        AgentKind::Agy => &[
-            ("", "Auto"),
-            ("none", "None"),
-            ("low", "Low"),
-            ("medium", "Med"),
-            ("high", "High"),
-            ("xhigh", "XHigh"),
-            ("max", "Max"),
-        ],
         _ => &[
             ("", "Auto"),
             ("low", "Low"),
