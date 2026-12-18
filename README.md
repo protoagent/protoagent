@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="packaging/brand/github/readme-icon-128.png" width="64" height="64" alt="protoagent icon">
+</p>
+
 # protoagent
 
 A native desktop app for managing sessions of CLI coding agents: **Claude Code** (`claude`),
