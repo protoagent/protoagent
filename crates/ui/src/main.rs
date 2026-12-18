@@ -832,6 +832,20 @@ fn home() -> &'static std::path::Path {
     HOME.get_or_init(protoagent_core::paths::home)
 }
 
+/// On VMs (e.g. VirtualBox) wgpu can open a GL/GLES device that lacks
+/// `SHADER_FLOAT16_IN_FLOAT32` and panic inside `create_shader_module` instead
+/// of letting iced fall back to `tiny-skia`. Detect that panic payload so we
+/// can re-exec with `ICED_BACKEND=tiny-skia`.
+fn is_wgpu_shader_panic(payload: &(dyn std::any::Any + Send)) -> bool {
+    let msg = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    msg.contains("SHADER_FLOAT16_IN_FLOAT32")
+        || (msg.contains("wgpu error:") && msg.contains("create_shader_module"))
+}
+
 fn main() -> iced::Result {
     termw::prof::since_start();
     // before any thread and before the daemon starts: it inherits this environment
@@ -847,20 +861,41 @@ fn main() -> iced::Result {
         eprintln!("PANIC: {info}");
     }));
     protoagent_core::paths::ensure_home(home()).ok();
-    // a daemon: several OS windows (`app::windows`); `boot` opens the main one
-    iced::daemon(App::boot, App::update, App::view_window)
-        .title(App::window_title)
-        .theme(|_: &App, _| iced::Theme::Dark)
-        .font(theme::FONT_REGULAR)
-        .font(theme::FONT_MONO_BOLD)
-        .font(theme::FONT_ITALIC)
-        .font(theme::FONTS_SANS[0])
-        .font(theme::FONTS_SANS[1])
-        .default_font(theme::SANS)
-        // UI scale: a setting (Settings → Interface size)
-        .scale_factor(|app: &App, _| app.prefs.scale as f32)
-        .subscription(App::subscription)
-        .run()
+    let run = || {
+        // a daemon: several OS windows (`app::windows`); `boot` opens the main one
+        iced::daemon(App::boot, App::update, App::view_window)
+            .title(App::window_title)
+            .theme(|_: &App, _| iced::Theme::Dark)
+            .font(theme::FONT_REGULAR)
+            .font(theme::FONT_MONO_BOLD)
+            .font(theme::FONT_ITALIC)
+            .font(theme::FONTS_SANS[0])
+            .font(theme::FONTS_SANS[1])
+            .default_font(theme::SANS)
+            // UI scale: a setting (Settings → Interface size)
+            .scale_factor(|app: &App, _| app.prefs.scale as f32)
+            .subscription(App::subscription)
+            .run()
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(res) => res,
+        Err(payload) => {
+            #[cfg(unix)]
+            if std::env::var_os("ICED_BACKEND").is_none() && is_wgpu_shader_panic(&*payload) {
+                if let Ok(exe) = std::env::current_exe() {
+                    use std::os::unix::process::CommandExt;
+                    eprintln!(
+                        "wgpu shader validation failed; restarting with ICED_BACKEND=tiny-skia"
+                    );
+                    let _ = std::process::Command::new(exe)
+                        .args(std::env::args_os().skip(1))
+                        .env("ICED_BACKEND", "tiny-skia")
+                        .exec();
+                }
+            }
+            std::panic::resume_unwind(payload);
+        }
+    }
 }
 
 #[cfg(test)]
