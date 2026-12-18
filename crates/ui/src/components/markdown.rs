@@ -7,8 +7,8 @@
 
 use crate::components::{edge, hline, icon_btn_s, surface, t, Kind, ICON_COPY};
 use crate::theme::{
-    self, CANVAS, FG, FG_2, FG_3, HOVER, LINE, LINE_2, MD_LINK, MONO, MONO_SEMI, NEG, POS, RAISED,
-    R_M, R_S, SANS, SANS_SEMI, SP1, SP2, SP3, SP4, T_BODY, T_CAP, T_HEAD, T_META, T_PAGE, T_TITLE,
+    self, CANVAS, FG, FG_2, FG_3, HOVER, LINE, LINE_2, MD_LINK, MONO, NEG, POS, RAISED, R_M, R_S,
+    SANS, SANS_SEMI, SP1, SP2, SP3, SP4, T_BODY, T_CAP, T_HEAD, T_META, T_PAGE, T_TITLE,
 };
 use iced::widget::text::{Span, Wrapping};
 use iced::widget::{button, container, rich_text, row, rule, scrollable, space, Column, Row};
@@ -23,9 +23,12 @@ use syntect::highlighting::{Theme, ThemeSet};
 use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
 
+pub mod autolink;
 mod highlight;
 mod parse;
 mod render;
+pub mod style;
+pub use autolink::{split_autolinks, AutolinkIter, AutolinkSegment};
 pub use highlight::*;
 use parse::*;
 pub use render::*;

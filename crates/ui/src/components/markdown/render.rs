@@ -1,9 +1,8 @@
 //! `MdDoc` to iced elements: blocks, inline runs, tables, code with a copy button, images
 //! and task checkboxes.
 
+use super::style;
 use super::*;
-use crate::components::oi;
-use crate::theme::{OVERLAY, SP_S};
 
 /// Resolved local image asset for a Markdown `![alt](url)` node.
 #[derive(Debug, Clone)]
@@ -76,7 +75,7 @@ where
         compact: true,
         _marker: std::marker::PhantomData,
     };
-    render_blocks(&doc.blocks, &ctx, SP3)
+    render_blocks(&doc.blocks, &ctx, style::BLOCK_SPACING)
 }
 
 pub(super) struct RenderCtx<'c, M, FLink, FImg, FCopy, FTask> {
@@ -120,34 +119,23 @@ where
     let spans: Vec<Span<'static, String>> = inlines
         .iter()
         .map(|r| {
-            let font: Font = if r.code {
-                if r.strong || heading {
-                    MONO_SEMI
+            let mut sp = if r.code {
+                style::inline_code_span(r.text.clone(), size, r.strong || heading)
+            } else {
+                let font: Font = if r.strong || heading {
+                    SANS_SEMI
+                } else if r.emphasis {
+                    theme::ITALIC
                 } else {
-                    MONO
-                }
-            } else if r.strong || heading {
-                SANS_SEMI
-            } else if r.emphasis {
-                theme::ITALIC
-            } else {
-                SANS
+                    SANS
+                };
+                let color = if r.link.is_some() {
+                    MD_LINK
+                } else {
+                    base_color
+                };
+                Span::new(r.text.clone()).font(font).color(color)
             };
-            let color = if r.link.is_some() {
-                MD_LINK
-            } else if r.code {
-                FG
-            } else {
-                base_color
-            };
-            let mut sp = Span::new(r.text.clone()).font(font).color(color);
-            if r.code {
-                sp = sp
-                    .size((size * 0.85).max(10.0))
-                    .background(OVERLAY)
-                    .padding(Padding::from([0.0, 5.0]))
-                    .border(iced::border::rounded(R_S).width(1.0).color(LINE_2));
-            }
             if r.strike {
                 sp = sp.strikethrough(true);
             }
@@ -160,7 +148,7 @@ where
 
     rich_text(spans)
         .size(size)
-        .line_height(iced::widget::text::LineHeight::Relative(1.5))
+        .line_height(iced::widget::text::LineHeight::Relative(style::LINE_HEIGHT))
         .color(base_color)
         .wrapping(Wrapping::Word)
         .on_link_click(on_link)
@@ -197,29 +185,7 @@ where
             };
             let color = if *level <= 4 { FG } else { FG_2 };
             let text_el = render_inlines(inlines, size, color, true, ctx.on_link);
-            if *level <= 2 {
-                container(
-                    Column::new()
-                        .spacing(SP_S)
-                        .push(text_el)
-                        .push(hline())
-                        .width(Length::Fill),
-                )
-                .padding(Padding {
-                    top: SP3,
-                    ..Padding::ZERO
-                })
-                .width(Length::Fill)
-                .into()
-            } else {
-                container(text_el)
-                    .padding(Padding {
-                        top: SP2,
-                        ..Padding::ZERO
-                    })
-                    .width(Length::Fill)
-                    .into()
-            }
+            style::heading_block(*level, text_el)
         }
         MdBlock::Paragraph(inlines) => render_inlines(inlines, T_BODY, FG, false, ctx.on_link),
         MdBlock::CodeBlock { lang, raw, lines } => {
@@ -290,11 +256,12 @@ where
             }
         }
         MdBlock::List { start, items } => {
-            Column::with_children(items.iter().enumerate().map(|(idx, item)| {
+            let has_tasks = items.iter().any(|i| i.task.is_some());
+            let rows = items.iter().enumerate().map(|(idx, item)| {
                 let marker: Element<'a, M> = match (item.task, &item.task_range, ctx.on_toggle_task)
                 {
                     (Some(done), Some(range), Some(on_toggle)) => {
-                        let box_el = task_checkbox(done);
+                        let box_el = style::task_checkbox(done);
                         button(box_el)
                             .padding([2.0, 2.0])
                             .style(|_, st| button::Style {
@@ -315,42 +282,17 @@ where
                             .on_press(on_toggle(range.clone()))
                             .into()
                     }
-                    (Some(done), _, _) => container(task_checkbox(done))
-                        .padding(Padding {
-                            top: 3.0,
-                            ..Padding::ZERO
-                        })
-                        .width(Length::Fixed(18.0))
-                        .into(),
-                    (None, _, _) => {
-                        let (s, w) = match start {
-                            Some(n) => (format!("{}.", n + idx as u64), 22.0),
-                            None => ("•".to_string(), 14.0),
-                        };
-                        container(
-                            t(s, T_BODY, FG_2)
-                                .line_height(iced::widget::text::LineHeight::Relative(1.5)),
-                        )
-                        .width(Length::Fixed(w))
-                        .into()
-                    }
+                    (task, _, _) => style::list_marker(task, *start, idx, T_BODY),
                 };
-                row![marker, render_blocks(&item.blocks, ctx, SP1)]
-                    .spacing(SP2)
-                    .width(Length::Fill)
-                    .into()
-            }))
-            .spacing(SP_S)
-            .padding(Padding {
-                left: if items.iter().any(|i| i.task.is_some()) {
-                    0.0
-                } else {
-                    SP2
-                },
-                ..Padding::ZERO
-            })
-            .width(Length::Fill)
-            .into()
+                row![
+                    marker,
+                    render_blocks(&item.blocks, ctx, style::LIST_SUBBLOCK_SPACING)
+                ]
+                .spacing(SP2)
+                .width(Length::Fill)
+                .into()
+            });
+            style::list_container(rows, has_tasks)
         }
         MdBlock::BlockQuote(inner) => container(
             row![rule::vertical(2), render_blocks(inner, ctx, SP2)]
@@ -398,24 +340,6 @@ where
                     .into()
             }
         }
-    }
-}
-
-fn task_checkbox<'a, M: 'a>(done: bool) -> Element<'a, M> {
-    if done {
-        container(oi("check", CANVAS, 10.0))
-            .width(Length::Fixed(14.0))
-            .height(Length::Fixed(14.0))
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .style(|_| surface(POS, POS, R_S))
-            .into()
-    } else {
-        container(space())
-            .width(Length::Fixed(14.0))
-            .height(Length::Fixed(14.0))
-            .style(|_| surface(Color::TRANSPARENT, LINE_2, R_S))
-            .into()
     }
 }
 
