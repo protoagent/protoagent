@@ -375,11 +375,85 @@ pub(super) fn probe(profile: &Profile, workdir: &str, before: &Marker) -> Result
     Ok(best.map(|(id, _)| id))
 }
 
+type SessionIndexCache = HashMap<PathBuf, (i64, u64, HashMap<String, String>, Instant)>;
+
+/// Reads `<codex_home>/session_index.jsonl` (sibling of `sessions/`) and returns
+/// `thread_id -> thread_name` (last non-empty entry wins). Cached by `(mtime_ns, size)`.
+fn session_index_names(sessions_dir: &Path) -> HashMap<String, String> {
+    let Some(index_path) = sessions_dir.parent().map(|p| p.join("session_index.jsonl")) else {
+        return HashMap::new();
+    };
+    let Ok(md) = std::fs::metadata(&index_path) else {
+        return HashMap::new();
+    };
+    let Ok(mt) = md.modified() else {
+        return HashMap::new();
+    };
+    let Ok(dur) = mt.duration_since(UNIX_EPOCH) else {
+        return HashMap::new();
+    };
+    let mtime_ns = dur.as_nanos() as i64;
+    let size = md.len();
+
+    static CACHE: Mutex<Option<SessionIndexCache>> = Mutex::new(None);
+    if let Some((m, s, names, used)) = CACHE
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .get_mut(&index_path)
+    {
+        if *m == mtime_ns && *s == size {
+            *used = Instant::now();
+            return names.clone();
+        }
+    }
+
+    let names = read_session_index(&index_path);
+    let mut cache = CACHE.lock().unwrap();
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if !cache.contains_key(&index_path) {
+        cache.retain(|_, e| e.3.elapsed() < META_IDLE);
+    }
+    cache.insert(index_path, (mtime_ns, size, names.clone(), Instant::now()));
+    names
+}
+
+fn read_session_index(path: &Path) -> HashMap<String, String> {
+    let Ok(f) = std::fs::File::open(path) else {
+        return HashMap::new();
+    };
+    let mut reader = BufReader::new(f);
+    let mut line = String::new();
+    let mut out = HashMap::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let Some(id) = v["id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if let Some(name) = v["thread_name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.insert(id.to_string(), name.to_string());
+        }
+    }
+    out
+}
+
 pub(super) fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSession> {
     let now = crate::time::unix_now() as i64;
     let dir = dir_for(profile);
     let norm = workdir.trim_end_matches('/');
     let canon = std::fs::canonicalize(workdir).ok();
+    let index_names = session_index_names(&dir);
     rollout_files(&dir)
         .into_iter()
         .filter_map(|(path, mtime_ns, size)| {
@@ -388,7 +462,7 @@ pub(super) fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSessio
                 return None;
             }
             let id = meta.id?;
-            let title = meta.title?;
+            let title = index_names.get(&id).cloned().or(meta.title)?;
             let updated = mtime_ns / 1_000_000_000;
             Some(AgentSession {
                 id,
@@ -422,7 +496,20 @@ pub(super) fn session_titles(
         return Vec::new();
     }
     let dir = dir_for(profile);
+    let index_names = session_index_names(&dir);
     let mut out = Vec::with_capacity(wanted.len());
+    // Fast path: resolve any explicitly renamed sessions straight from session_index.jsonl.
+    wanted.retain(|id| {
+        if let Some(name) = index_names.get(*id) {
+            out.push(((*id).to_string(), name.clone()));
+            false
+        } else {
+            true
+        }
+    });
+    if wanted.is_empty() {
+        return out;
+    }
     for (path, mtime_ns, size) in rollout_files(&dir) {
         let meta = rollout_meta(&path, mtime_ns, size);
         if let (Some(id), Some(title)) = (meta.id, meta.title) {
@@ -641,5 +728,50 @@ mod tests {
         assert_eq!(listed[0].turns, 1);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prefers_explicit_rename_from_session_index() {
+        let codex_home = temp_dir("rename");
+        let sessions_dir = codex_home.join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let profile = codex_profile(&sessions_dir);
+
+        write_rollout(
+            &sessions_dir,
+            "2026/12/18/rollout-2026-12-18T10-00-00-renamed-1.jsonl",
+            &[
+                json!({"type": "session_meta", "payload": {"id": "renamed-1", "cwd": "/proj/a", "source": "cli"}}),
+                json!({"type": "event_msg", "payload": {"type": "user_message", "message": "Original opening prompt"}}),
+            ],
+        );
+        let index = codex_home.join("session_index.jsonl");
+        let index_lines = [
+            json!({"id": "renamed-1", "thread_name": "First name"}),
+            json!({"id": "renamed-1", "thread_name": "Explicitly renamed fixture"}),
+        ];
+        std::fs::write(
+            &index,
+            index_lines
+                .iter()
+                .map(|v| format!("{v}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        let listed = list_sessions(&profile, "/proj/a");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].title, "Explicitly renamed fixture");
+
+        let titles = session_titles(&profile, &[("/proj/a", "renamed-1")]);
+        assert_eq!(
+            titles,
+            vec![(
+                "renamed-1".to_string(),
+                "Explicitly renamed fixture".to_string()
+            )]
+        );
+
+        let _ = std::fs::remove_dir_all(&codex_home);
     }
 }
