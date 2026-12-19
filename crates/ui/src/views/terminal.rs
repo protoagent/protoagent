@@ -555,7 +555,29 @@ pub(crate) fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
             let right = match glyph {
                 // the node's glyph sits in a control-sized cell, in line with the buttons
                 Some(g) if !exited => {
-                    let cell = container(g).center(theme::H_CTL_S);
+                    let btn: El = iced::widget::button(container(g).center(theme::H_CTL_S))
+                        .padding(0)
+                        .style(|_, s| {
+                            let hot = matches!(
+                                s,
+                                iced::widget::button::Status::Hovered
+                                    | iced::widget::button::Status::Pressed
+                            );
+                            iced::widget::button::Style {
+                                background: hot.then_some(iced::Background::Color(theme::HOVER)),
+                                text_color: if hot { FG } else { theme::FG_2 },
+                                border: edge(iced::Color::TRANSPARENT, theme::R_M),
+                                ..Default::default()
+                            }
+                        })
+                        .on_press(Msg::Fleet(crate::FleetMsg::Open(key.node.clone())))
+                        .into();
+                    let cell = super::fleet::node_tooltip(
+                        app,
+                        &key.node,
+                        btn,
+                        iced::widget::tooltip::Position::Bottom,
+                    );
                     let w = super::fleet::where_text(app, &key.node).unwrap_or("");
                     Some(Err(row![t(w, T_META, FG_3), cell]
                         .spacing(SP1)

@@ -46,6 +46,54 @@ struct Pr<'a> {
     class: Class,
 }
 
+fn node_badge<'a>(app: &'a App, node: &crate::NodeId) -> Option<El<'a>> {
+    if node.is_local() {
+        return None;
+    }
+    let glyph = crate::views::fleet::node_glyph(app, node, ICON_BTN_S, FG_2)
+        .unwrap_or_else(|| t("⌂", ICON_BTN_S, FG_2).into());
+    let btn: El = iced::widget::button(container(glyph).center(ICON_M))
+        .padding(0)
+        .style(|_, s| {
+            let hot = matches!(
+                s,
+                iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
+            );
+            iced::widget::button::Style {
+                background: Some(iced::Background::Color(if hot { OVERLAY } else { BTN_BG })),
+                text_color: FG_2,
+                border: edge(
+                    if hot {
+                        LINE_2
+                    } else {
+                        iced::Color::TRANSPARENT
+                    },
+                    R_S,
+                ),
+                ..Default::default()
+            }
+        })
+        .on_press(Msg::Fleet(crate::FleetMsg::Open(node.clone())))
+        .into();
+    Some(super::fleet::node_tooltip(
+        app,
+        node,
+        btn,
+        iced::widget::tooltip::Position::Left,
+    ))
+}
+
+fn head_right_widget<'a>(app: &'a App, node: &crate::NodeId, agent: &str) -> El<'a> {
+    let agent_emblem = ag(agent);
+    match node_badge(app, node) {
+        Some(nb) => column![agent_emblem, nb]
+            .spacing(SP1)
+            .align_x(Alignment::Center)
+            .into(),
+        None => agent_emblem,
+    }
+}
+
 fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
     let info = p.info_of(&a.id);
     let state = p.dot_status(a);
@@ -67,26 +115,12 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         })
         .and_then(|x| adapt::pr_view(x.st));
     let v = adapt::session_view(a, info, state, Some(p), own_pr.as_ref());
-    let open_term = Msg::Session(SessionMsg::OpenTerminal {
-        project: p.key(),
-        session: p.key().session(&a.id),
-    });
-    let head = container(session_row(
-        &v,
-        Var::Header,
-        RowCtx {
-            on: false,
-            num: None,
-            show_num: false,
-            end: None,
-            right: Some(ag(&a.agent)),
-            project: &p.info.name,
-            press: Msg::Noop,
-            action: Msg::Noop,
-            terminal: open_term.clone(),
-        },
-    ))
-    .padding([SP2, SP4]);
+    let open_term = || {
+        Msg::Session(SessionMsg::OpenTerminal {
+            project: p.key(),
+            session: p.key().session(&a.id),
+        })
+    };
 
     let arts: Vec<&UiArtifact> = p.artifacts_of(&a.id).collect();
     // PR artifacts are counted through `prs`; the rest are plain rows
@@ -122,7 +156,7 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         hline()
     ];
     let pane: El = match app.insp.tab {
-        InspectorTab::Artifacts => artifacts(app, p, a, state, &v.why, &prs, &others, open_term),
+        InspectorTab::Artifacts => artifacts(app, p, a, state, &v.why, &prs, &others, open_term()),
         InspectorTab::Resources => {
             // a remote session: the round trip to its node
             let node = &p.key().node;
@@ -137,9 +171,25 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
     };
     // the summary takes the header's place: the row in the table and the rail already name the
     // session and its state
-    let top = match p.summaries.get(&a.id).filter(|_| app.prefs.summaries) {
-        Some(s) => summary(&s.text),
-        None => head.into(),
+    let top: El = match p.summaries.get(&a.id).filter(|_| app.prefs.summaries) {
+        Some(s) => summary(&s.text, node_badge(app, node)),
+        None => container(session_row(
+            &v,
+            Var::Header,
+            RowCtx {
+                on: false,
+                num: None,
+                show_num: false,
+                end: None,
+                right: Some(head_right_widget(app, node, &a.agent)),
+                project: &p.info.name,
+                press: Msg::Noop,
+                action: Msg::Noop,
+                terminal: open_term(),
+            },
+        ))
+        .padding([SP2, SP4])
+        .into(),
     };
     column![top, hline(), tabs, scroll(container(pane).padding(SP3))].into()
 }
@@ -148,16 +198,20 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
 const SUMMARY_LINES: f32 = 4.0;
 
 /// A session summary in the header's place, wrapped.
-fn summary<'a>(text: &str) -> El<'a> {
+fn summary<'a>(text: &str, corner: Option<El<'a>>) -> El<'a> {
     let body = t(text.to_string(), T_META, FG_2).wrapping(iced::widget::text::Wrapping::Word);
-    container(
-        container(body)
-            .width(Length::Fill)
-            .max_height((T_META * 1.38 * SUMMARY_LINES).ceil())
-            .clip(true),
-    )
-    .padding([SP3, SP4])
-    .into()
+    let clipped = container(body)
+        .width(Length::Fill)
+        .max_height((T_META * 1.38 * SUMMARY_LINES).ceil())
+        .clip(true);
+    let content: El = match corner {
+        Some(c) => row![clipped, c]
+            .spacing(SP2)
+            .align_y(Alignment::Start)
+            .into(),
+        None => clipped.into(),
+    };
+    container(content).padding([SP3, SP4]).into()
 }
 
 fn link_row<'a>(icon: &str, title: String, sub: Option<String>, url: &str) -> El<'a> {

@@ -19,7 +19,7 @@ fn on_gpu(app: &mut App) -> (ProjectKey, SessionKey) {
     (gp, s)
 }
 
-/// A session on node gpu: its tab shows the node's icon, Runs on its name, Resources its latency.
+/// A session on node gpu: its tab and inspector corner show the node's icon, Resources its latency.
 #[test]
 fn remote_session() {
     use protoagent_core::client::nodes::{Node, NodeState};
@@ -49,7 +49,7 @@ fn remote_session() {
     app.selected = Some((p.clone(), s));
     app.insp.tab = InspectorTab::Resources;
     check("remote-session", &app);
-    // Artifacts: "Runs on GPU box" leads, with the server icon, without the latency
+    // Artifacts: node icon sits in the inspector header corner instead of a "Runs on" card
     app.insp.tab = InspectorTab::Artifacts;
     check("remote-session-artifacts", &app);
     // the node's Name and icon dialog, filled from nodes.json
