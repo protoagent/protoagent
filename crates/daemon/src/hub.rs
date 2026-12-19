@@ -41,7 +41,12 @@ impl Sub {
     /// Queues `ev` (`bytes` of output); false drops the subscriber.
     fn offer(&self, ev: &HubEvent, bytes: usize) -> bool {
         // client too far behind — detach, it re-reads from the tail
-        if self.pending.fetch_add(bytes, Ordering::Relaxed) + bytes > LAG_LIMIT {
+        if self
+            .pending
+            .fetch_add(bytes, Ordering::Relaxed)
+            .saturating_add(bytes)
+            > LAG_LIMIT
+        {
             self.lagged.store(true, Ordering::Release);
             return false;
         }

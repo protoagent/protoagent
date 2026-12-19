@@ -474,7 +474,7 @@ fn attach_stream(
         };
         (tail, replay, total, session.hub.subscribe())
     };
-    let _unsub = HubUnsub::new(Arc::clone(&session), sub_id);
+    let mut unsub = HubUnsub::new(Arc::clone(&session), sub_id);
     if !send_tail(w, &tail, replay, after_off, total) || send_ended(w, &session) {
         // the client is gone, or a finished session has no live events: no thread to hold
         return;
@@ -492,7 +492,7 @@ fn attach_stream(
         let _ = write_json(w, &AttachEvent::Status { status, exit_code });
     }
 
-    session.hub.unsubscribe(sub_id);
+    unsub.unsubscribe_now();
     // the input thread is blocked in read_frame, and r/w close only after join — without shutdown
     // that would deadlock: the hub dropped a lagging client, and the client waits for data forever.
     // EOF → client reconnects with cursor and receives Gap + tail.
@@ -520,13 +520,18 @@ impl HubUnsub {
     fn disarm(&mut self) {
         self.active = false;
     }
+
+    fn unsubscribe_now(&mut self) {
+        if self.active {
+            self.active = false;
+            self.session.hub.unsubscribe(self.sub_id);
+        }
+    }
 }
 
 impl Drop for HubUnsub {
     fn drop(&mut self) {
-        if self.active {
-            self.session.hub.unsubscribe(self.sub_id);
-        }
+        self.unsubscribe_now();
     }
 }
 
