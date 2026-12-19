@@ -706,12 +706,9 @@ impl App {
         if self.ws.terms.is_empty() {
             return;
         }
-        let main_is_terminal = self.screen == Screen::Terminal;
+        let shown: Vec<&SessionKey> = self.shown_sessions().collect();
         for (key, t) in &self.ws.terms {
-            let on = self
-                .ws
-                .shown_with_main(main_is_terminal)
-                .any(|shown| shown == key);
+            let on = shown.contains(&key);
             let mut s = t.shared.lock().unwrap();
             if s.visible != on {
                 s.visible = on;
