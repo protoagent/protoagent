@@ -95,7 +95,7 @@ impl App {
                         let request_id = request_id.clone();
                         move || {
                             d.with_conn(|c| {
-                                c.answer_permission(&id, &request_id, response.to_value())
+                                c.session_permission(&id, &request_id, response.to_decision())
                             })
                         }
                     },

@@ -93,7 +93,7 @@ pub enum TermMsg {
     FeedModels(SessionKey),
     FeedModelsLoaded(SessionKey, Result<serde_json::Value, String>),
     /// a control request from the feed's header (`set_model`, `set_permission_mode`)
-    FeedControl(SessionKey, serde_json::Value),
+    FeedControl(SessionKey, protoagent_protocol::SessionControl),
     /// its reply: the model or mode the CLI took, or why not
     FeedControlled(SessionKey, Result<serde_json::Value, String>),
     /// a question's proposed text opened for editing (its text) or the edit dropped (None)

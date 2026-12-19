@@ -267,6 +267,20 @@ impl HeadlessProtocol for ClaudeHeadless {
     fn user_message_with_images(&self, text: &str, images: &[(String, String)]) -> String {
         AgentKind::Claude.headless_user_message_with_images(text, images)
     }
+
+    fn encode_permission(
+        &self,
+        decision: &protoagent_protocol::PermissionDecision,
+    ) -> Option<serde_json::Value> {
+        Some(decision.to_legacy_claude())
+    }
+
+    fn encode_control(
+        &self,
+        control: &protoagent_protocol::SessionControl,
+    ) -> Option<serde_json::Value> {
+        Some(control.to_legacy_claude())
+    }
 }
 
 struct ClaudeHooks;

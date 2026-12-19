@@ -105,7 +105,7 @@ impl FeedStrategy for ControlRequestStrategy {
         _assignment: &Assignment,
         model: String,
     ) -> Task<Msg> {
-        let req = serde_json::json!({ "subtype": "set_model", "model": model });
+        let req = protoagent_protocol::SessionControl::SetModel { model };
         control(session, req, TermMsg::FeedControlled)
     }
 
@@ -117,10 +117,9 @@ impl FeedStrategy for ControlRequestStrategy {
         _assignment: &Assignment,
         level: String,
     ) -> Task<Msg> {
-        let req = serde_json::json!({
-            "subtype": "apply_flag_settings",
-            "settings": { "effortLevel": level },
-        });
+        let req = protoagent_protocol::SessionControl::SetEffort {
+            effort: level.clone(),
+        };
         control(session, req, move |s, r| {
             TermMsg::FeedEffortSet(s, level, r)
         })

@@ -44,7 +44,9 @@ impl App {
                     if session.node.is_local() {
                         tasks.push(load_project_files(session.clone(), project_path));
                     } else {
-                        let req = serde_json::json!({"subtype": "file_suggestions", "query": ""});
+                        let req = protoagent_protocol::SessionControl::FileSuggestions {
+                            query: String::new(),
+                        };
                         let p = project_path.clone();
                         tasks.push(control(session.clone(), req, move |s, r| {
                             TermMsg::FeedRemoteFilesLoaded(s, p, r)
@@ -121,7 +123,9 @@ impl App {
                     if session.node.is_local() {
                         tasks.push(load_project_files(session.clone(), project_path));
                     } else {
-                        let req = serde_json::json!({"subtype": "file_suggestions", "query": ""});
+                        let req = protoagent_protocol::SessionControl::FileSuggestions {
+                            query: String::new(),
+                        };
                         let p = project_path.clone();
                         tasks.push(control(session.clone(), req, move |s, r| {
                             TermMsg::FeedRemoteFilesLoaded(s, p, r)

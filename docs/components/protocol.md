@@ -110,6 +110,22 @@ disk changed since it was opened), and `ERR_TOO_LARGE = "too_large"` (serialized
 `is_too_large()`. Unparseable request → response with `id: 0`. `list_files`, `find_files`, and
 `git_repo_status` also apply a 2 MiB estimated JSON byte budget so large listings stay below `MAX_FRAME`.
 
+### Semantic Session Control (`cap::SEMANTIC_CONTROL`)
+
+Headless permission replies and session control commands use agent-agnostic protocol enums in
+`crates/protocol/src/control.rs`:
+- `PermissionDecision` (`Allow { updated_input, remember }`, `Deny { message, interrupt }`) sent via
+  `Request::SessionPermission`.
+- `SessionControl` (`Interrupt`, `Initialize`, `SetModel`, `SetEffort`, `SetPermissionMode`,
+  `GetContextUsage`, `RewindFiles`, `FileSuggestions`, `SetMaxThinkingTokens`, `McpStatus`,
+  `StopTask`) sent via `Request::SessionControl`.
+
+The daemon translates both through the session's `HeadlessProtocol` backend (`core::backend`).
+Clients calling `Connection::session_permission` / `Connection::session_control` fall back to
+legacy `Request::AnswerPermission` / `Request::Control` when `HelloAck::caps` omits
+`cap::SEMANTIC_CONTROL` or on `is_unknown_request`. The legacy request variants remain supported
+on the daemon for older clients.
+
 Session move (fleet.md, "Session move") goes through the client: daemons do not talk to each other.
 The package lives in `<home>/moves/<token>/`: `repo.bundle` (worktree branch `--not --remotes=origin`;
 if absent — everything is already on origin, `head` suffices) and `convo/` (transcript and `<sid>/` directory from the

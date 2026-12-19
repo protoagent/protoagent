@@ -3,16 +3,16 @@
 
 use super::*;
 
-/// A control request to a headless session's agent; its reply comes back as `done`.
+/// A semantic control request to a headless session's agent; its reply comes back as `done`.
 pub(in crate::app) fn control(
     session: SessionKey,
-    request: serde_json::Value,
+    request: protoagent_protocol::SessionControl,
     done: impl FnOnce(SessionKey, Result<serde_json::Value, String>) -> TermMsg + Send + 'static,
 ) -> Task<Msg> {
     let d = Daemon::for_node(&session.node);
     let id = session.id.clone();
     perform(
-        move || d.with_conn(|c| c.control(&id, request)),
+        move || d.with_conn(|c| c.session_control(&id, request)),
         move |r| Msg::Term(done(session, r.map_err(|e| format!("{e:#}")))),
     )
 }

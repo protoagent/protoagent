@@ -63,6 +63,17 @@ fn sessions(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Reque
             wrap_ok(r)
         }
         Request::Input { name, data } => wrap_ok(manager.session_write(&name, &data)),
+        Request::SessionPermission {
+            name,
+            request_id,
+            decision,
+        } => wrap_ok(manager.session_permission(&name, &request_id, decision)),
+        Request::SessionControl { name, control } => {
+            match manager.session_control(&name, control) {
+                Ok(data) => json_ok(data),
+                Err(e) => error_response(&e),
+            }
+        }
         Request::AnswerPermission {
             name,
             request_id,

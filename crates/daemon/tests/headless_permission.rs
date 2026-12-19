@@ -61,19 +61,22 @@ fn a_question_waits_and_is_answered_once() {
         info(&mut conn).waiting_msg == "Allow Write?"
     });
 
-    let deny = serde_json::json!({"behavior": "deny", "message": "no"});
+    let deny = protoagent_protocol::PermissionDecision::Deny {
+        message: "no".into(),
+        interrupt: false,
+    };
     assert!(
         conn.answer_permission(&a.id, "r1", serde_json::json!({}))
             .is_err(),
         "no behavior"
     );
-    conn.answer_permission(&a.id, "r1", deny.clone()).unwrap();
+    conn.session_permission(&a.id, "r1", deny.clone()).unwrap();
     assert!(
         info(&mut conn).waiting_since.is_empty(),
         "the answer ends the wait"
     );
     let again = conn
-        .answer_permission(&a.id, "r1", deny)
+        .answer_permission(&a.id, "r1", deny.to_legacy_claude())
         .unwrap_err()
         .to_string();
     assert!(again.contains("no pending question"), "{again}");

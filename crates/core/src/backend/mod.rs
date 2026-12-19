@@ -145,6 +145,24 @@ pub trait HeadlessProtocol: Sync {
     fn apply_feed_line(&self, feed: &mut Feed, line: &str);
     fn parse_step_result(&self, line: &str) -> Option<StepResult>;
     fn user_message_with_images(&self, text: &str, images: &[(String, String)]) -> String;
+
+    /// Translates a semantic [`protoagent_protocol::PermissionDecision`] into this agent's
+    /// native stdin reply JSON, or `None` if this backend does not support permission replies.
+    fn encode_permission(
+        &self,
+        _decision: &protoagent_protocol::PermissionDecision,
+    ) -> Option<serde_json::Value> {
+        None
+    }
+
+    /// Translates a semantic [`protoagent_protocol::SessionControl`] into this agent's native
+    /// stdin control request JSON, or `None` if this backend does not support live controls.
+    fn encode_control(
+        &self,
+        _control: &protoagent_protocol::SessionControl,
+    ) -> Option<serde_json::Value> {
+        None
+    }
 }
 
 /// Profile command template hook placeholder expansion (e.g. `{hooks}`, `{codex_hooks}`).
