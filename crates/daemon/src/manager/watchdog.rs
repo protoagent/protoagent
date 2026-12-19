@@ -82,6 +82,7 @@ impl Manager {
                     let mut wt_jobs = Vec::new();
                     let mut sub_jobs = Vec::new();
                     let mut sub_agy_jobs = Vec::new();
+                    let mut codex_jobs = Vec::new();
                     let mut loop_jobs = Vec::new();
                     let mut art_jobs = Vec::new();
                     let mut any_running = false;
@@ -154,20 +155,31 @@ impl Manager {
                             }
                             // a readdir of a few files; every 2 s keeps "active" (10 s window) fresh
                             if tick % 2 == 0 && !info.agent_session_id.is_empty() {
-                                match kind {
-                                    protoagent_core::agent::AgentKind::Agy => {
-                                        let data_dir =
-                                            protoagent_core::detect::agy_data_dir_from_db(
-                                                &s.detect_db,
-                                            );
-                                        let t = data_dir
-                                            .join("brain")
-                                            .join(&info.agent_session_id)
-                                            .join(".system_generated/logs/transcript.jsonl");
+                                match transcript_spec_for(kind, &s.detect_dir, &s.detect_db, &info)
+                                {
+                                    WatchdogTranscriptSpec::Claude {
+                                        transcript: t,
+                                        subagents_dir,
+                                    } => {
+                                        sub_jobs.push((Arc::clone(s), subagents_dir));
+                                        art_jobs.push((
+                                            Arc::clone(s),
+                                            t.clone(),
+                                            protoagent_core::extract::TranscriptFormat::Claude,
+                                        ));
+                                        if tick % 10 == 0 {
+                                            loop_jobs.push((Arc::clone(s), t));
+                                        }
+                                    }
+                                    WatchdogTranscriptSpec::Agy {
+                                        transcript: t,
+                                        summaries_db,
+                                        session_id,
+                                    } => {
                                         sub_agy_jobs.push((
                                             Arc::clone(s),
-                                            data_dir.join("conversation_summaries.db"),
-                                            info.agent_session_id.clone(),
+                                            summaries_db,
+                                            session_id,
                                         ));
                                         art_jobs.push((
                                             Arc::clone(s),
@@ -178,19 +190,13 @@ impl Manager {
                                             loop_jobs.push((Arc::clone(s), t));
                                         }
                                     }
-                                    _ => {
-                                        let t = transcript(&s.detect_dir, &info);
-                                        let dir = protoagent_core::paths::claude_subagents_dir(&t);
-                                        sub_jobs.push((Arc::clone(s), dir));
-                                        art_jobs.push((
-                                            Arc::clone(s),
-                                            t.clone(),
-                                            protoagent_core::extract::TranscriptFormat::Claude,
-                                        ));
-                                        if tick % 10 == 0 {
-                                            loop_jobs.push((Arc::clone(s), t));
-                                        }
+                                    WatchdogTranscriptSpec::Codex {
+                                        detect_dir,
+                                        session_id,
+                                    } => {
+                                        codex_jobs.push((Arc::clone(s), detect_dir, session_id));
                                     }
+                                    WatchdogTranscriptSpec::None => {}
                                 }
                             }
                         }
@@ -219,6 +225,20 @@ impl Manager {
                         if dir.is_dir() {
                             let n = protoagent_core::stats::dir_size(&dir);
                             s.info.lock().unwrap().worktree_bytes = n;
+                        }
+                    }
+                    for (s, detect_dir, sid) in codex_jobs {
+                        if let Some(t) =
+                            protoagent_core::detect::codex_transcript_in(&detect_dir, &sid)
+                        {
+                            art_jobs.push((
+                                Arc::clone(&s),
+                                t.clone(),
+                                protoagent_core::extract::TranscriptFormat::Codex,
+                            ));
+                            if tick % 10 == 0 {
+                                loop_jobs.push((s, t));
+                            }
                         }
                     }
                     for (s, t) in loop_jobs {
@@ -285,6 +305,63 @@ impl Manager {
                 }
             })
             .ok();
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WatchdogTranscriptSpec {
+    Claude {
+        transcript: PathBuf,
+        subagents_dir: PathBuf,
+    },
+    Agy {
+        transcript: PathBuf,
+        summaries_db: PathBuf,
+        session_id: String,
+    },
+    Codex {
+        detect_dir: String,
+        session_id: String,
+    },
+    None,
+}
+
+fn transcript_spec_for(
+    kind: protoagent_core::agent::AgentKind,
+    detect_dir: &str,
+    detect_db: &str,
+    info: &protoagent_protocol::SessionInfo,
+) -> WatchdogTranscriptSpec {
+    if info.agent_session_id.is_empty() {
+        return WatchdogTranscriptSpec::None;
+    }
+    match kind {
+        protoagent_core::agent::AgentKind::Claude => {
+            let transcript = transcript(detect_dir, info);
+            let subagents_dir = protoagent_core::paths::claude_subagents_dir(&transcript);
+            WatchdogTranscriptSpec::Claude {
+                transcript,
+                subagents_dir,
+            }
+        }
+        protoagent_core::agent::AgentKind::Agy => {
+            let data_dir = protoagent_core::detect::agy_data_dir_from_db(detect_db);
+            let transcript = data_dir
+                .join("brain")
+                .join(&info.agent_session_id)
+                .join(".system_generated/logs/transcript.jsonl");
+            WatchdogTranscriptSpec::Agy {
+                transcript,
+                summaries_db: data_dir.join("conversation_summaries.db"),
+                session_id: info.agent_session_id.clone(),
+            }
+        }
+        protoagent_core::agent::AgentKind::Codex => WatchdogTranscriptSpec::Codex {
+            detect_dir: detect_dir.to_string(),
+            session_id: info.agent_session_id.clone(),
+        },
+        protoagent_core::agent::AgentKind::Opencode
+        | protoagent_core::agent::AgentKind::Generic => WatchdogTranscriptSpec::None,
     }
 }
 
@@ -447,5 +524,43 @@ mod tests {
         assert!(!should_notify_watch(true, false, Duration::from_secs(1)));
         assert!(should_notify_watch(true, false, METRICS_PUSH_INTERVAL));
         assert!(should_notify_watch(true, true, Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn transcript_spec_for_handles_every_agent_kind() {
+        use protoagent_core::agent::AgentKind;
+        let info = protoagent_protocol::SessionInfo {
+            workdir: "/w".into(),
+            agent_session_id: "sid-1".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            transcript_spec_for(AgentKind::Claude, "", "", &info),
+            WatchdogTranscriptSpec::Claude { .. }
+        ));
+        assert!(matches!(
+            transcript_spec_for(AgentKind::Agy, "", "/tmp/conversation_summaries.db", &info),
+            WatchdogTranscriptSpec::Agy { .. }
+        ));
+        assert_eq!(
+            transcript_spec_for(AgentKind::Codex, "/codex", "", &info),
+            WatchdogTranscriptSpec::Codex {
+                detect_dir: "/codex".into(),
+                session_id: "sid-1".into(),
+            }
+        );
+        assert_eq!(
+            transcript_spec_for(AgentKind::Opencode, "", "", &info),
+            WatchdogTranscriptSpec::None
+        );
+        assert_eq!(
+            transcript_spec_for(AgentKind::Generic, "", "", &info),
+            WatchdogTranscriptSpec::None
+        );
+        let empty = protoagent_protocol::SessionInfo::default();
+        assert_eq!(
+            transcript_spec_for(AgentKind::Codex, "/codex", "", &empty),
+            WatchdogTranscriptSpec::None
+        );
     }
 }

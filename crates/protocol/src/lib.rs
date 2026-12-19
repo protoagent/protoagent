@@ -1619,6 +1619,7 @@ pub fn is_foreign_session_var(name: &str) -> bool {
             | "CLAUDE_EFFORT"
             | "OPENCODE"
             | "OPENCODE_PID"
+            | "CODEX_THREAD_ID"
             | "TERM_PROGRAM"
             | "TERM_PROGRAM_VERSION"
             | "TERM_SESSION_ID"

@@ -600,6 +600,14 @@ fn live_branches(assignments: &[Assignment]) -> HashMap<String, String> {
 
 /// Path to an assignment's transcript file, if its agent family keeps one.
 fn transcript_path_for(a: &Assignment, profile: Option<&Profile>) -> Option<std::path::PathBuf> {
+    transcript_path_for_in(a, profile, "")
+}
+
+fn transcript_path_for_in(
+    a: &Assignment,
+    profile: Option<&Profile>,
+    codex_dir: &str,
+) -> Option<std::path::PathBuf> {
     if a.agent_session_id.is_empty() {
         return None;
     }
@@ -615,7 +623,10 @@ fn transcript_path_for(a: &Assignment, profile: Option<&Profile>) -> Option<std:
             a.cwd(),
             &a.agent_session_id,
         )),
-        _ => None,
+        crate::agent::AgentKind::Codex => {
+            crate::detect::codex_transcript_in(codex_dir, &a.agent_session_id)
+        }
+        crate::agent::AgentKind::Opencode | crate::agent::AgentKind::Generic => None,
     }
 }
 
@@ -1271,5 +1282,35 @@ mod tests {
         assert_eq!(project_config_flags(&root), (true, true));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn transcript_path_for_resolves_codex_without_profile() {
+        let dir = std::env::temp_dir().join(format!(
+            "pa_codex_fallback_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let day = dir.join("2026/12/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let rollout = day.join("rollout-2026-12-01-codex-fb-1.jsonl");
+        std::fs::write(
+            &rollout,
+            r#"{"type":"session_meta","payload":{"id":"codex-fb-1","cwd":"/repo"}}"#,
+        )
+        .unwrap();
+        let a = Assignment {
+            agent: "codex".into(),
+            agent_session_id: "codex-fb-1".into(),
+            ..Assignment::default()
+        };
+        assert_eq!(
+            transcript_path_for_in(&a, None, dir.to_str().unwrap()),
+            Some(rollout)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

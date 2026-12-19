@@ -8,6 +8,7 @@
 //! `grep` and `cat`, and the feed is about what changed, failed, waited or shipped.
 
 pub(crate) mod agy;
+pub(crate) mod codex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -276,8 +277,10 @@ fn models_of(v: &Value) -> Vec<ModelUsage> {
 /// Parses a transcript in the format of `kind` into an [`Activity`] feed.
 pub fn read_for(kind: crate::agent::AgentKind, data: &str) -> Activity {
     match kind {
+        crate::agent::AgentKind::Claude => read(data),
         crate::agent::AgentKind::Agy => agy::read(data),
-        _ => read(data),
+        crate::agent::AgentKind::Codex => codex::read(data),
+        crate::agent::AgentKind::Opencode | crate::agent::AgentKind::Generic => Activity::default(),
     }
 }
 
@@ -613,7 +616,7 @@ fn explore(steps: &mut Vec<Step>, file: Option<&str>) -> Option<usize> {
 }
 
 /// ponytail: a word list, not a shell parser; an unknown program counts as a command.
-fn read_only(cmd: &str) -> bool {
+pub(super) fn read_only(cmd: &str) -> bool {
     const READS: [&str; 14] = [
         "cat", "sed", "grep", "rg", "ls", "head", "tail", "wc", "find", "jq", "echo", "pwd",
         "stat", "du",
@@ -750,7 +753,7 @@ fn bash_edits(steps: &mut Vec<Step>, d: &Value) {
 const CLIP: usize = 200;
 
 /// The first non-empty line, at most `CLIP` chars.
-fn clip(s: &str) -> String {
+pub(super) fn clip(s: &str) -> String {
     let line = s
         .lines()
         .map(str::trim)
@@ -775,7 +778,7 @@ fn picks(res: &str) -> String {
     }
 }
 
-fn secs_between(a: &str, b: &str) -> Option<u64> {
+pub(super) fn secs_between(a: &str, b: &str) -> Option<u64> {
     let (a, b) = (crate::time::secs(a)?, crate::time::secs(b)?);
     Some(b.saturating_sub(a).max(0) as u64)
 }

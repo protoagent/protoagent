@@ -229,7 +229,7 @@ fn extract_response_user_text(content: &serde_json::Value) -> Option<&str> {
 
 /// Strips whitespace and skips empty, XML-wrapped context blocks, or Codex-injected
 /// `# AGENTS.md instructions for …` blocks.
-fn clean_prompt(s: &str) -> Option<&str> {
+pub(crate) fn clean_prompt(s: &str) -> Option<&str> {
     let trimmed = s.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('<')

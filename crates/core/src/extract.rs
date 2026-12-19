@@ -1533,7 +1533,7 @@ impl Scan {
     }
 }
 
-fn codex_shell_cmd(raw_args: &str, args_val: &serde_json::Value) -> Option<String> {
+pub(crate) fn codex_shell_cmd(raw_args: &str, args_val: &serde_json::Value) -> Option<String> {
     let parsed;
     let obj = if args_val.is_object() {
         args_val
@@ -1553,7 +1553,7 @@ fn codex_shell_cmd(raw_args: &str, args_val: &serde_json::Value) -> Option<Strin
     None
 }
 
-fn codex_session_id(raw_args: &str, args_val: &serde_json::Value) -> Option<String> {
+pub(crate) fn codex_session_id(raw_args: &str, args_val: &serde_json::Value) -> Option<String> {
     let parsed;
     let obj = if args_val.is_object() {
         args_val
@@ -1568,7 +1568,7 @@ fn codex_session_id(raw_args: &str, args_val: &serde_json::Value) -> Option<Stri
     val.as_str().filter(|s| !s.is_empty()).map(str::to_string)
 }
 
-fn codex_running_session_id(output: &str) -> Option<&str> {
+pub(crate) fn codex_running_session_id(output: &str) -> Option<&str> {
     const MARKER: &str = "running with session ID ";
     output.lines().find_map(|line| {
         let (_, rest) = line.split_once(MARKER)?;
@@ -1618,7 +1618,7 @@ fn read_tail_256k(path: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn codex_output_failed(output: &str) -> bool {
+pub(crate) fn codex_output_failed(output: &str) -> bool {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(output) {
         if let Some(code) = v["metadata"]["exit_code"]
             .as_i64()
@@ -1634,7 +1634,7 @@ fn codex_output_failed(output: &str) -> bool {
         .is_some_and(|code| code != 0)
 }
 
-fn codex_message_text(content: &serde_json::Value) -> Option<String> {
+pub(crate) fn codex_message_text(content: &serde_json::Value) -> Option<String> {
     if let Some(s) = content.as_str() {
         return (!s.trim().is_empty()).then(|| s.to_string());
     }
