@@ -21,6 +21,7 @@ pub(crate) fn models(init: &Value) -> Vec<crate::workspace::ModelOpt> {
                 resolved: s(&m["resolvedModel"]),
                 label: s(&m["displayName"]),
                 effort_levels,
+                sub_roles: &[],
             }
         })
         .collect()

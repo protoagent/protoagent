@@ -10,7 +10,7 @@ pub(super) fn role_drawer<'a>(
     agents: &[String],
     f: &Fields,
     prompt: &'a iced::widget::text_editor::Content,
-    agy_models: &[(String, String)],
+    agy_models: &[protoagent_core::detect::AgyModel],
     custom_agents: &[String],
     project_commands: &[protoagent_core::project::ProjectCommand],
 ) -> Element<'a, Msg> {
@@ -209,7 +209,7 @@ pub(super) fn launch_chips<'a>(
 /// Model chips for an agent family (UI-owned labels; domain flags stay in `protoagent_core`).
 pub(crate) fn model_chips(
     kind: crate::persist::AgentKind,
-    agy_models: &[(String, String)],
+    agy_models: &[protoagent_core::detect::AgyModel],
 ) -> Vec<(String, String)> {
     use crate::persist::AgentKind;
     let pairs = |s: &[(&str, &str)]| -> Vec<(String, String)> {
@@ -233,9 +233,11 @@ pub(crate) fn model_chips(
                     ("gemini-4-carbon", "Carbon"),
                     ("gemini-4-argon", "Argon"),
                     ("gemini-3.8-flash", "Flash"),
+                    ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+                    ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
                 ]));
             } else {
-                out.extend(agy_models.iter().cloned());
+                out.extend(agy_models.iter().map(|m| (m.id.clone(), m.label.clone())));
             }
             out
         }
@@ -283,14 +285,14 @@ pub(crate) struct LaunchField {
 pub(crate) fn launch_fields(
     agent: &str,
     launch: &crate::persist::LaunchOpts,
-    agy_models: &[(String, String)],
+    agy_models: &[protoagent_core::detect::AgyModel],
     custom_agents: &[String],
 ) -> Vec<LaunchField> {
     use crate::persist::{AgentKind, LaunchOpts, Perm};
     let kind = AgentKind::from_name(agent);
     let caps = kind.caps();
-    let field =
-        |title, opts: &[(&str, &str)], cur: &str, set: fn(&mut LaunchOpts, String)| LaunchField {
+    let field = |title, opts: &[(&str, &str)], cur: &str, set: &dyn Fn(&mut LaunchOpts, String)| {
+        LaunchField {
             title,
             opts: opts
                 .iter()
@@ -301,7 +303,8 @@ pub(crate) fn launch_fields(
                 })
                 .collect(),
             cur: opts.iter().position(|(v, _)| *v == cur).unwrap_or(0),
-        };
+        }
+    };
     let perm = match launch.perm {
         Perm::Ask => "ask",
         Perm::AcceptEdits => "edits",
@@ -328,11 +331,16 @@ pub(crate) fn launch_fields(
             .iter()
             .map(|(v, l)| (v.as_str(), l.as_str()))
             .collect();
-        out.push(field("Model", &refs, &launch.model, |o, v| o.model = v));
+        out.push(field("Model", &refs, &launch.model, &|o, v| {
+            o.model = v;
+            if !kind.model_supports_effort(&o.model) {
+                o.effort.clear();
+            }
+        }));
     }
-    if caps.supports_effort {
+    if kind.model_supports_effort(&launch.model) {
         let opts = effort_chips(kind);
-        out.push(field("Effort", opts, &launch.effort, |o, v| o.effort = v));
+        out.push(field("Effort", opts, &launch.effort, &|o, v| o.effort = v));
     }
     if let Some(perms) = caps.permissions {
         let mut perm_opts: Vec<(&str, &str)> = vec![("ask", "Ask"), ("edits", "Accept edits")];
@@ -343,7 +351,7 @@ pub(crate) fn launch_fields(
             perm_opts.push(("dont_ask", "Don't ask"));
         }
         perm_opts.push(("bypass", "⚠ Bypass"));
-        out.push(field("Permissions", &perm_opts, perm, |o, v| {
+        out.push(field("Permissions", &perm_opts, perm, &|o, v| {
             o.perm = match v.as_str() {
                 "ask" => Perm::Ask,
                 "edits" => Perm::AcceptEdits,
@@ -358,7 +366,7 @@ pub(crate) fn launch_fields(
             "Sandbox",
             &[("off", "Off"), ("on", "Sandbox")],
             if launch.sandbox { "on" } else { "off" },
-            |o, v| o.sandbox = v == "on",
+            &|o, v| o.sandbox = v == "on",
         ));
     }
     if caps.supports_custom_agent && !custom_agents.is_empty() {
@@ -370,7 +378,7 @@ pub(crate) fn launch_fields(
             "Agent profile",
             &opts,
             &launch.custom_agent,
-            |o, v| o.custom_agent = v,
+            &|o, v| o.custom_agent = v,
         ));
     }
     out
@@ -380,7 +388,7 @@ pub(crate) fn launch_fields(
 pub(super) fn agent_fields<'a>(
     agent: &str,
     launch: &crate::persist::LaunchOpts,
-    agy_models: &[(String, String)],
+    agy_models: &[protoagent_core::detect::AgyModel],
     custom_agents: &[String],
     on: fn(crate::persist::LaunchOpts) -> Msg,
     field: impl Fn(&'static str, Element<'a, Msg>) -> Element<'a, Msg>,
@@ -400,7 +408,7 @@ pub(super) fn agent_fields<'a>(
 pub(super) fn launch_body<'a>(
     launch: &crate::persist::LaunchOpts,
     agent: &str,
-    agy_models: &[(String, String)],
+    agy_models: &[protoagent_core::detect::AgyModel],
     custom_agents: &[String],
 ) -> Element<'a, Msg> {
     use crate::persist::LaunchOpts as O;

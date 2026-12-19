@@ -567,6 +567,12 @@ pub struct LaunchOpts {
     /// Claude reads no settings files (`--setting-sources ''`): no user hooks or plugins
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_settings: bool,
+    /// `agy` Orchestrator planner model+effort (`--settings '{"orchestrator":{"planner":...}}'`)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub orchestrator_planner: String,
+    /// `agy` Orchestrator worker/executor model+effort (`--settings '{"orchestrator":{"executor":...}}'`)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub orchestrator_executor: String,
 }
 
 /// What an agent may do without asking.
@@ -613,7 +619,7 @@ impl LaunchOpts {
             perm: Perm::Ask,
             ..Default::default()
         };
-        let mut rest = Vec::new();
+        let mut rest: Vec<String> = Vec::new();
         let mut it = args.iter().peekable();
         while let Some(a) = it.next() {
             if let Some(perms) = caps.permissions {
@@ -664,6 +670,28 @@ impl LaunchOpts {
                 o.effort = it.next().cloned().unwrap_or_default();
                 continue;
             }
+            if a == "--settings" && AgentKind::from_name(agent) == AgentKind::Agy {
+                if let Some(raw) = it.peek() {
+                    if let Ok(serde_json::Value::Object(mut map)) =
+                        serde_json::from_str::<serde_json::Value>(raw)
+                    {
+                        if let Some(serde_json::Value::Object(orch)) = map.remove("orchestrator") {
+                            if let Some(p) = orch.get("planner").and_then(|v| v.as_str()) {
+                                o.orchestrator_planner = p.to_string();
+                            }
+                            if let Some(e) = orch.get("executor").and_then(|v| v.as_str()) {
+                                o.orchestrator_executor = e.to_string();
+                            }
+                            it.next();
+                            if !map.is_empty() {
+                                rest.push("--settings".into());
+                                rest.push(serde_json::Value::Object(map).to_string());
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
             let codex_effort = it
                 .peek()
                 .and_then(|v| v.strip_prefix("model_reasoning_effort="));
@@ -674,7 +702,7 @@ impl LaunchOpts {
                     continue;
                 }
             }
-            rest.push(a.as_str());
+            rest.push(a.clone());
         }
         o.extra_args = rest.join(" ");
         o
@@ -712,8 +740,9 @@ impl LaunchOpts {
         if caps.supports_model && !self.model.is_empty() {
             a.extend(["--model".into(), self.model.clone()]);
         }
-        if caps.supports_effort && !self.effort.is_empty() {
-            if AgentKind::from_name(agent) == AgentKind::Codex {
+        let kind = AgentKind::from_name(agent);
+        if kind.model_supports_effort(&self.model) && !self.effort.is_empty() {
+            if kind == AgentKind::Codex {
                 a.extend([
                     "-c".into(),
                     format!("model_reasoning_effort={}", self.effort),
@@ -721,6 +750,25 @@ impl LaunchOpts {
             } else {
                 a.extend(["--effort".into(), self.effort.clone()]);
             }
+        }
+        if kind.model_has_sub_roles(&self.model)
+            && (!self.orchestrator_planner.is_empty() || !self.orchestrator_executor.is_empty())
+        {
+            let mut orch = serde_json::Map::new();
+            if !self.orchestrator_planner.is_empty() {
+                orch.insert(
+                    "planner".into(),
+                    serde_json::Value::String(self.orchestrator_planner.clone()),
+                );
+            }
+            if !self.orchestrator_executor.is_empty() {
+                orch.insert(
+                    "executor".into(),
+                    serde_json::Value::String(self.orchestrator_executor.clone()),
+                );
+            }
+            let json = serde_json::json!({ "orchestrator": orch }).to_string();
+            a.extend(["--settings".into(), json]);
         }
         a.extend(self.extra_args.split_whitespace().map(String::from));
         a
@@ -749,6 +797,13 @@ impl LaunchOpts {
                 });
         if model_bad {
             self.model.clear();
+        }
+        if !kind.model_supports_effort(&self.model) {
+            self.effort.clear();
+        }
+        if !kind.model_has_sub_roles(&self.model) {
+            self.orchestrator_planner.clear();
+            self.orchestrator_executor.clear();
         }
         if kind == AgentKind::Codex && matches!(self.effort.as_str(), "xhigh" | "max") {
             self.effort.clear();

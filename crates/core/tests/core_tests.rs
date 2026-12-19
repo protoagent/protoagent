@@ -500,6 +500,77 @@ fn cmd_suffix_quotes_and_prompt_only_fresh() {
 }
 
 #[test]
+fn cmd_suffix_drops_agy_effort_without_model() {
+    let a = Assignment {
+        agent: "agy".into(),
+        args: vec![
+            "--dangerously-skip-permissions".into(),
+            "--effort".into(),
+            "low".into(),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(a.cmd_suffix(false), " '--dangerously-skip-permissions'");
+
+    let a_eq = Assignment {
+        agent: "agy".into(),
+        args: vec!["--effort=low".into(), "--sandbox".into()],
+        ..Default::default()
+    };
+    assert_eq!(a_eq.cmd_suffix(false), " '--sandbox'");
+
+    let a_with_model = Assignment {
+        agent: "agy".into(),
+        args: vec![
+            "--model".into(),
+            "gemini-4-neon".into(),
+            "--effort".into(),
+            "low".into(),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        a_with_model.cmd_suffix(false),
+        " '--model' 'gemini-4-neon' '--effort' 'low'"
+    );
+
+    let a_orch = Assignment {
+        agent: "agy".into(),
+        args: vec![
+            "--model".into(),
+            "gemini-pro-orchestrator-neon".into(),
+            "--effort".into(),
+            "low".into(),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        a_orch.cmd_suffix(false),
+        " '--model' 'gemini-pro-orchestrator-neon'"
+    );
+
+    let a_orch_eq = Assignment {
+        agent: "agy".into(),
+        args: vec![
+            "--model=gemini-pro-orchestrator".into(),
+            "--effort=high".into(),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        a_orch_eq.cmd_suffix(false),
+        " '--model=gemini-pro-orchestrator'"
+    );
+
+    let claude = Assignment {
+        agent: "claude".into(),
+        args: vec!["--effort".into(), "low".into()],
+        ..Default::default()
+    };
+    assert_eq!(claude.cmd_suffix(false), " '--effort' 'low'");
+}
+
+#[test]
 fn assignment_without_run_reads() {
     let a: Assignment = serde_json::from_str(
         r#"{"id":"x","name":"n","agent":"claude","workdir":"/p","created_at":"t","updated_at":"t"}"#,

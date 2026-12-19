@@ -282,6 +282,9 @@ pub(crate) struct ComposerDefaults {
     pub models: Vec<ModelOpt>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub effort_requires_model: bool,
+    pub sub_model_options: Vec<ModelOpt>,
+    pub sub_models: std::collections::HashMap<crate::workspace::SubModelRole, String>,
 }
 
 /// Deterministic `text_editor` widget ID for a headless feed composer, unique per session
@@ -456,16 +459,23 @@ pub(crate) fn composer<'a>(
                 resolved: current_model.clone(),
                 label: short_model(&current_model),
                 effort_levels: Vec::new(),
+                sub_roles: &[],
             })
         });
     let mut effort_opts: Vec<String> = selected_model
         .as_ref()
-        .or_else(|| catalog.first())
+        .or_else(|| {
+            (!defaults.effort_requires_model)
+                .then(|| catalog.first())
+                .flatten()
+        })
         .map(|m| m.effort_levels.clone())
         .unwrap_or_default();
-    if let Some(cur_e) = current_effort.as_ref() {
-        if !cur_e.is_empty() && !effort_opts.iter().any(|e| e == cur_e) {
-            effort_opts.push(cur_e.clone());
+    if !effort_opts.is_empty() {
+        if let Some(cur_e) = current_effort.as_ref() {
+            if !cur_e.is_empty() && !effort_opts.iter().any(|e| e == cur_e) {
+                effort_opts.push(cur_e.clone());
+            }
         }
     }
     let effort_picker: Option<El<'a>> = (!effort_opts.is_empty()).then(|| {
@@ -495,6 +505,7 @@ pub(crate) fn composer<'a>(
         catalog.to_vec()
     };
     let has_models = !model_opts.is_empty();
+    let sub_roles = selected_model.as_ref().map(|m| m.sub_roles).unwrap_or(&[]);
     let mut model_picker = pick_list(model_opts, selected_model, set_model)
         .placeholder("model")
         .width(Length::Shrink)
@@ -504,6 +515,55 @@ pub(crate) fn composer<'a>(
     if controls {
         model_picker = model_picker.on_open(Msg::Term(TermMsg::FeedModels(key.clone())));
     }
+
+    let sub_pickers: Vec<El<'a>> =
+        if !sub_roles.is_empty() && !defaults.sub_model_options.is_empty() {
+            sub_roles
+                .iter()
+                .map(|&role| {
+                    let selected = pane
+                        .sub_models
+                        .get(&role)
+                        .or_else(|| defaults.sub_models.get(&role))
+                        .filter(|s| !s.is_empty())
+                        .map(|raw| {
+                            defaults
+                                .sub_model_options
+                                .iter()
+                                .find(|o| o.value == *raw || o.label == *raw)
+                                .cloned()
+                                .unwrap_or_else(|| ModelOpt {
+                                    value: raw.clone(),
+                                    resolved: raw.clone(),
+                                    label: raw.clone(),
+                                    effort_levels: Vec::new(),
+                                    sub_roles: &[],
+                                })
+                        });
+                    let key = key.clone();
+                    row![
+                        t(role.label(), fs(T_CAP), FG_3),
+                        pick_list(
+                            defaults.sub_model_options.clone(),
+                            selected,
+                            move |m: ModelOpt| {
+                                Msg::Term(TermMsg::FeedSetSubModel(key.clone(), role, m.value))
+                            },
+                        )
+                        .placeholder("default")
+                        .width(Length::Shrink)
+                        .text_size(fs(T_CAP))
+                        .padding([3.0, SP2])
+                        .style(|_, s| subtle_picker_style(s)),
+                    ]
+                    .spacing(SP_XS)
+                    .align_y(Alignment::Center)
+                    .into()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
     let cur_mode = pane.mode.clone().unwrap_or(mode);
     let set_mode = {
@@ -620,6 +680,9 @@ pub(crate) fn composer<'a>(
         if let Some(eff) = effort_picker {
             toolbar = toolbar.push(eff);
         }
+        for sp in sub_pickers {
+            toolbar = toolbar.push(sp);
+        }
     } else {
         if !cur_mode_label.is_empty() {
             toolbar = toolbar.push(
@@ -635,6 +698,9 @@ pub(crate) fn composer<'a>(
             toolbar = toolbar.push(model_picker);
             if let Some(eff) = effort_picker {
                 toolbar = toolbar.push(eff);
+            }
+            for sp in sub_pickers {
+                toolbar = toolbar.push(sp);
             }
         } else if !current_model.is_empty() {
             toolbar = toolbar.push(t(short_model(&current_model), fs(T_CAP), FG_3));

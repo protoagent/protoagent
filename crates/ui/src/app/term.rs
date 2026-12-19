@@ -52,6 +52,8 @@ pub enum TermMsg {
     FeedSetModel(SessionKey, String),
     /// set reasoning effort level (`low` / `medium` / `high` / `max`) via the session's strategy
     FeedSetEffort(SessionKey, String),
+    /// set a composite model's sub-role (e.g. planner / worker) via the session's strategy
+    FeedSetSubModel(SessionKey, crate::workspace::SubModelRole, String),
     /// reply to `apply_flag_settings` for effort level
     FeedEffortSet(SessionKey, String, Result<serde_json::Value, String>),
     /// copy code block or diff text to clipboard
@@ -414,6 +416,7 @@ impl App {
             | TermMsg::FeedSend(..)) => self.handle_feed_compose(msg),
             msg @ (TermMsg::FeedSetModel(..)
             | TermMsg::FeedSetEffort(..)
+            | TermMsg::FeedSetSubModel(..)
             | TermMsg::FeedEffortSet(..)
             | TermMsg::FeedCycleMode(..)
             | TermMsg::FeedStop(..)
@@ -627,17 +630,80 @@ mod tests {
         let d = app.composer_defaults(&agy);
         assert!(!d.models.is_empty());
         assert!(!d.models[0].effort_levels.is_empty());
+        let orch = d
+            .models
+            .iter()
+            .find(|m| m.value == "gemini-pro-orchestrator-neon")
+            .expect("orchestrator fallback model present");
+        assert!(orch.effort_levels.is_empty());
+        assert_eq!(
+            orch.sub_roles,
+            &[
+                crate::workspace::SubModelRole::Planner,
+                crate::workspace::SubModelRole::Executor
+            ]
+        );
         assert_eq!(d.model.as_deref(), Some("gemini-4-neon"));
         assert_eq!(d.effort.as_deref(), Some("high"));
 
-        let _ = app.update(Msg::View(ViewMsg::AgyModelsLoaded(vec![(
-            "gemini-4-custom".into(),
-            "Custom".into(),
-        )])));
+        let agy_orch = Assignment {
+            id: "agy-orch".into(),
+            agent: "agy".into(),
+            headless: true,
+            args: vec![
+                "--model".into(),
+                "gemini-pro-orchestrator-neon".into(),
+                "--effort".into(),
+                "low".into(),
+                "--settings".into(),
+                r#"{"orchestrator":{"planner":"gemini-4-neon-high","executor":"gemini-4-hydrogen-medium"}}"#.into(),
+            ],
+            ..Default::default()
+        };
+        let d_orch = app.composer_defaults(&agy_orch);
+        assert_eq!(
+            d_orch.model.as_deref(),
+            Some("gemini-pro-orchestrator-neon")
+        );
+        assert_eq!(d_orch.effort, None);
+        assert!(!d_orch.sub_model_options.is_empty());
+        assert_eq!(
+            d_orch
+                .sub_models
+                .get(&crate::workspace::SubModelRole::Planner)
+                .map(String::as_str),
+            Some("gemini-4-neon-high")
+        );
+        assert_eq!(
+            d_orch
+                .sub_models
+                .get(&crate::workspace::SubModelRole::Executor)
+                .map(String::as_str),
+            Some("gemini-4-hydrogen-medium")
+        );
+
+        let _ = app.update(Msg::View(ViewMsg::AgyModelsLoaded(vec![
+            protoagent_core::detect::AgyModel {
+                id: "gemini-4-custom".into(),
+                label: "Custom".into(),
+                efforts: vec!["low".into(), "high".into()],
+            },
+        ])));
         let d2 = app.composer_defaults(&agy);
         assert_eq!(d2.models.len(), 1);
         assert_eq!(d2.models[0].value, "gemini-4-custom");
-        assert!(!d2.models[0].effort_levels.is_empty());
+        assert_eq!(d2.models[0].effort_levels, vec!["low", "high"]);
+
+        let agy_no_model = Assignment {
+            id: "agy2".into(),
+            agent: "agy".into(),
+            headless: true,
+            args: vec!["--effort".into(), "low".into()],
+            ..Default::default()
+        };
+        let d_no_model = app.composer_defaults(&agy_no_model);
+        assert!(d_no_model.effort_requires_model);
+        assert_eq!(d_no_model.effort, None);
 
         // Claude: immediate fallback catalog + CLI flags before `initialize` replies.
         let claude = Assignment {
@@ -656,6 +722,8 @@ mod tests {
         assert!(dc.models.iter().any(|m| m.value == "opus"));
         assert_eq!(dc.model.as_deref(), Some("opus"));
         assert_eq!(dc.effort.as_deref(), Some("max"));
+        assert!(dc.sub_model_options.is_empty());
+        assert!(dc.sub_models.is_empty());
 
         // Codex: model catalog + `-c model_reasoning_effort=<v>` parsed via LaunchOpts.
         let codex = Assignment {

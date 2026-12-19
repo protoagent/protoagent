@@ -327,7 +327,7 @@ pub fn seg<'a, M: Clone + 'a>(items: Vec<(String, bool, M)>) -> Element<'a, M> {
             .on_press(msg),
         );
     }
-    container(r)
+    container(r.wrap().vertical_spacing(2.0))
         .padding(2)
         .style(|_| surface(CANVAS, LINE, R_S + 2.0))
         .into()

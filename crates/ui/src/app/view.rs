@@ -53,7 +53,7 @@ pub enum ViewMsg {
     /// open the screen of a pipeline run: (project, run id)
     OpenRun(ProjectKey, String),
     /// dynamically discovered `agy models` pairs `(id, label)`
-    AgyModelsLoaded(Vec<(String, String)>),
+    AgyModelsLoaded(Vec<protoagent_core::detect::AgyModel>),
 }
 
 impl App {
@@ -109,7 +109,8 @@ impl App {
                 });
                 Task::none()
             }
-            ViewMsg::SetLaunch(o) => {
+            ViewMsg::SetLaunch(mut o) => {
+                o.sanitize_for_agent(&self.launch.agent);
                 self.launch.opts = o;
                 Task::none()
             }

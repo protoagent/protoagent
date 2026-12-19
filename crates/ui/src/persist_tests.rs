@@ -123,15 +123,77 @@ fn sanitize_for_agent_drops_foreign_and_legacy_models() {
     };
     o.sanitize_for_agent("agy");
     assert_eq!(o.model, "");
-    assert_eq!(o.effort, "low");
+    assert_eq!(o.effort, "");
 
     o.model = "Gemini 4 Neon".into();
     o.sanitize_for_agent("agy");
     assert_eq!(o.model, "");
 
     o.model = "gemini-4-neon".into();
+    o.effort = "low".into();
     o.sanitize_for_agent("agy");
     assert_eq!(o.model, "gemini-4-neon");
+    assert_eq!(o.effort, "low");
+
+    let no_model_agy = LaunchOpts {
+        model: String::new(),
+        effort: "low".into(),
+        ..Default::default()
+    };
+    assert!(!no_model_agy.args("agy").iter().any(|a| a == "--effort"));
+
+    let with_model_agy = LaunchOpts {
+        model: "gemini-4-neon".into(),
+        effort: "low".into(),
+        ..Default::default()
+    };
+    let with_model_args = with_model_agy.args("agy");
+    assert!(with_model_args
+        .windows(4)
+        .any(|w| w == ["--model", "gemini-4-neon", "--effort", "low"]));
+
+    let mut orch_agy = LaunchOpts {
+        model: "gemini-pro-orchestrator-neon".into(),
+        effort: "low".into(),
+        orchestrator_planner: "gemini-4-neon-high".into(),
+        orchestrator_executor: "gemini-4-hydrogen-medium".into(),
+        ..Default::default()
+    };
+    orch_agy.sanitize_for_agent("agy");
+    assert_eq!(orch_agy.model, "gemini-pro-orchestrator-neon");
+    assert_eq!(orch_agy.effort, "");
+    assert_eq!(orch_agy.orchestrator_planner, "gemini-4-neon-high");
+    assert_eq!(orch_agy.orchestrator_executor, "gemini-4-hydrogen-medium");
+    let orch_args = orch_agy.args("agy");
+    assert!(!orch_args.iter().any(|a| a == "--effort"));
+    assert!(orch_args
+        .windows(2)
+        .any(|w| w == ["--model", "gemini-pro-orchestrator-neon"]));
+    let parsed_orch = LaunchOpts::from_args(&orch_args, "agy");
+    assert_eq!(parsed_orch.model, "gemini-pro-orchestrator-neon");
+    assert_eq!(parsed_orch.orchestrator_planner, "gemini-4-neon-high");
+    assert_eq!(
+        parsed_orch.orchestrator_executor,
+        "gemini-4-hydrogen-medium"
+    );
+    assert!(parsed_orch.extra_args.is_empty());
+
+    orch_agy.model = "gemini-4-neon".into();
+    orch_agy.sanitize_for_agent("agy");
+    assert_eq!(orch_agy.orchestrator_planner, "");
+    assert_eq!(orch_agy.orchestrator_executor, "");
+
+    let multi_key = LaunchOpts::from_args(
+        &[
+            "--model".into(),
+            "gemini-pro-orchestrator-neon".into(),
+            "--settings".into(),
+            r#"{"orchestrator":{"planner":"gemini-4-neon-high"},"theme":"dark"}"#.into(),
+        ],
+        "agy",
+    );
+    assert_eq!(multi_key.orchestrator_planner, "gemini-4-neon-high");
+    assert_eq!(multi_key.extra_args, r#"--settings {"theme":"dark"}"#);
 
     o.model = "claude-opus-5-5".into();
     o.sanitize_for_agent("agy");

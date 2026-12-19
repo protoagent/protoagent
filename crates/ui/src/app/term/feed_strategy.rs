@@ -9,7 +9,7 @@
 use super::feed_control::{apply_args_and_restart, stop_session};
 use super::{control, Assignment, Msg, SessionKey, Task, TermMsg};
 use crate::views::feed::ComposerDefaults;
-use crate::workspace::ModelOpt;
+use crate::workspace::{ModelOpt, SubModelRole};
 use protoagent_core::agent::AgentKind;
 
 /// Borrowed dynamic model catalogs owned by `App::launch`.
@@ -18,7 +18,7 @@ use protoagent_core::agent::AgentKind;
 /// does not change the trait signature.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ModelCatalogs<'a> {
-    pub agy: &'a [(String, String)],
+    pub agy: &'a [protoagent_core::detect::AgyModel],
 }
 
 /// Per-agent strategy for feed composer catalog derivation and session control actions.
@@ -54,6 +54,18 @@ pub(crate) trait FeedStrategy: Sync {
         assignment: &Assignment,
         level: String,
     ) -> Task<Msg>;
+
+    /// Applies a sub-role model+effort override for a composite model.
+    fn set_sub_model(
+        &self,
+        _session: SessionKey,
+        _workdir: &str,
+        _assignment: &Assignment,
+        _role: SubModelRole,
+        _model: String,
+    ) -> Task<Msg> {
+        Task::none()
+    }
 
     /// Interrupts the active turn (defaults to SIGINT for non-control-request agents).
     fn stop(&self, session: SessionKey) -> Task<Msg> {
@@ -130,6 +142,7 @@ impl FeedStrategy for CliRestartStrategy {
         }
         let mut opts = crate::persist::LaunchOpts::from_args(&assignment.args, &assignment.agent);
         opts.model = model.clone();
+        opts.sanitize_for_agent(&assignment.agent);
         let new_args = opts.args(&assignment.agent);
         apply_args_and_restart(session, workdir.to_string(), new_args, move |s, r| {
             TermMsg::FeedControlled(s, r.map(|_| serde_json::json!({ "model": model })))
@@ -143,15 +156,39 @@ impl FeedStrategy for CliRestartStrategy {
         assignment: &Assignment,
         level: String,
     ) -> Task<Msg> {
-        let caps = AgentKind::from_name(&assignment.agent).caps();
-        if !caps.supports_effort {
+        let kind = AgentKind::from_name(&assignment.agent);
+        let mut opts = crate::persist::LaunchOpts::from_args(&assignment.args, &assignment.agent);
+        if !kind.model_supports_effort(&opts.model) {
             return Task::none();
         }
-        let mut opts = crate::persist::LaunchOpts::from_args(&assignment.args, &assignment.agent);
         opts.effort = level.clone();
         let new_args = opts.args(&assignment.agent);
         apply_args_and_restart(session, workdir.to_string(), new_args, move |s, r| {
             TermMsg::FeedEffortSet(s, level, r.map(|_| serde_json::Value::Null))
+        })
+    }
+
+    fn set_sub_model(
+        &self,
+        session: SessionKey,
+        workdir: &str,
+        assignment: &Assignment,
+        role: SubModelRole,
+        model: String,
+    ) -> Task<Msg> {
+        let kind = AgentKind::from_name(&assignment.agent);
+        let mut opts = crate::persist::LaunchOpts::from_args(&assignment.args, &assignment.agent);
+        if !kind.model_has_sub_roles(&opts.model) {
+            return Task::none();
+        }
+        match role {
+            SubModelRole::Planner => opts.orchestrator_planner = model,
+            SubModelRole::Executor => opts.orchestrator_executor = model,
+        }
+        opts.sanitize_for_agent(&assignment.agent);
+        let new_args = opts.args(&assignment.agent);
+        apply_args_and_restart(session, workdir.to_string(), new_args, |s, r| {
+            TermMsg::FeedControlled(s, r.map(|_| serde_json::Value::Null))
         })
     }
 }
@@ -207,20 +244,94 @@ fn default_cli_catalog(assignment: &Assignment, catalogs: ModelCatalogs<'_>) -> 
         crate::modal::model_chips(kind, catalogs.agy)
             .into_iter()
             .filter(|(v, _)| !v.is_empty())
-            .map(|(value, label)| ModelOpt {
-                resolved: value.clone(),
-                value,
-                label,
-                effort_levels: effort_levels.clone(),
+            .map(|(value, label)| {
+                let model_efforts = if !kind.model_supports_effort(&value) {
+                    Vec::new()
+                } else if kind == AgentKind::Agy {
+                    catalogs
+                        .agy
+                        .iter()
+                        .find(|m| m.id == value)
+                        .filter(|m| !m.efforts.is_empty())
+                        .map(|m| m.efforts.clone())
+                        .unwrap_or_else(|| effort_levels.clone())
+                } else {
+                    effort_levels.clone()
+                };
+                let sub_roles: &'static [SubModelRole] = if kind.model_has_sub_roles(&value) {
+                    &[SubModelRole::Planner, SubModelRole::Executor]
+                } else {
+                    &[]
+                };
+                ModelOpt {
+                    resolved: value.clone(),
+                    value,
+                    label,
+                    effort_levels: model_efforts,
+                    sub_roles,
+                }
             })
             .collect()
     } else {
         Vec::new()
     };
+    let sub_model_options = if models.iter().any(|m| !m.sub_roles.is_empty()) {
+        let mut opts = vec![ModelOpt {
+            value: String::new(),
+            resolved: String::new(),
+            label: "Default".into(),
+            effort_levels: Vec::new(),
+            sub_roles: &[],
+        }];
+        for m in &models {
+            if !m.sub_roles.is_empty() {
+                continue;
+            }
+            for eff in &m.effort_levels {
+                let id = format!("{}-{eff}", m.value);
+                opts.push(ModelOpt {
+                    resolved: id.clone(),
+                    value: id,
+                    label: format!("{} ({})", m.label, format_effort_label(eff)),
+                    effort_levels: Vec::new(),
+                    sub_roles: &[],
+                });
+            }
+        }
+        opts
+    } else {
+        Vec::new()
+    };
     let parsed = crate::persist::LaunchOpts::from_args(&assignment.args, &assignment.agent);
+    let has_model = !parsed.model.is_empty();
+    let supports_effort = kind.model_supports_effort(&parsed.model);
+    let mut sub_models = std::collections::HashMap::new();
+    if kind.model_has_sub_roles(&parsed.model) {
+        if !parsed.orchestrator_planner.is_empty() {
+            sub_models.insert(SubModelRole::Planner, parsed.orchestrator_planner);
+        }
+        if !parsed.orchestrator_executor.is_empty() {
+            sub_models.insert(SubModelRole::Executor, parsed.orchestrator_executor);
+        }
+    }
     ComposerDefaults {
         models,
-        model: (!parsed.model.is_empty()).then_some(parsed.model),
-        effort: (!parsed.effort.is_empty()).then_some(parsed.effort),
+        model: has_model.then_some(parsed.model),
+        effort: (!parsed.effort.is_empty() && supports_effort).then_some(parsed.effort),
+        effort_requires_model: kind == AgentKind::Agy,
+        sub_model_options,
+        sub_models,
+    }
+}
+
+fn format_effort_label(eff: &str) -> &str {
+    match eff {
+        "none" => "None",
+        "low" => "Low",
+        "medium" => "Med",
+        "high" => "High",
+        "xhigh" => "XHigh",
+        "max" => "Max",
+        other => other,
     }
 }
