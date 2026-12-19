@@ -3,12 +3,12 @@
 //! Dispatches on [`DetectKind`]: Claude (`claude.rs`), OpenCode (`opencode.rs`), Antigravity CLI
 //! (`agy.rs`), OpenAI Codex CLI (`codex.rs`), and process-table liveness (`live.rs`).
 
-mod agy;
-mod claude;
-mod codex;
+pub(crate) mod agy;
+pub(crate) mod claude;
+pub(crate) mod codex;
 mod live;
 #[cfg(feature = "sqlite")]
-mod opencode;
+pub(crate) mod opencode;
 
 use anyhow::Result;
 use std::path::PathBuf;
@@ -28,13 +28,50 @@ pub use live::live_sessions;
 
 /// Snapshot of the agent's store before launch — used to find the NEW session id.
 #[derive(Debug, Clone, Default)]
-pub struct Marker {
-    pub kind: String,
-    pub path: String,
-    pub time: i64,
-    /// file-glob / agy: entries that existed before launch (other live sessions also update
-    /// mtime, so only a new entry counts as ours).
-    pub known: Vec<String>,
+pub enum Marker {
+    Claude {
+        path: String,
+        time: i64,
+        /// Entries that existed before launch (other live sessions also update mtime).
+        known: Vec<String>,
+    },
+    Agy {
+        db_path: String,
+        time: i64,
+        known: Vec<String>,
+    },
+    Codex {
+        path: String,
+        time: i64,
+        known: Vec<String>,
+    },
+    Sqlite {
+        db_path: String,
+        time: i64,
+    },
+    #[default]
+    None,
+}
+
+impl Marker {
+    /// Records a session id already claimed by another concurrent session so discovery skips it.
+    pub fn push_known(&mut self, id: String) {
+        match self {
+            Self::Claude { known, .. } | Self::Agy { known, .. } | Self::Codex { known, .. } => {
+                known.push(id)
+            }
+            Self::Sqlite { .. } | Self::None => {}
+        }
+    }
+
+    /// Store path captured by this marker, if any (for debug logging).
+    fn path(&self) -> &str {
+        match self {
+            Self::Claude { path, .. } | Self::Codex { path, .. } => path,
+            Self::Agy { db_path, .. } | Self::Sqlite { db_path, .. } => db_path,
+            Self::None => "",
+        }
+    }
 }
 
 /// Agent conversation found in its store (not necessarily ours).
@@ -56,37 +93,13 @@ pub struct AgentSession {
 /// For a preassigned id (`claude --session-id`) there is no file until the user writes
 /// something — in that case run launch, not resume.
 pub fn session_exists(profile: &Profile, workdir: &str, session_id: &str) -> bool {
-    match profile.detect.kind {
-        DetectKind::FileGlob => claude::session_exists(profile, workdir, session_id),
-        DetectKind::Codex => codex::session_exists(profile, workdir, session_id),
-        #[cfg(feature = "sqlite")]
-        DetectKind::Sqlite => opencode::session_exists(&profile.detect.db, session_id),
-        #[cfg(feature = "sqlite")]
-        DetectKind::Agy => agy::session_exists(&profile.detect.db, session_id),
-        #[cfg(not(feature = "sqlite"))]
-        DetectKind::Sqlite | DetectKind::Agy => {
-            warn_no_sqlite(profile);
-            false
-        }
-        DetectKind::None => true,
-    }
+    crate::backend::store_for_detect(profile.detect.kind)
+        .is_none_or(|store| store.session_exists(profile, workdir, session_id))
 }
 
 pub fn snapshot(profile: &Profile, workdir: &str) -> Marker {
-    match profile.detect.kind {
-        DetectKind::FileGlob => claude::snapshot(profile, workdir),
-        DetectKind::Codex => codex::snapshot(profile, workdir),
-        #[cfg(feature = "sqlite")]
-        DetectKind::Sqlite => opencode::snapshot(&profile.detect.db, workdir),
-        #[cfg(feature = "sqlite")]
-        DetectKind::Agy => agy::snapshot(&profile.detect.db, workdir),
-        #[cfg(not(feature = "sqlite"))]
-        DetectKind::Sqlite | DetectKind::Agy => {
-            warn_no_sqlite(profile);
-            Marker::default()
-        }
-        DetectKind::None => Marker::default(),
-    }
+    crate::backend::store_for_detect(profile.detect.kind)
+        .map_or_else(Marker::default, |store| store.snapshot(profile, workdir))
 }
 
 /// Search for a new session id after launch. Poll with timeout.
@@ -133,7 +146,7 @@ pub fn discover_until(
             } else if profile.detect.kind == DetectKind::Codex {
                 codex::dir_for(profile).to_string_lossy().to_string()
             } else {
-                before.path.clone()
+                before.path().to_string()
             };
             eprintln!("[discover] miss, dir={dir}");
         }
@@ -155,38 +168,16 @@ pub fn discover_until(
 }
 
 fn probe(profile: &Profile, workdir: &str, before: &Marker) -> Result<Option<String>> {
-    match profile.detect.kind {
-        DetectKind::FileGlob => claude::probe(profile, workdir, before),
-        DetectKind::Codex => codex::probe(profile, workdir, before),
-        #[cfg(feature = "sqlite")]
-        DetectKind::Sqlite => opencode::probe(workdir, before),
-        #[cfg(feature = "sqlite")]
-        DetectKind::Agy => agy::probe(workdir, before),
-        #[cfg(not(feature = "sqlite"))]
-        DetectKind::Sqlite | DetectKind::Agy => {
-            let _ = (workdir, before);
-            Err(no_sqlite(profile))
-        }
-        DetectKind::None => Ok(None),
-    }
+    let Some(store) = crate::backend::store_for_detect(profile.detect.kind) else {
+        return Ok(None);
+    };
+    store.probe(profile, workdir, before)
 }
 
 /// Agent conversations for `workdir`, newest first. Returns empty list on errors/schema drift.
 pub fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSession> {
-    let mut out = match profile.detect.kind {
-        DetectKind::FileGlob => claude::list_sessions(profile, workdir),
-        DetectKind::Codex => codex::list_sessions(profile, workdir),
-        #[cfg(feature = "sqlite")]
-        DetectKind::Sqlite => opencode::list_sessions(&profile.detect.db, workdir),
-        #[cfg(feature = "sqlite")]
-        DetectKind::Agy => agy::list_sessions(&profile.detect.db, workdir),
-        #[cfg(not(feature = "sqlite"))]
-        DetectKind::Sqlite | DetectKind::Agy => {
-            warn_no_sqlite(profile);
-            Vec::new()
-        }
-        DetectKind::None => Vec::new(),
-    };
+    let mut out = crate::backend::store_for_detect(profile.detect.kind)
+        .map_or_else(Vec::new, |store| store.list_sessions(profile, workdir));
     let live = live_sessions();
     for s in &mut out {
         if let Some(host) = live.get(&s.id) {
@@ -207,46 +198,24 @@ pub fn delete_session(profile: &Profile, workdir: &str, id: &str) -> Result<()> 
         !id.is_empty() && !id.contains(['/', '\\']) && id != "." && id != "..",
         "bad conversation id {id:?}"
     );
-    match profile.detect.kind {
-        DetectKind::FileGlob => claude::delete_session(profile, workdir, id),
-        DetectKind::Codex => codex::delete_session(profile, workdir, id),
-        #[cfg(feature = "sqlite")]
-        DetectKind::Sqlite => opencode::delete_session(&profile.detect.db, workdir, id),
-        #[cfg(not(feature = "sqlite"))]
-        DetectKind::Sqlite => Err(no_sqlite(profile)),
-        DetectKind::Agy => agy::delete_session(id),
-        DetectKind::None => anyhow::bail!("{} keeps no conversation store", profile.name),
-    }
+    let Some(store) = crate::backend::store_for_detect(profile.detect.kind) else {
+        anyhow::bail!("{} keeps no conversation store", profile.name);
+    };
+    store.delete_session(profile, workdir, id)
 }
 
 /// Titles of the given conversations, each `(cwd, session id)`, as `(session id, title)`:
 /// one stat per Claude transcript, one query for opencode/agy. Unknown or untitled ones are left out.
 pub fn session_titles(profile: &Profile, sessions: &[(&str, &str)]) -> Vec<(String, String)> {
-    match profile.detect.kind {
-        DetectKind::FileGlob => claude::session_titles(profile, sessions),
-        DetectKind::Codex => codex::session_titles(profile, sessions),
-        #[cfg(feature = "sqlite")]
-        DetectKind::Sqlite => opencode::session_titles(&profile.detect.db, sessions),
-        #[cfg(feature = "sqlite")]
-        DetectKind::Agy => agy::session_titles(&profile.detect.db, sessions),
-        #[cfg(not(feature = "sqlite"))]
-        DetectKind::Sqlite | DetectKind::Agy => {
-            warn_no_sqlite(profile);
-            Vec::new()
-        }
-        DetectKind::None => Vec::new(),
-    }
+    crate::backend::store_for_detect(profile.detect.kind)
+        .map_or_else(Vec::new, |store| store.session_titles(profile, sessions))
 }
 
 /// User turn counts of the given conversations, each `(cwd, session id)`, as `(session id, turns)`.
 /// Conversations with 0 or unknown turns are left out.
 pub fn session_turns(profile: &Profile, sessions: &[(&str, &str)]) -> Vec<(String, u32)> {
-    match profile.detect.kind {
-        DetectKind::FileGlob => claude::session_turns(profile, sessions),
-        DetectKind::Codex => codex::session_turns(profile, sessions),
-        DetectKind::Agy => agy::session_turns(sessions),
-        DetectKind::Sqlite | DetectKind::None => Vec::new(),
-    }
+    crate::backend::store_for_detect(profile.detect.kind)
+        .map_or_else(Vec::new, |store| store.session_turns(profile, sessions))
 }
 
 /// Titles `(session id, title)` and user turn counts `(session id, turns)` returned together.
@@ -254,13 +223,9 @@ pub type TitlesAndTurns = (Vec<(String, String)>, Vec<(String, u32)>);
 
 /// Fetches both titles and user turn counts in one backend lookup where supported (Codex).
 pub fn session_titles_and_turns(profile: &Profile, sessions: &[(&str, &str)]) -> TitlesAndTurns {
-    match profile.detect.kind {
-        DetectKind::Codex => codex::session_titles_and_turns(profile, sessions),
-        _ => (
-            session_titles(profile, sessions),
-            session_turns(profile, sessions),
-        ),
-    }
+    crate::backend::store_for_detect(profile.detect.kind).map_or_else(Default::default, |store| {
+        store.session_titles_and_turns(profile, sessions)
+    })
 }
 
 #[cfg(test)]
@@ -270,7 +235,7 @@ pub(crate) fn codex_rollout_walk_count(root: &std::path::Path) -> usize {
 
 /// The error for a SQLite-backed `profile` when core is built without the `sqlite` feature.
 #[cfg(not(feature = "sqlite"))]
-fn no_sqlite(profile: &Profile) -> anyhow::Error {
+pub(crate) fn no_sqlite(profile: &Profile) -> anyhow::Error {
     anyhow::anyhow!(
         "{}: {:?} session detection needs protoagent-core's `sqlite` feature",
         profile.name,
@@ -280,7 +245,7 @@ fn no_sqlite(profile: &Profile) -> anyhow::Error {
 
 /// Prints [`no_sqlite`] to stderr once per process, for calls that return no error.
 #[cfg(not(feature = "sqlite"))]
-fn warn_no_sqlite(profile: &Profile) {
+pub(crate) fn warn_no_sqlite(profile: &Profile) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| eprintln!("protoagent: {}", no_sqlite(profile)));
 }
@@ -290,12 +255,8 @@ pub fn transcript_path(profile: &Profile, cwd: &str, session_id: &str) -> Option
     if session_id.is_empty() {
         return None;
     }
-    match profile.detect.kind {
-        DetectKind::FileGlob => Some(claude_transcript(&profile.detect.dir, cwd, session_id)),
-        DetectKind::Agy => Some(crate::paths::agy_transcript_path(session_id)),
-        DetectKind::Codex => codex_transcript(profile, session_id),
-        DetectKind::Sqlite | DetectKind::None => None,
-    }
+    crate::backend::store_for_detect(profile.detect.kind)
+        .and_then(|store| store.transcript_path(profile, cwd, session_id))
 }
 
 #[cfg(test)]

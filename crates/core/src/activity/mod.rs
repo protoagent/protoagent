@@ -276,23 +276,16 @@ fn models_of(v: &Value) -> Vec<ModelUsage> {
 
 /// Parses a transcript in the format of `kind` into an [`Activity`] feed.
 pub fn read_for(kind: crate::agent::AgentKind, data: &str) -> Activity {
-    match kind {
-        crate::agent::AgentKind::Claude => read(data),
-        crate::agent::AgentKind::Agy => agy::read(data),
-        crate::agent::AgentKind::Codex => codex::read(data),
-        crate::agent::AgentKind::Opencode | crate::agent::AgentKind::Generic => Activity::default(),
-    }
+    crate::backend::backend(kind)
+        .transcript()
+        .map_or_else(Activity::default, |t| t.read_activity(data))
 }
 
 /// The subagents of the session whose transcript is `path`, for agent family `kind`.
 pub fn subagents_for(kind: crate::agent::AgentKind, path: &std::path::Path) -> Vec<Subagent> {
-    match kind {
-        crate::agent::AgentKind::Claude => subagents(path),
-        crate::agent::AgentKind::Agy => agy::subagents(path),
-        crate::agent::AgentKind::Codex
-        | crate::agent::AgentKind::Opencode
-        | crate::agent::AgentKind::Generic => Vec::new(),
-    }
+    crate::backend::backend(kind)
+        .transcript()
+        .map_or_else(Vec::new, |t| t.subagents(path))
 }
 
 /// The subagents of the session whose transcript is `path` (`<session>/subagents/*.jsonl`,

@@ -884,17 +884,9 @@ fn cached_activity(
     }
     type Cache = HashMap<(std::path::PathBuf, crate::agent::AgentKind), Arc<Mutex<Entry>>>;
     static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
-    let files = match kind {
-        crate::agent::AgentKind::Claude => crate::extract::transcript_files(path),
-        crate::agent::AgentKind::Agy => {
-            let mut v = vec![path.to_path_buf()];
-            v.extend(crate::activity::agy::subagent_transcript_paths(path));
-            v
-        }
-        crate::agent::AgentKind::Codex
-        | crate::agent::AgentKind::Opencode
-        | crate::agent::AgentKind::Generic => vec![path.to_path_buf()],
-    };
+    let files = crate::backend::backend(kind)
+        .transcript()
+        .map_or_else(|| vec![path.to_path_buf()], |t| t.activity_files(path));
     let stamps: Stamps = files
         .iter()
         .map(|p| {

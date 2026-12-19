@@ -278,11 +278,18 @@ impl Profile {
 
 /// session_id comes from files/socket — must be quoted for `sh -c`.
 fn fill(template: &str, session_id: &str) -> String {
-    template
+    let mut out = template
         .replace("{session_id}", &crate::budgets::shell_quote(session_id))
-        .replace("{workdir}", "\"$PWD\"")
-        .replace("{hooks}", &claude_hooks())
-        .replace("{codex_hooks}", &codex_hooks())
+        .replace("{workdir}", "\"$PWD\"");
+    for b in crate::backend::all_backends() {
+        if let Some(h) = b.hooks() {
+            let placeholder = h.placeholder();
+            if out.contains(placeholder) {
+                out = out.replace(placeholder, &h.expand());
+            }
+        }
+    }
+    out
 }
 
 /// `{codex_hooks}`: Codex CLI config overrides that report turn completion to `protoagent hook`

@@ -150,9 +150,29 @@ pub struct StepResult {
 /// Bytes of a log's end searched for the `result` event: it is the last line Claude prints.
 const RESULT_TAIL: u64 = 256 * 1024;
 
+/// The last `result` event in a headless step's session log parsed with `kind`'s backend protocol.
+pub fn step_result_for(kind: crate::agent::AgentKind, log: &std::path::Path) -> Option<StepResult> {
+    let hp = crate::backend::backend(kind).headless()?;
+    let text = read_result_tail(log)?;
+    text.lines()
+        .rev()
+        .find_map(|l| hp.parse_step_result(l.trim()))
+}
+
 /// The last `result` event in a headless step's session log (NDJSON written through a PTY,
 /// lines end in `\r\n`); None while the step runs or for a session that is not headless.
 pub fn step_result(log: &std::path::Path) -> Option<StepResult> {
+    let text = read_result_tail(log)?;
+    text.lines().rev().find_map(|l| {
+        let trimmed = l.trim();
+        crate::backend::all_backends()
+            .iter()
+            .filter_map(|b| b.headless())
+            .find_map(|hp| hp.parse_step_result(trimmed))
+    })
+}
+
+fn read_result_tail(log: &std::path::Path) -> Option<String> {
     use std::io::{Read, Seek};
     let mut f = std::fs::File::open(log).ok()?;
     let len = f.metadata().ok()?.len();
@@ -160,38 +180,21 @@ pub fn step_result(log: &std::path::Path) -> Option<StepResult> {
         .ok()?;
     let mut tail = Vec::new();
     f.read_to_end(&mut tail).ok()?;
-    let text = String::from_utf8_lossy(&tail);
-    text.lines().rev().find_map(|l| {
-        let v: serde_json::Value = serde_json::from_str(l.trim()).ok()?;
-        if v["type"] == "result" {
-            return Some(StepResult {
-                subtype: v["subtype"].as_str().unwrap_or_default().into(),
-                is_error: v["is_error"] == true,
-                cost_usd: v["total_cost_usd"].as_f64().unwrap_or_default(),
-                turns: v["num_turns"].as_u64().unwrap_or_default(),
-                secs: v["duration_ms"].as_u64().unwrap_or_default() / 1000,
-                denials: v["permission_denials"].as_array().map_or(0, Vec::len),
-            });
+    Some(String::from_utf8_lossy(&tail).into_owned())
+}
+
+fn step_agent_kind(run: &Run, step_idx: usize) -> Option<crate::agent::AgentKind> {
+    let agent = match &run.pipeline.steps[step_idx].kind {
+        super::spec::StepKind::Agent { agent, .. } => agent.as_str(),
+        super::spec::StepKind::Role { role } => {
+            &run.roles
+                .iter()
+                .find(|r| r.id == *role || r.name == *role)?
+                .agent
         }
-        if v["event"] == "result" {
-            let r = &v["result"];
-            let is_error = r["status"] == "ERROR";
-            let subtype = r["finished_reason"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(if is_error { "error" } else { "success" })
-                .to_string();
-            return Some(StepResult {
-                subtype,
-                is_error,
-                cost_usd: 0.0,
-                turns: r["num_turns"].as_u64().unwrap_or_default(),
-                secs: r["duration_seconds"].as_f64().unwrap_or_default().round() as u64,
-                denials: r["denials"].as_array().map_or(0, Vec::len),
-            });
-        }
-        None
-    })
+        super::spec::StepKind::Run { .. } | super::spec::StepKind::Gate { .. } => return None,
+    };
+    Some(crate::agent::AgentKind::from_name(agent))
 }
 
 /// Results of the headless steps of `runs` that have one, by assignment id.
@@ -207,7 +210,14 @@ pub fn step_results(home: &std::path::Path, runs: &[Run]) -> HashMap<String, Ste
             else {
                 continue;
             };
-            if let Some(res) = step_result(&logs.join(format!("{id}.log"))) {
+            let log_path = logs.join(format!("{id}.log"));
+            let res = match step_agent_kind(r, i) {
+                Some(kind) if crate::backend::backend(kind).headless().is_some() => {
+                    step_result_for(kind, &log_path)
+                }
+                _ => step_result(&log_path),
+            };
+            if let Some(res) = res {
                 out.insert(id.to_string(), res);
             }
         }

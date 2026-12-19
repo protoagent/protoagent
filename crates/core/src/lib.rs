@@ -16,6 +16,7 @@
 
 pub mod activity;
 pub mod agent;
+pub mod backend;
 pub mod budgets;
 pub mod client;
 pub mod command_tracker;

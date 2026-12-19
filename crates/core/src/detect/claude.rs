@@ -41,13 +41,13 @@ pub fn claude_transcript(template: &str, cwd: &str, session_id: &str) -> PathBuf
     claude_dir(template, cwd).join(format!("{session_id}.jsonl"))
 }
 
-pub(super) fn session_exists(profile: &Profile, workdir: &str, session_id: &str) -> bool {
+pub(crate) fn session_exists(profile: &Profile, workdir: &str, session_id: &str) -> bool {
     dir_for(profile, workdir)
         .join(format!("{session_id}.jsonl"))
         .is_file()
 }
 
-pub(super) fn snapshot(profile: &Profile, workdir: &str) -> Marker {
+pub(crate) fn snapshot(profile: &Profile, workdir: &str) -> Marker {
     let dir = dir_for(profile, workdir);
     let files = jsonl_files(&dir);
     let (path, time) = files
@@ -56,15 +56,13 @@ pub(super) fn snapshot(profile: &Profile, workdir: &str) -> Marker {
         .cloned()
         .unwrap_or_default();
     let known = files.into_iter().map(|(p, _)| p).collect();
-    Marker {
-        kind: "file".into(),
-        path,
-        time,
-        known,
-    }
+    Marker::Claude { path, time, known }
 }
 
-pub(super) fn probe(profile: &Profile, workdir: &str, before: &Marker) -> Result<Option<String>> {
+pub(crate) fn probe(profile: &Profile, workdir: &str, before: &Marker) -> Result<Option<String>> {
+    let Marker::Claude { known, .. } = before else {
+        return Ok(None);
+    };
     let dir = dir_for(profile, workdir);
     let live = live_sessions();
     let newest = jsonl_files(&dir)
@@ -72,7 +70,7 @@ pub(super) fn probe(profile: &Profile, workdir: &str, before: &Marker) -> Result
         // known: paths before launch and ids already claimed by other sessions
         .filter(|(p, _)| {
             let id = std::path::Path::new(p).file_stem().unwrap_or_default();
-            !before.known.iter().any(|k| k == p || **k == *id)
+            !known.iter().any(|k| k == p || **k == *id)
         })
         // a new conversation opened in another app for the same folder is not ours
         .filter(|(p, _)| {
@@ -90,7 +88,7 @@ pub(super) fn probe(profile: &Profile, workdir: &str, before: &Marker) -> Result
     }))
 }
 
-pub(super) fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSession> {
+pub(crate) fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSession> {
     let now = crate::time::unix_now() as i64;
     jsonl_files(&dir_for(profile, workdir))
         .into_iter()
@@ -114,7 +112,7 @@ pub(super) fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSessio
         .collect()
 }
 
-pub(super) fn delete_session(profile: &Profile, workdir: &str, id: &str) -> Result<()> {
+pub(crate) fn delete_session(profile: &Profile, workdir: &str, id: &str) -> Result<()> {
     let file = claude_transcript(&profile.detect.dir, workdir, id);
     std::fs::remove_file(&file).with_context(|| format!("removing {}", file.display()))?;
     let side = file.with_extension("");
@@ -124,7 +122,7 @@ pub(super) fn delete_session(profile: &Profile, workdir: &str, id: &str) -> Resu
     Ok(())
 }
 
-pub(super) fn session_titles(
+pub(crate) fn session_titles(
     profile: &Profile,
     sessions: &[(&str, &str)],
 ) -> Vec<(String, String)> {
@@ -139,7 +137,7 @@ pub(super) fn session_titles(
         .collect()
 }
 
-pub(super) fn session_turns(profile: &Profile, sessions: &[(&str, &str)]) -> Vec<(String, u32)> {
+pub(crate) fn session_turns(profile: &Profile, sessions: &[(&str, &str)]) -> Vec<(String, u32)> {
     sessions
         .iter()
         .filter_map(|&(cwd, id)| {
@@ -269,8 +267,11 @@ mod tests {
         profile.detect.kind = DetectKind::FileGlob;
         profile.detect.dir = dir.to_string_lossy().into_owned();
         let m = snapshot(&profile, "/w");
-        assert!(!m.path.is_empty(), "{m:?}");
-        assert!(m.known.contains(&a.to_string_lossy().into_owned()), "{m:?}");
+        let super::Marker::Claude { path, known, .. } = &m else {
+            panic!("expected Marker::Claude, got {m:?}");
+        };
+        assert!(!path.is_empty(), "{m:?}");
+        assert!(known.contains(&a.to_string_lossy().into_owned()), "{m:?}");
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 

@@ -29,6 +29,7 @@ depend on `daemon`.
 **core** (`crates/core/src/`)
 - `store.rs` — assignment files, index, recents; `project.rs` — project snapshot for clients
 - `agent.rs` — CLI agent families (`AgentKind`) and their domain capabilities (`AgentCaps`)
+- `backend/` — static `&'static dyn AgentBackend` facade and sub-traits (`CliAdapter`, `ConversationStore`, `MoveBundle`, `TranscriptAdapter`, `HeadlessProtocol`, `HookAdapter`) per agent family (`claude`, `agy`, `codex`, `opencode`, `generic`)
 - `profiles.rs` — agent profiles (TOML, layers); `roles.rs` — project roles (`roles.json`)
 - `detect/` — agent session id detection, history and live sessions (`claude`, `agy`, `codex`, `opencode`, `live`); `extract.rs` — artifacts from output (ANSI-strip + regex + OSC 8/9/99/777/7501)
 - `activity/` — Claude, `agy`, and Codex transcripts by turns and notable steps (Activity tab); `summary.rs` — session summaries

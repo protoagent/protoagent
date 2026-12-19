@@ -64,85 +64,12 @@ impl Session {
     }
 }
 
-/// Signals parsed from NDJSON lines emitted by a headless `stream-json` session (`agy` or Claude).
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum HeadlessEvent {
-    Init(String),
-    TurnStart,
-    TurnEnd(String),
-    /// `can_use_tool`: the request id and the tool's name
-    Ask(String, String),
-    /// `control_cancel_request`: the CLI withdrew that question
-    Cancel(String),
-    /// `control_response`: the reply to our control request of that id
-    Reply(String, Result<serde_json::Value, String>),
-}
-
-fn parse_headless_line(line: &str, capture_init: bool) -> Option<HeadlessEvent> {
-    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-    if let Some(ev) = v["event"].as_str() {
-        // Agy stream-json protocol (`{"event":"init"|"user"|"assistant"|"result",...}`)
-        return match ev {
-            "init" if capture_init => v["conversation_id"]
-                .as_str()
-                .or_else(|| v["init"]["conversation_id"].as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| HeadlessEvent::Init(s.to_string())),
-            "user" | "assistant" | "tool_call" | "planner_response" => {
-                Some(HeadlessEvent::TurnStart)
-            }
-            "result" => {
-                let msg = v["result"]["response"]
-                    .as_str()
-                    .or_else(|| v["response"].as_str())
-                    .unwrap_or_default()
-                    .lines()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or_default()
-                    .trim();
-                Some(HeadlessEvent::TurnEnd(msg.chars().take(120).collect()))
-            }
-            _ => None,
-        };
-    }
-    match v["type"].as_str() {
-        // Claude stream-json protocol
-        Some("system") if capture_init && v["subtype"].as_str() == Some("init") => v["session_id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(|s| HeadlessEvent::Init(s.to_string())),
-        Some("user" | "assistant" | "stream_event") => Some(HeadlessEvent::TurnStart),
-        Some("control_request" | "control_cancel_request" | "control_response") => {
-            match protoagent_core::feed::control(&v)? {
-                protoagent_core::feed::Control::Ask {
-                    request_id,
-                    tool_name,
-                } => Some(HeadlessEvent::Ask(request_id, tool_name)),
-                protoagent_core::feed::Control::Cancel { request_id } => {
-                    Some(HeadlessEvent::Cancel(request_id))
-                }
-                protoagent_core::feed::Control::Reply { request_id, result } => {
-                    Some(HeadlessEvent::Reply(request_id, result))
-                }
-            }
-        }
-        Some("result") => {
-            let msg = v["result"]
-                .as_str()
-                .unwrap_or_default()
-                .lines()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or_default()
-                .trim();
-            Some(HeadlessEvent::TurnEnd(msg.chars().take(120).collect()))
-        }
-        _ => None,
-    }
-}
+use protoagent_core::backend::{backend, HeadlessEvent, HeadlessProtocol};
 
 /// Incrementally scans NDJSON lines from a headless session's stdout pipe for `init`
 /// (`agent_session_id` capture) and turn start/end transitions (`Event::Submit` / `Event::TurnEnd`).
 struct HeadlessStreamScanner {
+    protocol: Option<&'static dyn HeadlessProtocol>,
     buf: Vec<u8>,
     init_known: bool,
     discarding_line: bool,
@@ -153,8 +80,9 @@ impl HeadlessStreamScanner {
     /// `can_use_tool` (a Write of a big file) would leave its turn waiting for good.
     const MAX_LINE_BYTES: usize = 64 << 20;
 
-    fn new(init_known: bool) -> Self {
+    fn new(kind: protoagent_core::agent::AgentKind, init_known: bool) -> Self {
         Self {
+            protocol: backend(kind).headless(),
             buf: Vec::new(),
             init_known,
             discarding_line: false,
@@ -162,6 +90,9 @@ impl HeadlessStreamScanner {
     }
 
     fn feed(&mut self, data: &[u8]) -> Vec<HeadlessEvent> {
+        let Some(protocol) = self.protocol else {
+            return Vec::new();
+        };
         let mut events = Vec::new();
         let mut rest = data;
         while !rest.is_empty() {
@@ -178,7 +109,7 @@ impl HeadlessStreamScanner {
                     self.buf.extend_from_slice(&rest[..nl]);
                     let line = String::from_utf8_lossy(&self.buf).into_owned();
                     self.buf.clear();
-                    if let Some(ev) = parse_headless_line(&line, !self.init_known) {
+                    if let Some(ev) = protocol.parse_event(&line, !self.init_known) {
                         if matches!(ev, HeadlessEvent::Init(_)) {
                             self.init_known = true;
                         }
@@ -226,6 +157,7 @@ impl Manager {
             }
         };
         let mut headless_scan = HeadlessStreamScanner::new(
+            session.kind,
             !session.headless || !session.info.lock().unwrap().agent_session_id.is_empty(),
         );
         let mut reader = child.take_reader()?;
@@ -549,7 +481,8 @@ mod tests {
 
     #[test]
     fn headless_stream_scanner_sees_questions_and_their_cancel() {
-        let mut claude = HeadlessStreamScanner::new(true);
+        let mut claude =
+            HeadlessStreamScanner::new(protoagent_core::agent::AgentKind::Claude, true);
         assert_eq!(
             claude.feed(
                 b"{\"type\":\"control_request\",\"request_id\":\"r1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\"}}\n\
@@ -565,7 +498,7 @@ mod tests {
 
     #[test]
     fn headless_stream_scanner_captures_init_and_turn_events_across_chunks() {
-        let mut agy = HeadlessStreamScanner::new(false);
+        let mut agy = HeadlessStreamScanner::new(protoagent_core::agent::AgentKind::Agy, false);
         assert!(agy.feed(br#"{"event":"in"#).is_empty());
         assert_eq!(
             agy.feed(
@@ -588,7 +521,8 @@ mod tests {
             vec![HeadlessEvent::TurnStart]
         );
 
-        let mut claude = HeadlessStreamScanner::new(false);
+        let mut claude =
+            HeadlessStreamScanner::new(protoagent_core::agent::AgentKind::Claude, false);
         assert_eq!(
             claude.feed(
                 b"{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sid-1\"}\n\
@@ -602,7 +536,7 @@ mod tests {
             ]
         );
 
-        let mut known = HeadlessStreamScanner::new(true);
+        let mut known = HeadlessStreamScanner::new(protoagent_core::agent::AgentKind::Agy, true);
         assert_eq!(
             known.feed(b"{\"event\":\"init\",\"conversation_id\":\"conv-abc\"}\n"),
             Vec::<HeadlessEvent>::new()

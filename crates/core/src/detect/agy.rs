@@ -486,7 +486,7 @@ fn open_ro(db: &str) -> Option<rusqlite::Connection> {
 #[cfg(feature = "sqlite")]
 /// Checks whether a session exists either in `conversation_summaries.db` or as a per-conversation
 /// database `conversations/<id>.db` next to it.
-pub(super) fn session_exists(db: &str, session_id: &str) -> bool {
+pub(crate) fn session_exists(db: &str, session_id: &str) -> bool {
     if let Some(conn) = open_ro(db) {
         let found = conn
             .query_row(
@@ -506,21 +506,25 @@ pub(super) fn session_exists(db: &str, session_id: &str) -> bool {
 }
 
 #[cfg(feature = "sqlite")]
-pub(super) fn snapshot(db_path: &str, workdir: &str) -> Marker {
-    let mut m = Marker {
-        kind: "agy".into(),
-        path: db_path.to_string(),
-        time: 0,
-        known: Vec::new(),
-    };
+pub(crate) fn snapshot(db_path: &str, workdir: &str) -> Marker {
+    let mut time = 0i64;
+    let mut known = Vec::new();
     let Some(conn) = open_ro(db_path) else {
-        return m;
+        return Marker::Agy {
+            db_path: db_path.to_string(),
+            time,
+            known,
+        };
     };
     let q = "SELECT conversation_id, last_modified_time, workspace_uris \
              FROM conversation_summaries \
              WHERE parent_conversation_id = '' AND nesting_depth = 0 AND killed = 0";
     let Ok(mut stmt) = conn.prepare(q) else {
-        return m;
+        return Marker::Agy {
+            db_path: db_path.to_string(),
+            time,
+            known,
+        };
     };
     let Ok(rows) = stmt.query_map([], |r| {
         Ok((
@@ -529,26 +533,34 @@ pub(super) fn snapshot(db_path: &str, workdir: &str) -> Marker {
             r.get::<_, String>(2)?,
         ))
     }) else {
-        return m;
+        return Marker::Agy {
+            db_path: db_path.to_string(),
+            time,
+            known,
+        };
     };
     let norm_wd = normalize_path(workdir);
     for (id, ts, uris) in rows.flatten() {
         if matches_workdir(&uris, &norm_wd) {
             if let Some(secs) = crate::time::secs(&ts) {
-                m.time = m.time.max(secs);
+                time = time.max(secs);
             }
-            m.known.push(id);
+            known.push(id);
         }
     }
-    m
+    Marker::Agy {
+        db_path: db_path.to_string(),
+        time,
+        known,
+    }
 }
 
 #[cfg(feature = "sqlite")]
-pub(super) fn probe(workdir: &str, before: &Marker) -> Result<Option<String>> {
-    if before.kind != "agy" {
+pub(crate) fn probe(workdir: &str, before: &Marker) -> Result<Option<String>> {
+    let Marker::Agy { db_path, known, .. } = before else {
         return Ok(None);
-    }
-    let Some(conn) = open_ro(&before.path) else {
+    };
+    let Some(conn) = open_ro(db_path) else {
         return Ok(None);
     };
     let q = "SELECT conversation_id, last_modified_time, workspace_uris \
@@ -572,7 +584,7 @@ pub(super) fn probe(workdir: &str, before: &Marker) -> Result<Option<String>> {
     let newest = rows
         .flatten()
         .filter(|(id, _, uris)| {
-            !before.known.iter().any(|k| k == id)
+            !known.iter().any(|k| k == id)
                 && matches_workdir(uris, &norm_wd)
                 && live.get(id).is_none_or(|h| h == "protoagent")
         })
@@ -581,7 +593,7 @@ pub(super) fn probe(workdir: &str, before: &Marker) -> Result<Option<String>> {
 }
 
 #[cfg(feature = "sqlite")]
-pub(super) fn list_sessions(db: &str, workdir: &str) -> Vec<AgentSession> {
+pub(crate) fn list_sessions(db: &str, workdir: &str) -> Vec<AgentSession> {
     let Some(conn) = open_ro(db) else {
         return Vec::new();
     };
@@ -625,7 +637,7 @@ pub(super) fn list_sessions(db: &str, workdir: &str) -> Vec<AgentSession> {
 }
 
 #[cfg(feature = "sqlite")]
-pub(super) fn session_titles(db: &str, sessions: &[(&str, &str)]) -> Vec<(String, String)> {
+pub(crate) fn session_titles(db: &str, sessions: &[(&str, &str)]) -> Vec<(String, String)> {
     if sessions.is_empty() {
         return Vec::new();
     }
@@ -661,7 +673,7 @@ pub(super) fn session_titles(db: &str, sessions: &[(&str, &str)]) -> Vec<(String
 }
 
 /// User turn counts of `agy` conversations from their `transcript.jsonl`, cached by mtime.
-pub(super) fn session_turns(sessions: &[(&str, &str)]) -> Vec<(String, u32)> {
+pub(crate) fn session_turns(sessions: &[(&str, &str)]) -> Vec<(String, u32)> {
     sessions
         .iter()
         .filter_map(|&(_, id)| {
@@ -747,7 +759,7 @@ fn count_agy_turns(path: &Path) -> u32 {
 
 /// Removes an `agy` conversation via `agy conversations clean --yes <id>` (using `spawn_own` so
 /// the daemon's subreaper does not race with its exit).
-pub(super) fn delete_session(id: &str) -> Result<()> {
+pub(crate) fn delete_session(id: &str) -> Result<()> {
     anyhow::ensure!(!id.starts_with('-'), "bad conversation id {id:?}");
     let mut cmd = std::process::Command::new("agy");
     strip_agy_env(&mut cmd);
@@ -985,7 +997,10 @@ mod tests {
         );
 
         let before = detect::snapshot(&profile, wd);
-        assert_eq!(before.known, vec!["old-1"]);
+        let Marker::Agy { known, .. } = &before else {
+            panic!("expected Marker::Agy, got {before:?}");
+        };
+        assert_eq!(known, &vec!["old-1".to_string()]);
         assert!(detect::session_exists(&profile, wd, "old-1"));
         assert!(!detect::session_exists(&profile, wd, "missing"));
 

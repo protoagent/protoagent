@@ -1,0 +1,404 @@
+//! Static zero-allocation facade consolidating per-agent backend logic behind sub-traits.
+//!
+//! Each [`AgentKind`] maps exhaustively via [`backend`] to a zero-sized static
+//! [`AgentBackend`] implementation exposing only the sub-traits that agent family supports
+//! ([`CliAdapter`], [`ConversationStore`], [`MoveBundle`], [`TranscriptAdapter`],
+//! [`HeadlessProtocol`], [`HookAdapter`]). Adding a new coding agent adds one module here
+//! and one arm in [`backend`] and [`store_for_detect`].
+
+mod agy;
+mod claude;
+mod codex;
+mod generic;
+mod opencode;
+
+use crate::activity::{Activity, Subagent};
+use crate::agent::{AgentCaps, AgentKind, PromptArg};
+use crate::detect::{AgentSession, Marker, TitlesAndTurns};
+use crate::extract::TranscriptFormat;
+use crate::feed::Feed;
+use crate::pipeline::StepResult;
+use crate::profiles::{DetectKind, Profile};
+use crate::storage::ClientStorage;
+use crate::store::Assignment;
+use anyhow::Result;
+use std::path::{Path, PathBuf};
+
+/// Signals parsed from NDJSON lines emitted by a headless `stream-json` session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeadlessEvent {
+    Init(String),
+    TurnStart,
+    TurnEnd(String),
+    /// `can_use_tool`: the request id and the tool's name.
+    Ask(String, String),
+    /// `control_cancel_request`: the CLI withdrew that question.
+    Cancel(String),
+    /// `control_response`: the reply to our control request of that id.
+    Reply(String, Result<serde_json::Value, String>),
+}
+
+/// Unified backend facade for a single [`AgentKind`].
+pub trait AgentBackend: Sync {
+    fn kind(&self) -> AgentKind;
+    fn caps(&self) -> &'static AgentCaps;
+    fn cli(&self) -> &'static dyn CliAdapter;
+    fn store(&self) -> Option<&'static dyn ConversationStore> {
+        None
+    }
+    fn transcript(&self) -> Option<&'static dyn TranscriptAdapter> {
+        None
+    }
+    fn headless(&self) -> Option<&'static dyn HeadlessProtocol> {
+        None
+    }
+    fn hooks(&self) -> Option<&'static dyn HookAdapter> {
+        None
+    }
+}
+
+/// CLI argument formatting, environment overrides, and session-id validation for an agent.
+pub trait CliAdapter: Sync {
+    /// Quoted tail of the agent command for `sh -c`; `fresh` is a start from scratch.
+    fn format_cmd_suffix(&self, assignment: &Assignment, fresh: bool) -> String;
+
+    /// Extra environment variables inserted when launching a headless session.
+    fn headless_env(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
+
+    /// Rejects session ids that the agent CLI would misinterpret (e.g. leading `-`).
+    fn validate_session_id(&self, _session_id: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// CLI flags for an interactive headless session over NDJSON pipes.
+    fn headless_interactive_args(&self) -> &'static [&'static str] {
+        &[]
+    }
+}
+
+/// On-disk conversation store discovery, listing, deletion, and metadata lookup.
+pub trait ConversationStore: Sync {
+    fn session_exists(&self, profile: &Profile, workdir: &str, session_id: &str) -> bool;
+    fn snapshot(&self, profile: &Profile, workdir: &str) -> Marker;
+    fn probe(&self, profile: &Profile, workdir: &str, before: &Marker) -> Result<Option<String>>;
+    fn list_sessions(&self, profile: &Profile, workdir: &str) -> Vec<AgentSession>;
+    fn delete_session(&self, profile: &Profile, workdir: &str, id: &str) -> Result<()>;
+    fn session_titles(&self, profile: &Profile, sessions: &[(&str, &str)])
+        -> Vec<(String, String)>;
+    fn session_turns(&self, profile: &Profile, sessions: &[(&str, &str)]) -> Vec<(String, u32)>;
+
+    /// Fetches titles and user turn counts together (overridden when one scan reads both).
+    fn session_titles_and_turns(
+        &self,
+        profile: &Profile,
+        sessions: &[(&str, &str)],
+    ) -> TitlesAndTurns {
+        (
+            self.session_titles(profile, sessions),
+            self.session_turns(profile, sessions),
+        )
+    }
+
+    fn transcript_path(&self, profile: &Profile, cwd: &str, session_id: &str) -> Option<PathBuf>;
+
+    /// Cross-node conversation bundle export/import, if this store supports moving sessions.
+    fn move_bundle(&self) -> Option<&'static dyn MoveBundle> {
+        None
+    }
+}
+
+/// Agent-agnostic bundle packing/unpacking for cross-node session moves.
+pub trait MoveBundle: Sync {
+    /// Whether `profile` uses a conversation store layout this bundle can pack and unpack.
+    fn supports_profile(&self, profile: &Profile) -> bool;
+    /// Verifies that the source conversation files exist on disk before starting a move.
+    fn verify_source(&self, profile: &Profile, cwd: &str, sid: &str) -> Result<()>;
+    /// Total byte size of the conversation files to move.
+    fn byte_size(&self, profile: &Profile, cwd: &str, sid: &str) -> u64;
+    /// Copies the conversation payload into `out_dir`.
+    fn export(&self, profile: &Profile, cwd: &str, sid: &str, out_dir: &Path) -> Result<()>;
+    /// Ensures `sid` does not already exist in the target store before import.
+    fn ensure_target_absent(&self, profile: &Profile, cwd: &str, sid: &str) -> Result<()>;
+    /// Restores the conversation payload from `from_dir` into the target store.
+    fn import(&self, profile: &Profile, cwd: &str, sid: &str, from_dir: &Path) -> Result<()>;
+}
+
+/// Transcript parsing, activity feed, subagent listing, and disk-storage measurement.
+pub trait TranscriptAdapter: Sync {
+    fn format(&self) -> TranscriptFormat;
+    fn read_activity(&self, data: &str) -> Activity;
+    fn subagents(&self, path: &Path) -> Vec<Subagent>;
+
+    /// Files whose `(mtime, size)` changes invalidate the cached [`Activity`] for `path`.
+    fn activity_files(&self, path: &Path) -> Vec<PathBuf> {
+        vec![path.to_path_buf()]
+    }
+
+    fn storage(&self) -> &'static dyn ClientStorage;
+}
+
+/// NDJSON dialect parser and formatter for headless (`stream-json`) sessions.
+pub trait HeadlessProtocol: Sync {
+    fn parse_event(&self, line: &str, capture_init: bool) -> Option<HeadlessEvent>;
+    fn apply_feed_line(&self, feed: &mut Feed, line: &str);
+    fn parse_step_result(&self, line: &str) -> Option<StepResult>;
+    fn user_message_with_images(&self, text: &str, images: &[(String, String)]) -> String;
+}
+
+/// Profile command template hook placeholder expansion (e.g. `{hooks}`, `{codex_hooks}`).
+pub trait HookAdapter: Sync {
+    fn placeholder(&self) -> &'static str;
+    fn expand(&self) -> String;
+}
+
+/// Returns the static backend implementation for `kind`.
+pub fn backend(kind: AgentKind) -> &'static dyn AgentBackend {
+    match kind {
+        AgentKind::Claude => &claude::BACKEND,
+        AgentKind::Agy => &agy::BACKEND,
+        AgentKind::Codex => &codex::BACKEND,
+        AgentKind::Opencode => &opencode::BACKEND,
+        AgentKind::Generic => &generic::BACKEND,
+    }
+}
+
+/// All registered agent backends (used for hook placeholder expansion and dialect fallback).
+pub fn all_backends() -> &'static [&'static dyn AgentBackend] {
+    static ALL: [&dyn AgentBackend; 5] = [
+        &claude::BACKEND,
+        &agy::BACKEND,
+        &codex::BACKEND,
+        &opencode::BACKEND,
+        &generic::BACKEND,
+    ];
+    &ALL
+}
+
+/// Returns the conversation store backend matching a profile's [`DetectKind`].
+pub fn store_for_detect(kind: DetectKind) -> Option<&'static dyn ConversationStore> {
+    match kind {
+        DetectKind::FileGlob => claude::BACKEND.store(),
+        DetectKind::Agy => agy::BACKEND.store(),
+        DetectKind::Codex => codex::BACKEND.store(),
+        DetectKind::Sqlite => opencode::BACKEND.store(),
+        DetectKind::None => None,
+    }
+}
+
+/// Shared `sh -c` suffix formatter for CLI adapters.
+pub(crate) fn format_default_cmd_suffix(
+    kind: AgentKind,
+    assignment: &Assignment,
+    fresh: bool,
+    map_prompt_flag: impl FnOnce(&'static str, &[String]) -> &'static str,
+) -> String {
+    let mut out = String::new();
+    let prompt_arg = AgentKind::prompt_arg_for_kind(kind, &assignment.agent);
+    let has_prompt = fresh && !assignment.prompt.trim().is_empty();
+    if has_prompt {
+        match prompt_arg {
+            PromptArg::Positional => {
+                out.push(' ');
+                out.push_str(&crate::budgets::shell_quote(&assignment.prompt));
+            }
+            PromptArg::Flag(flag) => {
+                let flag = map_prompt_flag(flag, &assignment.args);
+                out.push(' ');
+                out.push_str(flag);
+                out.push(' ');
+                out.push_str(&crate::budgets::shell_quote(&assignment.prompt));
+            }
+            PromptArg::None | PromptArg::Trailing => {}
+        }
+    }
+    let drop_effort = if kind.caps().supports_effort {
+        let mut model = None;
+        let mut args_it = assignment.args.iter();
+        while let Some(a) = args_it.next() {
+            if a == "--model" {
+                model = args_it.next().map(String::as_str);
+            } else if let Some(val) = a.strip_prefix("--model=") {
+                model = Some(val);
+            }
+        }
+        !kind.model_supports_effort(model.unwrap_or(""))
+    } else {
+        false
+    };
+    let mut it = assignment.args.iter();
+    while let Some(a) = it.next() {
+        if drop_effort {
+            if a == "--effort" {
+                let _ = it.next();
+                continue;
+            }
+            if a.starts_with("--effort=") {
+                continue;
+            }
+        }
+        out.push(' ');
+        out.push_str(&crate::budgets::shell_quote(a));
+    }
+    if has_prompt && prompt_arg == PromptArg::Trailing {
+        out.push_str(" -- ");
+        out.push_str(&crate::budgets::shell_quote(&assignment.prompt));
+    }
+    out
+}
+
+/// Returns sorted regular files under `dir`, recursively (skipping symlinks).
+pub(crate) fn walk_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(ft) = e.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let p = e.path();
+        if ft.is_dir() {
+            out.extend(walk_files(&p));
+        } else if ft.is_file() {
+            out.push(p);
+        }
+    }
+    out.sort();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_returns_expected_sub_traits_for_all_kinds() {
+        let claude = backend(AgentKind::Claude);
+        assert_eq!(claude.kind(), AgentKind::Claude);
+        assert_eq!(claude.caps(), AgentKind::Claude.caps());
+        assert!(claude.store().is_some());
+        assert!(claude.store().unwrap().move_bundle().is_some());
+        assert!(claude.transcript().is_some());
+        assert!(claude.headless().is_some());
+        assert!(claude.hooks().is_some());
+        assert_eq!(claude.cli().headless_env().len(), 2);
+
+        let agy = backend(AgentKind::Agy);
+        assert_eq!(agy.kind(), AgentKind::Agy);
+        assert_eq!(agy.caps(), AgentKind::Agy.caps());
+        assert!(agy.store().is_some());
+        assert!(agy.store().unwrap().move_bundle().is_some());
+        assert!(agy.transcript().is_some());
+        assert!(agy.headless().is_some());
+        assert!(agy.hooks().is_none());
+
+        let codex = backend(AgentKind::Codex);
+        assert_eq!(codex.kind(), AgentKind::Codex);
+        assert_eq!(codex.caps(), AgentKind::Codex.caps());
+        assert!(codex.store().is_some());
+        assert!(codex.store().unwrap().move_bundle().is_none());
+        assert!(codex.transcript().is_some());
+        assert!(codex.headless().is_none());
+        assert!(codex.hooks().is_some());
+        assert!(codex.cli().validate_session_id("--last").is_err());
+
+        let opencode = backend(AgentKind::Opencode);
+        assert_eq!(opencode.kind(), AgentKind::Opencode);
+        assert_eq!(opencode.caps(), AgentKind::Opencode.caps());
+        assert!(opencode.store().is_some());
+        assert!(opencode.store().unwrap().move_bundle().is_none());
+        assert!(opencode.transcript().is_none());
+        assert!(opencode.headless().is_none());
+        assert!(opencode.hooks().is_none());
+
+        let generic = backend(AgentKind::Generic);
+        assert_eq!(generic.kind(), AgentKind::Generic);
+        assert_eq!(generic.caps(), AgentKind::Generic.caps());
+        assert!(generic.store().is_none());
+        assert!(generic.transcript().is_none());
+        assert!(generic.headless().is_none());
+        assert!(generic.hooks().is_none());
+    }
+
+    #[test]
+    fn headless_protocols_dispatch_strictly_by_backend() {
+        let claude_hp = backend(AgentKind::Claude).headless().unwrap();
+        let agy_hp = backend(AgentKind::Agy).headless().unwrap();
+
+        let agy_init = r#"{"event":"init","conversation_id":"conv-1"}"#;
+        let claude_init = r#"{"type":"system","subtype":"init","session_id":"sid-1"}"#;
+
+        assert_eq!(
+            claude_hp.parse_event(claude_init, true),
+            Some(HeadlessEvent::Init("sid-1".into()))
+        );
+        assert_eq!(claude_hp.parse_event(agy_init, true), None);
+
+        assert_eq!(
+            agy_hp.parse_event(agy_init, true),
+            Some(HeadlessEvent::Init("conv-1".into()))
+        );
+        assert_eq!(agy_hp.parse_event(claude_init, true), None);
+
+        let mut claude_feed = Feed::default();
+        claude_feed.apply_for(
+            AgentKind::Claude,
+            r#"{"event":"user","message":{"content":"wrong dialect"}}"#,
+        );
+        assert!(claude_feed.items.is_empty());
+
+        let mut agy_feed = Feed::default();
+        agy_feed.apply_for(
+            AgentKind::Agy,
+            r#"{"type":"user","message":{"content":"wrong dialect"}}"#,
+        );
+        assert!(agy_feed.items.is_empty());
+    }
+
+    #[test]
+    fn step_result_parses_strictly_by_backend() {
+        let claude_hp = backend(AgentKind::Claude).headless().unwrap();
+        let agy_hp = backend(AgentKind::Agy).headless().unwrap();
+
+        let claude_line = r#"{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.25,"num_turns":3,"duration_ms":4200,"permission_denials":[]}"#;
+        let agy_line = r#"{"event":"result","result":{"status":"ERROR","finished_reason":"max_turns","num_turns":5,"duration_seconds":9.4,"denials":["bash"]}}"#;
+
+        let cr = claude_hp.parse_step_result(claude_line).unwrap();
+        assert_eq!(cr.subtype, "success");
+        assert_eq!(cr.turns, 3);
+        assert!(claude_hp.parse_step_result(agy_line).is_none());
+
+        let ar = agy_hp.parse_step_result(agy_line).unwrap();
+        assert!(ar.is_error);
+        assert_eq!(ar.subtype, "max_turns");
+        assert_eq!(ar.turns, 5);
+        assert_eq!(ar.secs, 9);
+        assert_eq!(ar.denials, 1);
+        assert!(agy_hp.parse_step_result(claude_line).is_none());
+    }
+
+    #[test]
+    fn hook_adapters_expand_placeholders_via_profiles() {
+        let claude_profile = Profile::builtin("claude").unwrap();
+        assert!(claude_profile.launch_cmd("abc").contains("--settings "));
+
+        let codex_profile = Profile::builtin("codex").unwrap();
+        let codex_cmd = codex_profile.launch_cmd("abc");
+        assert!(codex_cmd.contains("notify="));
+        assert!(codex_cmd.contains("osc9"));
+
+        let generic = Profile::builtin("shell").unwrap();
+        assert_eq!(generic.launch_cmd("abc"), generic.launch);
+    }
+
+    #[test]
+    fn store_for_detect_maps_all_detect_kinds() {
+        assert!(store_for_detect(DetectKind::FileGlob).is_some());
+        assert!(store_for_detect(DetectKind::Agy).is_some());
+        assert!(store_for_detect(DetectKind::Codex).is_some());
+        assert!(store_for_detect(DetectKind::Sqlite).is_some());
+        assert!(store_for_detect(DetectKind::None).is_none());
+    }
+}
