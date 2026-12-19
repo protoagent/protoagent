@@ -7,9 +7,7 @@ impl App {
     pub(in crate::app) fn handle_feed_control(&mut self, msg: TermMsg) -> Task<Msg> {
         match msg {
             TermMsg::FeedSetModel(session, model) => {
-                let kind = self
-                    .find(&session)
-                    .map(|(_, a)| protoagent_core::agent::AgentKind::from_name(&a.agent));
+                let kind = self.find(&session).map(|(p, a)| p.resolved_kind(a));
                 if let Some(t) = self.ws.terms.get_mut(&session) {
                     t.model = Some(model.clone());
                     if kind.is_some_and(|k| !k.model_supports_effort(&model)) {
@@ -22,9 +20,8 @@ impl App {
                 let Some((p, a)) = self.find(&session) else {
                     return Task::none();
                 };
-                let kind =
-                    kind.unwrap_or_else(|| protoagent_core::agent::AgentKind::from_name(&a.agent));
-                feed_strategy::for_agent(kind).set_model(session, &p.path, a, model)
+                let kind = kind.unwrap_or_else(|| p.resolved_kind(a));
+                feed_strategy::for_agent(kind).set_model(kind, session, &p.path, a, model)
             }
             TermMsg::FeedSetEffort(session, level) => {
                 if let Some(t) = self.ws.terms.get_mut(&session) {
@@ -33,8 +30,8 @@ impl App {
                 let Some((p, a)) = self.find(&session) else {
                     return Task::none();
                 };
-                let kind = protoagent_core::agent::AgentKind::from_name(&a.agent);
-                feed_strategy::for_agent(kind).set_effort(session, &p.path, a, level)
+                let kind = p.resolved_kind(a);
+                feed_strategy::for_agent(kind).set_effort(kind, session, &p.path, a, level)
             }
             TermMsg::FeedSetSubModel(session, role, model) => {
                 if let Some(t) = self.ws.terms.get_mut(&session) {
@@ -47,8 +44,8 @@ impl App {
                 let Some((p, a)) = self.find(&session) else {
                     return Task::none();
                 };
-                let kind = protoagent_core::agent::AgentKind::from_name(&a.agent);
-                feed_strategy::for_agent(kind).set_sub_model(session, &p.path, a, role, model)
+                let kind = p.resolved_kind(a);
+                feed_strategy::for_agent(kind).set_sub_model(kind, session, &p.path, a, role, model)
             }
             TermMsg::FeedEffortSet(session, level, res) => {
                 if let Err(e) = res {
@@ -87,8 +84,8 @@ impl App {
                 }
                 let kind = self
                     .find(&session)
-                    .map_or(protoagent_core::agent::AgentKind::Generic, |(_, a)| {
-                        protoagent_core::agent::AgentKind::from_name(&a.agent)
+                    .map_or(protoagent_core::agent::AgentKind::Generic, |(p, a)| {
+                        p.resolved_kind(a)
                     });
                 feed_strategy::for_agent(kind).stop(session)
             }
@@ -150,9 +147,8 @@ impl App {
                 Task::none()
             }
             TermMsg::FeedModels(session) => {
-                let supports_live = self.find(&session).is_some_and(|(_, a)| {
-                    let kind = protoagent_core::agent::AgentKind::from_name(&a.agent);
-                    feed_strategy::for_agent(kind).supports_live_catalog()
+                let supports_live = self.find(&session).is_some_and(|(p, a)| {
+                    feed_strategy::for_agent(p.resolved_kind(a)).supports_live_catalog()
                 });
                 if !supports_live
                     || !self

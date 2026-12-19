@@ -171,14 +171,13 @@ impl App {
                                 t.draft = t.draft_editor.text();
                             }
                         } else if let Ok(img) = cb.get_image() {
-                            // `agy` stream-json only accepts text content, not Anthropic base64
-                            // image blocks — upload/save the PNG on the session's node and paste
-                            // its path into the composer instead.
-                            let is_agy = self.find(&k).is_some_and(|(_, a)| {
-                                protoagent_core::agent::AgentKind::from_name(&a.agent)
-                                    == protoagent_core::agent::AgentKind::Agy
-                            });
-                            if is_agy {
+                            // Agents without `headless_images` (e.g. `agy`) only accept text
+                            // content on stream-json stdin — upload/save the PNG on the session's
+                            // node and paste its path into the composer instead.
+                            let accepts_images = self
+                                .find(&k)
+                                .is_some_and(|(p, a)| p.resolved_kind(a).caps().headless_images);
+                            if !accepts_images {
                                 return paste_image(k, img);
                             }
                             if let (Some(t), Ok(att)) =
@@ -512,13 +511,21 @@ impl App {
     }
 
     /// Purely derives composer model catalog and CLI defaults (`--model`, `--effort`) from
-    /// `App` + `Assignment` via the agent's [`feed_strategy::FeedStrategy`].
-    pub(crate) fn composer_defaults(&self, a: &Assignment) -> crate::views::feed::ComposerDefaults {
-        let kind = protoagent_core::agent::AgentKind::from_name(&a.agent);
+    /// `App` + resolved `AgentKind` + `Assignment` via the agent's [`feed_strategy::FeedStrategy`].
+    pub(crate) fn composer_defaults_for(
+        &self,
+        kind: protoagent_core::agent::AgentKind,
+        a: &Assignment,
+    ) -> crate::views::feed::ComposerDefaults {
         let catalogs = feed_strategy::ModelCatalogs {
             agy: &self.launch.agy_models,
         };
-        feed_strategy::for_agent(kind).composer_defaults(a, catalogs)
+        feed_strategy::for_agent(kind).composer_defaults(kind, a, catalogs)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn composer_defaults(&self, a: &Assignment) -> crate::views::feed::ComposerDefaults {
+        self.composer_defaults_for(protoagent_core::agent::AgentKind::from_name(&a.agent), a)
     }
 
     /// Initializes feed composer metadata (slash commands, and `initialize` control request for
@@ -562,10 +569,7 @@ impl App {
                 }
             }
         }
-        let Some(kind) = self
-            .find(session)
-            .map(|(_, a)| protoagent_core::agent::AgentKind::from_name(&a.agent))
-        else {
+        let Some(kind) = self.find(session).map(|(p, a)| p.resolved_kind(a)) else {
             return Task::none();
         };
         if feed_strategy::for_agent(kind).supports_live_catalog() {
@@ -769,5 +773,69 @@ mod tests {
         assert!(dg.models.is_empty());
         assert!(dg.model.is_none());
         assert!(dg.effort.is_none());
+    }
+
+    #[test]
+    fn resolved_kind_from_session_info_drives_composer_and_caps() {
+        use crate::{App, NodeId, ProjectKey, ProjectState};
+        use protoagent_core::store::Assignment;
+
+        let mut app = App::default();
+        let pk = ProjectKey::local("/proj");
+        let a = Assignment {
+            id: "w1".into(),
+            agent: "work".into(),
+            args: vec![
+                "--model".into(),
+                "opus".into(),
+                "--effort".into(),
+                "high".into(),
+            ],
+            headless: true,
+            ..Default::default()
+        };
+        let mut st = ProjectState {
+            node: NodeId::local(),
+            path: "/proj".into(),
+            assignments: vec![a.clone()],
+            ..Default::default()
+        };
+        st.set_sessions(&std::sync::Arc::new(vec![
+            protoagent_protocol::SessionInfo {
+                name: "w1".into(),
+                profile: Some("work".into()),
+                agent_kind: Some(protoagent_core::agent::AgentKind::Claude),
+                status: protoagent_protocol::Status::Running,
+                ..Default::default()
+            },
+        ]));
+        app.states.insert(pk, st);
+
+        let sk = ProjectKey::local("/proj").session("w1");
+        assert!(app.shows_feed(&sk));
+        let (p, found_a) = app.find(&sk).unwrap();
+        let kind = p.resolved_kind(found_a);
+        assert_eq!(kind, protoagent_core::agent::AgentKind::Claude);
+        assert!(kind.caps().headless_images);
+        assert!(kind.caps().supports_no_settings);
+        assert!(!kind.caps().effort_requires_model);
+
+        let defaults = app.composer_defaults_for(kind, found_a);
+        assert_eq!(defaults.model.as_deref(), Some("opus"));
+        assert_eq!(defaults.effort.as_deref(), Some("high"));
+
+        // `LaunchOpts::args_for` respects resolved Claude kind for custom profile name "work".
+        let opts = crate::persist::LaunchOpts {
+            no_settings: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            opts.args_for(kind),
+            vec![
+                "--dangerously-skip-permissions".to_string(),
+                "--setting-sources".to_string(),
+                String::new(),
+            ]
+        );
     }
 }

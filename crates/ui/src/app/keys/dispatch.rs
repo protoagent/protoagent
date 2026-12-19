@@ -317,11 +317,9 @@ impl App {
             }
             if let Some(k) = self.ws.focused_key().cloned() {
                 if key == Key::Named(Named::Tab) && m == keyboard::Modifiers::SHIFT {
-                    let supports_ctrl = self.find(&k).is_some_and(|(_, a)| {
-                        protoagent_core::agent::AgentKind::from_name(&a.agent)
-                            .caps()
-                            .control_requests
-                    });
+                    let supports_ctrl = self
+                        .find(&k)
+                        .is_some_and(|(p, a)| p.resolved_kind(a).caps().control_requests);
                     if supports_ctrl {
                         return Task::done(Msg::Term(TermMsg::FeedCycleMode(k)));
                     }
@@ -339,9 +337,7 @@ impl App {
                         matches!(
                             p.dot_status(a),
                             crate::data::SessionState::Running | crate::data::SessionState::Waiting
-                        ) && protoagent_core::agent::AgentKind::from_name(&a.agent)
-                            .caps()
-                            .control_requests
+                        ) && p.resolved_kind(a).caps().control_requests
                     });
                     if busy_ctrl {
                         return Task::done(Msg::Term(TermMsg::FeedStop(k)));

@@ -154,7 +154,7 @@ pub(super) fn resources<'a>(
     }
 
     if !storage.is_empty() {
-        let kind = protoagent_core::agent::AgentKind::from_name(&a.agent);
+        let kind = p.resolved_kind(a);
         col = col.push(h5(storage_section_title(kind), false));
         for entry in storage {
             col = col.push(kv(&entry.label, bytes(entry.bytes))).push(

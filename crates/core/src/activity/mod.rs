@@ -289,7 +289,9 @@ pub fn subagents_for(kind: crate::agent::AgentKind, path: &std::path::Path) -> V
     match kind {
         crate::agent::AgentKind::Claude => subagents(path),
         crate::agent::AgentKind::Agy => agy::subagents(path),
-        _ => Vec::new(),
+        crate::agent::AgentKind::Codex
+        | crate::agent::AgentKind::Opencode
+        | crate::agent::AgentKind::Generic => Vec::new(),
     }
 }
 

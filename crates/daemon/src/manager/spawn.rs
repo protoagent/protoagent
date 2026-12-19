@@ -76,11 +76,9 @@ impl Manager {
             .filter(|_| profile.detect.kind != protoagent_core::profiles::DetectKind::None);
         let echo =
             Arc::<crate::lock_order::Ranked<Vec<u8>, { crate::lock_order::ECHO }>>::default();
+        let kind = protoagent_core::agent::for_profile(profile);
         let child = if headless {
-            if matches!(
-                protoagent_core::agent::AgentKind::for_profile(profile),
-                protoagent_core::agent::AgentKind::Claude
-            ) {
+            if matches!(kind, protoagent_core::agent::AgentKind::Claude) {
                 merged_env.insert("CLAUDE_CODE_ENTRYPOINT".into(), "sdk-protoagent".into());
                 // file checkpoints, which `rewind_files` restores (checked live)
                 merged_env.insert(
@@ -139,6 +137,7 @@ impl Manager {
             started_at: protoagent_protocol::now_rfc3339(),
             finished_at: String::new(),
             profile: Some(profile.name.clone()),
+            agent_kind: Some(kind),
             assignment_id: Some(name.to_string()),
             agent_session_id: session_id.clone(),
             mem_limit: session_budgets(profile, assignment.as_ref())
@@ -152,7 +151,7 @@ impl Manager {
             detect_dir: profile.detect.dir.clone(),
             detect_db: profile.detect.db.clone(),
             headless,
-            kind: protoagent_core::agent::AgentKind::for_profile(profile),
+            kind,
             echo,
             ..Session::new(
                 name,
@@ -285,7 +284,7 @@ fn build_command(
     assignment: Option<&Assignment>,
     session_exists: impl Fn(&str) -> bool,
 ) -> anyhow::Result<(String, String, Option<String>)> {
-    let kind = protoagent_core::agent::AgentKind::for_profile(profile);
+    let kind = protoagent_core::agent::for_profile(profile);
     // `codex resume <id>`: an id like `--last` would be read as a flag
     anyhow::ensure!(
         kind != protoagent_core::agent::AgentKind::Codex || !session_id.starts_with('-'),
@@ -301,8 +300,7 @@ fn build_command(
             let at = assignment.map_or("", |a| a.fork_at.as_str());
             if !at.is_empty() {
                 anyhow::ensure!(
-                    protoagent_core::agent::AgentKind::for_profile(profile)
-                        == protoagent_core::agent::AgentKind::Claude,
+                    kind.caps().supports_fork_at,
                     "profile \"{}\" cannot fork at a message",
                     profile.name
                 );
@@ -338,7 +336,7 @@ fn build_command(
     }
     // launch settings from the assignment (model, effort, prompt) — before budget wrapping
     if let Some(a) = assignment {
-        cmdline += &a.cmd_suffix(fresh && headless.is_none());
+        cmdline += &a.cmd_suffix_for(kind, fresh && headless.is_none());
     }
     let first_input = headless
         .filter(|a| fresh && !a.prompt.trim().is_empty())

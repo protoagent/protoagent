@@ -83,6 +83,7 @@ pub struct TermScreen {
 /// Cached [`crate::views::feed::ComposerDefaults`] for a pane so `view()` avoids rebuilding
 /// model × effort options on every frame.
 pub(crate) struct CachedComposerDefaults {
+    pub kind: protoagent_core::agent::AgentKind,
     pub agent: String,
     pub args: Vec<String>,
     pub agy_models_gen: u64,

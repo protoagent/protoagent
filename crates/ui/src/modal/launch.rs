@@ -472,7 +472,7 @@ pub(super) fn launch_body<'a>(
             ),
         ));
     }
-    if crate::persist::is_claude(agent) {
+    if caps.supports_no_settings {
         c = c.push(field(
             "Settings",
             chips(

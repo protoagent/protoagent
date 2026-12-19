@@ -181,7 +181,7 @@ fn with_cached_storage(
         let entries = measured.entry(key.clone()).or_insert_with(|| {
             let profile = profiles.iter().find(|p| p.name == a.agent);
             let kind = profile
-                .map(crate::agent::AgentKind::for_profile)
+                .map(crate::agent::for_profile)
                 .unwrap_or_else(|| crate::agent::AgentKind::from_name(&a.agent));
             let ctx = crate::storage::SessionStorageCtx {
                 cwd: &key.1,
@@ -560,7 +560,7 @@ fn group_linked_by_profile<'a>(
             let kind = crate::agent::AgentKind::from_name(&a.agent);
             for (idx, p) in profiles.iter().enumerate() {
                 if p.detect.kind != crate::profiles::DetectKind::None
-                    && crate::agent::AgentKind::for_profile(p) == kind
+                    && crate::agent::for_profile(p) == kind
                 {
                     buckets[idx].push(pair);
                 }
@@ -698,7 +698,7 @@ fn transcript_artifacts(
     let path = transcript_path_for(a, profile)?;
     let kind = profile.map_or_else(
         || crate::agent::AgentKind::from_name(&a.agent),
-        crate::agent::AgentKind::for_profile,
+        crate::agent::for_profile,
     );
     cached_artifacts_for(&path, kind.into())
 }
@@ -804,7 +804,7 @@ fn summary_jobs_from(
         if crate::summary::due(prev, stamp, modified, now) {
             let kind = profile.map_or_else(
                 || crate::agent::AgentKind::from_name(&a.agent),
-                crate::agent::AgentKind::for_profile,
+                crate::agent::for_profile,
             );
             jobs.push(crate::summary::Job {
                 workdir: workdir.to_path_buf(),
@@ -837,7 +837,7 @@ pub fn summary_jobs(home: &Path, path: &str) -> Result<Vec<crate::summary::Job>>
         if crate::summary::due(prev.as_ref(), stamp, modified, now) {
             let kind = profile.map_or_else(
                 || crate::agent::AgentKind::from_name(&a.agent),
-                crate::agent::AgentKind::for_profile,
+                crate::agent::for_profile,
             );
             jobs.push(crate::summary::Job {
                 workdir: store.workdir.clone(),
@@ -860,7 +860,7 @@ pub fn activity(home: &Path, path: &str, key: &str) -> Result<Option<crate::acti
     let profile = profiles.iter().find(|p| p.name == a.agent);
     let kind = profile.map_or_else(
         || crate::agent::AgentKind::from_name(&a.agent),
-        crate::agent::AgentKind::for_profile,
+        crate::agent::for_profile,
     );
     Ok(transcript_path_for(&a, profile).and_then(|p| cached_activity(&p, kind)))
 }
@@ -891,7 +891,9 @@ fn cached_activity(
             v.extend(crate::activity::agy::subagent_transcript_paths(path));
             v
         }
-        _ => vec![path.to_path_buf()],
+        crate::agent::AgentKind::Codex
+        | crate::agent::AgentKind::Opencode
+        | crate::agent::AgentKind::Generic => vec![path.to_path_buf()],
     };
     let stamps: Stamps = files
         .iter()

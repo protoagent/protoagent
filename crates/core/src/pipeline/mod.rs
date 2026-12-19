@@ -10,9 +10,7 @@ pub mod run;
 pub mod spec;
 pub mod trust;
 
-pub use next::{
-    headless, next, render_prompt, run_dir, HEADLESS_ARGS, HEADLESS_CONTRACT, STEP_CONTRACT,
-};
+pub use next::{headless, next, render_prompt, run_dir, HEADLESS_CONTRACT, STEP_CONTRACT};
 pub use run::{
     step_result, step_results, HistoryItem, Run, RunState, StepResult, StepRun, StepState,
 };

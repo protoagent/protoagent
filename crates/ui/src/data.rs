@@ -175,6 +175,14 @@ impl ProjectState {
         }
         self.daemon_status.iter().find(|i| i.name == id)
     }
+
+    /// Resolved agent family for `a`, preferring the daemon's `SessionInfo::agent_kind` and
+    /// falling back to `AgentKind::from_name(&a.agent)` when stopped or talking to an older daemon.
+    pub fn resolved_kind(&self, a: &Assignment) -> protoagent_core::agent::AgentKind {
+        self.info_of(&a.id)
+            .and_then(|i| i.agent_kind)
+            .unwrap_or_else(|| protoagent_core::agent::AgentKind::from_name(&a.agent))
+    }
     /// The session of this role that is alive now.
     pub fn live_of(&self, role: &str) -> Option<&Assignment> {
         self.assignments.iter().find(|a| {

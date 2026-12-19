@@ -151,8 +151,12 @@ impl Manager {
                 None
             };
             let kind = loaded_profile
-                .map(protoagent_core::agent::AgentKind::for_profile)
-                .unwrap_or_else(|| protoagent_core::agent::AgentKind::from_name(&profile));
+                .map(protoagent_core::agent::for_profile)
+                .unwrap_or_else(|| {
+                    info.agent_kind
+                        .unwrap_or_else(|| protoagent_core::agent::AgentKind::from_name(&profile))
+                });
+            info.agent_kind = Some(kind);
             let detect_dir = loaded_profile
                 .map(|p| p.detect.dir.clone())
                 .unwrap_or_default();
@@ -876,6 +880,56 @@ mod tests {
         child.close_input();
         child.kill();
         let _ = nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(child.pid), None);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn custom_profile_family_supports_headless_and_sets_agent_kind() {
+        let home = std::env::temp_dir().join(format!("pa-custom-family-{}", std::process::id()));
+        let workdir = home.join("proj");
+        let agents_dir = workdir.join(".protoagent").join("agents.d");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(
+            agents_dir.join("work.toml"),
+            "name = \"work\"\nfamily = \"claude\"\nlaunch = \"true\"\n\n[detect]\nkind = \"none\"\n",
+        )
+        .unwrap();
+
+        let m = Manager::new(home.clone(), std::process::id() as i32);
+        let spec = protoagent_protocol::NewAssignment {
+            name: "custom-hl".into(),
+            agent: "work".into(),
+            headless: true,
+            ..Default::default()
+        };
+        let a = m
+            .assignment_new(workdir.to_str().unwrap(), spec, false, None)
+            .expect("custom profile with family = claude must allow headless");
+        assert_eq!(a.agent, "work");
+        assert!(a.headless);
+
+        let profile = m
+            .resolve_profile(workdir.to_str().unwrap(), "work")
+            .unwrap();
+        let kind = protoagent_core::agent::for_profile(&profile);
+        assert_eq!(kind, protoagent_core::agent::AgentKind::Claude);
+
+        let info = SessionInfo {
+            id: "i1".into(),
+            name: "s1".into(),
+            workdir: workdir.to_string_lossy().into_owned(),
+            profile: Some("work".into()),
+            agent_kind: Some(kind),
+            status: Status::Stopped,
+            ..Default::default()
+        };
+        let s = Session::new("s1", "work", "true", info, None, &home);
+        assert_eq!(s.kind, protoagent_core::agent::AgentKind::Claude);
+        assert_eq!(
+            s.snapshot().agent_kind,
+            Some(protoagent_core::agent::AgentKind::Claude)
+        );
+
         let _ = std::fs::remove_dir_all(&home);
     }
 }

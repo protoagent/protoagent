@@ -22,12 +22,17 @@ pub struct SessionNotFound(pub String);
 /// With Claude hooks (`{hooks}`) or native OSC 7501 (`agy`) the agent reports its turns,
 /// so a fresh run starts idle: nothing to do until the first prompt. Sessions started by an
 /// older build call `notify --kind stop`.
-pub fn reports_turns(profile_name: &str, cmd: &str) -> bool {
+pub fn reports_turns_for(kind: protoagent_core::agent::AgentKind, cmd: &str) -> bool {
     cmd.contains("protoagent hook")
         || cmd.contains(" notify --kind stop")
-        || protoagent_core::agent::AgentKind::from_name(profile_name)
-            .caps()
-            .osc7501_turns
+        || kind.caps().osc7501_turns
+}
+
+pub fn reports_turns(profile_name: &str, cmd: &str) -> bool {
+    reports_turns_for(
+        protoagent_core::agent::AgentKind::from_name(profile_name),
+        cmd,
+    )
 }
 
 /// Daemon session. name = assignment id.
@@ -141,6 +146,9 @@ impl Session {
         let workdir = PathBuf::from(&info.workdir);
         let data = workdir.join(protoagent_core::store::ASSIGNMENTS_DIR);
         let running = info.status == Status::Running;
+        let kind = info
+            .agent_kind
+            .unwrap_or_else(|| protoagent_core::agent::AgentKind::from_name(profile_name));
         Self {
             name: name.to_string(),
             profile_name: profile_name.to_string(),
@@ -177,7 +185,7 @@ impl Session {
                 if running {
                     t.apply(
                         &Event::Start {
-                            idle: reports_turns(profile_name, cmd),
+                            idle: reports_turns_for(kind, cmd),
                         },
                         "",
                     );
@@ -189,7 +197,7 @@ impl Session {
             detect_dir: String::new(),
             detect_db: String::new(),
             headless: false,
-            kind: protoagent_core::agent::AgentKind::from_name(profile_name),
+            kind,
             echo: Arc::default(),
             at_line_start: AtomicBool::new(true),
         }
@@ -316,6 +324,7 @@ impl Session {
         // across a concurrent `set_status`
         let turn = self.turn.lock().unwrap();
         let mut info = self.info.lock().unwrap().clone();
+        info.agent_kind = Some(self.kind);
         // the turn fields are never stored in `info`: they are always this projection
         turn.project(&mut info);
         drop(turn);

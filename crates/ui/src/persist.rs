@@ -527,11 +527,6 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
-/// The agent is of the Claude family (its settings files can be switched off).
-pub fn is_claude(agent: &str) -> bool {
-    protoagent_core::agent::AgentKind::from_name(agent) == protoagent_core::agent::AgentKind::Claude
-}
-
 /// Claude launch settings (⚙ button next to "New session").
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LaunchOpts {
@@ -610,11 +605,10 @@ pub fn agent_caps(agent: &str) -> &'static AgentCaps {
 }
 
 impl LaunchOpts {
-    /// Settings behind the `args` of a role, the reverse of `args`. Flags `args` does not write
-    /// stay in `extra_args`.
-    pub fn from_args(args: &[String], agent: &str) -> Self {
-        let caps = agent_caps(agent);
-        let claude = is_claude(agent);
+    /// Settings behind the `args` of a role for a resolved `kind`, the reverse of `args_for`.
+    /// Flags `args_for` does not write stay in `extra_args`.
+    pub fn from_args_for(args: &[String], kind: AgentKind) -> Self {
+        let caps = kind.caps();
         let mut o = Self {
             perm: Perm::Ask,
             ..Default::default()
@@ -653,7 +647,10 @@ impl LaunchOpts {
                 o.sandbox = true;
                 continue;
             }
-            if a == "--setting-sources" && claude && it.peek().is_some_and(|v| v.is_empty()) {
+            if a == "--setting-sources"
+                && caps.supports_no_settings
+                && it.peek().is_some_and(|v| v.is_empty())
+            {
                 it.next();
                 o.no_settings = true;
                 continue;
@@ -670,7 +667,7 @@ impl LaunchOpts {
                 o.effort = it.next().cloned().unwrap_or_default();
                 continue;
             }
-            if a == "--settings" && AgentKind::from_name(agent) == AgentKind::Agy {
+            if a == "--settings" && caps.supports_sub_roles {
                 if let Some(raw) = it.peek() {
                     if let Ok(serde_json::Value::Object(mut map)) =
                         serde_json::from_str::<serde_json::Value>(raw)
@@ -695,7 +692,7 @@ impl LaunchOpts {
             let codex_effort = it
                 .peek()
                 .and_then(|v| v.strip_prefix("model_reasoning_effort="));
-            if a == "-c" && AgentKind::from_name(agent) == AgentKind::Codex {
+            if a == "-c" && kind == AgentKind::Codex {
                 if let Some(v) = codex_effort {
                     o.effort = v.to_string();
                     it.next();
@@ -708,8 +705,13 @@ impl LaunchOpts {
         o
     }
 
-    pub fn args(&self, agent: &str) -> Vec<String> {
-        let caps = agent_caps(agent);
+    /// Settings behind the `args` of a role, resolving `AgentKind` from `agent`.
+    pub fn from_args(args: &[String], agent: &str) -> Self {
+        Self::from_args_for(args, AgentKind::from_name(agent))
+    }
+
+    pub fn args_for(&self, kind: AgentKind) -> Vec<String> {
+        let caps = kind.caps();
         let mut a = Vec::new();
         if let Some(perms) = caps.permissions {
             match self.perm {
@@ -731,7 +733,7 @@ impl LaunchOpts {
         if caps.supports_sandbox && self.sandbox {
             a.push("--sandbox".into());
         }
-        if is_claude(agent) && self.no_settings {
+        if caps.supports_no_settings && self.no_settings {
             a.extend(["--setting-sources".into(), String::new()]);
         }
         if caps.supports_custom_agent && !self.custom_agent.is_empty() {
@@ -740,7 +742,6 @@ impl LaunchOpts {
         if caps.supports_model && !self.model.is_empty() {
             a.extend(["--model".into(), self.model.clone()]);
         }
-        let kind = AgentKind::from_name(agent);
         if kind.model_supports_effort(&self.model) && !self.effort.is_empty() {
             if kind == AgentKind::Codex {
                 a.extend([
@@ -774,10 +775,12 @@ impl LaunchOpts {
         a
     }
 
-    /// Drops model / effort values that do not belong to `agent` (for example Claude's `"opus"`
-    /// or legacy agy display names with spaces like `"Gemini 4 Neon"` when launching `agy`).
-    pub fn sanitize_for_agent(&mut self, agent: &str) {
-        let kind = AgentKind::from_name(agent);
+    pub fn args(&self, agent: &str) -> Vec<String> {
+        self.args_for(AgentKind::from_name(agent))
+    }
+
+    /// Drops model / effort values that do not belong to `kind`.
+    pub fn sanitize_for_kind(&mut self, kind: AgentKind) {
         let model_bad = !self.model.is_empty()
             && (self.model.chars().any(char::is_whitespace)
                 || match kind {
@@ -808,6 +811,12 @@ impl LaunchOpts {
         if kind == AgentKind::Codex && matches!(self.effort.as_str(), "xhigh" | "max") {
             self.effort.clear();
         }
+    }
+
+    /// Drops model / effort values that do not belong to `agent` (for example Claude's `"opus"`
+    /// or legacy agy display names with spaces like `"Gemini 4 Neon"` when launching `agy`).
+    pub fn sanitize_for_agent(&mut self, agent: &str) {
+        self.sanitize_for_kind(AgentKind::from_name(agent));
     }
 }
 

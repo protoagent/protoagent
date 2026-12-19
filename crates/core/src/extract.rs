@@ -1262,7 +1262,9 @@ impl From<crate::agent::AgentKind> for TranscriptFormat {
         match kind {
             crate::agent::AgentKind::Agy => Self::Agy,
             crate::agent::AgentKind::Codex => Self::Codex,
-            _ => Self::Claude,
+            crate::agent::AgentKind::Claude
+            | crate::agent::AgentKind::Opencode
+            | crate::agent::AgentKind::Generic => Self::Claude,
         }
     }
 }

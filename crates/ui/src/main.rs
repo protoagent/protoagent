@@ -448,12 +448,8 @@ impl App {
     /// A headless Claude session: its pane shows the feed, not a terminal.
     fn shows_feed(&self, s: &SessionKey) -> bool {
         // every agent with a headless mode has a feed dialect (`core::feed`)
-        self.find(s).is_some_and(|(_, a)| {
-            a.headless
-                && protoagent_core::agent::AgentKind::from_name(&a.agent)
-                    .caps()
-                    .headless
-        })
+        self.find(s)
+            .is_some_and(|(p, a)| a.headless && p.resolved_kind(a).caps().headless)
     }
 
     fn find(&self, s: &SessionKey) -> Option<(&ProjectState, &Assignment)> {

@@ -571,6 +571,24 @@ fn cmd_suffix_drops_agy_effort_without_model() {
 }
 
 #[test]
+fn cmd_suffix_for_uses_resolved_kind_for_custom_profile() {
+    use protoagent_core::agent::AgentKind;
+
+    let a = Assignment {
+        agent: "my-custom-profile".into(),
+        args: vec!["--effort".into(), "low".into()],
+        ..Default::default()
+    };
+    // Agy drops bare --effort when no --model is set.
+    assert_eq!(a.cmd_suffix_for(AgentKind::Agy, false), "");
+    // Claude keeps --effort even without --model.
+    assert_eq!(
+        a.cmd_suffix_for(AgentKind::Claude, false),
+        " '--effort' 'low'"
+    );
+}
+
+#[test]
 fn assignment_without_run_reads() {
     let a: Assignment = serde_json::from_str(
         r#"{"id":"x","name":"n","agent":"claude","workdir":"/p","created_at":"t","updated_at":"t"}"#,
