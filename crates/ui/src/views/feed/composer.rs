@@ -1448,20 +1448,23 @@ mod tests {
         );
         assert!(captured_ru, "plain Russian character should be captured");
 
-        let (captured_ctrl_c, _) = send_composer_key(
-            &mut el,
-            &mut tree,
-            &renderer,
-            ch("c"),
-            ch("c"),
-            code(key::Code::KeyC),
-            m,
-            None,
-        );
-        assert!(
-            captured_ctrl_c,
-            "plain Ctrl+C on Linux should be captured by editor"
-        );
+        #[cfg(not(target_os = "macos"))]
+        {
+            let (captured_ctrl_c, _) = send_composer_key(
+                &mut el,
+                &mut tree,
+                &renderer,
+                ch("c"),
+                ch("c"),
+                code(key::Code::KeyC),
+                m,
+                None,
+            );
+            assert!(
+                captured_ctrl_c,
+                "plain Ctrl+C on Linux should be captured by editor"
+            );
+        }
 
         let (captured_enter, enter_msgs) = send_composer_key(
             &mut el,
