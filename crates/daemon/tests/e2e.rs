@@ -126,7 +126,7 @@ kind = "none"
 
     // attach over a real socket: tail → tail_end with offset = log length
     common::listen(&manager, &sock);
-    let mut conn = Connection::connect_to(&sock).unwrap();
+    let conn = Connection::connect_to(&sock).unwrap();
     let mut stream = conn.attach_at("e2e", 0).unwrap();
     let (out, ev) = pump_until(&mut stream, |e| matches!(e, AttachEvent::TailEnd { .. }));
     assert!(String::from_utf8_lossy(&out).contains("got:hello"));
@@ -163,7 +163,7 @@ kind = "none"
     );
 
     // a finished session's pane shows its last screen
-    let mut conn = Connection::connect_to(&sock).unwrap();
+    let conn = Connection::connect_to(&sock).unwrap();
     let mut last = conn.attach_at("e2e", 0).unwrap();
     let (out, _) = pump_until(&mut last, |e| matches!(e, AttachEvent::TailEnd { .. }));
     assert!(String::from_utf8_lossy(&out).contains("got:hello"));
@@ -199,7 +199,7 @@ kind = "none"
     );
 
     // reconnect with cursor: old output is not repeated
-    let mut conn = Connection::connect_to(&sock).unwrap();
+    let conn = Connection::connect_to(&sock).unwrap();
     let mut stream = conn.attach_at("e2e", cursor).unwrap();
     let (out, ev) = pump_until(&mut stream, |e| matches!(e, AttachEvent::TailEnd { .. }));
     assert!(ev.is_some());

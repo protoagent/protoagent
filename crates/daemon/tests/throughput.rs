@@ -42,7 +42,7 @@ fn flood_reaches_the_client() {
     let (mut got, mut drops, mut frames) = (0u64, 0u32, 0u64);
     let mut cursor = 0u64;
     while t0.elapsed() < Duration::from_secs(5) {
-        let mut conn = Connection::connect_to(&sock).unwrap();
+        let conn = Connection::connect_to(&sock).unwrap();
         let mut stream = conn.attach_at("flood", cursor).unwrap();
         loop {
             if t0.elapsed() >= Duration::from_secs(5) {
