@@ -12,11 +12,21 @@ use theme::{
 
 impl SettingsPage {
     /// Order of the section list.
-    pub const ALL: [Self; 3] = [Self::General, Self::Shortcuts, Self::About];
+    pub const ALL: [Self; 6] = [
+        Self::General,
+        Self::Appearance,
+        Self::Terminal,
+        Self::Editor,
+        Self::Shortcuts,
+        Self::About,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::General => "General",
+            Self::Appearance => "Appearance",
+            Self::Terminal => "Terminal & Feed",
+            Self::Editor => "Editor",
             Self::Shortcuts => "Keyboard shortcuts",
             Self::About => "About",
         }
@@ -26,11 +36,17 @@ impl SettingsPage {
 pub(super) fn settings(app: &App, page: SettingsPage) -> El<'_> {
     let mut nav = column![].spacing(SP1);
     for p in SettingsPage::ALL {
+        if p == SettingsPage::Shortcuts {
+            nav = nav.push(container(hline()).padding([SP1, SP2]));
+        }
         let on = p == page;
         let c = if on { FG } else { FG_2 };
         let nav_icon = match p {
             SettingsPage::General => components::ICON_GEAR,
-            SettingsPage::Shortcuts => components::ICON_TERM,
+            SettingsPage::Appearance => components::ICON_SLIDERS,
+            SettingsPage::Terminal => components::ICON_TERM,
+            SettingsPage::Editor => components::ICON_FILE_CODE,
+            SettingsPage::Shortcuts => components::ICON_KEYBOARD,
             SettingsPage::About => components::ICON_INFO,
         };
         let entry = area(
@@ -59,6 +75,9 @@ pub(super) fn settings(app: &App, page: SettingsPage) -> El<'_> {
     }
     let body = match page {
         SettingsPage::General => general(app),
+        SettingsPage::Appearance => appearance(app),
+        SettingsPage::Terminal => terminal(app),
+        SettingsPage::Editor => editor(app),
         SettingsPage::Shortcuts => shortcuts(app),
         SettingsPage::About => about(app),
     };
@@ -134,138 +153,40 @@ fn section<'a>(title: &str, rows: Vec<El<'a>>) -> El<'a> {
     column![label(title), card].spacing(SP2).into()
 }
 
+// buttons match within 0.01: the stored values are these literals
+fn snap_f64(v: f64, opts: &[f64]) -> f64 {
+    opts.iter()
+        .copied()
+        .find(|x| (v - *x).abs() < 0.01)
+        .unwrap_or(v)
+}
+
+fn snap_f32(v: f32, opts: &[f32]) -> f32 {
+    opts.iter()
+        .copied()
+        .find(|x| (f64::from(v) - f64::from(*x)).abs() < 0.01)
+        .unwrap_or(v)
+}
+
 fn general(app: &App) -> El<'_> {
-    // buttons match within 0.01: the stored values are these literals
-    let near = |a: f64, b: f64| (a - b).abs() < 0.01;
-    let scale = [0.9, 1.0, 1.15, 1.3]
-        .into_iter()
-        .find(|x| near(*x, app.prefs.scale))
-        .unwrap_or(app.prefs.scale);
-    let font = app.prefs.term_font;
-    let font = [13.0, 14.0, 15.0, 16.0, 18.0]
-        .into_iter()
-        .find(|x| near(f64::from(*x), f64::from(font)))
-        .unwrap_or(font);
-    let feed_font = [13.0, 14.0, 15.0, 16.0, 18.0]
-        .into_iter()
-        .find(|x| near(f64::from(*x), f64::from(app.prefs.feed_font)))
-        .unwrap_or(app.prefs.feed_font);
-    let feed_width = app.prefs.feed_width;
-    let dens = if app.prefs.density == Density::Compact {
-        "compact"
-    } else {
-        "comfortable"
-    };
-    let mut appearance = vec![
-        line(
-            "Interface size",
-            choice(
-                scale,
-                &[(0.9, "90%"), (1.0, "100%"), (1.15, "115%"), (1.3, "130%")],
-                |x| Msg::Pref(PrefMsg::SetScale(x)),
-            ),
+    let navigation_rows = vec![line(
+        "Open PR in built-in viewer",
+        choice(
+            app.prefs.pr_viewer_mod.as_str(),
+            &[
+                (
+                    "alt",
+                    if crate::MAC {
+                        "Option + Click"
+                    } else {
+                        "Alt + Click"
+                    },
+                ),
+                ("ctrl", "Ctrl + Click"),
+            ],
+            |m| Msg::Pref(PrefMsg::SetPrViewerMod(m.to_string())),
         ),
-        line(
-            "Terminal font",
-            choice(
-                font,
-                &[
-                    (13.0, "13 px"),
-                    (14.0, "14 px"),
-                    (15.0, "15 px"),
-                    (16.0, "16 px"),
-                    (18.0, "18 px"),
-                ],
-                |x| Msg::Pref(PrefMsg::SetTermFont(x)),
-            ),
-        ),
-        line(
-            "Feed font",
-            choice(
-                feed_font,
-                &[
-                    (13.0, "13 px"),
-                    (14.0, "14 px"),
-                    (15.0, "15 px"),
-                    (16.0, "16 px"),
-                    (18.0, "18 px"),
-                ],
-                |x| Msg::Pref(PrefMsg::SetFeedFont(x)),
-            ),
-        ),
-        line(
-            "Feed width",
-            choice(
-                feed_width,
-                &[
-                    (820.0, "820 px"),
-                    (1100.0, "1100 px"),
-                    (1400.0, "1400 px"),
-                    (0.0, "Full"),
-                ],
-                |x| Msg::Pref(PrefMsg::SetFeedWidth(x)),
-            ),
-        ),
-        line(
-            format!("{} + wheel, lines", app.keys.map.mouse_label()),
-            choice(
-                app.prefs.ctrl_scroll,
-                &[(3, "3"), (5, "5"), (10, "10"), (20, "20"), (50, "50")],
-                |x| Msg::Pref(PrefMsg::SetCtrlScroll(x)),
-            ),
-        ),
-        line(
-            "Density",
-            btn(
-                dens,
-                Kind::Normal,
-                true,
-                None,
-                Msg::Pref(PrefMsg::ToggleDensity),
-            ),
-        ),
-        line(
-            "Open PR in built-in viewer",
-            choice(
-                app.prefs.pr_viewer_mod.as_str(),
-                &[
-                    (
-                        "alt",
-                        if crate::MAC {
-                            "Option + Click"
-                        } else {
-                            "Alt + Click"
-                        },
-                    ),
-                    ("ctrl", "Ctrl + Click"),
-                ],
-                |m| Msg::Pref(PrefMsg::SetPrViewerMod(m.to_string())),
-            ),
-        ),
-    ];
-    // the Option key exists on a Mac only
-    if crate::MAC {
-        appearance.push(line(
-            "Option key as Meta in the terminal",
-            toggle(
-                app.prefs.option_as_meta,
-                Msg::Pref(PrefMsg::ToggleOptionMeta),
-            ),
-        ));
-    }
-    let rail_rows = vec![
-        line(
-            "Hide projects without sessions in the rail",
-            toggle(app.prefs.hide_empty, Msg::Pref(PrefMsg::ToggleHideEmpty)),
-        ),
-        line(
-            "Second line with subagents and load",
-            toggle(
-                app.prefs.rail_details,
-                Msg::Pref(PrefMsg::ToggleRailDetails),
-            ),
-        ),
-    ];
+    )];
     let alert_rows = vec![
         line(
             "CPU warning above",
@@ -281,23 +202,6 @@ fn general(app: &App) -> El<'_> {
                 app.prefs.ram_warn,
                 &[(0.5, "0.5 GB"), (1.0, "1 GB"), (2.0, "2 GB"), (4.0, "4 GB")],
                 |x| Msg::Pref(PrefMsg::SetRamWarn(x)),
-            ),
-        ),
-    ];
-    let feature_rows = vec![
-        line(
-            "Session summaries by Claude Haiku (about $0.003 each)",
-            toggle(app.prefs.summaries, Msg::Pref(PrefMsg::ToggleSummaries)),
-        ),
-        line(
-            "Desktop notifications (experimental)",
-            toggle(app.prefs.notify, Msg::Pref(PrefMsg::ToggleNotify)),
-        ),
-        line(
-            "Headless pipeline steps (feed view, permission prompts in queue)",
-            toggle(
-                app.prefs.headless_steps,
-                Msg::Pref(PrefMsg::ToggleHeadlessSteps),
             ),
         ),
     ];
@@ -326,12 +230,156 @@ fn general(app: &App) -> El<'_> {
             ),
         ),
     ];
+    let feature_rows = vec![
+        line(
+            "Session summaries by Claude Haiku (about $0.003 each)",
+            toggle(app.prefs.summaries, Msg::Pref(PrefMsg::ToggleSummaries)),
+        ),
+        line(
+            "Desktop notifications (experimental)",
+            toggle(app.prefs.notify, Msg::Pref(PrefMsg::ToggleNotify)),
+        ),
+        line(
+            "Headless pipeline steps (feed view, permission prompts in queue)",
+            toggle(
+                app.prefs.headless_steps,
+                Msg::Pref(PrefMsg::ToggleHeadlessSteps),
+            ),
+        ),
+    ];
+    let groups = [
+        section("Navigation", navigation_rows),
+        section("Resource warnings", alert_rows),
+        section("Files from nodes", cache_rows),
+        section("Features & experimental", feature_rows),
+    ];
+    Column::with_children(groups).spacing(SP4).into()
+}
+
+fn appearance(app: &App) -> El<'_> {
+    let scale = snap_f64(app.prefs.scale, &[0.9, 1.0, 1.15, 1.3]);
+    let dens = if app.prefs.density == Density::Compact {
+        "compact"
+    } else {
+        "comfortable"
+    };
+    let interface_rows = vec![
+        line(
+            "Interface size",
+            choice(
+                scale,
+                &[(0.9, "90%"), (1.0, "100%"), (1.15, "115%"), (1.3, "130%")],
+                |x| Msg::Pref(PrefMsg::SetScale(x)),
+            ),
+        ),
+        line(
+            "Density",
+            btn(
+                dens,
+                Kind::Normal,
+                true,
+                None,
+                Msg::Pref(PrefMsg::ToggleDensity),
+            ),
+        ),
+    ];
+    let rail_rows = vec![
+        line(
+            "Hide projects without sessions in the rail",
+            toggle(app.prefs.hide_empty, Msg::Pref(PrefMsg::ToggleHideEmpty)),
+        ),
+        line(
+            "Second line with subagents and load",
+            toggle(
+                app.prefs.rail_details,
+                Msg::Pref(PrefMsg::ToggleRailDetails),
+            ),
+        ),
+    ];
+    let groups = [
+        section("Interface", interface_rows),
+        section("Rail", rail_rows),
+    ];
+    Column::with_children(groups).spacing(SP4).into()
+}
+
+fn terminal(app: &App) -> El<'_> {
+    let font = snap_f32(app.prefs.term_font, &[13.0, 14.0, 15.0, 16.0, 18.0]);
+    let feed_font = snap_f32(app.prefs.feed_font, &[13.0, 14.0, 15.0, 16.0, 18.0]);
+    let mut terminal_rows = vec![
+        line(
+            "Terminal font",
+            choice(
+                font,
+                &[
+                    (13.0, "13 px"),
+                    (14.0, "14 px"),
+                    (15.0, "15 px"),
+                    (16.0, "16 px"),
+                    (18.0, "18 px"),
+                ],
+                |x| Msg::Pref(PrefMsg::SetTermFont(x)),
+            ),
+        ),
+        line(
+            format!("{} + wheel, lines", app.keys.map.mouse_label()),
+            choice(
+                app.prefs.ctrl_scroll,
+                &[(3, "3"), (5, "5"), (10, "10"), (20, "20"), (50, "50")],
+                |x| Msg::Pref(PrefMsg::SetCtrlScroll(x)),
+            ),
+        ),
+    ];
+    // the Option key exists on a Mac only
+    if crate::MAC {
+        terminal_rows.push(line(
+            "Option key as Meta in the terminal",
+            toggle(
+                app.prefs.option_as_meta,
+                Msg::Pref(PrefMsg::ToggleOptionMeta),
+            ),
+        ));
+    }
+    let feed_rows = vec![
+        line(
+            "Feed font",
+            choice(
+                feed_font,
+                &[
+                    (13.0, "13 px"),
+                    (14.0, "14 px"),
+                    (15.0, "15 px"),
+                    (16.0, "16 px"),
+                    (18.0, "18 px"),
+                ],
+                |x| Msg::Pref(PrefMsg::SetFeedFont(x)),
+            ),
+        ),
+        line(
+            "Feed width",
+            choice(
+                app.prefs.feed_width,
+                &[
+                    (820.0, "820 px"),
+                    (1100.0, "1100 px"),
+                    (1400.0, "1400 px"),
+                    (0.0, "Full"),
+                ],
+                |x| Msg::Pref(PrefMsg::SetFeedWidth(x)),
+            ),
+        ),
+    ];
+    let groups = [
+        section("Terminal", terminal_rows),
+        section("Feed", feed_rows),
+    ];
+    Column::with_children(groups).spacing(SP4).into()
+}
+
+fn editor(app: &App) -> El<'_> {
     let ed = &app.prefs.editor;
-    let ed_font = [12.0, 13.0, 14.0, 15.0, 17.0]
-        .into_iter()
-        .find(|x| near(f64::from(*x), f64::from(ed.font_size)))
-        .unwrap_or(ed.font_size);
-    let editor_rows = vec![
+    let ed_font = snap_f32(ed.font_size, &[12.0, 13.0, 14.0, 15.0, 17.0]);
+    let display_rows = vec![
         line(
             "Editor font size",
             choice(
@@ -344,18 +392,6 @@ fn general(app: &App) -> El<'_> {
                     (17.0, "17 px"),
                 ],
                 |x| Msg::Pref(PrefMsg::SetEditorFont(x)),
-            ),
-        ),
-        line(
-            "Indentation",
-            choice(
-                ed.indent.as_str(),
-                &[
-                    ("spaces_2", "2 spaces"),
-                    ("spaces_4", "4 spaces"),
-                    ("tabs", "Tabs"),
-                ],
-                |s| Msg::Pref(PrefMsg::SetEditorIndent(s.to_string())),
             ),
         ),
         line(
@@ -398,6 +434,20 @@ fn general(app: &App) -> El<'_> {
                 Msg::Pref(PrefMsg::ToggleEditorRainbowBrackets),
             ),
         ),
+    ];
+    let behavior_rows = vec![
+        line(
+            "Indentation",
+            choice(
+                ed.indent.as_str(),
+                &[
+                    ("spaces_2", "2 spaces"),
+                    ("spaces_4", "4 spaces"),
+                    ("tabs", "Tabs"),
+                ],
+                |s| Msg::Pref(PrefMsg::SetEditorIndent(s.to_string())),
+            ),
+        ),
         line(
             "Vim mode by default",
             toggle(ed.vim_default, Msg::Pref(PrefMsg::ToggleEditorVimDefault)),
@@ -408,12 +458,8 @@ fn general(app: &App) -> El<'_> {
         ),
     ];
     let groups = [
-        section("Appearance & terminal", appearance),
-        section("Editor", editor_rows),
-        section("Rail", rail_rows),
-        section("Resource warnings", alert_rows),
-        section("Files from nodes", cache_rows),
-        section("Features & experimental", feature_rows),
+        section("Display", display_rows),
+        section("Behavior & tools", behavior_rows),
     ];
     Column::with_children(groups).spacing(SP4).into()
 }
