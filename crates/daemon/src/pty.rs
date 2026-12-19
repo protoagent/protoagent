@@ -137,13 +137,7 @@ impl PtyChild {
         std::thread::Builder::new()
             .name(format!("stderr-{pid}"))
             .spawn(move || {
-                use std::io::BufRead;
-                let mut r = std::io::BufReader::new(stderr);
-                let mut line = Vec::new();
-                while r.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-                    on_stderr(&line);
-                    line.clear();
-                }
+                read_bounded_lines(stderr, MAX_STDERR_LINE, &mut on_stderr);
             })?;
         // the registry reaps the pid (`wait_exit`); dropping `child` does not wait on it
         drop(child);
@@ -228,6 +222,54 @@ impl PtyChild {
     }
 }
 
+/// Upper bound on a single headless stderr line read into memory before truncation.
+pub(crate) const MAX_STDERR_LINE: usize = 64 * 1024;
+
+/// Reads `\n`-delimited lines from `r`, capping each emitted slice at `max_line` bytes and
+/// discarding the remainder of any oversized line without growing heap memory.
+pub(crate) fn read_bounded_lines<R: Read>(r: R, max_line: usize, mut on_line: impl FnMut(&[u8])) {
+    use std::io::BufRead;
+    let mut br = std::io::BufReader::new(r);
+    let mut line = Vec::new();
+    let mut discarding = false;
+    loop {
+        let buf = match br.fill_buf() {
+            Ok([]) => break,
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let nl = buf.iter().position(|&b| b == b'\n');
+        let take = nl.map_or(buf.len(), |i| i + 1);
+        let hit_nl = nl.is_some();
+        if !discarding {
+            let room = max_line.saturating_sub(line.len());
+            if take <= room {
+                line.extend_from_slice(&buf[..take]);
+            } else {
+                line.extend_from_slice(&buf[..room]);
+                discarding = true;
+            }
+        }
+        br.consume(take);
+        if hit_nl {
+            if discarding && max_line > 0 {
+                if let Some(last) = line.last_mut() {
+                    *last = b'\n';
+                }
+            }
+            if !line.is_empty() {
+                on_line(&line);
+                line.clear();
+            }
+            discarding = false;
+        }
+    }
+    if !line.is_empty() {
+        on_line(&line);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,5 +315,27 @@ mod tests {
     fn agents_get_a_colour_terminal() {
         assert!(output(&[]).contains("xterm-256color|truecolor"));
         assert!(output(&[("TERM", "dumb"), ("COLORTERM", "")]).contains("dumb|"));
+    }
+
+    #[test]
+    fn read_bounded_lines_caps_newline_less_flood() {
+        let input = vec![b'x'; 256 * 1024];
+        let mut lines = Vec::new();
+        read_bounded_lines(input.as_slice(), 1024, |l| lines.push(l.to_vec()));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].len(), 1024);
+    }
+
+    #[test]
+    fn read_bounded_lines_recovers_after_oversized_line() {
+        let mut input = vec![b'x'; 256 * 1024];
+        input.push(b'\n');
+        input.extend_from_slice(b"after\n");
+        let mut lines = Vec::new();
+        read_bounded_lines(input.as_slice(), 1024, |l| lines.push(l.to_vec()));
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].len(), 1024);
+        assert_eq!(lines[0].last(), Some(&b'\n'));
+        assert_eq!(lines[1], b"after\n");
     }
 }

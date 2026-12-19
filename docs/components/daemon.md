@@ -84,15 +84,17 @@ create/ensure/fork ──► build_command (launch|resume|fork + assignment args
         reader loop    reaper: exit code (signal → -sig)
               │ EOF
               ▼
-        finalize: stopped (code 0 or user stop) | failed; write run to *.stats.json
+        finalize: close active `.log` FD; write run to `*.stats.json`; signal `set_done`
 stop: SIGTERM(group) → 5s → SIGKILL(group) → 3s
       headless: close stdin first → 5s (CLI flushes transcript and exits with 0), then as above
 ```
 
 **Headless (experimental)** — `Assignment.headless`, for agents with `AgentCaps::headless` (Claude and
 `agy`). Same path, except `PtyChild::spawn_pipes`: `sh -c` in its own session (`setsid`), stdin/stdout
-are pipes, stderr goes to `logs/<name>.stderr` and line-by-line into output as
-`{"type":"protoagent_stderr","text":…}` (`feed::stderr_line`, at line boundaries, like input echo):
+are pipes, stderr goes to `logs/<name>.stderr` (capped at 16 MiB, removed on delete) and
+line-by-line (capped at 64 KiB per line) into output as
+`{"type":"protoagent_stderr","text":…}` (`feed::stderr_line`, at line boundaries, like input echo,
+buffered in the 256 KiB bounded `Session::echo`):
 the feed renders it as a Notice — for instance, Claude ignores `permissions.allow` in an untrusted
 directory; Claude also gets `CLAUDE_CODE_ENTRYPOINT=sdk-protoagent`. Flags from
 `AgentKind::headless_interactive_args` are appended to the command (for Claude: `-p --input-format

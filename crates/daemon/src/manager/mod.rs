@@ -695,4 +695,20 @@ mod tests {
         assert_eq!(t.join().unwrap(), Some(3));
         assert_eq!(reg.wait_exit(7, Duration::ZERO), None);
     }
+
+    #[test]
+    fn delete_removes_stderr_log() {
+        let home = std::env::temp_dir().join(format!("pa-del-stderr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("logs")).unwrap();
+        let m = Manager::new(home.clone(), std::process::id() as i32);
+        let log_path = home.join("logs/abc.log");
+        let stderr_path = home.join("logs/abc.stderr");
+        std::fs::write(&log_path, b"out").unwrap();
+        std::fs::write(&stderr_path, b"err").unwrap();
+        m.delete("abc").unwrap();
+        assert!(!log_path.exists());
+        assert!(!stderr_path.exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

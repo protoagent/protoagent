@@ -59,6 +59,16 @@ impl RotatingLog {
         self.base.with_extension("log.dropped")
     }
 
+    /// Releases the active `.log` file descriptor; the next `append` reopens it with `O_APPEND`.
+    pub fn close(&mut self) {
+        self.file = None;
+    }
+
+    /// Whether the active `.log` file descriptor is currently held open.
+    pub fn is_open(&self) -> bool {
+        self.file.is_some()
+    }
+
     fn open(&mut self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         self.file = Some(
@@ -99,7 +109,10 @@ impl RotatingLog {
         if let Ok(md) = std::fs::metadata(self.segment_name(self.keep as u64)) {
             self.dropped += md.len();
             self.archived = self.archived.saturating_sub(md.len());
-            let _ = std::fs::write(self.dropped_name(), self.dropped.to_string());
+            let _ = protoagent_core::paths::atomic_write(
+                &self.dropped_name(),
+                self.dropped.to_string().as_bytes(),
+            );
         }
         // the active segment becomes `.log.1`
         if self.keep > 0 {
@@ -263,6 +276,35 @@ mod tests {
         assert_eq!(log.total_len(), 40);
         assert_eq!(log.tail(usize::MAX), [b'a' + 4; 8]);
         assert!(!dir.join("s.log.1").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_writes_dropped_atomically_and_keeps_total_len_monotonic() {
+        let dir = std::env::temp_dir().join(format!("pa-log-drop-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut log = RotatingLog::new(dir.join("s"), dir.clone());
+        log.max_size = 10;
+        let mut prev = 0u64;
+        for i in 0..16u8 {
+            log.append(&[b'a' + i; 8]);
+            let cur = log.total_len();
+            assert!(cur > prev, "total_len must be strictly monotonic");
+            prev = cur;
+        }
+        let dropped_text = std::fs::read_to_string(dir.join("s.log.dropped")).unwrap();
+        let dropped: u64 = dropped_text.trim().parse().expect("valid dropped integer");
+        assert_eq!(dropped, log.dropped);
+        assert!(dropped > 0);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        let reopened = RotatingLog::new(dir.join("s"), dir.clone());
+        assert_eq!(reopened.total_len(), log.total_len());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

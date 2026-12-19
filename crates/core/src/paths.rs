@@ -31,12 +31,13 @@ pub fn logs_dir(home: &Path) -> PathBuf {
 }
 
 /// All output history files for a session: active log, rotated segments, old `.deleted`,
-/// the `.dropped` byte count of deleted segments.
+/// the `.dropped` byte count of deleted segments, and headless `.stderr`.
 pub fn session_logs(logs: &Path, id: &str) -> Vec<PathBuf> {
     let mut v = vec![
         logs.join(format!("{id}.log")),
         logs.join(format!("{id}.log.deleted")),
         logs.join(format!("{id}.log.dropped")),
+        logs.join(format!("{id}.stderr")),
     ];
     v.extend((1..=4).map(|g| logs.join(format!("{id}.log.{g}"))));
     v
@@ -146,7 +147,7 @@ pub fn agy_transcript_path(id: &str) -> PathBuf {
         .join("transcript.jsonl")
 }
 
-/// Atomic file write (tmp + rename).
+/// Atomic file write (tmp + rename), removing the temporary file on failure.
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -157,12 +158,19 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".tmp.{}.{seq}", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(data)?;
-    // without it a power cut after the rename can leave an empty file in place of the old one
-    f.sync_all()?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    let res = (|| -> Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        // without it a power cut after the rename can leave an empty file in place of the old one
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// Reads a JSON state file. A file that does not parse (cut short by a crash or a power cut)
@@ -205,5 +213,27 @@ mod tests {
             Some(super::claude_project_dir("/w/a.b").as_path())
         );
         assert!(super::claude_subagents_dir(&t).ends_with("-w-a-b/sid/subagents"));
+    }
+
+    #[test]
+    fn atomic_write_cleans_up_tmp_file_on_error() {
+        let dir = std::env::temp_dir().join(format!("pa-atomic-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = dir.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        assert!(super::atomic_write(&target, b"hello").is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_logs_includes_stderr() {
+        let logs = super::session_logs(std::path::Path::new("/logs"), "abc");
+        assert!(logs.contains(&std::path::PathBuf::from("/logs/abc.stderr")));
     }
 }
