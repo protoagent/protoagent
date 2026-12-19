@@ -251,7 +251,9 @@ fn complete_shell(
 pub fn read(data: &str) -> Activity {
     // Prefer `event_msg/user_message` when present (matches `detect::codex` and avoids
     // double-counting turns when rollouts also emit `response_item/message` user copies).
-    let use_event_user = data.lines().any(|l| l.contains("\"user_message\""));
+    let use_event_user = data
+        .lines()
+        .any(|l| l.contains("\"event_msg\"") && l.contains("\"user_message\""));
 
     let mut turns: Vec<Turn> = Vec::new();
     let mut last_at: Vec<String> = Vec::new();
@@ -333,7 +335,7 @@ pub fn read(data: &str) -> Activity {
                         if last_in > 0 {
                             latest_context = last_in;
                         }
-                        if turn_in_delta == 0 && turn_out_delta == 0 {
+                        if !total.is_object() {
                             turn_in_delta = last_in;
                             turn_out_delta = last_out;
                         }
@@ -665,5 +667,40 @@ mod tests {
             crate::activity::read_for(AgentKind::Generic, data),
             Activity::default()
         );
+    }
+
+    #[test]
+    fn duplicate_token_count_does_not_double_count_turn_usage() {
+        let tc = json!({
+            "timestamp": "2026-12-01T10:00:02Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {
+                        "input_tokens": 500,
+                        "cached_input_tokens": 100,
+                        "output_tokens": 80
+                    },
+                    "last_token_usage": {
+                        "input_tokens": 500,
+                        "output_tokens": 80
+                    }
+                }
+            }
+        });
+        let lines = [
+            json!({
+                "timestamp": "2026-12-01T10:00:01Z",
+                "type": "event_msg",
+                "payload": {"type": "user_message", "message": "Hi"}
+            }),
+            tc.clone(),
+            tc,
+        ];
+        let data: String = lines.iter().map(|v| format!("{v}\n")).collect();
+        let act = crate::activity::read_for(AgentKind::Codex, &data);
+        assert_eq!(act.turns[0].input, 500);
+        assert_eq!(act.turns[0].output, 80);
     }
 }
