@@ -219,6 +219,10 @@ impl App {
                 {
                     overlay.mode = mode;
                     overlay.scroll_y = 0.0;
+                    return iced::widget::operation::snap_to(
+                        overlay.scroll_id.clone(),
+                        iced::widget::scrollable::RelativeOffset::START,
+                    );
                 }
                 Task::none()
             }
@@ -233,8 +237,10 @@ impl App {
                     .and_then(OpenFileTab::text_doc_mut)
                     .and_then(|d| d.diff_view.as_mut())
                 {
-                    overlay.scroll_y = offset_y;
-                    overlay.viewport_h = viewport_h;
+                    overlay.scroll_y = offset_y.max(0.0);
+                    if viewport_h > 1.0 {
+                        overlay.viewport_h = viewport_h;
+                    }
                 }
                 Task::none()
             }

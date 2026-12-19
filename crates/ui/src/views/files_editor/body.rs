@@ -466,6 +466,7 @@ pub(in crate::views) fn diff_overlay_view(overlay: &DiffOverlay) -> El<'_> {
     };
 
     let body = scrollable(diff_content)
+        .id(overlay.scroll_id.clone())
         .on_scroll(|vp| {
             Msg::Files(FilesMsg::Editor(EditorMsg::DiffScrolled {
                 offset_y: vp.absolute_offset().y,

@@ -304,50 +304,49 @@ impl App {
                 let Some(idx) = self.files.editor.active else {
                     return Task::none();
                 };
-                let key = self.files.editor.tabs[idx].key.clone();
-                let path = key.path.clone();
                 let mut tasks = Vec::new();
-                if let Some(TabBody::Text(doc)) =
-                    self.files.editor.tabs.get_mut(idx).map(|t| &mut t.body)
-                {
-                    if let CodeMsg::MouseHover(pt) = ev {
-                        if doc.lsp_server.is_some() {
-                            doc.lsp_overlay.set_hover_position(pt);
-                            doc.editor.lsp_request_hover_at(pt);
+                if let Some(tab) = self.files.editor.tabs.get_mut(idx) {
+                    let tab_key = &tab.key;
+                    if let TabBody::Text(doc) = &mut tab.body {
+                        if let CodeMsg::MouseHover(pt) = ev {
+                            if doc.lsp_server.is_some() {
+                                doc.lsp_overlay.set_hover_position(pt);
+                                doc.editor.lsp_request_hover_at(pt);
+                            }
+                        } else if let CodeMsg::MouseClick(pt) = ev {
+                            if self.keys.cmd_held && doc.lsp_server.is_some() {
+                                doc.editor.lsp_request_definition_at(pt);
+                            }
                         }
-                    } else if let CodeMsg::MouseClick(pt) = ev {
-                        if self.keys.cmd_held && doc.lsp_server.is_some() {
-                            doc.editor.lsp_request_definition_at(pt);
+                        tasks.push(
+                            doc.editor
+                                .update(&ev)
+                                .map(|m| Msg::Files(FilesMsg::Editor(EditorMsg::Event(m)))),
+                        );
+                        if let Some((abs_y, rel_y)) = scroll_sync {
+                            if doc.is_markdown && doc.md_mode == MdMode::Split {
+                                let target_y = if let Some(md) = &doc.md_doc {
+                                    let lh = doc.editor.line_height().max(1.0);
+                                    let top_line = (abs_y / lh).max(0.0) as usize;
+                                    md.scroll_fraction_for_line(top_line)
+                                } else {
+                                    rel_y.clamp(0.0, 1.0)
+                                };
+                                tasks.push(iced::widget::operation::snap_to(
+                                    doc.md_scroll_id.clone(),
+                                    iced::widget::scrollable::RelativeOffset {
+                                        x: 0.0,
+                                        y: target_y,
+                                    },
+                                ));
+                            }
                         }
-                    }
-                    tasks.push(
-                        doc.editor
-                            .update(&ev)
-                            .map(|m| Msg::Files(FilesMsg::Editor(EditorMsg::Event(m)))),
-                    );
-                    if let Some((abs_y, rel_y)) = scroll_sync {
-                        if doc.is_markdown && doc.md_mode == MdMode::Split {
-                            let target_y = if let Some(md) = &doc.md_doc {
-                                let lh = doc.editor.line_height().max(1.0);
-                                let top_line = (abs_y / lh).max(0.0) as usize;
-                                md.scroll_fraction_for_line(top_line)
-                            } else {
-                                rel_y.clamp(0.0, 1.0)
-                            };
-                            tasks.push(iced::widget::operation::snap_to(
-                                doc.md_scroll_id.clone(),
-                                iced::widget::scrollable::RelativeOffset {
-                                    x: 0.0,
-                                    y: target_y,
-                                },
-                            ));
-                        }
-                    }
-                    if check_edits {
-                        let content = doc.editor.content();
-                        doc.refresh_diagnostics_from(&path, &content);
-                        if doc.is_markdown && doc.md_mode != MdMode::Source {
-                            tasks.push(doc.schedule_markdown_preview(key, content));
+                        if check_edits {
+                            let content = doc.editor.content();
+                            doc.refresh_diagnostics_from(&tab_key.path, &content);
+                            if doc.is_markdown && doc.md_mode != MdMode::Source {
+                                tasks.push(doc.schedule_markdown_preview(tab_key.clone(), content));
+                            }
                         }
                     }
                 }
