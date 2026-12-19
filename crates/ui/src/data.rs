@@ -192,6 +192,14 @@ pub struct HomeCard {
     pub waiting: usize,
     pub failed: usize,
     pub total: usize,
+    /// closed or moved sessions in History
+    pub history_count: usize,
+    /// total on-disk bytes for this project's sessions
+    pub disk_bytes: u64,
+    /// project has `.protoagent/roles.json`, `agents.d/*.toml`, or `pipelines/*.toml`
+    pub has_config: bool,
+    /// project has `.env.proto` with at least one non-empty token
+    pub has_tokens: bool,
     /// the project's sessions in store order (live status comes from the daemon watch)
     pub assignments: Vec<Assignment>,
 }
@@ -272,6 +280,7 @@ fn shelved(a: &Assignment) -> bool {
 }
 
 pub(crate) fn card(node: &NodeId, p: ProjectSummary, daemon: &[SessionInfo]) -> HomeCard {
+    let history_count = p.assignments.iter().filter(|a| shelved(a)).count();
     let list: Vec<Assignment> = p.assignments.into_iter().filter(|a| !shelved(a)).collect();
     let statuses: Vec<String> = list.iter().map(|a| a.effective_status(daemon)).collect();
     let in_state = |s| count_state(&list, daemon, s);
@@ -293,6 +302,10 @@ pub(crate) fn card(node: &NodeId, p: ProjectSummary, daemon: &[SessionInfo]) -> 
             .filter(|s| protoagent_ui_lib::theme::is_failed(s))
             .count(),
         total: list.len(),
+        history_count,
+        disk_bytes: p.disk_bytes,
+        has_config: p.has_config,
+        has_tokens: p.has_tokens,
         assignments: list,
     }
 }

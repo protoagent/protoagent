@@ -572,7 +572,32 @@ fn settings_screens() {
 
 #[test]
 fn node_screen() {
-    check("node", &live(Screen::Node(NodeId::local())));
+    let mut app = live(Screen::Node(NodeId::local()));
+    app.fl.fleet.local_machine = Some(protoagent_protocol::Machine {
+        cpu_pct: 4.0,
+        cores: 32,
+        mem_used: 4_939_212_390,
+        mem_total: 96_314_642_432,
+        disk_used: 414_464_344_064,
+        disk_total: 1_922_000_000_000,
+        disk_path: "/home/mike/.protoagent".into(),
+        load1: 0.1,
+        uptime_s: 86_400,
+        agents: 14,
+    });
+    for card in &mut app.local_node().home.cards {
+        match card.name.as_str() {
+            "Cancore" => {
+                card.has_config = true;
+                card.has_tokens = true;
+            }
+            "protoagent" => {
+                card.has_config = true;
+            }
+            _ => {}
+        }
+    }
+    check("node", &app);
 }
 
 /// This machine with a name and an icon: its node screen, then its Name and icon dialog.

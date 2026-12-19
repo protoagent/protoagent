@@ -15,6 +15,7 @@ pub enum MarkKind {
 }
 
 const MARK_OK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.2" fill="#30a46c" fill-opacity="0.20" stroke="#30a46c" stroke-opacity="0.7" stroke-width="1.7"/><circle cx="12" cy="12" r="4.0" fill="#30a46c"/></svg>"##;
+const MARK_OK_CHECK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#30a46c" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5 9.5-10"/></svg>"##;
 const MARK_RUNNING: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.2" fill="#0090ff" fill-opacity="0.20" stroke="#0090ff" stroke-opacity="0.7" stroke-width="1.7"/><path d="M10.2 8.4 16 12l-5.8 3.6Z" fill="#70b8ff"/></svg>"##;
 const MARK_WAITING: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.2" fill="#ffc53d" fill-opacity="0.20" stroke="#ffc53d" stroke-opacity="0.75" stroke-width="1.7"/><path d="M9.7 9.4a2.4 2.4 0 0 1 4.6.8c0 1.4-2.3 1.7-2.3 3" fill="none" stroke="#ffc53d" stroke-width="2.1" stroke-linecap="round"/><circle cx="12" cy="16.4" r="1.2" fill="#ffc53d"/></svg>"##;
 const MARK_READY: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="3.2" y="3.2" width="17.6" height="17.6" rx="4.5" fill="#f76b15" fill-opacity="0.20" stroke="#f76b15" stroke-opacity="0.75" stroke-width="1.7"/><path d="m8.2 12.2 2.6 2.6 5.2-5.4" fill="none" stroke="#ff801f" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
@@ -43,6 +44,15 @@ pub fn mark<'a, M: 'a>(kind: MarkKind) -> Element<'a, M> {
 
 pub fn state_mark<'a, M: 'a>(s: SessionState) -> Element<'a, M> {
     mark(MarkKind::State(s))
+}
+
+/// Small green checkmark (`OK` hue) for healthy capability indicators like `gh`.
+pub fn ok_check<'a, M: 'a>() -> Element<'a, M> {
+    svg(svg::Handle::from_memory(MARK_OK_CHECK.as_bytes()))
+        .width(13)
+        .height(13)
+        .style(|_, _| svg::Style { color: None })
+        .into()
 }
 
 pub fn state_word<'a>(s: SessionState) -> Text<'a> {

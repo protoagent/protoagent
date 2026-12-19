@@ -242,16 +242,17 @@ pub fn session_row<'a, M: Clone + 'a>(
                 acts = acts.push(btn(l, Kind::Normal, true, None, cx.action));
             }
             acts = acts.push(icon_btn_s(ICON_TERM, Kind::Quiet, cx.terminal));
-            let r = row![
-                m,
-                container(main).width(Length::Fill),
-                container(sec).width(150),
-                res,
-                container(acts).width(116).align_x(Alignment::End)
-            ]
-            .spacing(SP3)
-            .align_y(Alignment::Center)
-            .padding([SP2, SP3]);
+            let mut r = row![m, container(main).width(Length::Fill)];
+            if !cx.project.is_empty() {
+                r = r.push(container(fit(cx.project.to_string(), T_META, FG_2, SANS)).width(120));
+            }
+            let r = r
+                .push(container(sec).width(150))
+                .push(res)
+                .push(container(acts).width(116).align_x(Alignment::End))
+                .spacing(SP3)
+                .align_y(Alignment::Center)
+                .padding([SP2, SP3]);
             area(
                 sel_bar(
                     container(r).height(H_ROW).align_y(Alignment::Center).into(),
