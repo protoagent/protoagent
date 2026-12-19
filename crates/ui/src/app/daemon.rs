@@ -249,6 +249,7 @@ impl App {
                         n.home = h;
                     }
                 }
+                self.sync_feed_views();
                 if daemon_ok
                     && !self.launch.catalogs.contains_key(&node)
                     && self.launch.catalog_pending.insert(node.clone())

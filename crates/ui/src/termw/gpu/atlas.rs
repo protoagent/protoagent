@@ -8,6 +8,16 @@ use super::*;
 pub(super) const ATLAS: u32 = 1024;
 /// 4096² RGBA = 64 MB, or the device's limit if lower.
 pub(super) const ATLAS_MAX: u32 = 4096;
+/// Maximum number of per-scale glyph atlases kept resident simultaneously (bounds VRAM).
+pub(super) const MAX_SCALE_ATLASES: usize = 4;
+
+/// Quantizes a DPI scale factor to hundredths so mixed-DPI monitors share stable buckets.
+pub(super) fn scale_key(scale: f32) -> u16 {
+    if !scale.is_finite() {
+        return 100;
+    }
+    (scale * 100.0).round().clamp(1.0, u16::MAX as f32) as u16
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Entry {
@@ -57,12 +67,52 @@ pub(super) struct Atlas {
     pub(super) clear_due: bool,
     /// the last `alloc` was refused for space: that glyph is not cached as missing
     pub(super) refused: bool,
+    /// monotonic sequence number when this scale bucket was last used (LRU eviction)
+    pub(super) last_used: u64,
 }
 
 impl Atlas {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        layout: wgpu::BindGroupLayout,
+        sampler: wgpu::Sampler,
+        max: u32,
+        scale: f32,
+        last_used: u64,
+    ) -> Self {
+        let (texture, bind_group) = atlas_texture(&device, &layout, &sampler, ATLAS);
+        Self {
+            device,
+            queue,
+            texture,
+            bind_group,
+            layout,
+            sampler,
+            size: ATLAS,
+            max,
+            entries: HashMap::new(),
+            ascii: Box::new([[None; 128]; 3]),
+            boxes: HashMap::new(),
+            shelf_x: 0,
+            shelf_y: 0,
+            shelf_h: 0,
+            scale,
+            font: font_size(),
+            baseline: baseline(scale),
+            scaler: swash::scale::ScaleContext::new(),
+            epoch: 1,
+            fresh: true,
+            clear_due: false,
+            refused: false,
+            last_used,
+        }
+    }
+
     pub(super) fn set_scale(&mut self, scale: f32) {
-        // glyphs are rasterized at font × scale: a font size change invalidates them too
-        if scale != self.scale || font_size() != self.font {
+        // glyphs are rasterized at font × scale: a quantized scale or font size change invalidates them
+        if scale_key(scale) != scale_key(self.scale) || font_size() != self.font {
             self.scale = scale;
             self.font = font_size();
             self.baseline = baseline(scale);

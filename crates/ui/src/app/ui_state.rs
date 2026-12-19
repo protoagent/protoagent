@@ -179,6 +179,7 @@ impl App {
             },
         );
         tasks.extend(windows);
+        self.sync_feed_views();
         // the order ui.json kept before the nodes did moves to the local node
         for (project, ids) in &self.rail.order {
             tasks.push(self.send_order(project.clone(), ids.clone()));

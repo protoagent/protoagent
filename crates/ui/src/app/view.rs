@@ -134,7 +134,7 @@ impl App {
                 // layout changes come from the user, i.e. while focused; unfocused the Tick
                 // slows to 10 s, so a crash or logout then would lose them without this
                 if !on {
-                    self.save_ui();
+                    return self.save_ui();
                 }
                 Task::none()
             }

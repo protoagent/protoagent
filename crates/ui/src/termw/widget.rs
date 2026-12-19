@@ -510,9 +510,12 @@ impl<M: 'static + From<TermWidgetMsg>> canvas::Program<M> for TerminalWidget {
 /// True when the UI runs on iced's CPU `tiny-skia` renderer (where `iced::widget::shader`
 /// produces no output, so the canvas draws the terminal grid directly).
 pub fn is_software_backend() -> bool {
-    std::env::var("ICED_BACKEND")
-        .map(|v| v.eq_ignore_ascii_case("tiny-skia"))
-        .unwrap_or(false)
+    static SOFTWARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SOFTWARE.get_or_init(|| {
+        std::env::var("ICED_BACKEND")
+            .map(|v| v.eq_ignore_ascii_case("tiny-skia"))
+            .unwrap_or(false)
+    })
 }
 
 /// CPU fallback terminal renderer for `ICED_BACKEND=tiny-skia`: paints the terminal background,

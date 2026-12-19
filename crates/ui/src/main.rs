@@ -119,6 +119,8 @@ pub struct Event {
 pub enum Msg {
     /// a message with nothing to do (a task's ignored result, an inert widget)
     Noop,
+    /// background `ui.json` write completed (`App::save_ui`)
+    UiSaved,
     /// background operation result: Ok(event) / Err(error), tied to an assignment
     Done(Result<String, String>, Option<SessionKey>),
     /// (unmodified key for hotkeys, key with Shift/layout for input, modifiers)
@@ -272,6 +274,8 @@ pub struct App {
     /// screen from ui.json, opened once the daemon is ready
     restore: Option<UiState>,
     saved: UiState,
+    save_in_flight: bool,
+    pending_save: Option<UiState>,
 }
 
 impl Default for App {
@@ -315,6 +319,8 @@ impl Default for App {
             selected: None,
             restore: None,
             saved: UiState::default(),
+            save_in_flight: false,
+            pending_save: None,
         }
     }
 }
@@ -438,6 +444,41 @@ impl App {
             .is_some_and(|(p, a)| a.headless && p.resolved_kind(a).caps().headless)
     }
 
+    /// Best-effort feed mode for a session from loaded project state or home cards.
+    fn known_feed_view(&self, s: &SessionKey) -> Option<bool> {
+        if let Some((p, a)) = self.find(s) {
+            return Some(a.headless && p.resolved_kind(a).caps().headless);
+        }
+        let a = self
+            .node(&s.node)
+            .home
+            .cards
+            .iter()
+            .flat_map(|c| &c.assignments)
+            .find(|a| a.id == s.id)?;
+        if !a.headless {
+            return Some(false);
+        }
+        // Custom profile names require `ProjectLoaded` to resolve their underlying `AgentKind`.
+        protoagent_core::agent::AgentKind::from_name(&a.agent)
+            .caps()
+            .headless
+            .then_some(true)
+    }
+
+    /// Sets `TermShared::feed_view` for every open pane whose assignment is known so background
+    /// tabs only parse their actual stream format (VT100 vs headless feed) before first render.
+    pub(crate) fn sync_feed_views(&self) {
+        for (key, t) in &self.ws.terms {
+            if let Some(feed) = self.known_feed_view(key) {
+                let mut s = t.shared.lock().unwrap();
+                if s.feed_view != Some(feed) {
+                    s.feed_view = Some(feed);
+                }
+            }
+        }
+    }
+
     fn find(&self, s: &SessionKey) -> Option<(&ProjectState, &Assignment)> {
         self.states
             .iter()
@@ -520,10 +561,10 @@ impl App {
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
-        termworker::redraw_queued_done();
         // up to once a frame per printing pane, only to redraw: it changes no App state, so the
         // tail below (review sync, sync_overlay, terminal locks) would recompute the same
         if let Msg::Term(TermMsg::Output(_)) = msg {
+            termworker::redraw_queued_done();
             return Task::none();
         }
         // the same for a widget's redraw (wheel, selection, link hover), its typed input and a
@@ -583,17 +624,34 @@ impl App {
         }
         self.sync_overlay();
         self.sync_visible();
-        // ui.json is fsynced: at most once a Tick, not on every drag event or keystroke
+        // ui.json is fsynced off the UI thread: at most once a Tick, not on every drag event or keystroke
         if tick {
-            self.save_ui();
+            task = Task::batch([task, self.save_ui()]);
         }
         task
     }
 
-    /// Writes ui.json if the UI state changed since the last write (Tick, focus loss, exit).
-    fn save_ui(&mut self) {
+    /// Schedules writing ui.json off the UI thread if the UI state changed since the last write.
+    /// Coalesces rapid changes while a write is already in flight.
+    fn save_ui(&mut self) -> Task<Msg> {
         let ui = self.ui_state();
-        if ui != self.saved {
+        if ui == self.saved {
+            return Task::none();
+        }
+        self.saved = ui.clone();
+        if self.save_in_flight {
+            self.pending_save = Some(ui);
+            return Task::none();
+        }
+        self.save_in_flight = true;
+        perform(move || persist::save_ui_state(&ui), |_| Msg::UiSaved)
+    }
+
+    /// Writes ui.json synchronously for exit and restart paths so nothing is lost on shutdown.
+    fn save_ui_sync(&mut self) {
+        let ui = self.ui_state();
+        if ui != self.saved || self.pending_save.is_some() || self.save_in_flight {
+            self.pending_save = None;
             persist::save_ui_state(&ui);
             self.saved = ui;
         }
@@ -602,6 +660,14 @@ impl App {
     fn handle(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Noop => Task::none(),
+            Msg::UiSaved => {
+                if let Some(ui) = self.pending_save.take() {
+                    perform(move || persist::save_ui_state(&ui), |_| Msg::UiSaved)
+                } else {
+                    self.save_in_flight = false;
+                    Task::none()
+                }
+            }
             Msg::Done(r, id) => {
                 match r {
                     Ok(m) if m.is_empty() => {}
@@ -707,6 +773,7 @@ impl App {
 
     /// A window's view: the main one has the whole app, another its groups only.
     fn view_window(&self, id: iced::window::Id) -> Element<'_, Msg> {
+        termworker::redraw_queued_done();
         match self.os.win(id) {
             workspace::Win::Main => self.view(),
             win => views::window_view(self, win),
@@ -714,6 +781,7 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Msg> {
+        termworker::redraw_queued_done();
         let t = std::time::Instant::now();
         let mut layers = vec![views::shell(self)];
         layers.extend(views::overlay(self));

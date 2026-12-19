@@ -86,9 +86,8 @@ impl App {
             .collect()
     }
 
-    /// Every tick: follow `nodes.json` and the tunnels, poll the connected nodes.
-    pub(crate) fn fleet_tick(&mut self) -> Task<Msg> {
-        let sync = self.fl.fleet.sync();
+    /// Applies tunnel and `nodes.json` sync changes to `App` state.
+    fn apply_fleet_sync(&mut self, sync: fleet::Sync) {
         for id in sync.added {
             self.nodes.entry(id).or_default();
         }
@@ -103,13 +102,34 @@ impl App {
         for (id, before, now) in sync.changed {
             self.node_changed(&id, &before, &now);
         }
+    }
+
+    fn spawn_nodes_probe(&mut self) -> Task<Msg> {
+        if self.fl.sync_busy {
+            self.fl.sync_pending = true;
+            return Task::none();
+        }
+        self.fl.sync_busy = true;
+        let home = crate::home().to_path_buf();
+        let seen = self.fl.fleet.nodes_key();
+        perform(
+            move || fleet::probe_nodes_file(&home, seen),
+            |snap| Msg::Fleet(FleetMsg::NodesSynced(snap)),
+        )
+    }
+
+    /// Every tick: follow tunnel states immediately, probe `nodes.json` off the UI thread,
+    /// and poll the connected nodes.
+    pub(crate) fn fleet_tick(&mut self) -> Task<Msg> {
+        let sync = self.fl.fleet.sync_tunnel_states();
+        self.apply_fleet_sync(sync);
         if let Some((_, n)) = &mut self.fl.toast {
             match n.checked_sub(1) {
                 Some(left) => *n = left,
                 None => self.fl.toast = None,
             }
         }
-        let mut tasks = Vec::new();
+        let mut tasks = vec![self.spawn_nodes_probe()];
         for v in &mut self.fl.fleet.nodes {
             if !v.live() || v.busy {
                 continue;
@@ -211,6 +231,17 @@ impl App {
             }
             msg @ (FleetMsg::Move(..) | FleetMsg::Enter | FleetMsg::DialogClose) => {
                 self.handle_dialog_keys(msg)
+            }
+            FleetMsg::NodesSynced(snap) => {
+                self.fl.sync_busy = false;
+                if let Some(snap) = snap {
+                    let sync = self.fl.fleet.apply_nodes_snapshot(snap);
+                    self.apply_fleet_sync(sync);
+                }
+                if std::mem::take(&mut self.fl.sync_pending) {
+                    return self.spawn_nodes_probe();
+                }
+                Task::none()
             }
             msg @ (FleetMsg::Restored(..) | FleetMsg::ToastClose) => self.handle_fleet_toast(msg),
         }

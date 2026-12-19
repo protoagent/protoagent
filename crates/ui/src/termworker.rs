@@ -164,9 +164,19 @@ fn now_ms() -> u64 {
         + 1
 }
 
-/// Called at the top of `update`: the view after it draws what the workers fed so far.
+/// Called on redraw/frame paths: the view after it draws what the workers fed so far.
 pub fn redraw_queued_done() {
     REDRAW.store(0, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn redraw_is_queued() -> bool {
+    REDRAW.load(Ordering::Relaxed) != 0
+}
+
+#[cfg(test)]
+pub(crate) fn queue_redraw_for_test() {
+    REDRAW.store(now_ms(), Ordering::Relaxed);
 }
 
 /// Sends `Output` unless another pane's is already queued (and not lost).

@@ -60,11 +60,58 @@ pub fn fit<'a, M: 'a>(s: impl Into<String>, size: f32, color: Color, font: Font)
 /// Cache size bound: one B4 screen cuts ~40 lines, a resize drag adds a set per width.
 const CUT_CACHE_MAX: usize = 4096;
 
+/// Bounded cache that evicts the oldest 25% of entries on overflow instead of clearing all.
+struct BoundedCache<K, V> {
+    map: HashMap<K, (V, u64)>,
+    max: usize,
+    clock: u64,
+}
+
+impl<K: Eq + std::hash::Hash, V> BoundedCache<K, V> {
+    fn new(max: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            max,
+            clock: 0,
+        }
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        let now = self.tick();
+        if let Some((val, stamp)) = self.map.get_mut(key) {
+            *stamp = now;
+            return Some(val);
+        }
+        None
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if self.map.len() >= self.max && !self.map.contains_key(&key) {
+            let evict = (self.max / 4).max(1).min(self.map.len());
+            let mut stamps: Vec<u64> = self.map.values().map(|(_, t)| *t).collect();
+            let (_, &mut cutoff, _) = stamps.select_nth_unstable(evict - 1);
+            self.map.retain(|_, (_, t)| *t > cutoff);
+        }
+        let now = self.tick();
+        self.map.insert(key, (value, now));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
 type CutKey = (String, u32, u32, Font);
 
 thread_local! {
-    static CUT_CACHE: RefCell<HashMap<CutKey, String>> = RefCell::new(HashMap::new());
-    static WIDTH_CACHE: RefCell<HashMap<(String, u32, Font), f32>> = RefCell::new(HashMap::new());
+    static CUT_CACHE: RefCell<BoundedCache<CutKey, String>> = RefCell::new(BoundedCache::new(CUT_CACHE_MAX));
+    static WIDTH_CACHE: RefCell<BoundedCache<(String, u32, Font), f32>> = RefCell::new(BoundedCache::new(CUT_CACHE_MAX));
 }
 
 /// The width `s` takes on one line, in px. Cached like `cut`: layout asks on every frame.
@@ -74,9 +121,6 @@ pub fn text_width(s: &str, size: f32, font: Font) -> f32 {
         let mut c = c.borrow_mut();
         if let Some(w) = c.get(&key) {
             return *w;
-        }
-        if c.len() >= CUT_CACHE_MAX {
-            c.clear();
         }
         let w = measure(s, size, font);
         c.insert(key, w);
@@ -108,9 +152,6 @@ pub fn cut(s: &str, max: f32, size: f32, font: Font) -> String {
         let mut c = c.borrow_mut();
         if let Some(v) = c.get(&key) {
             return v.clone();
-        }
-        if c.len() >= CUT_CACHE_MAX {
-            c.clear();
         }
         let v = cut_measured(s, max, size, font);
         c.insert(key, v.clone());
@@ -172,5 +213,24 @@ mod tests {
             cut("x", i as f32, 13.0, SANS);
         }
         assert!(CUT_CACHE.with(|c| c.borrow().len()) <= CUT_CACHE_MAX);
+    }
+
+    #[test]
+    fn bounded_cache_retains_hot_entries_on_overflow() {
+        let mut cache = BoundedCache::new(8);
+        for i in 0..8 {
+            cache.insert(i, i * 10);
+        }
+        // Touch 0 and 1 so they become the most recently used.
+        assert_eq!(cache.get(&0), Some(&0));
+        assert_eq!(cache.get(&1), Some(&10));
+        // Inserting 8 triggers evicting the oldest 25% (keys 2 and 3), keeping 0 and 1.
+        cache.insert(8, 80);
+        assert!(cache.len() <= 8);
+        assert_eq!(cache.get(&0), Some(&0));
+        assert_eq!(cache.get(&1), Some(&10));
+        assert_eq!(cache.get(&2), None);
+        assert_eq!(cache.get(&3), None);
+        assert_eq!(cache.get(&8), Some(&80));
     }
 }

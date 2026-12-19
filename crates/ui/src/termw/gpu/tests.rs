@@ -292,8 +292,7 @@ fn ascii_fast_path_and_cursor_reuse() {
     let Some((device, queue, mut pipeline)) = gpu() else {
         return;
     };
-    let atlas = &mut pipeline.atlas;
-    atlas.set_scale(1.0);
+    let atlas = pipeline.atlas_mut(1.0);
     let e = atlas.get(&queue, 'a', Style::Bold).expect("a has a bitmap");
     let cached = atlas.ascii[Style::Bold as usize]['a' as usize].flatten();
     let mapped = atlas.entries[&('a', Style::Bold)].expect("in the map too");
@@ -344,8 +343,7 @@ fn a_glyph_refused_for_space_is_not_cached_as_missing() {
     let Some((_, queue, mut pipeline)) = gpu() else {
         return;
     };
-    let atlas = &mut pipeline.atlas;
-    atlas.set_scale(1.0);
+    let atlas = pipeline.atlas_mut(1.0);
     // full of old glyphs: refused now, cleared after the frame (#366)
     atlas.fresh = false;
     atlas.shelf_y = atlas.size;
@@ -360,7 +358,7 @@ fn a_glyph_refused_for_space_is_not_cached_as_missing() {
     assert!(atlas.clear_due);
     // the end of the frame clears the atlas and the next frame gets the glyph
     shader::Pipeline::trim(&mut pipeline);
-    let atlas = &mut pipeline.atlas;
+    let atlas = pipeline.atlas_mut(1.0);
     assert_eq!(atlas.epoch, epoch + 1);
     assert!(atlas.get(&queue, 'a', Style::Regular).is_some());
 }
@@ -373,8 +371,7 @@ fn growth_keeps_the_glyphs_in_place() {
     let Some((_, queue, mut pipeline)) = gpu() else {
         return;
     };
-    let atlas = &mut pipeline.atlas;
-    atlas.set_scale(1.0);
+    let atlas = pipeline.atlas_mut(1.0);
     let a = atlas.get(&queue, 'a', Style::Regular).expect("a");
     let epoch = atlas.epoch;
     atlas.shelf_y = atlas.size;
@@ -395,7 +392,7 @@ fn atlas_overflow_in_one_pane_terminates() {
         return;
     };
     // the #212 path: no room to grow
-    pipeline.atlas.max = ATLAS;
+    pipeline.atlas_max = ATLAS;
     // CJK at 2x is ~30 px square: ~1500 fit the atlas, the screen has 2500 distinct ones
     let (cols, rows) = (100, 50);
     let text: String = (0..rows)
@@ -430,7 +427,11 @@ fn atlas_overflow_in_one_pane_terminates() {
         prim.prepare(&mut pipeline, &device, &queue, &bounds, &viewport);
     }
     // the glyphs past the end are dropped, not cleared for again (#212)
-    assert_eq!(pipeline.atlas.epoch, 1, "one clear, for the first scale");
+    assert_eq!(
+        pipeline.atlas(2.0).expect("2.0 atlas").epoch,
+        1,
+        "one clear, for the first scale"
+    );
     let pane = pipeline.panes.values().next().expect("pane");
     assert!(pane.glyph_count > 0);
     assert!(
@@ -443,8 +444,8 @@ fn atlas_overflow_in_one_pane_terminates() {
     let mut pipeline =
         <Pipeline as shader::Pipeline>::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
     prim.prepare(&mut pipeline, &device, &queue, &bounds, &viewport);
-    assert!(pipeline.atlas.size > ATLAS, "grew");
-    let epoch = pipeline.atlas.epoch;
+    assert!(pipeline.atlas(2.0).expect("2.0 atlas").size > ATLAS, "grew");
+    let epoch = pipeline.atlas(2.0).expect("2.0 atlas").epoch;
     shared.lock().unwrap().feed(b"x");
     let prim = <Grid as shader::Program<()>>::draw(
         &grid,
@@ -453,7 +454,90 @@ fn atlas_overflow_in_one_pane_terminates() {
         bounds,
     );
     prim.prepare(&mut pipeline, &device, &queue, &bounds, &viewport);
-    assert_eq!(pipeline.atlas.epoch, epoch, "a rebuild keeps the atlas");
+    assert_eq!(
+        pipeline.atlas(2.0).expect("2.0 atlas").epoch,
+        epoch,
+        "a rebuild keeps the atlas"
+    );
+}
+
+#[test]
+fn scale_key_quantizes_to_hundredths() {
+    assert_eq!(scale_key(1.0), 100);
+    assert_eq!(scale_key(1.004), 100);
+    assert_eq!(scale_key(1.5), 150);
+    assert_eq!(scale_key(2.0), 200);
+    assert_eq!(scale_key(0.0), 1);
+}
+
+/// Mixed-DPI windows (1.0× and 2.0×) keep separate glyph atlases without clearing each other
+/// every frame, and scale buckets are bounded by LRU eviction.
+#[test]
+fn mixed_dpi_scales_keep_atlases_without_clearing() {
+    let _turn = gpu_turn();
+    use shader::Pipeline as _;
+    use shader::Primitive as _;
+    let Some((device, queue, mut pipeline)) = gpu() else {
+        return;
+    };
+
+    let shared_1 = Arc::new(Mutex::new(TermShared::new(20, 3)));
+    shared_1.lock().unwrap().feed(b"hello 1x");
+    let grid_1 = Grid {
+        shared: Arc::clone(&shared_1),
+    };
+    let shared_2 = Arc::new(Mutex::new(TermShared::new(20, 3)));
+    shared_2.lock().unwrap().feed(b"hello 2x");
+    let grid_2 = Grid {
+        shared: Arc::clone(&shared_2),
+    };
+    let state_1 = GridState::default();
+    let state_2 = GridState::default();
+    let bounds = Rectangle::new(iced::Point::ORIGIN, Size::new(400.0, 100.0));
+    let vp_1 = Viewport::with_physical_size(Size::new(400, 100), 1.0);
+    let vp_2 = Viewport::with_physical_size(Size::new(800, 200), 2.0);
+
+    let p1 =
+        <Grid as shader::Program<()>>::draw(&grid_1, &state_1, mouse::Cursor::Unavailable, bounds);
+    p1.prepare(&mut pipeline, &device, &queue, &bounds, &vp_1);
+    let p2 =
+        <Grid as shader::Program<()>>::draw(&grid_2, &state_2, mouse::Cursor::Unavailable, bounds);
+    p2.prepare(&mut pipeline, &device, &queue, &bounds, &vp_2);
+    pipeline.trim();
+
+    let epoch_1 = pipeline.atlas(1.0).expect("1.0 atlas").epoch;
+    let epoch_2 = pipeline.atlas(2.0).expect("2.0 atlas").epoch;
+    assert_eq!(pipeline.atlases.len(), 2);
+
+    for _ in 0..5 {
+        let p1 = <Grid as shader::Program<()>>::draw(
+            &grid_1,
+            &state_1,
+            mouse::Cursor::Unavailable,
+            bounds,
+        );
+        p1.prepare(&mut pipeline, &device, &queue, &bounds, &vp_1);
+        let p2 = <Grid as shader::Program<()>>::draw(
+            &grid_2,
+            &state_2,
+            mouse::Cursor::Unavailable,
+            bounds,
+        );
+        p2.prepare(&mut pipeline, &device, &queue, &bounds, &vp_2);
+        pipeline.trim();
+    }
+
+    assert_eq!(pipeline.atlases.len(), 2);
+    assert_eq!(pipeline.atlas(1.0).expect("1.0 atlas").epoch, epoch_1);
+    assert_eq!(pipeline.atlas(2.0).expect("2.0 atlas").epoch, epoch_2);
+
+    // Exceeding MAX_SCALE_ATLASES evicts the least-recently-used scale bucket.
+    for scale in [1.25_f32, 1.5, 1.75] {
+        let _ = pipeline.atlas_for(scale);
+    }
+    assert!(pipeline.atlases.len() <= MAX_SCALE_ATLASES);
+    assert!(pipeline.atlas(1.0).is_none(), "oldest scale 1.0 evicted");
+    assert!(pipeline.atlas(1.75).is_some(), "newest scale retained");
 }
 
 /// Parser-under-load benchmark; numbers live in terminal-render.md §9.

@@ -42,6 +42,34 @@ fn file_changed<K: PartialEq>(seen: &mut Option<K>, now: K) -> bool {
     true
 }
 
+/// Filesystem snapshot produced off the UI thread when `nodes.json`'s stat key changes.
+#[derive(Debug, Clone)]
+pub struct NodesFileSnapshot {
+    pub key: Option<(std::time::SystemTime, u64)>,
+    pub list: Option<Vec<Node>>,
+    pub local: Option<nodes::Look>,
+}
+
+/// Checks `nodes.json` metadata off the UI thread and reads the file only when `(mtime, len)`
+/// differs from `seen`.
+pub fn probe_nodes_file(
+    home: &std::path::Path,
+    seen: Option<Option<(std::time::SystemTime, u64)>>,
+) -> Option<NodesFileSnapshot> {
+    let path = protoagent_core::paths::nodes_file(home);
+    let key = std::fs::metadata(&path)
+        .ok()
+        .and_then(|m| Some((m.modified().ok()?, m.len())));
+    if seen.as_ref() == Some(&key) {
+        return None;
+    }
+    let (list, local) = match nodes::list(home) {
+        Ok(list) => (Some(list), Some(nodes::local_look(home))),
+        Err(_) => (None, None),
+    };
+    Some(NodesFileSnapshot { key, list, local })
+}
+
 /// The remote nodes, in `nodes.json` order.
 #[derive(Default)]
 pub struct Fleet {
@@ -63,19 +91,20 @@ impl Fleet {
         self.nodes.iter_mut().find(|n| n.node.id == id.as_str())
     }
 
-    /// Follows `nodes.json` (the CLI adds and removes nodes too): a tunnel per node in it.
-    /// Returns (added, removed, state changes as (id, before, now)).
-    pub fn sync(&mut self) -> Sync {
+    /// Last observed `(mtime, len)` stat key of `nodes.json`.
+    pub fn nodes_key(&self) -> Option<Option<(std::time::SystemTime, u64)>> {
+        self.nodes_key
+    }
+
+    /// Applies a `nodes.json` snapshot loaded off the UI thread, starting/stopping tunnels.
+    pub fn apply_nodes_snapshot(&mut self, snap: NodesFileSnapshot) -> Sync {
         let mut out = Sync::default();
-        // nodes.json changes only on `node add/rm`: a stat per Tick, a read when it changed
-        let path = protoagent_core::paths::nodes_file(crate::home());
-        let key = std::fs::metadata(&path)
-            .ok()
-            .and_then(|m| Some((m.modified().ok()?, m.len())));
-        let fresh = file_changed(&mut self.nodes_key, key).then(|| nodes::list(crate::home()));
+        let _ = file_changed(&mut self.nodes_key, snap.key);
         // an unreadable file keeps what runs: a typo there must not drop every tunnel
-        if let Some(Ok(list)) = fresh {
-            self.local = nodes::local_look(crate::home());
+        if let Some(list) = snap.list {
+            if let Some(local) = snap.local {
+                self.local = local;
+            }
             self.nodes.retain(|v| {
                 // a new label or icon keeps the tunnel
                 let keep = list.iter().any(|n| n.same_link(&v.node));
@@ -103,6 +132,12 @@ impl Fleet {
                 }
             }
         }
+        out
+    }
+
+    /// Refreshes in-memory tunnel states without touching the filesystem.
+    pub fn sync_tunnel_states(&mut self) -> Sync {
+        let mut out = Sync::default();
         for v in &mut self.nodes {
             let Some(now) = daemon::tunnel(&v.id()).map(|t| t.state()) else {
                 continue;
@@ -112,6 +147,19 @@ impl Fleet {
                 v.state = now;
             }
         }
+        out
+    }
+
+    /// Follows `nodes.json` (the CLI adds and removes nodes too): a tunnel per node in it.
+    /// Returns (added, removed, state changes as (id, before, now)).
+    #[allow(dead_code)]
+    pub fn sync(&mut self) -> Sync {
+        let mut out = match probe_nodes_file(crate::home(), self.nodes_key) {
+            Some(snap) => self.apply_nodes_snapshot(snap),
+            None => Sync::default(),
+        };
+        let states = self.sync_tunnel_states();
+        out.changed = states.changed;
         out
     }
 
