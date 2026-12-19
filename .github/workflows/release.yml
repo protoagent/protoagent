@@ -166,3 +166,63 @@ jobs:
             git commit -m "protoagent ${VERSION}"
             git push
           fi
+
+  website:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [prepare, publish]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check website token
+        id: site_auth
+        env:
+          TOKEN: ${{ secrets.WEBSITE_TOKEN || secrets.HOMEBREW_TAP_TOKEN }}
+        run: echo "configured=$([ -n "$TOKEN" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - if: steps.site_auth.outputs.configured == 'true'
+        uses: actions/checkout@v4
+        with:
+          path: protoagent
+      - if: steps.site_auth.outputs.configured == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: protoagent/protoagent.github.io
+          token: ${{ secrets.WEBSITE_TOKEN || secrets.HOMEBREW_TAP_TOKEN }}
+          path: site
+      - if: steps.site_auth.outputs.configured == 'true'
+        name: Update website version and install.sh
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          cp protoagent/scripts/install-release.sh site/install.sh
+          python3 - <<'PY'
+          import os, re, pathlib
+
+          tag = os.environ["TAG"]
+          p = pathlib.Path("site/index.html")
+          html = p.read_text(encoding="utf-8")
+
+          html = re.sub(
+              r'(<span id="(?:nav|dl)-version">)v\d+\.\d+\.\d+(</span>)',
+              rf'\g<1>{tag}\g<2>',
+              html,
+          )
+          html = re.sub(
+              r'(https://github\.com/protoagent/protoagent/releases/download/)v\d+\.\d+\.\d+(/[^"\']*?)v\d+\.\d+\.\d+',
+              rf'\g<1>{tag}\g<2>{tag}',
+              html,
+          )
+          html = re.sub(
+              r'(https://github\.com/protoagent/protoagent/releases/download/)v\d+\.\d+\.\d+(/SHA256SUMS\.txt)',
+              rf'\g<1>{tag}\g<2>',
+              html,
+          )
+          assert tag in html, f"{tag} not found in index.html after substitution"
+          p.write_text(html, encoding="utf-8")
+          PY
+          cd site
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add index.html install.sh
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(site): release ${TAG}"
+            git push
+          fi
