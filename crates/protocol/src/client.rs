@@ -14,15 +14,61 @@
 //! ```
 
 use super::{
-    read_frame, read_json, write_frame, write_json, Hello, HelloAck, Request, Response,
-    SessionInfo, PROTO_VERSION,
+    read_frame, read_frame_into, read_json, write_frame, write_json, Hello, HelloAck, Request,
+    Response, SessionInfo, PROTO_VERSION,
 };
 use anyhow::{bail, Context, Result};
 use crossbeam_channel::Receiver;
-use std::io::Write;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
+
+const REUSABLE_BUF_CAP: usize = 64 * 1024;
+static DEFAULT_CLIENT: OnceLock<&'static str> = OnceLock::new();
+
+/// Sets the process-wide default client prefix sent in [`Hello::client`] (e.g. `"ui"`).
+pub fn set_default_client(name: &'static str) {
+    let _ = DEFAULT_CLIENT.set(name);
+}
+
+fn default_client_string() -> String {
+    format!(
+        "{}/{}",
+        DEFAULT_CLIENT.get().copied().unwrap_or("cli"),
+        crate::VERSION
+    )
+}
+
+#[derive(Serialize)]
+struct WireReq<'a> {
+    id: u64,
+    #[serde(flatten)]
+    action: &'a Request,
+}
+
+#[derive(Deserialize)]
+struct RawResponse {
+    #[serde(default)]
+    id: u64,
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    data: Option<Box<RawValue>>,
+}
+
+fn shrink_buf(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > REUSABLE_BUF_CAP {
+        buf.shrink_to(0);
+    }
+}
 
 /// Protoagent home directory: `PROTOAGENT_HOME` or `~/.protoagent`.
 /// The one resolver of the home (`core::paths::home` delegates here). Binaries call it once at
@@ -194,6 +240,9 @@ pub fn restart_daemon() -> Result<Connection> {
 /// at a time; [`watch`](Self::watch) and [`attach`](Self::attach) turn it into a stream.
 pub struct Connection {
     stream: UnixStream,
+    reader: BufReader<UnixStream>,
+    send_buf: Vec<u8>,
+    recv_buf: Vec<u8>,
     next: u64,
     /// [`HelloAck::caps`] of the daemon.
     caps: Option<Vec<String>>,
@@ -219,7 +268,12 @@ impl Connection {
     /// [`connect`](Self::connect) to the daemon socket at `sock`: the local one, or the local
     /// end of an SSH tunnel to a node's daemon. The wire is the same.
     pub fn connect_to(sock: &std::path::Path) -> Result<Self> {
-        Self::handshake(sock, None)
+        Self::handshake(sock, None, &default_client_string())
+    }
+
+    /// [`connect_to`](Self::connect_to) with an explicit [`Hello::client`] identity string.
+    pub fn connect_to_as(sock: &std::path::Path, client: &str) -> Result<Self> {
+        Self::handshake(sock, None, client)
     }
 
     /// [`connect_to`](Self::connect_to), giving up if the handshake takes longer than
@@ -227,25 +281,38 @@ impl Connection {
     /// is stuck, and the bare handshake would wait forever. The connection itself has no
     /// timeout after that (an attach may stay quiet for hours).
     pub fn connect_to_within(sock: &std::path::Path, timeout: Duration) -> Result<Self> {
-        Self::handshake(sock, Some(timeout))
+        Self::handshake(sock, Some(timeout), &default_client_string())
     }
 
-    fn handshake(sock: &std::path::Path, timeout: Option<Duration>) -> Result<Self> {
+    /// [`connect_to_within`](Self::connect_to_within) with an explicit [`Hello::client`] string.
+    pub fn connect_to_within_as(
+        sock: &std::path::Path,
+        timeout: Duration,
+        client: &str,
+    ) -> Result<Self> {
+        Self::handshake(sock, Some(timeout), client)
+    }
+
+    fn handshake(sock: &std::path::Path, timeout: Option<Duration>, client: &str) -> Result<Self> {
         let stream = UnixStream::connect(sock).context("daemon connect")?;
+        let reader_stream = stream.try_clone().context("clone daemon stream")?;
         stream.set_read_timeout(timeout)?;
         stream.set_write_timeout(timeout)?;
         let mut conn = Connection {
             stream,
+            reader: BufReader::new(reader_stream),
+            send_buf: Vec::new(),
+            recv_buf: Vec::new(),
             next: 0,
             caps: None,
         };
         let hello = Hello {
             proto: PROTO_VERSION,
-            client: format!("cli/{}", crate::VERSION),
+            client: client.to_string(),
             auth: None,
         };
         write_json(&mut conn.stream, &hello)?;
-        let ack: HelloAck = read_json(&mut conn.stream).context("daemon handshake")?;
+        let ack: HelloAck = read_json(&mut conn.reader).context("daemon handshake")?;
         if ack.proto != PROTO_VERSION {
             bail!("daemon proto {} != our {}", ack.proto, PROTO_VERSION);
         }
@@ -270,16 +337,20 @@ impl Connection {
     fn send(&mut self, req: &Request) -> Result<u64> {
         self.next += 1;
         let id = self.next;
-        let mut v = serde_json::to_value(req)?;
-        v["id"] = serde_json::json!(id);
-        write_frame(&mut self.stream, serde_json::to_vec(&v)?.as_slice(), false)?;
+        self.send_buf.clear();
+        serde_json::to_writer(&mut self.send_buf, &WireReq { id, action: req })?;
+        let res = write_frame(&mut self.stream, &self.send_buf, false);
+        shrink_buf(&mut self.send_buf);
+        res?;
         Ok(id)
     }
 
-    fn recv(&mut self, want_id: u64) -> Result<Response> {
+    fn recv_raw(&mut self, want_id: u64) -> Result<RawResponse> {
         loop {
-            let (_bin, payload) = read_frame(&mut self.stream)?;
-            let resp: Response = match serde_json::from_slice(&payload) {
+            read_frame_into(&mut self.reader, &mut self.recv_buf)?;
+            let parsed = serde_json::from_slice::<RawResponse>(&self.recv_buf);
+            shrink_buf(&mut self.recv_buf);
+            let resp = match parsed {
                 Ok(r) => r,
                 Err(_) => continue, // ignore unknown events
             };
@@ -289,7 +360,14 @@ impl Connection {
                 continue;
             }
             if !resp.ok {
-                return Err(super::DaemonError::from_response(resp, "unknown error").into());
+                let err_resp = Response {
+                    id: resp.id,
+                    ok: false,
+                    error: resp.error,
+                    code: resp.code,
+                    data: None,
+                };
+                return Err(super::DaemonError::from_response(err_resp, "unknown error").into());
             }
             return Ok(resp);
         }
@@ -308,31 +386,58 @@ impl Connection {
     /// ```
     pub fn call(&mut self, req: &Request) -> Result<Response> {
         let id = self.send(req)?;
-        self.recv(id)
+        let raw = self.recv_raw(id)?;
+        let data = match raw.data {
+            Some(d) => Some(serde_json::from_str(d.get()).context("decode daemon reply")?),
+            None => None,
+        };
+        Ok(Response {
+            id: raw.id,
+            ok: raw.ok,
+            error: raw.error,
+            code: raw.code,
+            data,
+        })
     }
 
-    /// Decodes the `data` of an `ok` reply; a missing or mismatched payload is an error,
-    /// not an empty value (a client and daemon of different builds).
-    fn data<T: serde::de::DeserializeOwned>(resp: Response) -> Result<T> {
-        let d = resp.data.context("daemon reply has no data")?;
-        serde_json::from_value(d).context("decode daemon reply")
+    /// Sends `req` and decodes the response `data` directly into `T` without an intermediate
+    /// `serde_json::Value` DOM. Fails if `data` is absent.
+    pub fn call_as<T: serde::de::DeserializeOwned>(&mut self, req: &Request) -> Result<T> {
+        let id = self.send(req)?;
+        let raw = self.recv_raw(id)?;
+        let d = raw.data.context("daemon reply has no data")?;
+        serde_json::from_str(d.get()).context("decode daemon reply")
+    }
+
+    /// Sends `req` and decodes the response `data` directly into `T` (treating absent `data` as
+    /// JSON `null`) without an intermediate `serde_json::Value` DOM.
+    pub fn call_as_or_null<T: serde::de::DeserializeOwned>(&mut self, req: &Request) -> Result<T> {
+        let id = self.send(req)?;
+        let raw = self.recv_raw(id)?;
+        let json = raw.data.as_deref().map_or("null", RawValue::get);
+        serde_json::from_str(json).context("decode daemon reply")
+    }
+
+    /// Sends `req` and checks `ok: true` without parsing `data`.
+    fn call_ok(&mut self, req: &Request) -> Result<()> {
+        let id = self.send(req)?;
+        let _ = self.recv_raw(id)?;
+        Ok(())
     }
 
     /// All sessions with their live metrics.
     pub fn list(&mut self) -> Result<Vec<SessionInfo>> {
-        let resp = self.call(&Request::List)?;
-        Self::data(resp)
+        self.call_as(&Request::List)
     }
 
     /// Creates and starts a session from `profile`.
     pub fn create(&mut self, name: &str, profile: &str, workdir: &str) -> Result<SessionInfo> {
-        let resp = self.call(&Request::Create {
+        self.call_as(&Request::Create {
             name: name.into(),
             profile: profile.into(),
             workdir: workdir.into(),
             env: Default::default(),
-        })?;
-        Self::data(resp)
+        })
     }
 
     /// Returns the session `name`, creating it if missing; `session_id` resumes that agent
@@ -344,15 +449,14 @@ impl Connection {
         workdir: &str,
         session_id: Option<String>,
     ) -> Result<SessionInfo> {
-        let resp = self.call(&Request::Ensure {
+        self.call_as(&Request::Ensure {
             name: name.into(),
             profile: profile.into(),
             workdir: workdir.into(),
             session_id,
             env: Default::default(),
             fork_from: None,
-        })?;
-        Self::data(resp)
+        })
     }
 
     /// Creates a new session by forking conversation `from` (which may be open elsewhere).
@@ -363,30 +467,27 @@ impl Connection {
         workdir: &str,
         from: &str,
     ) -> Result<SessionInfo> {
-        let resp = self.call(&Request::Ensure {
+        self.call_as(&Request::Ensure {
             name: name.into(),
             profile: profile.into(),
             workdir: workdir.into(),
             session_id: None,
             env: Default::default(),
             fork_from: Some(from.into()),
-        })?;
-        Self::data(resp)
+        })
     }
 
     /// Deletes the session and its logs.
     pub fn delete(&mut self, name: &str) -> Result<()> {
-        self.call(&Request::Delete { name: name.into() })?;
-        Ok(())
+        self.call_ok(&Request::Delete { name: name.into() })
     }
 
     /// Writes `data` to the session's PTY without attaching.
     pub fn input(&mut self, name: &str, data: &[u8]) -> Result<()> {
-        self.call(&Request::Input {
+        self.call_ok(&Request::Input {
             name: name.into(),
             data: data.to_vec(),
-        })?;
-        Ok(())
+        })
     }
 
     /// Answers a headless agent's pending permission question using the semantic
@@ -406,8 +507,8 @@ impl Connection {
             request_id: request_id.into(),
             decision: decision.clone(),
         };
-        match self.call(&req) {
-            Ok(_) => Ok(()),
+        match self.call_ok(&req) {
+            Ok(()) => Ok(()),
             Err(e) if super::is_unknown_request(&e) => {
                 self.answer_permission(name, request_id, decision.to_legacy_claude())
             }
@@ -445,12 +546,11 @@ impl Connection {
         request_id: &str,
         response: serde_json::Value,
     ) -> Result<()> {
-        self.call(&Request::AnswerPermission {
+        self.call_ok(&Request::AnswerPermission {
             name: name.into(),
             request_id: request_id.into(),
             response,
-        })?;
-        Ok(())
+        })
     }
 
     /// Sends a control request to a headless agent and returns the CLI's `response` (see
@@ -471,33 +571,29 @@ impl Connection {
 
     /// Resizes the session's PTY.
     pub fn resize(&mut self, name: &str, cols: u16, rows: u16) -> Result<()> {
-        self.call(&Request::Resize {
+        self.call_ok(&Request::Resize {
             name: name.into(),
             cols,
             rows,
-        })?;
-        Ok(())
+        })
     }
 
     /// Halts all work (`on`) or lets sessions start again.
     pub fn call_halt(&mut self, on: bool) -> Result<()> {
-        self.call(&Request::Halt { on })?;
-        Ok(())
+        self.call_ok(&Request::Halt { on })
     }
 
     /// Sets or clears the session's colour tag.
     pub fn set_color(&mut self, name: &str, color: Option<u8>) -> Result<()> {
-        self.call(&Request::SetColor {
+        self.call_ok(&Request::SetColor {
             name: name.into(),
             color,
-        })?;
-        Ok(())
+        })
     }
 
     /// Stops the session (it stays in the list).
     pub fn call_stop(&mut self, name: &str) -> Result<()> {
-        self.call(&Request::Stop { name: name.into() })?;
-        Ok(())
+        self.call_ok(&Request::Stop { name: name.into() })
     }
 
     /// Copies the daemon machine's file `path` into `out` chunk by chunk ([`super::READ_CHUNK`]
@@ -505,15 +601,15 @@ impl Connection {
     pub fn read_file(&mut self, path: &str, out: &mut impl Write) -> Result<u64> {
         let mut offset = 0;
         loop {
-            let resp = self.call(&Request::ReadFile {
+            let chunk: super::FileChunk = self.call_as(&Request::ReadFile {
                 path: path.into(),
                 offset,
                 len: super::READ_CHUNK,
             })?;
-            let bytes = Self::data::<super::FileChunk>(resp)?.bytes()?;
+            let bytes = chunk.bytes()?;
             out.write_all(&bytes)?;
             offset += bytes.len() as u64;
-            if bytes.is_empty() {
+            if bytes.is_empty() || offset >= chunk.size {
                 return Ok(offset);
             }
         }
@@ -534,12 +630,11 @@ impl Connection {
             super::MAX_WRITE_FILE
         );
         let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-        let resp = self.call(&Request::WriteFile {
+        self.call_as(&Request::WriteFile {
             path: path.into(),
             data,
             expected_mtime_ms,
-        })?;
-        Self::data(resp)
+        })
     }
 
     /// Lists entries in the daemon machine's absolute directory `path`, paginated from `offset`
@@ -550,42 +645,37 @@ impl Connection {
         offset: u32,
         limit: u32,
     ) -> Result<super::FileListing> {
-        let resp = self.call(&Request::ListFiles {
+        self.call_as(&Request::ListFiles {
             path: path.into(),
             offset,
             limit,
-        })?;
-        Self::data(resp)
+        })
     }
 
     /// Reads metadata for a single path on the daemon machine.
     pub fn stat_file(&mut self, path: &str) -> Result<super::FileEntry> {
-        let resp = self.call(&Request::StatFile { path: path.into() })?;
-        Self::data(resp)
+        self.call_as(&Request::StatFile { path: path.into() })
     }
 
     /// Creates a directory at `path` on the daemon machine.
     pub fn create_dir(&mut self, path: &str) -> Result<()> {
-        self.call(&Request::CreateDir { path: path.into() })?;
-        Ok(())
+        self.call_ok(&Request::CreateDir { path: path.into() })
     }
 
     /// Renames `from` to `to` on the daemon machine.
     pub fn rename_path(&mut self, from: &str, to: &str) -> Result<()> {
-        self.call(&Request::RenamePath {
+        self.call_ok(&Request::RenamePath {
             from: from.into(),
             to: to.into(),
-        })?;
-        Ok(())
+        })
     }
 
     /// Deletes `path` on the daemon machine.
     pub fn delete_path(&mut self, path: &str, recursive: bool) -> Result<()> {
-        self.call(&Request::DeletePath {
+        self.call_ok(&Request::DeletePath {
             path: path.into(),
             recursive,
-        })?;
-        Ok(())
+        })
     }
 
     /// Whether the connected daemon reports [`super::cap::WRITE_FILE`] (or predates `caps`, in
@@ -607,11 +697,11 @@ impl Connection {
         if self.lacks(super::cap::AGENT_CATALOG) {
             return Ok(None);
         }
-        match self.call(&Request::AgentCatalog {
+        match self.call_as(&Request::AgentCatalog {
             workdir: workdir.map(str::to_string),
             refresh,
         }) {
-            Ok(resp) => Self::data(resp).map(Some),
+            Ok(cats) => Ok(Some(cats)),
             Err(e) if super::is_unknown_request(&e) => Ok(None),
             Err(e) => Err(e),
         }
@@ -620,11 +710,11 @@ impl Connection {
     /// Recursively lists project file paths under absolute directory `root`.
     /// Older daemons that do not know `find_files` return an empty result.
     pub fn find_files(&mut self, root: &str, limit: u32) -> Result<super::FindFilesResult> {
-        match self.call(&Request::FindFiles {
+        match self.call_as(&Request::FindFiles {
             root: root.into(),
             limit,
         }) {
-            Ok(resp) => Self::data(resp),
+            Ok(res) => Ok(res),
             Err(e) if super::is_unknown_request(&e) => Ok(super::FindFilesResult {
                 root: root.into(),
                 files: Vec::new(),
@@ -656,7 +746,7 @@ impl Connection {
         include_glob: &str,
         limit: u32,
     ) -> Result<super::SearchFilesResult> {
-        match self.call(&Request::SearchFiles {
+        match self.call_as(&Request::SearchFiles {
             root: root.into(),
             query: query.into(),
             case_sensitive,
@@ -664,7 +754,7 @@ impl Connection {
             include_glob: include_glob.into(),
             limit,
         }) {
-            Ok(resp) => Self::data(resp),
+            Ok(res) => Ok(res),
             Err(e) if super::is_unknown_request(&e) => Ok(super::SearchFilesResult::default()),
             Err(e) => Err(e),
         }
@@ -682,7 +772,7 @@ impl Connection {
         include_glob: &str,
         paths: Vec<String>,
     ) -> Result<super::ReplaceFilesResult> {
-        let resp = self.call(&Request::ReplaceInFiles {
+        self.call_as(&Request::ReplaceInFiles {
             root: root.into(),
             query: query.into(),
             replacement: replacement.into(),
@@ -690,15 +780,14 @@ impl Connection {
             regex,
             include_glob: include_glob.into(),
             paths,
-        })?;
-        Self::data(resp)
+        })
     }
 
     /// Computes per-line git working-tree changes against `HEAD` for absolute file `path`.
     /// Older daemons that do not know `git_file_diff` return an untracked empty result.
     pub fn git_file_diff(&mut self, path: &str) -> Result<super::GitFileDiffResult> {
-        match self.call(&Request::GitFileDiff { path: path.into() }) {
-            Ok(resp) => Self::data(resp),
+        match self.call_as(&Request::GitFileDiff { path: path.into() }) {
+            Ok(res) => Ok(res),
             Err(e) if super::is_unknown_request(&e) => Ok(super::GitFileDiffResult::default()),
             Err(e) => Err(e),
         }
@@ -707,8 +796,8 @@ impl Connection {
     /// Returns working-tree git status entries for the repository containing `root`.
     /// Older daemons that do not know `git_repo_status` return an empty map.
     pub fn git_repo_status(&mut self, root: &str) -> Result<super::GitRepoStatusResult> {
-        match self.call(&Request::GitRepoStatus { root: root.into() }) {
-            Ok(resp) => Self::data(resp),
+        match self.call_as(&Request::GitRepoStatus { root: root.into() }) {
+            Ok(res) => Ok(res),
             Err(e) if super::is_unknown_request(&e) => Ok(super::GitRepoStatusResult::default()),
             Err(e) => Err(e),
         }
@@ -716,8 +805,7 @@ impl Connection {
 
     /// Reverts a tracked file at absolute `path` back to `HEAD`.
     pub fn git_revert_file(&mut self, path: &str) -> Result<()> {
-        self.call(&Request::GitRevertFile { path: path.into() })?;
-        Ok(())
+        self.call_ok(&Request::GitRevertFile { path: path.into() })
     }
 
     /// The session's artifacts as raw JSON (`[]` if none).
@@ -729,14 +817,11 @@ impl Connection {
     /// The last `lines` rows of the session's screen as styled segments. An old daemon
     /// answers with an error.
     pub fn screen(&mut self, name: &str, lines: u16) -> Result<Vec<crate::ScreenLine>> {
-        let resp = self.call(&Request::Screen {
+        let rows: Option<Vec<crate::ScreenLine>> = self.call_as_or_null(&Request::Screen {
             name: name.into(),
             lines,
         })?;
-        Ok(match resp.data {
-            Some(d) => serde_json::from_value(d)?,
-            None => Vec::new(),
-        })
+        Ok(rows.unwrap_or_default())
     }
 
     /// The assignment's Activity (turns and usage) as JSON (`core` types it); null while it has no
@@ -792,21 +877,19 @@ impl Connection {
         verb: crate::RunVerb,
         reason: &str,
     ) -> Result<()> {
-        self.call(&Request::RunAction {
+        self.call_ok(&Request::RunAction {
             workdir: workdir.into(),
             run: run.into(),
             verb,
             reason: reason.into(),
-        })?;
-        Ok(())
+        })
     }
 
     /// Drops a project from the node's recents; see `Request::ProjectForget`.
     pub fn project_forget(&mut self, workdir: &str) -> Result<()> {
-        self.call(&Request::ProjectForget {
+        self.call_ok(&Request::ProjectForget {
             workdir: workdir.into(),
-        })?;
-        Ok(())
+        })
     }
 
     /// Creates and initializes a project on the node; returns the created path.
@@ -817,52 +900,41 @@ impl Connection {
         desc: &str,
         init_git: bool,
     ) -> Result<String> {
-        let resp = self.call(&Request::ProjectCreate {
+        self.call_as(&Request::ProjectCreate {
             parent: parent.into(),
             name: name.into(),
             desc: desc.into(),
             init_git,
-        })?;
-        let data = resp
-            .data
-            .ok_or_else(|| anyhow::anyhow!("project_create returned no path"))?;
-        Ok(serde_json::from_value(data)?)
+        })
     }
 
     /// Lists subdirectories of `path` on the node; see `Request::ListDirs`.
     pub fn list_dirs(&mut self, path: &str) -> Result<crate::DirListing> {
-        let resp = self.call(&Request::ListDirs { path: path.into() })?;
-        let data = resp
-            .data
-            .ok_or_else(|| anyhow::anyhow!("list_dirs returned no data"))?;
-        Ok(serde_json::from_value(data)?)
+        self.call_as(&Request::ListDirs { path: path.into() })
     }
 
     /// Deletes a run with its step assignments.
     pub fn run_delete(&mut self, workdir: &str, run: &str) -> Result<()> {
-        self.call(&Request::RunDelete {
+        self.call_ok(&Request::RunDelete {
             workdir: workdir.into(),
             run: run.into(),
-        })?;
-        Ok(())
+        })
     }
 
     /// The step session `name` is done (or `blocked`).
     pub fn handoff(&mut self, name: &str, blocked: Option<String>) -> Result<()> {
-        self.call(&Request::Handoff {
+        self.call_ok(&Request::Handoff {
             name: name.into(),
             blocked,
-        })?;
-        Ok(())
+        })
     }
 
     /// Sends signal `sig` to the session's process.
     pub fn signal(&mut self, name: &str, sig: i32) -> Result<()> {
-        self.call(&Request::Signal {
+        self.call_ok(&Request::Signal {
             name: name.into(),
             sig,
-        })?;
-        Ok(())
+        })
     }
 
     /// Subscribes to the session list: the connection becomes a stream of full lists, the
@@ -879,9 +951,9 @@ impl Connection {
     /// # Ok::<(), anyhow::Error>(())
     /// ```
     pub fn watch(mut self) -> Result<WatchStream> {
-        self.call(&Request::Watch)?;
+        self.call_ok(&Request::Watch)?;
         Ok(WatchStream {
-            stream: self.stream,
+            reader: self.reader,
         })
     }
 
@@ -923,7 +995,7 @@ impl Connection {
 
         let (tx, rx) = crossbeam_channel::bounded::<AttachFrame>(ATTACH_CHANNEL_CAP);
         loop {
-            let (binary, payload) = read_frame(&mut self.stream)?;
+            let (binary, payload) = read_frame(&mut self.reader)?;
             if binary {
                 if tx.try_send(AttachFrame::Output(payload)).is_err() {
                     bail!("attach handshake buffer overflow");
@@ -943,7 +1015,9 @@ impl Connection {
             break;
         }
 
-        let mut r = self.stream.try_clone()?;
+        // Move the buffered reader directly into the reader thread so no already-buffered tail or
+        // live frames are lost across the handoff.
+        let mut r = self.reader;
         std::thread::Builder::new()
             .name("attach-reader".into())
             .spawn(move || loop {
@@ -1102,7 +1176,7 @@ impl AttachStream {
 
 /// A connection subscribed to session list updates; returned by [`Connection::watch`].
 pub struct WatchStream {
-    stream: UnixStream,
+    reader: BufReader<UnixStream>,
 }
 
 impl WatchStream {
@@ -1113,7 +1187,7 @@ impl WatchStream {
 
     /// The next frame whole, with the project generation.
     pub fn next_full(&mut self) -> Result<super::SessionsUpdate> {
-        Ok(read_json(&mut self.stream)?)
+        Ok(read_json(&mut self.reader)?)
     }
 }
 
@@ -1166,11 +1240,7 @@ mod tests {
                 },
             )
         });
-        let mut conn = Connection {
-            stream,
-            next: 0,
-            caps: None,
-        };
+        let mut conn = test_conn(stream);
         let e = conn.screen("s", 5).unwrap_err();
         assert!(e.to_string().contains("unknown variant"));
     }
@@ -1189,8 +1259,16 @@ mod tests {
             };
             write_json(&mut daemon, &resp)
         });
+        test_conn(stream)
+    }
+
+    fn test_conn(stream: UnixStream) -> Connection {
+        let reader = BufReader::new(stream.try_clone().unwrap());
         Connection {
             stream,
+            reader,
+            send_buf: Vec::new(),
+            recv_buf: Vec::new(),
             next: 0,
             caps: None,
         }
@@ -1235,11 +1313,7 @@ mod tests {
             let eof = read_frame(&mut daemon).is_err();
             let _ = eof_tx.send(eof);
         });
-        let conn = Connection {
-            stream,
-            next: 0,
-            caps: None,
-        };
+        let conn = test_conn(stream);
         let mut att = conn.attach("s").unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {

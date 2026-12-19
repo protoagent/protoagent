@@ -730,3 +730,116 @@ fn agent_catalog_wire_roundtrip_and_old_daemon_fallback() {
     h2.join().unwrap();
     let _ = std::fs::remove_file(&sock2);
 }
+
+#[test]
+fn read_file_stops_at_size_without_trailing_empty_request() {
+    use protoagent_protocol::client::Connection;
+    use protoagent_protocol::{
+        read_json, write_json, FileChunk, Hello, HelloAck, Response, PROTO_VERSION, READ_CHUNK,
+    };
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let run_case = |data: Vec<u8>, expected_calls: usize| {
+        let sock =
+            std::env::temp_dir().join(format!("pa-rf-{}-{}.sock", std::process::id(), data.len()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).expect("bind");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+        let data_srv = data.clone();
+        let h = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let hello: Hello = read_json(&mut stream).expect("hello");
+            assert_eq!(hello.client, "ui/test-rf");
+            write_json(
+                &mut stream,
+                &HelloAck {
+                    proto: PROTO_VERSION,
+                    server: "mock".into(),
+                    caps: Some(vec![]),
+                },
+            )
+            .expect("ack");
+            while let Ok((_, payload)) = read_frame(&mut stream) {
+                let req = WireRequest::from_slice(&payload).expect("wire req");
+                calls_srv.fetch_add(1, Ordering::SeqCst);
+                let Request::ReadFile { offset, len, .. } = req.action else {
+                    panic!("unexpected req: {:?}", req.action);
+                };
+                let start = (offset as usize).min(data_srv.len());
+                let end = start.saturating_add(len as usize).min(data_srv.len());
+                let chunk = FileChunk::new(data_srv.len() as u64, &data_srv[start..end]);
+                write_json(
+                    &mut stream,
+                    &Response {
+                        id: req.id,
+                        ok: true,
+                        error: None,
+                        code: None,
+                        data: Some(serde_json::to_value(chunk).unwrap()),
+                    },
+                )
+                .expect("chunk");
+            }
+        });
+
+        let mut conn = Connection::connect_to_as(&sock, "ui/test-rf").expect("connect");
+        let mut out = Vec::new();
+        let written = conn.read_file("/f", &mut out).expect("read_file");
+        assert_eq!(written as usize, data.len());
+        assert_eq!(out, data);
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+        drop(conn);
+        h.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
+    };
+
+    run_case(Vec::new(), 1);
+    run_case(b"hello".to_vec(), 1);
+    run_case(vec![b'x'; READ_CHUNK as usize + 5], 2);
+}
+
+#[test]
+fn read_frame_into_handles_partial_reads_and_max_frame_boundary() {
+    use protoagent_protocol::{read_frame_into, FrameError};
+    use std::io::Read;
+
+    struct SlowReader {
+        data: Vec<u8>,
+        pos: usize,
+        step: usize,
+    }
+    impl Read for SlowReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let left = self.data.len().saturating_sub(self.pos);
+            let n = left.min(self.step).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    let mut wire = Vec::new();
+    write_frame(&mut wire, b"abc", true).unwrap();
+    write_frame(&mut wire, b"hello world", false).unwrap();
+    let mut r = SlowReader {
+        data: wire,
+        pos: 0,
+        step: 2,
+    };
+    let mut buf = Vec::new();
+    assert!(read_frame_into(&mut r, &mut buf).unwrap());
+    assert_eq!(buf, b"abc");
+    assert!(!read_frame_into(&mut r, &mut buf).unwrap());
+    assert_eq!(buf, b"hello world");
+
+    let mut too_big = Vec::new();
+    too_big.extend_from_slice(&(MAX_FRAME + 1).to_le_bytes());
+    too_big.push(0);
+    assert!(matches!(
+        read_frame_into(&mut too_big.as_slice(), &mut buf),
+        Err(FrameError::TooLarge(_))
+    ));
+}

@@ -90,7 +90,8 @@ pub mod cap {
     /// `Request::MoveReadPacked` and `Request::MoveWritePacked`; without them a move copies with
     /// `MoveRead` / `MoveWrite`.
     pub const MOVE_PACKED: &str = "move_read_packed";
-    /// `Request::GithubPrOverview`, `GithubPrFileDiff`, and `GithubJobLog` for the built-in PR Viewer.
+    /// `Request::GithubPrOverview`, `GithubPrFileDiff`, `GithubPrImageDiff`, and `GithubJobLog`
+    /// for the built-in PR Viewer.
     pub const PR_VIEWER: &str = "pr_viewer";
     /// `Request::GithubPrAction` for interactive PR review and lifecycle mutations.
     pub const PR_ACTIONS: &str = "pr_actions";
@@ -98,6 +99,29 @@ pub mod cap {
     pub const SEMANTIC_CONTROL: &str = "semantic_control";
     /// `Request::AgentCatalog` node-local model and custom-agent discovery.
     pub const AGENT_CATALOG: &str = "agent_catalog";
+    /// File browser & editor requests (`ListFiles`, `StatFile`, `CreateDir`, `RenamePath`,
+    /// `DeletePath`, `FindFiles`, `SearchFiles`, `ReplaceInFiles`).
+    pub const FS_BROWSER: &str = "fs_browser";
+    /// Working-tree git requests (`GitFileDiff`, `GitRepoStatus`, `GitRevertFile`).
+    pub const GIT_STATUS: &str = "git_status";
+    /// Pipeline requests (`Pipelines`, `RunStart`, `Runs`, `RunAction`, `RunDelete`, `Handoff`).
+    pub const PIPELINES: &str = "pipelines";
+    /// `Request::Activity` transcript turn and usage view.
+    pub const ACTIVITY: &str = "activity";
+    /// Cross-node session move requests (`MovePlan`, `MoveExport`, `MoveRead`, `MoveWrite`, `MoveImport`).
+    pub const MOVES: &str = "moves";
+    /// Project management requests (`Projects`, `Project`, `ProjectForget`, `ProjectCreate`, `ListDirs`).
+    pub const PROJECTS: &str = "projects";
+    /// `Request::Halt` global stop/resume toggle.
+    pub const HALT: &str = "halt";
+    /// `Request::SetColor` persistent session color tag.
+    pub const SET_COLOR: &str = "set_color";
+    /// `Request::Machine` host CPU/memory/disk statistics.
+    pub const MACHINE: &str = "machine";
+    /// `Request::Github`, `GithubPr`, `GithubMerge`, and `GithubCiLog`.
+    pub const GITHUB: &str = "github";
+    /// `Request::Screen` styled terminal tail snapshot.
+    pub const SCREEN: &str = "screen";
 
     /// Everything this build's daemon reports.
     pub const ALL: &[&str] = &[
@@ -111,6 +135,17 @@ pub mod cap {
         PR_ACTIONS,
         SEMANTIC_CONTROL,
         AGENT_CATALOG,
+        FS_BROWSER,
+        GIT_STATUS,
+        PIPELINES,
+        ACTIVITY,
+        MOVES,
+        PROJECTS,
+        HALT,
+        SET_COLOR,
+        MACHINE,
+        GITHUB,
+        SCREEN,
     ];
 }
 
@@ -1595,18 +1630,27 @@ pub fn write_frame<W: Write>(w: &mut W, payload: &[u8], binary: bool) -> Result<
     Ok(())
 }
 
-/// Reads one frame and returns `(binary, payload)`. A closed stream surfaces as
-/// [`FrameError::Io`] (`UnexpectedEof`).
-pub fn read_frame<R: Read>(r: &mut R) -> Result<(bool, Vec<u8>), FrameError> {
+/// Reads one frame into `buf` (reusing its allocation) and returns whether the frame is binary.
+/// A closed stream surfaces as [`FrameError::Io`] (`UnexpectedEof`).
+pub fn read_frame_into<R: Read>(r: &mut R, buf: &mut Vec<u8>) -> Result<bool, FrameError> {
     let mut hdr = [0u8; 5];
     r.read_exact(&mut hdr)?;
     let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
     if len > MAX_FRAME {
         return Err(FrameError::TooLarge(len));
     }
-    let mut payload = vec![0u8; len as usize];
-    r.read_exact(&mut payload)?;
-    Ok((hdr[4] & FLAG_BINARY != 0, payload))
+    buf.clear();
+    buf.resize(len as usize, 0);
+    r.read_exact(buf)?;
+    Ok(hdr[4] & FLAG_BINARY != 0)
+}
+
+/// Reads one frame and returns `(binary, payload)`. A closed stream surfaces as
+/// [`FrameError::Io`] (`UnexpectedEof`).
+pub fn read_frame<R: Read>(r: &mut R) -> Result<(bool, Vec<u8>), FrameError> {
+    let mut payload = Vec::new();
+    let binary = read_frame_into(r, &mut payload)?;
+    Ok((binary, payload))
 }
 
 /// Serializes `value` and writes it as a JSON (non-binary) frame.
@@ -1639,6 +1683,21 @@ pub struct WireRequest {
     pub id: u64,
     #[serde(flatten)]
     pub action: Request,
+}
+
+#[derive(Deserialize)]
+struct WireRequestId {
+    id: u64,
+}
+
+impl WireRequest {
+    /// Decodes `{id, ...action}` directly from JSON bytes without `#[serde(flatten)]`
+    /// buffering large payloads (e.g. 2.7 MiB `WriteFile`) into `serde::Content`.
+    pub fn from_slice(payload: &[u8]) -> Result<Self, serde_json::Error> {
+        let id = serde_json::from_slice::<WireRequestId>(payload)?.id;
+        let action = serde_json::from_slice::<Request>(payload)?;
+        Ok(Self { id, action })
+    }
 }
 
 // ---------- environment ----------
@@ -2051,8 +2110,33 @@ mod frame_tests {
         };
         assert_eq!(
             serde_json::to_value(&ack).unwrap(),
-            serde_json::json!({"proto": 2, "server": "d",
-                "caps": ["assignments", "linear", "hook", "read_file", "write_file", "move_read_packed", "pr_viewer", "pr_actions", "semantic_control", "agent_catalog"]})
+            serde_json::json!({
+                "proto": 2,
+                "server": "d",
+                "caps": [
+                    "assignments",
+                    "linear",
+                    "hook",
+                    "read_file",
+                    "write_file",
+                    "move_read_packed",
+                    "pr_viewer",
+                    "pr_actions",
+                    "semantic_control",
+                    "agent_catalog",
+                    "fs_browser",
+                    "git_status",
+                    "pipelines",
+                    "activity",
+                    "moves",
+                    "projects",
+                    "halt",
+                    "set_color",
+                    "machine",
+                    "github",
+                    "screen"
+                ]
+            })
         );
         // each name is the request's own action tag
         for (c, req) in [
@@ -2100,6 +2184,28 @@ mod frame_tests {
         ] {
             assert_eq!(req.unwrap()["action"], c);
         }
+    }
+
+    #[test]
+    fn wire_request_from_slice_matches_serde_without_content_buffer() {
+        let list = br#"{"id":7,"action":"list"}"#;
+        let w = WireRequest::from_slice(list).expect("list");
+        assert_eq!(w.id, 7);
+        assert!(matches!(w.action, Request::List));
+
+        let wf = br#"{"id":42,"action":"write_file","path":"/tmp/x","data":"YWJj","expected_mtime_ms":123}"#;
+        let w = WireRequest::from_slice(wf).expect("write_file");
+        assert_eq!(w.id, 42);
+        assert!(matches!(
+            w.action,
+            Request::WriteFile { path, data, expected_mtime_ms: Some(123) }
+            if path == "/tmp/x" && data == "YWJj"
+        ));
+
+        let err = WireRequest::from_slice(br#"{"id":1,"action":"no_such_action"}"#)
+            .expect_err("unknown action");
+        assert!(err.to_string().contains("unknown variant"), "{err}");
+        assert!(WireRequest::from_slice(br#"{"action":"list"}"#).is_err());
     }
 
     #[test]
