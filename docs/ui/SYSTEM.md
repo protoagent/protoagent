@@ -141,7 +141,7 @@ Code: `model::needs_me` (`crates/ui/src/model.rs`), per-node aggregation — `vi
 | PR screen | working with the session's PRs | inspector |
 | Pipelines tab | project pipelines, launch, run list | — |
 | Run screen | graph, current step and its actions, step history | inspector |
-| Node screen | machine: status, facts, gauges, its sessions | — |
+| Node screen | machine: status, compact telemetry and facts, its projects (with active/history counts and disk usage), recent sessions | — |
 | Queue | attention | — |
 
 ## 7. Vocabulary

@@ -105,5 +105,9 @@ All five closed as recommended:
    waiting sessions — an event and one notification (`node_changed`, `app/fleet.rs`).
 4. **Dedicated hotkey "to node" / "open shell"** — none, palette only (Nodes section,
    `app/palette.rs`).
-5. **Machine metrics** — node screen always shows facts, gauges — when the node provides them
-   (`gauges`, `views/fleet/node.rs`).
+5. **Machine metrics** — node screen always shows the compact 2-line bare telemetry strip
+   (`telemetry_strip`, `views/fleet/node.rs`): CPU/RAM/Disk (with 40 px inline fill bars) and
+   Load when the node reports them, node facts (`latency`, `up`, `daemon`, `gh` with green check
+   when authenticated) below, followed by the responsive `Projects` card grid (`Add project` in
+   its header; cards show a settings gear when project config or `.env.proto` plugin tokens are
+   present) and `Recent sessions` with a `Project` column.

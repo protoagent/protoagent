@@ -134,13 +134,23 @@ fn a_closed_session_leaves_the_card() {
     };
     let p = ProjectSummary {
         assignments: vec![a("open", false), a("shut", true), moved],
+        disk_bytes: 12_345,
+        has_config: true,
+        has_tokens: true,
         ..Default::default()
     };
     let c = super::card(&NodeId::local(), p, &[]);
     let ids: Vec<&str> = c.assignments.iter().map(|a| a.id.as_str()).collect();
     assert_eq!(
-        (ids, c.total),
-        (vec!["open"], 1),
+        (
+            ids,
+            c.total,
+            c.history_count,
+            c.disk_bytes,
+            c.has_config,
+            c.has_tokens
+        ),
+        (vec!["open"], 1, 2, 12_345, true, true),
         "a moved session leaves it too"
     );
 }

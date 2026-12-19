@@ -25,6 +25,15 @@ pub struct ProjectSummary {
     /// in store order
     #[serde(default)]
     pub assignments: Vec<Assignment>,
+    /// total on-disk bytes for this project's sessions (store data + client storage)
+    #[serde(default)]
+    pub disk_bytes: u64,
+    /// project has `.protoagent/roles.json`, `agents.d/*.toml`, or `pipelines/*.toml`
+    #[serde(default)]
+    pub has_config: bool,
+    /// project has `.env.proto` with at least one non-empty `KEY=VALUE` token
+    #[serde(default)]
+    pub has_tokens: bool,
 }
 
 /// An artifact of one assignment, ready to show (newest first per assignment).
@@ -122,19 +131,128 @@ pub fn general_path(home: &Path) -> String {
         .to_string()
 }
 
+fn cached_client_storage_bytes(profiles: &[Profile], assignments: &[Assignment]) -> u64 {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    type Key = (String, String, String);
+    static CACHE: OnceLock<Mutex<HashMap<Key, (Instant, u64)>>> = OnceLock::new();
+    const TTL: Duration = Duration::from_secs(30);
+    const IDLE_EVICT: Duration = Duration::from_secs(300);
+
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    let mut total = 0u64;
+    let mut misses: Vec<(Key, &Assignment)> = Vec::new();
+
+    {
+        let mut map = cache.lock().unwrap();
+        map.retain(|_, (ts, _)| now.duration_since(*ts) <= IDLE_EVICT);
+        for a in assignments {
+            if a.agent_session_id.is_empty() {
+                continue;
+            }
+            let cwd = if a.worktree.is_empty() {
+                a.workdir.as_str()
+            } else {
+                a.worktree.as_str()
+            };
+            let key = (a.agent.clone(), cwd.to_string(), a.agent_session_id.clone());
+            if let Some((ts, bytes)) = map.get(&key) {
+                if now.duration_since(*ts) <= TTL {
+                    total += *bytes;
+                    continue;
+                }
+            }
+            misses.push((key, a));
+        }
+    }
+
+    if misses.is_empty() {
+        return total;
+    }
+
+    let mut measured: Vec<(Key, u64)> = Vec::with_capacity(misses.len());
+    for (key, a) in misses {
+        let profile = profiles.iter().find(|p| p.name == a.agent);
+        let kind = profile
+            .map(crate::agent::AgentKind::for_profile)
+            .unwrap_or_else(|| crate::agent::AgentKind::from_name(&a.agent));
+        let ctx = crate::storage::SessionStorageCtx {
+            cwd: &key.1,
+            agent_session_id: &a.agent_session_id,
+            detect_dir: profile.map_or("", |p| p.detect.dir.as_str()),
+            detect_db: profile.map_or("", |p| p.detect.db.as_str()),
+        };
+        let bytes: u64 = crate::storage::measure(kind, &ctx)
+            .into_iter()
+            .map(|e| e.bytes)
+            .sum();
+        total += bytes;
+        measured.push((key, bytes));
+    }
+
+    let mut map = cache.lock().unwrap();
+    let done = Instant::now();
+    for (key, bytes) in measured {
+        map.insert(key, (done, bytes));
+    }
+    total
+}
+
+fn project_disk_bytes(store: &Store, profiles: &[Profile], assignments: &[Assignment]) -> u64 {
+    let store_bytes: u64 = assignments.iter().map(|a| store.data_bytes(&a.id)).sum();
+    store_bytes + cached_client_storage_bytes(profiles, assignments)
+}
+
+fn has_toml_in(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|rd| {
+        rd.flatten()
+            .any(|e| e.path().extension().and_then(|x| x.to_str()) == Some("toml"))
+    })
+}
+
+fn project_config_flags(workdir: &Path) -> (bool, bool) {
+    let pa = workdir.join(".protoagent");
+    let has_config = pa.join("roles.json").is_file()
+        || has_toml_in(&pa.join("agents.d"))
+        || has_toml_in(&pa.join("pipelines"));
+    let has_tokens = std::fs::read_to_string(workdir.join(crate::linear::ENV_FILE))
+        .ok()
+        .is_some_and(|txt| {
+            txt.lines().any(|line| {
+                let t = line.trim();
+                !t.is_empty()
+                    && !t.starts_with('#')
+                    && t.split_once('=').is_some_and(|(k, v)| {
+                        !k.trim().is_empty()
+                            && !v.trim().trim_matches('"').trim_matches('\'').is_empty()
+                    })
+            })
+        });
+    (has_config, has_tokens)
+}
+
 /// General + recent projects of `home` with their assignments (the folders are the source
 /// of truth).
 pub fn summaries(home: &Path) -> Vec<ProjectSummary> {
     let general = general_path(home);
+    let profiles = crate::profiles::load_all(home, None).0;
     let mut out = Vec::new();
     if let Ok(g) = crate::store::general_store(home) {
+        let assignments = g.list().unwrap_or_default();
+        let disk_bytes = project_disk_bytes(&g, &profiles, &assignments);
+        let (has_config, has_tokens) = project_config_flags(Path::new(&general));
         out.push(ProjectSummary {
             path: general.clone(),
             name: "General".into(),
             description: "default workspace — ask anything, no project folder required".into(),
             general: true,
             last_opened: String::new(),
-            assignments: g.list().unwrap_or_default(),
+            assignments,
+            disk_bytes,
+            has_config,
+            has_tokens,
         });
     }
     for e in crate::store::recent_load(home).projects {
@@ -143,13 +261,19 @@ pub fn summaries(home: &Path) -> Vec<ProjectSummary> {
             continue;
         }
         if let Ok(store) = Store::open_in(home, &e.path) {
+            let assignments = store.list().unwrap_or_default();
+            let disk_bytes = project_disk_bytes(&store, &profiles, &assignments);
+            let (has_config, has_tokens) = project_config_flags(Path::new(&e.path));
             out.push(ProjectSummary {
-                assignments: store.list().unwrap_or_default(),
+                assignments,
                 path: e.path,
                 name: e.name,
                 description: e.description,
                 general: false,
                 last_opened: e.last_opened,
+                disk_bytes,
+                has_config,
+                has_tokens,
             });
         }
     }
@@ -1115,6 +1239,36 @@ mod tests {
         assert_eq!(skill.allowed_tools, vec!["Bash(cargo:*)", "Read"]);
         let agent = cmds.iter().find(|c| c.name == "reviewer").unwrap();
         assert_eq!(agent.kind, "agent");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn project_config_flags_detects_config_and_tokens() {
+        let root = std::env::temp_dir().join(format!(
+            "pa_cfg_flags_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(project_config_flags(&root), (false, false));
+
+        std::fs::write(
+            root.join(".env.proto"),
+            "# comment\nEMPTY=\nQUOTED_EMPTY=\"\"\nSINGLE_EMPTY=''\n",
+        )
+        .unwrap();
+        assert_eq!(project_config_flags(&root), (false, false));
+
+        std::fs::write(root.join(".env.proto"), "LINEAR_API_KEY=secret\n").unwrap();
+        assert_eq!(project_config_flags(&root), (false, true));
+
+        std::fs::create_dir_all(root.join(".protoagent/pipelines")).unwrap();
+        std::fs::write(root.join(".protoagent/pipelines/ci.toml"), "").unwrap();
+        assert_eq!(project_config_flags(&root), (true, true));
 
         let _ = std::fs::remove_dir_all(&root);
     }

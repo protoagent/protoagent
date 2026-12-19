@@ -9,8 +9,8 @@ use crate::app::{
 };
 use crate::NodeId;
 use components::{
-    area, boxed, btn, gauge, hline, kbd, label, node_mark, node_word, notice, semi, session_row,
-    step, t, Kind, NodeTone, Part, RowCtx, Var,
+    area, boxed, btn, hline, kbd, label, node_mark, node_word, notice, semi, session_row, step, t,
+    Kind, NodeTone, Part, RowCtx, Var,
 };
 use iced::widget::{column, mouse_area, opaque, text_input};
 use protoagent_core::client::nodes::{NodeState, Step};
