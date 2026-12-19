@@ -350,41 +350,7 @@ pub(crate) fn list_dirs(
     home: &std::path::Path,
     raw: &str,
 ) -> anyhow::Result<protoagent_protocol::DirListing> {
-    use anyhow::Context;
-    let target = expand_home(home, raw);
-    let resolved = std::fs::canonicalize(&target).unwrap_or(target);
-    let mut dirs = Vec::new();
-    let mut project_dirs = Vec::new();
-    for entry in std::fs::read_dir(&resolved)
-        .with_context(|| format!("read directory {}", resolved.display()))?
-    {
-        let Ok(entry) = entry else {
-            continue;
-        };
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
-            continue;
-        }
-        let path = entry.path();
-        if path.is_dir() {
-            if protoagent_core::store::project_exists(&path.to_string_lossy()) {
-                project_dirs.push(name.clone());
-            }
-            dirs.push(name);
-        }
-    }
-    dirs.sort_by_key(|d| d.to_lowercase());
-    project_dirs.sort_by_key(|d| d.to_lowercase());
-    let parent = resolved
-        .parent()
-        .map(|p| p.to_string_lossy().to_string())
-        .filter(|p| !p.is_empty());
-    Ok(protoagent_protocol::DirListing {
-        path: resolved.to_string_lossy().to_string(),
-        parent,
-        dirs,
-        project_dirs,
-    })
+    protoagent_core::store::list_dirs(home, raw)
 }
 
 /// Directory names skipped during fallback recursive project walks.

@@ -436,6 +436,52 @@ pub fn validate_workdir(path: &str) -> Result<PathBuf> {
     Ok(abs)
 }
 
+/// Lists visible subdirectories of `raw` (expanding `~` against `home`), marking ones that
+/// already contain `.protoagent/project.json`.
+pub fn list_dirs(home: &Path, raw: &str) -> Result<protoagent_protocol::DirListing> {
+    let trimmed = raw.trim();
+    let target = if trimmed.is_empty() || trimmed == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    };
+    let resolved = std::fs::canonicalize(&target).unwrap_or(target);
+    let mut dirs = Vec::new();
+    let mut project_dirs = Vec::new();
+    for entry in std::fs::read_dir(&resolved)
+        .with_context(|| format!("read directory {}", resolved.display()))?
+    {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            if project_exists(&path.to_string_lossy()) {
+                project_dirs.push(name.clone());
+            }
+            dirs.push(name);
+        }
+    }
+    dirs.sort_by_key(|d| d.to_lowercase());
+    project_dirs.sort_by_key(|d| d.to_lowercase());
+    let parent = resolved
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .filter(|p| !p.is_empty());
+    Ok(protoagent_protocol::DirListing {
+        path: resolved.to_string_lossy().to_string(),
+        parent,
+        dirs,
+        project_dirs,
+    })
+}
+
 // ——— recents ———
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
