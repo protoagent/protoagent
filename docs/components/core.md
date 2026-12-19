@@ -18,7 +18,7 @@ A library with no tokio dependencies (runs in CLI, daemon, and UI, tested synchr
 stores (assignments/index/recents/project), agent profiles, session id detectors,
 artifact extraction, resource accounting, budgets, daemon client helpers.
 
-Node modules (alongside the daemon): `paths`, `store`, `project` (what the daemon serves to clients via `projects` / `project`), `profiles`, `detect`, `extract`, `stats`, `budgets`, `roles`, `menu`, `github`, `pipeline` (pipelines contract: spec, `run.json`, pure state machine `next`, trust, metrics — pipeline.md), `time`.
+Node modules (alongside the daemon): `paths`, `store`, `project` (what the daemon serves to clients via `projects` / `project`), `backend` (static `&'static dyn AgentBackend` sub-trait facade per `AgentKind`: `CliAdapter`, `ConversationStore`, `MoveBundle`, `TranscriptAdapter`, `HeadlessProtocol`, `HookAdapter`), `profiles`, `detect`, `extract`, `stats`, `budgets`, `roles`, `menu`, `github`, `pipeline` (pipelines contract: spec, `run.json`, pure state machine `next`, trust, metrics — pipeline.md), `time`.
 Client modules (`client::`, talk to the daemon over a socket): `daemon`, `nodes`, `tunnel`. Node modules do not depend on `client::` (see `lib.rs`).
 
 ## Stores
@@ -68,6 +68,10 @@ struct Profile {
 
 Domain capabilities of CLI agent families (prompt passing method, permission flags,
 `--model`/`--effort` support, headless, OSC 7501) are centralized in `agent.rs` (`AgentKind` / `AgentCaps`).
+Per-agent implementations (CLI command formatting/validation/env, conversation store discovery and
+move bundles, transcript/activity/storage adapters, headless NDJSON event/feed/step-result parsing,
+and hook placeholder expansion) live behind static zero-allocation `&'static dyn AgentBackend`
+sub-traits in `backend/` (`claude`, `agy`, `codex`, `opencode`, `generic`).
 
 `agy` — Antigravity CLI (`launch = "agy"`, `resume = "agy --resume {session_id}"`, `AGY_CLI_OSC7501=on`,
 detect `agy` via `conversation_summaries.db`). `codex` — OpenAI Codex CLI (`launch = "codex"`,

@@ -354,11 +354,11 @@ pub fn codex_transcript_in(detect_dir: &str, session_id: &str) -> Option<PathBuf
     None
 }
 
-pub(super) fn session_exists(profile: &Profile, _workdir: &str, session_id: &str) -> bool {
+pub(crate) fn session_exists(profile: &Profile, _workdir: &str, session_id: &str) -> bool {
     codex_transcript(profile, session_id).is_some()
 }
 
-pub(super) fn snapshot(profile: &Profile, workdir: &str) -> Marker {
+pub(crate) fn snapshot(profile: &Profile, workdir: &str) -> Marker {
     let dir = dir_for(profile);
     let norm = workdir.trim_end_matches('/');
     let canon = std::fs::canonicalize(workdir).ok();
@@ -375,19 +375,17 @@ pub(super) fn snapshot(profile: &Profile, workdir: &str) -> Marker {
         .cloned()
         .unwrap_or_default();
     let known = matching.into_iter().map(|(p, _)| p).collect();
-    Marker {
-        kind: "codex".into(),
-        path,
-        time,
-        known,
-    }
+    Marker::Codex { path, time, known }
 }
 
-pub(super) fn probe(profile: &Profile, workdir: &str, before: &Marker) -> Result<Option<String>> {
+pub(crate) fn probe(profile: &Profile, workdir: &str, before: &Marker) -> Result<Option<String>> {
+    let Marker::Codex { known, .. } = before else {
+        return Ok(None);
+    };
     let dir = dir_for(profile);
     let norm = workdir.trim_end_matches('/');
     let canon = std::fs::canonicalize(workdir).ok();
-    let known: HashSet<&str> = before.known.iter().map(String::as_str).collect();
+    let known: HashSet<&str> = known.iter().map(String::as_str).collect();
     let live = live_sessions();
     let mut best: Option<(String, i64)> = None;
 
@@ -490,7 +488,7 @@ fn read_session_index(path: &Path) -> HashMap<String, String> {
     out
 }
 
-pub(super) fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSession> {
+pub(crate) fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSession> {
     let now = crate::time::unix_now() as i64;
     let dir = dir_for(profile);
     let norm = workdir.trim_end_matches('/');
@@ -518,7 +516,7 @@ pub(super) fn list_sessions(profile: &Profile, workdir: &str) -> Vec<AgentSessio
         .collect()
 }
 
-pub(super) fn delete_session(profile: &Profile, _workdir: &str, id: &str) -> Result<()> {
+pub(crate) fn delete_session(profile: &Profile, _workdir: &str, id: &str) -> Result<()> {
     let file = codex_transcript(profile, id)
         .with_context(|| format!("codex conversation {id:?} not found"))?;
     std::fs::remove_file(&file).with_context(|| format!("removing {}", file.display()))?;
@@ -588,7 +586,7 @@ fn lookup_rollouts(dir: &Path, ids: &HashSet<&str>) -> HashMap<String, RolloutMe
     found
 }
 
-pub(super) fn session_titles(
+pub(crate) fn session_titles(
     profile: &Profile,
     sessions: &[(&str, &str)],
 ) -> Vec<(String, String)> {
@@ -619,7 +617,7 @@ pub(super) fn session_titles(
     out
 }
 
-pub(super) fn session_turns(profile: &Profile, sessions: &[(&str, &str)]) -> Vec<(String, u32)> {
+pub(crate) fn session_turns(profile: &Profile, sessions: &[(&str, &str)]) -> Vec<(String, u32)> {
     let wanted: HashSet<&str> = sessions.iter().map(|&(_, id)| id).collect();
     if wanted.is_empty() {
         return Vec::new();
@@ -631,7 +629,7 @@ pub(super) fn session_turns(profile: &Profile, sessions: &[(&str, &str)]) -> Vec
         .collect()
 }
 
-pub(super) fn session_titles_and_turns(
+pub(crate) fn session_titles_and_turns(
     profile: &Profile,
     sessions: &[(&str, &str)],
 ) -> super::TitlesAndTurns {

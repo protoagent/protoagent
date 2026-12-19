@@ -3,7 +3,7 @@
 //! One pure function serves the live stream and a log reread after a restart, so an item
 //! looks the same in both.
 
-mod agy;
+pub(crate) mod agy;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -257,8 +257,16 @@ impl Feed {
         feed
     }
 
-    /// Folds one stdout line in. Lines that are not JSON and events that carry nothing to
-    /// show (system, stream deltas, control responses, rate limits) change nothing.
+    /// Folds one stdout line using the explicit backend dialect for `kind`.
+    pub fn apply_for(&mut self, kind: crate::agent::AgentKind, line: &str) {
+        if let Some(hp) = crate::backend::backend(kind).headless() {
+            hp.apply_feed_line(self, line);
+        }
+    }
+
+    /// Folds one stdout line in, sniffing the dialect when the agent kind is unknown.
+    /// Lines that are not JSON and events that carry nothing to show (system, stream deltas,
+    /// control responses, rate limits) change nothing.
     pub fn apply(&mut self, line: &str) {
         let Ok(ev) = serde_json::from_str::<Value>(line) else {
             return;
@@ -268,6 +276,10 @@ impl Feed {
         if ev["event"].is_string() {
             return agy::apply(self, &ev, line);
         }
+        apply_claude(self, &ev, line);
+    }
+
+    fn apply_claude_inner(&mut self, ev: &Value, line: &str) {
         let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
         match ev["type"].as_str().unwrap_or_default() {
             "user" => {
@@ -359,7 +371,7 @@ impl Feed {
                     self.items.push(item);
                 }
             }
-            "control_request" | "control_cancel_request" => match control(&ev) {
+            "control_request" | "control_cancel_request" => match control(ev) {
                 Some(Control::Ask {
                     request_id,
                     tool_name,
@@ -719,16 +731,35 @@ pub fn stderr_line(raw: &[u8]) -> String {
     format!("{v}\n")
 }
 
-/// A feed fed raw output bytes: whole lines fold in, the line not yet ended waits. The
+/// Folds one parsed Claude stream-json event into `feed`.
+pub(crate) fn apply_claude(feed: &mut Feed, ev: &Value, line: &str) {
+    feed.apply_claude_inner(ev, line);
+}
+
+/// The feed fed raw output bytes: whole lines fold in, the line not yet ended waits. The
 /// daemon keeps one per headless session and the UI one per pane, so both read the stream
 /// the same way.
 #[derive(Debug, Default, Clone)]
 pub struct Stream {
     pub feed: Feed,
+    kind: Option<crate::agent::AgentKind>,
     line: Vec<u8>,
 }
 
 impl Stream {
+    /// Creates a stream that parses output strictly with `kind`'s backend protocol.
+    pub fn for_kind(kind: crate::agent::AgentKind) -> Self {
+        Self {
+            kind: Some(kind),
+            ..Self::default()
+        }
+    }
+
+    /// Sets the explicit agent dialect used to parse subsequent lines.
+    pub fn set_kind(&mut self, kind: crate::agent::AgentKind) {
+        self.kind = Some(kind);
+    }
+
     /// Folds `data` in. Only lines that start as a JSON object are parsed, so a terminal's
     /// output costs a scan for newlines. True when a snapshot line replaced the whole feed.
     pub fn push(&mut self, data: &[u8]) -> bool {
@@ -745,7 +776,12 @@ impl Stream {
                     replaced = true;
                 }
             } else if self.line.first() == Some(&b'{') {
-                self.feed.apply(&String::from_utf8_lossy(&self.line));
+                let line = String::from_utf8_lossy(&self.line);
+                if let Some(kind) = self.kind {
+                    self.feed.apply_for(kind, &line);
+                } else {
+                    self.feed.apply(&line);
+                }
             }
             self.line.clear();
             rest = &rest[nl + 1..];

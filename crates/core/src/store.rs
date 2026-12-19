@@ -80,64 +80,9 @@ impl Assignment {
     /// The quoted tail of the agent command for `sh -c`; `fresh` is a start from scratch (not
     /// resume/fork). Uses the caller's resolved `kind` (from `Profile::kind`) when available.
     pub fn cmd_suffix_for(&self, kind: crate::agent::AgentKind, fresh: bool) -> String {
-        let mut out = String::new();
-        let prompt_arg = crate::agent::AgentKind::prompt_arg_for_kind(kind, &self.agent);
-        let has_prompt = fresh && !self.prompt.trim().is_empty();
-        if has_prompt {
-            match prompt_arg {
-                crate::agent::PromptArg::Positional => {
-                    out.push(' ');
-                    out.push_str(&crate::budgets::shell_quote(&self.prompt));
-                }
-                crate::agent::PromptArg::Flag(flag) => {
-                    // Agy print/headless pipeline steps (`--output-format ...`) take `-p <prompt>`
-                    // instead of interactive `-i <prompt>`.
-                    let flag = if flag == "-i" && self.args.iter().any(|a| a == "--output-format") {
-                        "-p"
-                    } else {
-                        flag
-                    };
-                    out.push(' ');
-                    out.push_str(flag);
-                    out.push(' ');
-                    out.push_str(&crate::budgets::shell_quote(&self.prompt));
-                }
-                crate::agent::PromptArg::None | crate::agent::PromptArg::Trailing => {}
-            }
-        }
-        let drop_effort = if kind.caps().supports_effort {
-            let mut model = None;
-            let mut args_it = self.args.iter();
-            while let Some(a) = args_it.next() {
-                if a == "--model" {
-                    model = args_it.next().map(String::as_str);
-                } else if let Some(val) = a.strip_prefix("--model=") {
-                    model = Some(val);
-                }
-            }
-            !kind.model_supports_effort(model.unwrap_or(""))
-        } else {
-            false
-        };
-        let mut it = self.args.iter();
-        while let Some(a) = it.next() {
-            if drop_effort {
-                if a == "--effort" {
-                    let _ = it.next();
-                    continue;
-                }
-                if a.starts_with("--effort=") {
-                    continue;
-                }
-            }
-            out.push(' ');
-            out.push_str(&crate::budgets::shell_quote(a));
-        }
-        if has_prompt && prompt_arg == crate::agent::PromptArg::Trailing {
-            out.push_str(" -- ");
-            out.push_str(&crate::budgets::shell_quote(&self.prompt));
-        }
-        out
+        crate::backend::backend(kind)
+            .cli()
+            .format_cmd_suffix(self, fresh)
     }
 
     /// The quoted tail of the agent command for `sh -c`, resolving `AgentKind` from `self.agent`.

@@ -78,13 +78,8 @@ impl Manager {
             Arc::<crate::lock_order::Ranked<Vec<u8>, { crate::lock_order::ECHO }>>::default();
         let kind = protoagent_core::agent::for_profile(profile);
         let child = if headless {
-            if matches!(kind, protoagent_core::agent::AgentKind::Claude) {
-                merged_env.insert("CLAUDE_CODE_ENTRYPOINT".into(), "sdk-protoagent".into());
-                // file checkpoints, which `rewind_files` restores (checked live)
-                merged_env.insert(
-                    "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".into(),
-                    "true".into(),
-                );
+            for (k, v) in protoagent_core::backend::backend(kind).cli().headless_env() {
+                merged_env.insert((*k).into(), (*v).into());
             }
             std::fs::create_dir_all(&self.reg.logs_dir)?;
             let mut file = std::fs::File::create(self.reg.logs_dir.join(format!("{name}.stderr")))?;
@@ -246,7 +241,7 @@ impl Manager {
                     if !taken {
                         break sid;
                     }
-                    marker.known.push(sid);
+                    marker.push_known(sid);
                 };
                 // the session might have been recreated in the meantime (ensure) — write to the current one
                 if let Ok(cur) = reg.get(&session.name) {
@@ -285,11 +280,9 @@ fn build_command(
     session_exists: impl Fn(&str) -> bool,
 ) -> anyhow::Result<(String, String, Option<String>)> {
     let kind = protoagent_core::agent::for_profile(profile);
-    // `codex resume <id>`: an id like `--last` would be read as a flag
-    anyhow::ensure!(
-        kind != protoagent_core::agent::AgentKind::Codex || !session_id.starts_with('-'),
-        "invalid Codex session id: {session_id:?}"
-    );
+    protoagent_core::backend::backend(kind)
+        .cli()
+        .validate_session_id(session_id)?;
     let (session_id, mut cmdline, fresh) = match fork_from {
         // fork: the agent assigns a new id, and discovery finds it
         Some(from) => {

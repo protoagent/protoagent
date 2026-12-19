@@ -125,7 +125,7 @@ impl Session {
     pub fn feed_snapshot(&self, log: &crate::log::RotatingLog) -> Vec<u8> {
         let mut feed = self.feed.lock().unwrap();
         let s = feed.get_or_insert_with(|| {
-            let mut s = protoagent_core::feed::Stream::default();
+            let mut s = protoagent_core::feed::Stream::for_kind(self.kind);
             s.push(&log.tail(usize::MAX));
             s
         });

@@ -967,11 +967,14 @@ impl Scan {
     /// Lines of one file, in order; `st` carries over to the lines appended after them.
     fn lines(&mut self, data: &str, st: &mut FileScan, answers: bool) {
         let FileScan {
+            state,
             last_text,
             shown,
             shown_last,
-            ..
         } = st;
+        let FormatScanState::Claude(claude_cmds) = state else {
+            return;
+        };
         for line in data.lines() {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
@@ -1003,9 +1006,9 @@ impl Scan {
                             let task_id = xml_tag(text, "task-id");
                             let tool_use_id = xml_tag(text, "tool-use-id");
                             let call = task_id
-                                .and_then(|id| st.claude_cmds.complete_deferred(id))
+                                .and_then(|id| claude_cmds.complete_deferred(id))
                                 .or_else(|| {
-                                    tool_use_id.and_then(|id| st.claude_cmds.complete_deferred(id))
+                                    tool_use_id.and_then(|id| claude_cmds.complete_deferred(id))
                                 });
                             if let Some(call) = call {
                                 if let ClaudeCallKind::Shell { command } = call.kind {
@@ -1078,7 +1081,7 @@ impl Scan {
                                 None
                             };
                             if let Some(kind) = kind {
-                                st.claude_cmds.insert(id, ClaudeCall { cwd, kind });
+                                claude_cmds.insert(id, ClaudeCall { cwd, kind });
                             }
                         }
                     }
@@ -1088,12 +1091,12 @@ impl Scan {
                         let failed = b["is_error"].as_bool().unwrap_or(false);
                         if !failed {
                             if let Some(task_id) = claude_bg_task_id(&res) {
-                                if st.claude_cmds.defer(id, task_id) {
+                                if claude_cmds.defer(id, task_id) {
                                     continue;
                                 }
                             }
                         }
-                        let Some(call) = st.claude_cmds.complete(id) else {
+                        let Some(call) = claude_cmds.complete(id) else {
                             continue;
                         };
                         match call.kind {
@@ -1118,7 +1121,7 @@ impl Scan {
                                 }
                             }
                             ClaudeCallKind::TaskRead { task_id } => {
-                                if let Some(bg) = st.claude_cmds.peek_deferred(&task_id) {
+                                if let Some(bg) = claude_cmds.peek_deferred(&task_id) {
                                     if let ClaudeCallKind::Shell { command } = &bg.kind {
                                         self.shell(command, &bg.cwd, &res, failed, ts);
                                     }
@@ -1229,23 +1232,58 @@ enum CodexCall {
     SessionStdin(String),
 }
 
+/// Format-specific pending command tracker state so each transcript allocates only its own.
+#[derive(Clone)]
+enum FormatScanState {
+    /// `claude` tool calls waiting for `tool_result` or `<task-notification>`
+    Claude(crate::command_tracker::CommandTracker<ClaudeCall>),
+    /// `agy` `run_command` lines awaiting `GENERIC` exit-code or `SYSTEM_MESSAGE`
+    Agy(crate::command_tracker::CommandTracker<String>),
+    /// `codex` session working directory and shell tool calls awaiting `*_output` or `write_stdin`
+    Codex {
+        cwd: String,
+        cmds: crate::command_tracker::CommandTracker<CodexCall>,
+    },
+}
+
+impl FormatScanState {
+    fn for_format(format: TranscriptFormat) -> Self {
+        match format {
+            TranscriptFormat::Claude => Self::Claude(Default::default()),
+            TranscriptFormat::Agy => Self::Agy(Default::default()),
+            TranscriptFormat::Codex => Self::Codex {
+                cwd: String::new(),
+                cmds: Default::default(),
+            },
+        }
+    }
+}
+
+impl Default for FormatScanState {
+    fn default() -> Self {
+        Self::for_format(TranscriptFormat::Claude)
+    }
+}
+
 /// Where a file's scan stopped: what its next lines still need.
 #[derive(Clone, Default)]
 struct FileScan {
-    /// `claude` tool calls waiting for `tool_result` or `<task-notification>`
-    claude_cmds: crate::command_tracker::CommandTracker<ClaudeCall>,
-    /// `agy` `run_command` lines awaiting `GENERIC` exit-code or `SYSTEM_MESSAGE`
-    agy_cmds: crate::command_tracker::CommandTracker<String>,
-    /// `codex` session working directory from `session_meta.payload.cwd`
-    codex_cwd: String,
-    /// `codex` shell tool calls awaiting `*_output` or `write_stdin` completion
-    codex_cmds: crate::command_tracker::CommandTracker<CodexCall>,
+    state: FormatScanState,
     /// the agent's last text so far, ts: the answer if no tool call follows
     last_text: Option<(String, String)>,
     /// images of the turn's last run of image `Read`s: shown to the user with the answer
     shown: Vec<String>,
     /// the last tool call was an image `Read`
     shown_last: bool,
+}
+
+impl FileScan {
+    fn for_format(format: TranscriptFormat) -> Self {
+        Self {
+            state: FormatScanState::for_format(format),
+            ..Self::default()
+        }
+    }
 }
 
 /// Transcript format parsed by [`Transcript`].
@@ -1298,6 +1336,9 @@ impl Scan {
         use crate::activity::agy::{
             parse_bg_task_id, parse_bg_task_results, parse_exit_code, unquote_arg,
         };
+        let FormatScanState::Agy(agy_cmds) = &mut st.state else {
+            return;
+        };
         for line in data.lines() {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
@@ -1338,7 +1379,7 @@ impl Scan {
                             } else if name == "run_command" {
                                 let cmd = unquote_arg(&args["CommandLine"]);
                                 if !cmd.is_empty() {
-                                    st.agy_cmds.push_fifo(cmd);
+                                    agy_cmds.push_fifo(cmd);
                                 }
                             }
                         }
@@ -1352,18 +1393,18 @@ impl Scan {
                 Some("GENERIC") => {
                     if let Some(content) = v["content"].as_str() {
                         if let Some(code) = parse_exit_code(content) {
-                            if let Some(cmd) = st.agy_cmds.complete_fifo() {
+                            if let Some(cmd) = agy_cmds.complete_fifo() {
                                 self.shell(&cmd, "", content, code != 0, &ts);
                                 continue;
                             }
                         } else if content.contains("Tool is running as a background task") {
                             if let Some(id) = parse_bg_task_id(content) {
-                                st.agy_cmds.defer_fifo(id);
+                                agy_cmds.defer_fifo(id);
                             } else {
-                                st.agy_cmds.drop_fifo();
+                                agy_cmds.drop_fifo();
                             }
                         } else if content.contains("Encountered error in tool execution") {
-                            st.agy_cmds.drop_fifo();
+                            agy_cmds.drop_fifo();
                         }
                         self.pushed(content, &ts);
                     }
@@ -1371,10 +1412,9 @@ impl Scan {
                 Some("SYSTEM_MESSAGE") => {
                     if let Some(content) = v["content"].as_str() {
                         for (task_id, body) in parse_bg_task_results(content) {
-                            if let (Some(cmd), Some(code)) = (
-                                st.agy_cmds.complete_deferred(task_id),
-                                parse_exit_code(body),
-                            ) {
+                            if let (Some(cmd), Some(code)) =
+                                (agy_cmds.complete_deferred(task_id), parse_exit_code(body))
+                            {
                                 self.shell(&cmd, "", body, code != 0, &ts);
                                 continue;
                             }
@@ -1396,6 +1436,13 @@ impl Scan {
     }
 
     fn codex_lines(&mut self, data: &str, st: &mut FileScan) {
+        let FormatScanState::Codex {
+            cwd: codex_cwd,
+            cmds: codex_cmds,
+        } = &mut st.state
+        else {
+            return;
+        };
         for line in data.lines() {
             // Fast pre-filter: skip lines that cannot carry session_meta, response_item or
             // event_msg, and skip high-volume token_count events without JSON parsing.
@@ -1416,7 +1463,7 @@ impl Scan {
             match v["type"].as_str() {
                 Some("session_meta") => {
                     if let Some(cwd) = p["cwd"].as_str().filter(|s| !s.is_empty()) {
-                        st.codex_cwd = cwd.to_string();
+                        *codex_cwd = cwd.to_string();
                     }
                 }
                 Some("response_item") => match p["type"].as_str() {
@@ -1451,10 +1498,10 @@ impl Scan {
                                     continue;
                                 }
                                 let rel = rel.trim_start_matches("./");
-                                let full = if rel.starts_with('/') || st.codex_cwd.is_empty() {
+                                let full = if rel.starts_with('/') || codex_cwd.is_empty() {
                                     rel.to_string()
                                 } else {
-                                    format!("{}/{}", st.codex_cwd.trim_end_matches('/'), rel)
+                                    format!("{}/{}", codex_cwd.trim_end_matches('/'), rel)
                                 };
                                 self.add("file", format!("file://{full}"), &full, &ts, is_add);
                             }
@@ -1462,11 +1509,11 @@ impl Scan {
                             && !call_id.is_empty()
                         {
                             if let Some(cmd) = codex_shell_cmd(raw_args, &p["arguments"]) {
-                                st.codex_cmds.insert(call_id, CodexCall::Shell(cmd));
+                                codex_cmds.insert(call_id, CodexCall::Shell(cmd));
                             }
                         } else if name == "write_stdin" && !call_id.is_empty() {
                             if let Some(sid) = codex_session_id(raw_args, &p["arguments"]) {
-                                st.codex_cmds.insert(call_id, CodexCall::SessionStdin(sid));
+                                codex_cmds.insert(call_id, CodexCall::SessionStdin(sid));
                             }
                         }
                     }
@@ -1474,24 +1521,24 @@ impl Scan {
                         let call_id = p["call_id"].as_str().unwrap_or_default();
                         let output = p["output"].as_str().unwrap_or_default();
                         if let Some(sid) = codex_running_session_id(output) {
-                            st.codex_cmds.defer(call_id, sid);
+                            codex_cmds.defer(call_id, sid);
                             self.pushed(output, &ts);
-                        } else if let Some(call) = st.codex_cmds.complete(call_id) {
+                        } else if let Some(call) = codex_cmds.complete(call_id) {
                             match call {
                                 CodexCall::Shell(cmd) => {
                                     let is_err = codex_output_failed(output);
-                                    self.shell(&cmd, &st.codex_cwd, output, is_err, &ts);
+                                    self.shell(&cmd, codex_cwd, output, is_err, &ts);
                                 }
                                 CodexCall::SessionStdin(sid) => {
                                     let finished = output.contains("Process exited with code ");
                                     let bg = if finished {
-                                        st.codex_cmds.complete_deferred(&sid)
+                                        codex_cmds.complete_deferred(&sid)
                                     } else {
-                                        st.codex_cmds.peek_deferred(&sid).cloned()
+                                        codex_cmds.peek_deferred(&sid).cloned()
                                     };
                                     if let Some(CodexCall::Shell(cmd)) = bg {
                                         let is_err = codex_output_failed(output);
-                                        self.shell(&cmd, &st.codex_cwd, output, is_err, &ts);
+                                        self.shell(&cmd, codex_cwd, output, is_err, &ts);
                                     } else {
                                         self.pushed(output, &ts);
                                     }
@@ -1655,6 +1702,7 @@ impl Transcript {
     pub fn for_format(format: TranscriptFormat) -> Self {
         Self {
             format,
+            file: FileScan::for_format(format),
             ..Self::default()
         }
     }
@@ -2340,5 +2388,21 @@ mod transcript_tests {
             pairs,
             vec![("pr", "https://github.com/org/repo/pull/88", true)]
         );
+    }
+
+    #[test]
+    fn file_scan_allocates_only_matching_format_state() {
+        assert!(matches!(
+            FileScan::for_format(TranscriptFormat::Claude).state,
+            FormatScanState::Claude(_)
+        ));
+        assert!(matches!(
+            FileScan::for_format(TranscriptFormat::Agy).state,
+            FormatScanState::Agy(_)
+        ));
+        assert!(matches!(
+            FileScan::for_format(TranscriptFormat::Codex).state,
+            FormatScanState::Codex { .. }
+        ));
     }
 }

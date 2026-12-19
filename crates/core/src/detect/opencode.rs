@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use super::{AgentSession, Marker};
 
-pub(super) fn session_exists(db: &str, session_id: &str) -> bool {
+pub(crate) fn session_exists(db: &str, session_id: &str) -> bool {
     rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .and_then(|c| {
             c.query_row("SELECT 1 FROM session WHERE id = ?1", [session_id], |_| {
@@ -15,14 +15,9 @@ pub(super) fn session_exists(db: &str, session_id: &str) -> bool {
         .is_ok()
 }
 
-pub(super) fn snapshot(db_path: &str, workdir: &str) -> Marker {
+pub(crate) fn snapshot(db_path: &str, workdir: &str) -> Marker {
     let db = PathBuf::from(db_path);
-    let mut m = Marker {
-        kind: "sqlite".into(),
-        path: db.to_string_lossy().to_string(),
-        time: 0,
-        known: Vec::new(),
-    };
+    let mut time = 0i64;
     if let Ok(conn) =
         rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
     {
@@ -32,17 +27,20 @@ pub(super) fn snapshot(db_path: &str, workdir: &str) -> Marker {
             [workdir],
             |r| r.get::<_, i64>(0),
         ) {
-            m.time = t;
+            time = t;
         }
     }
-    m
+    Marker::Sqlite {
+        db_path: db.to_string_lossy().to_string(),
+        time,
+    }
 }
 
-pub(super) fn probe(workdir: &str, before: &Marker) -> Result<Option<String>> {
-    if before.kind != "sqlite" {
+pub(crate) fn probe(workdir: &str, before: &Marker) -> Result<Option<String>> {
+    let Marker::Sqlite { db_path, time } = before else {
         return Ok(None);
-    }
-    let db = PathBuf::from(&before.path);
+    };
+    let db = PathBuf::from(db_path);
     let conn = match rusqlite::Connection::open_with_flags(
         &db,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -54,14 +52,14 @@ pub(super) fn probe(workdir: &str, before: &Marker) -> Result<Option<String>> {
     let id: Option<String> = conn
         .query_row(
             "SELECT id FROM session WHERE directory = ?1 AND time_created > ?2 ORDER BY time_created DESC LIMIT 1",
-            rusqlite::params![workdir, before.time],
+            rusqlite::params![workdir, time],
             |r| r.get(0),
         )
         .ok();
     Ok(id)
 }
 
-pub(super) fn list_sessions(db: &str, workdir: &str) -> Vec<AgentSession> {
+pub(crate) fn list_sessions(db: &str, workdir: &str) -> Vec<AgentSession> {
     let Ok(conn) =
         rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
     else {
@@ -87,7 +85,7 @@ pub(super) fn list_sessions(db: &str, workdir: &str) -> Vec<AgentSession> {
     rows.map(|it| it.flatten().collect()).unwrap_or_default()
 }
 
-pub(super) fn delete_session(db: &str, workdir: &str, id: &str) -> Result<()> {
+pub(crate) fn delete_session(db: &str, workdir: &str, id: &str) -> Result<()> {
     let conn = rusqlite::Connection::open(db)?;
     conn.execute_batch("PRAGMA busy_timeout=2000")?;
     let n = conn.execute(
@@ -98,7 +96,7 @@ pub(super) fn delete_session(db: &str, workdir: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn session_titles(db: &str, sessions: &[(&str, &str)]) -> Vec<(String, String)> {
+pub(crate) fn session_titles(db: &str, sessions: &[(&str, &str)]) -> Vec<(String, String)> {
     if sessions.is_empty() {
         return Vec::new();
     }

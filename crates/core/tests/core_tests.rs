@@ -79,11 +79,14 @@ fn detect_file_glob_new_file() {
 
     let marker = protoagent_core::detect::snapshot(&profile, &proj.to_string_lossy());
     let other = d.join("zzz-other.jsonl").to_string_lossy().to_string();
+    let protoagent_core::detect::Marker::Claude { path, time, known } = &marker else {
+        panic!("expected Marker::Claude, got {marker:?}");
+    };
     assert_eq!(
-        (marker.path.as_str(), marker.known.as_slice()),
+        (path.as_str(), known.as_slice()),
         (other.as_str(), &[other.clone()][..])
     );
-    assert!(marker.time > 0);
+    assert!(*time > 0);
 
     // the agent creates a jsonl while the other session appends to its own
     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1037,7 +1040,11 @@ fn sqlite_detect_reads_profile_db() {
     assert!(!protoagent_core::detect::session_exists(
         &profile, "/w", "ses_2"
     ));
-    assert_eq!(protoagent_core::detect::snapshot(&profile, "/w").time, 5);
+    let snap = protoagent_core::detect::snapshot(&profile, "/w");
+    let protoagent_core::detect::Marker::Sqlite { time, .. } = snap else {
+        panic!("expected Marker::Sqlite, got {snap:?}");
+    };
+    assert_eq!(time, 5);
     let list = protoagent_core::detect::list_sessions(&profile, "/w");
     assert_eq!(list.len(), 1);
     assert_eq!((list[0].id.as_str(), list[0].updated), ("ses_1", 7));

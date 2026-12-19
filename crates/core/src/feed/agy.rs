@@ -18,7 +18,7 @@ fn unquote(v: &Value) -> Option<String> {
 }
 
 /// Folds one agy event in; an event it does not know is kept raw, as for Claude.
-pub(super) fn apply(feed: &mut Feed, ev: &Value, line: &str) {
+pub(crate) fn apply(feed: &mut Feed, ev: &Value, line: &str) {
     match ev["event"].as_str().unwrap_or_default() {
         "init" => {
             let init = &ev["init"];

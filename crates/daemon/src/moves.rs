@@ -6,11 +6,8 @@
 use crate::assignments::{git, worktree_base, worktree_cwd};
 use crate::manager::Manager;
 use crate::registry::Status;
-use protoagent_core::detect::{
-    agy_data_dir_from_db, agy_export_summary, agy_import_summary, agy_snapshot_db, claude_dir,
-    claude_transcript,
-};
-use protoagent_core::profiles::{DetectKind, Profile};
+use protoagent_core::backend::{backend, MoveBundle};
+use protoagent_core::profiles::Profile;
 use protoagent_core::store::{new_id, Assignment, AssignmentStatus, Store};
 use protoagent_protocol::{now_rfc3339, MoveFile, MovePackage, MovePlan};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -22,24 +19,12 @@ use std::time::{Duration, Instant};
 const BUNDLE: &str = "repo.bundle";
 /// The conversation payload inside a move package.
 const CONVO: &str = "convo";
-/// Metadata row exported from `agy`'s `conversation_summaries.db`.
-const AGY_SUMMARY_FILE: &str = "summary.json";
 /// A package nobody finished with is removed after this long.
 const STALE: Duration = Duration::from_secs(24 * 3600);
 /// Upper bound on one uploaded file in a move package (256 MiB).
 const MAX_MOVE_FILE: u64 = 256 << 20;
 /// Upper bound on total bytes across one move package (512 MiB).
 const MAX_MOVE_TOTAL: u64 = 512 << 20;
-
-/// Conversation files on disk for a movable session.
-enum ConvoSource {
-    Claude(PathBuf),
-    Agy {
-        data_dir: PathBuf,
-        db: PathBuf,
-        brain: PathBuf,
-    },
-}
 
 /// How long each step of a move took, for one daemon log line: `stop 0.10s, bundle 0.31s`.
 struct Laps {
@@ -72,13 +57,13 @@ impl std::fmt::Display for Laps {
 
 impl Manager {
     pub fn move_plan(&self, workdir: &str, key: &str) -> anyhow::Result<MovePlan> {
-        let (_, a, src) = self.movable(workdir, key)?;
-        plan_of(&a, &src)
+        let (_, a, profile, bundle) = self.movable(workdir, key)?;
+        plan_of(&a, &profile, bundle)
     }
 
     pub fn move_export(&self, workdir: &str, key: &str, to: &str) -> anyhow::Result<MovePackage> {
         let mut laps = Laps::new();
-        let (_, a, src) = self.movable(workdir, key)?;
+        let (_, a, profile, bundle) = self.movable(workdir, key)?;
         if self
             .reg
             .get(&a.id)
@@ -87,7 +72,7 @@ impl Manager {
             self.stop(&a.id)?;
         }
         laps.lap("stop");
-        let plan = plan_of(&a, &src)?;
+        let plan = plan_of(&a, &profile, bundle)?;
         let token = new_id();
         let dir = self.moves_dir().join(&token);
         std::fs::create_dir_all(&dir)?;
@@ -103,8 +88,8 @@ impl Manager {
                 laps.lap("wip commit");
             }
             head = git(wt, &["rev-parse", "HEAD"])?;
-            let bundle = dir.join(BUNDLE).to_string_lossy().to_string();
-            let mut args = vec!["bundle", "create", "-q", &bundle, &plan.branch];
+            let bundle_path = dir.join(BUNDLE).to_string_lossy().to_string();
+            let mut args = vec!["bundle", "create", "-q", &bundle_path, &plan.branch];
             if !plan.remote.is_empty() {
                 args.extend(["--not", "--remotes=origin"]);
             }
@@ -115,7 +100,7 @@ impl Manager {
             }
             laps.lap("bundle");
         }
-        export_convo(&src, &a.agent_session_id, &dir.join(CONVO))?;
+        bundle.export(&profile, a.cwd(), &a.agent_session_id, &dir.join(CONVO))?;
         laps.lap("conversation");
         let files = walk(&dir)
             .into_iter()
@@ -194,7 +179,7 @@ impl Manager {
         let store = Store::open_in(&self.reg.home, workdir)?;
         let src: Assignment = serde_json::from_value(pkg.assignment.clone())?;
         let profile = self.resolve_profile(&store.workdir.to_string_lossy(), &src.agent)?;
-        movable_only(&profile, &src.agent)?;
+        let bundle = move_bundle_for(&profile, &src.agent)?;
         let dir = self.package_dir(&pkg.token)?;
         let id = new_id();
         let branch = pkg.plan.branch.clone();
@@ -219,12 +204,12 @@ impl Manager {
             valid_session_id(sid),
             "bad agent session id \"{sid}\" in move package"
         );
-        ensure_target_absent(&profile, &cwd, sid)?;
+        bundle.ensure_target_absent(&profile, &cwd, sid)?;
         if let Some((p, _)) = &path {
             import_branch(&store.workdir, &dir, &pkg, p, &mut laps)
                 .map_err(|e| anyhow::anyhow!("branch {branch}: {e:#}"))?;
         }
-        import_convo(&profile, &cwd, sid, &dir.join(CONVO))?;
+        bundle.import(&profile, &cwd, sid, &dir.join(CONVO))?;
         laps.lap("conversation");
         let creating = self.assign_lock.lock().unwrap();
         let taken =
@@ -257,12 +242,12 @@ impl Manager {
         r
     }
 
-    /// The assignment, its store and its conversation files, once the checks every move needs pass.
+    /// The assignment, its store, profile and move bundle, once the checks every move needs pass.
     fn movable(
         &self,
         workdir: &str,
         key: &str,
-    ) -> anyhow::Result<(Store, Assignment, ConvoSource)> {
+    ) -> anyhow::Result<(Store, Assignment, Profile, &'static dyn MoveBundle)> {
         let store = Store::open_in(&self.reg.home, workdir)?;
         let a = store.get(key)?;
         anyhow::ensure!(
@@ -270,38 +255,13 @@ impl Manager {
             "a pipeline step cannot move: its run owns it"
         );
         let profile = self.resolve_profile(&a.workdir, &a.agent)?;
-        movable_only(&profile, &a.agent)?;
+        let bundle = move_bundle_for(&profile, &a.agent)?;
         anyhow::ensure!(
             !a.agent_session_id.is_empty(),
             "the session has no conversation to move yet"
         );
-        let src = match profile.detect.kind {
-            DetectKind::FileGlob => {
-                let t = claude_transcript(&profile.detect.dir, a.cwd(), &a.agent_session_id);
-                anyhow::ensure!(t.exists(), "transcript {} not found", t.display());
-                ConvoSource::Claude(t)
-            }
-            DetectKind::Agy => {
-                let data_dir = agy_data_dir_from_db(&profile.detect.db);
-                let db = data_dir
-                    .join("conversations")
-                    .join(format!("{}.db", a.agent_session_id));
-                let brain = data_dir.join("brain").join(&a.agent_session_id);
-                anyhow::ensure!(
-                    db.exists() || brain.exists(),
-                    "conversation {} not found under {}",
-                    a.agent_session_id,
-                    data_dir.display()
-                );
-                ConvoSource::Agy {
-                    data_dir,
-                    db,
-                    brain,
-                }
-            }
-            _ => anyhow::bail!("agent \"{}\" sessions cannot move yet", a.agent),
-        };
-        Ok((store, a, src))
+        bundle.verify_source(&profile, a.cwd(), &a.agent_session_id)?;
+        Ok((store, a, profile, bundle))
     }
 
     /// `<home>/moves`, with packages older than [`STALE`] removed.
@@ -339,142 +299,20 @@ impl Manager {
     }
 }
 
-/// Checks that the agent family supports cross-node session moves (`AgentCaps::movable`).
-fn movable_only(profile: &Profile, agent: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        protoagent_core::agent::for_profile(profile).caps().movable
-            && matches!(profile.detect.kind, DetectKind::FileGlob | DetectKind::Agy),
-        "agent \"{agent}\" sessions cannot move yet"
-    );
-    Ok(())
+/// Returns the [`MoveBundle`] backend for `profile`, rejecting unsupported agents/layouts.
+fn move_bundle_for(profile: &Profile, agent: &str) -> anyhow::Result<&'static dyn MoveBundle> {
+    let kind = protoagent_core::agent::for_profile(profile);
+    let b = backend(kind);
+    let bundle = b
+        .store()
+        .and_then(|s| s.move_bundle())
+        .filter(|_| b.caps().movable)
+        .filter(|mb| mb.supports_profile(profile))
+        .ok_or_else(|| anyhow::anyhow!("agent \"{agent}\" sessions cannot move yet"))?;
+    Ok(bundle)
 }
 
-fn ensure_target_absent(profile: &Profile, cwd: &str, sid: &str) -> anyhow::Result<()> {
-    match profile.detect.kind {
-        DetectKind::FileGlob => {
-            let convo = claude_dir(&profile.detect.dir, cwd);
-            anyhow::ensure!(
-                !convo.join(format!("{sid}.jsonl")).exists(),
-                "conversation {sid} already exists on this node"
-            );
-        }
-        DetectKind::Agy => {
-            let data_dir = agy_data_dir_from_db(&profile.detect.db);
-            let db = data_dir.join("conversations").join(format!("{sid}.db"));
-            anyhow::ensure!(
-                !db.exists(),
-                "conversation {sid} already exists on this node"
-            );
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-fn export_convo(src: &ConvoSource, sid: &str, out_dir: &Path) -> anyhow::Result<()> {
-    match src {
-        ConvoSource::Claude(t) => {
-            let parent = t.parent().unwrap_or(Path::new("/"));
-            for f in transcript_files(t) {
-                let rel = f.strip_prefix(parent)?;
-                let to = out_dir.join(rel);
-                std::fs::create_dir_all(to.parent().unwrap_or(out_dir))?;
-                std::fs::copy(&f, &to)?;
-            }
-        }
-        ConvoSource::Agy {
-            data_dir,
-            db,
-            brain,
-        } => {
-            if db.exists() {
-                let dst = out_dir.join("conversations").join(format!("{sid}.db"));
-                agy_snapshot_db(db, &dst)?;
-            }
-            for f in walk(brain) {
-                let rel = f.strip_prefix(brain)?;
-                let to = out_dir.join("brain").join(sid).join(rel);
-                std::fs::create_dir_all(to.parent().unwrap_or(out_dir))?;
-                std::fs::copy(&f, &to)?;
-            }
-            if let Some(summary) =
-                agy_export_summary(&data_dir.join("conversation_summaries.db"), sid)
-            {
-                std::fs::create_dir_all(out_dir)?;
-                std::fs::write(
-                    out_dir.join(AGY_SUMMARY_FILE),
-                    serde_json::to_vec_pretty(&summary)?,
-                )?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn import_convo(profile: &Profile, cwd: &str, sid: &str, from: &Path) -> anyhow::Result<()> {
-    match profile.detect.kind {
-        DetectKind::FileGlob => {
-            let convo = claude_dir(&profile.detect.dir, cwd);
-            for f in walk(from) {
-                let to = convo.join(f.strip_prefix(from)?);
-                std::fs::create_dir_all(to.parent().unwrap_or(&convo))?;
-                std::fs::copy(&f, &to)?;
-            }
-        }
-        DetectKind::Agy => {
-            let data_dir = agy_data_dir_from_db(&profile.detect.db);
-            let src_db = from.join("conversations").join(format!("{sid}.db"));
-            if src_db.exists() {
-                let dst_db = data_dir.join("conversations").join(format!("{sid}.db"));
-                std::fs::create_dir_all(dst_db.parent().unwrap_or(&data_dir))?;
-                std::fs::copy(&src_db, &dst_db)?;
-            }
-            let src_brain = from.join("brain").join(sid);
-            for f in walk(&src_brain) {
-                let rel = f.strip_prefix(&src_brain)?;
-                let to = data_dir.join("brain").join(sid).join(rel);
-                std::fs::create_dir_all(to.parent().unwrap_or(&data_dir))?;
-                std::fs::copy(&f, &to)?;
-            }
-            let summary_path = from.join(AGY_SUMMARY_FILE);
-            if let Ok(bytes) = std::fs::read(&summary_path) {
-                if let Ok(summary) = serde_json::from_slice(&bytes) {
-                    agy_import_summary(
-                        &data_dir.join("conversation_summaries.db"),
-                        sid,
-                        cwd,
-                        &summary,
-                    );
-                }
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-fn convo_bytes(src: &ConvoSource) -> u64 {
-    match src {
-        ConvoSource::Claude(t) => transcript_files(t)
-            .iter()
-            .filter_map(|f| std::fs::metadata(f).ok())
-            .map(|m| m.len())
-            .sum(),
-        ConvoSource::Agy { db, brain, .. } => {
-            let mut total = std::fs::metadata(db).map_or(0, |m| m.len());
-            let wal = PathBuf::from(format!("{}-wal", db.display()));
-            total += std::fs::metadata(&wal).map_or(0, |m| m.len());
-            total += walk(brain)
-                .iter()
-                .filter_map(|f| std::fs::metadata(f).ok())
-                .map(|m| m.len())
-                .sum::<u64>();
-            total
-        }
-    }
-}
-
-fn plan_of(a: &Assignment, src: &ConvoSource) -> anyhow::Result<MovePlan> {
+fn plan_of(a: &Assignment, profile: &Profile, bundle: &dyn MoveBundle) -> anyhow::Result<MovePlan> {
     let cwd = Path::new(a.cwd());
     let branch = if a.worktree.is_empty() {
         String::new()
@@ -487,15 +325,8 @@ fn plan_of(a: &Assignment, src: &ConvoSource) -> anyhow::Result<MovePlan> {
         remote: git(cwd, &["remote", "get-url", "origin"]).unwrap_or_default(),
         branch,
         dirty: git(cwd, &["status", "--porcelain"]).is_ok_and(|s| !s.is_empty()),
-        bytes: convo_bytes(src),
+        bytes: bundle.byte_size(profile, a.cwd(), &a.agent_session_id),
     })
-}
-
-/// `<sid>.jsonl` and everything in its `<sid>/` folder (subagents and their meta).
-fn transcript_files(t: &Path) -> Vec<PathBuf> {
-    let mut out = vec![t.to_path_buf()];
-    out.extend(walk(&t.with_extension("")));
-    out
 }
 
 /// Files under `dir`, recursively (skipping symlinks); nothing when it does not exist.
@@ -633,13 +464,17 @@ mod tests {
         std::fs::write(&src_tr, b"{\"type\":\"USER_INPUT\"}\n").unwrap();
         std::fs::write(src_brain.join("plan.md"), b"# Plan\n").unwrap();
 
-        let src = ConvoSource::Agy {
-            data_dir: src_data.clone(),
-            db: src_db.clone(),
-            brain: src_brain.clone(),
-        };
-        assert!(convo_bytes(&src) > 0);
-        export_convo(&src, sid, &pkg_convo).unwrap();
+        let mut src_profile = Profile::builtin("agy").unwrap();
+        src_profile.detect.db = src_data
+            .join("conversation_summaries.db")
+            .to_string_lossy()
+            .into_owned();
+        let bundle = move_bundle_for(&src_profile, "agy").unwrap();
+        bundle.verify_source(&src_profile, "/src", sid).unwrap();
+        assert!(bundle.byte_size(&src_profile, "/src", sid) > 0);
+        bundle
+            .export(&src_profile, "/src", sid, &pkg_convo)
+            .unwrap();
         assert!(pkg_convo
             .join("conversations")
             .join(format!("{sid}.db"))
@@ -651,8 +486,12 @@ mod tests {
             .join("conversation_summaries.db")
             .to_string_lossy()
             .into_owned();
-        ensure_target_absent(&dst_profile, "/target/my repo", sid).unwrap();
-        import_convo(&dst_profile, "/target/my repo", sid, &pkg_convo).unwrap();
+        bundle
+            .ensure_target_absent(&dst_profile, "/target/my repo", sid)
+            .unwrap();
+        bundle
+            .import(&dst_profile, "/target/my repo", sid, &pkg_convo)
+            .unwrap();
 
         assert_eq!(
             std::fs::read(dst_data.join("conversations").join(format!("{sid}.db"))).unwrap(),
@@ -663,7 +502,9 @@ mod tests {
             b"# Plan\n"
         );
         assert!(
-            ensure_target_absent(&dst_profile, "/target/my repo", sid).is_err(),
+            bundle
+                .ensure_target_absent(&dst_profile, "/target/my repo", sid)
+                .is_err(),
             "duplicate import must be refused"
         );
         let _ = std::fs::remove_dir_all(&root);

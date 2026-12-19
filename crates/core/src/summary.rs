@@ -280,7 +280,10 @@ pub fn make(job: &Job) -> Result<Summary> {
         crate::agent::AgentKind::Agy => run_agy(&prompt)
             .or_else(|_| run_claude(&prompt))
             .or_else(|e| agy_db_fallback(&job.transcript).ok_or(e))?,
-        _ => run_claude(&prompt).or_else(|_| run_agy(&prompt))?,
+        crate::agent::AgentKind::Claude
+        | crate::agent::AgentKind::Codex
+        | crate::agent::AgentKind::Opencode
+        | crate::agent::AgentKind::Generic => run_claude(&prompt).or_else(|_| run_agy(&prompt))?,
     };
     let s = Summary {
         text,
