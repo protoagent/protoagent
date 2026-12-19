@@ -91,11 +91,11 @@ impl Manager {
         );
         let id = new_id();
         let add_worktree_for = step.is_none() && spec.worktree;
+        let proj_lock = self.assign_lock.for_project(&store.workdir);
         let unique = {
-            let mut creating = self.assign_lock.lock().unwrap();
-            let taken = |n: &str| {
-                store.name_taken(n) || creating.contains(&(store.workdir.clone(), n.into()))
-            };
+            let mut creating = proj_lock.lock().unwrap();
+            let existing = store.taken_names();
+            let taken = |n: &str| existing.contains(n) || creating.contains(n);
             let mut unique = name.to_string();
             let mut n = 2;
             while taken(&unique) {
@@ -104,20 +104,19 @@ impl Manager {
                 n += 1;
             }
             // reserved until saved: the lock is let go in between (a worktree's git checkout
-            // can take long), and an unsaved name is not on disk for `name_taken` to see
-            creating.insert((store.workdir.clone(), unique.clone()));
+            // can take long), and an unsaved name is not on disk for `taken_names` to see
+            creating.insert(unique.clone());
             unique
         };
         // the slug comes from the unique name; nothing is saved on failure
         let added = add_worktree_for.then(|| add_worktree(&store.workdir, &unique, &id));
-        let mut creating = self.assign_lock.lock().unwrap();
-        let reserved = (store.workdir.clone(), unique.clone());
+        let mut creating = proj_lock.lock().unwrap();
         let (run, worktree, branch) = match (step, added) {
             (Some((run, wt, br)), _) => (run.to_string(), wt.to_string(), br.to_string()),
             (None, Some(added)) => match added {
                 Ok((wt, br)) => (String::new(), wt, br),
                 Err(e) => {
-                    creating.remove(&reserved);
+                    creating.remove(&unique);
                     return Err(e);
                 }
             },
@@ -129,7 +128,7 @@ impl Manager {
             run,
             worktree,
             branch,
-            name: unique,
+            name: unique.clone(),
             agent: spec.agent,
             agent_session_id: spec.agent_session_id,
             workdir: store.workdir.to_string_lossy().to_string(),
@@ -146,8 +145,8 @@ impl Manager {
             ..Default::default()
         };
         let saved = store.save(&a);
-        // saved: `name_taken` sees it on disk; failed: the name is free again
-        creating.remove(&reserved);
+        // saved: `taken_names` sees it on disk; failed: the name is free again
+        creating.remove(&unique);
         saved?;
         Ok(a)
     }
@@ -163,7 +162,8 @@ impl Manager {
             Some(a.agent_session_id),
             BTreeMap::new(),
         )?;
-        let _guard = self.assign_lock.lock().unwrap();
+        let proj_lock = self.assign_lock.for_project(&store.workdir);
+        let _guard = proj_lock.lock().unwrap();
         let mut a = store.get(&a.id)?;
         if a.agent_session_id.is_empty() && !info.agent_session_id.is_empty() {
             a.agent_session_id = info.agent_session_id;
@@ -182,13 +182,14 @@ impl Manager {
         patch: AssignmentPatch,
     ) -> anyhow::Result<Assignment> {
         let store = Store::open_in(&self.reg.home, workdir)?;
-        let creating = self.assign_lock.lock().unwrap();
+        let proj_lock = self.assign_lock.for_project(&store.workdir);
+        let creating = proj_lock.lock().unwrap();
         let mut a = store.get(key)?;
         if let Some(name) = patch.name {
             let name = name.trim();
             anyhow::ensure!(!name.is_empty(), "assignment name is empty");
             // a create adding its worktree outside the lock has reserved its name
-            let reserved = creating.contains(&(store.workdir.clone(), name.into()));
+            let reserved = creating.contains(name);
             anyhow::ensure!(
                 name == a.name || !(store.name_taken(name) || reserved),
                 "name \"{name}\" is already taken"
@@ -228,7 +229,8 @@ impl Manager {
         let kept = (!a.worktree.is_empty() && a.run.is_empty())
             .then(|| remove_worktree(&a).err())
             .flatten();
-        let _guard = self.assign_lock.lock().unwrap();
+        let proj_lock = self.assign_lock.for_project(&store.workdir);
+        let _guard = proj_lock.lock().unwrap();
         let mut gone = store.delete(&a.id)?;
         match kept {
             Some(why) => dwarn!(

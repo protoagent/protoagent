@@ -218,12 +218,13 @@ pub fn plan(cache: &Cache, keys: &[String], now: u64, focused: bool, paused: boo
     if paused {
         return Vec::new();
     }
+    let mut seen = std::collections::HashSet::with_capacity(keys.len());
     let mut due: Vec<String> = Vec::new();
     for k in keys {
         let stale = cache.get(k).is_none_or(|e| {
             interval(e).is_some_and(|i| now >= e.fetched_at + if focused { i } else { i * 5 })
         });
-        if stale && !due.contains(k) {
+        if stale && seen.insert(k.as_str()) {
             due.push(k.clone());
         }
     }
@@ -243,16 +244,26 @@ pub fn load_cache(home: &std::path::Path) -> Cache {
         .unwrap_or_default()
 }
 
-/// Writes the cache, dropping entries not refreshed for 30 days.
+/// Drops cache entries not refreshed for 30 days.
 /// shortcut: §5 drops only entries no artifact refers to; age alone is close enough while
 /// final (merged) entries are the only ones that stop refreshing.
-pub fn save_cache(home: &std::path::Path, cache: &mut Cache, now: u64) {
+pub(crate) fn prune_cache(cache: &mut Cache, now: u64) {
     cache.retain(|_, e| now.saturating_sub(e.fetched_at) < 30 * 86_400);
+}
+
+/// Serializes and atomically writes `cache` to disk (intended to run outside the poller mutex).
+pub(crate) fn write_cache(home: &std::path::Path, cache: &Cache) {
     if let Ok(data) = serde_json::to_vec(cache) {
         if let Err(e) = crate::paths::atomic_write(&cache_path(home), &data) {
             eprintln!("[github] cache not saved: {e}");
         }
     }
+}
+
+/// Writes the cache, dropping entries not refreshed for 30 days.
+pub fn save_cache(home: &std::path::Path, cache: &mut Cache, now: u64) {
+    prune_cache(cache, now);
+    write_cache(home, cache);
 }
 
 #[cfg(test)]

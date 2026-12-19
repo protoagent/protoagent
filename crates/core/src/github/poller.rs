@@ -1,10 +1,10 @@
 //! The node's poller: the daemon polls GitHub with its own token (fleet.md, P7).
 
 use super::auth::{connect, fetch, Client, Problem};
-use super::query::{load_cache, plan, save_cache, Cache, Rate, RATE_FLOOR};
+use super::query::{load_cache, plan, prune_cache, write_cache, Cache, Rate, RATE_FLOOR};
 use super::target::{repo_of, Target};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Whose token the node uses. Never the token itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,9 +116,9 @@ pub fn poll(
     let now = crate::time::unix_now();
     let heads: Vec<_> = heads.iter().filter(|h| !h.branch.is_empty()).collect();
     // `git remote` runs outside the lock: other polls and the PR actions do not wait on it
-    let due: BTreeSet<&str> = {
+    let (need_load, due): (bool, BTreeSet<&str>) = {
         let g = p.lock().unwrap();
-        heads
+        let due = heads
             .iter()
             .map(|h| h.cwd.as_str())
             .filter(|c| {
@@ -126,19 +126,27 @@ pub fn poll(
                     .get(*c)
                     .is_none_or(|(_, at)| now >= at + REMOTE_TTL)
             })
-            .collect()
+            .collect();
+        (!g.loaded, due)
     };
     let found: Vec<_> = due
         .into_iter()
         .map(|c| (c.to_string(), (repo_of(std::path::Path::new(c)), now)))
         .collect();
+    // Load the disk cache outside the poller mutex so other callers do not block on I/O.
+    let disk_cache = need_load.then(|| load_cache(home));
     let mut g = p.lock().unwrap();
     if g.remotes.len() + found.len() > REMOTES_MAX {
-        g.remotes.retain(|c, _| heads.iter().any(|h| &h.cwd == c));
+        let keep_cwds: HashSet<&str> = heads.iter().map(|h| h.cwd.as_str()).collect();
+        g.remotes.retain(|c, _| keep_cwds.contains(c.as_str()));
     }
     g.remotes.extend(found);
     if !g.loaded {
-        g.cache = load_cache(home);
+        if let Some(disk) = disk_cache {
+            for (k, v) in disk {
+                g.cache.entry(k).or_insert(v);
+            }
+        }
         g.loaded = true;
     }
     let mut targets: Vec<Target> = Vec::new();
@@ -154,6 +162,7 @@ pub fn poll(
     }
     targets.extend(urls.iter().filter_map(|u| Target::from_url(u)));
     let keys: Vec<String> = targets.iter().map(Target::key).collect();
+    let mut cache_to_save: Option<Cache> = None;
     if !g.busy && now >= g.retry_at {
         if g.client.is_none() {
             let busy = BusyGuard::new(p, &mut g);
@@ -183,10 +192,14 @@ pub fn poll(
             let paused = g.rate.as_ref().is_some_and(|r| {
                 r.remaining < RATE_FLOOR && r.reset_at.get(..19) > now_utc.get(..19)
             });
-            let due = plan(&g.cache, &keys, now, focused, paused);
+            let due: HashSet<String> = plan(&g.cache, &keys, now, focused, paused)
+                .into_iter()
+                .collect();
+            let mut seen_targets = HashSet::with_capacity(due.len());
             let mut due_targets: Vec<Target> = Vec::new();
             for t in &targets {
-                if due.contains(&t.key()) && !due_targets.contains(t) {
+                let key = t.key();
+                if due.contains(&key) && seen_targets.insert(key) {
                     due_targets.push(t.clone());
                 }
             }
@@ -199,7 +212,8 @@ pub fn poll(
                     Ok(f) => {
                         if !f.entries.is_empty() {
                             g.cache.extend(f.entries);
-                            save_cache(home, &mut g.cache, now);
+                            prune_cache(&mut g.cache, now);
+                            cache_to_save = Some(g.cache.clone());
                         }
                         g.rate = f.rate.or(g.rate.take());
                         g.problem = None;
@@ -217,7 +231,7 @@ pub fn poll(
             }
         }
     }
-    View {
+    let view = View {
         viewer: g.client.as_ref().map(Client::viewer),
         problem: g.problem.clone(),
         rate: g.rate.clone(),
@@ -229,7 +243,12 @@ pub fn poll(
             .iter()
             .filter_map(|h| Some((h.cwd.clone(), g.remotes.get(&h.cwd)?.0.clone())))
             .collect(),
+    };
+    drop(g);
+    if let Some(snap) = cache_to_save {
+        write_cache(home, &snap);
     }
+    view
 }
 
 /// The node's validated client for an explicit action, connecting if needed.

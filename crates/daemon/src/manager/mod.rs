@@ -40,15 +40,48 @@ const CATALOG_FAIL_COOLDOWN: Duration = Duration::from_secs(60);
 /// How long `Manager::control` waits for the CLI's reply.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
+type ProjectAssignLock = Arc<Mutex<std::collections::HashSet<String>>>;
+
+/// Per-project lock map guarding assignment files and in-flight worktree name reservations,
+/// so operations on unrelated repositories never serialize on each other.
+#[derive(Clone, Default)]
+pub(crate) struct AssignLocks {
+    projects: Arc<Mutex<HashMap<PathBuf, ProjectAssignLock>>>,
+}
+
+impl AssignLocks {
+    pub(crate) fn for_project(&self, workdir: &Path) -> ProjectAssignLock {
+        let mut projects = self.projects.lock().unwrap();
+        Arc::clone(projects.entry(workdir.to_path_buf()).or_default())
+    }
+}
+
+/// Checks whether a conversation id is already open outside this daemon (runs a full process scan,
+/// so call outside `spawn_lock`).
+fn check_external_session(session_id: &str) -> anyhow::Result<()> {
+    if session_id.is_empty() {
+        return Ok(());
+    }
+    if let Some(host) = protoagent_core::detect::live_sessions()
+        .get(session_id)
+        .filter(|h| h.as_str() != "protoagent")
+    {
+        anyhow::bail!("agent session {session_id} is already open in {host}");
+    }
+    Ok(())
+}
+
 pub struct Manager {
     pub reg: Registry,
     pub daemon_pid: i32,
     pub shutdown: Arc<std::sync::atomic::AtomicBool>,
     /// check-then-spawn in create/ensure is atomic: two opens (UI+CLI) ≠ two agents.
     spawn_lock: crate::lock_order::Ranked<(), { crate::lock_order::SPAWN }>,
-    /// read-modify-write of assignment files, one at a time (`assignments.rs`, discovery); holds
-    /// the `(workdir, name)` of assignments whose worktree is being added outside the lock
-    pub(crate) assign_lock: Arc<Mutex<std::collections::HashSet<(PathBuf, String)>>>,
+    /// per-project read-modify-write lock of assignment files (`assignments.rs`, `moves.rs`,
+    /// discovery, `follow_session_id`); holds names whose worktree is being added outside the lock
+    pub(crate) assign_lock: AssignLocks,
+    /// incrementally tracked byte totals for in-flight move packages (`moves.rs`)
+    pub(crate) move_sizes: Mutex<crate::moves::MoveSizes>,
     /// GitHub poller: this node's token, cache and intervals (`Request::Github`)
     pub github: Mutex<protoagent_core::github::Poller>,
     pub linear: Mutex<protoagent_core::linear::Poller>,
@@ -82,7 +115,8 @@ impl Manager {
             reg,
             daemon_pid,
             spawn_lock: crate::lock_order::Ranked::new(()),
-            assign_lock: Arc::default(),
+            assign_lock: AssignLocks::default(),
+            move_sizes: Mutex::default(),
             github: Mutex::default(),
             linear: Mutex::default(),
             engine: Default::default(),
@@ -235,7 +269,7 @@ impl Manager {
             session.screen_pending.store(!headless, Ordering::Relaxed);
             sessions.push(Arc::new(session));
         }
-        let mut reg = self.reg.sessions.lock().unwrap();
+        let mut reg = self.reg.sessions.write().unwrap();
         for session in sessions {
             reg.insert(session.name.clone(), session);
         }
@@ -249,6 +283,7 @@ impl Manager {
         if std::env::var("PROTOAGENT_RESUME_ON_START").as_deref() == Ok("manual") {
             return;
         }
+        let mut resumed = false;
         for name in names {
             let Ok(s) = self.reg.get(name) else { continue };
             let info = s.snapshot();
@@ -266,10 +301,24 @@ impl Manager {
                 .filter(|x| !x.is_empty())
                 .unwrap_or(a.agent_session_id);
             let profile = info.profile.clone().unwrap_or(a.agent);
-            match self.ensure(name, &profile, &info.workdir, Some(sid), BTreeMap::new()) {
-                Ok(_) => dinfo!("daemon", "resumed {name} ({profile})"),
+            match self.ensure_inner(
+                name,
+                &profile,
+                &info.workdir,
+                Some(sid),
+                BTreeMap::new(),
+                false,
+            ) {
+                Ok(_) => {
+                    resumed = true;
+                    dinfo!("daemon", "resumed {name} ({profile})");
+                }
                 Err(e) => dwarn!("daemon", "resume {name}: {e:#}"),
             }
+        }
+        // Batch the synchronous snapshot once after resuming all sessions (avoids O(N²) fsyncs).
+        if resumed && !self.reg.shutdown.load(Ordering::SeqCst) {
+            self.reg.persist_now();
         }
     }
 
@@ -278,7 +327,7 @@ impl Manager {
     }
 
     pub fn list(&self) -> Vec<SessionInfo> {
-        let reg = self.reg.sessions.lock().unwrap();
+        let reg = self.reg.sessions.read().unwrap();
         let mut v: Vec<SessionInfo> = reg.values().map(|s| s.snapshot()).collect();
         v.sort_by(|a, b| a.name.cmp(&b.name));
         v
@@ -311,8 +360,18 @@ impl Manager {
         session_id: Option<String>,
         env: BTreeMap<String, String>,
     ) -> anyhow::Result<SessionInfo> {
-        let _guard = self.spawn_lock.lock().unwrap();
-        self.create_locked(name, profile_name, workdir, session_id, env)
+        // Full OS process scan runs outside `spawn_lock`.
+        if let Some(sid) = session_id.as_deref() {
+            check_external_session(sid)?;
+        }
+        let info = {
+            let _guard = self.spawn_lock.lock().unwrap();
+            self.create_locked(name, profile_name, workdir, session_id, env)?
+        };
+        if !self.reg.shutdown.load(Ordering::SeqCst) {
+            self.reg.persist_now();
+        }
+        Ok(info)
     }
 
     fn create_locked(
@@ -342,21 +401,61 @@ impl Manager {
         session_id: Option<String>,
         env: BTreeMap<String, String>,
     ) -> anyhow::Result<SessionInfo> {
-        let _guard = self.spawn_lock.lock().unwrap();
-        match self.reg.get(name) {
+        self.ensure_inner(name, profile_name, workdir, session_id, env, true)
+    }
+
+    fn ensure_inner(
+        &self,
+        name: &str,
+        profile_name: &str,
+        workdir: &str,
+        session_id: Option<String>,
+        env: BTreeMap<String, String>,
+        persist: bool,
+    ) -> anyhow::Result<SessionInfo> {
+        // Fast path without taking `spawn_lock` or scanning processes; re-checked under lock.
+        let existing_sid = match self.reg.get(name) {
             Ok(s) => {
                 if s.status() == Status::Running {
                     return Ok(s.snapshot());
                 }
-                let profile = self.resolve_profile(workdir, profile_name)?;
-                let sid = match session_id {
-                    Some(x) if !x.is_empty() => x,
+                match session_id.as_deref() {
+                    Some(x) if !x.is_empty() => x.to_string(),
                     _ => s.snapshot().agent_session_id,
-                };
-                self.spawn_session(name, &profile, workdir, &sid, env, None)
+                }
             }
-            Err(_) => self.create_locked(name, profile_name, workdir, session_id, env),
+            Err(_) => session_id.clone().unwrap_or_default(),
+        };
+        check_external_session(&existing_sid)?;
+        let (info, spawned) = {
+            let _guard = self.spawn_lock.lock().unwrap();
+            match self.reg.get(name) {
+                Ok(s) => {
+                    if s.status() == Status::Running {
+                        (s.snapshot(), false)
+                    } else {
+                        let profile = self.resolve_profile(workdir, profile_name)?;
+                        let sid = match session_id {
+                            Some(x) if !x.is_empty() => x,
+                            _ => s.snapshot().agent_session_id,
+                        };
+                        (
+                            self.spawn_session(name, &profile, workdir, &sid, env, None)?,
+                            true,
+                        )
+                    }
+                }
+                Err(_) => (
+                    self.create_locked(name, profile_name, workdir, session_id, env)?,
+                    true,
+                ),
+            }
+        };
+        // Synchronous persist runs outside `spawn_lock` so concurrent spawns don't wait on fsync.
+        if spawned && persist && !self.reg.shutdown.load(Ordering::SeqCst) {
+            self.reg.persist_now();
         }
+        Ok(info)
     }
 
     /// Forks conversation `from` into a new session `name` (if it already exists, plain ensure:
@@ -372,9 +471,15 @@ impl Manager {
         if self.reg.get(name).is_ok() {
             return self.ensure(name, profile_name, workdir, None, env);
         }
-        let _guard = self.spawn_lock.lock().unwrap();
-        let profile = self.resolve_profile(workdir, profile_name)?;
-        self.spawn_session(name, &profile, workdir, "", env, Some(from))
+        let info = {
+            let _guard = self.spawn_lock.lock().unwrap();
+            let profile = self.resolve_profile(workdir, profile_name)?;
+            self.spawn_session(name, &profile, workdir, "", env, Some(from))?
+        };
+        if !self.reg.shutdown.load(Ordering::SeqCst) {
+            self.reg.persist_now();
+        }
+        Ok(info)
     }
 
     /// The session and its live process, or an error if it is not running.
@@ -477,7 +582,12 @@ impl Manager {
         for p in protoagent_core::paths::session_logs(&self.reg.logs_dir, name) {
             let _ = std::fs::remove_file(p);
         }
-        self.reg.sessions.lock().unwrap().remove(name);
+        let removed = self.reg.sessions.write().unwrap().remove(name);
+        if let Some(s) = removed {
+            if let Some(pid) = s.child.lock().unwrap().as_ref().map(|c| c.pid) {
+                self.reg.unregister_pid(pid, &s);
+            }
+        }
         self.persist();
         Ok(())
     }
@@ -637,10 +747,11 @@ impl Manager {
 
     /// `protoagent hook`: an agent hook's JSON as the agent sent it (Claude Code or Codex CLI).
     pub fn hook(&self, name: &str, raw: &str) -> anyhow::Result<()> {
-        if let Some(sid) = crate::hooks::session_id(raw) {
+        let (sid, ev) = crate::hooks::parse_hook(raw);
+        if let Some(sid) = sid {
             self.follow_session_id(name, &sid)?;
         }
-        self.turn_event(name, crate::hooks::parse(raw))
+        self.turn_event(name, ev)
     }
 
     /// The agent now writes to conversation `sid` (after `/clear`, a new transcript): the
@@ -657,13 +768,20 @@ impl Manager {
         self.reg.persist();
         let workdir = s.workdir.to_string_lossy().to_string();
         let store = protoagent_core::store::Store::open_in(&self.reg.home, &workdir)?;
-        let _guard = self.assign_lock.lock().unwrap();
-        if let Ok(mut a) = store.get(&s.name) {
-            if a.agent_session_id != sid {
-                a.agent_session_id = sid.to_string();
-                store.save(&a)?;
-                self.reg.projects_changed();
+        let proj_lock = self.assign_lock.for_project(&store.workdir);
+        let mut changed = false;
+        {
+            let _guard = proj_lock.lock().unwrap();
+            if let Ok(mut a) = store.get(&s.name) {
+                if a.agent_session_id != sid {
+                    a.agent_session_id = sid.to_string();
+                    store.save(&a)?;
+                    changed = true;
+                }
             }
+        }
+        if changed {
+            self.reg.projects_changed();
         }
         Ok(())
     }
@@ -796,7 +914,7 @@ mod tests {
         let s = Session::new(&a.id, "probe", "true", info, None, &home);
         m.reg
             .sessions
-            .lock()
+            .write()
             .unwrap()
             .insert(a.id.clone(), Arc::new(s));
         let sid = || {
@@ -841,9 +959,10 @@ mod tests {
         // what assignment_create holds while `git worktree add` runs for "twin"
         let store = protoagent_core::store::Store::open_in(&home, wd).unwrap();
         m.assign_lock
+            .for_project(&store.workdir)
             .lock()
             .unwrap()
-            .insert((store.workdir.clone(), "twin".into()));
+            .insert("twin".into());
         let patch = |n: &str| protoagent_protocol::AssignmentPatch {
             name: Some(n.into()),
             ..Default::default()
@@ -985,7 +1104,7 @@ mod tests {
         });
         m.reg
             .sessions
-            .lock()
+            .write()
             .unwrap()
             .insert("agy-hl".into(), Arc::clone(&s));
 

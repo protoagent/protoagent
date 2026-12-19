@@ -7,9 +7,13 @@ use protoagent_core::summary::{self, Job, Stamp};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Jobs waiting: more than this and new ones wait for a later snapshot.
 const QUEUE: usize = 64;
+const FAILED_PRUNE_AT: usize = 256;
+const FAILED_MAX: usize = 1024;
+const FAILED_TTL: Duration = Duration::from_secs(3600);
 
 #[derive(Default)]
 pub struct Summarizer {
@@ -22,8 +26,29 @@ pub struct Summarizer {
 struct State {
     /// queued or running
     busy: HashSet<Job>,
-    /// the transcript stamp each failed job was tried at
-    failed: HashMap<Job, Stamp>,
+    /// the transcript stamp each failed job was tried at, plus when it failed
+    failed: HashMap<Job, (Stamp, Instant)>,
+}
+
+fn prune_failed(failed: &mut HashMap<Job, (Stamp, Instant)>, now: Instant) {
+    if failed.len() <= FAILED_PRUNE_AT {
+        return;
+    }
+    failed.retain(|job, (_, at)| {
+        now.saturating_duration_since(*at) <= FAILED_TTL && job.transcript.exists()
+    });
+    if failed.len() <= FAILED_MAX {
+        return;
+    }
+    let excess = failed.len() - FAILED_MAX;
+    let mut oldest: Vec<(Instant, Job)> = failed
+        .iter()
+        .map(|(job, (_, at))| (*at, job.clone()))
+        .collect();
+    oldest.sort_by_key(|(at, _)| *at);
+    for (_, job) in oldest.into_iter().take(excess) {
+        failed.remove(&job);
+    }
 }
 
 impl Summarizer {
@@ -42,7 +67,8 @@ impl Summarizer {
             let stamp = summary::stamp_of(&job.transcript).map(|(s, _)| s);
             {
                 let mut st = self.state.lock().unwrap();
-                let failed_here = stamp.is_some() && st.failed.get(&job) == stamp.as_ref();
+                let failed_here =
+                    stamp.is_some() && st.failed.get(&job).map(|(s, _)| s) == stamp.as_ref();
                 if failed_here || !st.busy.insert(job.clone()) {
                     continue;
                 }
@@ -69,7 +95,9 @@ fn run(rx: Receiver<Job>, state: Arc<Mutex<State>>) {
         match (failed, stamp) {
             (Some(e), Some(s)) => {
                 dwarn!("daemon", "summary of {}: {e:#}", job.id);
-                st.failed.insert(job.clone(), s);
+                let now = Instant::now();
+                st.failed.insert(job.clone(), (s, now));
+                prune_failed(&mut st.failed, now);
             }
             (Some(e), None) => dwarn!("daemon", "summary of {}: {e:#}", job.id),
             (None, _) => {
@@ -125,5 +153,50 @@ mod tests {
         );
         wait(&s);
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn prune_failed_drops_missing_transcripts_and_stale_entries() {
+        let dir = std::env::temp_dir().join(format!("pa-sum-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let live = dir.join("live.jsonl");
+        std::fs::write(&live, "{}\n").expect("write");
+        let now = Instant::now();
+        let old = now - FAILED_TTL - Duration::from_secs(10);
+        let stamp = Stamp {
+            mtime_ns: 0,
+            size: 1,
+        };
+        let mut failed = HashMap::new();
+        for i in 0..=FAILED_PRUNE_AT {
+            let job = Job {
+                workdir: dir.clone(),
+                id: format!("missing-{i}"),
+                transcript: dir.join(format!("missing-{i}.jsonl")),
+                kind: protoagent_core::agent::AgentKind::Claude,
+            };
+            failed.insert(job, (stamp, now));
+        }
+        let stale_job = Job {
+            workdir: dir.clone(),
+            id: "stale".into(),
+            transcript: live.clone(),
+            kind: protoagent_core::agent::AgentKind::Claude,
+        };
+        let keep_job = Job {
+            workdir: dir.clone(),
+            id: "keep".into(),
+            transcript: live.clone(),
+            kind: protoagent_core::agent::AgentKind::Claude,
+        };
+        failed.insert(stale_job.clone(), (stamp, old));
+        failed.insert(keep_job.clone(), (stamp, now));
+
+        prune_failed(&mut failed, now);
+        assert_eq!(failed.len(), 1);
+        assert!(failed.contains_key(&keep_job));
+        assert!(!failed.contains_key(&stale_job));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

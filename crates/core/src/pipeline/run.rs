@@ -245,25 +245,35 @@ pub struct HistoryItem {
 /// `<workdir>/.protoagent/runs/*/run.json`, newest first; a damaged file is skipped and logged.
 /// Parsed runs are cached by `(mtime, len)`: every snapshot lists them, few of them change.
 pub fn list(workdir: &std::path::Path) -> Vec<Run> {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
-    type Cache = HashMap<PathBuf, ((std::time::SystemTime, u64), Run)>;
+    use std::time::{Duration, Instant, SystemTime};
+    type Cache = HashMap<PathBuf, ((SystemTime, u64), Instant, Run)>;
+    const IDLE_TTL: Duration = Duration::from_secs(600);
     static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
     let dir = workdir.join(".protoagent/runs");
+    let now = Instant::now();
     let Ok(rd) = std::fs::read_dir(&dir) else {
+        let mut cache = CACHE.lock().unwrap();
+        if let Some(map) = cache.as_mut() {
+            map.retain(|p, (_, last_seen, _)| {
+                !p.starts_with(&dir) && now.saturating_duration_since(*last_seen) <= IDLE_TTL
+            });
+        }
         return Vec::new();
     };
     let mut cache = CACHE.lock().unwrap();
     let cache = cache.get_or_insert_with(HashMap::new);
-    let mut seen = Vec::new();
+    let mut seen = HashSet::new();
     let mut v: Vec<Run> = rd
         .filter_map(|e| {
             let path = e.ok()?.path().join("run.json");
             let md = std::fs::metadata(&path).ok()?;
             let stamp = (md.modified().ok()?, md.len());
-            seen.push(path.clone());
-            if let Some((s, run)) = cache.get(&path) {
+            seen.insert(path.clone());
+            if let Some((s, last_seen, run)) = cache.get_mut(&path) {
                 if *s == stamp {
+                    *last_seen = now;
                     return Some(run.clone());
                 }
             }
@@ -271,12 +281,18 @@ pub fn list(workdir: &std::path::Path) -> Vec<Run> {
             let run: Run = serde_json::from_str(&text)
                 .map_err(|e| eprintln!("[pipeline] {} skipped: {e}", path.display()))
                 .ok()?;
-            cache.insert(path, (stamp, run.clone()));
+            cache.insert(path, (stamp, now, run.clone()));
             Some(run)
         })
         .collect();
-    // removed runs leave the cache; other projects' entries stay
-    cache.retain(|p, _| !p.starts_with(&dir) || seen.contains(p));
+    // Removed runs leave immediately; idle entries from deleted/inactive projects expire after IDLE_TTL.
+    cache.retain(|p, (_, last_seen, _)| {
+        if p.starts_with(&dir) {
+            seen.contains(p)
+        } else {
+            now.saturating_duration_since(*last_seen) <= IDLE_TTL
+        }
+    });
     v.sort_by_key(|r| std::cmp::Reverse(crate::time::secs(&r.created_at)));
     v
 }

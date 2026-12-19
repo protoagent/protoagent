@@ -10,7 +10,10 @@
 //! back once the lock is reacquired.
 
 use std::ops::{Deref, DerefMut};
-use std::sync::{Condvar, LockResult, Mutex, MutexGuard, PoisonError, WaitTimeoutResult};
+use std::sync::{
+    Condvar, LockResult, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    WaitTimeoutResult,
+};
 use std::time::Duration;
 
 /// `Manager::spawn_lock`
@@ -208,6 +211,76 @@ impl<'a, T, const R: u8> RankedGuard<'a, T, R> {
     }
 }
 
+/// A `RwLock` with a place in the daemon lock order (`read` and `write` both enforce rank `R`).
+#[derive(Default)]
+pub struct RankedRwLock<T, const R: u8>(RwLock<T>);
+
+impl<T, const R: u8> RankedRwLock<T, R> {
+    pub const fn new(v: T) -> Self {
+        RankedRwLock(RwLock::new(v))
+    }
+
+    pub fn read(&self) -> LockResult<RankedReadGuard<'_, T, R>> {
+        #[cfg(debug_assertions)]
+        check(R);
+        let r = self.0.read();
+        #[cfg(debug_assertions)]
+        push(R);
+        match r {
+            Ok(g) => Ok(RankedReadGuard { g, _rank: Held }),
+            Err(e) => Err(PoisonError::new(RankedReadGuard {
+                g: e.into_inner(),
+                _rank: Held,
+            })),
+        }
+    }
+
+    pub fn write(&self) -> LockResult<RankedWriteGuard<'_, T, R>> {
+        #[cfg(debug_assertions)]
+        check(R);
+        let r = self.0.write();
+        #[cfg(debug_assertions)]
+        push(R);
+        match r {
+            Ok(g) => Ok(RankedWriteGuard { g, _rank: Held }),
+            Err(e) => Err(PoisonError::new(RankedWriteGuard {
+                g: e.into_inner(),
+                _rank: Held,
+            })),
+        }
+    }
+}
+
+pub struct RankedReadGuard<'a, T, const R: u8> {
+    g: RwLockReadGuard<'a, T>,
+    _rank: Held<R>,
+}
+
+impl<T, const R: u8> Deref for RankedReadGuard<'_, T, R> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.g
+    }
+}
+
+pub struct RankedWriteGuard<'a, T, const R: u8> {
+    g: RwLockWriteGuard<'a, T>,
+    _rank: Held<R>,
+}
+
+impl<T, const R: u8> Deref for RankedWriteGuard<'_, T, R> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.g
+    }
+}
+
+impl<T, const R: u8> DerefMut for RankedWriteGuard<'_, T, R> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.g
+    }
+}
+
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
@@ -331,5 +404,31 @@ mod tests {
         let b = Ranked::<u8, INFO>::new(0);
         let _a = a.lock().unwrap();
         let _b = b.lock().unwrap();
+    }
+
+    #[test]
+    fn rwlock_in_order_read_and_write_release_rank() {
+        let sessions = RankedRwLock::<u8, SESSIONS>::new(1);
+        let info = Ranked::<u8, INFO>::new(2);
+        {
+            let r = sessions.read().unwrap();
+            assert_eq!(*r, 1);
+            let _i = info.lock().unwrap();
+        }
+        {
+            let mut w = sessions.write().unwrap();
+            *w = 3;
+            let _i = info.lock().unwrap();
+        }
+        assert_eq!(*sessions.read().unwrap(), 3);
+        HELD.with(|h| assert!(h.borrow().is_empty()));
+    }
+
+    #[test]
+    #[should_panic(expected = "taking Registry::sessions while holding Registry::sessions")]
+    fn rwlock_read_then_write_same_rank_panics() {
+        let sessions = RankedRwLock::<u8, SESSIONS>::new(1);
+        let _r = sessions.read().unwrap();
+        let _w = sessions.write().unwrap();
     }
 }

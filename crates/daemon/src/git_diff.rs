@@ -22,18 +22,6 @@ fn is_safe_rel_path(path: &str) -> bool {
         && !path.split('/').any(|seg| seg == "..")
 }
 
-fn git_ok(workdir: &Path, args: &[&str]) -> bool {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(workdir)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    protoagent_sys::spawn_own(&mut cmd, |mut c| c.wait()).is_ok_and(|s| s.success())
-}
-
 /// Attempts to compute `git diff --no-color -U<context> [-w] <base_oid>..<head_oid> -- <path>`
 /// inside `workdir`. Returns `None` if `workdir` is missing, either commit is absent locally, or
 /// the path/OID fails validation so the caller can fall back to GitHub REST `/files`.
@@ -56,14 +44,7 @@ pub fn local_pr_file_diff(
     if !dir.is_dir() {
         return None;
     }
-    let base_commit = format!("{base_oid}^{{commit}}");
-    let head_commit = format!("{head_oid}^{{commit}}");
-    if !git_ok(dir, &["cat-file", "-e", &base_commit])
-        || !git_ok(dir, &["cat-file", "-e", &head_commit])
-    {
-        return None;
-    }
-    let range = format!("{base_oid}..{head_oid}");
+    let range = format!("{base_oid}^{{commit}}..{head_oid}^{{commit}}");
     let ctx_arg = format!("-U{}", context.min(100_000));
     let mut cmd = Command::new("git");
     cmd.arg("-C")
@@ -193,6 +174,19 @@ mod tests {
         let ws = local_pr_file_diff(dir.to_str().unwrap(), &base, &head, "a.txt", true, 3)
             .expect("ignore_ws succeeds");
         assert!(ws.unified.is_empty(), "whitespace-only change ignored");
+
+        assert!(
+            local_pr_file_diff(
+                dir.to_str().unwrap(),
+                "0000000000000000000000000000000000000000",
+                &head,
+                "a.txt",
+                false,
+                3
+            )
+            .is_none(),
+            "missing commit must return None"
+        );
 
         let img = local_pr_image_diff(dir.to_str().unwrap(), &base, &head, "a.txt")
             .expect("reads both blobs");

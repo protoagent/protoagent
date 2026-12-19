@@ -1,6 +1,8 @@
 //! Single-threaded pipeline state machine driver (`Engine`).
 
-use super::workers::{CleanupJob, CleanupPool, CreateStepJob, DeleteJob, Done, StepJob, StepPool};
+use super::workers::{
+    CleanupJob, CleanupPool, CreateStepJob, DeleteJob, Done, StepJob, StepPool, WriteFeedbackJob,
+};
 use super::{read_run, Msg};
 use crate::manager::Manager;
 use crate::registry::Status;
@@ -20,6 +22,7 @@ enum FlightKind {
     CreateWorktree,
     CreateStep(usize),
     OpenStep(usize, String),
+    WriteFeedback(usize, u32),
 }
 
 impl FlightKind {
@@ -29,6 +32,9 @@ impl FlightKind {
             Action::CreateStep { step, .. } => Some(Self::CreateStep(*step)),
             Action::OpenStep { step, assignment } => {
                 Some(Self::OpenStep(*step, assignment.clone()))
+            }
+            Action::WriteFeedback { step, attempt, .. } => {
+                Some(Self::WriteFeedback(*step, *attempt))
             }
             _ => None,
         }
@@ -57,6 +63,8 @@ pub(super) struct Engine {
     in_flight: HashMap<PathBuf, Flight>,
     /// run.json paths currently being deleted on a cleanup worker
     deleting: HashSet<PathBuf>,
+    /// bounded overflow of `Stop` jobs when the cleanup pool queue is temporarily full
+    pending_stops: VecDeque<String>,
     next_gen: u64,
     runs_json: PathBuf,
     /// internal completion channel (unbounded: bounded by `active` + `deleting` workers)
@@ -76,6 +84,7 @@ impl Engine {
             active: HashMap::new(),
             in_flight: HashMap::new(),
             deleting: HashSet::new(),
+            pending_stops: VecDeque::new(),
             next_gen: 1,
             runs_json,
             done_rx,
@@ -167,6 +176,7 @@ impl Engine {
 
     /// `Now` and the state of each current step's session, for every active run.
     fn tick(&mut self) {
+        self.drain_pending_stops();
         let now = now_rfc3339();
         let paths: Vec<PathBuf> = self.active.keys().cloned().collect();
         for path in paths {
@@ -288,20 +298,6 @@ impl Engine {
                 }
                 Action::Stop { assignment } => self.dispatch_stop(assignment),
                 Action::Input { assignment, text } => self.exec_input(path, assignment, text),
-                Action::WriteFeedback { .. } if !self.in_flight.contains_key(path) => {
-                    if let Err(e) = self.exec_write_feedback(path, act) {
-                        dwarn!("engine", "{}: {e:#}", path.display());
-                        let reason = format!("{e:#}");
-                        self.feed(
-                            path,
-                            Event::Blocked {
-                                assignment: String::new(),
-                                reason,
-                            },
-                        );
-                        return;
-                    }
-                }
                 act => {
                     if self.in_flight.contains_key(path) {
                         let mut stops = Vec::new();
@@ -365,17 +361,35 @@ impl Engine {
     }
 
     fn dispatch_stop(&mut self, assignment: String) {
-        if let Err(e) = self.cleanup.send(CleanupJob::Stop {
+        match self.cleanup.send(CleanupJob::Stop {
             assignment: assignment.clone(),
         }) {
-            // never drop a Stop silently if the cleanup queue is saturated
-            dwarn!("engine", "cleanup queue full for stop {assignment}: {e}");
-            let m = Arc::clone(&self.m);
-            let _ = std::thread::Builder::new()
-                .name(format!("engine-stop-{assignment}"))
-                .spawn(move || {
-                    let _ = m.stop(&assignment);
-                });
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                // Keep stops bounded and retried on the engine thread instead of spawning
+                // unbounded detached OS threads during bursts.
+                if !self.pending_stops.iter().any(|a| a == &assignment) {
+                    self.pending_stops.push_back(assignment);
+                }
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                dwarn!("engine", "cleanup pool disconnected for stop {assignment}");
+            }
+        }
+    }
+
+    fn drain_pending_stops(&mut self) {
+        while let Some(assignment) = self.pending_stops.pop_front() {
+            match self.cleanup.send(CleanupJob::Stop {
+                assignment: assignment.clone(),
+            }) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    self.pending_stops.push_front(assignment);
+                    break;
+                }
+                Err(TrySendError::Disconnected(_)) => break,
+            }
         }
     }
 
@@ -402,42 +416,6 @@ impl Engine {
                 r.steps[i].pending_input = Some(text);
             });
         }
-    }
-
-    fn exec_write_feedback(&self, path: &Path, act: Action) -> anyhow::Result<()> {
-        let Action::WriteFeedback {
-            step,
-            attempt,
-            from,
-            reason,
-        } = act
-        else {
-            return Ok(());
-        };
-        let Some(run) = self.active.get(path) else {
-            return Ok(());
-        };
-        let tail = run
-            .pipeline
-            .steps
-            .iter()
-            .position(|s| s.id == from)
-            .and_then(|i| step_assignment(&run.steps[i]))
-            .and_then(|a| self.m.reg.get(&a).ok())
-            .map(|s| {
-                let raw = s.log.lock().unwrap().tail(256 * 1024);
-                let text = protoagent_core::extract::strip_ansi(&raw);
-                let lines: Vec<&str> = text.lines().collect();
-                lines[lines.len().saturating_sub(200)..].join("\n")
-            })
-            .unwrap_or_default();
-        let file = Path::new(&pipeline::run_dir(run)).join(format!(
-            "feedback-{}-{attempt}.md",
-            run.pipeline.steps[step].id
-        ));
-        let body =
-            format!("# Step `{from}` failed\n\n{reason}\n\nLast output:\n\n```\n{tail}\n```\n");
-        protoagent_core::paths::atomic_write(&file, body.as_bytes())
     }
 
     /// Starts one blocking step action on the step worker pool.
@@ -500,6 +478,35 @@ impl Engine {
                     assignment,
                 )
             }
+            Action::WriteFeedback {
+                step,
+                attempt,
+                from,
+                reason,
+            } => {
+                let from_assignment = run
+                    .pipeline
+                    .steps
+                    .iter()
+                    .position(|s| s.id == from)
+                    .and_then(|i| step_assignment(&run.steps[i]));
+                let file = Path::new(&pipeline::run_dir(run)).join(format!(
+                    "feedback-{}-{attempt}.md",
+                    run.pipeline.steps[step].id
+                ));
+                (
+                    FlightKind::WriteFeedback(step, attempt),
+                    StepJob::WriteFeedback(Box::new(WriteFeedbackJob {
+                        path: path.to_path_buf(),
+                        gen,
+                        from_assignment,
+                        file,
+                        from,
+                        reason,
+                    })),
+                    String::new(),
+                )
+            }
             _ => return StartOutcome::Skipped,
         };
         if let Err(e) = self.steps.send(job) {
@@ -526,9 +533,32 @@ impl Engine {
     }
 
     fn on_done(&mut self, done: Done) {
+        self.drain_pending_stops();
         match done {
             Done::Deleted(path) => {
                 self.deleting.remove(&path);
+            }
+            Done::FeedbackWritten { path, gen, result } => {
+                let Some(mut flight) = self.take_flight(&path, gen) else {
+                    return;
+                };
+                if let Some(reply) = flight.delete_after.take() {
+                    self.dispatch_delete(path, reply, None, None);
+                    return;
+                }
+                match result {
+                    Ok(()) => self.continue_flight(&path, flight.queued),
+                    Err(e) => {
+                        dwarn!("engine", "{}: {e:#}", path.display());
+                        self.feed(
+                            &path,
+                            Event::Blocked {
+                                assignment: String::new(),
+                                reason: format!("{e:#}"),
+                            },
+                        );
+                    }
+                }
             }
             Done::Worktree { path, gen, result } => {
                 let Some(mut flight) = self.take_flight(&path, gen) else {
@@ -867,7 +897,7 @@ mod tests {
         assert!(s.on_turn(crate::turn::Event::TurnEnd(String::new())));
         m.reg
             .sessions
-            .lock()
+            .write()
             .unwrap()
             .insert("hl-step".into(), Arc::clone(&s));
 
@@ -898,5 +928,25 @@ mod tests {
         child.kill();
         let _ = nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(child.pid), None);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn write_feedback_has_flight_kind_and_pending_stops_deduplicate() {
+        assert_eq!(
+            FlightKind::of(&Action::WriteFeedback {
+                step: 2,
+                attempt: 3,
+                from: "prev".into(),
+                reason: "boom".into(),
+            }),
+            Some(FlightKind::WriteFeedback(2, 3))
+        );
+        let mut q: VecDeque<String> = VecDeque::new();
+        for a in ["s1", "s2", "s1", "s2", "s3"] {
+            if !q.iter().any(|x| x == a) {
+                q.push_back(a.into());
+            }
+        }
+        assert_eq!(q.into_iter().collect::<Vec<_>>(), vec!["s1", "s2", "s3"]);
     }
 }

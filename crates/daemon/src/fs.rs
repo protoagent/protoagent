@@ -139,12 +139,7 @@ pub(crate) fn list_files(
             entries.push(entry);
         }
     }
-    entries.sort_by(|a, b| {
-        (!a.is_dir_like())
-            .cmp(&(!b.is_dir_like()))
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    entries.sort_by_cached_key(|e| (!e.is_dir_like(), e.name.to_lowercase(), e.name.clone()));
     let total = entries.len().min(u32::MAX as usize) as u32;
     let cap = if limit == 0 {
         protoagent_protocol::LIST_FILES_LIMIT
@@ -606,30 +601,67 @@ fn glob_matches(spec: &str, rel_path: &str) -> bool {
         })
 }
 
+fn next_char(s: &str, idx: usize) -> Option<(char, usize)> {
+    let c = s[idx..].chars().next()?;
+    Some((c, idx + c.len_utf8()))
+}
+
+/// Iterative O(1)-space glob matcher with `*` (non-`/`) and `**` (any char) bookmarks.
 fn glob_match_single(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (pn, tn) = (p.len(), t.len());
-    let mut dp = vec![vec![false; tn + 1]; pn + 1];
-    dp[0][0] = true;
-    for i in 1..=pn {
-        if p[i - 1] == '*' {
-            dp[i][0] = dp[i - 1][0];
-        }
-    }
-    for i in 1..=pn {
-        let is_double = p[i - 1] == '*' && i >= 2 && p[i - 2] == '*';
-        for j in 1..=tn {
-            if p[i - 1] == '*' {
-                dp[i][j] = dp[i - 1][j] || (dp[i][j - 1] && (is_double || t[j - 1] != '/'));
-            } else if p[i - 1] == '?' {
-                dp[i][j] = t[j - 1] != '/' && dp[i - 1][j - 1];
-            } else {
-                dp[i][j] = p[i - 1] == t[j - 1] && dp[i - 1][j - 1];
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut single: Option<(usize, usize)> = None;
+    let mut double: Option<(usize, usize)> = None;
+    while ti < text.len() {
+        if let Some((pc, next_pi)) = next_char(pattern, pi) {
+            if pc == '*' {
+                let mut end = next_pi;
+                let mut stars = 1usize;
+                while let Some(('*', n)) = next_char(pattern, end) {
+                    end = n;
+                    stars += 1;
+                }
+                if stars >= 2 {
+                    double = Some((end, ti));
+                    single = None;
+                } else {
+                    single = Some((end, ti));
+                }
+                pi = end;
+                continue;
+            }
+            if let Some((tc, next_ti)) = next_char(text, ti) {
+                if pc == tc || (pc == '?' && tc != '/') {
+                    pi = next_pi;
+                    ti = next_ti;
+                    continue;
+                }
             }
         }
+        if let Some((sp, st)) = single {
+            if let Some((tc, next_st)) = next_char(text, st) {
+                if tc != '/' {
+                    single = Some((sp, next_st));
+                    pi = sp;
+                    ti = next_st;
+                    continue;
+                }
+            }
+        }
+        if let Some((dp, dt)) = double {
+            if let Some((_, next_dt)) = next_char(text, dt) {
+                double = Some((dp, next_dt));
+                single = None;
+                pi = dp;
+                ti = next_dt;
+                continue;
+            }
+        }
+        return false;
     }
-    dp[pn][tn]
+    while let Some(('*', next_pi)) = next_char(pattern, pi) {
+        pi = next_pi;
+    }
+    pi == pattern.len()
 }
 
 struct SearchOpts<'a> {
@@ -886,6 +918,7 @@ pub(crate) fn replace_in_files(
 
 /// Parses `git diff -U0` hunk headers into per-line [`protoagent_protocol::GitLineChange`] entries,
 /// capping `lines` at [`protoagent_protocol::GIT_DIFF_MAX_LINES`] while keeping full summary counts.
+#[cfg(test)]
 fn parse_git_hunks(
     diff_u0: &str,
 ) -> (Vec<protoagent_protocol::GitLineChange>, bool, u32, u32, u32) {
@@ -956,6 +989,161 @@ fn parse_git_hunks(
     (lines, lines_truncated, added, modified, deleted)
 }
 
+/// Parses per-line change markers directly from `git diff -U3` unified output, avoiding a
+/// second `git diff -U0` process spawn.
+fn parse_git_unified(
+    diff_u3: &str,
+) -> (Vec<protoagent_protocol::GitLineChange>, bool, u32, u32, u32) {
+    use protoagent_protocol::{GitLineChange, GitLineKind, GIT_DIFF_MAX_LINES};
+
+    fn parse_new_start(raw: &str) -> Option<u32> {
+        let rest = raw.strip_prefix("@@ -")?;
+        let (header, _) = rest.split_once(" @@")?;
+        let (_, new_spec) = header.split_once(" +")?;
+        let start_s = new_spec.split_once(',').map_or(new_spec, |(s, _)| s);
+        start_s.parse().ok()
+    }
+
+    let mut lines = Vec::new();
+    let mut lines_truncated = false;
+    let (mut added, mut modified, mut deleted) = (0u32, 0u32, 0u32);
+    let mut push_range = |start: u32, count: u32, kind: GitLineKind| {
+        let room = GIT_DIFF_MAX_LINES.saturating_sub(lines.len());
+        let take = (count as usize).min(room);
+        if take < count as usize {
+            lines_truncated = true;
+        }
+        for i in 0..take {
+            lines.push(GitLineChange {
+                line: start.saturating_add(i as u32),
+                kind,
+            });
+        }
+    };
+    let flush = |block_start: u32,
+                 del_count: &mut u32,
+                 add_count: &mut u32,
+                 push_range: &mut dyn FnMut(u32, u32, GitLineKind),
+                 added: &mut u32,
+                 modified: &mut u32,
+                 deleted: &mut u32| {
+        if *del_count == 0 && *add_count == 0 {
+            return;
+        }
+        if *del_count == 0 {
+            push_range(block_start, *add_count, GitLineKind::Added);
+            *added = added.saturating_add(*add_count);
+        } else if *add_count == 0 {
+            push_range(
+                block_start.saturating_sub(1).max(1),
+                1,
+                GitLineKind::Deleted,
+            );
+            *deleted = deleted.saturating_add(*del_count);
+        } else {
+            let mod_count = (*del_count).min(*add_count);
+            push_range(block_start, mod_count, GitLineKind::Modified);
+            *modified = modified.saturating_add(mod_count);
+            if *add_count > *del_count {
+                let extra = *add_count - *del_count;
+                push_range(
+                    block_start.saturating_add(mod_count),
+                    extra,
+                    GitLineKind::Added,
+                );
+                *added = added.saturating_add(extra);
+            } else if *del_count > *add_count {
+                *deleted = deleted.saturating_add(*del_count - *add_count);
+            }
+        }
+        *del_count = 0;
+        *add_count = 0;
+    };
+
+    let mut in_hunk = false;
+    let mut new_line = 0u32;
+    let mut block_start = 0u32;
+    let mut del_count = 0u32;
+    let mut add_count = 0u32;
+    for raw in diff_u3.lines() {
+        if let Some(start) = parse_new_start(raw) {
+            flush(
+                block_start,
+                &mut del_count,
+                &mut add_count,
+                &mut push_range,
+                &mut added,
+                &mut modified,
+                &mut deleted,
+            );
+            in_hunk = true;
+            new_line = start;
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        if raw.starts_with('\\') {
+            continue;
+        }
+        if raw.starts_with('-') {
+            if add_count > 0 {
+                flush(
+                    block_start,
+                    &mut del_count,
+                    &mut add_count,
+                    &mut push_range,
+                    &mut added,
+                    &mut modified,
+                    &mut deleted,
+                );
+            }
+            if del_count == 0 {
+                block_start = new_line;
+            }
+            del_count = del_count.saturating_add(1);
+        } else if raw.starts_with('+') {
+            if del_count == 0 && add_count == 0 {
+                block_start = new_line;
+            }
+            add_count = add_count.saturating_add(1);
+            new_line = new_line.saturating_add(1);
+        } else if raw.starts_with(' ') || raw.is_empty() {
+            flush(
+                block_start,
+                &mut del_count,
+                &mut add_count,
+                &mut push_range,
+                &mut added,
+                &mut modified,
+                &mut deleted,
+            );
+            new_line = new_line.saturating_add(1);
+        } else {
+            flush(
+                block_start,
+                &mut del_count,
+                &mut add_count,
+                &mut push_range,
+                &mut added,
+                &mut modified,
+                &mut deleted,
+            );
+            in_hunk = false;
+        }
+    }
+    flush(
+        block_start,
+        &mut del_count,
+        &mut add_count,
+        &mut push_range,
+        &mut added,
+        &mut modified,
+        &mut deleted,
+    );
+    (lines, lines_truncated, added, modified, deleted)
+}
+
 /// `GitFileDiff`: computes per-line working-tree diff markers against `HEAD` for absolute `path`.
 pub(crate) fn git_file_diff(path: &str) -> anyhow::Result<protoagent_protocol::GitFileDiffResult> {
     use std::path::Path;
@@ -972,24 +1160,18 @@ pub(crate) fn git_file_diff(path: &str) -> anyhow::Result<protoagent_protocol::G
         return Ok(protoagent_protocol::GitFileDiffResult::default());
     }
 
-    let in_repo = git_output(parent, &["rev-parse", "--is-inside-work-tree"])
-        .is_ok_and(|o| o.status.success());
-    if !in_repo {
-        return Ok(protoagent_protocol::GitFileDiffResult::default());
-    }
-
+    // `ls-files --error-unmatch` fails both outside a git work tree and for untracked files.
     let tracked = git_output_file(parent, &["ls-files", "--error-unmatch", "--"], file_name)
         .is_ok_and(|o| o.status.success());
     if !tracked {
         return Ok(protoagent_protocol::GitFileDiffResult::default());
     }
 
-    let diff_u0 = git_output_file(
+    let Ok(out) = git_output_file(
         parent,
-        &["diff", "--no-color", "-U0", "HEAD", "--"],
+        &["diff", "--no-color", "-U3", "HEAD", "--"],
         file_name,
-    );
-    let Ok(out) = diff_u0 else {
+    ) else {
         return Ok(protoagent_protocol::GitFileDiffResult {
             tracked: true,
             ..Default::default()
@@ -1001,31 +1183,20 @@ pub(crate) fn git_file_diff(path: &str) -> anyhow::Result<protoagent_protocol::G
             ..Default::default()
         });
     }
-    let u0_text = String::from_utf8_lossy(&out.stdout);
-    let (lines, lines_truncated, added, modified, deleted) = parse_git_hunks(&u0_text);
+    let u3_text = String::from_utf8_lossy(&out.stdout);
+    let (lines, lines_truncated, added, modified, deleted) = parse_git_unified(&u3_text);
 
     let unified = if added > 0 || modified > 0 || deleted > 0 {
-        git_output_file(
-            parent,
-            &["diff", "--no-color", "-U3", "HEAD", "--"],
-            file_name,
-        )
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| {
-            let text = String::from_utf8_lossy(&o.stdout);
-            const MAX_UNIFIED_BYTES: usize = 128 * 1024;
-            if text.len() <= MAX_UNIFIED_BYTES {
-                text.into_owned()
-            } else {
-                let mut end = MAX_UNIFIED_BYTES;
-                while !text.is_char_boundary(end) {
-                    end = end.saturating_sub(1);
-                }
-                format!("{}\n... (diff truncated)\n", &text[..end])
+        const MAX_UNIFIED_BYTES: usize = 128 * 1024;
+        if u3_text.len() <= MAX_UNIFIED_BYTES {
+            u3_text.into_owned()
+        } else {
+            let mut end = MAX_UNIFIED_BYTES;
+            while !u3_text.is_char_boundary(end) {
+                end = end.saturating_sub(1);
             }
-        })
-        .unwrap_or_default()
+            format!("{}\n... (diff truncated)\n", &u3_text[..end])
+        }
     } else {
         String::new()
     };
@@ -1591,5 +1762,133 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glob_match_single_matches_dp_across_edge_cases() {
+        fn dp_match(pattern: &str, text: &str) -> bool {
+            let p: Vec<char> = pattern.chars().collect();
+            let t: Vec<char> = text.chars().collect();
+            let (pn, tn) = (p.len(), t.len());
+            let mut dp = vec![vec![false; tn + 1]; pn + 1];
+            dp[0][0] = true;
+            for i in 1..=pn {
+                if p[i - 1] == '*' {
+                    dp[i][0] = dp[i - 1][0];
+                }
+            }
+            for i in 1..=pn {
+                let is_double = p[i - 1] == '*' && i >= 2 && p[i - 2] == '*';
+                for j in 1..=tn {
+                    if p[i - 1] == '*' {
+                        dp[i][j] = dp[i - 1][j] || (dp[i][j - 1] && (is_double || t[j - 1] != '/'));
+                    } else if p[i - 1] == '?' {
+                        dp[i][j] = t[j - 1] != '/' && dp[i - 1][j - 1];
+                    } else {
+                        dp[i][j] = p[i - 1] == t[j - 1] && dp[i - 1][j - 1];
+                    }
+                }
+            }
+            dp[pn][tn]
+        }
+
+        let patterns = [
+            "",
+            "*",
+            "**",
+            "***",
+            "?",
+            "*.rs",
+            "src/**/*.toml",
+            "a*b/c",
+            "**/b/*c",
+            "a/**/b/*.rs",
+            "a/**/b",
+            "a**b*c",
+            "прив?т*",
+        ];
+        let texts = [
+            "",
+            "a",
+            "/",
+            "main.rs",
+            "src/main.rs",
+            "src/Cargo.toml",
+            "src/a/b/Cargo.toml",
+            "aXbb/c",
+            "a/b/c",
+            "x/b/y/b/zc",
+            "x/b/y/b/z/c",
+            "a/x/b/y/b/foo.rs",
+            "a/b",
+            "a//b",
+            "a/x/b",
+            "ax/by/bc",
+            "ax/b/c",
+            "привет-мир",
+            "прив/т",
+        ];
+        for pat in patterns {
+            for text in texts {
+                assert_eq!(
+                    glob_match_single(pat, text),
+                    dp_match(pat, text),
+                    "mismatch for pat={pat:?} text={text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parse_git_unified_handles_all_hunk_shapes() {
+        use protoagent_protocol::GitLineKind;
+
+        let u3 = "\
+diff --git a/f.txt b/f.txt
+index 1111111..2222222 100644
+--- a/f.txt
++++ b/f.txt
+@@ -1,5 +1,4 @@
+-gone1
+ stay2
++ins3
+-old4a
+-old4b
++new4a
+ stay5
+@@ -10,2 +9,3 @@
+ ctx
+-del_last
++add1
++add2
+\\ No newline at end of file
+";
+        let (lines, truncated, added, modified, deleted) = parse_git_unified(u3);
+        assert!(!truncated);
+        // gone1 -> Deleted(1); ins3 -> Added(2); old4a/old4b -> new4a: Modified(3) + deleted=1;
+        // del_last -> add1/add2: Modified(10) + Added(11).
+        assert_eq!((added, modified, deleted), (2, 2, 2));
+        assert_eq!(
+            lines.iter().map(|l| (l.line, l.kind)).collect::<Vec<_>>(),
+            vec![
+                (1, GitLineKind::Deleted),
+                (2, GitLineKind::Added),
+                (3, GitLineKind::Modified),
+                (10, GitLineKind::Modified),
+                (11, GitLineKind::Added),
+            ]
+        );
+
+        let all_deleted = "@@ -1,3 +0,0 @@\n-a\n-b\n-c\n";
+        let (lines, _, added, modified, deleted) = parse_git_unified(all_deleted);
+        assert_eq!((added, modified, deleted), (0, 0, 3));
+        assert_eq!(lines.len(), 1);
+        assert_eq!((lines[0].line, lines[0].kind), (1, GitLineKind::Deleted));
+
+        let mid_deleted = "@@ -1,3 +1,2 @@\n one\n-two\n three\n";
+        let (lines, _, added, modified, deleted) = parse_git_unified(mid_deleted);
+        assert_eq!((added, modified, deleted), (0, 0, 1));
+        assert_eq!(lines.len(), 1);
+        assert_eq!((lines[0].line, lines[0].kind), (1, GitLineKind::Deleted));
     }
 }

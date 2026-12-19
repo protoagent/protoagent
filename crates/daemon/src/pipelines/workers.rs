@@ -23,6 +23,15 @@ pub(super) struct CreateStepJob {
     pub(super) spec: protoagent_protocol::NewAssignment,
 }
 
+pub(super) struct WriteFeedbackJob {
+    pub(super) path: PathBuf,
+    pub(super) gen: u64,
+    pub(super) from_assignment: Option<String>,
+    pub(super) file: PathBuf,
+    pub(super) from: String,
+    pub(super) reason: String,
+}
+
 /// Blocking step-lifecycle work executed off the engine thread.
 pub(super) enum StepJob {
     CreateWorktree {
@@ -40,6 +49,7 @@ pub(super) enum StepJob {
         workdir: String,
         assignment: String,
     },
+    WriteFeedback(Box<WriteFeedbackJob>),
 }
 
 pub(super) struct DeleteJob {
@@ -74,6 +84,11 @@ pub(super) enum Done {
         gen: u64,
         step: usize,
         assignment: String,
+        result: anyhow::Result<()>,
+    },
+    FeedbackWritten {
+        path: PathBuf,
+        gen: u64,
         result: anyhow::Result<()>,
     },
     Deleted(PathBuf),
@@ -205,6 +220,29 @@ fn run_step_job(m: &Manager, job: StepJob) -> Done {
                 assignment,
                 result,
             }
+        }
+        StepJob::WriteFeedback(job) => {
+            let WriteFeedbackJob {
+                path,
+                gen,
+                from_assignment,
+                file,
+                from,
+                reason,
+            } = *job;
+            let tail = from_assignment
+                .and_then(|a| m.reg.get(&a).ok())
+                .map(|s| {
+                    let raw = s.log.lock().unwrap().tail(256 * 1024);
+                    let text = protoagent_core::extract::strip_ansi(&raw);
+                    let lines: Vec<&str> = text.lines().collect();
+                    lines[lines.len().saturating_sub(200)..].join("\n")
+                })
+                .unwrap_or_default();
+            let body =
+                format!("# Step `{from}` failed\n\n{reason}\n\nLast output:\n\n```\n{tail}\n```\n");
+            let result = protoagent_core::paths::atomic_write(&file, body.as_bytes());
+            Done::FeedbackWritten { path, gen, result }
         }
     }
 }

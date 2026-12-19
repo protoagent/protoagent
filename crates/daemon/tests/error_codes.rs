@@ -88,7 +88,7 @@ fn oversized_response_returns_too_large_and_preserves_connection() {
             None,
             &home.join("logs"),
         ));
-        manager.reg.sessions.lock().unwrap().insert(name, session);
+        manager.reg.sessions.write().unwrap().insert(name, session);
     }
 
     let mut conn = Connection::connect_to(&sock).unwrap();
