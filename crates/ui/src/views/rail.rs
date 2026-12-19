@@ -9,10 +9,15 @@ use theme::{FG, FG_2, FG_3, HOVER, H_ROW_C, R_M, SANS_SEMI, SP1, SP2, SP3, SP4, 
 
 // ═══ rail: one tree, project → its sessions (docs/ui/mockup/b4.html) ═══
 
-/// SYSTEM.md §5 attention set of the sessions in `cards` and the runs of their loaded
-/// projects, most urgent first. Each node's live state and `seen_ready` judge its own sessions.
-pub(super) fn needs_me(app: &App, cards: &[&HomeCard]) -> Vec<(NeedKey, SessionState)> {
-    let mut need: Vec<(NeedKey, SessionState, &str)> = Vec::new();
+/// Attention items across `cards` together with a per-project `(top_state, count)` summary.
+pub(super) struct AttentionData {
+    pub items: Vec<(NeedKey, SessionState)>,
+    pub by_project: std::collections::HashMap<ProjectKey, (SessionState, usize)>,
+}
+
+/// Computes SYSTEM.md §5 attention items and per-project badge summaries in a single pass.
+pub(super) fn compute_attention(app: &App, cards: &[&HomeCard]) -> AttentionData {
+    let mut need: Vec<(ProjectKey, NeedKey, SessionState, &str)> = Vec::new();
     // an unreachable node's last known question cannot be answered now (fleet decision 3)
     for (node, n) in app.nodes.iter().filter(|(id, _)| app.fl.fleet.live(id)) {
         for c in cards.iter().filter(|c| c.key().node == *node) {
@@ -36,13 +41,29 @@ pub(super) fn needs_me(app: &App, cards: &[&HomeCard]) -> Vec<(NeedKey, SessionS
                     Need::Session(id) => NeedKey::Session(project.session(id)),
                     Need::Run(id) => NeedKey::Run(project.clone(), id.to_string()),
                 };
-                need.push((k, st, since));
+                need.push((project.clone(), k, st, since));
             }
         }
     }
     // the projects' lists, each in `attention` order, merged by the same key (the sort is stable)
-    need.sort_by_key(|(_, st, since)| (*st, since.is_empty(), *since));
-    need.into_iter().map(|(k, st, _)| (k, st)).collect()
+    need.sort_by_key(|(_, _, st, since)| (*st, since.is_empty(), *since));
+    let mut by_project: std::collections::HashMap<ProjectKey, (SessionState, usize)> =
+        std::collections::HashMap::new();
+    let mut items = Vec::with_capacity(need.len());
+    for (project, k, st, _) in need {
+        by_project
+            .entry(project)
+            .and_modify(|(_, count)| *count += 1)
+            .or_insert((st, 1));
+        items.push((k, st));
+    }
+    AttentionData { items, by_project }
+}
+
+/// SYSTEM.md §5 attention set of the sessions in `cards` and the runs of their loaded
+/// projects, most urgent first. Each node's live state and `seen_ready` judge its own sessions.
+pub(super) fn needs_me(app: &App, cards: &[&HomeCard]) -> Vec<(NeedKey, SessionState)> {
+    compute_attention(app, cards).items
 }
 
 /// Sessions per state of a `needs_me` list, in attention order, empty states left out.
@@ -58,8 +79,9 @@ pub(super) fn tally<K>(nm: &[(K, SessionState)]) -> Vec<(SessionState, usize)> {
     v
 }
 
-pub(super) fn rail(app: &App) -> El<'_> {
-    let cards = app.rail_cards();
+pub(super) fn rail<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
+    let cards = &frame.cards;
+    let open_map = open_groups(&app.ws);
     let current = app
         .current_project()
         .or_else(|| app.selected.as_ref().map(|(p, _)| p.clone()));
@@ -113,12 +135,14 @@ pub(super) fn rail(app: &App) -> El<'_> {
                 c,
                 open,
                 current.as_ref() == Some(&key),
+                &frame.attention.by_project,
+                &open_map,
             ));
             for a in sessions {
                 if open {
                     let s = key.session(&a.id);
                     let on = active == Some(&s) || app.rail.drag.sess.as_ref() == Some(&s);
-                    group = group.push(rail_row(app, c, a, n, on));
+                    group = group.push(rail_row(app, c, a, n, on, &open_map));
                 }
                 n += 1;
             }
@@ -138,7 +162,9 @@ pub(super) fn rail(app: &App) -> El<'_> {
         }
         let Some(id) = node else {
             // no fleet: the B4 rail as it was, projects straight in the tree, Files above them
-            tree = tree.push(files_row(app, &NodeId::local())).extend(projects);
+            tree = tree
+                .push(files_row(app, &NodeId::local(), &open_map))
+                .extend(projects);
             continue;
         };
         let lk = super::fleet::look(app, &id);
@@ -160,7 +186,7 @@ pub(super) fn rail(app: &App) -> El<'_> {
         } else {
             let body = Column::new()
                 .spacing(SP2)
-                .push(files_row(app, &id))
+                .push(files_row(app, &id, &open_map))
                 .extend(projects);
             tree = tree.push(column![head, super::fleet::dim(body.into(), !lk.live)]);
         }
@@ -214,7 +240,7 @@ pub(super) fn rail(app: &App) -> El<'_> {
 
 /// The node's file browser under its name: opens the browser's workspace tab on that node.
 /// Selected while that tab is focused on this node; open, it shows its group's number.
-fn files_row<'a>(app: &'a App, id: &NodeId) -> El<'a> {
+fn files_row<'a>(app: &'a App, id: &NodeId, groups: &OpenGroups<'_>) -> El<'a> {
     let files = SessionKey::files();
     let here = app.files.node == *id;
     let on = here && app.screen == Screen::Terminal && app.ws.focused_key() == Some(&files);
@@ -224,7 +250,7 @@ fn files_row<'a>(app: &'a App, id: &NodeId) -> El<'a> {
         t("Files", T_BODY, fg),
         space::horizontal(),
     ]
-    .push(here.then(|| open_mark(app, &files)).flatten())
+    .push(here.then(|| open_mark(groups, &files)).flatten())
     .spacing(SP2)
     .align_y(Alignment::Center);
     let r = container(r)
@@ -254,13 +280,19 @@ fn glyph<'a>(svg: &'static str, shown: bool, m: Msg) -> El<'a> {
 
 /// Project header: chevron, ★ name, needs-me badge (or the count when folded),
 /// ☆ and + on hover; press-drag reorders, a click opens the project.
-fn project_header<'a>(app: &'a App, c: &'a HomeCard, open: bool, current: bool) -> El<'a> {
+fn project_header<'a>(
+    app: &'a App,
+    c: &'a HomeCard,
+    open: bool,
+    current: bool,
+    by_project: &std::collections::HashMap<ProjectKey, (SessionState, usize)>,
+    groups: &OpenGroups<'_>,
+) -> El<'a> {
     let key = c.key();
     let hover = app.rail.drag.proj_hover.as_ref() == Some(&key);
     let pinned = app.rail.pinned.contains(&c.key());
-    let nm = needs_me(app, &[c]);
-    let badge: El = match nm.first() {
-        Some((_, top)) => row![state_mark(*top), semi(nm.len().to_string(), T_META, FG)]
+    let badge: El = match by_project.get(&key) {
+        Some((top, count)) => row![state_mark(*top), semi(count.to_string(), T_META, FG)]
             .spacing(theme::SP_S)
             .align_y(Alignment::Center)
             .into(),
@@ -288,7 +320,7 @@ fn project_header<'a>(app: &'a App, c: &'a HomeCard, open: bool, current: bool) 
         if open {
             space::horizontal().width(0).into()
         } else {
-            folded_marks(app, c)
+            folded_marks(groups, c)
         },
         glyph(
             if pinned {
@@ -352,7 +384,14 @@ const ROW_GAP: f32 = 4.0;
 const SEL_LINE: Color = theme::LINE_2;
 
 /// Compact session row; a press-drag reorders, a click opens its terminal.
-fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: bool) -> El<'a> {
+fn rail_row<'a>(
+    app: &'a App,
+    c: &'a HomeCard,
+    a: &'a Assignment,
+    n: usize,
+    on: bool,
+    groups: &OpenGroups<'_>,
+) -> El<'a> {
     let (key, live) = (c.key(), &app.node(&c.key().node).live);
     let v = adapt::session_view(
         a,
@@ -371,7 +410,7 @@ fn rail_row<'a>(app: &'a App, c: &'a HomeCard, a: &'a Assignment, n: usize, on: 
             num: (n < 10).then_some(n),
             show_num: app.keys.digit_mods_held,
             // an open session shows its group's number at the right, inside the hover tint
-            end: open_mark(app, &session),
+            end: open_mark(groups, &session),
             right: app
                 .prefs
                 .rail_details
@@ -472,35 +511,52 @@ fn details<'a>(v: &components::SessionView, prefs: &crate::persist::Prefs) -> Op
     Some(r.into())
 }
 
+type OpenGroups<'a> = std::collections::HashMap<&'a SessionKey, (usize, bool)>;
+
+/// Builds a map of open session -> `(1-based group index, is active tab)` once per frame.
+/// Empty when fewer than 2 pane groups exist (single group shows no number).
+fn open_groups(ws: &crate::workspace::Workspace) -> OpenGroups<'_> {
+    let panes = ws.all_panes();
+    if panes.len() < 2 {
+        return OpenGroups::new();
+    }
+    let mut map = OpenGroups::new();
+    for (idx, at) in panes.into_iter().enumerate() {
+        let Some(grp) = ws.get(at) else { continue };
+        let group_num = idx + 1;
+        for (tab_idx, k) in grp.tabs.iter().enumerate() {
+            map.insert(k, (group_num, grp.active == tab_idx));
+        }
+    }
+    map
+}
+
 /// An open session's group number: bright while its tab is on screen.
-fn open_mark<'a>(app: &'a App, session: &SessionKey) -> Option<El<'a>> {
-    let (n, shown) = open_group(app, session)?;
+fn open_mark<'a>(groups: &OpenGroups<'_>, session: &SessionKey) -> Option<El<'a>> {
+    let &(n, shown) = groups.get(session)?;
     Some(group_mark(n, shown))
 }
 
 /// Where a session is open: its group's number (`Workspace::all_panes` order, from 1) and
 /// whether its tab is the one shown there.
+#[cfg(test)]
 fn open_group(app: &App, session: &SessionKey) -> Option<(usize, bool)> {
-    let (at, i) = app.ws.locate(session)?;
-    let panes = app.ws.all_panes();
-    // one group: its number says nothing
-    if panes.len() < 2 {
-        return None;
-    }
-    let n = panes.iter().position(|p| *p == at)? + 1;
-    Some((n, app.ws.get(at)?.active == i))
+    open_groups(&app.ws).get(session).copied()
 }
 
 /// The marks of a folded project's open sessions: one per group, bright when it shows one.
-fn folded_marks<'a>(app: &'a App, c: &HomeCard) -> El<'a> {
-    let mut groups = std::collections::BTreeMap::<usize, bool>::new();
+fn folded_marks<'a>(groups: &OpenGroups<'_>, c: &HomeCard) -> El<'a> {
+    if groups.is_empty() {
+        return row![].into();
+    }
+    let mut found = std::collections::BTreeMap::<usize, bool>::new();
     for a in &c.assignments {
-        if let Some((n, shown)) = open_group(app, &c.key().session(&a.id)) {
-            *groups.entry(n).or_default() |= shown;
+        if let Some(&(n, shown)) = groups.get(&c.key().session(&a.id)) {
+            *found.entry(n).or_default() |= shown;
         }
     }
     // each mark carries its own right gap
-    row(groups.into_iter().map(|(n, shown)| group_mark(n, shown))).into()
+    row(found.into_iter().map(|(n, shown)| group_mark(n, shown))).into()
 }
 
 /// A group number in a box (`open_mark`): bright while that group shows the session.

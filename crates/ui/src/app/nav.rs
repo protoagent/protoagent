@@ -88,11 +88,15 @@ impl App {
             }
             NavMsg::ProjectLoaded(mut state, navigate) => {
                 let key = state.key();
-                if let Some(ord) = self.rail.order.get(&key) {
+                if let Some(ord) = self.rail.order.get(&key).filter(|o| !o.is_empty()) {
                     // new items (not in the list) go on top as before; the rest keep manual order
+                    let mut rank: HashMap<&str, usize> = HashMap::with_capacity(ord.len());
+                    for (i, id) in ord.iter().enumerate() {
+                        rank.entry(id.as_str()).or_insert(i + 1);
+                    }
                     state
                         .assignments
-                        .sort_by_key(|a| ord.iter().position(|x| *x == a.id).map_or(0, |i| i + 1));
+                        .sort_by_key(|a| rank.get(a.id.as_str()).copied().unwrap_or(0));
                 }
                 state.set_sessions(&self.node(&key.node).sessions);
                 self.states.insert(key.clone(), state);

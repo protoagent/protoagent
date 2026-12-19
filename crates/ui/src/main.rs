@@ -482,7 +482,13 @@ impl App {
         let cards = self.nodes.values().flat_map(|n| &n.home.cards);
         let mut v = data::rail_order(cards, &self.rail.project_order, &self.rail.pinned);
         let ids = self.node_ids();
-        v.sort_by_key(|c| ids.iter().position(|n| *n == c.node).unwrap_or(usize::MAX));
+        if ids.len() > 1 {
+            let mut node_rank: HashMap<&NodeId, usize> = HashMap::with_capacity(ids.len());
+            for (i, id) in ids.iter().enumerate() {
+                node_rank.entry(id).or_insert(i);
+            }
+            v.sort_by_key(|c| node_rank.get(&c.node).copied().unwrap_or(usize::MAX));
+        }
         v
     }
 

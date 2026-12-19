@@ -33,6 +33,12 @@ pub struct ProjectState {
     pub assignments: Vec<Assignment>,
     /// the node's last pushed list, shared by its projects (`set_sessions`)
     pub daemon_status: std::sync::Arc<Vec<SessionInfo>>,
+    /// `name -> index` into `daemon_status`, shared across every project of a node (`set_sessions`).
+    pub session_index: std::sync::Arc<HashMap<String, usize>>,
+    /// Length of `daemon_status` when `session_index` was built; guards against direct test mutations.
+    pub session_index_len: usize,
+    /// Weak handle to the `Arc<Vec<SessionInfo>>` that `session_index` indexes.
+    pub session_index_src: std::sync::Weak<Vec<SessionInfo>>,
     /// write it with `set_artifacts`, which keeps `artifacts_by_assign` in step
     pub artifacts: Vec<UiArtifact>,
     /// indices into `artifacts` by assignment id: rows ask for their session's PRs every frame
@@ -154,6 +160,19 @@ impl ProjectState {
         session_state(self.info_of(&a.id), self.review.contains(&a.id))
     }
     pub fn info_of(&self, id: &str) -> Option<&SessionInfo> {
+        if self.session_index_len == self.daemon_status.len()
+            && self.session_index_src.strong_count() > 0
+            && std::ptr::eq(
+                self.session_index_src.as_ptr(),
+                std::sync::Arc::as_ptr(&self.daemon_status),
+            )
+        {
+            return self
+                .session_index
+                .get(id)
+                .and_then(|&i| self.daemon_status.get(i))
+                .filter(|s| s.name == id);
+        }
         self.daemon_status.iter().find(|i| i.name == id)
     }
     /// The session of this role that is alive now.
@@ -326,18 +345,49 @@ pub fn open_project(
     load_state(d, path, true, summarize)
 }
 
+/// Builds a `name -> index` map for O(1) lookups into a node's `daemon_status` list.
+/// Preserves first-match semantics if duplicate names ever appear.
+pub fn index_sessions(sessions: &[SessionInfo]) -> std::sync::Arc<HashMap<String, usize>> {
+    let mut index = HashMap::with_capacity(sessions.len());
+    for (i, s) in sessions.iter().enumerate() {
+        index.entry(s.name.clone()).or_insert(i);
+    }
+    std::sync::Arc::new(index)
+}
+
 impl ProjectState {
     /// Session statuses pushed by the daemon; peaks only grow.
     pub fn set_sessions(&mut self, sessions: &std::sync::Arc<Vec<SessionInfo>>) {
-        // the node's whole list: only this project's sessions get a peak, without a key per call
-        for i in sessions.iter() {
-            if let Some(p) = self.peaks.get_mut(&i.name) {
-                *p = (*p).max(i.peak_kb);
-            } else if self.assignments.iter().any(|a| a.id == i.name) {
-                self.peaks.insert(i.name.clone(), i.peak_kb);
+        let index = index_sessions(sessions);
+        self.set_sessions_with_index(sessions, &index);
+    }
+
+    /// Like [`set_sessions`](Self::set_sessions), reusing a prebuilt node-wide `index`.
+    pub fn set_sessions_with_index(
+        &mut self,
+        sessions: &std::sync::Arc<Vec<SessionInfo>>,
+        index: &std::sync::Arc<HashMap<String, usize>>,
+    ) {
+        if !self.assignments.is_empty() {
+            for a in &self.assignments {
+                if let Some(i) = index.get(&a.id).and_then(|&idx| sessions.get(idx)) {
+                    let entry = self.peaks.entry(a.id.clone()).or_insert(0);
+                    *entry = (*entry).max(i.peak_kb);
+                }
+            }
+        }
+        // Also grow existing peaks for ids not currently in `assignments` (e.g. closed/unit-test entries)
+        if !self.peaks.is_empty() {
+            for (name, peak) in &mut self.peaks {
+                if let Some(i) = index.get(name).and_then(|&idx| sessions.get(idx)) {
+                    *peak = (*peak).max(i.peak_kb);
+                }
             }
         }
         self.daemon_status = std::sync::Arc::clone(sessions);
+        self.session_index = std::sync::Arc::clone(index);
+        self.session_index_len = sessions.len();
+        self.session_index_src = std::sync::Arc::downgrade(sessions);
     }
 }
 
@@ -528,12 +578,19 @@ pub fn rail_order<'a>(
     pinned: &BTreeSet<ProjectKey>,
 ) -> Vec<&'a HomeCard> {
     let mut out: Vec<&HomeCard> = cards.into_iter().collect();
+    if out.len() <= 1 || (order.is_empty() && pinned.is_empty()) {
+        return out;
+    }
+    let mut rank: HashMap<&ProjectKey, usize> = HashMap::with_capacity(order.len());
+    for (i, p) in order.iter().enumerate() {
+        rank.entry(p).or_insert(i);
+    }
     // stable: equal keys keep load order
     out.sort_by_cached_key(|c| {
         let k = c.key();
         (
             !pinned.contains(&k),
-            order.iter().position(|p| *p == k).unwrap_or(usize::MAX),
+            rank.get(&k).copied().unwrap_or(usize::MAX),
         )
     });
     out
@@ -542,8 +599,12 @@ pub fn rail_order<'a>(
 /// Sessions of a project in the manual order: ids not in `order` (new ones) go first.
 pub fn ordered<'a>(list: &'a [Assignment], order: Option<&Vec<String>>) -> Vec<&'a Assignment> {
     let mut v: Vec<&Assignment> = list.iter().collect();
-    if let Some(ord) = order {
-        v.sort_by_key(|a| ord.iter().position(|x| *x == a.id).map_or(0, |i| i + 1));
+    if let Some(ord) = order.filter(|o| !o.is_empty()) {
+        let mut rank: HashMap<&str, usize> = HashMap::with_capacity(ord.len());
+        for (i, id) in ord.iter().enumerate() {
+            rank.entry(id.as_str()).or_insert(i + 1);
+        }
+        v.sort_by_key(|a| rank.get(a.id.as_str()).copied().unwrap_or(0));
     }
     v
 }
