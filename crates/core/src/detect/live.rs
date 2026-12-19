@@ -60,8 +60,9 @@ fn cached_ids(
 /// `ANTIGRAVITY_CONVERSATION_ID`.
 fn session_ids(pid: i32) -> Vec<String> {
     let mut ids = Vec::new();
+    let (args, env) = protoagent_sys::args_and_env(pid);
     // agent arguments
-    if let Some(args) = protoagent_sys::args(pid) {
+    if let Some(args) = args {
         let prog = args
             .first()
             .and_then(|a| a.rsplit('/').next())
@@ -87,7 +88,7 @@ fn session_ids(pid: i32) -> Vec<String> {
         }
     }
     // agent child processes: session id in environment
-    let env = protoagent_sys::env(pid).unwrap_or_default();
+    let env = env.unwrap_or_default();
     for prefix in [
         "CLAUDE_CODE_SESSION_ID=",
         "ANTIGRAVITY_CONVERSATION_ID=",

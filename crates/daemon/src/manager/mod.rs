@@ -60,6 +60,17 @@ pub struct Manager {
     pub summarizer: crate::summarizer::Summarizer,
     /// serializes CLI model-catalog refreshes and tracks recent failures for cooldown
     catalog_refresh: Mutex<HashMap<protoagent_protocol::AgentKind, Instant>>,
+    /// registration id in the process-wide reaper registry (0 = not registered)
+    reaper_id: AtomicU64,
+}
+
+impl Drop for Manager {
+    fn drop(&mut self) {
+        let id = self.reaper_id.swap(0, Ordering::Relaxed);
+        if id != 0 {
+            watchdog::deregister_reaper(id);
+        }
+    }
 }
 
 impl Manager {
@@ -78,6 +89,7 @@ impl Manager {
             watch_cache: Mutex::default(),
             summarizer: Default::default(),
             catalog_refresh: Mutex::default(),
+            reaper_id: AtomicU64::new(0),
         }
     }
 

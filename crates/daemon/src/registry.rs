@@ -12,6 +12,49 @@ use std::sync::{Arc, Mutex};
 /// `(mtime, len)` of a file a cached result was read from.
 pub type LoopKey = (Option<std::time::SystemTime>, u64);
 
+/// Cached result of `own_scope(pid)` with a post-spawn grace window before caching `None`.
+#[derive(Debug, Clone)]
+pub struct ScopeCache {
+    pub pid: i32,
+    pub path: Option<PathBuf>,
+    pub first_seen: std::time::Instant,
+    pub settled: bool,
+}
+
+/// Exit codes recorded by the reaper together with active `wait_exit` waiters so bounded
+/// pruning never discards a code a reader is still waiting for.
+#[derive(Default)]
+pub struct ExitsState {
+    codes: HashMap<i32, (i32, std::time::Instant)>,
+    waiting: HashMap<i32, usize>,
+}
+
+fn decrement_waiting(st: &mut ExitsState, pid: i32) {
+    if let Some(count) = st.waiting.get_mut(&pid) {
+        if *count <= 1 {
+            st.waiting.remove(&pid);
+        } else {
+            *count -= 1;
+        }
+    }
+}
+
+struct WaitingGuard<'a> {
+    exits: &'a Ranked<ExitsState, { lock_order::SIGNAL }>,
+    pid: i32,
+    active: bool,
+}
+
+impl Drop for WaitingGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut st = self.exits.lock().unwrap_or_else(|e| e.into_inner());
+        decrement_waiting(&mut st, self.pid);
+    }
+}
+
 pub use protoagent_protocol::Status;
 
 /// The named session is not in the registry; answered with `ERR_NOT_FOUND`.
@@ -69,9 +112,10 @@ pub struct Session {
     pub cpu_pct: AtomicU64,
     pub disk_read: AtomicU64,
     pub disk_write: AtomicU64,
-    /// the systemd scope found for the child with this pid (watchdog): it does not change while
-    /// the process runs; a restart brings a new pid
-    pub scope: Ranked<Option<(i32, PathBuf)>, { lock_order::LEAF }>,
+    /// cached systemd scope lookup for the child with this pid (watchdog): positive hits settle
+    /// immediately; negative lookups settle after a short post-spawn grace window; a restart
+    /// brings a new pid
+    pub scope: Ranked<Option<ScopeCache>, { lock_order::LEAF }>,
     /// incremental loop scan of the transcript, its last result, and the `(mtime, len)` read at
     pub loop_scan: Ranked<
         Option<(
@@ -587,7 +631,7 @@ pub struct Registry {
     /// pid → exit code. Written by the reaper thread, read by the session reader on EOF.
     /// The condvar wakes readers waiting for a code (`record_exit`, `wait_exit`).
     pub exits: Arc<(
-        Ranked<HashMap<i32, i32>, { lock_order::SIGNAL }>,
+        Ranked<ExitsState, { lock_order::SIGNAL }>,
         std::sync::Condvar,
     )>,
     /// protoagent home this daemon serves: sessions.json, logs, the index, agents.d, projects,
@@ -690,19 +734,71 @@ impl Registry {
     }
 
     pub fn record_exit(&self, pid: i32, code: i32) {
-        self.exits.0.lock().unwrap().insert(pid, code);
+        self.exits
+            .0
+            .lock()
+            .unwrap()
+            .codes
+            .insert(pid, (code, std::time::Instant::now()));
         self.exits.1.notify_all();
     }
 
     /// The exit code the reaper recorded for `pid`, waiting up to `timeout` for it.
     pub fn wait_exit(&self, pid: i32, timeout: std::time::Duration) -> Option<i32> {
         let (exits, cv) = &*self.exits;
-        let exits = exits.lock().unwrap();
-        let exits = exits
-            .wait_timeout_while(cv, timeout, |e| !e.contains_key(&pid))
+        // Declared before locking so any guard unwinds before `WaitingGuard::drop` re-locks.
+        let mut guard = WaitingGuard {
+            exits,
+            pid,
+            active: false,
+        };
+        let mut st = exits.lock().unwrap();
+        if let Some(&(code, _)) = st.codes.get(&pid) {
+            return Some(code);
+        }
+        *st.waiting.entry(pid).or_insert(0) += 1;
+        guard.active = true;
+        let mut st = st
+            .wait_timeout_while(cv, timeout, |e| !e.codes.contains_key(&pid))
             .unwrap()
             .0;
-        exits.get(&pid).copied()
+        let code = st.codes.get(&pid).map(|&(code, _)| code);
+        decrement_waiting(&mut st, pid);
+        guard.active = false;
+        code
+    }
+
+    /// Bounds `exits` without discarding any pid that is actively waited on or still live.
+    pub fn prune_exits(
+        &self,
+        max_len: usize,
+        keep_age: std::time::Duration,
+        live_pids: &std::collections::HashSet<i32>,
+    ) {
+        let mut st = self.exits.0.lock().unwrap();
+        if st.codes.len() <= max_len {
+            return;
+        }
+        let ExitsState { codes, waiting } = &mut *st;
+        let now = std::time::Instant::now();
+        codes.retain(|pid, &mut (_, at)| {
+            waiting.contains_key(pid)
+                || live_pids.contains(pid)
+                || now.saturating_duration_since(at) < keep_age
+        });
+        if codes.len() <= max_len {
+            return;
+        }
+        let excess = codes.len() - max_len;
+        let mut candidates: Vec<(std::time::Instant, i32)> = codes
+            .iter()
+            .filter(|(pid, _)| !waiting.contains_key(pid) && !live_pids.contains(pid))
+            .map(|(&pid, &(_, at))| (at, pid))
+            .collect();
+        candidates.sort_unstable();
+        for (_, pid) in candidates.into_iter().take(excess) {
+            codes.remove(&pid);
+        }
     }
 
     /// Project data changed (an assignment file, artifacts, the session set): watchers reload.
@@ -1118,5 +1214,58 @@ mod tests {
             .collect();
         assert_eq!(texts, expected);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_exits_keeps_waited_and_live_pids_while_evicting_oldest() {
+        let dir = std::env::temp_dir().join(format!("pa-prune-exits-{}", std::process::id()));
+        let reg = Registry::new(dir);
+        let now = std::time::Instant::now();
+        let old = now - std::time::Duration::from_secs(60);
+        let mid = now - std::time::Duration::from_secs(40);
+        let newer = now - std::time::Duration::from_secs(1);
+        {
+            let mut st = reg.exits.0.lock().unwrap();
+            st.codes.insert(1, (10, old)); // waited: must survive
+            st.waiting.insert(1, 1);
+            st.codes.insert(2, (20, old)); // live: must survive
+            st.codes.insert(3, (30, old)); // stale & unwaited: evicted
+            st.codes.insert(4, (40, mid)); // older unwaited: evicted over budget
+            st.codes.insert(5, (50, newer)); // recent unwaited: kept if room
+            st.codes.insert(6, (60, now)); // newest unwaited: kept
+        }
+        let live: std::collections::HashSet<i32> = [2].into_iter().collect();
+        reg.prune_exits(3, std::time::Duration::from_secs(30), &live);
+        let st = reg.exits.0.lock().unwrap();
+        assert_eq!(st.codes.get(&1).map(|v| v.0), Some(10));
+        assert_eq!(st.codes.get(&2).map(|v| v.0), Some(20));
+        assert!(!st.codes.contains_key(&3));
+        assert!(
+            st.codes.len() == 3 && st.codes.contains_key(&6),
+            "expected waited/live/newest kept: {:?}",
+            st.codes.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn wait_exit_tracks_waiters_and_receives_code() {
+        let dir = std::env::temp_dir().join(format!("pa-wait-exit-{}", std::process::id()));
+        let reg = Registry::new(dir);
+        let reg_w = reg.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            reg_w.record_exit(42, 7);
+        });
+        assert_eq!(
+            reg.wait_exit(42, std::time::Duration::from_secs(1)),
+            Some(7)
+        );
+        t.join().unwrap();
+        assert!(reg.exits.0.lock().unwrap().waiting.is_empty());
+        assert_eq!(
+            reg.wait_exit(99, std::time::Duration::from_millis(10)),
+            None
+        );
+        assert!(reg.exits.0.lock().unwrap().waiting.is_empty());
     }
 }

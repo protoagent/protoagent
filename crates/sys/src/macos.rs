@@ -99,38 +99,54 @@ pub fn live_sid(pid: i32) -> Option<i32> {
 }
 
 pub fn proc_info(pid: i32) -> Option<ProcInfo> {
+    proc_info_if(pid, |_| true)
+}
+
+/// Checks `bsd_info` / `getsid` first and fetches `proc_pid_rusage` only when `keep(&info)`
+/// returns `true`. Callers that want live processes only should check `!p.zombie` inside `keep`.
+pub fn proc_info_if(pid: i32, keep: impl FnOnce(&ProcInfo) -> bool) -> Option<ProcInfo> {
     let bsd = bsd_info(pid)?;
+    let zombie = bsd.pbi_status == libc::SZOMB;
     // SAFETY: getsid only reads a process attribute; -1 (EPERM/ESRCH) is handled below.
     let sid = unsafe { libc::getsid(pid) };
+    let sid = if sid > 0 { sid } else { 0 };
     let comm = bsd_comm(&bsd);
     let mut p = ProcInfo {
         pid,
         ppid: bsd.pbi_ppid as i32,
         pgid: bsd.pbi_pgid as i32,
-        sid: if sid > 0 { sid } else { 0 },
-        zombie: bsd.pbi_status == libc::SZOMB,
+        sid,
+        zombie,
         comm,
         ..Default::default()
     };
-    // SAFETY: rusage_info_v4 is plain data, all-zero is a valid value.
-    let mut ru: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
-    // SAFETY: for RUSAGE_INFO_V4 the kernel writes one rusage_info_v4 at the address passed
-    // (the C type is `rusage_info_t *`, callers cast the struct's address).
-    let rc = unsafe {
-        libc::proc_pid_rusage(
-            pid,
-            libc::RUSAGE_INFO_V4,
-            (&mut ru as *mut libc::rusage_info_v4).cast::<libc::rusage_info_t>(),
-        )
-    };
-    if rc == 0 {
-        p.rss_kb = ru.ri_resident_size / 1024;
-        // v4 carries reaped children too, like the Linux cutime/cstime sum
-        p.cpu_ms = mach_to_ms(
-            ru.ri_user_time + ru.ri_system_time + ru.ri_child_user_time + ru.ri_child_system_time,
-        );
-        p.disk_read = ru.ri_diskio_bytesread;
-        p.disk_write = ru.ri_diskio_byteswritten;
+    if !keep(&p) {
+        return None;
+    }
+    if !zombie {
+        // SAFETY: rusage_info_v4 is plain data, all-zero is a valid value.
+        let mut ru: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+        // SAFETY: for RUSAGE_INFO_V4 the kernel writes one rusage_info_v4 at the address passed
+        // (the C type is `rusage_info_t *`, callers cast the struct's address).
+        let rc = unsafe {
+            libc::proc_pid_rusage(
+                pid,
+                libc::RUSAGE_INFO_V4,
+                (&mut ru as *mut libc::rusage_info_v4).cast::<libc::rusage_info_t>(),
+            )
+        };
+        if rc == 0 {
+            p.rss_kb = ru.ri_resident_size / 1024;
+            // v4 carries reaped children too, like the Linux cutime/cstime sum
+            p.cpu_ms = mach_to_ms(
+                ru.ri_user_time
+                    + ru.ri_system_time
+                    + ru.ri_child_user_time
+                    + ru.ri_child_system_time,
+            );
+            p.disk_read = ru.ri_diskio_bytesread;
+            p.disk_write = ru.ri_diskio_byteswritten;
+        }
     }
     Some(p)
 }
@@ -196,6 +212,14 @@ pub fn args(pid: i32) -> Option<Vec<String>> {
 /// Environment as `KEY=value` (own user's processes only).
 pub fn env(pid: i32) -> Option<Vec<String>> {
     parse_procargs2(&procargs2(pid)?).map(|(_, e)| e)
+}
+
+/// Reads argv and environment from a single `sysctl(KERN_PROCARGS2)` call.
+pub fn args_and_env(pid: i32) -> (Option<Vec<String>>, Option<Vec<String>>) {
+    match procargs2(pid).and_then(|b| parse_procargs2(&b)) {
+        Some((a, e)) => (Some(a), Some(e)),
+        None => (None, None),
+    }
 }
 
 /// Path of a process's executable; `comm` is cut to 16 bytes and often says little
@@ -271,11 +295,21 @@ fn sysctl_value<T: Copy>(name: &std::ffi::CStr) -> Option<T> {
     (rc == 0 && len == size_of::<T>()).then(|| unsafe { v.assume_init() })
 }
 
+/// Marker trait for plain-data kernel structs where an all-zero bit pattern is valid.
+///
+/// # Safety
+/// Implementors must be `#[repr(C)]` plain-old-data types with no invalid zero bit patterns.
+unsafe trait ZeroedPod: Copy {}
+// SAFETY: Both structs contain only integer fields where zero is a valid value.
+unsafe impl ZeroedPod for libc::host_cpu_load_info {}
+// SAFETY: As above.
+unsafe impl ZeroedPod for libc::vm_statistics64 {}
+
 /// `host_statistics64` of one flavor into `T`; `None` on a kernel error.
 // libc deprecates mach_host_self in favour of the mach2 crate; one call is not worth a dependency
 #[allow(deprecated)]
-fn host_stats<T>(flavor: i32, count: u32) -> Option<T> {
-    // SAFETY: both flavors used here fill plain-data structs, all-zero is a valid value.
+fn host_stats<T: ZeroedPod>(flavor: i32, count: u32) -> Option<T> {
+    // SAFETY: `T: ZeroedPod` guarantees all-zero is a valid value for `T`.
     let mut v: T = unsafe { std::mem::zeroed() };
     let mut n = count;
     // SAFETY: `v` is writable for `count` natural_t words, the size of T for its flavor.

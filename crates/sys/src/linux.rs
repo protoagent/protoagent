@@ -12,12 +12,23 @@ pub fn pids() -> Vec<i32> {
 }
 
 pub fn proc_info(pid: i32) -> Option<ProcInfo> {
+    proc_info_if(pid, |_| true)
+}
+
+/// Reads `/proc/<pid>/stat` once and reads `/proc/<pid>/io` only when `keep(&info)` returns
+/// `true`. Callers that want live processes only should check `!p.zombie` inside `keep`.
+pub fn proc_info_if(pid: i32, keep: impl FnOnce(&ProcInfo) -> bool) -> Option<ProcInfo> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let mut p = parse_stat(pid, &stat)?;
-    // io includes reaped children too; other users' processes are unreadable — stay 0
-    if let Ok(io) = std::fs::read_to_string(format!("/proc/{pid}/io")) {
-        p.disk_read = kv_u64(&io, "read_bytes").unwrap_or(0);
-        p.disk_write = kv_u64(&io, "write_bytes").unwrap_or(0);
+    if !keep(&p) {
+        return None;
+    }
+    if !p.zombie {
+        // io includes reaped children too; other users' processes are unreadable — stay 0
+        if let Ok(io) = std::fs::read_to_string(format!("/proc/{pid}/io")) {
+            p.disk_read = kv_u64(&io, "read_bytes").unwrap_or(0);
+            p.disk_write = kv_u64(&io, "write_bytes").unwrap_or(0);
+        }
     }
     Some(p)
 }
@@ -50,36 +61,70 @@ fn stat_sid(stat: &str) -> Option<(i32, bool)> {
     Some((sid, state == "Z"))
 }
 
-/// (ms per clock tick, KB per page): system constants, read once.
+/// (clock ticks per second, KB per page): system constants, read once.
 fn units() -> (u64, u64) {
     static UNITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     *UNITS.get_or_init(|| {
         // SAFETY: sysconf only reads a system constant; no pointers involved.
-        let tick_ms = 1000 / (unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64);
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
         // SAFETY: as above.
         let page_kb = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) / 1024) as u64;
-        (tick_ms, page_kb)
+        (hz, page_kb)
     })
 }
 
+fn ticks_to_ms(ticks: u64, hz: u64) -> u64 {
+    ticks.saturating_mul(1000) / hz.max(1)
+}
+
 /// `/proc/<pid>/stat`; comm may contain spaces and parentheses, so fields count from the last ')'.
+/// Iterates `rest.split_whitespace()` directly without allocating a `Vec<&str>`.
 fn parse_stat(pid: i32, stat: &str) -> Option<ProcInfo> {
-    let (tick_ms, page_kb) = units();
+    let (hz, page_kb) = units();
+    parse_stat_with_units(pid, stat, hz, page_kb)
+}
+
+fn parse_stat_with_units(pid: i32, stat: &str, hz: u64, page_kb: u64) -> Option<ProcInfo> {
     let (head, rest) = stat.rsplit_once(')')?;
     let comm = head.split_once('(')?.1;
     // after "(comm)": [0]=state [1]=ppid [2]=pgrp [3]=session [11..=14]=utime,stime,cutime,cstime [21]=rss
-    let f: Vec<&str> = rest.split_whitespace().collect();
-    let num = |i: usize| f.get(i)?.parse::<i64>().ok();
+    let mut state = "";
+    let mut ppid = None;
+    let mut pgid = None;
+    let mut sid = None;
+    let mut cpu_ticks: u64 = 0;
+    let mut rss_pages = None;
+    for (i, tok) in rest.split_whitespace().enumerate() {
+        match i {
+            0 => state = tok,
+            1 => ppid = tok.parse::<i32>().ok(),
+            2 => pgid = tok.parse::<i32>().ok(),
+            3 => sid = tok.parse::<i32>().ok(),
+            11..=14 => {
+                if let Ok(v) = tok.parse::<i64>() {
+                    cpu_ticks = cpu_ticks.saturating_add(u64::try_from(v).unwrap_or(0));
+                }
+            }
+            21 => {
+                rss_pages = tok
+                    .parse::<i64>()
+                    .ok()
+                    .map(|v| u64::try_from(v).unwrap_or(0));
+                break;
+            }
+            _ => {}
+        }
+    }
     Some(ProcInfo {
         pid,
-        ppid: num(1)? as i32,
-        pgid: num(2)? as i32,
-        sid: num(3)? as i32,
-        zombie: f.first() == Some(&"Z"),
+        ppid: ppid?,
+        pgid: pgid?,
+        sid: sid?,
+        zombie: state == "Z",
         comm: comm.to_string(),
-        rss_kb: num(21)? as u64 * page_kb,
+        rss_kb: rss_pages?.saturating_mul(page_kb),
         // cutime/cstime are already finished children, they do not overlap the live ones
-        cpu_ms: (11..=14).filter_map(num).sum::<i64>() as u64 * tick_ms,
+        cpu_ms: ticks_to_ms(cpu_ticks, hz),
         ..Default::default()
     })
 }
@@ -110,6 +155,11 @@ pub fn args(pid: i32) -> Option<Vec<String>> {
 /// Environment of a process as `KEY=value` (own user's processes only).
 pub fn env(pid: i32) -> Option<Vec<String>> {
     nul_list(pid, "environ")
+}
+
+/// Reads argv and environment together (single `sysctl(KERN_PROCARGS2)` on macOS).
+pub fn args_and_env(pid: i32) -> (Option<Vec<String>>, Option<Vec<String>>) {
+    (args(pid), env(pid))
 }
 
 /// Path of a process's executable (own user's processes only).
@@ -298,5 +348,52 @@ mod tests {
         assert!(!p.zombie && p.rss_kb > 0);
         let z = super::parse_stat(1, &s.replace(" S ", " Z ")).expect("parses");
         assert!(z.zombie);
+    }
+
+    #[test]
+    fn parse_stat_with_units_high_hz_and_negative_or_large_fields() {
+        // 1 tick at hz=2000 -> 0ms; 10 ticks -> 5ms; 2001 ticks -> 1000ms (no early division loss).
+        assert_eq!(super::ticks_to_ms(1, 2000), 0);
+        assert_eq!(super::ticks_to_ms(10, 2000), 5);
+        assert_eq!(super::ticks_to_ms(2001, 2000), 1000);
+        assert_eq!(super::ticks_to_ms(u64::MAX, 100), u64::MAX / 100);
+
+        let s = "99 (worker) S 1 90 91 0 -1 0 0 0 0 0 500 500 500 501 20 0 1 0 0 0 100 0";
+        let p = super::parse_stat_with_units(99, s, 2000, 4).expect("parses");
+        assert_eq!(p.cpu_ms, 1000);
+        assert_eq!(p.rss_kb, 400);
+
+        // Negative cpu ticks and rss clamp cleanly to 0; huge rss saturates instead of overflowing.
+        let neg = "100 (bad) S 1 90 91 0 -1 0 0 0 0 0 -5 -1 0 0 20 0 1 0 0 0 -10 0";
+        let pn = super::parse_stat_with_units(100, neg, 100, 4).expect("parses");
+        assert_eq!(pn.cpu_ms, 0);
+        assert_eq!(pn.rss_kb, 0);
+
+        let huge = format!(
+            "101 (big) S 1 90 91 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 {} 0",
+            i64::MAX
+        );
+        let ph = super::parse_stat_with_units(101, &huge, 100, 4).expect("parses");
+        assert_eq!(ph.rss_kb, u64::MAX);
+    }
+
+    #[test]
+    fn args_and_env_reads_self() {
+        let pid = std::process::id() as i32;
+        let (args, env) = super::args_and_env(pid);
+        assert!(args.is_some_and(|a| !a.is_empty()));
+        assert!(env.is_some_and(|e| !e.is_empty()));
+    }
+
+    #[test]
+    fn proc_info_if_filters_and_preserves_self() {
+        let pid = std::process::id() as i32;
+        assert!(super::proc_info_if(pid, |_| false).is_none());
+        let p = super::proc_info_if(pid, |info| info.pid == pid).expect("self");
+        assert_eq!(p.pid, pid);
+        // Full proc_info keeps zombies visible (regression check for predicate signature).
+        let p_full = super::proc_info(pid).expect("self");
+        assert_eq!(p_full.pid, pid);
+        assert_eq!(p_full.sid, p.sid);
     }
 }
