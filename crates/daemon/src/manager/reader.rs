@@ -196,7 +196,7 @@ impl Manager {
     ) -> anyhow::Result<()> {
         let session = Arc::clone(session);
         let reg = self.reg.clone();
-        let assign_lock = Arc::clone(&self.assign_lock);
+        let assign_lock = self.assign_lock.clone();
         let mut extractor = if session.headless {
             protoagent_core::extract::Extractor::disabled(session.extracted_path.clone())
         } else {
@@ -261,13 +261,22 @@ impl Manager {
                                                         &reg.home, &workdir,
                                                     )
                                                 {
-                                                    let _guard = assign_lock.lock().unwrap();
-                                                    if let Ok(mut a) = store.get(&session.name) {
-                                                        if a.agent_session_id.is_empty() {
-                                                            a.agent_session_id = sid;
-                                                            let _ = store.save(&a);
-                                                            reg.projects_changed();
+                                                    let proj_lock =
+                                                        assign_lock.for_project(&store.workdir);
+                                                    let mut changed = false;
+                                                    {
+                                                        let _guard = proj_lock.lock().unwrap();
+                                                        if let Ok(mut a) = store.get(&session.name)
+                                                        {
+                                                            if a.agent_session_id.is_empty() {
+                                                                a.agent_session_id = sid;
+                                                                let _ = store.save(&a);
+                                                                changed = true;
+                                                            }
                                                         }
+                                                    }
+                                                    if changed {
+                                                        reg.projects_changed();
                                                     }
                                                 }
                                             }
@@ -393,6 +402,7 @@ impl Manager {
                         },
                     );
                 });
+                reg.unregister_pid(pid, &session);
                 reg.persist(); // stopped/failed sessions are not resumed on the next start
             })?;
         Ok(())

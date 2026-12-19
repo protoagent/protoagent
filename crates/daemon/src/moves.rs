@@ -10,6 +10,7 @@ use protoagent_core::backend::{backend, MoveBundle};
 use protoagent_core::profiles::Profile;
 use protoagent_core::store::{new_id, Assignment, AssignmentStatus, Store};
 use protoagent_protocol::{now_rfc3339, MoveFile, MovePackage, MovePlan};
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -25,6 +26,20 @@ const STALE: Duration = Duration::from_secs(24 * 3600);
 const MAX_MOVE_FILE: u64 = 256 << 20;
 /// Upper bound on total bytes across one move package (512 MiB).
 const MAX_MOVE_TOTAL: u64 = 512 << 20;
+/// Number of tracked move package size entries before pruning nonexistent dirs.
+const MAX_MOVE_SIZE_CACHE: usize = 64;
+
+#[derive(Default)]
+struct MovePkgSize {
+    total: u64,
+    files: HashMap<PathBuf, u64>,
+}
+
+/// Incrementally tracked per-package byte totals for `move_write`.
+#[derive(Default)]
+pub(crate) struct MoveSizes {
+    packages: HashMap<String, MovePkgSize>,
+}
 
 /// How long each step of a move took, for one daemon log line: `stop 0.10s, bundle 0.31s`.
 struct Laps {
@@ -74,7 +89,8 @@ impl Manager {
         laps.lap("stop");
         let plan = plan_of(&a, &profile, bundle)?;
         let token = new_id();
-        let dir = self.moves_dir().join(&token);
+        self.prune_stale_moves();
+        let dir = self.moves_root().join(&token);
         std::fs::create_dir_all(&dir)?;
         let mut head = String::new();
         if !plan.branch.is_empty() {
@@ -143,35 +159,82 @@ impl Manager {
     }
 
     pub fn move_write(&self, token: &str, name: &str, off: u64, data: &[u8]) -> anyhow::Result<()> {
+        self.move_write_with_limits(token, name, off, data, MAX_MOVE_FILE, MAX_MOVE_TOTAL)
+    }
+
+    fn move_write_with_limits(
+        &self,
+        token: &str,
+        name: &str,
+        off: u64,
+        data: &[u8],
+        max_file: u64,
+        max_total: u64,
+    ) -> anyhow::Result<()> {
         let end = off
             .checked_add(data.len() as u64)
-            .filter(|&n| n <= MAX_MOVE_FILE)
+            .filter(|&n| n <= max_file)
             .ok_or_else(|| anyhow::anyhow!("move file \"{name}\" exceeds size limit"))?;
         let dir = self.package_dir(token)?;
         let path = self.package_file(token, name)?;
-        let cur_len = std::fs::metadata(&path).map_or(0, |m| m.len());
-        let growth = end.saturating_sub(cur_len);
-        if growth > 0 {
-            let total: u64 = walk(&dir)
-                .into_iter()
-                .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
-                .sum();
-            anyhow::ensure!(
-                total.saturating_add(growth) <= MAX_MOVE_TOTAL,
-                "move package exceeds size limit"
-            );
+        let growth = {
+            let mut sizes = self.move_sizes.lock().unwrap();
+            if sizes.packages.len() > MAX_MOVE_SIZE_CACHE {
+                let root = self.moves_root();
+                sizes.packages.retain(|tok, _| root.join(tok).exists());
+            }
+            let pkg = sizes.packages.entry(token.to_string()).or_insert_with(|| {
+                let mut total = 0u64;
+                let mut files = HashMap::new();
+                for p in walk(&dir) {
+                    if let Ok(m) = std::fs::metadata(&p) {
+                        let len = m.len();
+                        total = total.saturating_add(len);
+                        files.insert(p, len);
+                    }
+                }
+                MovePkgSize { total, files }
+            });
+            let cur_len = pkg.files.get(&path).copied().unwrap_or(0);
+            let growth = end.saturating_sub(cur_len);
+            if growth > 0 {
+                anyhow::ensure!(
+                    pkg.total.saturating_add(growth) <= max_total,
+                    "move package exceeds size limit"
+                );
+            }
+            growth
+        };
+        let write_res: anyhow::Result<()> = (|| {
+            if let Some(p) = path.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)?;
+            f.seek(SeekFrom::Start(off))?;
+            f.write_all(data)?;
+            Ok(())
+        })();
+        let mut sizes = self.move_sizes.lock().unwrap();
+        match write_res {
+            Ok(()) => {
+                if let Some(pkg) = sizes.packages.get_mut(token) {
+                    if growth > 0 {
+                        pkg.total = pkg.total.saturating_add(growth);
+                        pkg.files.insert(path, end);
+                    }
+                }
+                Ok(())
+            }
+            Err(e) => {
+                // Drop cached totals so the next write resyncs from disk.
+                sizes.packages.remove(token);
+                Err(e)
+            }
         }
-        if let Some(p) = path.parent() {
-            std::fs::create_dir_all(p)?;
-        }
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)?;
-        f.seek(SeekFrom::Start(off))?;
-        f.write_all(data)?;
-        Ok(())
     }
 
     pub fn move_import(&self, workdir: &str, pkg: MovePackage) -> anyhow::Result<Assignment> {
@@ -180,6 +243,7 @@ impl Manager {
         let src: Assignment = serde_json::from_value(pkg.assignment.clone())?;
         let profile = self.resolve_profile(&store.workdir.to_string_lossy(), &src.agent)?;
         let bundle = move_bundle_for(&profile, &src.agent)?;
+        self.prune_stale_moves();
         let dir = self.package_dir(&pkg.token)?;
         let id = new_id();
         let branch = pkg.plan.branch.clone();
@@ -211,9 +275,10 @@ impl Manager {
         }
         bundle.import(&profile, &cwd, sid, &dir.join(CONVO))?;
         laps.lap("conversation");
-        let creating = self.assign_lock.lock().unwrap();
-        let taken =
-            |n: &str| store.name_taken(n) || creating.contains(&(store.workdir.clone(), n.into()));
+        let proj_lock = self.assign_lock.for_project(&store.workdir);
+        let creating = proj_lock.lock().unwrap();
+        let existing = store.taken_names();
+        let taken = |n: &str| existing.contains(n) || creating.contains(n);
         let mut name = src.name.clone();
         let mut n = 2;
         while taken(&name) {
@@ -236,6 +301,7 @@ impl Manager {
         store.save(&a)?;
         drop(creating);
         let _ = std::fs::remove_dir_all(&dir);
+        self.move_sizes.lock().unwrap().packages.remove(&pkg.token);
         let r = self.assignment_open(workdir, &a.id);
         laps.lap("start");
         dinfo!("daemon", "move import into {workdir}: {laps}");
@@ -264,18 +330,31 @@ impl Manager {
         Ok((store, a, profile, bundle))
     }
 
-    /// `<home>/moves`, with packages older than [`STALE`] removed.
-    fn moves_dir(&self) -> PathBuf {
-        let dir = self.reg.home.join("moves");
+    /// `<home>/moves` without scanning/pruning (hot path for `move_read`/`move_write`).
+    fn moves_root(&self) -> PathBuf {
+        self.reg.home.join("moves")
+    }
+
+    /// Removes move packages older than [`STALE`] and drops their cached byte totals.
+    fn prune_stale_moves(&self) {
+        let dir = self.moves_root();
+        let mut removed = Vec::new();
         for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let old = (e.metadata().and_then(|m| m.modified()).ok())
                 .and_then(|t| t.elapsed().ok())
                 .is_some_and(|age| age > STALE);
-            if old {
-                let _ = std::fs::remove_dir_all(e.path());
+            if old && std::fs::remove_dir_all(e.path()).is_ok() {
+                if let Some(tok) = e.file_name().to_str() {
+                    removed.push(tok.to_string());
+                }
             }
         }
-        dir
+        if !removed.is_empty() {
+            let mut sizes = self.move_sizes.lock().unwrap();
+            for tok in removed {
+                sizes.packages.remove(&tok);
+            }
+        }
     }
 
     /// The folder of package `token`; the token comes from a client, so it may not leave `moves`.
@@ -284,7 +363,7 @@ impl Manager {
             !token.is_empty() && token.chars().all(|c| c.is_ascii_alphanumeric()),
             "bad move token \"{token}\""
         );
-        Ok(self.moves_dir().join(token))
+        Ok(self.moves_root().join(token))
     }
 
     /// File `name` of package `token`; the name comes from a client, so it may not leave the folder.
@@ -508,5 +587,35 @@ mod tests {
             "duplicate import must be refused"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_write_enforces_total_size_limit_incrementally() {
+        let home = std::env::temp_dir().join(format!("pa-move-size-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let m = Manager::new(home.clone(), std::process::id() as i32);
+
+        m.move_write_with_limits("tok1", "a.bin", 0, b"123456", 16, 10)
+            .unwrap();
+        // Overwriting existing bytes does not grow total size.
+        m.move_write_with_limits("tok1", "a.bin", 0, b"abcdef", 16, 10)
+            .unwrap();
+        // Second file fits within total budget (6 + 4 = 10).
+        m.move_write_with_limits("tok1", "b.bin", 0, b"wxyz", 16, 10)
+            .unwrap();
+        // Exceeding total budget is rejected without modifying existing files.
+        assert!(m
+            .move_write_with_limits("tok1", "c.bin", 0, b"!", 16, 10)
+            .is_err());
+        assert!(!home.join("moves/tok1/c.bin").exists());
+        assert_eq!(
+            std::fs::read(home.join("moves/tok1/a.bin")).unwrap(),
+            b"abcdef"
+        );
+        assert_eq!(
+            std::fs::read(home.join("moves/tok1/b.bin")).unwrap(),
+            b"wxyz"
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

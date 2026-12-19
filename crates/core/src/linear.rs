@@ -141,10 +141,9 @@ impl Drop for BusyGuard<'_> {
 pub fn poll(p: &std::sync::Mutex<Poller>, items: &[protoagent_protocol::LinearItem]) -> View {
     let now = crate::time::unix_now();
     let mut out = View::default();
-    // URLs due, grouped by key; a project without a key answers right away
-    let mut due: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    let busy = {
-        let mut g = p.lock().unwrap();
+    let mut stale: Vec<(&str, String, String)> = Vec::new();
+    {
+        let g = p.lock().unwrap();
         for it in items {
             let Some(id) = issue_id(&it.url) else {
                 continue;
@@ -156,31 +155,51 @@ pub fn poll(p: &std::sync::Mutex<Poller>, items: &[protoagent_protocol::LinearIt
                 }
                 continue;
             }
-            match project_key(&it.dir) {
-                Some(k) => due
-                    .entry(k)
-                    .or_default()
-                    .push((it.url.clone(), id.to_string())),
-                None => {
-                    let error = format!("no {KEY_VAR} in {}/{ENV_FILE}", it.dir);
-                    out.entries.insert(
-                        it.url.clone(),
-                        Entry {
-                            error,
-                            ..Entry::default()
-                        },
-                    );
-                }
+            stale.push((it.dir.as_str(), it.url.clone(), id.to_string()));
+        }
+        if g.busy || stale.is_empty() {
+            return out;
+        }
+    }
+    // Read `.env.proto` outside the poller mutex and at most once per unique project dir.
+    let mut keys_by_dir: std::collections::HashMap<&str, Option<String>> =
+        std::collections::HashMap::new();
+    let mut due: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for (dir, url, id) in stale {
+        let key = keys_by_dir
+            .entry(dir)
+            .or_insert_with(|| project_key(dir))
+            .as_deref();
+        match key {
+            Some(k) => due.entry(k.to_string()).or_default().push((url, id)),
+            None => {
+                let error = format!("no {KEY_VAR} in {dir}/{ENV_FILE}");
+                out.entries.insert(
+                    url,
+                    Entry {
+                        error,
+                        ..Entry::default()
+                    },
+                );
             }
         }
-        if !g.busy && !due.is_empty() {
-            Some(BusyGuard::new(p, &mut g))
-        } else {
-            None
-        }
-    };
-    let Some(busy) = busy else {
+    }
+    if due.is_empty() {
         return out;
+    }
+    let busy = {
+        let mut g = p.lock().unwrap();
+        if g.busy {
+            for list in due.values() {
+                for (url, _) in list {
+                    if let Some(e) = g.cache.get(url) {
+                        out.entries.insert(url.clone(), e.clone());
+                    }
+                }
+            }
+            return out;
+        }
+        BusyGuard::new(p, &mut g)
     };
     let mut got = Vec::new();
     for (key, list) in &due {

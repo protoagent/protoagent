@@ -283,6 +283,15 @@ impl Store {
             .any(|a| a.name == name)
     }
 
+    /// Snapshot of all assignment names on disk (avoids re-listing per candidate name).
+    pub fn taken_names(&self) -> std::collections::HashSet<String> {
+        self.list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| a.name)
+            .collect()
+    }
+
     /// All assignment data on disk: JSON, artifacts, stats, output history.
     /// Shared list for both dashboard size reporting and deletion so they stay in sync.
     pub fn data_files(&self, id: &str) -> Vec<PathBuf> {

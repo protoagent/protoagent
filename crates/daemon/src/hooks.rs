@@ -4,6 +4,17 @@
 use crate::turn::{Asker, Event};
 use serde_json::Value;
 
+/// Parses a hook payload once into `(session_id, event)` (Claude Code or OpenAI Codex CLI).
+pub fn parse_hook(raw: &str) -> (Option<String>, Option<Event>) {
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return (None, None);
+    };
+    (
+        claude_session_id_value(&v).or_else(|| codex_session_id_value(&v)),
+        claude_value(&v).or_else(|| codex_value(&v)),
+    )
+}
+
 /// The event an agent hook reports (Claude Code or OpenAI Codex CLI), or `None` for one that
 /// says nothing about the turn.
 pub fn parse(raw: &str) -> Option<Event> {
@@ -156,5 +167,32 @@ mod tests {
         assert_eq!(session_id(raw).as_deref(), Some("th-123"));
         assert_eq!(parse(r#"{"type":"other"}"#), None);
         assert_eq!(session_id(r#"{"type":"other","thread-id":"th-123"}"#), None);
+    }
+
+    #[test]
+    fn parse_hook_extracts_session_id_and_event_in_one_pass() {
+        let stop =
+            r#"{"hook_event_name":"Stop","session_id":"s-1","last_assistant_message":"done"}"#;
+        assert_eq!(
+            parse_hook(stop),
+            (Some("s-1".into()), Some(Event::TurnEnd("done".into())))
+        );
+        let submit = r#"{"hook_event_name":"UserPromptSubmit","session_id":"s-2"}"#;
+        assert_eq!(
+            parse_hook(submit),
+            (Some("s-2".into()), Some(Event::Submit))
+        );
+        let note = r#"{"hook_event_name":"Notification","session_id":"s-3","message":"hi"}"#;
+        assert_eq!(
+            parse_hook(note),
+            (None, Some(Event::Prompt(Asker::Main, "hi".into())))
+        );
+        let codex =
+            r#"{"type":"agent-turn-complete","thread-id":"th-9","last-assistant-message":"ok"}"#;
+        assert_eq!(
+            parse_hook(codex),
+            (Some("th-9".into()), Some(Event::TurnEnd("ok".into())))
+        );
+        assert_eq!(parse_hook("not json"), (None, None));
     }
 }

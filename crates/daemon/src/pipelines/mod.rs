@@ -241,7 +241,7 @@ impl Manager {
             .spawn(move || {
                 let mut seen = 0;
                 loop {
-                    seen = m.reg.wait_change(seen, Duration::from_secs(60));
+                    seen = m.reg.wait_lifecycle_change(seen, Duration::from_secs(60));
                     // full: the engine has work queued and will look at the sessions anyway
                     if let Err(TrySendError::Disconnected(_)) = watch.try_send(Msg::Wake) {
                         return;

@@ -1,5 +1,5 @@
 use crate::hub::{Hub, HubEvent};
-use crate::lock_order::{self, Ranked, RankedGuard};
+use crate::lock_order::{self, Ranked, RankedGuard, RankedRwLock};
 use crate::log::RotatingLog;
 use crate::pty::PtyChild;
 use crate::turn::{Event, Turn};
@@ -597,9 +597,11 @@ pub const HEADLESS_TAIL: usize = 16 * 1024 * 1024;
 /// A lock on the left may be held while taking one on its right, never the reverse:
 ///
 /// - `Manager::spawn_lock` → everything below: a spawn holds it across registry lookups,
-///   `persist` and the new session's `child`. Nothing takes it while holding another lock.
-/// - `persist_lock` → `sessions` → `Session::turn` → `Session::info` (`persist_now` snapshots every session).
-/// - `sessions` → `Session::child` (reaper, `health`), `sessions` → `Session::turn` → `Session::info`
+///   and the new session's `child` (while `live_sessions()` and `persist_now()` run outside it).
+///   Nothing takes it while holding another lock.
+/// - `persist_lock` → `sessions` (`RwLock`, read-mostly) → `Session::turn` → `Session::info`
+///   (`persist_now` snapshots every session).
+/// - `sessions` → `Session::child` (`health`), `sessions` → `Session::turn` → `Session::info`
 ///   (`sid_taken`, `list`, watchdog), `sessions` → `exits` (watchdog prunes it).
 /// - `Session::turn` → `Session::info` (`on_turn`, `set_status`).
 /// - `Session::info` → `Session::child` (`set_status` reads the pid); the watchdog lets go
@@ -608,26 +610,28 @@ pub const HEADLESS_TAIL: usize = 16 * 1024 * 1024;
 ///   appends, feeds the screen and broadcasts under the log lock; attach reads the tail or
 ///   the screen snapshot and subscribes under it. A stopped session's screen is built from
 ///   the log tail on first use, under the log lock too (`Session::screen_locked`).
-/// - `Manager::assign_lock` is a leaf: it guards assignment files only, and its holders
-///   (`assignments.rs`, discovery) take no other lock under it and call `ensure` / `delete`
-///   (`spawn_lock`) only before taking it or after letting it go. `assignment_create` checks
-///   the role's live session before taking it and runs `git worktree add` between two holds.
+/// - `Manager::assign_lock` is a per-project leaf: it guards one project's assignment files
+///   only, and its holders (`assignments.rs`, `moves.rs`, discovery, `follow_session_id`) take
+///   no other lock under it and call `reg.projects_changed()` / `ensure` / `delete` only after
+///   releasing it.
 /// - `Manager::watch_cache` → `sessions` (`watch_update` lists under it, one build per
 ///   generation).
 /// - `Session::child` → `PtyChild::done` (`finish` sets it while taking the child).
-/// - `exits`, `changes`, `PersistWorker::state`, `PtyChild::done` and the `PtyChild`
-///   writer/master locks are leaves.
+/// - `pid_index`, `exits`, `changes`, `PersistWorker::state`, `PtyChild::done` and the
+///   `PtyChild` writer/master locks are leaves.
 ///
-/// These locks are `lock_order::Ranked`: debug builds panic on an acquire against this
-/// order, as the total order `spawn_lock` → `persist_lock` → `sessions` → turn → info →
-/// child → log → screen → feed → echo → the `Session` leaves (`asks`, `replies`, `scope`,
-/// `loop_scan`) → the condvar leaves (`exits`, `changes`, `PtyChild::done`). A condvar wait
-/// (`RankedGuard::wait_timeout_while`) lets go of the rank while the lock is released.
-/// `assign_lock`, `watch_cache`, `PersistWorker` and the `PtyChild` writer/master are not
-/// ranked.
+/// These locks are `lock_order::Ranked` / `RankedRwLock`: debug builds panic on an acquire
+/// against this order, as the total order `spawn_lock` → `persist_lock` → `sessions` → turn →
+/// info → child → log → screen → feed → echo → the leaves (`asks`, `replies`, `scope`,
+/// `loop_scan`, `pid_index`) → the condvar leaves (`exits`, `changes`, `PtyChild::done`). A
+/// condvar wait (`RankedGuard::wait_timeout_while`) lets go of the rank while the lock is
+/// released. `assign_lock`, `watch_cache`, `PersistWorker` and the `PtyChild` writer/master
+/// are not ranked.
 #[derive(Clone)]
 pub struct Registry {
-    pub sessions: Arc<Ranked<HashMap<String, Arc<Session>>, { lock_order::SESSIONS }>>,
+    pub sessions: Arc<RankedRwLock<HashMap<String, Arc<Session>>, { lock_order::SESSIONS }>>,
+    /// pid → live session for O(1) reaper lookup (updated on spawn, exit finalize, and delete).
+    pub pid_index: Arc<Ranked<HashMap<i32, Arc<Session>>, { lock_order::LEAF }>>,
     /// pid → exit code. Written by the reaper thread, read by the session reader on EOF.
     /// The condvar wakes readers waiting for a code (`record_exit`, `wait_exit`).
     pub exits: Arc<(
@@ -644,8 +648,12 @@ pub struct Registry {
     /// snapshot+write sessions.json one at a time — a later snapshot is not overwritten by an earlier one.
     persist_lock: Arc<Ranked<(), { lock_order::PERSIST }>>,
     persist_worker: Arc<PersistWorker>,
-    /// generation of the session list; watchers wait on it (`notify`, `wait_change`)
-    changes: Arc<(Ranked<u64, { lock_order::SIGNAL }>, std::sync::Condvar)>,
+    /// `(all_gen, lifecycle_gen)` generations; watchers wait on `all_gen` while `pipeline-watch`
+    /// waits on `lifecycle_gen` so pure metrics pushes do not wake the pipeline engine.
+    changes: Arc<(
+        Ranked<(u64, u64), { lock_order::SIGNAL }>,
+        std::sync::Condvar,
+    )>,
     /// generation of project data clients cache (`SessionsUpdate::projects_gen`)
     projects_gen: Arc<AtomicU64>,
 }
@@ -687,14 +695,14 @@ impl Drop for PersistWorker {
 }
 
 fn write_sessions_snapshot(
-    sessions: &Ranked<HashMap<String, Arc<Session>>, { lock_order::SESSIONS }>,
+    sessions: &RankedRwLock<HashMap<String, Arc<Session>>, { lock_order::SESSIONS }>,
     persist_lock: &Ranked<(), { lock_order::PERSIST }>,
     home: &std::path::Path,
     worker: &PersistWorker,
 ) {
     let _guard = persist_lock.lock().unwrap();
     let mut infos: Vec<SessionInfo> = {
-        let reg = sessions.lock().unwrap();
+        let reg = sessions.read().unwrap();
         reg.values().map(|s| s.snapshot()).collect()
     };
     infos.sort_by(|a, b| a.name.cmp(&b.name));
@@ -710,7 +718,8 @@ fn write_sessions_snapshot(
 impl Registry {
     pub fn new(home: PathBuf) -> Self {
         Self {
-            sessions: Arc::new(Ranked::new(HashMap::new())),
+            sessions: Arc::new(RankedRwLock::new(HashMap::new())),
+            pid_index: Arc::default(),
             exits: Arc::default(),
             logs_dir: protoagent_core::paths::logs_dir(&home),
             home,
@@ -722,15 +731,39 @@ impl Registry {
         }
     }
 
-    /// Something in the session list changed (status, a session added or removed, stats).
+    pub fn register_pid(&self, pid: i32, session: Arc<Session>) {
+        self.pid_index.lock().unwrap().insert(pid, session);
+    }
+
+    pub fn unregister_pid(&self, pid: i32, session: &Arc<Session>) {
+        let mut idx = self.pid_index.lock().unwrap();
+        if idx.get(&pid).is_some_and(|cur| Arc::ptr_eq(cur, session)) {
+            idx.remove(&pid);
+        }
+    }
+
+    pub fn session_by_pid(&self, pid: i32) -> Option<Arc<Session>> {
+        self.pid_index.lock().unwrap().get(&pid).cloned()
+    }
+
+    /// Something in the session list changed (status, a session added or removed, turn state).
     pub fn notify(&self) {
         let (gen, cv) = &*self.changes;
-        *gen.lock().unwrap() += 1;
+        let mut g = gen.lock().unwrap();
+        g.0 += 1;
+        g.1 += 1;
+        cv.notify_all();
+    }
+
+    /// Pure metrics tick (rss, cpu, bytes): wakes session-list watchers, not `pipeline-watch`.
+    pub fn notify_metrics(&self) {
+        let (gen, cv) = &*self.changes;
+        gen.lock().unwrap().0 += 1;
         cv.notify_all();
     }
 
     pub fn generation(&self) -> u64 {
-        *self.changes.0.lock().unwrap()
+        self.changes.0.lock().unwrap().0
     }
 
     pub fn record_exit(&self, pid: i32, code: i32) {
@@ -815,7 +848,20 @@ impl Registry {
     pub fn wait_change(&self, seen: u64, timeout: std::time::Duration) -> u64 {
         let (gen, cv) = &*self.changes;
         let g = gen.lock().unwrap();
-        *g.wait_timeout_while(cv, timeout, |g| *g == seen).unwrap().0
+        g.wait_timeout_while(cv, timeout, |g| g.0 == seen)
+            .unwrap()
+            .0
+             .0
+    }
+
+    /// Waits until a lifecycle/turn change moves `lifecycle_gen` past `seen` or `timeout` passes.
+    pub fn wait_lifecycle_change(&self, seen: u64, timeout: std::time::Duration) -> u64 {
+        let (gen, cv) = &*self.changes;
+        let g = gen.lock().unwrap();
+        g.wait_timeout_while(cv, timeout, |g| g.1 == seen)
+            .unwrap()
+            .0
+             .1
     }
 
     /// sessions.json (v1 format). Not written during shutdown (see `shutdown`).
@@ -901,7 +947,7 @@ impl Registry {
 
     /// Sessions whose agent is running now.
     pub fn running(&self) -> usize {
-        let sessions = self.sessions.lock().unwrap();
+        let sessions = self.sessions.read().unwrap();
         sessions
             .values()
             .filter(|s| s.info.lock().unwrap().status == Status::Running)
@@ -912,7 +958,7 @@ impl Registry {
         // pids under the lock, /proc reads after: `Health` is the UI's latency ping, and
         // every `reg.get` waits on this lock
         let (sessions, pids): (usize, Vec<i32>) = {
-            let sessions = self.sessions.lock().unwrap();
+            let sessions = self.sessions.read().unwrap();
             let pids = sessions
                 .values()
                 .filter_map(|s| s.child.lock().unwrap().as_ref().map(|c| c.pid))
@@ -937,7 +983,7 @@ impl Registry {
     /// conversation id is already held by another daemon session
     pub fn sid_taken(&self, sid: &str, except: &str) -> bool {
         self.sessions
-            .lock()
+            .read()
             .unwrap()
             .values()
             .any(|s| s.name != except && s.info.lock().unwrap().agent_session_id == sid)
@@ -945,7 +991,7 @@ impl Registry {
 
     pub fn get(&self, name: &str) -> anyhow::Result<Arc<Session>> {
         self.sessions
-            .lock()
+            .read()
             .unwrap()
             .get(name)
             .cloned()
@@ -1267,5 +1313,56 @@ mod tests {
             None
         );
         assert!(reg.exits.0.lock().unwrap().waiting.is_empty());
+    }
+
+    #[test]
+    fn pid_index_tracks_sessions_and_guards_against_pid_reuse() {
+        let dir = std::env::temp_dir().join(format!("pa-pid-idx-{}", std::process::id()));
+        let reg = Registry::new(dir.clone());
+        let make = |name: &str| {
+            Arc::new(Session::new(
+                name,
+                "claude",
+                "true",
+                SessionInfo {
+                    name: name.into(),
+                    workdir: dir.display().to_string(),
+                    ..Default::default()
+                },
+                None,
+                &dir,
+            ))
+        };
+        let s1 = make("s1");
+        let s2 = make("s2");
+        reg.register_pid(1234, Arc::clone(&s1));
+        assert!(Arc::ptr_eq(&reg.session_by_pid(1234).unwrap(), &s1));
+
+        // PID reused by s2; late unregister of s1 must not evict s2.
+        reg.register_pid(1234, Arc::clone(&s2));
+        reg.unregister_pid(1234, &s1);
+        assert!(Arc::ptr_eq(&reg.session_by_pid(1234).unwrap(), &s2));
+
+        reg.unregister_pid(1234, &s2);
+        assert!(reg.session_by_pid(1234).is_none());
+    }
+
+    #[test]
+    fn notify_metrics_does_not_wake_lifecycle_waiters() {
+        let reg = Registry::new(std::env::temp_dir().join("pa-metrics-gen"));
+        let g0 = reg.generation();
+        let l0 = reg.changes.0.lock().unwrap().1;
+        reg.notify_metrics();
+        assert_eq!(reg.generation(), g0 + 1);
+        assert_eq!(
+            reg.wait_lifecycle_change(l0, std::time::Duration::from_millis(10)),
+            l0
+        );
+        reg.notify();
+        assert_eq!(reg.generation(), g0 + 2);
+        assert_eq!(
+            reg.wait_lifecycle_change(l0, std::time::Duration::from_millis(10)),
+            l0 + 1
+        );
     }
 }

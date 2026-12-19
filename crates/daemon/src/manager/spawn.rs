@@ -32,8 +32,9 @@ impl Manager {
             })?;
         let headless = assignment.as_ref().is_some_and(|a| a.headless);
         // the CLI takes no lock: two processes on one conversation silently fork its transcript
+        // (external live_sessions() check runs in the caller before taking `spawn_lock`)
         if !session_id.is_empty() {
-            let sessions = self.reg.sessions.lock().unwrap();
+            let sessions = self.reg.sessions.read().unwrap();
             if let Some(other) = sessions.values().find(|s| {
                 s.name != name
                     && s.status() == Status::Running
@@ -43,14 +44,6 @@ impl Manager {
                     "agent session {session_id} is already running in \"{}\"",
                     other.name
                 );
-            }
-            drop(sessions);
-            // the same conversation open outside the daemon (a terminal, an IDE)
-            if let Some(host) = protoagent_core::detect::live_sessions()
-                .get(&session_id)
-                .filter(|h| h.as_str() != "protoagent")
-            {
-                anyhow::bail!("agent session {session_id} is already open in {host}");
             }
         }
 
@@ -173,15 +166,14 @@ impl Manager {
             }
         }
 
+        let registered_pid = child.as_ref().map(|c| c.pid);
         self.reg
             .sessions
-            .lock()
+            .write()
             .unwrap()
             .insert(name.to_string(), Arc::clone(&session));
-        // synchronous: a crash right after a start must still find this session on disk
-        // (persist() writes nothing during shutdown; neither does this)
-        if !self.reg.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
-            self.reg.persist_now();
+        if let Some(pid) = registered_pid {
+            self.reg.register_pid(pid, Arc::clone(&session));
         }
         if let Some(marker) = discover_from {
             self.spawn_discovery(&session, profile.clone(), marker, cwd);
@@ -202,7 +194,7 @@ impl Manager {
         let name = session.name.clone();
         let session = Arc::clone(session);
         let reg = self.reg.clone();
-        let mgr_assign_lock = Arc::clone(&self.assign_lock);
+        let mgr_assign_lock = self.assign_lock.clone();
         let spawned = std::thread::Builder::new()
             .name(format!("discover-{}", session.name))
             .spawn(move || {
@@ -252,13 +244,20 @@ impl Manager {
                 }
                 reg.persist();
                 if let Some(store) = store {
-                    let _guard = mgr_assign_lock.lock().unwrap();
-                    if let Ok(mut a) = store.get(&session.name) {
-                        if a.agent_session_id.is_empty() {
-                            a.agent_session_id = sid;
-                            let _ = store.save(&a);
-                            reg.projects_changed();
+                    let proj_lock = mgr_assign_lock.for_project(&store.workdir);
+                    let mut changed = false;
+                    {
+                        let _guard = proj_lock.lock().unwrap();
+                        if let Ok(mut a) = store.get(&session.name) {
+                            if a.agent_session_id.is_empty() {
+                                a.agent_session_id = sid;
+                                let _ = store.save(&a);
+                                changed = true;
+                            }
                         }
+                    }
+                    if changed {
+                        reg.projects_changed();
                     }
                 }
             });

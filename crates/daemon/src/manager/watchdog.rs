@@ -158,7 +158,7 @@ impl Manager {
                             // (those that ignore SIGHUP: MCP and dev servers): the reader never sees
                             // EOF and the session would stay "running" forever. Same as stop():
                             // SIGTERM the group, SIGKILL whatever is left a second later.
-                            let leader = reg.sessions.lock().unwrap().values().find_map(|s| {
+                            let leader = reg.session_by_pid(pid.as_raw()).and_then(|s| {
                                 s.child
                                     .lock()
                                     .unwrap()
@@ -302,7 +302,7 @@ impl Manager {
                         // a snapshot: /proc reads and the process walk run without the registry
                         // lock, which every request, attach and the reaper wait on
                         let sessions: Vec<Arc<Session>> =
-                            reg.sessions.lock().unwrap().values().cloned().collect();
+                            reg.sessions.read().unwrap().values().cloned().collect();
                         for s in &sessions {
                             if s.status() != Status::Running {
                                 continue;
@@ -454,10 +454,9 @@ impl Manager {
                         let _ = slow_tx.try_send(batch);
                     }
                     if should_notify_watch(any_running, false, last_metrics_push.elapsed()) {
-                        // lifecycle/turn/badge changes push immediately; pure counter ticks
-                        // (rss_kb, cpu_ms, out_bytes) are coalesced to avoid 1 Hz full-list
-                        // broadcasts over SSH tunnels, and an idle daemon stays quiet
-                        reg.notify();
+                        // Pure counter ticks wake session-list watchers (coalesced) without
+                        // waking `pipeline-watch` or triggering SSH full-list storms when idle.
+                        reg.notify_metrics();
                         last_metrics_push = Instant::now();
                     }
                     std::thread::sleep(Duration::from_secs(1));

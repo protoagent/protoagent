@@ -976,7 +976,7 @@ mod tests {
         manager
             .reg
             .sessions
-            .lock()
+            .write()
             .unwrap()
             .insert(name.into(), Arc::clone(&session));
         session
@@ -1218,7 +1218,7 @@ mod tests {
                 None,
                 &dir.join("logs"),
             ));
-            manager.reg.sessions.lock().unwrap().insert(name, session);
+            manager.reg.sessions.write().unwrap().insert(name, session);
         }
 
         let (server_end, mut client_end) = UnixStream::pair().expect("pair");
