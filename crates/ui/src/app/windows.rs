@@ -20,6 +20,8 @@ pub struct OsWindows {
     pub main: Option<window::Id>,
     /// the other windows that are open
     pub open: std::collections::BTreeSet<window::Id>,
+    /// the OS window that currently has keyboard focus
+    pub focused: Win,
     /// groups or tabs waiting for their window to open, by the window
     pending: std::collections::BTreeMap<window::Id, PendingWindow>,
 }
@@ -118,6 +120,7 @@ impl App {
             Some(PendingWindow::MoveGroup(at)) => {
                 if let Some(grp) = self.ws.take_group(at) {
                     self.ws.adopt(Win::Os(id), grp);
+                    self.os.focused = Win::Os(id);
                     self.screen_after_move();
                     Task::none()
                 } else {
@@ -126,6 +129,7 @@ impl App {
             }
             Some(PendingWindow::OpenTab(session)) => {
                 self.ws.adopt(Win::Os(id), Group::new(session));
+                self.os.focused = Win::Os(id);
                 Task::none()
             }
             None => self.sync_windows(),
@@ -147,6 +151,9 @@ impl App {
             win => {
                 self.ws.merge_into_main(win);
                 self.os.open.remove(&id);
+                if self.os.focused == win {
+                    self.os.focused = Win::Main;
+                }
                 window::close(id)
             }
         }
@@ -154,7 +161,9 @@ impl App {
 
     /// A window got the OS focus: its focused group takes the keys.
     pub(crate) fn window_focused(&mut self, id: window::Id) {
-        self.ws.focus_window(self.os.win(id));
+        let win = self.os.win(id);
+        self.os.focused = win;
+        self.ws.focus_window(win);
     }
 
     /// Close the windows whose groups are gone (their last tab closed or moved away).
@@ -166,6 +175,9 @@ impl App {
             .collect();
         for id in &gone {
             self.os.open.remove(id);
+            if self.os.focused == Win::Os(*id) {
+                self.os.focused = Win::Main;
+            }
         }
         Task::batch(gone.into_iter().map(window::close))
     }

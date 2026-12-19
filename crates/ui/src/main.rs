@@ -665,7 +665,7 @@ impl App {
             return;
         }
         // the user is already looking at this session
-        let watched = (self.window_focused && self.screen == Screen::Terminal)
+        let watched = (self.window_focused && self.terminal_focused())
             .then(|| self.ws.focused_key())
             .flatten();
         for n in notes {
@@ -679,15 +679,39 @@ impl App {
         }
     }
 
-    /// Visible: every group's shown tab, on the terminal screen.
-    fn sync_visible(&self) {
-        let shown: Vec<&SessionKey> = if self.screen == Screen::Terminal {
-            self.ws.shown().collect()
-        } else {
-            Vec::new()
-        };
+    /// Active tabs currently visible across `Win::Main` (when on `Screen::Terminal`) and every
+    /// auxiliary OS window.
+    pub(crate) fn shown_sessions(&self) -> impl Iterator<Item = &SessionKey> {
+        self.ws.shown_with_main(self.screen == Screen::Terminal)
+    }
+
+    /// True when the `Files` workspace tab is visible in `Win::Main` (on `Screen::Terminal`)
+    /// or in any auxiliary OS window.
+    pub(crate) fn files_shown(&self) -> bool {
+        self.shown_sessions().any(|k| k.is_files())
+    }
+
+    /// True when the currently focused OS window is displaying a workspace pane grid
+    /// (`Win::Main` on `Screen::Terminal`, or an auxiliary `Win::Os(_)` window with panes).
+    pub(crate) fn terminal_focused(&self) -> bool {
+        match self.os.focused {
+            workspace::Win::Main => self.screen == Screen::Terminal,
+            workspace::Win::Os(_) => self.ws.area(self.os.focused).is_some(),
+        }
+    }
+
+    /// Visible: every group's shown tab across `Win::Main` (when on `Screen::Terminal`)
+    /// and every open auxiliary OS window.
+    pub(crate) fn sync_visible(&self) {
+        if self.ws.terms.is_empty() {
+            return;
+        }
+        let main_is_terminal = self.screen == Screen::Terminal;
         for (key, t) in &self.ws.terms {
-            let on = shown.contains(&key);
+            let on = self
+                .ws
+                .shown_with_main(main_is_terminal)
+                .any(|shown| shown == key);
             let mut s = t.shared.lock().unwrap();
             if s.visible != on {
                 s.visible = on;

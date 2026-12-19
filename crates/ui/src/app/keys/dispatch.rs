@@ -86,15 +86,23 @@ impl App {
     }
 
     /// An overlay takes the keys from a terminal under it.
-    pub(in crate::app) fn key_ctx(&self) -> Ctx {
+    pub(crate) fn key_ctx(&self) -> Ctx {
         match &self.queue.overlay {
             Overlay::Peek(_) | Overlay::Run(..) => Ctx::Peek,
             Overlay::Queue => Ctx::Queue,
-            Overlay::Closed => match self.screen {
-                Screen::Terminal => Ctx::Terminal,
-                Screen::Prs(..) => Ctx::Pr,
-                _ => Ctx::Screen,
-            },
+            Overlay::Closed => {
+                if self.os.focused != crate::workspace::Win::Main
+                    && self.ws.area(self.os.focused).is_some()
+                {
+                    Ctx::Terminal
+                } else {
+                    match self.screen {
+                        Screen::Terminal => Ctx::Terminal,
+                        Screen::Prs(..) => Ctx::Pr,
+                        _ => Ctx::Screen,
+                    }
+                }
+            }
         }
     }
 
@@ -137,7 +145,7 @@ impl App {
         }
         // the file browser's tab, focused, owns navigation keys (unless its code editor owns them)
         let files_on = self.ws.focused_key().is_some_and(|k| k.is_files());
-        if self.screen == Screen::Terminal && files_on && self.modal.is_none() {
+        if self.terminal_focused() && files_on && self.modal.is_none() {
             let cmd = m.command() || m.control();
             let is_ch = |ch: &str| {
                 [Some(&key), latin.as_ref()]

@@ -282,3 +282,33 @@ fn tabs_of_before_groups_merge() {
     assert_eq!(tabs(&ws), [vec!["a"], vec!["b", "c", "d"]]);
     assert_eq!(ws.focused_key(), Some(&SessionKey::local("c")));
 }
+
+#[test]
+fn shown_with_main_keeps_auxiliary_windows_when_main_hidden() {
+    use std::collections::BTreeSet;
+
+    let p = ProjectKey::local("/p");
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(SessionKey::local);
+    let files = SessionKey::files();
+    let mut ws = Workspace::default();
+    ws.open(&p, &a, None);
+    ws.open(&p, &b, None); // b active in Win::Main; a inactive
+    ws.open(&p, &c, Some(Axis::Vertical));
+    ws.open(&p, &d, None); // d active in split group; c inactive
+
+    let (aux_at, _) = ws.locate(&d).expect("d is open");
+    let grp = ws.take_group(aux_at).expect("aux group");
+    let os = Win::Os(iced::window::Id::unique());
+    ws.adopt(os, grp);
+    ws.adopt(os, Group::new(files.clone()));
+
+    let set = |it: Vec<&SessionKey>| it.into_iter().cloned().collect::<BTreeSet<_>>();
+    assert_eq!(
+        set(ws.shown_with_main(true).collect()),
+        BTreeSet::from([b, d.clone(), files.clone()])
+    );
+    assert_eq!(
+        set(ws.shown_with_main(false).collect()),
+        BTreeSet::from([d, files])
+    );
+}

@@ -395,8 +395,17 @@ impl Workspace {
 
     /// The sessions on screen: every group's active tab, in every window.
     pub fn shown(&self) -> impl Iterator<Item = &SessionKey> {
-        (self.areas.values())
-            .flat_map(|g| g.grid.iter())
+        self.shown_with_main(true)
+    }
+
+    /// The sessions actually visible on screen: `Win::Main`'s active tabs only when
+    /// `main_is_terminal` is true, plus every auxiliary `Win::Os(_)` window's active tabs
+    /// unconditionally (auxiliary windows always render their pane grid).
+    pub fn shown_with_main(&self, main_is_terminal: bool) -> impl Iterator<Item = &SessionKey> {
+        self.areas
+            .iter()
+            .filter(move |(win, _)| main_is_terminal || **win != Win::Main)
+            .flat_map(|(_, g)| g.grid.iter())
             .filter_map(|(_, grp)| grp.key())
     }
 }
