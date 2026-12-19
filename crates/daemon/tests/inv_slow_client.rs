@@ -94,7 +94,7 @@ fn slow_subscriber_is_cut_off_and_resumes_with_gap_and_tail() {
     let mut s = attach(&sock, 0);
     let mut cursor = loop {
         match next(&mut s) {
-            Frame::Output(_) => {}
+            Frame::Output(_) | Frame::Event(AttachEvent::Size { .. }) => {}
             Frame::Event(AttachEvent::TailEnd { offset }) => break offset,
             Frame::Event(e) => panic!("unexpected {e:?}"),
             Frame::Eof => panic!("EOF before TailEnd"),
@@ -163,6 +163,7 @@ fn slow_subscriber_is_cut_off_and_resumes_with_gap_and_tail() {
     let offset = loop {
         match next(&mut s) {
             Frame::Output(p) => snapshot.extend_from_slice(&p),
+            Frame::Event(AttachEvent::Size { .. }) => {}
             Frame::Event(AttachEvent::TailEnd { offset }) => break offset,
             Frame::Event(e) => panic!("unexpected {e:?}"),
             Frame::Eof => panic!("EOF before TailEnd"),

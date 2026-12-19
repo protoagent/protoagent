@@ -122,6 +122,9 @@ impl App {
                 if on {
                     for (key, t) in &self.ws.terms {
                         let mut s = t.shared.lock().unwrap();
+                        if !s.focused {
+                            continue;
+                        }
                         s.pending_pty = Some(s.want());
                         drop(s);
                         crate::term_cmd(key, crate::TermCmd::Wake);

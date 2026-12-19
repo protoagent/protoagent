@@ -986,11 +986,23 @@ impl Connection {
 
     /// `attach_at` that asks for a headless session's feed snapshot in place of its raw log
     /// (see `Request::Attach::feed`).
-    pub fn attach_with(mut self, name: &str, after_off: u64, feed: bool) -> Result<AttachStream> {
+    pub fn attach_with(self, name: &str, after_off: u64, feed: bool) -> Result<AttachStream> {
+        self.attach_mode(name, after_off, feed, crate::AttachMode::Interactive)
+    }
+
+    /// `attach_with` with an explicit [`crate::AttachMode`].
+    pub fn attach_mode(
+        mut self,
+        name: &str,
+        after_off: u64,
+        feed: bool,
+        mode: crate::AttachMode,
+    ) -> Result<AttachStream> {
         self.send(&Request::Attach {
             name: name.into(),
             after_off,
             feed,
+            mode,
         })?;
 
         let (tx, rx) = crossbeam_channel::bounded::<AttachFrame>(ATTACH_CHANNEL_CAP);

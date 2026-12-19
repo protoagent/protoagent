@@ -100,6 +100,11 @@ impl Screen {
         self.parser.advance(&mut self.term, data);
     }
 
+    /// Current terminal grid dimensions `(cols, rows)`.
+    pub fn size(&self) -> (u16, u16) {
+        (self.term.columns() as u16, self.term.screen_lines() as u16)
+    }
+
     /// Follows the PTY size, so the snapshot has the geometry the agent draws for.
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.term.resize(Size {

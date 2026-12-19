@@ -42,6 +42,29 @@ pub const PROTO_VERSION: u16 = 2;
 /// (set by `build.rs`).
 pub const VERSION: &str = env!("PROTOAGENT_VERSION");
 
+/// Client attachment mode for [`Request::Attach`].
+///
+/// Defaults to [`AttachMode::Interactive`] and is omitted on the wire when interactive so older
+/// daemons accept the request unchanged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachMode {
+    /// Full control: may send binary input and PTY resize frames.
+    #[default]
+    Interactive,
+    /// Observer only: receives output and events; daemon ignores binary input and resize frames.
+    ReadOnly,
+    /// Follows active PTY geometry: may send input, daemon ignores resize frames.
+    Follow,
+}
+
+impl AttachMode {
+    /// Returns `true` when `self` is [`AttachMode::Interactive`].
+    pub fn is_interactive(&self) -> bool {
+        matches!(self, Self::Interactive)
+    }
+}
+
 /// Frame flag: the payload is raw PTY bytes rather than JSON.
 pub const FLAG_BINARY: u8 = 0b0000_0001;
 /// Largest accepted payload, in bytes; bigger frames fail with [`FrameError::TooLarge`].
@@ -1209,6 +1232,9 @@ pub enum Request {
         /// instead of its raw log; an old daemon ignores it and sends the log
         #[serde(default)]
         feed: bool,
+        /// Attachment mode; omitted on the wire when `Interactive` for backward compatibility.
+        #[serde(default, skip_serializing_if = "AttachMode::is_interactive")]
+        mode: AttachMode,
     },
 }
 

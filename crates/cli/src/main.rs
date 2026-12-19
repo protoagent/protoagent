@@ -996,7 +996,8 @@ fn id(conn: &mut Connection, wd: &str, name: &str) -> Result<()> {
 fn log(mut conn: Connection, wd: &str, name: &str) -> Result<()> {
     use protoagent_protocol::client::AttachEvent;
     let a = find_assignment(&mut conn, wd, name)?;
-    let mut stream = conn.attach(&a.id)?;
+    let mut stream =
+        conn.attach_mode(&a.id, 0, false, protoagent_protocol::AttachMode::ReadOnly)?;
     let mut stdout = std::io::stdout();
     loop {
         match stream.pump(&mut stdout) {
@@ -1063,11 +1064,9 @@ fn daemon(restart: bool) -> Result<()> {
 fn run_attach(assignment_id: &str) -> Result<()> {
     use crossterm::event::{Event as CtEvent, KeyCode, KeyEventKind, KeyModifiers};
 
-    let mut stream = connect_with_daemon_autostart()?.attach(assignment_id)?;
+    let stream = connect_with_daemon_autostart()?.attach(assignment_id)?;
 
     crossterm::terminal::enable_raw_mode()?;
-    let size = crossterm::terminal::size().unwrap_or((80, 24));
-    let _ = stream.send_resize(size.0, size.1);
 
     let (tx, rx) = std::sync::mpsc::channel::<AttachInput>();
     std::thread::spawn(move || loop {
@@ -1181,9 +1180,8 @@ fn attach_loop(
             Err(_) => match reattach(assignment_id, stream.cursor, rx) {
                 Some(s) => {
                     stream = s;
-                    // reattach dropped the resizes queued while away and sent the terminal's size
+                    // reattach dropped the resizes queued while away and adopts the daemon's initial Size
                     own = crossterm::terminal::size().unwrap_or(own);
-                    pty = own;
                 }
                 None => return Ok(()),
             },
@@ -1204,9 +1202,6 @@ fn reattach(
             connect_with_daemon_autostart().and_then(|c| c.attach_at(assignment_id, cursor));
         if let Ok(mut stream) = attached {
             stream.cursor = cursor;
-            if let Ok((c, r)) = crossterm::terminal::size() {
-                let _ = stream.send_resize(c, r);
-            }
             return Some(stream);
         }
         std::thread::sleep(std::time::Duration::from_secs(1));

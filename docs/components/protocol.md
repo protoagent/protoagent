@@ -88,7 +88,7 @@ move_read_packed {token, name, off}  // ≤ MOVE_CHUNK_PACKED (2 MB) bytes of pa
 move_write_packed {token, name, off, data} // move_write with data from pack_chunk (cap `move_read_packed`)
 move_import {workdir, package}       // final step on target: unpack, start; new assignment
 watch                                // connect → SessionsUpdate stream
-attach  {name, after_off}            // connect → output stream
+attach  {name, after_off, feed?, mode?} // connect → output stream (mode: interactive|read_only|follow; omitted when interactive)
 ```
 
 Response — `{"id", "ok", "error"?, "code"?, "data"?}`. `data` for create/ensure is
@@ -167,6 +167,7 @@ After `attach` the connection becomes dedicated:
 server → ack {ok}
        → [Gap{dropped}]            // if cursor is stale
        → binary tail frames (≤32KB)
+       → [{"type":"size","cols","rows"}]  // PTY sessions: dimensions of the snapshot/stream
        → {"type":"tail_end","offset":N}   // N = history length; client cursor
        → [{"type":"status",...}; closes if session is no longer running]
        → live: binary output frames (accumulated data coalesced, ≤~256KB), {"type":"size","cols","rows"}
@@ -174,13 +175,26 @@ server → ack {ok}
 client → binary frames = PTY input; JSON {"type":"resize","cols","rows"}
 ```
 
-- PTY size has one owner, the daemon. Every resize (from any attach stream or `Request::Resize`)
-  goes to every live subscriber as `size`, in order with the output. A client's grid takes that
-  size (UI `TermShared::set_pty`), never its own, so output is parsed at the width the program
-  wrote it for; with several clients the last resize wins and the others show the PTY's grid
-  padded, or cropped from the top so the prompt stays in view (`TermShared::crop`). A client whose own size is not on the PTY sends it again when the user types
-  into it (UI `TermShared::reclaim`, CLI `attach_loop`) or its window gains focus. An old client
-  skips the unknown event; against an old daemon no `size` comes and the grid keeps its own size.
+- `AttachMode` controls client permissions on an attach stream (default `interactive`, omitted on the
+  wire so older daemons accept the request unchanged):
+  - `interactive`: may send binary PTY input and JSON resize frames.
+  - `read_only`: observer only (e.g. `protoagent log`); daemon ignores binary input and resize frames.
+  - `follow`: follows active PTY geometry; may send binary input, daemon ignores resize frames.
+- PTY size has one owner, the daemon. `Session::resize` updates the PTY (`TIOCSWINSZ`), the
+  daemon's `Screen`, `last_size`, and broadcasts `size` atomically under `child` -> `screen` lock
+  order so concurrent resizes never leave them out of sync. Clients adopt the initial `size`
+  emitted immediately before `tail_end` instead of unconditionally sending a resize on fresh attach
+  or reconnect. Every resize (from any interactive attach stream or `Request::Resize`) goes to
+  every live subscriber as `size`, in order with the output. A client's grid takes that size (UI
+  `TermShared::set_pty`), never its own, so output is parsed at the width the program wrote it for;
+  with several clients the last resize wins and the others show the PTY's grid padded, or cropped
+  from the top so the prompt stays in view (`TermShared::crop`). Unfocused panes do not push layout
+  resizes (`TermShared::fit` only queues `pending_pty` while focused), and a client whose own size
+  is not on the PTY sends it again when the user types into it (UI `TermShared::reclaim`, CLI
+  `attach_loop`) or its focused window gains focus. `TailEnd` ping-pong resizes are skipped for
+  headless sessions and unfocused or non-owning panes, and do not hold pooled connections across
+  the redraw sleep. An old client skips unknown events; against an old daemon no `size` comes and
+  the grid keeps its own size.
 
 - Tail: `after_off = 0` or stale cursor → session screen snapshot (modes,
   history, cells, cursor — escape sequences); otherwise — missed
