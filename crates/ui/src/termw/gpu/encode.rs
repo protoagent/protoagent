@@ -57,27 +57,29 @@ impl Geo {
         ]
     }
 
-    fn rects(&self, rects: &[Rect]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(rects.len() * RECT as usize);
+    fn rects(&self, rects: &[Rect], out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(rects.len() * RECT as usize);
         for r in rects {
             let (x0, y0) = (self.sx(r.x), self.sy(r.y));
             // at least one device pixel: thin lines (hollow cursor, underline) never vanish
             let x1 = self.sx(r.x + r.w).max(x0 + 1.0);
             let y1 = self.sy(r.y + r.h).max(y0 + 1.0);
-            push_f32(&mut out, &self.ndc(x0, y0, x1, y1));
-            push_f32(&mut out, &premul(r.color, self.linear));
+            push_f32(out, &self.ndc(x0, y0, x1, y1));
+            push_f32(out, &premul(r.color, self.linear));
         }
-        out
     }
 
-    /// Glyph instances and their count (glyphs without a bitmap are skipped).
+    /// Encodes glyph instances into `out` and returns their count (glyphs without a bitmap are skipped).
     fn glyphs<'a>(
         &self,
         atlas: &mut Atlas,
         queue: &wgpu::Queue,
         glyphs: impl Iterator<Item = &'a Glyph>,
-    ) -> (Vec<u8>, u32) {
-        let mut out = Vec::with_capacity(glyphs.size_hint().0 * GLYPH as usize);
+        out: &mut Vec<u8>,
+    ) -> u32 {
+        out.clear();
+        out.reserve(glyphs.size_hint().0 * GLYPH as usize);
         let mut count = 0;
         for g in glyphs {
             let cell = [
@@ -104,10 +106,10 @@ impl Geo {
                 let y0 = self.sy(g.y) + atlas.baseline - e.top as f32;
                 (e, [x0, y0, x0 + e.w as f32, y0 + e.h as f32])
             };
-            push_f32(&mut out, &self.ndc(quad[0], quad[1], quad[2], quad[3]));
+            push_f32(out, &self.ndc(quad[0], quad[1], quad[2], quad[3]));
             // atlas pixels, not 0..1: they stay valid when the atlas grows (#363)
             push_f32(
-                &mut out,
+                out,
                 &[
                     e.u as f32,
                     e.v as f32,
@@ -115,11 +117,11 @@ impl Geo {
                     (e.v + e.h) as f32,
                 ],
             );
-            push_f32(&mut out, &premul(g.color, self.linear));
-            push_f32(&mut out, &[if e.color { 1.0 } else { 0.0 }]);
+            push_f32(out, &premul(g.color, self.linear));
+            push_f32(out, &[if e.color { 1.0 } else { 0.0 }]);
             count += 1;
         }
-        (out, count)
+        count
     }
 }
 
@@ -142,7 +144,7 @@ impl shader::Primitive for GridPrimitive {
             scale.to_bits(),
             font_size().to_bits(),
         );
-        p.atlas.set_scale(scale);
+        let (sk, _) = p.atlas_for(scale);
         let geo = Geo {
             scale,
             origin: (bounds.x * scale, bounds.y * scale),
@@ -152,42 +154,49 @@ impl shader::Primitive for GridPrimitive {
             ch: cell_h(),
             half_spacing: super::super::letter_spacing() / 2.0,
         };
-        let epoch = p.atlas.epoch;
+        let atlas = p.atlases.get_mut(&sk).expect("atlas inserted above");
+        let epoch = atlas.epoch;
         let pane = p
             .panes
             .entry(self.pane)
             .or_insert_with(|| PaneBufs::new(device));
         pane.used = true;
-        // same content, size and scale: frame buffers are already right
-        if pane.key != Some(key) || pane.atlas_epoch != epoch {
-            let rects = geo.rects(&self.frame.rects);
-            let (glyphs, count) = geo.glyphs(&mut p.atlas, queue, self.frame.glyphs.iter());
-            let pane = p.panes.get_mut(&self.pane).expect("pane inserted above");
-            pane.rects.write(device, queue, &rects, RECT);
-            pane.glyphs.write(device, queue, &glyphs, GLYPH);
+        // same content, size, scale bucket, and atlas epoch: frame buffers are already right
+        if pane.key != Some(key) || pane.scale_key != sk || pane.atlas_epoch != epoch {
+            geo.rects(&self.frame.rects, &mut p.rect_scratch);
+            let count = geo.glyphs(atlas, queue, self.frame.glyphs.iter(), &mut p.glyph_scratch);
+            pane.rects.write(device, queue, &p.rect_scratch, RECT);
+            pane.glyphs.write(device, queue, &p.glyph_scratch, GLYPH);
             pane.rect_count = self.frame.rects.len() as u32;
             pane.glyph_count = count;
             pane.key = Some(key);
-            pane.atlas_epoch = p.atlas.epoch;
+            pane.scale_key = sk;
+            pane.atlas_epoch = atlas.epoch;
         }
-        let drawn = (self.cursor, key.1, key.2, key.3, p.atlas.epoch);
-        let pane = p.panes.get_mut(&self.pane).expect("pane inserted above");
-        if pane.cursor_drawn.as_ref() != Some(&drawn) {
-            let rects = geo.rects(self.cursor.rects());
-            let (glyph, count) = geo.glyphs(&mut p.atlas, queue, self.cursor.glyph.iter());
-            let pane = p.panes.get_mut(&self.pane).expect("pane inserted above");
-            pane.cursor_rects.write(device, queue, &rects, RECT);
-            pane.cursor_glyph.write(device, queue, &glyph, GLYPH);
+        let drawn = (self.cursor, key.1, key.2, key.3, atlas.epoch);
+        if pane.cursor_drawn.as_ref() != Some(&drawn) || pane.scale_key != sk {
+            geo.rects(self.cursor.rects(), &mut p.rect_scratch);
+            let count = geo.glyphs(atlas, queue, self.cursor.glyph.iter(), &mut p.glyph_scratch);
+            pane.cursor_rects
+                .write(device, queue, &p.rect_scratch, RECT);
+            pane.cursor_glyph
+                .write(device, queue, &p.glyph_scratch, GLYPH);
             pane.cursor_rect_count = self.cursor.len as u32;
             pane.cursor_glyph_count = count;
             pane.cursor_drawn = Some(drawn);
+            pane.scale_key = sk;
         }
         super::super::prof::add(&super::super::prof::PREP_NS, t_prep);
         if super::super::prof::on() {
             use super::super::prof::{ATLAS_FILL, ATLAS_GLYPHS, BUF_BYTES, R};
-            let a = &p.atlas;
-            ATLAS_GLYPHS.store((a.entries.len() + a.boxes.len()) as u64, R);
-            ATLAS_FILL.store(((a.shelf_y + a.shelf_h) as u64 * 1000) / a.size as u64, R);
+            let fill = ((atlas.shelf_y + atlas.shelf_h) as u64 * 1000) / atlas.size as u64;
+            let glyphs: usize = p
+                .atlases
+                .values()
+                .map(|a| a.entries.len() + a.boxes.len())
+                .sum();
+            ATLAS_GLYPHS.store(glyphs as u64, R);
+            ATLAS_FILL.store(fill, R);
             let bytes = p.panes.values().map(PaneBufs::bytes).sum::<u64>();
             BUF_BYTES.store(bytes, R);
         }
@@ -203,13 +212,17 @@ impl shader::Primitive for GridPrimitive {
             (&pane.cursor_rects, pane.cursor_rect_count, false),
             (&pane.cursor_glyph, pane.cursor_glyph_count, true),
         ];
+        let atlas = p.atlases.get(&pane.scale_key);
         for (buf, count, glyph) in layers {
             if count == 0 {
                 continue;
             }
             if glyph {
+                let Some(atlas) = atlas else {
+                    continue;
+                };
                 pass.set_pipeline(&p.glyph_pipeline);
-                pass.set_bind_group(0, &p.atlas.bind_group, &[]);
+                pass.set_bind_group(0, &atlas.bind_group, &[]);
                 pass.set_vertex_buffer(0, buf.slice(count as u64 * GLYPH));
             } else {
                 pass.set_pipeline(&p.rect_pipeline);
@@ -271,6 +284,8 @@ pub(super) struct PaneBufs {
     /// the cursor in its buffers, with the (bounds, scale, font) and atlas epoch they were
     /// built for: an unchanged cursor is not uploaded again on every draw
     pub(super) cursor_drawn: Option<(Cursor, [u32; 4], u32, u32, u64)>,
+    /// quantized DPI scale bucket whose atlas matches the current glyph UVs
+    pub(super) scale_key: u16,
     pub(super) atlas_epoch: u64,
     /// drawn since the last trim; closed panes free their buffers
     pub(super) used: bool,
@@ -301,6 +316,7 @@ impl PaneBufs {
             cursor_glyph_count: 0,
             key: None,
             cursor_drawn: None,
+            scale_key: 0,
             atlas_epoch: 0,
             used: false,
         }

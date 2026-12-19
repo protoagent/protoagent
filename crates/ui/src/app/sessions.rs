@@ -238,6 +238,7 @@ impl App {
                 // already open — focus its pane; otherwise open a new tab or split
                 let split = self.pending_split.take();
                 self.ws.open(&project, &session, split);
+                self.sync_feed_views();
                 self.attached(project, session)
             }
             SessionMsg::Adopt {
@@ -623,6 +624,7 @@ impl App {
                 };
                 if term {
                     self.ws.open(&project, &session, None);
+                    self.sync_feed_views();
                     self.selected = Some((project, session));
                     return Task::none();
                 }

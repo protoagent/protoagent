@@ -2,13 +2,71 @@
 
 use super::*;
 
+/// Upper bounds for retaining per-pipeline staging scratch buffers across frames.
+const RECT_SCRATCH_MAX: usize = 256 * 1024;
+const RECT_SCRATCH_SHRINK: usize = 64 * 1024;
+const GLYPH_SCRATCH_MAX: usize = 1024 * 1024;
+const GLYPH_SCRATCH_SHRINK: usize = 256 * 1024;
+
 pub struct Pipeline {
     pub(super) rect_pipeline: wgpu::RenderPipeline,
     pub(super) glyph_pipeline: wgpu::RenderPipeline,
-    pub(super) atlas: Atlas,
+    pub(super) device: wgpu::Device,
+    pub(super) queue: wgpu::Queue,
+    pub(super) atlas_layout: wgpu::BindGroupLayout,
+    pub(super) atlas_sampler: wgpu::Sampler,
+    pub(super) atlas_max: u32,
+    pub(super) atlases: HashMap<u16, Atlas>,
+    pub(super) atlas_use_seq: u64,
+    pub(super) rect_scratch: Vec<u8>,
+    pub(super) glyph_scratch: Vec<u8>,
     pub(super) panes: HashMap<usize, PaneBufs>,
     /// sRGB surface: colors go in linear
     pub(super) linear: bool,
+}
+
+impl Pipeline {
+    pub(super) fn atlas_for(&mut self, scale: f32) -> (u16, &mut Atlas) {
+        let sk = scale_key(scale);
+        self.atlas_use_seq = self.atlas_use_seq.wrapping_add(1);
+        let seq = self.atlas_use_seq;
+        if !self.atlases.contains_key(&sk) {
+            if self.atlases.len() >= MAX_SCALE_ATLASES {
+                if let Some(&lru_key) = self
+                    .atlases
+                    .iter()
+                    .min_by_key(|(_, a)| a.last_used)
+                    .map(|(k, _)| k)
+                {
+                    self.atlases.remove(&lru_key);
+                }
+            }
+            let atlas = Atlas::new(
+                self.device.clone(),
+                self.queue.clone(),
+                self.atlas_layout.clone(),
+                self.atlas_sampler.clone(),
+                self.atlas_max,
+                scale,
+                seq,
+            );
+            self.atlases.insert(sk, atlas);
+        }
+        let atlas = self.atlases.get_mut(&sk).expect("atlas inserted above");
+        atlas.last_used = seq;
+        atlas.set_scale(scale);
+        (sk, atlas)
+    }
+
+    #[cfg(test)]
+    pub(super) fn atlas_mut(&mut self, scale: f32) -> &mut Atlas {
+        self.atlas_for(scale).1
+    }
+
+    #[cfg(test)]
+    pub(super) fn atlas(&self, scale: f32) -> Option<&Atlas> {
+        self.atlases.get(&scale_key(scale))
+    }
 }
 
 pub(super) const SHADER: &str = r#"
@@ -189,7 +247,6 @@ impl shader::Pipeline for Pipeline {
                 },
             ],
         });
-        let (texture, bind_group) = atlas_texture(device, &bind_layout, &sampler, ATLAS);
         let rect_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("term rects"),
             bind_group_layouts: &[],
@@ -219,30 +276,15 @@ impl shader::Pipeline for Pipeline {
                 GLYPH,
                 &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32],
             ),
-            atlas: Atlas {
-                device: device.clone(),
-                queue: queue.clone(),
-                texture,
-                bind_group,
-                layout: bind_layout,
-                sampler,
-                size: ATLAS,
-                max: ATLAS_MAX.min(device.limits().max_texture_dimension_2d),
-                entries: HashMap::new(),
-                ascii: Box::new([[None; 128]; 3]),
-                boxes: HashMap::new(),
-                shelf_x: 0,
-                shelf_y: 0,
-                shelf_h: 0,
-                scale: 0.0,
-                font: 0.0,
-                baseline: 0.0,
-                scaler: swash::scale::ScaleContext::new(),
-                epoch: 0,
-                fresh: false,
-                clear_due: false,
-                refused: false,
-            },
+            device: device.clone(),
+            queue: queue.clone(),
+            atlas_layout: bind_layout,
+            atlas_sampler: sampler,
+            atlas_max: ATLAS_MAX.min(device.limits().max_texture_dimension_2d),
+            atlases: HashMap::new(),
+            atlas_use_seq: 0,
+            rect_scratch: Vec::new(),
+            glyph_scratch: Vec::new(),
             panes: HashMap::new(),
             linear: format.is_srgb(),
         }
@@ -250,12 +292,21 @@ impl shader::Pipeline for Pipeline {
 
     fn trim(&mut self) {
         self.panes.retain(|_, p| std::mem::take(&mut p.used));
-        let a = &mut self.atlas;
-        a.fresh = false;
-        // every pane rebuilds on the next frame (`epoch`); an idle window gets one from the
-        // app's 2 s Tick, since any message redraws
-        if a.clear_due {
-            a.clear();
+        for a in self.atlases.values_mut() {
+            a.fresh = false;
+            // every pane rebuilds on the next frame (`epoch`); an idle window gets one from the
+            // app's 2 s Tick, since any message redraws
+            if a.clear_due {
+                a.clear();
+            }
+        }
+        if self.rect_scratch.capacity() > RECT_SCRATCH_MAX {
+            self.rect_scratch.clear();
+            self.rect_scratch.shrink_to(RECT_SCRATCH_SHRINK);
+        }
+        if self.glyph_scratch.capacity() > GLYPH_SCRATCH_MAX {
+            self.glyph_scratch.clear();
+            self.glyph_scratch.shrink_to(GLYPH_SCRATCH_SHRINK);
         }
     }
 }

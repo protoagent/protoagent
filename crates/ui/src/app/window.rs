@@ -313,7 +313,7 @@ impl App {
                 ))
             }
             WindowMsg::RestartUi => {
-                self.save_ui();
+                self.save_ui_sync();
                 // the new process restores tabs from ui.json; agents live in the daemon
                 match std::env::current_exe().and_then(|exe| {
                     use std::os::unix::process::CommandExt;
@@ -338,7 +338,7 @@ impl App {
                 if let Ok(path) = std::env::var("PROTOAGENT_UI_SHOT") {
                     save_ppm(&path, &s);
                 }
-                self.save_ui();
+                self.save_ui_sync();
                 self.shutdown_before_exit();
                 iced::exit()
             }
@@ -353,7 +353,7 @@ impl App {
                 Task::none()
             }
             WindowMsg::Close => {
-                self.save_ui();
+                self.save_ui_sync();
                 self.shutdown_before_exit();
                 iced::exit()
             }

@@ -104,6 +104,8 @@ pub enum FleetMsg {
     DialogClose,
     /// a pane's tunnel came back: (session, bytes of output skipped)
     Restored(SessionKey, u64),
+    /// background `nodes.json` stat/read result
+    NodesSynced(Option<fleet::NodesFileSnapshot>),
     ToastClose,
 }
 
@@ -209,6 +211,10 @@ pub struct FleetUi {
     pub menu: bool,
     /// bottom-right note and the ticks it has left
     pub toast: Option<(String, u8)>,
+    /// a background `nodes.json` probe is in flight
+    pub sync_busy: bool,
+    /// another probe was requested while one was in flight
+    pub sync_pending: bool,
 }
 
 pub const ADD_INPUT: &str = "add-node-host";

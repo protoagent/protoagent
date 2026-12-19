@@ -31,6 +31,93 @@ fn ui_state_is_saved_on_tick_only() {
     assert_eq!(app.saved, app.ui_state(), "the next Tick writes it");
 }
 
+#[test]
+fn restore_sets_feed_view_before_first_render() {
+    let mut app = App::default();
+    let dir = std::env::temp_dir().join(format!("pa-restore-feed-view-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".protoagent")).unwrap();
+    std::fs::write(dir.join(".protoagent").join("project.json"), "{}").unwrap();
+    let p_path = dir.to_string_lossy().into_owned();
+    let pty = Assignment {
+        id: "pty-1".into(),
+        name: "pty".into(),
+        agent: "bash".into(),
+        headless: false,
+        ..Default::default()
+    };
+    let headless = Assignment {
+        id: "hl-1".into(),
+        name: "claude-hl".into(),
+        agent: "claude".into(),
+        headless: true,
+        ..Default::default()
+    };
+    let pk = ProjectKey::local(&p_path);
+    app.states
+        .insert(pk.clone(), state(&p_path, vec![pty, headless]));
+
+    let ui = UiState {
+        tabs: vec![persist::SavedTab {
+            layout: persist::SavedNode::Split {
+                vertical: true,
+                ratio: 0.5,
+                a: Box::new(persist::SavedNode::Pane {
+                    path: p_path.clone(),
+                    id: "pty-1".into(),
+                    node: String::new(),
+                    toggled: Vec::new(),
+                }),
+                b: Box::new(persist::SavedNode::Pane {
+                    path: p_path.clone(),
+                    id: "hl-1".into(),
+                    node: String::new(),
+                    toggled: Vec::new(),
+                }),
+            },
+            focus: "pty-1".into(),
+            focus_node: String::new(),
+            window: false,
+        }],
+        active_tab: 0,
+        ..Default::default()
+    };
+
+    let _ = app.restore_ui(ui);
+    let pty_key = pk.session("pty-1");
+    let hl_key = pk.session("hl-1");
+    assert_eq!(
+        app.ws.terms[&pty_key].shared.lock().unwrap().feed_view,
+        Some(false)
+    );
+    assert_eq!(
+        app.ws.terms[&hl_key].shared.lock().unwrap().feed_view,
+        Some(true)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unrelated_messages_do_not_clear_redraw_flag() {
+    let mut app = App::default();
+    termworker::queue_redraw_for_test();
+    assert!(termworker::redraw_is_queued());
+
+    let _ = app.update(Msg::View(ViewMsg::ModifiersChanged(
+        keyboard::Modifiers::empty(),
+    )));
+    assert!(
+        termworker::redraw_is_queued(),
+        "unrelated message must not clear REDRAW"
+    );
+
+    let _ = app.update(Msg::Term(TermMsg::Output(SessionKey::local("s1"))));
+    assert!(
+        !termworker::redraw_is_queued(),
+        "TermMsg::Output clears REDRAW"
+    );
+}
+
 /// Another window on the daemon may have resized a shared session's PTY: focus sends this
 /// window's grid size again, even though the grid itself did not change.
 #[test]
