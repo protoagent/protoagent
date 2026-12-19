@@ -347,3 +347,111 @@ fn handoff_always_exits_zero() {
         "protoagent handoff: session \"s1\" not found\n"
     );
 }
+
+#[test]
+fn log_streams_live_output_after_tail_end_until_status() {
+    use std::io::{BufRead, BufReader};
+
+    let mut t = Cleanup::new("log-stream");
+    t.init_project();
+    let gate = t.root.join("release.gate");
+    let agents = t.proj().join(".protoagent").join("agents.d");
+    std::fs::write(
+        agents.join("gated.toml"),
+        format!(
+            "name = \"gated\"\n\
+             launch = \"printf 'before-tail\\\\n'; while [ ! -f '{}' ]; do sleep 0.05; done; printf 'after-tail\\\\n'\"\n\n\
+             [detect]\nkind = \"none\"\n",
+            gate.display()
+        ),
+    )
+    .unwrap();
+    t.start_daemon();
+
+    let out = t.run(
+        &t.proj(),
+        &["new", "-a", "gated", "-n", "logtest", "--no-attach"],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+
+    let ls = t.run(&t.proj(), &["ls", "--json"]);
+    assert!(ls.status.success(), "{}", text(&ls.stderr));
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&ls.stdout).unwrap();
+    let id = rows
+        .iter()
+        .find(|r| r["name"] == "logtest")
+        .and_then(|r| r["id"].as_str())
+        .expect("logtest assignment id");
+    let log_file = t.home().join("logs").join(format!("{id}.log"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(&log_file)
+        .unwrap_or_default()
+        .contains("before-tail")
+    {
+        assert!(Instant::now() < deadline, "before-tail never logged");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_protoagent"))
+        .args(["log", "logtest"])
+        .current_dir(t.proj())
+        .env("PROTOAGENT_HOME", t.home())
+        .env("HOME", &t.root)
+        .env_remove("PROTOAGENT_SESSION")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let reader = std::thread::spawn(move || {
+        let mut buf = BufReader::new(stdout);
+        let mut line = String::new();
+        while buf.read_line(&mut line).unwrap_or(0) > 0 {
+            let _ = tx.send(std::mem::take(&mut line));
+        }
+    });
+
+    let mut saw_before = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !saw_before {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "protoagent log did not print before-tail");
+        let line = rx.recv_timeout(rem).expect("before-tail line");
+        if line.contains("before-tail") {
+            saw_before = true;
+        }
+    }
+    // Give `protoagent log` a brief moment after TailEnd to prove it does not exit early.
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "protoagent log exited early on TailEnd"
+    );
+
+    std::fs::write(&gate, b"go").unwrap();
+
+    let mut collected = String::from("before-tail\n");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(line) = rx.recv_timeout(Duration::from_millis(100)) {
+            collected.push_str(&line);
+        }
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+    }
+    let status = child
+        .try_wait()
+        .unwrap()
+        .expect("protoagent log did not exit after session ended");
+    reader.join().unwrap();
+    while let Ok(line) = rx.try_recv() {
+        collected.push_str(&line);
+    }
+    assert!(status.success(), "log exit status: {status}");
+    assert!(collected.contains("before-tail"), "{collected:?}");
+    assert!(collected.contains("after-tail"), "{collected:?}");
+}

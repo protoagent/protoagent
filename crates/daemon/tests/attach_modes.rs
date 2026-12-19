@@ -44,7 +44,7 @@ fn full_tail_attach_restores_modes() {
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    let mut conn = Connection::connect_to(&sock).unwrap();
+    let conn = Connection::connect_to(&sock).unwrap();
     let mut stream = conn.attach_at("tui", 0).unwrap();
     let mut got = Vec::new();
     let t0 = Instant::now();

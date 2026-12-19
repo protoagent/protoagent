@@ -765,7 +765,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Rm { name } => rm(&mut connect()?, &wd, &name),
         Cmd::SetId { name, session_id } => set_id(&mut connect()?, &wd, &name, session_id),
         Cmd::Id { name } => id(&mut connect()?, &wd, &name),
-        Cmd::Log { name } => log(&mut connect()?, &wd, &name),
+        Cmd::Log { name } => log(connect()?, &wd, &name),
         Cmd::Signal { name, sig } => signal(&mut connect()?, &wd, &name, sig),
         Cmd::Halt { to } => halt(&mut connect()?, to.as_deref()),
         Cmd::Notify { .. } | Cmd::Hook { .. } | Cmd::Handoff { .. } => Ok(()), // handled in main: always exit 0
@@ -993,15 +993,27 @@ fn id(conn: &mut Connection, wd: &str, name: &str) -> Result<()> {
 }
 
 /// `log`: the session's output without raw mode, until the session ends.
-fn log(conn: &mut Connection, wd: &str, name: &str) -> Result<()> {
-    let a = find_assignment(conn, wd, name)?;
+fn log(mut conn: Connection, wd: &str, name: &str) -> Result<()> {
+    use protoagent_protocol::client::AttachEvent;
+    let a = find_assignment(&mut conn, wd, name)?;
     let mut stream = conn.attach(&a.id)?;
     let mut stdout = std::io::stdout();
     loop {
-        if stream.pump(&mut stdout)?.is_some() {
-            break; // session ended
+        match stream.pump(&mut stdout) {
+            Ok(Some(AttachEvent::Status { .. })) => break,
+            Ok(Some(_)) => continue, // TailEnd, Size, Gap: keep streaming immediately
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(8)),
+            Err(e) => {
+                // Stop cleanly on channel disconnect (daemon closed the stream) or broken stdout pipe.
+                let clean = e.to_string() == "connection closed"
+                    || e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe);
+                if clean {
+                    break;
+                }
+                return Err(e);
+            }
         }
-        std::thread::sleep(std::time::Duration::from_millis(8));
     }
     Ok(())
 }
@@ -1189,7 +1201,7 @@ fn reattach(
     print!("\r\n[protoagent] connection lost — reconnecting…\r\n");
     loop {
         let attached =
-            connect_with_daemon_autostart().and_then(|mut c| c.attach_at(assignment_id, cursor));
+            connect_with_daemon_autostart().and_then(|c| c.attach_at(assignment_id, cursor));
         if let Ok(mut stream) = attached {
             stream.cursor = cursor;
             if let Ok((c, r)) = crossterm::terminal::size() {

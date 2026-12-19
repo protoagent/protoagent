@@ -309,7 +309,7 @@ impl Worker {
         if let Err(e) = &c {
             debug(|| format!("{}: connect: {e:#}", self.key.id));
         }
-        let Ok(mut conn) = c else {
+        let Ok(conn) = c else {
             self.lost = self.attached;
             let _ = self
                 .tx

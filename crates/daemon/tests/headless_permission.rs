@@ -93,7 +93,7 @@ fn a_question_waits_and_is_answered_once() {
     });
 
     // a client that asks for the feed gets it as one snapshot line, the question in it
-    let mut att = Connection::connect_to(&sock).unwrap();
+    let att = Connection::connect_to(&sock).unwrap();
     let mut stream = att.attach_with(&a.id, 0, true).unwrap();
     let mut got = Vec::new();
     let t0 = std::time::Instant::now();

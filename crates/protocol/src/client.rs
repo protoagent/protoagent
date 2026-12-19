@@ -818,7 +818,7 @@ impl Connection {
     /// ```no_run
     /// use protoagent_protocol::client::Connection;
     ///
-    /// let mut conn = Connection::connect()?;
+    /// let conn = Connection::connect()?;
     /// let mut att = conn.attach("build")?;
     /// att.send_input(b"ls\r")?;
     /// let mut out = std::io::stdout();
@@ -828,7 +828,7 @@ impl Connection {
     /// }
     /// # Ok::<(), anyhow::Error>(())
     /// ```
-    pub fn attach(&mut self, name: &str) -> Result<AttachStream> {
+    pub fn attach(self, name: &str) -> Result<AttachStream> {
         self.attach_at(name, 0)
     }
 
@@ -836,28 +836,32 @@ impl Connection {
     /// With a cursor, the daemon sends output after `after_off` (or `Gap` + full tail).
     ///
     /// The connection becomes a dedicated attach stream: no more requests can be sent on it.
-    pub fn attach_at(&mut self, name: &str, after_off: u64) -> Result<AttachStream> {
+    pub fn attach_at(self, name: &str, after_off: u64) -> Result<AttachStream> {
         self.attach_with(name, after_off, false)
     }
 
     /// `attach_at` that asks for a headless session's feed snapshot in place of its raw log
     /// (see `Request::Attach::feed`).
-    pub fn attach_with(&mut self, name: &str, after_off: u64, feed: bool) -> Result<AttachStream> {
+    pub fn attach_with(mut self, name: &str, after_off: u64, feed: bool) -> Result<AttachStream> {
         self.send(&Request::Attach {
             name: name.into(),
             after_off,
             feed,
         })?;
 
-        let (tx, rx) = crossbeam_channel::unbounded::<AttachFrame>();
+        let (tx, rx) = crossbeam_channel::bounded::<AttachFrame>(ATTACH_CHANNEL_CAP);
         loop {
             let (binary, payload) = read_frame(&mut self.stream)?;
             if binary {
-                let _ = tx.send(AttachFrame::Output(payload));
+                if tx.try_send(AttachFrame::Output(payload)).is_err() {
+                    bail!("attach handshake buffer overflow");
+                }
                 continue;
             }
             if let Some(ev) = parse_event(&payload) {
-                let _ = tx.send(AttachFrame::Event(ev));
+                if tx.try_send(AttachFrame::Event(ev)).is_err() {
+                    bail!("attach handshake buffer overflow");
+                }
                 continue;
             }
             let resp: Response = serde_json::from_slice(&payload)?;
@@ -868,7 +872,6 @@ impl Connection {
         }
 
         let mut r = self.stream.try_clone()?;
-        let tx2 = tx.clone();
         std::thread::Builder::new()
             .name("attach-reader".into())
             .spawn(move || loop {
@@ -882,22 +885,28 @@ impl Connection {
                                 None => continue,
                             }
                         };
-                        if tx2.send(frame).is_err() {
+                        if tx.send(frame).is_err() {
                             return;
                         }
                     }
                     Err(_) => return,
                 }
             })
-            .ok();
+            .context("spawn attach-reader thread")?;
 
         Ok(AttachStream {
             rx,
-            stream: self.stream.try_clone()?,
+            stream: self.stream,
             cursor: 0,
         })
     }
 }
+
+/// Bounded capacity of the client-side attach frame queue.
+///
+/// Prevents unbounded client memory growth if a consumer stalls while staying large enough to
+/// absorb big tail snapshots and live output bursts without stalling the socket reader thread.
+const ATTACH_CHANNEL_CAP: usize = 4096;
 
 /// Parses an attach connection event (JSON frame tagged with `type`); `None` if not an event.
 fn parse_event(payload: &[u8]) -> Option<AttachEvent> {
@@ -921,6 +930,14 @@ pub struct AttachStream {
     rx: Receiver<AttachFrame>,
     stream: UnixStream,
     pub cursor: u64,
+}
+
+impl Drop for AttachStream {
+    fn drop(&mut self) {
+        // Wake `attach-reader` blocked in `read_frame` and notify the daemon's input thread
+        // immediately so neither side leaks a thread or socket until the next output frame.
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 impl AttachStream {
@@ -1107,5 +1124,50 @@ mod tests {
             .list()
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn attach_stream_drop_closes_socket() {
+        let (stream, mut daemon) = UnixStream::pair().unwrap();
+        let (eof_tx, eof_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (_, req) = read_frame(&mut daemon).unwrap();
+            let req: serde_json::Value = serde_json::from_slice(&req).unwrap();
+            write_json(
+                &mut daemon,
+                &super::super::Response {
+                    id: req["id"].as_u64().unwrap(),
+                    ok: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            write_json(&mut daemon, &AttachEvent::TailEnd { offset: 0 }).unwrap();
+            let eof = read_frame(&mut daemon).is_err();
+            let _ = eof_tx.send(eof);
+        });
+        let conn = Connection {
+            stream,
+            next: 0,
+            caps: None,
+        };
+        let mut att = conn.attach("s").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "TailEnd never came");
+            if matches!(
+                att.pump(&mut std::io::sink()),
+                Ok(Some(AttachEvent::TailEnd { .. }))
+            ) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(att);
+        assert!(
+            eof_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "daemon should observe EOF after AttachStream drop"
+        );
+        server.join().unwrap();
     }
 }

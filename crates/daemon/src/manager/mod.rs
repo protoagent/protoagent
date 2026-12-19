@@ -105,7 +105,10 @@ impl Manager {
             return Vec::new();
         };
         let mut was_running = Vec::new();
-        let mut reg = self.reg.sessions.lock().unwrap();
+        let mut profiles_cache: std::collections::HashMap<String, Vec<Profile>> =
+            std::collections::HashMap::new();
+        let mut sessions = Vec::with_capacity(infos.len());
+        let logs = self.reg.logs_dir.clone();
         for mut info in infos {
             if info.status == Status::Running {
                 was_running.push(info.assignment_id.clone().unwrap_or(info.name.clone()));
@@ -117,14 +120,61 @@ impl Manager {
                 .assignment_id
                 .clone()
                 .unwrap_or_else(|| info.name.clone());
-            let profile = info.profile.clone().unwrap_or_default();
+            let assignment = (!info.workdir.is_empty())
+                .then(|| {
+                    protoagent_core::store::read_assignment(
+                        std::path::Path::new(&info.workdir),
+                        &assignment_id,
+                    )
+                })
+                .flatten();
+            let headless = assignment.as_ref().is_some_and(|a| a.headless);
+            let profile = info
+                .profile
+                .clone()
+                .filter(|p| !p.is_empty())
+                .or_else(|| assignment.as_ref().map(|a| a.agent.clone()))
+                .unwrap_or_default();
+            let loaded_profile = if !profile.is_empty() && !info.workdir.is_empty() {
+                let profiles = profiles_cache
+                    .entry(info.workdir.clone())
+                    .or_insert_with(|| {
+                        let pd = PathBuf::from(&info.workdir);
+                        let (p, warnings) = load_all(&self.reg.home, Some(&pd));
+                        for w in warnings {
+                            dwarn!("daemon", "profile warning: {w}");
+                        }
+                        p
+                    });
+                profiles.iter().find(|p| p.name == profile)
+            } else {
+                None
+            };
+            let kind = loaded_profile
+                .map(protoagent_core::agent::AgentKind::for_profile)
+                .unwrap_or_else(|| protoagent_core::agent::AgentKind::from_name(&profile));
+            let detect_dir = loaded_profile
+                .map(|p| p.detect.dir.clone())
+                .unwrap_or_default();
+            let detect_db = loaded_profile
+                .map(|p| p.detect.db.clone())
+                .unwrap_or_default();
             let cmd = info.cmd.clone();
-            let logs = self.reg.logs_dir.clone();
-            let session = Session::new(&assignment_id, &profile, &cmd, info, None, &logs);
+            let session = Session {
+                headless,
+                kind,
+                detect_dir,
+                detect_db,
+                ..Session::new(&assignment_id, &profile, &cmd, info, None, &logs)
+            };
             // a stopped session shows its last screen, rebuilt from the log tail when first
-            // asked for: parsing every log here delayed the bind
-            session.screen_pending.store(true, Ordering::Relaxed);
-            reg.insert(session.name.clone(), Arc::new(session));
+            // asked for: parsing every log here delayed the bind (headless replays NDJSON/feed)
+            session.screen_pending.store(!headless, Ordering::Relaxed);
+            sessions.push(Arc::new(session));
+        }
+        let mut reg = self.reg.sessions.lock().unwrap();
+        for session in sessions {
+            reg.insert(session.name.clone(), session);
         }
         was_running
     }
@@ -372,6 +422,7 @@ impl Manager {
     pub fn session_write(&self, name: &str, data: &[u8]) -> anyhow::Result<()> {
         let (s, child) = self.running_child(name)?;
         child.write(data)?;
+        s.queue_echo(data);
         if s.user_input(data) {
             self.reg.notify();
         }
@@ -709,6 +760,120 @@ mod tests {
         m.delete("abc").unwrap();
         assert!(!log_path.exists());
         assert!(!stderr_path.exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn load_persisted_restores_headless_and_kind() {
+        let home = std::env::temp_dir().join(format!("pa-load-headless-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let dir = home.join("proj");
+        let agents = dir.join(".protoagent").join("agents.d");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("my-agy.toml"),
+            "name = \"my-agy\"\nlaunch = \"true\"\n\n[detect]\nkind = \"agy\"\ndb = \"/tmp/unused.db\"\n",
+        )
+        .unwrap();
+        let wd = dir.to_str().unwrap();
+        let store = protoagent_core::store::Store::open_in(&home, wd).unwrap();
+        let h_assign = Assignment {
+            id: "hl-1".into(),
+            name: "hl-1".into(),
+            agent: "my-agy".into(),
+            workdir: wd.into(),
+            headless: true,
+            ..Default::default()
+        };
+        let t_assign = Assignment {
+            id: "tty-1".into(),
+            name: "tty-1".into(),
+            agent: "my-agy".into(),
+            workdir: wd.into(),
+            headless: false,
+            ..Default::default()
+        };
+        store.save(&h_assign).unwrap();
+        store.save(&t_assign).unwrap();
+
+        let infos = vec![
+            SessionInfo {
+                name: "hl-1".into(),
+                assignment_id: Some("hl-1".into()),
+                workdir: wd.into(),
+                profile: Some("my-agy".into()),
+                status: Status::Stopped,
+                ..Default::default()
+            },
+            SessionInfo {
+                name: "tty-1".into(),
+                assignment_id: Some("tty-1".into()),
+                workdir: wd.into(),
+                profile: Some("my-agy".into()),
+                status: Status::Stopped,
+                ..Default::default()
+            },
+        ];
+        let sessions_path = protoagent_core::paths::sessions_file(&home);
+        std::fs::create_dir_all(sessions_path.parent().unwrap()).unwrap();
+        std::fs::write(&sessions_path, serde_json::to_vec(&infos).unwrap()).unwrap();
+
+        let m = Manager::new(home.clone(), std::process::id() as i32);
+        m.load_persisted();
+
+        let hl = m.reg.get("hl-1").unwrap();
+        assert!(hl.headless);
+        assert_eq!(hl.kind, protoagent_core::agent::AgentKind::Agy);
+        assert!(!hl.screen_pending.load(Ordering::Relaxed));
+
+        let tty = m.reg.get("tty-1").unwrap();
+        assert!(!tty.headless);
+        assert_eq!(tty.kind, protoagent_core::agent::AgentKind::Agy);
+        assert!(tty.screen_pending.load(Ordering::Relaxed));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn session_write_queues_echo_for_headless_agy() {
+        let home = std::env::temp_dir().join(format!("pa-write-echo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let m = Manager::new(home.clone(), std::process::id() as i32);
+        let child =
+            PtyChild::spawn_pipes("cat", home.to_str().unwrap(), &BTreeMap::new(), |_| {}).unwrap();
+        let info = SessionInfo {
+            name: "agy-hl".into(),
+            workdir: home.to_str().unwrap().into(),
+            profile: Some("agy".into()),
+            status: Status::Running,
+            pid: child.pid,
+            ..Default::default()
+        };
+        let s = Arc::new(Session {
+            headless: true,
+            kind: protoagent_core::agent::AgentKind::Agy,
+            ..Session::new(
+                "agy-hl",
+                "agy",
+                "cat",
+                info,
+                Some(Arc::clone(&child)),
+                &home,
+            )
+        });
+        m.reg
+            .sessions
+            .lock()
+            .unwrap()
+            .insert("agy-hl".into(), Arc::clone(&s));
+
+        let payload = br#"{"event":"user","message":{"content":"hi"}}
+"#;
+        m.session_write("agy-hl", payload).unwrap();
+        assert_eq!(s.echo.lock().unwrap().as_slice(), payload);
+
+        child.kill();
         let _ = std::fs::remove_dir_all(&home);
     }
 }

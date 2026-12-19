@@ -380,13 +380,21 @@ impl Engine {
     }
 
     fn exec_input(&mut self, path: &Path, assignment: String, text: String) {
-        let ready = self.m.reg.get(&assignment).is_ok_and(|s| {
+        let target = self.m.reg.get(&assignment).ok().filter(|s| {
             let i = s.snapshot();
             i.status == Status::Running && i.idle && i.waiting_since.is_empty()
         });
-        let sent = ready
-            && self.m.session_write(&assignment, text.as_bytes()).is_ok()
-            && self.m.session_write(&assignment, b"\r").is_ok();
+        let sent = match target {
+            Some(s) if s.headless => {
+                let line = s.kind.headless_user_message(&text);
+                self.m.session_write(&assignment, line.as_bytes()).is_ok()
+            }
+            Some(_) => {
+                self.m.session_write(&assignment, text.as_bytes()).is_ok()
+                    && self.m.session_write(&assignment, b"\r").is_ok()
+            }
+            None => false,
+        };
         if !sent {
             // not idle any more: keep it for the next idle Session
             self.update(path, |r| {
@@ -818,5 +826,75 @@ mod tests {
             },
         );
         assert_eq!(flight.queued.len(), 2, "distinct step action is queued");
+    }
+
+    #[test]
+    fn exec_input_sends_ndjson_without_cr_for_headless_session() {
+        let home = std::env::temp_dir().join(format!("pa-exec-input-hl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let out_file = home.join("stdin.out");
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("OUT".into(), out_file.to_string_lossy().into_owned());
+        let child = crate::pty::PtyChild::spawn_pipes(
+            r#"sh -c 'head -n 1 > "$OUT"'"#,
+            home.to_str().unwrap(),
+            &env,
+            |_| {},
+        )
+        .unwrap();
+        let m = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
+        let info = protoagent_protocol::SessionInfo {
+            name: "hl-step".into(),
+            workdir: home.to_str().unwrap().into(),
+            profile: Some("claude".into()),
+            status: Status::Running,
+            pid: child.pid,
+            ..Default::default()
+        };
+        let s = Arc::new(crate::registry::Session {
+            headless: true,
+            kind: protoagent_core::agent::AgentKind::Claude,
+            ..crate::registry::Session::new(
+                "hl-step",
+                "claude",
+                "sh",
+                info,
+                Some(Arc::clone(&child)),
+                &home,
+            )
+        });
+        assert!(s.on_turn(crate::turn::Event::TurnEnd(String::new())));
+        m.reg
+            .sessions
+            .lock()
+            .unwrap()
+            .insert("hl-step".into(), Arc::clone(&s));
+
+        let mut e = Engine::new(m);
+        let run_path = home.join("run.json");
+        e.exec_input(&run_path, "hl-step".into(), "fix the test".into());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let bytes = loop {
+            if let Ok(b) = std::fs::read(&out_file) {
+                if !b.is_empty() {
+                    break b;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "headless child did not receive input"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(!bytes.contains(&b'\r'), "unexpected CR in {bytes:?}");
+        assert!(bytes.ends_with(b"\n"), "missing trailing LF in {bytes:?}");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["type"], "user");
+        assert_eq!(v["message"]["content"], "fix the test");
+
+        child.kill();
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
