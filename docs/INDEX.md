@@ -84,7 +84,7 @@ depend on `daemon`.
 | GitHub | `components/github.md`, `components/pr-viewer.md` |
 | Pipelines | `components/pipeline.md` |
 | Verification, orchestration (plans) | `components/verification.md`, `components/orchestration.md` |
-| Research | `research/` (signals, permissions, structured output, renderer, `research/code-factory.md` — code factory and multi-agent workflows) |
+| Research | `research/` (signals, permissions, structured output, renderer, `research/code-factory.md` — code factory and multi-agent workflows, `research/scalability-and-extensibility-audit.md` — per-client extensibility, scalability, and performance audit) |
 
 ## Commands
 
