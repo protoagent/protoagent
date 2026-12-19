@@ -9,7 +9,7 @@
 //! For large diffs (PR Viewer), [`PrecomputedDiff`] runs `syntect` once off the hot `view()` path
 //! and [`view_precomputed_diff`] virtualizes rows to the visible scroll viewport.
 
-use crate::components::markdown::code_spans;
+use crate::components::markdown::{code_spans, highlight_lines_spans};
 use crate::components::t;
 use crate::diff_model::{pair_split_rows, DiffLine, DiffViewMode, SplitPair};
 use crate::theme::{
@@ -65,11 +65,47 @@ impl PrecomputedDiff {
     /// Highlights `lines` once using the shared `syntect` + `two-face` engine and pre-computes
     /// side-by-side split indices.
     pub fn new(lines: Vec<DiffLine>, lang: &str) -> Self {
+        Self::new_with_highlighter(lines, lang, |l, ls| {
+            highlight_lines_spans(l, ls.iter().copied())
+        })
+    }
+
+    /// Highlights `lines` once per hunk with a batch highlighter (avoiding per-line
+    /// `HighlightLines::new` setup and preserving cross-line syntax state within each hunk).
+    pub fn new_with_highlighter<F>(lines: Vec<DiffLine>, lang: &str, batch_hl: F) -> Self
+    where
+        F: Fn(&str, &[&str]) -> Vec<Vec<Span<'static, ()>>>,
+    {
         let mut added = 0usize;
         let mut removed = 0usize;
-        let pre: Vec<PrecomputedLine> = lines
-            .into_iter()
-            .map(|line| {
+        let mut pre: Vec<PrecomputedLine> = Vec::with_capacity(lines.len());
+        let mut chunk_start = 0usize;
+
+        while chunk_start < lines.len() {
+            if lines[chunk_start].sign == '@' {
+                pre.push(PrecomputedLine {
+                    line: lines[chunk_start].clone(),
+                    spans: Vec::new(),
+                });
+                chunk_start += 1;
+                continue;
+            }
+            let mut chunk_end = chunk_start;
+            while chunk_end < lines.len() && lines[chunk_end].sign != '@' {
+                chunk_end += 1;
+            }
+            let batch_texts: Vec<&str> = lines[chunk_start..chunk_end]
+                .iter()
+                .filter(|l| !l.text.is_empty())
+                .map(|l| l.text.as_str())
+                .collect();
+            let mut highlighted = if batch_texts.is_empty() {
+                Vec::new()
+            } else {
+                batch_hl(lang, &batch_texts)
+            }
+            .into_iter();
+            for line in &lines[chunk_start..chunk_end] {
                 let word_bg = match line.sign {
                     '+' => {
                         added += 1;
@@ -81,14 +117,21 @@ impl PrecomputedDiff {
                     }
                     _ => Color::TRANSPARENT,
                 };
-                let spans = if line.sign == '@' || line.text.is_empty() {
+                let spans = if line.text.is_empty() {
                     Vec::new()
                 } else {
-                    emphasized_code_spans(lang, &line.text, &line.emphasis, word_bg, &code_spans)
+                    let base = highlighted
+                        .next()
+                        .unwrap_or_else(|| vec![Span::new(line.text.clone()).font(MONO).color(FG)]);
+                    apply_emphasis_to_spans(base, &line.emphasis, word_bg)
                 };
-                PrecomputedLine { line, spans }
-            })
-            .collect();
+                pre.push(PrecomputedLine {
+                    line: line.clone(),
+                    spans,
+                });
+            }
+            chunk_start = chunk_end;
+        }
         let split = build_split_indices(&pre);
         Self {
             lines: pre,
@@ -541,6 +584,264 @@ where
     }
 }
 
+/// Renders a [`PrecomputedDiff`] in non-virtualized feed layout with the exact same gutters,
+/// padding, line cap (`shown`), and truncation footer as [`view_diff_with_renderer`], without
+/// re-running `syntect` on every frame.
+pub fn view_precomputed_diff_with_renderer<'a, M: 'a, R>(
+    diff: &PrecomputedDiff,
+    shown: usize,
+    mode: DiffViewMode,
+    render_spans: R,
+) -> Element<'a, M>
+where
+    R: Fn(Vec<Span<'static, ()>>) -> Element<'a, M>,
+{
+    match mode {
+        DiffViewMode::Unified => precomputed_unified_rows(diff, shown, &render_spans),
+        DiffViewMode::Split => precomputed_split_rows(diff, shown, &render_spans),
+    }
+}
+
+fn precomputed_unified_rows<'a, M: 'a, R>(
+    diff: &PrecomputedDiff,
+    shown: usize,
+    render_spans: &R,
+) -> Element<'a, M>
+where
+    R: Fn(Vec<Span<'static, ()>>) -> Element<'a, M>,
+{
+    let lines = &diff.lines;
+    let mut rows: Vec<Element<'a, M>> = Vec::with_capacity(lines.len().min(shown) + 1);
+
+    for p in lines.iter().take(shown) {
+        let l = &p.line;
+        if l.sign == '@' {
+            rows.push(
+                container(t(l.text.clone(), T_CAP, FG_3).font(MONO))
+                    .padding([SP_XS, SP3])
+                    .width(Length::Fill)
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(DIFF_HUNK_BG)),
+                        ..Default::default()
+                    })
+                    .into(),
+            );
+            continue;
+        }
+
+        let (row_bg, gutter_bg, sign_color) = match l.sign {
+            '+' => (Some(DIFF_POS_BG), Some(DIFF_POS_GUTTER), POS),
+            '-' => (Some(DIFF_NEG_BG), Some(DIFF_NEG_GUTTER), NEG),
+            _ => (None, None, FG_3),
+        };
+
+        let old_s = l.old_no.map_or_else(String::new, |n| n.to_string());
+        let new_s = l.new_no.map_or_else(String::new, |n| n.to_string());
+        let gutter = container(
+            row![
+                container(t(old_s, T_CAP, SYN_COMMENT).font(MONO))
+                    .width(28)
+                    .align_x(Alignment::End),
+                container(t(new_s, T_CAP, SYN_COMMENT).font(MONO))
+                    .width(28)
+                    .align_x(Alignment::End),
+            ]
+            .spacing(SP1),
+        )
+        .padding([1.0, SP1 + SP_XS])
+        .style(move |_| container::Style {
+            background: gutter_bg.map(Background::Color),
+            ..Default::default()
+        });
+
+        let sign_cell = container(t(l.sign.to_string(), T_META, sign_color).font(MONO_SEMI))
+            .width(16)
+            .align_x(Alignment::Center);
+
+        let code_cell: Element<'a, M> = if l.text.is_empty() || p.spans.is_empty() {
+            t(" ", T_META, FG).font(MONO).into()
+        } else {
+            render_spans(p.spans.clone())
+        };
+
+        rows.push(
+            container(
+                row![
+                    gutter,
+                    sign_cell,
+                    container(code_cell).padding([1.0, SP2]).width(Length::Fill),
+                ]
+                .align_y(Alignment::Start)
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: row_bg.map(Background::Color),
+                ..Default::default()
+            })
+            .into(),
+        );
+    }
+
+    if lines.len() > shown {
+        rows.push(
+            container(t(format!("… {} more lines", lines.len() - shown), T_CAP, FG_3).font(MONO))
+                .padding([SP1, SP3])
+                .width(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(CANVAS)),
+                    ..Default::default()
+                })
+                .into(),
+        );
+    }
+
+    Column::with_children(rows)
+        .padding([SP1, 0.0])
+        .width(Length::Fill)
+        .into()
+}
+
+fn precomputed_split_rows<'a, M: 'a, R>(
+    diff: &PrecomputedDiff,
+    shown: usize,
+    render_spans: &R,
+) -> Element<'a, M>
+where
+    R: Fn(Vec<Span<'static, ()>>) -> Element<'a, M>,
+{
+    let lines = &diff.lines;
+    let cap = lines.len().min(shown);
+    let owned_split;
+    let pairs: &[SplitIndex] = if cap == lines.len() {
+        &diff.split
+    } else {
+        owned_split = build_split_indices(&lines[..cap]);
+        &owned_split
+    };
+
+    let cell = |idx: Option<usize>, is_right: bool| -> Element<'a, M> {
+        let Some(p) = idx.and_then(|i| lines.get(i)) else {
+            return container(t(" ", T_META, FG_3).font(MONO))
+                .width(Length::FillPortion(1))
+                .padding([1.0, SP2])
+                .into();
+        };
+        let l = &p.line;
+        let (row_bg, gutter_bg, sign_color, num) = match l.sign {
+            '+' => (Some(DIFF_POS_BG), Some(DIFF_POS_GUTTER), POS, l.new_no),
+            '-' => (Some(DIFF_NEG_BG), Some(DIFF_NEG_GUTTER), NEG, l.old_no),
+            _ => (None, None, FG_3, if is_right { l.new_no } else { l.old_no }),
+        };
+        let n_s = num.map_or_else(String::new, |n| n.to_string());
+        let gutter = container(t(n_s, T_CAP, SYN_COMMENT).font(MONO))
+            .width(30)
+            .align_x(Alignment::End)
+            .padding([1.0, SP1])
+            .style(move |_| container::Style {
+                background: gutter_bg.map(Background::Color),
+                ..Default::default()
+            });
+        let sign = container(t(l.sign.to_string(), T_META, sign_color).font(MONO_SEMI))
+            .width(14)
+            .align_x(Alignment::Center);
+        let code: Element<'a, M> = if l.text.is_empty() || p.spans.is_empty() {
+            t(" ", T_META, FG).font(MONO).into()
+        } else {
+            render_spans(p.spans.clone())
+        };
+        container(
+            row![
+                gutter,
+                sign,
+                container(code)
+                    .padding([1.0, SP1 + SP_XS])
+                    .width(Length::Fill),
+            ]
+            .align_y(Alignment::Start)
+            .width(Length::Fill),
+        )
+        .width(Length::FillPortion(1))
+        .style(move |_| container::Style {
+            background: row_bg.map(Background::Color),
+            ..Default::default()
+        })
+        .into()
+    };
+
+    let mut rows: Vec<Element<'a, M>> = Vec::with_capacity(pairs.len() + 1);
+    for &p in pairs {
+        match p {
+            SplitIndex::Hunk(i) => {
+                rows.push(
+                    container(t(lines[i].line.text.clone(), T_CAP, FG_3).font(MONO))
+                        .padding([SP_XS, SP3])
+                        .width(Length::Fill)
+                        .style(|_| container::Style {
+                            background: Some(Background::Color(DIFF_HUNK_BG)),
+                            ..Default::default()
+                        })
+                        .into(),
+                );
+            }
+            SplitIndex::Both(i) => {
+                rows.push(
+                    row![
+                        cell(Some(i), false),
+                        container(space::vertical())
+                            .width(1)
+                            .height(Length::Fill)
+                            .style(|_| container::Style {
+                                background: Some(Background::Color(LINE)),
+                                ..Default::default()
+                            }),
+                        cell(Some(i), true),
+                    ]
+                    .height(Length::Shrink)
+                    .width(Length::Fill)
+                    .into(),
+                );
+            }
+            SplitIndex::Side { left, right } => {
+                rows.push(
+                    row![
+                        cell(left, false),
+                        container(space::vertical())
+                            .width(1)
+                            .height(Length::Fill)
+                            .style(|_| container::Style {
+                                background: Some(Background::Color(LINE)),
+                                ..Default::default()
+                            }),
+                        cell(right, true),
+                    ]
+                    .height(Length::Shrink)
+                    .width(Length::Fill)
+                    .into(),
+                );
+            }
+        }
+    }
+
+    if lines.len() > shown {
+        rows.push(
+            container(t(format!("… {} more lines", lines.len() - shown), T_CAP, FG_3).font(MONO))
+                .padding([SP1, SP3])
+                .width(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(CANVAS)),
+                    ..Default::default()
+                })
+                .into(),
+        );
+    }
+
+    Column::with_children(rows)
+        .padding([SP1, 0.0])
+        .width(Length::Fill)
+        .into()
+}
+
 fn default_diff_spans<'a, M: 'a>(spans: Vec<Span<'static, ()>>) -> Element<'a, M> {
     rich_text(spans)
         .size(T_META)
@@ -561,7 +862,14 @@ fn emphasized_code_spans<F>(
 where
     F: Fn(&str, &str) -> Vec<Span<'static, ()>>,
 {
-    let base = span_fn(lang, text);
+    apply_emphasis_to_spans(span_fn(lang, text), emphasis, word_bg)
+}
+
+fn apply_emphasis_to_spans(
+    base: Vec<Span<'static, ()>>,
+    emphasis: &[Range<usize>],
+    word_bg: Color,
+) -> Vec<Span<'static, ()>> {
     if emphasis.is_empty() {
         return base;
     }

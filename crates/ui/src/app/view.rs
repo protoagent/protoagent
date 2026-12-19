@@ -167,6 +167,7 @@ impl App {
             ViewMsg::AgyModelsLoaded(models) => {
                 if !models.is_empty() {
                     self.launch.agy_models = models;
+                    self.launch.agy_models_gen = self.launch.agy_models_gen.wrapping_add(1);
                 }
                 Task::none()
             }

@@ -58,6 +58,8 @@ pub enum TermMsg {
     FeedEffortSet(SessionKey, String, Result<serde_json::Value, String>),
     /// copy code block or diff text to clipboard
     FeedCopy(String),
+    /// lazily format and copy a tool call's unified diff to clipboard (avoids per-frame allocation)
+    FeedCopyToolDiff(SessionKey, String),
     /// remove an attached clipboard image from the composer by index
     FeedRemoveAttachment(SessionKey, usize),
     /// step through previously sent prompts (`-1` older, `+1` newer)
@@ -425,6 +427,7 @@ impl App {
             | TermMsg::FeedFilesLoaded(..)
             | TermMsg::FeedRemoteFilesLoaded(..)
             | TermMsg::FeedCopy(..)
+            | TermMsg::FeedCopyToolDiff(..)
             | TermMsg::FeedRemoveAttachment(..)
             | TermMsg::FeedHistory(..)
             | TermMsg::FeedSend(..)) => self.handle_feed_compose(msg),

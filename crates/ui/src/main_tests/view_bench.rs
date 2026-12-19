@@ -209,6 +209,259 @@ fn fleet_50x150() -> (App, ProjectKey, Vec<Assignment>) {
     (app, first_project, all_assignments)
 }
 
+/// Realistic 200-item headless feed with multi-line fenced code blocks, collapsed Edit/Write
+/// tool cards (with and without `structuredPatch`), 3 opened diff cards (unified + split),
+/// image Read tool calls, streaming partial Markdown, a pending permission card, and a draft.
+fn headless_feed_200() -> (App, SessionKey) {
+    let mut app = App {
+        restore: None,
+        ..App::default()
+    };
+    let pk = ProjectKey::local("/p-feed");
+    let sk = pk.session("s-feed");
+    let a = Assignment {
+        id: "s-feed".into(),
+        name: "feed-bench".into(),
+        agent: "claude".into(),
+        workdir: "/p-feed".into(),
+        branch: "feat/feed-bench".into(),
+        headless: true,
+        ..Default::default()
+    };
+    app.local_node().home.cards = vec![HomeCard {
+        path: "/p-feed".into(),
+        assignments: vec![a.clone()],
+        ..Default::default()
+    }];
+    let st = ProjectState {
+        node: NodeId::local(),
+        path: "/p-feed".into(),
+        assignments: vec![a],
+        ..Default::default()
+    };
+    app.states.insert(pk.clone(), st);
+    app.ws.open(&pk, &sk, None);
+    app.screen = Screen::Terminal;
+
+    let mut lines = Vec::with_capacity(210);
+    let mut toggled = Vec::new();
+    let mut split_diffs = Vec::new();
+    let mut tool_idx = 0usize;
+    let langs = [
+        (
+            "rust",
+            "pub fn compute(items: &[usize]) -> usize {\n    items.iter().filter(|x| **x > 0).map(|x| x * 2 + 1).sum()\n}\n#[derive(Debug, Clone)]\npub struct CacheEntry {\n    pub key: String,\n    pub value: Vec<u8>,\n}",
+        ),
+        (
+            "python",
+            "def process_batch(records: list[dict]) -> dict[str, int]:\n    counts: dict[str, int] = {}\n    for rec in records:\n        k = rec.get(\"kind\", \"unknown\")\n        counts[k] = counts.get(k, 0) + 1\n    return counts",
+        ),
+        (
+            "bash",
+            "cargo test --workspace --no-fail-fast\ngit status --short\ngit diff --stat origin/main...HEAD",
+        ),
+        (
+            "json",
+            "{\n  \"name\": \"protoagent\",\n  \"version\": \"0.1.0\",\n  \"features\": [\"feed\", \"diff\", \"markdown\"]\n}",
+        ),
+        (
+            "diff",
+            "@@ -10,4 +10,5 @@\n fn run() {\n-    let x = 1;\n+    let x = 2;\n+    let y = x * 3;\n }",
+        ),
+    ];
+
+    for i in 0..199usize {
+        let ev = match i % 5 {
+            0 => serde_json::json!({
+                "type": "user",
+                "uuid": format!("u-{i}"),
+                "message": { "content": format!("Please update module_{i} and add caching tests for @crates/ui/src/termw/shared.rs") }
+            }),
+            1 => {
+                let (lang, code) = langs[(i / 5) % langs.len()];
+                serde_json::json!({
+                    "type": "assistant",
+                    "message": {
+                        "content": [{
+                            "type": "text",
+                            "text": format!("### Step {i}\n\nUpdated implementation with **cached** spans:\n\n```{lang}\n{code}\n```\n\n| Metric | Before | After |\n| --- | ---: | ---: |\n| Frame | 18ms | 0.4ms |\n")
+                        }]
+                    }
+                })
+            }
+            2 => {
+                tool_idx += 1;
+                let tid = format!("edit-{tool_idx}");
+                if tool_idx <= 3 {
+                    toggled.push(tid.clone());
+                    if tool_idx == 2 {
+                        split_diffs.push(tid.clone());
+                    }
+                }
+                let use_patch = !tool_idx.is_multiple_of(4);
+                lines.push(
+                    serde_json::json!({
+                        "type": "assistant",
+                        "message": {
+                            "content": [{
+                                "type": "tool_use",
+                                "id": tid,
+                                "name": "Edit",
+                                "input": {
+                                    "file_path": format!("crates/ui/src/module_{tool_idx}.rs"),
+                                    "old_string": "pub fn run(x: usize) -> usize {\n    let y = compute_slow(x);\n    let z = format!(\"val={y}\");\n    log_value(&z);\n    y + 1\n}",
+                                    "new_string": "pub fn run(x: usize, cache: &mut Cache) -> usize {\n    let y = cache.get_or_compute(x, compute_fast);\n    let z = format!(\"cached={y}\");\n    trace_value(&z);\n    y + 2\n}"
+                                }
+                            }]
+                        }
+                    })
+                    .to_string(),
+                );
+                let mut res = serde_json::json!({
+                    "type": "user",
+                    "message": {
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": tid,
+                            "content": "File updated successfully."
+                        }]
+                    }
+                });
+                if use_patch {
+                    res["tool_use_result"] = serde_json::json!({
+                        "structuredPatch": [{
+                            "oldStart": 42,
+                            "oldLines": 6,
+                            "newStart": 42,
+                            "newLines": 6,
+                            "lines": [
+                                " pub fn run(x: usize) -> usize {",
+                                "-    let y = compute_slow(x);",
+                                "-    let z = format!(\"val={y}\");",
+                                "-    log_value(&z);",
+                                "-    y + 1",
+                                "+    let y = cache.get_or_compute(x, compute_fast);",
+                                "+    let z = format!(\"cached={y}\");",
+                                "+    trace_value(&z);",
+                                "+    y + 2",
+                                " }"
+                            ]
+                        }]
+                    });
+                }
+                lines.push(res.to_string());
+                continue;
+            }
+            3 => {
+                tool_idx += 1;
+                let tid = format!("write-{tool_idx}");
+                lines.push(
+                    serde_json::json!({
+                        "type": "assistant",
+                        "message": {
+                            "content": [{
+                                "type": "tool_use",
+                                "id": tid,
+                                "name": "Write",
+                                "input": {
+                                    "file_path": format!("crates/ui/src/gen_{tool_idx}.rs"),
+                                    "content": "// generated helper\npub fn helper(v: i32) -> i32 {\n    let doubled = v * 2;\n    doubled + 1\n}\n"
+                                }
+                            }]
+                        }
+                    })
+                    .to_string(),
+                );
+                serde_json::json!({
+                    "type": "user",
+                    "message": {
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": tid,
+                            "content": "ok"
+                        }]
+                    }
+                })
+            }
+            _ => {
+                tool_idx += 1;
+                let tid = format!("read-{tool_idx}");
+                lines.push(
+                    serde_json::json!({
+                        "type": "assistant",
+                        "message": {
+                            "content": [{
+                                "type": "tool_use",
+                                "id": tid,
+                                "name": "Read",
+                                "input": {
+                                    "file_path": format!("/nonexistent/screenshot_{tool_idx}.png")
+                                }
+                            }]
+                        }
+                    })
+                    .to_string(),
+                );
+                serde_json::json!({
+                    "type": "user",
+                    "message": {
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": tid,
+                            "content": "image loaded"
+                        }]
+                    }
+                })
+            }
+        };
+        lines.push(ev.to_string());
+    }
+    // Streaming partial markdown delta
+    lines.push(
+        serde_json::json!({
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_delta",
+                "delta": {
+                    "type": "text_delta",
+                    "text": "Streaming summary:\n\n```rust\nlet total = cache.len();\nprintln!(\"{total}\");\n```"
+                }
+            }
+        })
+        .to_string(),
+    );
+    // Pending Edit permission card
+    lines.push(
+        serde_json::json!({
+            "type": "control_request",
+            "request_id": "perm-bench-1",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "Edit",
+                "input": {
+                    "file_path": "crates/ui/src/lib.rs",
+                    "old_string": "pub fn version() -> &'static str {\n    \"0.1.0\"\n}",
+                    "new_string": "pub fn version() -> &'static str {\n    \"0.2.0\"\n}"
+                }
+            }
+        })
+        .to_string(),
+    );
+
+    let ndjson = lines.join("\n") + "\n";
+    if let Some(t) = app.ws.terms.get_mut(&sk) {
+        protoagent_ui_lib::termw::feed_chunks(&t.shared, ndjson.as_bytes());
+        for id in toggled {
+            t.toggled.insert(id);
+        }
+        for id in split_diffs {
+            t.split_diffs.insert(id);
+        }
+        t.set_draft("Follow-up prompt with @crates/ui/src/views/feed/mod.rs");
+    }
+    (app, sk)
+}
+
 /// `cargo test --release -p protoagent-ui --bin protoagent-ui view_bench -- --ignored --nocapture`
 #[test]
 #[ignore = "timing"]
@@ -259,4 +512,19 @@ fn view_cost() {
             std::hint::black_box(app.own_pr(&node, x));
         }
     });
+
+    let (mut feed_app, sk) = headless_feed_200();
+    let time_feed = |what: &str, a: &App| {
+        let _ = a.view();
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            std::hint::black_box(a.view());
+        }
+        eprintln!("200-item feed {what:<20} {:?}", t.elapsed() / 20);
+    };
+    time_feed("3 open diffs", &feed_app);
+    if let Some(t) = feed_app.ws.terms.get_mut(&sk) {
+        t.toggled.clear();
+    }
+    time_feed("all diffs collapsed", &feed_app);
 }

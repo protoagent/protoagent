@@ -91,13 +91,161 @@ pub struct TermShared {
     pub feed_view: Option<bool>,
 }
 
-/// The stream-json feed of a pane's output (`core::feed::Stream`) and its parsed Markdown.
-#[derive(Default)]
+/// Largest number of trailing feed items rendered and cached per pane.
+pub const FEED_CACHE_WINDOW: usize = 200;
+
+/// Pre-highlighted code block metadata stored inside [`CachedMd`].
+pub struct CachedCodeBlock {
+    pub copy_text: String,
+    pub spans: Vec<Vec<iced::widget::text::Span<'static, ()>>>,
+}
+
+/// Parsed GFM Markdown AST paired with pre-highlighted code-block spans in traversal order.
+pub struct CachedMd {
+    pub blocks: Vec<crate::feed_md::MdBlock>,
+    pub code_blocks: Vec<CachedCodeBlock>,
+}
+
+impl CachedMd {
+    /// Parses `text` and pre-highlights every non-`diff` fenced code block using `hl`.
+    pub fn parse_with<F>(text: &str, mut hl: F) -> Self
+    where
+        F: FnMut(&str, &[String]) -> Vec<Vec<iced::widget::text::Span<'static, ()>>>,
+    {
+        let blocks = crate::feed_md::parse(text);
+        let mut code_blocks = Vec::new();
+        collect_code_blocks(&blocks, &mut hl, &mut code_blocks);
+        Self {
+            blocks,
+            code_blocks,
+        }
+    }
+
+    /// Parses `text` using the default `syntect` + `two-face` multi-line highlighter.
+    pub fn parse(text: &str) -> Self {
+        Self::parse_with(text, crate::components::markdown::code_block_spans)
+    }
+}
+
+fn collect_code_blocks<F>(
+    blocks: &[crate::feed_md::MdBlock],
+    hl: &mut F,
+    out: &mut Vec<CachedCodeBlock>,
+) where
+    F: FnMut(&str, &[String]) -> Vec<Vec<iced::widget::text::Span<'static, ()>>>,
+{
+    for block in blocks {
+        match block {
+            crate::feed_md::MdBlock::CodeBlock { lang, lines } => {
+                let copy_text = lines.join("\n");
+                let spans = if lang.eq_ignore_ascii_case("diff") {
+                    Vec::new()
+                } else {
+                    hl(lang, lines)
+                };
+                out.push(CachedCodeBlock { copy_text, spans });
+            }
+            crate::feed_md::MdBlock::List { items, .. } => {
+                for item in items {
+                    collect_code_blocks(&item.blocks, hl, out);
+                }
+            }
+            crate::feed_md::MdBlock::Quote(inner) => {
+                collect_code_blocks(inner, hl, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Cached syntax-highlighted diff for an expanded tool call card (`Edit`, `MultiEdit`, `Write`).
+pub struct CachedToolDiff {
+    pub patch_len: usize,
+    pub has_result: bool,
+    pub diff: Arc<crate::components::PrecomputedDiff>,
+}
+
+/// Returns whether `path` has a raster image extension eligible for inline feed preview.
+pub fn is_image_path(path: &str) -> bool {
+    let ext = path
+        .rsplit('.')
+        .next()
+        .filter(|e| *e != path)
+        .unwrap_or_default();
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+    )
+}
+
+/// Resolves the target file path for a `Read`/`read_file`/`view_file` tool call.
+pub fn resolve_read_target(
+    name: &str,
+    input: &serde_json::Value,
+    project_path: &str,
+) -> Option<String> {
+    matches!(name, "Read" | "read_file" | "view_file")
+        .then(|| {
+            input["file_path"]
+                .as_str()
+                .or_else(|| input["path"].as_str())
+                .or_else(|| input["AbsolutePath"].as_str())
+                .unwrap_or_default()
+        })
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            if p.starts_with('/') || project_path.is_empty() {
+                p.to_string()
+            } else {
+                format!("{}/{}", project_path.trim_end_matches('/'), p)
+            }
+        })
+}
+
+/// The stream-json feed of a pane's output (`core::feed::Stream`) and its parsed/highlighted caches.
 pub struct FeedBuf {
     stream: protoagent_core::feed::Stream,
-    /// Parsed GFM Markdown of the feed's text items by index: a text item never changes once
-    /// pushed, and the view is rebuilt every frame.
-    pub md: std::collections::HashMap<usize, Vec<crate::feed_md::MdBlock>>,
+    /// Monotonically incremented on daemon snapshot reset so unlocked fills never overwrite fresh data.
+    gen: u64,
+    /// Project directory and locality used to probe local image Read paths on ingest (off UI thread).
+    project_path: String,
+    is_local: bool,
+    /// Index of the next item not yet scanned for local image Read paths.
+    scanned_items: usize,
+    /// Cached `Arc` slice of the latest `<= window` items, invalidated on `push`.
+    visible_snapshot: Option<(usize, Arc<[protoagent_core::feed::Item]>)>,
+    /// Pre-parsed and pre-highlighted GFM Markdown of text items by index.
+    pub md: std::collections::HashMap<usize, Arc<CachedMd>>,
+    /// Cached parse/highlight of the live streaming `feed.partial` buffer.
+    pub partial_md: Option<(String, Arc<CachedMd>)>,
+    /// Precomputed diffs for expanded tool call cards, keyed by item index.
+    pub diffs: std::collections::HashMap<usize, CachedToolDiff>,
+    /// Cached parsed Markdown for pending `ExitPlanMode` permission cards, keyed by `request_id`.
+    pub perm_md: std::collections::HashMap<String, (String, Arc<CachedMd>)>,
+    /// Cached precomputed diffs for pending file-edit permission cards, keyed by `request_id`.
+    pub perm_diffs:
+        std::collections::HashMap<String, (u64, Arc<crate::components::PrecomputedDiff>)>,
+    /// Cached local image file probes and handles populated off the UI thread during ingest.
+    pub image_probes: std::collections::HashMap<String, Option<iced::widget::image::Handle>>,
+}
+
+impl Default for FeedBuf {
+    fn default() -> Self {
+        Self {
+            stream: protoagent_core::feed::Stream::default(),
+            gen: 0,
+            project_path: String::new(),
+            is_local: true,
+            scanned_items: 0,
+            visible_snapshot: None,
+            md: std::collections::HashMap::new(),
+            partial_md: None,
+            diffs: std::collections::HashMap::new(),
+            perm_md: std::collections::HashMap::new(),
+            perm_diffs: std::collections::HashMap::new(),
+            image_probes: std::collections::HashMap::new(),
+        }
+    }
 }
 
 impl FeedBuf {
@@ -105,22 +253,152 @@ impl FeedBuf {
         &self.stream.feed
     }
 
-    /// The feed and the Markdown cache together, for a view that fills the cache as it draws.
+    pub fn gen(&self) -> u64 {
+        self.gen
+    }
+
+    pub fn project_path(&self) -> &str {
+        &self.project_path
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.is_local
+    }
+
+    /// Configures project root and node locality for off-thread image path probing on ingest.
+    pub fn set_image_context(&mut self, project_path: String, is_local: bool) {
+        self.project_path = project_path;
+        self.is_local = is_local;
+        // Re-scan existing items if context changed before first view.
+        self.scanned_items = 0;
+    }
+
+    /// The feed and the Markdown cache together, for callers that populate or inspect cached blocks.
     pub fn parts(
         &mut self,
     ) -> (
         &protoagent_core::feed::Feed,
-        &mut std::collections::HashMap<usize, Vec<crate::feed_md::MdBlock>>,
+        &mut std::collections::HashMap<usize, Arc<CachedMd>>,
     ) {
         (&self.stream.feed, &mut self.md)
     }
 
-    /// Output into the feed; a snapshot from the daemon replaces it, and the indices the
-    /// Markdown was cached by with it.
-    pub fn push(&mut self, data: &[u8]) {
-        if self.stream.push(data) {
-            self.md.clear();
+    /// Returns `(skip, items)` for the trailing `window` items, reusing the cached `Arc` slice
+    /// when no new output arrived since the previous call.
+    pub fn visible_items(&mut self, window: usize) -> (usize, Arc<[protoagent_core::feed::Item]>) {
+        let items = &self.stream.feed.items;
+        let skip = items.len().saturating_sub(window);
+        if let Some((cached_skip, ref arc)) = self.visible_snapshot {
+            if cached_skip == skip && arc.len() == items.len().saturating_sub(skip) {
+                return (skip, Arc::clone(arc));
+            }
         }
+        let arc: Arc<[protoagent_core::feed::Item]> = Arc::from(&items[skip..]);
+        self.visible_snapshot = Some((skip, Arc::clone(&arc)));
+        (skip, arc)
+    }
+
+    /// Evicts cached Markdown, diffs, and resolved permission entries older than `skip`.
+    pub fn evict_before(&mut self, skip: usize) {
+        self.md.retain(|&idx, _| idx >= skip);
+        self.diffs.retain(|&idx, _| idx >= skip);
+        if !self.perm_md.is_empty() || !self.perm_diffs.is_empty() {
+            let visible = self.stream.feed.items.get(skip..).unwrap_or(&[]);
+            self.perm_md.retain(|rid, _| {
+                visible.iter().any(|it| {
+                    matches!(
+                        it,
+                        protoagent_core::feed::Item::Permission {
+                            request_id,
+                            state: protoagent_core::feed::PermissionState::Pending,
+                            ..
+                        } if request_id == rid
+                    )
+                })
+            });
+            self.perm_diffs.retain(|rid, _| {
+                visible.iter().any(|it| {
+                    matches!(
+                        it,
+                        protoagent_core::feed::Item::Permission {
+                            request_id,
+                            state: protoagent_core::feed::PermissionState::Pending,
+                            ..
+                        } if request_id == rid
+                    )
+                })
+            });
+        }
+        if self.image_probes.len() > FEED_CACHE_WINDOW {
+            let visible = self.stream.feed.items.get(skip..).unwrap_or(&[]);
+            let live: std::collections::HashSet<String> = visible
+                .iter()
+                .filter_map(|it| match it {
+                    protoagent_core::feed::Item::Tool { name, input, .. } => {
+                        resolve_read_target(name, input, &self.project_path)
+                            .filter(|p| is_image_path(p))
+                    }
+                    _ => None,
+                })
+                .collect();
+            self.image_probes.retain(|k, _| live.contains(k));
+        }
+    }
+
+    /// Output into the feed; a snapshot from the daemon replaces it and clears all derived caches.
+    pub fn push(&mut self, data: &[u8]) {
+        let _ = self.push_and_collect_images(data);
+    }
+
+    /// Output into the feed, returning newly encountered local image `Read` paths that should be
+    /// probed off the UI thread and inserted into [`Self::image_probes`].
+    pub fn push_and_collect_images(&mut self, data: &[u8]) -> Vec<String> {
+        let reset = self.stream.push(data);
+        if reset {
+            self.gen = self.gen.wrapping_add(1);
+            self.md.clear();
+            self.partial_md = None;
+            self.diffs.clear();
+            self.perm_md.clear();
+            self.perm_diffs.clear();
+            self.image_probes.clear();
+            self.scanned_items = 0;
+            self.visible_snapshot = None;
+        } else if !data.is_empty() {
+            self.visible_snapshot = None;
+            let skip = self
+                .stream
+                .feed
+                .items
+                .len()
+                .saturating_sub(FEED_CACHE_WINDOW);
+            self.evict_before(skip);
+        }
+
+        if !self.is_local {
+            self.scanned_items = self.stream.feed.items.len();
+            return Vec::new();
+        }
+        let items = &self.stream.feed.items;
+        let skip = items.len().saturating_sub(FEED_CACHE_WINDOW);
+        let start = self.scanned_items.max(skip);
+        let mut to_probe = Vec::new();
+        if start < items.len() {
+            for it in &items[start..] {
+                if let protoagent_core::feed::Item::Tool { name, input, .. } = it {
+                    if let Some(p) = resolve_read_target(name, input, &self.project_path) {
+                        if is_image_path(&p)
+                            && !self.image_probes.contains_key(&p)
+                            && !to_probe.contains(&p)
+                        {
+                            to_probe.push(p);
+                        }
+                    }
+                }
+            }
+            self.scanned_items = items.len();
+        }
+        to_probe
     }
 }
 
@@ -161,7 +439,12 @@ impl TermShared {
     /// Drops the content (a Gap: the full tail follows) but keeps the pane: focus, visibility,
     /// a resize not yet sent, and a `gen` that moves on so no cached frame matches.
     pub fn reset(&mut self) {
-        *self.feed.lock().unwrap() = FeedBuf::default();
+        let mut f = self.feed.lock().unwrap();
+        let (project_path, is_local) = (f.project_path().to_string(), f.is_local());
+        let mut fresh = FeedBuf::default();
+        fresh.set_image_context(project_path, is_local);
+        *f = fresh;
+        drop(f);
         self.term = Self::fresh_term(&self.dim, &self.clip);
         self.parser = Processor::new();
         self.hover_link = None;
@@ -450,7 +733,29 @@ pub fn feed_chunks(shared: &Mutex<TermShared>, data: &[u8]) {
         (Arc::clone(&s.feed), s.feed_view)
     };
     if view != Some(false) {
-        feed.lock().unwrap().push(data);
+        let (gen, to_probe) = {
+            let mut f = feed.lock().unwrap();
+            let paths = f.push_and_collect_images(data);
+            (f.gen(), paths)
+        };
+        if !to_probe.is_empty() {
+            // Probe local image files outside both `shared` and `feed` locks (off the UI thread).
+            let probed: Vec<(String, Option<iced::widget::image::Handle>)> = to_probe
+                .into_iter()
+                .map(|p| {
+                    let handle = std::path::Path::new(&p)
+                        .is_file()
+                        .then(|| iced::widget::image::Handle::from_path(&p));
+                    (p, handle)
+                })
+                .collect();
+            let mut f = feed.lock().unwrap();
+            if f.gen() == gen {
+                for (p, h) in probed {
+                    f.image_probes.insert(p, h);
+                }
+            }
+        }
     }
     // a feed pane draws no grid: its NDJSON would only fill the scrollback
     if view == Some(true) {

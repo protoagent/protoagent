@@ -80,7 +80,9 @@ pub(super) fn explore_summary(items: &[Item]) -> String {
 /// Focus View collapsed group of consecutive read-only tool calls.
 pub(super) fn explore_group<'a>(
     pane: &'a TermScreen,
+    base_idx: usize,
     group: &[Item],
+    cache: &FeedRenderCache,
     keymap: &'a crate::keys_table::Keymap,
     input_blocked: bool,
 ) -> El<'a> {
@@ -118,7 +120,7 @@ pub(super) fn explore_group<'a>(
     let children: Vec<El<'a>> = group
         .iter()
         .enumerate()
-        .map(|(k, i)| item(pane, k, i, false, keymap, input_blocked))
+        .map(|(k, i)| item(pane, base_idx + k, i, cache, false, keymap, input_blocked))
         .collect();
     column![
         container(head)

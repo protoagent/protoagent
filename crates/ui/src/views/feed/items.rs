@@ -7,13 +7,21 @@ pub(super) fn item<'a>(
     pane: &'a TermScreen,
     idx: usize,
     item: &Item,
+    cache: &FeedRenderCache,
     controls: bool,
     keymap: &'a crate::keys_table::Keymap,
     input_blocked: bool,
 ) -> El<'a> {
     match item {
         Item::User { text, uuid } => user(pane, text, uuid),
-        Item::Text { text } => assistant_text(pane, idx, &feed_md::parse(text), text),
+        Item::Text { text } => {
+            if let Some(parsed) = cache.md.get(&idx) {
+                assistant_text(pane, idx, parsed, text)
+            } else {
+                let parsed = CachedMd::parse_with(text, highlight::code_block_spans);
+                assistant_text(pane, idx, &parsed, text)
+            }
+        }
         Item::Thinking { text } => thinking(pane, idx, text),
         Item::Tool {
             id,
@@ -25,6 +33,7 @@ pub(super) fn item<'a>(
             substeps,
         } => tool(
             pane,
+            idx,
             id,
             name,
             input,
@@ -32,6 +41,7 @@ pub(super) fn item<'a>(
             *is_error,
             patch,
             substeps,
+            cache,
             controls,
         ),
         Item::Permission {
@@ -48,6 +58,7 @@ pub(super) fn item<'a>(
             input,
             suggestions,
             *state,
+            cache,
             keymap,
             input_blocked,
         ),

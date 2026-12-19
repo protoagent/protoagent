@@ -8,6 +8,7 @@ use iced::widget::{column, row};
 #[allow(clippy::too_many_arguments)]
 pub(super) fn tool<'a>(
     pane: &'a TermScreen,
+    idx: usize,
     id: &str,
     name: &str,
     input: &Value,
@@ -15,6 +16,7 @@ pub(super) fn tool<'a>(
     is_error: bool,
     patch: &[PatchHunk],
     substeps: &[SubStep],
+    cache: &FeedRenderCache,
     controls: bool,
 ) -> El<'a> {
     let state = match (result, is_error) {
@@ -22,18 +24,30 @@ pub(super) fn tool<'a>(
         (Some(_), true) => SessionState::Error,
         (Some(_), false) => SessionState::Done,
     };
-    let usual = result.is_none() || is_error;
     let hand = pane.toggled.contains(id);
-    let open = usual != hand;
+    let open = is_tool_open(pane, id, result, is_error);
     let shown = if hand { OPENED } else { SHOWN };
     let toggle_msg = Msg::Term(TermMsg::FeedFold(pane.session.clone(), id.to_string()));
 
     if !is_error {
-        let diff = diff_from_tool(name, input, patch);
-        if !diff.is_empty() {
+        let card = if !open {
+            tool_diff_header_stats(name, input, patch)
+                .map(|(added, removed)| (added, removed, None))
+        } else {
+            cache
+                .diffs
+                .get(&idx)
+                .filter(|d| !d.is_empty())
+                .map(|pre| (pre.added, pre.removed, Some(pre.as_ref())))
+        };
+        if let Some((added, removed, body)) = card {
             let path = input["file_path"].as_str().unwrap_or_default();
             let split = pane.split_diffs.contains(id);
             let split_msg = Msg::Term(TermMsg::FeedSplitDiff(pane.session.clone(), id.to_string()));
+            let copy_msg = Msg::Term(TermMsg::FeedCopyToolDiff(
+                pane.session.clone(),
+                id.to_string(),
+            ));
             let open_msg = (!path.is_empty()).then(|| {
                 let target = if path.starts_with('/') || pane.project.path.is_empty() {
                     path.to_string()
@@ -48,7 +62,8 @@ pub(super) fn tool<'a>(
                 ))
             });
             return tool_diff_card(
-                state, name, path, &diff, shown, open, split, toggle_msg, split_msg, open_msg,
+                state, name, path, added, removed, body, shown, open, split, toggle_msg, split_msg,
+                copy_msg, open_msg,
             );
         }
     }
@@ -116,25 +131,12 @@ pub(super) fn tool<'a>(
 
     let is_running_subagent =
         controls && result.is_none() && matches!(name, "Agent" | "Task" | "invoke_subagent");
-    let read_target = matches!(name, "Read" | "read_file" | "view_file")
-        .then(|| {
-            input["file_path"]
-                .as_str()
-                .or_else(|| input["path"].as_str())
-                .or_else(|| input["AbsolutePath"].as_str())
-                .unwrap_or_default()
-        })
-        .filter(|p| !p.is_empty())
-        .map(|p| {
-            if p.starts_with('/') || pane.project.path.is_empty() {
-                p.to_string()
-            } else {
-                format!("{}/{}", pane.project.path.trim_end_matches('/'), p)
-            }
-        });
-    let inline_image = read_target.as_ref().filter(|p| {
-        is_image_path(p) && pane.session.node.is_local() && std::path::Path::new(p).is_file()
-    });
+    let read_target = resolve_read_target(name, input, &pane.project.path);
+    let inline_image: Option<iced::widget::image::Handle> = read_target
+        .as_ref()
+        .filter(|p| pane.session.node.is_local() && is_image_path(p))
+        .and_then(|p| cache.image_probes.get(p))
+        .and_then(Clone::clone);
     let open_btn: Option<El<'a>> = read_target.as_ref().map(|target| {
         icon_btn_s(
             ICON_EXTERNAL,
@@ -190,8 +192,8 @@ pub(super) fn tool<'a>(
         SessionState::Done
     };
     let mut body: Vec<El<'a>> = Vec::new();
-    if let Some(img_path) = inline_image {
-        let img = iced::widget::image(iced::widget::image::Handle::from_path(img_path))
+    if let Some(handle) = inline_image {
+        let img = iced::widget::image(handle)
             .content_fit(iced::ContentFit::ScaleDown)
             .width(Length::Shrink);
         body.push(container(img).max_height(320).padding([SP1, 0.0]).into());
@@ -276,16 +278,4 @@ pub(super) fn summary(input: &Value) -> String {
         .chars()
         .take(160)
         .collect()
-}
-
-pub(super) fn is_image_path(path: &str) -> bool {
-    let ext = path
-        .rsplit('.')
-        .next()
-        .filter(|e| *e != path)
-        .unwrap_or_default();
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
-    )
 }

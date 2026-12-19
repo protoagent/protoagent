@@ -8,6 +8,8 @@ pub struct LaunchUi {
     pub opts: persist::LaunchOpts,
     /// dynamically discovered `agy models` entries; empty falls back to built-in list
     pub agy_models: Vec<protoagent_core::detect::AgyModel>,
+    /// generation counter incremented whenever `agy_models` changes (cache key for composer defaults)
+    pub agy_models_gen: u64,
     /// custom `--agent <name>` definitions available in the current launch/role modal
     pub agy_custom_agents: Vec<String>,
 }
@@ -30,6 +32,7 @@ impl Default for LaunchUi {
             agent: "claude".into(),
             opts: Default::default(),
             agy_models: Vec::new(),
+            agy_models_gen: 0,
             agy_custom_agents: Vec::new(),
         }
     }

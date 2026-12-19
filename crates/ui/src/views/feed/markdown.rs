@@ -5,7 +5,6 @@
 use super::current_selection;
 use super::diff::markdown_diff_rows;
 use super::fs;
-use super::highlight::code_block_spans;
 use super::selectable::selectable_rich;
 use crate::views::El;
 use crate::{Msg, TermMsg, WindowMsg};
@@ -15,24 +14,47 @@ use iced::{Alignment, Background, Length, Padding};
 use protoagent_ui_lib::components::markdown::style;
 use protoagent_ui_lib::components::{icon_btn_s, surface, t, Kind, ICON_COPY};
 use protoagent_ui_lib::feed_md::{InlineSpan, MdBlock, TableAlign};
+use protoagent_ui_lib::termw::{CachedCodeBlock, CachedMd};
 use protoagent_ui_lib::theme::{
     DEPTH, FG, FG_2, FG_3, ITALIC, LINE, LINE_2, MONO, MONO_SEMI, RAISED, RUN, R_M, SANS,
     SANS_SEMI, SP1, SP2, SP3, SP_XS, T_BODY, T_CAP, T_HEAD, T_META, T_PAGE, T_TITLE,
 };
 
-/// Render a list of parsed [`MdBlock`]s.
-pub(crate) fn render_blocks<'a>(node: &crate::NodeId, blocks: &[MdBlock]) -> El<'a> {
-    render_blocks_spaced(node, blocks, style::BLOCK_SPACING)
+/// Render a pre-parsed and pre-highlighted [`CachedMd`] without running `syntect` or joining lines.
+pub(crate) fn render_cached_blocks<'a>(node: &crate::NodeId, cached: &CachedMd) -> El<'a> {
+    let mut cursor = 0usize;
+    render_blocks_spaced(
+        node,
+        &cached.blocks,
+        &cached.code_blocks,
+        &mut cursor,
+        style::BLOCK_SPACING,
+    )
 }
 
-fn render_blocks_spaced<'a>(node: &crate::NodeId, blocks: &[MdBlock], spacing: f32) -> El<'a> {
-    Column::with_children(blocks.iter().map(|b| render_block(node, b)))
-        .spacing(spacing)
-        .width(Length::Fill)
-        .into()
+fn render_blocks_spaced<'a>(
+    node: &crate::NodeId,
+    blocks: &[MdBlock],
+    code_blocks: &[CachedCodeBlock],
+    cursor: &mut usize,
+    spacing: f32,
+) -> El<'a> {
+    Column::with_children(
+        blocks
+            .iter()
+            .map(|b| render_block(node, b, code_blocks, cursor)),
+    )
+    .spacing(spacing)
+    .width(Length::Fill)
+    .into()
 }
 
-fn render_block<'a>(node: &crate::NodeId, block: &MdBlock) -> El<'a> {
+fn render_block<'a>(
+    node: &crate::NodeId,
+    block: &MdBlock,
+    code_blocks: &[CachedCodeBlock],
+    cursor: &mut usize,
+) -> El<'a> {
     match block {
         MdBlock::Heading { level, spans } => {
             let size = match level {
@@ -43,7 +65,11 @@ fn render_block<'a>(node: &crate::NodeId, block: &MdBlock) -> El<'a> {
             style::heading_block(*level, render_inlines(node, spans, size, true))
         }
         MdBlock::Paragraph(spans) => render_inlines(node, spans, fs(T_BODY), false),
-        MdBlock::CodeBlock { lang, lines } => code_block(lang, lines),
+        MdBlock::CodeBlock { lang, lines } => {
+            let cached = code_blocks.get(*cursor);
+            *cursor += 1;
+            code_block(lang, lines, cached)
+        }
         MdBlock::Table {
             alignments,
             headers,
@@ -55,7 +81,13 @@ fn render_block<'a>(node: &crate::NodeId, block: &MdBlock) -> El<'a> {
                 let marker = style::list_marker(item.task, *start, n, fs(T_BODY));
                 row![
                     marker,
-                    render_blocks_spaced(node, &item.blocks, style::LIST_SUBBLOCK_SPACING)
+                    render_blocks_spaced(
+                        node,
+                        &item.blocks,
+                        code_blocks,
+                        cursor,
+                        style::LIST_SUBBLOCK_SPACING
+                    )
                 ]
                 .spacing(SP2)
                 .width(Length::Fill)
@@ -71,7 +103,7 @@ fn render_block<'a>(node: &crate::NodeId, block: &MdBlock) -> El<'a> {
                     background: Some(Background::Color(LINE_2)),
                     ..Default::default()
                 }),
-            render_blocks(node, inner),
+            render_blocks_spaced(node, inner, code_blocks, cursor, style::BLOCK_SPACING),
         ]
         .spacing(SP3)
         .height(Length::Shrink)
@@ -208,9 +240,9 @@ fn render_table<'a>(
         .into()
 }
 
-/// Fenced code block with language header, Copy button, and syntax/diff highlighting.
-fn code_block<'a>(lang: &str, lines: &[String]) -> El<'a> {
-    let copy_text = lines.join("\n");
+/// Fenced code block with language header, Copy button, and pre-highlighted syntax/diff body.
+fn code_block<'a>(lang: &str, lines: &[String], cached: Option<&CachedCodeBlock>) -> El<'a> {
+    let copy_text = cached.map_or_else(|| lines.join("\n"), |c| c.copy_text.clone());
     let label = if lang.is_empty() { "code" } else { lang };
     let header = container(
         row![
@@ -247,13 +279,14 @@ fn code_block<'a>(lang: &str, lines: &[String]) -> El<'a> {
     let body: El<'a> = if lang.eq_ignore_ascii_case("diff") {
         markdown_diff_rows(lines)
     } else {
-        let rows: Vec<El<'a>> = code_block_spans(lang, lines)
+        let rows: Vec<El<'a>> = cached
             .into_iter()
+            .flat_map(|c| c.spans.iter())
             .map(|spans| {
                 if spans.is_empty() || (spans.len() == 1 && spans[0].text.is_empty()) {
                     t(" ", fs(T_META), FG).font(MONO).into()
                 } else {
-                    selectable_rich(spans)
+                    selectable_rich(spans.clone())
                         .selection(current_selection())
                         .size(fs(T_META))
                         .line_height(1.4)
