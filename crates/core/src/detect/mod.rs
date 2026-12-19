@@ -249,6 +249,25 @@ pub fn session_turns(profile: &Profile, sessions: &[(&str, &str)]) -> Vec<(Strin
     }
 }
 
+/// Titles `(session id, title)` and user turn counts `(session id, turns)` returned together.
+pub type TitlesAndTurns = (Vec<(String, String)>, Vec<(String, u32)>);
+
+/// Fetches both titles and user turn counts in one backend lookup where supported (Codex).
+pub fn session_titles_and_turns(profile: &Profile, sessions: &[(&str, &str)]) -> TitlesAndTurns {
+    match profile.detect.kind {
+        DetectKind::Codex => codex::session_titles_and_turns(profile, sessions),
+        _ => (
+            session_titles(profile, sessions),
+            session_turns(profile, sessions),
+        ),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn codex_rollout_walk_count(root: &std::path::Path) -> usize {
+    codex::rollout_walk_count(root)
+}
+
 /// The error for a SQLite-backed `profile` when core is built without the `sqlite` feature.
 #[cfg(not(feature = "sqlite"))]
 fn no_sqlite(profile: &Profile) -> anyhow::Error {

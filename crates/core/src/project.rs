@@ -131,18 +131,25 @@ pub fn general_path(home: &Path) -> String {
         .to_string()
 }
 
-fn cached_client_storage_bytes(profiles: &[Profile], assignments: &[Assignment]) -> u64 {
+/// Shared TTL cache for measured client-side storage entries across `summaries()` and
+/// `snapshot()`. `on_entries` runs while the cache lock is held for cache hits and must not
+/// re-enter this cache or take other locks.
+fn with_cached_storage(
+    profiles: &[Profile],
+    assignments: &[Assignment],
+    mut on_entries: impl FnMut(&Assignment, &[protoagent_protocol::StorageEntry]),
+) {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     type Key = (String, String, String);
-    static CACHE: OnceLock<Mutex<HashMap<Key, (Instant, u64)>>> = OnceLock::new();
+    type CacheMap = HashMap<Key, (Instant, Vec<protoagent_protocol::StorageEntry>)>;
+    static CACHE: OnceLock<Mutex<CacheMap>> = OnceLock::new();
     const TTL: Duration = Duration::from_secs(30);
     const IDLE_EVICT: Duration = Duration::from_secs(300);
 
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let now = Instant::now();
-    let mut total = 0u64;
     let mut misses: Vec<(Key, &Assignment)> = Vec::new();
 
     {
@@ -152,15 +159,11 @@ fn cached_client_storage_bytes(profiles: &[Profile], assignments: &[Assignment])
             if a.agent_session_id.is_empty() {
                 continue;
             }
-            let cwd = if a.worktree.is_empty() {
-                a.workdir.as_str()
-            } else {
-                a.worktree.as_str()
-            };
+            let cwd = a.cwd();
             let key = (a.agent.clone(), cwd.to_string(), a.agent_session_id.clone());
-            if let Some((ts, bytes)) = map.get(&key) {
+            if let Some((ts, entries)) = map.get(&key) {
                 if now.duration_since(*ts) <= TTL {
-                    total += *bytes;
+                    on_entries(a, entries);
                     continue;
                 }
             }
@@ -169,34 +172,40 @@ fn cached_client_storage_bytes(profiles: &[Profile], assignments: &[Assignment])
     }
 
     if misses.is_empty() {
-        return total;
+        return;
     }
 
-    let mut measured: Vec<(Key, u64)> = Vec::with_capacity(misses.len());
+    let mut measured: HashMap<Key, Vec<protoagent_protocol::StorageEntry>> =
+        HashMap::with_capacity(misses.len());
     for (key, a) in misses {
-        let profile = profiles.iter().find(|p| p.name == a.agent);
-        let kind = profile
-            .map(crate::agent::AgentKind::for_profile)
-            .unwrap_or_else(|| crate::agent::AgentKind::from_name(&a.agent));
-        let ctx = crate::storage::SessionStorageCtx {
-            cwd: &key.1,
-            agent_session_id: &a.agent_session_id,
-            detect_dir: profile.map_or("", |p| p.detect.dir.as_str()),
-            detect_db: profile.map_or("", |p| p.detect.db.as_str()),
-        };
-        let bytes: u64 = crate::storage::measure(kind, &ctx)
-            .into_iter()
-            .map(|e| e.bytes)
-            .sum();
-        total += bytes;
-        measured.push((key, bytes));
+        let entries = measured.entry(key.clone()).or_insert_with(|| {
+            let profile = profiles.iter().find(|p| p.name == a.agent);
+            let kind = profile
+                .map(crate::agent::AgentKind::for_profile)
+                .unwrap_or_else(|| crate::agent::AgentKind::from_name(&a.agent));
+            let ctx = crate::storage::SessionStorageCtx {
+                cwd: &key.1,
+                agent_session_id: &a.agent_session_id,
+                detect_dir: profile.map_or("", |p| p.detect.dir.as_str()),
+                detect_db: profile.map_or("", |p| p.detect.db.as_str()),
+            };
+            crate::storage::measure(kind, &ctx)
+        });
+        on_entries(a, entries);
     }
 
     let mut map = cache.lock().unwrap();
     let done = Instant::now();
-    for (key, bytes) in measured {
-        map.insert(key, (done, bytes));
+    for (key, entries) in measured {
+        map.insert(key, (done, entries));
     }
+}
+
+fn cached_client_storage_bytes(profiles: &[Profile], assignments: &[Assignment]) -> u64 {
+    let mut total = 0u64;
+    with_cached_storage(profiles, assignments, |_, entries| {
+        total += entries.iter().map(|e| e.bytes).sum::<u64>();
+    });
     total
 }
 
@@ -282,6 +291,17 @@ pub fn summaries(home: &Path) -> Vec<ProjectSummary> {
 
 /// Reads one project of `home`. `open`: the user opens it — it goes to the top of the recents.
 pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> {
+    snapshot_with_jobs(home, path, open, false).map(|(snap, _)| snap)
+}
+
+/// Reads one project snapshot and, when `summarize` is true, derives due summary jobs from the
+/// already-loaded assignments, profiles, and summaries without re-reading the project from disk.
+pub fn snapshot_with_jobs(
+    home: &Path,
+    path: &str,
+    open: bool,
+    summarize: bool,
+) -> Result<(ProjectSnapshot, Vec<crate::summary::Job>)> {
     let general = path == general_path(home);
     let (abs, info) = open_project(home, path)?;
     if open && !general {
@@ -297,13 +317,19 @@ pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> 
         .collect();
     let storage = collect_storage(&profiles, &assignments);
     let roles = crate::roles::load(&abs);
-    let summaries = (assignments.iter())
+    let summaries: HashMap<String, crate::summary::Summary> = (assignments.iter())
         .filter_map(|a| Some((a.id.clone(), crate::summary::load(Path::new(&abs), &a.id)?)))
         .collect();
+    let jobs = if summarize {
+        summary_jobs_from(&store.workdir, &assignments, &profiles, &summaries)
+    } else {
+        Vec::new()
+    };
+    let (titles, turns) = titles_and_turns(&profiles, &assignments);
     let runs = shown_runs(crate::pipeline::run::list(Path::new(&abs)), &assignments);
-    Ok(ProjectSnapshot {
-        titles: titles(&profiles, &assignments),
-        turns: turns(&profiles, &assignments),
+    let snap = ProjectSnapshot {
+        titles,
+        turns,
         summaries,
         profiles,
         step_results: crate::pipeline::step_results(home, &runs),
@@ -324,36 +350,21 @@ pub fn snapshot(home: &Path, path: &str, open: bool) -> Result<ProjectSnapshot> 
         cpu_hist,
         data_bytes,
         storage,
-    })
+    };
+    Ok((snap, jobs))
 }
 
 fn collect_storage(
     profiles: &[Profile],
     assignments: &[Assignment],
 ) -> HashMap<String, Vec<protoagent_protocol::StorageEntry>> {
-    assignments
-        .iter()
-        .filter(|a| !a.agent_session_id.is_empty())
-        .filter_map(|a| {
-            let profile = profiles.iter().find(|p| p.name == a.agent);
-            let kind = profile
-                .map(crate::agent::AgentKind::for_profile)
-                .unwrap_or_else(|| crate::agent::AgentKind::from_name(&a.agent));
-            let cwd = if a.worktree.is_empty() {
-                a.workdir.as_str()
-            } else {
-                a.worktree.as_str()
-            };
-            let ctx = crate::storage::SessionStorageCtx {
-                cwd,
-                agent_session_id: &a.agent_session_id,
-                detect_dir: profile.map_or("", |p| p.detect.dir.as_str()),
-                detect_db: profile.map_or("", |p| p.detect.db.as_str()),
-            };
-            let entries = crate::storage::measure(kind, &ctx);
-            (!entries.is_empty()).then(|| (a.id.clone(), entries))
-        })
-        .collect()
+    let mut out = HashMap::new();
+    with_cached_storage(profiles, assignments, |a, entries| {
+        if !entries.is_empty() {
+            out.insert(a.id.clone(), entries.to_vec());
+        }
+    });
+    out
 }
 
 /// Scan `.claude/{commands,skills,agents}`, `.agent/skills`, and user-level `~/.claude/` +
@@ -525,38 +536,72 @@ fn shown_runs(
         .collect()
 }
 
-/// Conversation titles of the sessions in `assignments`, by agent session id. Looked up under
-/// each assignment's `cwd()`: a session in a worktree keeps its transcript there.
-fn titles(profiles: &[Profile], assignments: &[Assignment]) -> HashMap<String, String> {
-    let linked: Vec<(&str, &str)> = assignments
-        .iter()
-        .filter(|a| !a.agent_session_id.is_empty())
-        .map(|a| (a.cwd(), a.agent_session_id.as_str()))
-        .collect();
-    if linked.is_empty() {
-        return HashMap::new();
+/// Groups linked `(cwd, agent_session_id)` pairs by the profile that owns them so each
+/// detection backend only inspects its own sessions (avoiding cross-profile Codex walks, etc.).
+fn group_linked_by_profile<'a>(
+    profiles: &'a [Profile],
+    assignments: &'a [Assignment],
+) -> Vec<(&'a Profile, Vec<(&'a str, &'a str)>)> {
+    let mut by_name: HashMap<&str, usize> = HashMap::with_capacity(profiles.len());
+    for (i, p) in profiles.iter().enumerate() {
+        by_name.entry(p.name.as_str()).or_insert(i);
+    }
+    let mut buckets: Vec<Vec<(&str, &str)>> = vec![Vec::new(); profiles.len()];
+    for a in assignments {
+        if a.agent_session_id.is_empty() {
+            continue;
+        }
+        let pair = (a.cwd(), a.agent_session_id.as_str());
+        if let Some(&idx) = by_name.get(a.agent.as_str()) {
+            if profiles[idx].detect.kind != crate::profiles::DetectKind::None {
+                buckets[idx].push(pair);
+            }
+        } else if !a.agent.is_empty() {
+            let kind = crate::agent::AgentKind::from_name(&a.agent);
+            for (idx, p) in profiles.iter().enumerate() {
+                if p.detect.kind != crate::profiles::DetectKind::None
+                    && crate::agent::AgentKind::for_profile(p) == kind
+                {
+                    buckets[idx].push(pair);
+                }
+            }
+        } else {
+            for (idx, p) in profiles.iter().enumerate() {
+                if p.detect.kind != crate::profiles::DetectKind::None {
+                    buckets[idx].push(pair);
+                }
+            }
+        }
     }
     profiles
         .iter()
-        .filter(|p| p.detect.kind != crate::profiles::DetectKind::None)
-        .flat_map(|p| crate::detect::session_titles(p, &linked))
+        .zip(buckets)
+        .filter(|(_, linked)| !linked.is_empty())
         .collect()
 }
 
-/// User turn counts of the sessions in `assignments`, by agent session id.
-fn turns(profiles: &[Profile], assignments: &[Assignment]) -> HashMap<String, u32> {
-    let linked: Vec<(&str, &str)> = assignments
-        .iter()
-        .filter(|a| !a.agent_session_id.is_empty())
-        .map(|a| (a.cwd(), a.agent_session_id.as_str()))
-        .collect();
-    if linked.is_empty() {
-        return HashMap::new();
+/// Conversation titles and user turn counts of `assignments`, keyed by agent session id.
+fn titles_and_turns(
+    profiles: &[Profile],
+    assignments: &[Assignment],
+) -> (HashMap<String, String>, HashMap<String, u32>) {
+    let mut titles = HashMap::new();
+    let mut turns = HashMap::new();
+    for (p, linked) in group_linked_by_profile(profiles, assignments) {
+        let (pt, pc) = crate::detect::session_titles_and_turns(p, &linked);
+        titles.extend(pt);
+        turns.extend(pc);
     }
-    profiles
-        .iter()
-        .filter(|p| p.detect.kind != crate::profiles::DetectKind::None)
-        .flat_map(|p| crate::detect::session_turns(p, &linked))
+    (titles, turns)
+}
+
+/// Conversation titles of the sessions in `assignments`, by agent session id. Looked up under
+/// each assignment's `cwd()`: a session in a worktree keeps its transcript there.
+#[cfg(test)]
+fn titles(profiles: &[Profile], assignments: &[Assignment]) -> HashMap<String, String> {
+    group_linked_by_profile(profiles, assignments)
+        .into_iter()
+        .flat_map(|(p, linked)| crate::detect::session_titles(p, &linked))
         .collect()
 }
 
@@ -733,6 +778,43 @@ pub fn cached_artifacts_for(
         e.seen = stamps;
     }
     Some(e.arts.clone())
+}
+
+fn summary_jobs_from(
+    workdir: &Path,
+    assignments: &[Assignment],
+    profiles: &[Profile],
+    summaries: &HashMap<String, crate::summary::Summary>,
+) -> Vec<crate::summary::Job> {
+    let mut by_name: HashMap<&str, &Profile> = HashMap::with_capacity(profiles.len());
+    for p in profiles {
+        by_name.entry(p.name.as_str()).or_insert(p);
+    }
+    let now = std::time::SystemTime::now();
+    let mut jobs = Vec::new();
+    for a in assignments {
+        let profile = by_name.get(a.agent.as_str()).copied();
+        let Some(transcript) = transcript_path_for(a, profile) else {
+            continue;
+        };
+        let Some((stamp, modified)) = crate::summary::stamp_of(&transcript) else {
+            continue;
+        };
+        let prev = summaries.get(&a.id);
+        if crate::summary::due(prev, stamp, modified, now) {
+            let kind = profile.map_or_else(
+                || crate::agent::AgentKind::from_name(&a.agent),
+                crate::agent::AgentKind::for_profile,
+            );
+            jobs.push(crate::summary::Job {
+                workdir: workdir.to_path_buf(),
+                id: a.id.clone(),
+                transcript,
+                kind,
+            });
+        }
+    }
+    jobs
 }
 
 /// The sessions of the project at `path` whose summary is due (`summary::due`): a transcript
@@ -1312,5 +1394,256 @@ mod tests {
             Some(rollout)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_only_snapshot_does_not_walk_codex_sessions() {
+        let root = std::env::temp_dir().join(format!(
+            "pa_no_codex_walk_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let repo = root.join("repo");
+        let claude_dir = root.join("claude-transcripts");
+        let codex_dir = root.join("codex-sessions");
+        std::fs::create_dir_all(home.join("agents.d")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(codex_dir.join("2026/12/01")).unwrap();
+        let wd = std::fs::canonicalize(&repo)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        crate::store::project_init(&wd, "repo", "").unwrap();
+
+        let claude_tmpl = format!("{}/{{dir_dash}}", claude_dir.display());
+        std::fs::write(
+            home.join("agents.d/claude.toml"),
+            format!(
+                "name = \"claude\"\nlaunch = \"sh\"\n[detect]\nkind = \"file-glob\"\ndir = \"{claude_tmpl}\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("agents.d/codex.toml"),
+            format!(
+                "name = \"codex\"\nlaunch = \"sh\"\n[detect]\nkind = \"codex\"\ndir = \"{}\"\n",
+                codex_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let claude_path = crate::detect::claude_transcript(&claude_tmpl, &wd, "c-sid-1");
+        std::fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &claude_path,
+            concat!(
+                r#"{"type":"ai-title","aiTitle":"Claude Session"}"#,
+                "\n",
+                r#"{"type":"user","message":{"role":"user","content":"hello"}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let codex_rollout = codex_dir.join("2026/12/01/rollout-2026-12-01-x-sid-1.jsonl");
+        std::fs::write(
+            &codex_rollout,
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"x-sid-1","cwd":"/repo"}}"#,
+                "\n",
+                r#"{"type":"event_msg","payload":{"type":"user_message","message":"Codex Session"}}"#,
+                "\n",
+                r#"{"type":"event_msg","payload":{"type":"user_message","message":"second turn"}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let store = Store::open_in(&home, &wd).unwrap();
+        store
+            .save(&Assignment {
+                id: "a-claude".into(),
+                agent: "claude".into(),
+                workdir: wd.clone(),
+                agent_session_id: "c-sid-1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let before = crate::detect::codex_rollout_walk_count(&codex_dir);
+        let snap = snapshot(&home, &wd, false).unwrap();
+        assert_eq!(
+            crate::detect::codex_rollout_walk_count(&codex_dir),
+            before,
+            "claude-only project must not walk codex sessions"
+        );
+        assert_eq!(
+            snap.titles.get("c-sid-1").map(String::as_str),
+            Some("Claude Session")
+        );
+        assert_eq!(snap.turns.get("c-sid-1").copied(), Some(1));
+
+        // Add a Codex session: first snapshot walks at most once for both titles & turns;
+        // second snapshot hits id_path_cache() with zero additional walks.
+        store
+            .save(&Assignment {
+                id: "a-codex".into(),
+                agent: "codex".into(),
+                workdir: wd.clone(),
+                agent_session_id: "x-sid-1".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let snap2 = snapshot(&home, &wd, false).unwrap();
+        let after_first = crate::detect::codex_rollout_walk_count(&codex_dir);
+        assert_eq!(
+            after_first - before,
+            1,
+            "single codex walk for titles and turns"
+        );
+        assert_eq!(
+            snap2.titles.get("x-sid-1").map(String::as_str),
+            Some("Codex Session")
+        );
+        assert_eq!(snap2.turns.get("x-sid-1").copied(), Some(2));
+
+        let snap3 = snapshot(&home, &wd, false).unwrap();
+        assert_eq!(
+            crate::detect::codex_rollout_walk_count(&codex_dir),
+            after_first,
+            "cached codex path avoids re-walking"
+        );
+        assert_eq!(
+            snap3.titles.get("x-sid-1").map(String::as_str),
+            Some("Codex Session")
+        );
+        assert_eq!(snap3.turns.get("x-sid-1").copied(), Some(2));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_storage_uses_ttl_cache_across_back_to_back_snapshots() {
+        let root = std::env::temp_dir().join(format!(
+            "pa_storage_ttl_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let repo = root.join("repo");
+        let claude_dir = root.join("claude-transcripts");
+        std::fs::create_dir_all(home.join("agents.d")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let wd = std::fs::canonicalize(&repo)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        crate::store::project_init(&wd, "repo", "").unwrap();
+        let tmpl = format!("{}/{{dir_dash}}", claude_dir.display());
+        std::fs::write(
+            home.join("agents.d/claude.toml"),
+            format!(
+                "name = \"claude\"\nlaunch = \"sh\"\n[detect]\nkind = \"file-glob\"\ndir = \"{tmpl}\"\n"
+            ),
+        )
+        .unwrap();
+
+        let sid = format!("storage-ttl-{}", std::process::id());
+        let path = crate::detect::claude_transcript(&tmpl, &wd, &sid);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "initial-data\n").unwrap();
+
+        let store = Store::open_in(&home, &wd).unwrap();
+        store
+            .save(&Assignment {
+                id: "s1".into(),
+                agent: "claude".into(),
+                workdir: wd.clone(),
+                agent_session_id: sid,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let s1 = snapshot(&home, &wd, false).unwrap();
+        let first = s1.storage.get("s1").expect("initial storage entry");
+        assert!(!first.is_empty());
+
+        std::fs::write(&path, "initial-data-plus-much-more-bytes-for-cache-test\n").unwrap();
+        let s2 = snapshot(&home, &wd, false).unwrap();
+        assert_eq!(s2.storage.get("s1"), Some(first), "storage TTL cache hit");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn snapshot_with_jobs_matches_summary_jobs() {
+        let root = std::env::temp_dir().join(format!(
+            "pa_snap_jobs_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(home.join("agents.d")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let wd = std::fs::canonicalize(&repo)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        crate::store::project_init(&wd, "repo", "").unwrap();
+        let tmpl = format!("{}/t/{{dir_dash}}", root.display());
+        std::fs::write(
+            home.join("agents.d/fake.toml"),
+            format!(
+                "name = \"fake\"\nlaunch = \"sh\"\n[detect]\nkind = \"file-glob\"\ndir = \"{tmpl}\"\n"
+            ),
+        )
+        .unwrap();
+        Store::open_in(&home, &wd)
+            .unwrap()
+            .save(&Assignment {
+                id: "a1".into(),
+                agent: "fake".into(),
+                workdir: wd.clone(),
+                agent_session_id: "sid-jobs".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let path = crate::detect::claude_transcript(&tmpl, &wd, "sid-jobs");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{}\n").unwrap();
+        let old = std::time::SystemTime::now() - crate::summary::QUIET * 2;
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_modified(old))
+            .unwrap();
+
+        let (_, no_jobs) = snapshot_with_jobs(&home, &wd, false, false).unwrap();
+        assert!(no_jobs.is_empty());
+
+        let (_, jobs) = snapshot_with_jobs(&home, &wd, false, true).unwrap();
+        let expected = summary_jobs(&home, &wd).unwrap();
+        let key = |js: Vec<crate::summary::Job>| {
+            js.into_iter()
+                .map(|j| (j.id, j.workdir, j.transcript, j.kind))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(key(jobs), key(expected));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
