@@ -589,3 +589,40 @@ fn modifiers_match_exactly() {
         None
     );
 }
+
+#[test]
+fn close_pane_uses_ctrl_w_and_cmd_w() {
+    let cmd_w = Chord::parse("Cmd+W").unwrap();
+    assert_eq!(Keymap::macos().chords(ClosePane), [cmd_w]);
+    assert_eq!(
+        linux().hit(&ch("w"), &ch("w"), Modifiers::CTRL, InTerm),
+        Some(Hit {
+            action: ClosePane,
+            n: 0
+        })
+    );
+    assert_eq!(
+        linux().hit(
+            &ch("w"),
+            &ch("w"),
+            Modifiers::CTRL | Modifiers::SHIFT,
+            InTerm
+        ),
+        Some(Hit {
+            action: ClosePane,
+            n: 0
+        })
+    );
+    assert_eq!(
+        Keymap::macos().hit(&ch("w"), &ch("w"), Modifiers::LOGO, InTerm),
+        Some(Hit {
+            action: ClosePane,
+            n: 0
+        })
+    );
+    // Ctrl+W stays the agent's on macOS
+    assert_eq!(
+        Keymap::macos().hit(&ch("w"), &ch("w"), Modifiers::CTRL, InTerm),
+        None
+    );
+}

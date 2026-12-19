@@ -59,7 +59,7 @@ Synchronized output (DEC 2026): BSU…ESU applied atomically; without ESU — di
   link (OSC 8 and inline URLs).
 - Focus: clicking a pane makes it active; `Ctrl-Shift` and `Alt`+arrows stay with
   the application (hotkeys `app/keys.rs`), everything else goes to PTY (`Ctrl-]` too; detach via it is only
-  in CLI `attach`; in the window, close pane = Ctrl+Shift+W).
+  in CLI `attach`; in the window, close pane = Ctrl+W / Ctrl+Shift+W (Cmd+W on macOS)).
 - Cursor: shape per DECSCUSR, blinking — while window is focused and there was recent input.
 - IME — not implemented (planned).
 
