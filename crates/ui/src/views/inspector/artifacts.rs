@@ -45,39 +45,6 @@ pub(super) fn artifacts<'a>(
     let show = |k: &str| filter.is_none_or(|f| f == k);
 
     let mut col = column![].spacing(SP2);
-    // a remote session: where it runs is the first artifact (FLEET-DESIGN decision 5)
-    let node = &p.key().node;
-    if !node.is_local() {
-        // a live node needs no word; its latency is in Resources
-        let state = match app.fl.fleet.get(node) {
-            None => Some("removed"),
-            Some(v) => (!v.live()).then(|| v.state.word()),
-        };
-        let wd = if a.worktree.is_empty() {
-            a.cwd()
-        } else {
-            &a.worktree
-        };
-        let glyph = crate::views::fleet::node_glyph(app, node, theme::ICON_BTN_S, FG_2);
-        col = col.push(boxed_list(vec![list_row(
-            glyph.unwrap_or_else(|| t("⌂", T_BODY, FG_2).into()),
-            row![
-                t("Runs on", T_BODY, FG),
-                t(app.node_host(node), T_BODY, FG).font(MONO)
-            ]
-            .spacing(SP_S)
-            .into(),
-            Some(
-                row![]
-                    .push(state.map(|s| t(s, T_META, FG_3)))
-                    .push(fit(wd.to_string(), T_META, FG_3, MONO))
-                    .spacing(SP2)
-                    .into(),
-            ),
-            t("›", T_BODY, FG_3).into(),
-            Msg::Fleet(crate::FleetMsg::Open(node.clone())),
-        )]));
-    }
     if kinds.len() > 1 {
         let mut chips = row![chip(
             "All",

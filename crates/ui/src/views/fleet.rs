@@ -393,6 +393,35 @@ pub(crate) fn node_glyph<'a>(
     Some(container(mark).center(size).into())
 }
 
+/// Hover tooltip for a node icon: `"Runs on <host>"` plus non-live state when applicable.
+pub(super) fn node_tooltip<'a>(
+    app: &'a App,
+    node: &NodeId,
+    content: El<'a>,
+    pos: iced::widget::tooltip::Position,
+) -> El<'a> {
+    let state = (!node.is_local())
+        .then(|| match app.fl.fleet.get(node) {
+            None => Some("removed"),
+            Some(v) => (!v.live()).then(|| v.state.word()),
+        })
+        .flatten();
+    let mut tip = row![
+        t("Runs on", T_META, FG_2),
+        t(app.node_host(node), T_META, FG).font(MONO)
+    ]
+    .spacing(SP_S)
+    .align_y(Alignment::Center);
+    if let Some(st) = state {
+        tip = tip.push(t(format!("· {st}"), T_META, FG_3));
+    }
+    let tip_box = boxed(container(tip).padding([SP1, SP2]), OVERLAY, LINE_2, R_M);
+    iced::widget::tooltip(content, tip_box, pos)
+        .gap(SP1)
+        .snap_within_viewport(true)
+        .into()
+}
+
 /// Header: "● 3 of 4 nodes"; a click sends `msg` (the halt popover, which leads to `worst_node`).
 pub(super) fn nodes_button(app: &App, msg: Msg) -> El<'_> {
     let looks = looks(app);

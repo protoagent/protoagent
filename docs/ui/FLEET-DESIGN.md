@@ -23,9 +23,10 @@ from `b4.html` unchanged. Transport and boundaries — `docs/components/fleet.md
    says why. Sessions show `last known` instead of age. Sessions of a dead node are excluded from
    `needs_me`: their prompts cannot be answered right now, so the header counter does not lie.
 5. **Where a session runs** — `gpu-box · 64 ms` pill in the terminal pane header (in place of
-   CPU/RAM; remote session resources are in the Resources tab) and the first line of Artifacts in
-   the inspector: `Runs on gpu-box` + worktree path on the node, clicking opens the node screen. PRs are labeled
-   `via gpu-box`: the node computes them with its own token.
+   CPU/RAM; remote session resources and worktree path are in the Resources tab) and an `18×18`
+   node badge stacked vertically under the agent emblem in the inspector header (or in the top-right
+   corner of the session summary). Both show a `"Runs on <host>"` tooltip on hover and open the
+   node screen on click. PRs are labeled `via gpu-box`: the node computes them with its own token.
 6. **Tunnel drop mid-session.** Pane output freezes under a scrim, card: "Tunnel to
    gpu-box dropped · attempt 3, next in 8s · agent keeps running · screen will return", Retry now.
    Input into the pane is disabled meanwhile (we state this explicitly). After reconnect — toast
@@ -74,7 +75,7 @@ New (B4 tokens only, **no** new tokens):
 | NodeHeader (`.nh`, `.ngrp`) | node row in rail, one level above `.ph` | `.ph` has no StateMark or reason; a node is system state, not a project |
 | Gauge (`.gauge`, `.bar`) | label · value 15/600 · 3px bar · caption | same bar as resources in SessionRow, extracted from `.sr.s` into a shared class |
 | NodeFacts (`.facts`) | facts line under gauges | — |
-| NodeGlyph (`node_glyph`) | node icon from `NODE_ICONS` (or first letter of name) before session name in tab, in `H_CTL_S` cell in pane header, in NodeHeader, and in Runs on; state word next to it when node is not live | `.where` pill with identifier took up space in tabs; emojis depend on system fonts |
+| NodeGlyph (`node_glyph`) | node icon from `NODE_ICONS` (or first letter of name) before session name in tab, in `H_CTL_S` cell in pane header, in NodeHeader, and in the inspector corner badge (with hover tooltip); state word next to it when node is not live | `.where` pill with identifier took up space in tabs; emojis depend on system fonts |
 | PaneHold (`.pane .hold`) | scrim inside pane + card | a global scrim would cover live panes too |
 | Dialog (`.dlg`) | `.peek` frame 560 wide with header and footer | peek is bound to a session |
 | Step (`.step`) | verification step row | — |
