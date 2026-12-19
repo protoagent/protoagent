@@ -284,6 +284,12 @@ pub(crate) struct ComposerDefaults {
     pub effort: Option<String>,
 }
 
+/// Deterministic `text_editor` widget ID for a headless feed composer, unique per session
+/// across all split panes and OS windows.
+pub(crate) fn feed_composer_id(session: &crate::SessionKey) -> iced::widget::Id {
+    iced::widget::Id::from(format!("feed-composer:{}:{}", session.node, session.id))
+}
+
 /// Render the floating completion / MCP popup + VS Code-style multiline composer dock.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn composer<'a>(
@@ -326,6 +332,7 @@ pub(crate) fn composer<'a>(
     let accept_ghost = ghost_suggestion.clone();
     let editor =
         editor_widget(&pane.draft_editor)
+            .id(feed_composer_id(key))
             .placeholder(placeholder_text)
             .font(SANS)
             .size(fs(T_BODY))
@@ -655,8 +662,7 @@ pub(crate) fn composer<'a>(
         })
         .width(Length::Fill);
 
-    let mut card_col = Column::new().width(Length::Fill);
-    if !pane.attachments.is_empty() {
+    let attachments_slot: El<'a> = if !pane.attachments.is_empty() {
         let mut chips = Row::new().spacing(SP1 + SP_XS).align_y(Alignment::Center);
         for (idx, att) in pane.attachments.iter().enumerate() {
             let chip = container(
@@ -685,14 +691,25 @@ pub(crate) fn composer<'a>(
             });
             chips = chips.push(chip);
         }
-        card_col = card_col.push(container(chips).padding(Padding {
-            top: SP2,
-            right: SP3,
-            bottom: 0.0,
-            left: SP3,
-        }));
-    }
-    card_col = card_col.push(editor).push(toolbar);
+        container(chips)
+            .padding(Padding {
+                top: SP2,
+                right: SP3,
+                bottom: 0.0,
+                left: SP3,
+            })
+            .into()
+    } else {
+        container(space::horizontal().width(0).height(0))
+            .width(Length::Fill)
+            .height(Length::Shrink)
+            .into()
+    };
+    let card_col = Column::new()
+        .width(Length::Fill)
+        .push(attachments_slot)
+        .push(editor)
+        .push(toolbar);
 
     let card = container(card_col)
         .width(Length::Fill)
@@ -707,13 +724,33 @@ pub(crate) fn composer<'a>(
             ..Default::default()
         });
 
-    let mut stack_col = Column::new().spacing(SP1).width(Length::Fill);
-    if popup_open {
-        stack_col = stack_col.push(completion_popup(key, &items, selected_idx, query.as_ref()));
+    let popup_slot: El<'a> = if popup_open {
+        container(completion_popup(key, &items, selected_idx, query.as_ref()))
+            .padding(Padding {
+                bottom: SP1,
+                ..Default::default()
+            })
+            .width(Length::Fill)
+            .into()
     } else if pane.mcp_open && !mcp_servers.is_empty() {
-        stack_col = stack_col.push(mcp_popup(mcp_servers));
-    }
-    stack_col = stack_col.push(card);
+        container(mcp_popup(mcp_servers))
+            .padding(Padding {
+                bottom: SP1,
+                ..Default::default()
+            })
+            .width(Length::Fill)
+            .into()
+    } else {
+        container(space::horizontal().width(0).height(0))
+            .width(Length::Fill)
+            .height(Length::Shrink)
+            .into()
+    };
+    let stack_col = Column::new()
+        .spacing(0)
+        .width(Length::Fill)
+        .push(popup_slot)
+        .push(card);
 
     container(container(stack_col).max_width(super::read_width()))
         .width(Length::Fill)
@@ -1000,5 +1037,135 @@ mod tests {
         assert_eq!(next_mode("plan", false), "default");
         assert_eq!(next_mode("plan", true), "auto");
         assert_eq!(next_mode("auto", true), "default");
+    }
+
+    #[test]
+    fn feed_composer_ids_are_distinct_per_session() {
+        let s1 = crate::SessionKey::local("s1");
+        let s2 = crate::SessionKey::local("s2");
+        let s3 = crate::SessionKey {
+            node: crate::NodeId::new("remote"),
+            id: "s1".to_string(),
+        };
+        assert_eq!(feed_composer_id(&s1), feed_composer_id(&s1));
+        assert_ne!(feed_composer_id(&s1), feed_composer_id(&s2));
+        assert_ne!(feed_composer_id(&s1), feed_composer_id(&s3));
+    }
+
+    fn is_editor_focused(
+        el: &mut El<'_>,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &iced::Renderer,
+        id: &iced::widget::Id,
+    ) -> bool {
+        use iced::advanced::widget::operation::{black_box, focusable, Operation, Outcome};
+        let limits =
+            iced::advanced::layout::Limits::new(iced::Size::ZERO, iced::Size::new(800.0, 600.0));
+        let node = el.as_widget_mut().layout(tree, renderer, &limits);
+        let layout = iced::advanced::Layout::new(&node);
+        let mut op = focusable::is_focused(id.clone());
+        {
+            let mut boxed = black_box(&mut op);
+            el.as_widget_mut()
+                .operate(tree, layout, renderer, &mut boxed);
+        }
+        let outcome = op.finish();
+        matches!(outcome, Outcome::Some(true))
+    }
+
+    fn focus_editor(
+        el: &mut El<'_>,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &iced::Renderer,
+        id: &iced::widget::Id,
+    ) {
+        use iced::advanced::widget::operation::focusable;
+        let limits =
+            iced::advanced::layout::Limits::new(iced::Size::ZERO, iced::Size::new(800.0, 600.0));
+        let node = el.as_widget_mut().layout(tree, renderer, &limits);
+        let layout = iced::advanced::Layout::new(&node);
+        let mut op = focusable::focus(id.clone());
+        el.as_widget_mut().operate(tree, layout, renderer, &mut op);
+    }
+
+    #[test]
+    fn composer_preserves_editor_focus_across_popup_and_attachment_transitions() {
+        let renderer = iced::futures::executor::block_on(
+            <iced::Renderer as iced::advanced::renderer::Headless>::new(
+                iced::Font::DEFAULT,
+                iced::Pixels(14.0),
+                Some("tiny-skia"),
+            ),
+        )
+        .expect("headless renderer");
+
+        let session = crate::SessionKey::local("feed-focus-test");
+        let id = feed_composer_id(&session);
+        let mut pane = TermScreen::new(crate::ProjectKey::local("/p"), session);
+        let defaults = ComposerDefaults::default();
+        let facts = ("claude-sonnet".to_string(), "default".to_string(), 0, 0);
+
+        // 1. Initial render (popup closed, no attachments), focus the editor.
+        let mut tree = {
+            let mut el = composer(&pane, facts.clone(), &[], &[], None, false, true, &defaults);
+            let mut tree = iced::advanced::widget::Tree::new(&el);
+            focus_editor(&mut el, &mut tree, &renderer, &id);
+            assert!(
+                is_editor_focused(&mut el, &mut tree, &renderer, &id),
+                "editor should be focused initially"
+            );
+            tree
+        };
+
+        // 2. Typing `/` opens the completion popup: focus must remain in the editor.
+        pane.set_draft("/");
+        {
+            let mut el_popup =
+                composer(&pane, facts.clone(), &[], &[], None, false, true, &defaults);
+            tree.diff(&el_popup);
+            assert!(
+                is_editor_focused(&mut el_popup, &mut tree, &renderer, &id),
+                "editor must stay focused when completion popup opens"
+            );
+        }
+
+        // 3. Picking a command closes the popup: focus must remain in the editor.
+        apply_completion(&mut pane, "/compact ");
+        {
+            let mut el_picked =
+                composer(&pane, facts.clone(), &[], &[], None, false, true, &defaults);
+            tree.diff(&el_picked);
+            assert!(
+                is_editor_focused(&mut el_picked, &mut tree, &renderer, &id),
+                "editor must stay focused when completion popup closes"
+            );
+        }
+
+        // 4. Adding an attachment chip: focus must remain in the editor.
+        pane.attachments.push(crate::workspace::AttachedImage {
+            label: "img.png".to_string(),
+            media_type: "image/png".to_string(),
+            base64: String::new(),
+            size_kb: 1,
+        });
+        {
+            let mut el_att = composer(&pane, facts.clone(), &[], &[], None, false, true, &defaults);
+            tree.diff(&el_att);
+            assert!(
+                is_editor_focused(&mut el_att, &mut tree, &renderer, &id),
+                "editor must stay focused when attachment chip is added"
+            );
+        }
+
+        // 5. Removing the attachment chip: focus must remain in the editor.
+        pane.attachments.clear();
+        {
+            let mut el_no_att = composer(&pane, facts, &[], &[], None, false, true, &defaults);
+            tree.diff(&el_no_att);
+            assert!(
+                is_editor_focused(&mut el_no_att, &mut tree, &renderer, &id),
+                "editor must stay focused when attachment chip is removed"
+            );
+        }
     }
 }
