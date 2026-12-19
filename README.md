@@ -77,6 +77,8 @@ This builds `~/Applications/protoagent.app` (override with `APPS_DIR`) and insta
 
 - **GitHub PR/issue status** needs a token: the first of `GITHUB_TOKEN`, `GH_TOKEN`,
   `gh auth token`, or a git credential helper for `github.com`.
+- **Linear issue cards** need `LINEAR_API_KEY` in `<project>/.env.proto` (automatically polls
+  `https://linear.app/<workspace>/issue/<ID>` URLs mentioned in sessions).
 - **Remote nodes** need `ssh` key access and protoagent installed on the node.
 
 ## Quickstart
