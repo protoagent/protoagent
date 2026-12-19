@@ -3,17 +3,19 @@
 use super::*;
 use iced::widget::{column, row};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn item<'a>(
     pane: &'a TermScreen,
     idx: usize,
     item: &Item,
     cache: &FeedRenderCache,
+    agent_kind: AgentKind,
     controls: bool,
     keymap: &'a crate::keys_table::Keymap,
     input_blocked: bool,
 ) -> El<'a> {
     match item {
-        Item::User { text, uuid } => user(pane, text, uuid),
+        Item::User { text, uuid } => user(pane, text, uuid, agent_accent(agent_kind)),
         Item::Text { text } => {
             if let Some(parsed) = cache.md.get(&idx) {
                 assistant_text(pane, idx, parsed, text)
@@ -26,6 +28,7 @@ pub(super) fn item<'a>(
         Item::Tool {
             id,
             name,
+            kind,
             input,
             result,
             is_error,
@@ -36,6 +39,7 @@ pub(super) fn item<'a>(
             idx,
             id,
             name,
+            *kind,
             input,
             result.as_deref(),
             *is_error,
@@ -47,6 +51,7 @@ pub(super) fn item<'a>(
         Item::Permission {
             request_id,
             tool_name,
+            kind,
             input,
             suggestions,
             state,
@@ -55,10 +60,12 @@ pub(super) fn item<'a>(
             pane,
             request_id,
             tool_name,
+            *kind,
             input,
             suggestions,
             *state,
             cache,
+            agent_kind,
             keymap,
             input_blocked,
         ),
@@ -177,9 +184,9 @@ pub(super) fn thinking<'a>(pane: &TermScreen, idx: usize, text: &str) -> El<'a> 
     column![head, quoted].spacing(SP1).into()
 }
 
-/// A right-aligned user bubble (Variant C) with warm terracotta accent dot, Fork & Undo actions,
+/// A right-aligned user bubble with the agent's accent dot, Fork & Undo actions,
 /// and highlighted `/commands` and `@files`.
-pub(super) fn user<'a>(pane: &TermScreen, text: &str, uuid: &str) -> El<'a> {
+pub(super) fn user<'a>(pane: &TermScreen, text: &str, uuid: &str, accent: Color) -> El<'a> {
     if is_interruption_notice(text) {
         let clean = text.trim().trim_start_matches('[').trim_end_matches(']');
         return notice_line(clean);
@@ -273,8 +280,8 @@ pub(super) fn user<'a>(pane: &TermScreen, text: &str, uuid: &str) -> El<'a> {
         container(space::horizontal())
             .width(6)
             .height(6)
-            .style(|_| container::Style {
-                background: Some(Background::Color(AGENT_CLAUDE)),
+            .style(move |_| container::Style {
+                background: Some(Background::Color(accent)),
                 border: Border {
                     radius: R_PILL.into(),
                     ..Default::default()

@@ -23,9 +23,9 @@ use protoagent_ui_lib::components::{
     ICON_IMAGE, ICON_SHIELD, ICON_SLASH, ICON_SPARK, ICON_STOP,
 };
 use protoagent_ui_lib::theme::{
-    AGENT_CLAUDE, BTN_BG, CANVAS, DECOR, FG, FG_2, FG_3, HOVER, H_CTL, LINE_2, MONO, MONO_SEMI,
-    NEG, OVERLAY, PICKED, POS, RAISED, R_L, R_M, R_PILL, R_S, SANS, SANS_SEMI, SCRIM, SP1, SP2,
-    SP3, SP_S, SP_XS, SYN_FN, SYN_KW, T_BODY, T_CAP, T_META,
+    BTN_BG, CANVAS, DECOR, FG, FG_2, FG_3, HOVER, H_CTL, LINE_2, MONO, MONO_SEMI, NEG, OVERLAY,
+    PICKED, POS, RAISED, R_L, R_M, R_PILL, R_S, SANS, SANS_SEMI, SCRIM, SP1, SP2, SP3, SP_S, SP_XS,
+    SYN_FN, SYN_KW, T_BODY, T_CAP, T_META,
 };
 use serde_json::json;
 
@@ -320,6 +320,7 @@ pub(crate) fn composer<'a>(
     mcp_servers: &[protoagent_core::feed::McpServer],
     suggestion: Option<&str>,
     busy: bool,
+    agent_kind: protoagent_core::agent::AgentKind,
     controls: bool,
     defaults: &ComposerDefaults,
     keymap: &'a crate::keys_table::Keymap,
@@ -345,8 +346,10 @@ pub(crate) fn composer<'a>(
         .flatten();
     let placeholder_text = match &ghost_suggestion {
         Some(s) => format!("{s}  — Tab"),
-        None if controls => "Message Claude…  Type / for commands, @ for files".to_string(),
-        None => "Message agent…  Type / for commands, @ for files".to_string(),
+        None => format!(
+            "Message {}…  Type / for commands, @ for files",
+            super::agent_display_name(agent_kind)
+        ),
     };
     let can_history =
         !pane.history.is_empty() && (pane.draft.is_empty() || pane.history_idx.is_some());
@@ -673,7 +676,7 @@ pub(crate) fn composer<'a>(
     });
 
     let has_payload = !pane.draft.trim().is_empty() || !pane.attachments.is_empty();
-    let send_btn = send_button(key.clone(), has_payload);
+    let send_btn = send_button(key.clone(), has_payload, super::agent_accent(agent_kind));
     let stop_btn = busy.then(|| stop_button(key.clone(), pane.stopping));
 
     let mcp_btn: Option<El<'a>> = (!mcp_servers.is_empty()).then(|| {
@@ -1036,9 +1039,9 @@ fn completion_popup<'a>(
         .into()
 }
 
-fn send_button<'a>(key: crate::SessionKey, active: bool) -> El<'a> {
+fn send_button<'a>(key: crate::SessionKey, active: bool, accent: Color) -> El<'a> {
     let (bg, fg) = if active {
-        (AGENT_CLAUDE, CANVAS)
+        (accent, CANVAS)
     } else {
         (BTN_BG, FG_3)
     };
@@ -1205,6 +1208,7 @@ mod tests {
                 &[],
                 None,
                 false,
+                protoagent_core::agent::AgentKind::Claude,
                 true,
                 &defaults,
                 &keymap,
@@ -1229,6 +1233,7 @@ mod tests {
                 &[],
                 None,
                 false,
+                protoagent_core::agent::AgentKind::Claude,
                 true,
                 &defaults,
                 &keymap,
@@ -1251,6 +1256,7 @@ mod tests {
                 &[],
                 None,
                 false,
+                protoagent_core::agent::AgentKind::Claude,
                 true,
                 &defaults,
                 &keymap,
@@ -1278,6 +1284,7 @@ mod tests {
                 &[],
                 None,
                 false,
+                protoagent_core::agent::AgentKind::Claude,
                 true,
                 &defaults,
                 &keymap,
@@ -1300,6 +1307,7 @@ mod tests {
                 &[],
                 None,
                 false,
+                protoagent_core::agent::AgentKind::Claude,
                 true,
                 &defaults,
                 &keymap,
@@ -1378,6 +1386,7 @@ mod tests {
             &[],
             None,
             false,
+            protoagent_core::agent::AgentKind::Claude,
             true,
             &defaults,
             &linux,
@@ -1557,6 +1566,7 @@ mod tests {
             &[],
             None,
             false,
+            protoagent_core::agent::AgentKind::Claude,
             true,
             &defaults,
             &macos,
@@ -1609,6 +1619,7 @@ mod tests {
             &[],
             None,
             false,
+            protoagent_core::agent::AgentKind::Claude,
             true,
             &defaults,
             &keymap,
@@ -1668,6 +1679,7 @@ mod tests {
             &[],
             None,
             false,
+            protoagent_core::agent::AgentKind::Claude,
             true,
             &defaults,
             &keymap,

@@ -11,23 +11,27 @@ pub(super) fn permission<'a>(
     pane: &'a TermScreen,
     request_id: &str,
     tool_name: &str,
+    kind: ToolKind,
     input: &Value,
     suggestions: &Value,
     state: PermissionState,
     cache: &FeedRenderCache,
+    agent_kind: AgentKind,
     keymap: &'a crate::keys_table::Keymap,
     input_blocked: bool,
 ) -> El<'a> {
+    let kind = kind.resolve(tool_name);
+    let agent_name = agent_display_name(agent_kind);
     let state_line = match state {
         PermissionState::Pending => None,
         PermissionState::Resolved => Some("answered"),
         PermissionState::Cancelled => Some("cancelled"),
     };
-    let is_plan = tool_name == "ExitPlanMode";
+    let is_plan = kind == ToolKind::Plan;
     let head = state_word_at(
         SessionState::Waiting,
-        &if tool_name == "AskUserQuestion" {
-            "Claude asks".to_string()
+        &if kind == ToolKind::Ask {
+            format!("{agent_name} asks")
         } else if is_plan {
             "Plan ready for review".to_string()
         } else {
@@ -50,8 +54,8 @@ pub(super) fn permission<'a>(
 
     let target = summary(input);
     let mut head_row = row![head].spacing(SP2).align_y(Alignment::Center);
-    if tool_name != "AskUserQuestion" && !is_plan && !target.is_empty() {
-        head_row = head_row.push(if tool_name == "Bash" {
+    if kind != ToolKind::Ask && !is_plan && !target.is_empty() {
+        head_row = head_row.push(if kind == ToolKind::Shell {
             El::from(
                 selectable::selectable_rich(bash_spans(&target))
                     .selection(current_selection())
@@ -74,7 +78,7 @@ pub(super) fn permission<'a>(
             response,
         ))
     };
-    let field = editable(tool_name);
+    let field = editable(kind, tool_name);
     let editing = pane.editing.get(request_id);
     let mut input = input.clone();
     if let (Some(f), Some(c)) = (field, editing) {
@@ -97,7 +101,7 @@ pub(super) fn permission<'a>(
     }
 
     let mut ready = true;
-    if tool_name == "AskUserQuestion" {
+    if kind == ToolKind::Ask {
         let picks = pane.picks.get(request_id);
         let mut answers = serde_json::Map::new();
         for q in input["questions"].as_array().into_iter().flatten() {
@@ -174,7 +178,7 @@ pub(super) fn permission<'a>(
         }
     } else {
         if ready {
-            let label = if tool_name == "AskUserQuestion" {
+            let label = if kind == ToolKind::Ask {
                 "Answer"
             } else {
                 "Allow"
@@ -209,11 +213,12 @@ pub(super) fn permission<'a>(
     } else {
         Msg::Term(TermMsg::FeedDenyWith(key.clone(), request_id.to_string()))
     };
+    let deny_with_note = format!("Deny, tell {agent_name}");
     let label = match (is_plan, has_draft) {
         (true, false) => "Keep planning",
         (true, true) => "Revise with note",
         (false, false) => "Deny",
-        (false, true) => "Deny, tell Claude",
+        (false, true) => deny_with_note.as_str(),
     };
     buttons = buttons.push(btn(label, Kind::Danger, true, None, deny));
     let stop = Answer::stop();
@@ -269,13 +274,21 @@ pub(super) fn permission<'a>(
         .into()
 }
 
-pub(super) fn editable(tool: &str) -> Option<&'static str> {
-    match tool {
-        "Edit" => Some("new_string"),
-        "Write" => Some("content"),
-        "NotebookEdit" => Some("new_source"),
-        "ExitPlanMode" => Some("plan"),
-        _ => None,
+pub(super) fn editable(kind: ToolKind, tool: &str) -> Option<&'static str> {
+    if tool == "NotebookEdit" {
+        return Some("new_source");
+    }
+    match kind.resolve(tool) {
+        ToolKind::Edit => Some("new_string"),
+        ToolKind::Write => Some("content"),
+        ToolKind::Plan => Some("plan"),
+        ToolKind::Read
+        | ToolKind::Search
+        | ToolKind::Shell
+        | ToolKind::Subagent
+        | ToolKind::Ask
+        | ToolKind::Fetch
+        | ToolKind::Other => None,
     }
 }
 

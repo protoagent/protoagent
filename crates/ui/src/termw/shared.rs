@@ -178,28 +178,25 @@ pub fn is_image_path(path: &str) -> bool {
     )
 }
 
-/// Resolves the target file path for a `Read`/`read_file`/`view_file` tool call.
+/// Resolves the target file path for a read-file tool call (`ToolKind::Read`), excluding
+/// directory listings (`LS`/`list_dir`).
 pub fn resolve_read_target(
+    kind: protoagent_core::feed::ToolKind,
     name: &str,
     input: &serde_json::Value,
     project_path: &str,
 ) -> Option<String> {
-    matches!(name, "Read" | "read_file" | "view_file")
-        .then(|| {
-            input["file_path"]
-                .as_str()
-                .or_else(|| input["path"].as_str())
-                .or_else(|| input["AbsolutePath"].as_str())
-                .unwrap_or_default()
-        })
-        .filter(|p| !p.is_empty())
-        .map(|p| {
-            if p.starts_with('/') || project_path.is_empty() {
-                p.to_string()
-            } else {
-                format!("{}/{}", project_path.trim_end_matches('/'), p)
-            }
-        })
+    (kind.resolve(name) == protoagent_core::feed::ToolKind::Read
+        && !matches!(name, "LS" | "list_dir"))
+    .then(|| protoagent_core::feed::tool_file_path(input))
+    .flatten()
+    .map(|p| {
+        if p.starts_with('/') || project_path.is_empty() {
+            p.to_string()
+        } else {
+            format!("{}/{}", project_path.trim_end_matches('/'), p)
+        }
+    })
 }
 
 /// The stream-json feed of a pane's output (`core::feed::Stream`) and its parsed/highlighted caches.
@@ -334,10 +331,10 @@ impl FeedBuf {
             let live: std::collections::HashSet<String> = visible
                 .iter()
                 .filter_map(|it| match it {
-                    protoagent_core::feed::Item::Tool { name, input, .. } => {
-                        resolve_read_target(name, input, &self.project_path)
-                            .filter(|p| is_image_path(p))
-                    }
+                    protoagent_core::feed::Item::Tool {
+                        name, kind, input, ..
+                    } => resolve_read_target(*kind, name, input, &self.project_path)
+                        .filter(|p| is_image_path(p)),
                     _ => None,
                 })
                 .collect();
@@ -385,8 +382,11 @@ impl FeedBuf {
         let mut to_probe = Vec::new();
         if start < items.len() {
             for it in &items[start..] {
-                if let protoagent_core::feed::Item::Tool { name, input, .. } = it {
-                    if let Some(p) = resolve_read_target(name, input, &self.project_path) {
+                if let protoagent_core::feed::Item::Tool {
+                    name, kind, input, ..
+                } = it
+                {
+                    if let Some(p) = resolve_read_target(*kind, name, input, &self.project_path) {
                         if is_image_path(&p)
                             && !self.image_probes.contains_key(&p)
                             && !to_probe.contains(&p)

@@ -167,6 +167,7 @@ impl App {
                 enum CopySource {
                     Precomputed(std::sync::Arc<protoagent_ui_lib::components::PrecomputedDiff>),
                     Raw(
+                        protoagent_core::feed::ToolKind,
                         String,
                         serde_json::Value,
                         Vec<protoagent_core::feed::PatchHunk>,
@@ -184,6 +185,7 @@ impl App {
                         })?;
                     let protoagent_core::feed::Item::Tool {
                         name,
+                        kind,
                         input,
                         result,
                         patch,
@@ -202,7 +204,12 @@ impl App {
                             )));
                         }
                     }
-                    Some(CopySource::Raw(name.clone(), input.clone(), patch.clone()))
+                    Some(CopySource::Raw(
+                        *kind,
+                        name.clone(),
+                        input.clone(),
+                        patch.clone(),
+                    ))
                 });
                 let text = src.and_then(|s| {
                     let formatted = match s {
@@ -220,8 +227,8 @@ impl App {
                             }
                             out
                         }
-                        CopySource::Raw(name, input, patch) => {
-                            crate::views::feed::tool_diff_copy_text(&name, &input, &patch)
+                        CopySource::Raw(kind, name, input, patch) => {
+                            crate::views::feed::tool_diff_copy_text(kind, &name, &input, &patch)
                         }
                     };
                     (!formatted.is_empty()).then_some(formatted)

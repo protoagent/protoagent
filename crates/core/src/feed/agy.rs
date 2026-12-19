@@ -237,9 +237,11 @@ fn step(feed: &mut Feed, u: &Value) {
                     (Some(msg), true)
                 }
             };
+            let kind = super::ToolKind::from_agy_name(&tool_name);
             let call = Item::Tool {
                 id: id.clone(),
                 name: tool_name,
+                kind,
                 input: normalize_params(&u["tool_info"]["parameters"]),
                 result,
                 is_error,
@@ -322,5 +324,42 @@ mod tests {
         ]);
         assert_eq!(f.partial, "Working");
         assert!(f.items.is_empty());
+    }
+
+    #[test]
+    fn agy_tools_populate_normalized_tool_kind() {
+        use super::super::ToolKind;
+        let cases = [
+            ("edit_file", ToolKind::Edit),
+            ("write_file", ToolKind::Write),
+            ("run_command", ToolKind::Shell),
+            ("read_file", ToolKind::Read),
+            ("view_file", ToolKind::Read),
+            ("grep_search", ToolKind::Search),
+            ("find_by_name", ToolKind::Search),
+            ("list_dir", ToolKind::Read),
+            ("invoke_subagent", ToolKind::Subagent),
+            ("search_web", ToolKind::Search),
+            ("read_url_content", ToolKind::Fetch),
+            ("unknown_tool", ToolKind::Other),
+        ];
+        for (idx, (name, expected)) in cases.iter().enumerate() {
+            let line = serde_json::json!({
+                "event": "step_update",
+                "step_update": {
+                    "step_index": idx,
+                    "state": "DONE",
+                    "step_type": "tool",
+                    "tool_name": name,
+                    "tool_info": { "parameters": {} }
+                }
+            })
+            .to_string();
+            let f = Feed::from_lines([line.as_str()]);
+            let Item::Tool { kind, .. } = &f.items[0] else {
+                panic!("expected Tool for {name}");
+            };
+            assert_eq!(*kind, *expected, "Agy tool {name}");
+        }
     }
 }

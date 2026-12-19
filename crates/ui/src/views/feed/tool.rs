@@ -11,6 +11,7 @@ pub(super) fn tool<'a>(
     idx: usize,
     id: &str,
     name: &str,
+    kind: ToolKind,
     input: &Value,
     result: Option<&str>,
     is_error: bool,
@@ -19,6 +20,7 @@ pub(super) fn tool<'a>(
     cache: &FeedRenderCache,
     controls: bool,
 ) -> El<'a> {
+    let kind = kind.resolve(name);
     let state = match (result, is_error) {
         (None, _) => SessionState::Running,
         (Some(_), true) => SessionState::Error,
@@ -31,7 +33,7 @@ pub(super) fn tool<'a>(
 
     if !is_error {
         let card = if !open {
-            tool_diff_header_stats(name, input, patch)
+            tool_diff_header_stats(kind, name, input, patch)
                 .map(|(added, removed)| (added, removed, None))
         } else {
             cache
@@ -68,7 +70,7 @@ pub(super) fn tool<'a>(
         }
     }
 
-    let is_bash = matches!(name, "Bash" | "run_command");
+    let is_bash = kind == ToolKind::Shell;
     let lines: Vec<&str> = result.unwrap_or_default().lines().collect();
     let total = lines.len();
 
@@ -129,9 +131,8 @@ pub(super) fn tool<'a>(
         .on_press(toggle_msg)
         .interaction(iced::mouse::Interaction::Pointer);
 
-    let is_running_subagent =
-        controls && result.is_none() && matches!(name, "Agent" | "Task" | "invoke_subagent");
-    let read_target = resolve_read_target(name, input, &pane.project.path);
+    let is_running_subagent = controls && result.is_none() && kind == ToolKind::Subagent;
+    let read_target = resolve_read_target(kind, name, input, &pane.project.path);
     let inline_image: Option<iced::widget::image::Handle> = read_target
         .as_ref()
         .filter(|p| pane.session.node.is_local() && is_image_path(p))

@@ -11,7 +11,7 @@ use crate::Msg;
 use iced::widget::text::{Span, Wrapping};
 use iced::widget::{column, container, mouse_area, row, space};
 use iced::{Alignment, Background, Border, Color, Length, Padding};
-use protoagent_core::feed::{diff_lines, PatchHunk};
+use protoagent_core::feed::{diff_lines_for, PatchHunk, ToolKind};
 use protoagent_ui_lib::components::ICON_COPY;
 use protoagent_ui_lib::components::{
     chevron, icon, icon_btn_s, state_mark, surface, t, view_markdown_diff_with,
@@ -39,13 +39,18 @@ fn run_mark_word_diffs(lines: &mut [DiffLine]) {
 }
 
 /// Build numbered diff lines from `structuredPatch` when present (real file line numbers),
-/// falling back to `diff_lines(tool, input)` when the tool is still pending/running.
+/// falling back to `diff_lines_for(kind, input)` when the tool is still pending/running.
 /// Runs intra-line word diffing exactly once.
-pub(crate) fn diff_from_tool(tool: &str, input: &Value, patch: &[PatchHunk]) -> Vec<DiffLine> {
+pub(crate) fn diff_from_tool(
+    kind: ToolKind,
+    tool: &str,
+    input: &Value,
+    patch: &[PatchHunk],
+) -> Vec<DiffLine> {
     let mut lines = if !patch.is_empty() {
         from_hunks(patch)
     } else {
-        numbered_diff_raw(tool, input)
+        numbered_diff_raw(kind, tool, input)
     };
     run_mark_word_diffs(&mut lines);
     lines
@@ -53,12 +58,13 @@ pub(crate) fn diff_from_tool(tool: &str, input: &Value, patch: &[PatchHunk]) -> 
 
 /// Precompute syntax-highlighted diff lines and split indices for an expanded tool card.
 pub(crate) fn precompute_tool_diff(
+    kind: ToolKind,
     tool: &str,
     input: &Value,
     patch: &[PatchHunk],
     file_path: &str,
 ) -> PrecomputedDiff {
-    let lines = diff_from_tool(tool, input, patch);
+    let lines = diff_from_tool(kind, tool, input, patch);
     if lines.is_empty() {
         return PrecomputedDiff::default();
     }
@@ -68,11 +74,12 @@ pub(crate) fn precompute_tool_diff(
 
 /// Precompute syntax-highlighted diff lines for a pending permission card.
 pub(crate) fn precompute_numbered_diff(
+    kind: ToolKind,
     tool: &str,
     input: &Value,
     file_path: &str,
 ) -> PrecomputedDiff {
-    let lines = numbered_diff(tool, input);
+    let lines = numbered_diff(kind, tool, input);
     if lines.is_empty() {
         return PrecomputedDiff::default();
     }
@@ -83,6 +90,7 @@ pub(crate) fn precompute_numbered_diff(
 /// Lightweight `+added −removed` header stats for a collapsed tool diff card, computed without
 /// allocating `Vec<DiffLine>`, running `imara-diff`, `mark_word_diffs`, `syntect`, or `copy_text`.
 pub(super) fn tool_diff_header_stats(
+    kind: ToolKind,
     tool: &str,
     input: &Value,
     patch: &[PatchHunk],
@@ -104,8 +112,8 @@ pub(super) fn tool_diff_header_stats(
         return any.then_some((added, removed));
     }
 
-    match tool {
-        "Write" | "write_file" => {
+    match kind.resolve(tool) {
+        ToolKind::Write => {
             let n = input["content"]
                 .as_str()
                 .unwrap_or_default()
@@ -113,18 +121,21 @@ pub(super) fn tool_diff_header_stats(
                 .count();
             (n > 0).then_some((n, 0))
         }
-        "Edit" => edit_pair_stats(input),
-        "edit_file" => {
-            if let Some(arr) = input["edits"].as_array().filter(|a| !a.is_empty()) {
+        ToolKind::Edit => {
+            if let Some(arr) = input["edits"].as_array() {
                 sum_edit_stats(arr)
             } else {
                 edit_pair_stats(input)
             }
         }
-        "MultiEdit" => input["edits"]
-            .as_array()
-            .and_then(|arr| sum_edit_stats(arr)),
-        _ => None,
+        ToolKind::Read
+        | ToolKind::Search
+        | ToolKind::Shell
+        | ToolKind::Subagent
+        | ToolKind::Ask
+        | ToolKind::Plan
+        | ToolKind::Fetch
+        | ToolKind::Other => None,
     }
 }
 
@@ -191,11 +202,16 @@ fn edit_pair_stats(entry: &Value) -> Option<(usize, usize)> {
 }
 
 /// On-demand plain unified diff text for the Copy button (never computed during `view()`).
-pub(crate) fn tool_diff_copy_text(tool: &str, input: &Value, patch: &[PatchHunk]) -> String {
+pub(crate) fn tool_diff_copy_text(
+    kind: ToolKind,
+    tool: &str,
+    input: &Value,
+    patch: &[PatchHunk],
+) -> String {
     let lines = if !patch.is_empty() {
         from_hunks(patch)
     } else {
-        numbered_diff_raw(tool, input)
+        numbered_diff_raw(kind, tool, input)
     };
     let mut out = String::new();
     for l in lines {
@@ -211,15 +227,15 @@ pub(crate) fn tool_diff_copy_text(tool: &str, input: &Value, patch: &[PatchHunk]
     out
 }
 
-/// Build numbered diff lines for `Edit`, `MultiEdit`, or `Write` from tool input (1-based).
-pub(crate) fn numbered_diff(tool: &str, input: &Value) -> Vec<DiffLine> {
-    let mut lines = numbered_diff_raw(tool, input);
+/// Build numbered diff lines for file edit/write tools from tool input (1-based).
+pub(crate) fn numbered_diff(kind: ToolKind, tool: &str, input: &Value) -> Vec<DiffLine> {
+    let mut lines = numbered_diff_raw(kind, tool, input);
     run_mark_word_diffs(&mut lines);
     lines
 }
 
-fn numbered_diff_raw(tool: &str, input: &Value) -> Vec<DiffLine> {
-    let raw = diff_lines(tool, input);
+fn numbered_diff_raw(kind: ToolKind, tool: &str, input: &Value) -> Vec<DiffLine> {
+    let raw = diff_lines_for(kind.resolve(tool), input);
     let mut old_n = 1usize;
     let mut new_n = 1usize;
     raw.into_iter()
