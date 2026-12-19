@@ -90,11 +90,11 @@ pub enum FleetMsg {
     ProjectParent(String),
     ProjectPathSubmit,
     ProjectRemoteBrowse(String),
-    ProjectRemoteListed(NodeId, Result<protoagent_protocol::DirListing, String>),
+    ProjectRemoteListed(NodeId, u64, Result<protoagent_protocol::DirListing, String>),
     ProjectNewFolderToggle(bool),
     ProjectNewFolderName(String),
     ProjectNewFolderCreate,
-    ProjectNewFolderCreated(NodeId, Result<String, String>),
+    ProjectNewFolderCreated(NodeId, u64, Result<String, String>),
     ProjectCreateSubmit,
     ProjectCreateResult(Result<ProjectKey, String>),
     /// ↑↓ in a dialog
@@ -151,6 +151,8 @@ pub struct NewProjectForm {
     pub browser: FolderBrowser,
     /// When `Some`, the inline "+ New folder" input bar is open with this text.
     pub new_folder: Option<String>,
+    /// Generation counter for in-flight directory listing / creation requests.
+    pub gen: u64,
     pub error: Option<String>,
 }
 

@@ -69,6 +69,13 @@ impl App {
                     if form.new_folder.is_some() {
                         return self.handle_fleet(FleetMsg::ProjectNewFolderCreate);
                     }
+                    let typed = form.path_input.trim();
+                    if !typed.is_empty()
+                        && !form.browser.path.is_empty()
+                        && typed != tilde_for(&form.browser.path, &form.node)
+                    {
+                        return self.handle_fleet(FleetMsg::ProjectPathSubmit);
+                    }
                     return self.handle_fleet(FleetMsg::ProjectCreateSubmit);
                 }
                 Some(Dialog::Projects { create: None, .. }) => {

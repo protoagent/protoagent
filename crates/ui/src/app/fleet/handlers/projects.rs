@@ -39,6 +39,7 @@ impl App {
                             ..Default::default()
                         },
                         new_folder: None,
+                        gen: 0,
                         error: None,
                     }),
                 });
@@ -100,6 +101,7 @@ impl App {
                                     ..Default::default()
                                 },
                                 new_folder: None,
+                                gen: 0,
                                 error: None,
                             });
                             return Task::batch([
@@ -111,6 +113,7 @@ impl App {
                             if let Some(form) = create.as_mut() {
                                 if form.new_folder.is_some() {
                                     form.new_folder = None;
+                                    form.gen = form.gen.wrapping_add(1);
                                     form.error = None;
                                     return Task::none();
                                 }
@@ -143,6 +146,7 @@ impl App {
                     form.path_input = tilde_for(&parent, &node);
                     form.node = node;
                     form.new_folder = None;
+                    form.gen = form.gen.wrapping_add(1);
                     form.error = None;
                     form.browser = FolderBrowser {
                         loading: true,
@@ -179,6 +183,9 @@ impl App {
                 }) = &mut self.fl.dialog
                 {
                     form.new_folder = open.then(String::new);
+                    if !open {
+                        form.gen = form.gen.wrapping_add(1);
+                    }
                     form.error = None;
                     if open {
                         return iced::widget::operation::focus(PROJECT_NEW_FOLDER_INPUT);
@@ -207,6 +214,13 @@ impl App {
                     return Task::none();
                 }
                 let node = form.node.clone();
+                if !node.is_local() && (form.browser.loading || !form.browser.path.starts_with('/'))
+                {
+                    form.error = Some("Wait for the folder to load first".to_string());
+                    return Task::none();
+                }
+                form.gen = form.gen.wrapping_add(1);
+                let gen = form.gen;
                 let parent = if !form.browser.path.is_empty() {
                     form.browser.path.clone()
                 } else {
@@ -217,11 +231,14 @@ impl App {
                     return Task::perform(
                         tokio::task::spawn_blocking(move || create_local_dir(&parent, &name)),
                         move |r| match r {
-                            Ok(res) => {
-                                Msg::Fleet(FleetMsg::ProjectNewFolderCreated(node_for_msg, res))
-                            }
+                            Ok(res) => Msg::Fleet(FleetMsg::ProjectNewFolderCreated(
+                                node_for_msg,
+                                gen,
+                                res,
+                            )),
                             Err(e) => Msg::Fleet(FleetMsg::ProjectNewFolderCreated(
                                 node_for_msg,
+                                gen,
                                 Err(e.to_string()),
                             )),
                         },
@@ -244,22 +261,25 @@ impl App {
                             })
                     }),
                     move |r| match r {
-                        Ok(res) => Msg::Fleet(FleetMsg::ProjectNewFolderCreated(node_for_msg, res)),
+                        Ok(res) => {
+                            Msg::Fleet(FleetMsg::ProjectNewFolderCreated(node_for_msg, gen, res))
+                        }
                         Err(e) => Msg::Fleet(FleetMsg::ProjectNewFolderCreated(
                             node_for_msg,
+                            gen,
                             Err(e.to_string()),
                         )),
                     },
                 );
             }
-            FleetMsg::ProjectNewFolderCreated(node, res) => {
+            FleetMsg::ProjectNewFolderCreated(node, gen, res) => {
                 let Some(Dialog::Projects {
                     create: Some(form), ..
                 }) = &mut self.fl.dialog
                 else {
                     return Task::none();
                 };
-                if form.node != node {
+                if form.node != node || form.gen != gen {
                     return Task::none();
                 }
                 match res {
@@ -295,6 +315,10 @@ impl App {
                 }
                 if node.is_local() {
                     let path = expand_tilde(&raw_path);
+                    if !std::path::Path::new(&path).is_dir() {
+                        form.error = Some(format!("Folder does not exist: {path}"));
+                        return Task::none();
+                    }
                     self.fl.dialog = None;
                     return Task::done(Msg::Nav(NavMsg::OpenProject(ProjectKey { node, path })));
                 }
@@ -344,6 +368,8 @@ impl App {
                     return Task::none();
                 };
                 let node = form.node.clone();
+                form.gen = form.gen.wrapping_add(1);
+                let gen = form.gen;
                 form.browser.loading = true;
                 form.browser.error = None;
                 form.error = None;
@@ -356,7 +382,7 @@ impl App {
                                 Ok(inner) => inner,
                                 Err(e) => Err(e.to_string()),
                             };
-                            Msg::Fleet(FleetMsg::ProjectRemoteListed(node_for_msg, res))
+                            Msg::Fleet(FleetMsg::ProjectRemoteListed(node_for_msg, gen, res))
                         },
                     );
                 }
@@ -377,16 +403,16 @@ impl App {
                             Ok(inner) => inner,
                             Err(e) => Err(e.to_string()),
                         };
-                        Msg::Fleet(FleetMsg::ProjectRemoteListed(node_for_msg, res))
+                        Msg::Fleet(FleetMsg::ProjectRemoteListed(node_for_msg, gen, res))
                     },
                 );
             }
-            FleetMsg::ProjectRemoteListed(node, res) => {
+            FleetMsg::ProjectRemoteListed(node, gen, res) => {
                 if let Some(Dialog::Projects {
                     create: Some(form), ..
                 }) = &mut self.fl.dialog
                 {
-                    if form.node != node {
+                    if form.node != node || form.gen != gen {
                         return Task::none();
                     }
                     match res {
