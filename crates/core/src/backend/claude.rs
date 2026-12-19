@@ -247,6 +247,9 @@ impl HeadlessProtocol for ClaudeHeadless {
     }
 
     fn parse_step_result(&self, line: &str) -> Option<StepResult> {
+        if !line.contains("\"result\"") {
+            return None;
+        }
         let v: serde_json::Value = serde_json::from_str(line).ok()?;
         if v["type"] != "result" {
             return None;

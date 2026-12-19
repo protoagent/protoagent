@@ -325,6 +325,9 @@ impl HeadlessProtocol for AgyHeadless {
     }
 
     fn parse_step_result(&self, line: &str) -> Option<StepResult> {
+        if !line.contains("\"result\"") {
+            return None;
+        }
         let v: serde_json::Value = serde_json::from_str(line).ok()?;
         if v["event"] != "result" {
             return None;

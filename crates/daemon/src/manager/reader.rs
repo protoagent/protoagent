@@ -107,14 +107,15 @@ impl HeadlessStreamScanner {
             if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
                 if self.buf.len() + nl <= Self::MAX_LINE_BYTES {
                     self.buf.extend_from_slice(&rest[..nl]);
-                    let line = String::from_utf8_lossy(&self.buf).into_owned();
-                    self.buf.clear();
+                    let line = String::from_utf8_lossy(&self.buf);
                     if let Some(ev) = protocol.parse_event(&line, !self.init_known) {
                         if matches!(ev, HeadlessEvent::Init(_)) {
                             self.init_known = true;
                         }
                         events.push(ev);
                     }
+                    drop(line);
+                    self.buf.clear();
                 } else {
                     self.buf.clear();
                 }
