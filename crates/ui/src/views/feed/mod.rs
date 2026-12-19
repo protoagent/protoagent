@@ -30,15 +30,24 @@ use components::{
     btn, chevron, icon, icon_btn_s, semi, state_mark, state_word_at, surface, t, wait_ring, Kind,
     ICON_COPY, ICON_EXTERNAL, ICON_SPARK, ICON_STOP, ICON_TERM,
 };
-use diff::{diff_from_tool, inline_diff, numbered_diff, tool_diff_card};
+pub(crate) use diff::tool_diff_copy_text;
+use diff::{
+    inline_diff, precompute_numbered_diff, precompute_tool_diff, tool_diff_card,
+    tool_diff_header_stats,
+};
 use highlight::{bash_spans, user_message_spans};
 use iced::widget::text::Wrapping;
 use iced::widget::{column, mouse_area, scrollable, space, Column};
 use iced::{Background, Border, Color, Padding};
-use markdown::render_blocks;
+use markdown::render_cached_blocks;
 use protoagent_core::feed::{Answer, Item, LivePhase, PatchHunk, PermissionState, SubStep};
-use protoagent_ui_lib::feed_md;
+use protoagent_ui_lib::components::PrecomputedDiff;
+use protoagent_ui_lib::termw::{
+    is_image_path, resolve_read_target, CachedMd, CachedToolDiff, FEED_CACHE_WINDOW,
+};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use theme::{
     AGENT_CLAUDE, CANVAS, DEPTH, FG, FG_2, FG_3, LINE, LINE_2, MONO, MONO_SEMI, OVERLAY, RAISED,
     R_L, R_M, R_PILL, R_S, SANS_SEMI, SP1, SP2, SP3, SP4, SP_XS, TERM_ASK, T_BODY, T_CAP, T_META,
@@ -48,10 +57,73 @@ use theme::{
 const SHOWN: usize = 16;
 
 /// Items drawn: the view is rebuilt every frame, so a long session shows its latest ones.
-const DRAWN: usize = 200;
+const DRAWN: usize = FEED_CACHE_WINDOW;
 
 /// Lines of a tool call opened by hand.
 const OPENED: usize = 500;
+
+/// Per-frame snapshot of cached Markdown, diffs, and probed image handles shared with widget builders
+/// after `feed.lock()` is released.
+#[derive(Default)]
+pub(super) struct FeedRenderCache {
+    pub md: HashMap<usize, Arc<CachedMd>>,
+    pub diffs: HashMap<usize, Arc<PrecomputedDiff>>,
+    pub perm_md: HashMap<String, Arc<CachedMd>>,
+    pub perm_diffs: HashMap<String, Arc<PrecomputedDiff>>,
+    pub image_probes: HashMap<String, Option<iced::widget::image::Handle>>,
+}
+
+/// Whether a tool card is expanded given its completion/error state and manual toggle set.
+pub(super) fn is_tool_open(
+    pane: &TermScreen,
+    id: &str,
+    result: Option<&str>,
+    is_error: bool,
+) -> bool {
+    let usual = result.is_none() || is_error;
+    usual != pane.toggled.contains(id)
+}
+
+/// Zero-allocation content hash for pending permission file-edit diffs.
+fn hash_perm_diff(tool_name: &str, input: &Value) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    tool_name.hash(&mut hasher);
+    hash_json_value(input, &mut hasher);
+    hasher.finish()
+}
+
+fn hash_json_value(v: &Value, h: &mut impl Hasher) {
+    match v {
+        Value::Null => 0u8.hash(h),
+        Value::Bool(b) => {
+            1u8.hash(h);
+            b.hash(h);
+        }
+        Value::Number(n) => {
+            2u8.hash(h);
+            n.to_string().hash(h);
+        }
+        Value::String(s) => {
+            3u8.hash(h);
+            s.hash(h);
+        }
+        Value::Array(arr) => {
+            4u8.hash(h);
+            arr.len().hash(h);
+            for item in arr {
+                hash_json_value(item, h);
+            }
+        }
+        Value::Object(map) => {
+            5u8.hash(h);
+            map.len().hash(h);
+            for (k, val) in map {
+                k.hash(h);
+                hash_json_value(val, h);
+            }
+        }
+    }
+}
 
 thread_local! {
     /// (text zoom, column width) of the feed being drawn, from `Prefs` (set by `feed_pane`)
@@ -99,86 +171,321 @@ pub(crate) fn feed_pane<'a>(
     let width = if width > 0.0 { width } else { f32::INFINITY };
     LOOK.with(|l| l.set((font / theme::T_BODY, width)));
     FEED_SELECTION.with(|s| s.set(pane.feed_selection));
+    // Phase 1: hold `feed.lock()` briefly to evict stale cache entries, take an Arc slice of the
+    // visible items, copy small metadata, and gather already-cached Arcs + miss indices.
     let feed = Arc::clone(&pane.shared.lock().unwrap().feed);
-    let (items, facts, feed_cmds, feed_mcps, suggestion): (
-        Vec<El>,
-        _,
-        Vec<String>,
-        Vec<protoagent_core::feed::McpServer>,
-        Option<String>,
-    ) = {
+    let mut cache = FeedRenderCache::default();
+    let mut md_misses: Vec<usize> = Vec::new();
+    let mut diff_misses: Vec<usize> = Vec::new();
+    let mut perm_md_misses: Vec<usize> = Vec::new();
+    let mut perm_diff_misses: Vec<(usize, u64)> = Vec::new();
+    let mut partial_cached: Option<Arc<CachedMd>> = None;
+    let mut partial_miss: Option<String> = None;
+
+    let (gen, skip, visible, facts, feed_cmds, feed_mcps, suggestion, live, queued_texts) = {
         let mut f = feed.lock().unwrap();
-        let (feed, md) = f.parts();
-        let partial = (!feed.partial.is_empty())
-            .then(|| render_blocks(&pane.session.node, &feed_md::parse(&feed.partial)));
-        let live_line = (feed.partial.is_empty())
-            .then(|| live_phase_line(&feed.live))
-            .flatten();
-        let queued: Vec<El> = (pane.queued.iter())
-            .filter(|(q, at)| !echoed(&feed.items, q, *at))
-            .map(|(q, _)| {
-                let bubble = container(
-                    column![
-                        selectable::selectable_rich(user_message_spans(q))
-                            .selection(current_selection())
-                            .size(fs(T_BODY))
-                            .wrapping(Wrapping::Word),
-                        t("queued", fs(T_CAP), FG_3),
-                    ]
-                    .spacing(SP1),
-                )
-                .padding(Padding::from([SP2, SP3]))
-                .width(Length::FillPortion(4))
-                .style(|_| surface(RAISED, LINE, R_L));
-                row![space::horizontal().width(Length::FillPortion(1)), bubble]
-                    .width(Length::Fill)
-                    .into()
-            })
-            .collect();
-        let facts = (
-            feed.model.clone(),
-            feed.permission_mode.clone(),
-            feed.context,
-            feed.context_window,
-        );
-        let feed_cmds = feed.slash_commands.clone();
-        let feed_mcps = feed.mcp_servers.clone();
-        let suggestion = feed.prompt_suggestion.clone();
-        let all = &feed.items;
-        let skip = all.len().saturating_sub(DRAWN);
-        let mut rendered: Vec<El> = Vec::with_capacity(all.len().saturating_sub(skip) + 4);
-        if skip > 0 {
-            rendered.push(t(format!("{skip} earlier items"), fs(T_META), FG_3).into());
-        }
-        // Focus View: group runs of 2+ completed read-only tool calls into one scannable row.
-        let mut i = skip;
-        while i < all.len() {
-            if is_read_only_tool(&all[i]) {
-                let start = i;
-                while i < all.len() && is_read_only_tool(&all[i]) {
-                    i += 1;
+        let (skip, visible) = f.visible_items(DRAWN);
+        f.evict_before(skip);
+        let gen = f.gen();
+        let facts = {
+            let fd = f.feed();
+            (
+                fd.model.clone(),
+                fd.permission_mode.clone(),
+                fd.context,
+                fd.context_window,
+            )
+        };
+        let feed_cmds = f.feed().slash_commands.clone();
+        let feed_mcps = f.feed().mcp_servers.clone();
+        let suggestion = f.feed().prompt_suggestion.clone();
+        let live = f.feed().live.clone();
+        if !f.feed().partial.is_empty() {
+            if let Some((ref raw, ref arc)) = f.partial_md {
+                if raw == &f.feed().partial {
+                    partial_cached = Some(Arc::clone(arc));
+                } else {
+                    partial_miss = Some(f.feed().partial.clone());
                 }
-                if i - start >= 2 {
-                    rendered.push(explore_group(pane, &all[start..i], keymap, input_blocked));
-                    continue;
-                }
-                i = start;
+            } else {
+                partial_miss = Some(f.feed().partial.clone());
             }
-            let el = match &all[i] {
-                Item::Text { text } => {
-                    let parsed = md.entry(i).or_insert_with(|| feed_md::parse(text));
-                    assistant_text(pane, i, parsed, text)
-                }
-                other => item(pane, i, other, caps.control_requests, keymap, input_blocked),
-            };
-            rendered.push(el);
-            i += 1;
         }
-        rendered.extend(partial);
-        rendered.extend(live_line);
-        rendered.extend(queued);
-        (rendered, facts, feed_cmds, feed_mcps, suggestion)
+        let queued_texts: Vec<String> = pane
+            .queued
+            .iter()
+            .filter(|(q, at)| !echoed(&f.feed().items, q, *at))
+            .map(|(q, _)| q.clone())
+            .collect();
+
+        for (offset, it) in visible.iter().enumerate() {
+            let idx = skip + offset;
+            match it {
+                Item::Text { .. } => {
+                    if let Some(arc) = f.md.get(&idx) {
+                        cache.md.insert(idx, Arc::clone(arc));
+                    } else {
+                        md_misses.push(idx);
+                    }
+                }
+                Item::Tool {
+                    id,
+                    name,
+                    input,
+                    result,
+                    is_error,
+                    patch,
+                    ..
+                } => {
+                    if !is_error && is_tool_open(pane, id, result.as_deref(), *is_error) {
+                        let patch_len = patch.len();
+                        let has_result = result.is_some();
+                        if let Some(entry) = f.diffs.get(&idx) {
+                            if entry.patch_len == patch_len && entry.has_result == has_result {
+                                cache.diffs.insert(idx, Arc::clone(&entry.diff));
+                            } else if tool_diff_header_stats(name, input, patch).is_some() {
+                                diff_misses.push(idx);
+                            }
+                        } else if tool_diff_header_stats(name, input, patch).is_some() {
+                            diff_misses.push(idx);
+                        }
+                    }
+                    if pane.session.node.is_local() {
+                        if let Some(p) = resolve_read_target(name, input, &pane.project.path)
+                            .filter(|p| is_image_path(p))
+                        {
+                            if let Some(handle) = f.image_probes.get(&p) {
+                                cache.image_probes.insert(p, handle.clone());
+                            }
+                        }
+                    }
+                }
+                Item::Permission {
+                    request_id,
+                    tool_name,
+                    input,
+                    state: PermissionState::Pending,
+                    ..
+                } if !pane.answered.contains(request_id)
+                    && !pane.editing.contains_key(request_id) =>
+                {
+                    if tool_name == "ExitPlanMode" {
+                        let plan_text = input["plan"].as_str().unwrap_or_default();
+                        if !plan_text.is_empty() {
+                            if let Some((cached_raw, arc)) = f.perm_md.get(request_id) {
+                                if cached_raw == plan_text {
+                                    cache.perm_md.insert(request_id.clone(), Arc::clone(arc));
+                                } else {
+                                    perm_md_misses.push(idx);
+                                }
+                            } else {
+                                perm_md_misses.push(idx);
+                            }
+                        }
+                    } else if tool_diff_header_stats(tool_name, input, &[]).is_some() {
+                        let key = hash_perm_diff(tool_name, input);
+                        if let Some((cached_key, arc)) = f.perm_diffs.get(request_id) {
+                            if *cached_key == key {
+                                cache.perm_diffs.insert(request_id.clone(), Arc::clone(arc));
+                            } else {
+                                perm_diff_misses.push((idx, key));
+                            }
+                        } else {
+                            perm_diff_misses.push((idx, key));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (
+            gen,
+            skip,
+            visible,
+            facts,
+            feed_cmds,
+            feed_mcps,
+            suggestion,
+            live,
+            queued_texts,
+        )
     };
+
+    // Phase 2: compute cache misses (Markdown parsing, syntect highlighting, diff computation)
+    // outside `feed.lock()`, then store back only if the feed generation has not reset.
+    let mut new_md: Vec<(usize, Arc<CachedMd>)> = Vec::with_capacity(md_misses.len());
+    for idx in md_misses {
+        if let Some(Item::Text { text }) = visible.get(idx - skip) {
+            let parsed = Arc::new(CachedMd::parse_with(text, highlight::code_block_spans));
+            cache.md.insert(idx, Arc::clone(&parsed));
+            new_md.push((idx, parsed));
+        }
+    }
+    let mut new_partial: Option<(String, Arc<CachedMd>)> = None;
+    if let Some(raw) = partial_miss {
+        let parsed = Arc::new(CachedMd::parse_with(&raw, highlight::code_block_spans));
+        partial_cached = Some(Arc::clone(&parsed));
+        new_partial = Some((raw, parsed));
+    }
+    let mut new_diffs: Vec<(usize, CachedToolDiff)> = Vec::with_capacity(diff_misses.len());
+    for idx in diff_misses {
+        if let Some(Item::Tool {
+            name,
+            input,
+            result,
+            patch,
+            ..
+        }) = visible.get(idx - skip)
+        {
+            let path = input["file_path"].as_str().unwrap_or_default();
+            let diff = Arc::new(precompute_tool_diff(name, input, patch, path));
+            cache.diffs.insert(idx, Arc::clone(&diff));
+            new_diffs.push((
+                idx,
+                CachedToolDiff {
+                    patch_len: patch.len(),
+                    has_result: result.is_some(),
+                    diff,
+                },
+            ));
+        }
+    }
+    let mut new_perm_md: Vec<(String, String, Arc<CachedMd>)> =
+        Vec::with_capacity(perm_md_misses.len());
+    for idx in perm_md_misses {
+        if let Some(Item::Permission {
+            request_id, input, ..
+        }) = visible.get(idx - skip)
+        {
+            let plan_text = input["plan"].as_str().unwrap_or_default();
+            if !plan_text.is_empty() {
+                let parsed = Arc::new(CachedMd::parse_with(plan_text, highlight::code_block_spans));
+                cache
+                    .perm_md
+                    .insert(request_id.clone(), Arc::clone(&parsed));
+                new_perm_md.push((request_id.clone(), plan_text.to_string(), parsed));
+            }
+        }
+    }
+    let mut new_perm_diffs: Vec<(String, u64, Arc<PrecomputedDiff>)> =
+        Vec::with_capacity(perm_diff_misses.len());
+    for (idx, key) in perm_diff_misses {
+        if let Some(Item::Permission {
+            request_id,
+            tool_name,
+            input,
+            ..
+        }) = visible.get(idx - skip)
+        {
+            let path = input["file_path"].as_str().unwrap_or_default();
+            let diff = Arc::new(precompute_numbered_diff(tool_name, input, path));
+            cache
+                .perm_diffs
+                .insert(request_id.clone(), Arc::clone(&diff));
+            new_perm_diffs.push((request_id.clone(), key, diff));
+        }
+    }
+
+    if !new_md.is_empty()
+        || new_partial.is_some()
+        || !new_diffs.is_empty()
+        || !new_perm_md.is_empty()
+        || !new_perm_diffs.is_empty()
+    {
+        let mut f = feed.lock().unwrap();
+        if f.gen() == gen {
+            for (idx, parsed) in new_md {
+                f.md.insert(idx, parsed);
+            }
+            if let Some(p) = new_partial {
+                f.partial_md = Some(p);
+            }
+            for (idx, entry) in new_diffs {
+                f.diffs.insert(idx, entry);
+            }
+            for (rid, raw, parsed) in new_perm_md {
+                f.perm_md.insert(rid, (raw, parsed));
+            }
+            for (rid, key, diff) in new_perm_diffs {
+                f.perm_diffs.insert(rid, (key, diff));
+            }
+        }
+    }
+
+    // Phase 3: build the entire iced widget tree with zero mutexes held.
+    let mut rendered: Vec<El> = Vec::with_capacity(visible.len() + 4);
+    if skip > 0 {
+        rendered.push(t(format!("{skip} earlier items"), fs(T_META), FG_3).into());
+    }
+    // Focus View: group runs of 2+ completed read-only tool calls into one scannable row.
+    let mut rel = 0usize;
+    while rel < visible.len() {
+        if is_read_only_tool(&visible[rel]) {
+            let start = rel;
+            while rel < visible.len() && is_read_only_tool(&visible[rel]) {
+                rel += 1;
+            }
+            if rel - start >= 2 {
+                rendered.push(explore_group(
+                    pane,
+                    &visible[start..rel],
+                    &cache,
+                    keymap,
+                    input_blocked,
+                ));
+                continue;
+            }
+            rel = start;
+        }
+        let abs_idx = skip + rel;
+        let el = match &visible[rel] {
+            Item::Text { text } => {
+                if let Some(parsed) = cache.md.get(&abs_idx) {
+                    assistant_text(pane, abs_idx, parsed, text)
+                } else {
+                    let parsed = CachedMd::parse_with(text, highlight::code_block_spans);
+                    assistant_text(pane, abs_idx, &parsed, text)
+                }
+            }
+            other => item(
+                pane,
+                abs_idx,
+                other,
+                &cache,
+                caps.control_requests,
+                keymap,
+                input_blocked,
+            ),
+        };
+        rendered.push(el);
+        rel += 1;
+    }
+    if let Some(partial) = partial_cached {
+        rendered.push(render_cached_blocks(&pane.session.node, &partial));
+    } else if let Some(live_line) = live_phase_line(&live) {
+        rendered.push(live_line);
+    }
+    for q in &queued_texts {
+        let bubble = container(
+            column![
+                selectable::selectable_rich(user_message_spans(q))
+                    .selection(current_selection())
+                    .size(fs(T_BODY))
+                    .wrapping(Wrapping::Word),
+                t("queued", fs(T_CAP), FG_3),
+            ]
+            .spacing(SP1),
+        )
+        .padding(Padding::from([SP2, SP3]))
+        .width(Length::FillPortion(4))
+        .style(|_| surface(RAISED, LINE, R_L));
+        rendered.push(
+            row![space::horizontal().width(Length::FillPortion(1)), bubble]
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+    let items = rendered;
 
     let feed_col = Column::with_children(items)
         .spacing(SP3)
@@ -256,14 +563,9 @@ fn live_phase_line<'a>(phase: &LivePhase) -> Option<El<'a>> {
 }
 
 /// An assistant Markdown block with a Copy button (mouse selection is handled natively by `SelectionArea`).
-fn assistant_text<'a>(
-    pane: &'a TermScreen,
-    _idx: usize,
-    blocks: &[feed_md::MdBlock],
-    raw: &str,
-) -> El<'a> {
+fn assistant_text<'a>(pane: &'a TermScreen, _idx: usize, cached: &CachedMd, raw: &str) -> El<'a> {
     row![
-        container(render_blocks(&pane.session.node, blocks)).width(Length::Fill),
+        container(render_cached_blocks(&pane.session.node, cached)).width(Length::Fill),
         icon_btn_s(
             ICON_COPY,
             Kind::Quiet,
@@ -376,5 +678,157 @@ mod tests {
             "rule Bash(rm x) → localSettings; mode acceptEdits → session"
         );
         assert_eq!(super::saves(&serde_json::Value::Null), "");
+    }
+
+    #[test]
+    fn mark_word_diffs_runs_once_per_diff() {
+        let input = serde_json::json!({
+            "file_path": "src/lib.rs",
+            "old_string": "let x = 1;\n",
+            "new_string": "let x = 2;\n"
+        });
+        let patch = vec![PatchHunk {
+            old_start: 1,
+            new_start: 1,
+            lines: vec!["-let x = 1;".into(), "+let x = 2;".into()],
+        }];
+
+        let before = diff::WORD_DIFF_CALLS.with(std::cell::Cell::get);
+        let _ = diff::diff_from_tool("Edit", &input, &[]);
+        assert_eq!(
+            diff::WORD_DIFF_CALLS.with(std::cell::Cell::get) - before,
+            1,
+            "diff_from_tool without patch must call mark_word_diffs once"
+        );
+
+        let before = diff::WORD_DIFF_CALLS.with(std::cell::Cell::get);
+        let _ = diff::diff_from_tool("Edit", &input, &patch);
+        assert_eq!(
+            diff::WORD_DIFF_CALLS.with(std::cell::Cell::get) - before,
+            1,
+            "diff_from_tool with patch must call mark_word_diffs once"
+        );
+
+        let before = diff::WORD_DIFF_CALLS.with(std::cell::Cell::get);
+        let _ = diff::numbered_diff("Edit", &input);
+        assert_eq!(
+            diff::WORD_DIFF_CALLS.with(std::cell::Cell::get) - before,
+            1,
+            "standalone numbered_diff must call mark_word_diffs once"
+        );
+    }
+
+    #[test]
+    fn collapsed_tool_card_skips_diff_and_caches_once_opened() {
+        let pk = ProjectKey::local("/proj");
+        let sk = pk.session("s1");
+        let mut pane = TermScreen::new(pk, sk);
+        let ndjson = [
+            serde_json::json!({
+                "type": "assistant",
+                "message": {
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "e1",
+                        "name": "Edit",
+                        "input": {
+                            "file_path": "src/main.rs",
+                            "old_string": "let a = 1;",
+                            "new_string": "let a = 2;"
+                        }
+                    }]
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "user",
+                "message": {
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "e1",
+                        "content": "ok"
+                    }]
+                },
+                "tool_use_result": {
+                    "structuredPatch": [{
+                        "oldStart": 1,
+                        "oldLines": 1,
+                        "newStart": 1,
+                        "newLines": 1,
+                        "lines": ["-let a = 1;", "+let a = 2;"]
+                    }]
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "assistant",
+                "message": {
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "w1",
+                        "name": "Write",
+                        "input": {
+                            "file_path": "src/new.rs",
+                            "content": "fn hello() {}\n"
+                        }
+                    }]
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "user",
+                "message": {
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "w1",
+                        "content": "ok"
+                    }]
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        protoagent_ui_lib::termw::feed_chunks(&pane.shared, ndjson.as_bytes());
+
+        let caps = protoagent_core::agent::AgentKind::Claude.caps();
+        let defaults = ComposerDefaults::default();
+        let keymap = crate::keys_table::Keymap::default();
+
+        let render = |p: &TermScreen| {
+            let _ = feed_pane(p, false, caps, &defaults, 13.0, 820.0, &keymap, false);
+        };
+
+        let before = diff::WORD_DIFF_CALLS.with(std::cell::Cell::get);
+        render(&pane);
+        assert_eq!(
+            diff::WORD_DIFF_CALLS.with(std::cell::Cell::get),
+            before,
+            "collapsed tool cards must not invoke mark_word_diffs"
+        );
+        {
+            let s = pane.shared.lock().unwrap();
+            let f = s.feed.lock().unwrap();
+            assert!(
+                f.diffs.is_empty(),
+                "collapsed tool cards must not populate FeedBuf::diffs"
+            );
+        }
+
+        // Open both cards: each computes and caches its diff once.
+        pane.toggled.insert("e1".into());
+        pane.toggled.insert("w1".into());
+        render(&pane);
+        let after_open = diff::WORD_DIFF_CALLS.with(std::cell::Cell::get);
+        assert_eq!(after_open - before, 2);
+        {
+            let s = pane.shared.lock().unwrap();
+            let f = s.feed.lock().unwrap();
+            assert_eq!(f.diffs.len(), 2);
+        }
+
+        // Second frame reuses cached PrecomputedDiff without running word diffing again.
+        render(&pane);
+        assert_eq!(diff::WORD_DIFF_CALLS.with(std::cell::Cell::get), after_open);
     }
 }

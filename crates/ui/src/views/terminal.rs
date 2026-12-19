@@ -723,30 +723,52 @@ pub(crate) fn ram_gb(ram: &str) -> f32 {
         .unwrap_or(0.0)
 }
 
+/// Returns cached [`ComposerDefaults`] for `t`, rebuilding only when `(agent, args, agy_models_gen)`
+/// changes.
+fn cached_composer_defaults(
+    app: &App,
+    t: &TermScreen,
+    a: &Assignment,
+) -> Arc<super::feed::ComposerDefaults> {
+    let agy_gen = app.launch.agy_models_gen;
+    if let Some(cached) = t.composer_defaults_cache.lock().unwrap().as_ref() {
+        if cached.agy_models_gen == agy_gen && cached.agent == a.agent && cached.args == a.args {
+            return Arc::clone(&cached.defaults);
+        }
+    }
+    let defaults = Arc::new(app.composer_defaults(a));
+    *t.composer_defaults_cache.lock().unwrap() = Some(crate::workspace::CachedComposerDefaults {
+        agent: a.agent.clone(),
+        args: a.args.clone(),
+        agy_models_gen: agy_gen,
+        defaults: Arc::clone(&defaults),
+    });
+    defaults
+}
+
 /// Pane terminal: input goes directly to the agent TUI.
 fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
     let feed = app.shows_feed(&t.session);
+    let found = app.find(&t.session);
     // the worker feeds only what the pane shows, once the app knows the session: before the
     // first snapshot a headless pane must not drop its feed
-    if app.find(&t.session).is_some() {
+    if found.is_some() {
         t.shared.lock().unwrap().feed_view = Some(feed);
     }
     if feed {
-        let busy = app.find(&t.session).is_some_and(|(p, a)| {
+        let busy = found.is_some_and(|(p, a)| {
             matches!(
                 p.dot_status(a),
                 crate::data::SessionState::Running | crate::data::SessionState::Waiting
             )
         });
-        let caps = app
-            .find(&t.session)
+        let caps = found
             .map_or(protoagent_core::agent::AgentKind::Generic, |(_, a)| {
                 protoagent_core::agent::AgentKind::from_name(&a.agent)
             })
             .caps();
-        let defaults = app
-            .find(&t.session)
-            .map(|(_, a)| app.composer_defaults(a))
+        let defaults = found
+            .map(|(_, a)| cached_composer_defaults(app, t, a))
             .unwrap_or_default();
         let overlay_open = app.queue.overlay != crate::Overlay::Closed
             || app.modal.is_some()

@@ -339,7 +339,7 @@ pub(crate) fn composer<'a>(
         0
     };
     let selected_replacement = popup_open.then(|| items[selected_idx].replacement());
-    let draft_empty = pane.draft.is_empty() && pane.draft_editor.text().is_empty();
+    let draft_empty = pane.draft.is_empty();
     let ghost_suggestion = (draft_empty && !popup_open)
         .then(|| suggestion.map(String::from))
         .flatten();
@@ -672,9 +672,7 @@ pub(crate) fn composer<'a>(
         .into()
     });
 
-    let has_payload = !pane.draft.trim().is_empty()
-        || !pane.draft_editor.text().trim().is_empty()
-        || !pane.attachments.is_empty();
+    let has_payload = !pane.draft.trim().is_empty() || !pane.attachments.is_empty();
     let send_btn = send_button(key.clone(), has_payload);
     let stop_btn = busy.then(|| stop_button(key.clone(), pane.stopping));
 

@@ -102,21 +102,79 @@ pub fn code_spans(lang: &str, line: &str) -> Vec<Span<'static, ()>> {
         .collect()
 }
 
-/// Highlights a multi-line code block with cross-line `syntect` state into `rich_text` spans.
-pub fn code_block_spans(lang: &str, lines: &[String]) -> Vec<Vec<Span<'static, ()>>> {
-    if lang.trim().is_empty() {
+/// Highlights a sequence of lines with one shared `HighlightLines` state and a single reusable
+/// line buffer, returning monospace `rich_text` spans per input line.
+pub fn highlight_lines_spans<'a>(
+    lang: &str,
+    lines: impl IntoIterator<Item = &'a str>,
+) -> Vec<Vec<Span<'static, ()>>> {
+    let token = lang.split_whitespace().next().unwrap_or("");
+    if token.is_empty() {
         return lines
-            .iter()
-            .map(|l| vec![Span::new(l.clone()).font(MONO).color(FG)])
+            .into_iter()
+            .map(|l| vec![Span::new(l.to_string()).font(MONO).color(FG)])
             .collect();
     }
-    let joined = lines.join("\n");
-    highlight_code(&joined, lang)
-        .into_iter()
-        .map(|row| {
-            row.into_iter()
-                .map(|(text, color)| Span::new(text).font(MONO).color(color))
-                .collect()
-        })
-        .collect()
+    if token.eq_ignore_ascii_case("diff") {
+        return lines
+            .into_iter()
+            .map(|l| {
+                let col = match l.chars().next() {
+                    Some('+') => POS,
+                    Some('-') => NEG,
+                    Some('@') => FG_3,
+                    _ => FG,
+                };
+                vec![Span::new(l.to_string()).font(MONO).color(col)]
+            })
+            .collect();
+    }
+
+    let engine = highlighter();
+    let syntax = engine
+        .syntaxes
+        .find_syntax_by_token(token)
+        .or_else(|| engine.syntaxes.find_syntax_by_extension(token));
+    let Some(syn) = syntax else {
+        return lines
+            .into_iter()
+            .map(|l| vec![Span::new(l.to_string()).font(MONO).color(FG)])
+            .collect();
+    };
+
+    let mut hl = HighlightLines::new(syn, &engine.theme);
+    let mut buf = String::new();
+    let mut out = Vec::new();
+    for line in lines {
+        buf.clear();
+        buf.push_str(line);
+        buf.push('\n');
+        match hl.highlight_line(&buf, &engine.syntaxes) {
+            Ok(ranges) => {
+                let mut spans = Vec::with_capacity(ranges.len());
+                for (st, seg) in ranges {
+                    let s = seg.trim_end_matches(['\r', '\n']);
+                    if s.is_empty() {
+                        continue;
+                    }
+                    let c = Color::from_rgb8(st.foreground.r, st.foreground.g, st.foreground.b);
+                    spans.push(Span::new(s.to_string()).font(MONO).color(c));
+                }
+                if spans.is_empty() {
+                    spans.push(Span::new(String::new()).font(MONO).color(FG));
+                }
+                out.push(spans);
+            }
+            Err(_) => out.push(vec![Span::new(line.to_string()).font(MONO).color(FG)]),
+        }
+    }
+    out
+}
+
+/// Highlights a multi-line code block with cross-line `syntect` state into `rich_text` spans.
+pub fn code_block_spans(lang: &str, lines: &[String]) -> Vec<Vec<Span<'static, ()>>> {
+    if lines.is_empty() {
+        return vec![vec![Span::new(String::new()).font(MONO).color(FG)]];
+    }
+    highlight_lines_spans(lang, lines.iter().map(String::as_str))
 }

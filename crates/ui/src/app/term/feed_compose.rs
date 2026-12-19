@@ -161,6 +161,31 @@ impl App {
                 }
                 Task::none()
             }
+            TermMsg::FeedCopyToolDiff(session, id) => {
+                let text = self.ws.terms.get(&session).and_then(|t| {
+                    let feed = std::sync::Arc::clone(&t.shared.lock().unwrap().feed);
+                    let f = feed.lock().unwrap();
+                    f.feed().items.iter().rev().find_map(|item| match item {
+                        protoagent_core::feed::Item::Tool {
+                            id: tid,
+                            name,
+                            input,
+                            patch,
+                            ..
+                        } if tid == &id => {
+                            let s = crate::views::feed::tool_diff_copy_text(name, input, patch);
+                            (!s.is_empty()).then_some(s)
+                        }
+                        _ => None,
+                    })
+                });
+                if let Some(text) = text {
+                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                        let _ = cb.set_text(text);
+                    }
+                }
+                Task::none()
+            }
             TermMsg::FeedRemoveAttachment(session, idx) => {
                 if let Some(t) = self.ws.terms.get_mut(&session) {
                     if idx < t.attachments.len() {

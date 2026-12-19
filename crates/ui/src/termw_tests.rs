@@ -463,3 +463,118 @@ fn app_mouse_press_emits_mouse_press_so_pane_can_focus() {
         "expected Input on release, got {msg:?}"
     );
 }
+
+#[test]
+fn feed_buf_evicts_md_and_diffs_older_than_drawn() {
+    let mut buf = FeedBuf::default();
+    let total = FEED_CACHE_WINDOW + 50;
+    let mut ndjson = String::new();
+    for i in 0..total {
+        ndjson.push_str(&format!(
+            "{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"msg {i}\"}}]}}}}\n"
+        ));
+    }
+    buf.push(ndjson.as_bytes());
+    let skip = total - FEED_CACHE_WINDOW;
+
+    // Populate caches for indices both before and inside the trailing window.
+    for idx in [0, 10, skip - 1, skip, skip + 1, total - 1] {
+        buf.md.insert(idx, Arc::new(CachedMd::parse("hello")));
+        buf.diffs.insert(
+            idx,
+            CachedToolDiff {
+                patch_len: 0,
+                has_result: true,
+                diff: Arc::new(crate::components::PrecomputedDiff::default()),
+            },
+        );
+    }
+    buf.evict_before(skip);
+
+    for evicted in [0, 10, skip - 1] {
+        assert!(
+            !buf.md.contains_key(&evicted),
+            "md[{evicted}] should be evicted"
+        );
+        assert!(
+            !buf.diffs.contains_key(&evicted),
+            "diffs[{evicted}] should be evicted"
+        );
+    }
+    for kept in [skip, skip + 1, total - 1] {
+        assert!(buf.md.contains_key(&kept), "md[{kept}] should be retained");
+        assert!(
+            buf.diffs.contains_key(&kept),
+            "diffs[{kept}] should be retained"
+        );
+    }
+
+    // Pushing one more item must also trigger eviction automatically.
+    buf.push(
+        b"{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"extra\"}]}}\n",
+    );
+    assert!(
+        !buf.md.contains_key(&skip),
+        "push must evict md entry that fell out of FEED_CACHE_WINDOW"
+    );
+    assert!(
+        !buf.diffs.contains_key(&skip),
+        "push must evict diffs entry that fell out of FEED_CACHE_WINDOW"
+    );
+    assert!(buf.md.contains_key(&(skip + 1)));
+}
+
+#[test]
+fn image_probe_cached_on_ingest_and_cleared_on_reset() {
+    let dir = std::env::temp_dir().join(format!("protoagent-img-probe-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let img_path = dir.join("sample.png");
+    std::fs::write(&img_path, b"not-a-real-png-but-file-exists").unwrap();
+
+    let shared = Mutex::new(TermShared::new(80, 24));
+    shared
+        .lock()
+        .unwrap()
+        .feed
+        .lock()
+        .unwrap()
+        .set_image_context(dir.to_string_lossy().into_owned(), true);
+
+    let line = serde_json::json!({
+        "type": "assistant",
+        "message": {
+            "content": [{
+                "type": "tool_use",
+                "id": "r1",
+                "name": "Read",
+                "input": { "file_path": img_path.to_string_lossy() }
+            }]
+        }
+    })
+    .to_string()
+        + "\n";
+    feed_chunks(&shared, line.as_bytes());
+
+    let key = img_path.to_string_lossy().into_owned();
+    let has_handle = {
+        let s = shared.lock().unwrap();
+        let f = s.feed.lock().unwrap();
+        f.image_probes.get(&key).is_some_and(Option::is_some)
+    };
+    assert!(
+        has_handle,
+        "existing local image should be probed on ingest"
+    );
+
+    // Resetting preserves image context while clearing stale probe cache.
+    shared.lock().unwrap().reset();
+    {
+        let s = shared.lock().unwrap();
+        let f = s.feed.lock().unwrap();
+        assert!(f.image_probes.is_empty());
+        assert_eq!(f.project_path(), dir.to_string_lossy());
+        assert!(f.is_local());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -4,46 +4,225 @@
 
 use super::current_selection;
 use super::fs;
-use super::highlight::{code_spans, lang_from_path};
+use super::highlight::{code_lines_spans, lang_from_path};
 use super::selectable::selectable_rich;
 use crate::views::El;
-use crate::{Msg, TermMsg};
+use crate::Msg;
 use iced::widget::text::{Span, Wrapping};
 use iced::widget::{column, container, mouse_area, row, space};
 use iced::{Alignment, Background, Border, Color, Length, Padding};
 use protoagent_core::feed::{diff_lines, PatchHunk};
+use protoagent_ui_lib::components::ICON_COPY;
 use protoagent_ui_lib::components::{
-    chevron, icon, icon_btn_s, state_mark, surface, t, view_diff_with_renderer,
-    view_markdown_diff_with, DiffRenderOpts, Kind, ICON_COPY, ICON_EXTERNAL, ICON_FILE_DIFF,
+    chevron, icon, icon_btn_s, state_mark, surface, t, view_markdown_diff_with,
+    view_precomputed_diff_with_renderer, Kind, PrecomputedDiff, ICON_EXTERNAL, ICON_FILE_DIFF,
     ICON_VIEW_COLS,
 };
 use protoagent_ui_lib::diff_model::mark_word_diffs;
-pub(crate) use protoagent_ui_lib::diff_model::{diff_stats, split_path, DiffLine, DiffViewMode};
+pub(crate) use protoagent_ui_lib::diff_model::{split_path, DiffLine, DiffViewMode};
 use protoagent_ui_lib::theme::{
     DEPTH, FG, FG_2, FG_3, LINE, MONO, MONO_SEMI, NEG, POS, RAISED, R_M, R_S, SP1, SP2, SP_XS,
     T_CAP, T_META,
 };
 use serde_json::Value;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static WORD_DIFF_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn run_mark_word_diffs(lines: &mut [DiffLine]) {
+    #[cfg(test)]
+    WORD_DIFF_CALLS.with(|c| c.set(c.get() + 1));
+    mark_word_diffs(lines);
+}
+
 /// Build numbered diff lines from `structuredPatch` when present (real file line numbers),
 /// falling back to `diff_lines(tool, input)` when the tool is still pending/running.
+/// Runs intra-line word diffing exactly once.
 pub(crate) fn diff_from_tool(tool: &str, input: &Value, patch: &[PatchHunk]) -> Vec<DiffLine> {
     let mut lines = if !patch.is_empty() {
         from_hunks(patch)
     } else {
-        numbered_diff(tool, input)
+        numbered_diff_raw(tool, input)
     };
-    mark_word_diffs(&mut lines);
+    run_mark_word_diffs(&mut lines);
     lines
+}
+
+/// Precompute syntax-highlighted diff lines and split indices for an expanded tool card.
+pub(crate) fn precompute_tool_diff(
+    tool: &str,
+    input: &Value,
+    patch: &[PatchHunk],
+    file_path: &str,
+) -> PrecomputedDiff {
+    let lines = diff_from_tool(tool, input, patch);
+    if lines.is_empty() {
+        return PrecomputedDiff::default();
+    }
+    let lang = lang_from_path(file_path);
+    PrecomputedDiff::new_with_highlighter(lines, lang, code_lines_spans)
+}
+
+/// Precompute syntax-highlighted diff lines for a pending permission card.
+pub(crate) fn precompute_numbered_diff(
+    tool: &str,
+    input: &Value,
+    file_path: &str,
+) -> PrecomputedDiff {
+    let lines = numbered_diff(tool, input);
+    if lines.is_empty() {
+        return PrecomputedDiff::default();
+    }
+    let lang = lang_from_path(file_path);
+    PrecomputedDiff::new_with_highlighter(lines, lang, code_lines_spans)
+}
+
+/// Lightweight `+added −removed` header stats for a collapsed tool diff card, computed without
+/// allocating `Vec<DiffLine>`, running `imara-diff`, `mark_word_diffs`, `syntect`, or `copy_text`.
+pub(super) fn tool_diff_header_stats(
+    tool: &str,
+    input: &Value,
+    patch: &[PatchHunk],
+) -> Option<(usize, usize)> {
+    if !patch.is_empty() {
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        let mut any = false;
+        for h in patch {
+            for raw in &h.lines {
+                any = true;
+                if raw.starts_with('+') {
+                    added += 1;
+                } else if raw.starts_with('-') {
+                    removed += 1;
+                }
+            }
+        }
+        return any.then_some((added, removed));
+    }
+
+    match tool {
+        "Write" | "write_file" => {
+            let n = input["content"]
+                .as_str()
+                .unwrap_or_default()
+                .lines()
+                .count();
+            (n > 0).then_some((n, 0))
+        }
+        "Edit" => edit_pair_stats(input),
+        "edit_file" => {
+            if let Some(arr) = input["edits"].as_array().filter(|a| !a.is_empty()) {
+                sum_edit_stats(arr)
+            } else {
+                edit_pair_stats(input)
+            }
+        }
+        "MultiEdit" => input["edits"]
+            .as_array()
+            .and_then(|arr| sum_edit_stats(arr)),
+        _ => None,
+    }
+}
+
+fn sum_edit_stats(edits: &[Value]) -> Option<(usize, usize)> {
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut any = false;
+    for e in edits {
+        if let Some((a, r)) = edit_pair_stats(e) {
+            any = true;
+            added += a;
+            removed += r;
+        }
+    }
+    any.then_some((added, removed))
+}
+
+fn edit_pair_stats(entry: &Value) -> Option<(usize, usize)> {
+    let old = entry["old_string"].as_str().unwrap_or_default();
+    let new = entry["new_string"].as_str().unwrap_or_default();
+    if old.is_empty() && new.is_empty() {
+        return None;
+    }
+    // Trim shared prefix/suffix lines without allocating a Vec or running LCS.
+    let mut o_iter = old.lines();
+    let mut n_iter = new.lines();
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    loop {
+        match (o_iter.next(), n_iter.next()) {
+            (Some(ol), Some(nl)) if ol == nl => continue,
+            (Some(_), Some(_)) => {
+                // Trim shared suffix from the remaining slices using byte-reversed line iterators.
+                let mut o_rem = 1 + o_iter.count();
+                let mut n_rem = 1 + n_iter.count();
+                let mut o_rev = old.lines().rev();
+                let mut n_rev = new.lines().rev();
+                let mut common_tail = 0usize;
+                let max_tail = o_rem.min(n_rem);
+                while common_tail < max_tail {
+                    match (o_rev.next(), n_rev.next()) {
+                        (Some(ol), Some(nl)) if ol == nl => common_tail += 1,
+                        _ => break,
+                    }
+                }
+                o_rem -= common_tail;
+                n_rem -= common_tail;
+                removed += o_rem;
+                added += n_rem;
+                break;
+            }
+            (Some(_), None) => {
+                removed += 1 + o_iter.count();
+                break;
+            }
+            (None, Some(_)) => {
+                added += 1 + n_iter.count();
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    Some((added, removed))
+}
+
+/// On-demand plain unified diff text for the Copy button (never computed during `view()`).
+pub(crate) fn tool_diff_copy_text(tool: &str, input: &Value, patch: &[PatchHunk]) -> String {
+    let lines = if !patch.is_empty() {
+        from_hunks(patch)
+    } else {
+        numbered_diff_raw(tool, input)
+    };
+    let mut out = String::new();
+    for l in lines {
+        if l.sign == '@' {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push(l.sign);
+        out.push_str(&l.text);
+    }
+    out
 }
 
 /// Build numbered diff lines for `Edit`, `MultiEdit`, or `Write` from tool input (1-based).
 pub(crate) fn numbered_diff(tool: &str, input: &Value) -> Vec<DiffLine> {
+    let mut lines = numbered_diff_raw(tool, input);
+    run_mark_word_diffs(&mut lines);
+    lines
+}
+
+fn numbered_diff_raw(tool: &str, input: &Value) -> Vec<DiffLine> {
     let raw = diff_lines(tool, input);
     let mut old_n = 1usize;
     let mut new_n = 1usize;
-    let mut lines: Vec<DiffLine> = raw
-        .into_iter()
+    raw.into_iter()
         .map(|(sign, text)| match sign {
             '-' => {
                 let d = DiffLine {
@@ -80,9 +259,7 @@ pub(crate) fn numbered_diff(tool: &str, input: &Value) -> Vec<DiffLine> {
                 d
             }
         })
-        .collect();
-    mark_word_diffs(&mut lines);
-    lines
+        .collect()
 }
 
 fn from_hunks(hunks: &[PatchHunk]) -> Vec<DiffLine> {
@@ -144,23 +321,25 @@ fn from_hunks(hunks: &[PatchHunk]) -> Vec<DiffLine> {
 }
 
 /// A full diff card for a file tool (`Edit`, `MultiEdit`, `Write`): collapsible header with
-/// file path, `+N −M` counts, Unified/Split toggle, copy button, and tinted syntax-highlighted body.
+/// file path, `+N −M` counts, Unified/Split toggle, lazy copy button, and precomputed tinted
+/// syntax-highlighted body (skipped completely when collapsed).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn tool_diff_card<'a>(
     state: crate::data::SessionState,
     tool_name: &str,
     file_path: &str,
-    lines: &[DiffLine],
+    added: usize,
+    removed: usize,
+    body: Option<&PrecomputedDiff>,
     shown: usize,
     open: bool,
     split: bool,
     on_toggle: Msg,
     on_split: Msg,
+    on_copy: Msg,
     on_open: Option<Msg>,
 ) -> El<'a> {
-    let (added, removed) = diff_stats(lines);
     let (dir, name) = split_path(file_path);
-    let lang = lang_from_path(file_path);
 
     let mut path_text = row![].align_y(Alignment::Center);
     if !dir.is_empty() {
@@ -186,13 +365,6 @@ pub(crate) fn tool_diff_card<'a>(
         stats = stats.push(t(format!("−{removed}"), fs(T_CAP), NEG).font(MONO_SEMI));
     }
 
-    let copy_text: String = lines
-        .iter()
-        .filter(|l| l.sign != '@')
-        .map(|l| format!("{}{}", l.sign, l.text))
-        .collect::<Vec<_>>()
-        .join("\n");
-
     let header_left = mouse_area(
         row![path_row, space::horizontal(), stats]
             .spacing(SP2)
@@ -209,11 +381,7 @@ pub(crate) fn tool_diff_card<'a>(
     }
     header_row = header_row
         .push(icon_btn_s(ICON_VIEW_COLS, split_kind, on_split))
-        .push(icon_btn_s(
-            ICON_COPY,
-            Kind::Quiet,
-            Msg::Term(TermMsg::FeedCopy(copy_text)),
-        ));
+        .push(icon_btn_s(ICON_COPY, Kind::Quiet, on_copy));
     let header = container(header_row)
         .padding(Padding::from([SP1 + SP_XS, SP2]))
         .width(Length::Fill)
@@ -232,24 +400,19 @@ pub(crate) fn tool_diff_card<'a>(
             ..Default::default()
         });
 
-    if !open {
+    let Some(pre) = body.filter(|_| open) else {
         return container(header)
             .width(Length::Fill)
             .style(|_| surface(RAISED, LINE, R_M))
             .into();
-    }
+    };
 
     let mode = if split {
         DiffViewMode::Split
     } else {
         DiffViewMode::Unified
     };
-    let body = view_diff_with_renderer(
-        lines,
-        DiffRenderOpts { lang, shown, mode },
-        code_spans,
-        render_diff_spans,
-    );
+    let rendered_body = view_precomputed_diff_with_renderer(pre, shown, mode, render_diff_spans);
     let divider = container(space::horizontal())
         .width(Length::Fill)
         .height(1)
@@ -258,7 +421,7 @@ pub(crate) fn tool_diff_card<'a>(
             ..Default::default()
         });
 
-    container(column![header, divider, body])
+    container(column![header, divider, rendered_body])
         .width(Length::Fill)
         .clip(true)
         .style(|_| surface(DEPTH, LINE, R_M))
@@ -266,16 +429,11 @@ pub(crate) fn tool_diff_card<'a>(
 }
 
 /// Embedded diff preview inside an `Allow Edit?` / `Allow Write?` permission card.
-pub(crate) fn inline_diff<'a>(file_path: &str, lines: &[DiffLine], shown: usize) -> El<'a> {
-    let lang = lang_from_path(file_path);
-    container(view_diff_with_renderer(
-        lines,
-        DiffRenderOpts {
-            lang,
-            shown,
-            mode: DiffViewMode::Unified,
-        },
-        code_spans,
+pub(crate) fn inline_diff<'a>(diff: &PrecomputedDiff, shown: usize) -> El<'a> {
+    container(view_precomputed_diff_with_renderer(
+        diff,
+        shown,
+        DiffViewMode::Unified,
         render_diff_spans,
     ))
     .width(Length::Fill)

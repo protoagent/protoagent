@@ -74,8 +74,19 @@ pub struct TermScreen {
     pub mcp_servers: Vec<protoagent_core::feed::McpServer>,
     /// whether the MCP status popover above the composer is open
     pub mcp_open: bool,
+    /// Cached composer model/effort defaults derived from `(agent, args, agy_models_gen)`.
+    pub(crate) composer_defaults_cache: Mutex<Option<CachedComposerDefaults>>,
     /// AskUserQuestion options picked so far: request id -> question text -> labels
     pub picks: HashMap<String, HashMap<String, Vec<String>>>,
+}
+
+/// Cached [`crate::views::feed::ComposerDefaults`] for a pane so `view()` avoids rebuilding
+/// model × effort options on every frame.
+pub(crate) struct CachedComposerDefaults {
+    pub agent: String,
+    pub args: Vec<String>,
+    pub agy_models_gen: u64,
+    pub defaults: Arc<crate::views::feed::ComposerDefaults>,
 }
 
 /// A sub-role exposed by a composite model (e.g. Orchestrator planner and worker).
@@ -132,10 +143,18 @@ pub struct AttachedImage {
 
 impl TermScreen {
     pub fn new(project: ProjectKey, session: SessionKey) -> Self {
+        let shared = Arc::new(Mutex::new(TermShared::new(80, 24)));
+        shared
+            .lock()
+            .unwrap()
+            .feed
+            .lock()
+            .unwrap()
+            .set_image_context(project.path.clone(), session.node.is_local());
         Self {
             project,
             session,
-            shared: Arc::new(Mutex::new(TermShared::new(80, 24))),
+            shared,
             conn: Conn::Connecting,
             draft: String::new(),
             draft_editor: iced::widget::text_editor::Content::new(),
@@ -165,6 +184,7 @@ impl TermScreen {
             stopping_tasks: Default::default(),
             mcp_servers: Vec::new(),
             mcp_open: false,
+            composer_defaults_cache: Mutex::new(None),
             picks: HashMap::new(),
         }
     }

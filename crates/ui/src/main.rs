@@ -345,6 +345,7 @@ impl App {
         let agy_cache = protoagent_core::paths::home().join("cache/agy-models.json");
         if let Some(cached) = protoagent_core::detect::load_cached_agy_models(&agy_cache) {
             app.launch.agy_models = cached;
+            app.launch.agy_models_gen = app.launch.agy_models_gen.wrapping_add(1);
         }
         let (d1, d2) = (Daemon::local(), Daemon::local());
         // the nodes of nodes.json and their tunnels from the start, not from the first tick

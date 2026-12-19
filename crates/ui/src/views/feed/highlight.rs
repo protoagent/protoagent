@@ -65,21 +65,21 @@ fn is_shell_lang(lang: &str) -> bool {
     )
 }
 
-/// Convert a single line of code into monospace `rich_text` spans via the shared `syntect` +
-/// `two-face` engine (or the tailored B4 Bash tokenizer for shell languages).
-pub(crate) fn code_spans(lang: &str, line: &str) -> Vec<Span<'static, ()>> {
-    if is_shell_lang(lang) {
-        return bash_spans(line);
-    }
-    protoagent_ui_lib::components::markdown::code_spans(lang, line)
-}
-
 /// Highlight a multi-line fenced code block with cross-line `syntect` + `two-face` state.
 pub(crate) fn code_block_spans(lang: &str, lines: &[String]) -> Vec<Vec<Span<'static, ()>>> {
     if is_shell_lang(lang) {
         return lines.iter().map(|l| bash_spans(l)).collect();
     }
     protoagent_ui_lib::components::markdown::code_block_spans(lang, lines)
+}
+
+/// Highlight a slice of borrowed lines with one shared `syntect` state (or the Bash tokenizer
+/// for shell languages).
+pub(crate) fn code_lines_spans(lang: &str, lines: &[&str]) -> Vec<Vec<Span<'static, ()>>> {
+    if is_shell_lang(lang) {
+        return lines.iter().map(|l| bash_spans(l)).collect();
+    }
+    protoagent_ui_lib::components::markdown::highlight_lines_spans(lang, lines.iter().copied())
 }
 
 /// Highlight a Bash command string into monospace `rich_text` spans.

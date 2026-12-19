@@ -14,6 +14,7 @@ pub(super) fn permission<'a>(
     input: &Value,
     suggestions: &Value,
     state: PermissionState,
+    cache: &FeedRenderCache,
     keymap: &'a crate::keys_table::Keymap,
     input_blocked: bool,
 ) -> El<'a> {
@@ -82,22 +83,16 @@ pub(super) fn permission<'a>(
 
     if editing.is_none() {
         if is_plan {
-            let plan_text = input["plan"].as_str().unwrap_or_default();
-            if !plan_text.is_empty() {
-                let parsed = feed_md::parse(plan_text);
+            if let Some(parsed) = cache.perm_md.get(request_id) {
                 col = col.push(
-                    container(render_blocks(&pane.session.node, &parsed))
+                    container(render_cached_blocks(&pane.session.node, parsed))
                         .padding(SP3)
                         .width(Length::Fill)
                         .style(|_| surface(DEPTH, LINE, R_M)),
                 );
             }
-        } else {
-            let diff = numbered_diff(tool_name, &input);
-            if !diff.is_empty() {
-                let path = input["file_path"].as_str().unwrap_or_default();
-                col = col.push(inline_diff(path, &diff, SHOWN));
-            }
+        } else if let Some(diff) = cache.perm_diffs.get(request_id).filter(|d| !d.is_empty()) {
+            col = col.push(inline_diff(diff, SHOWN));
         }
     }
 
@@ -208,7 +203,7 @@ pub(super) fn permission<'a>(
         };
         buttons = buttons.push(edit);
     }
-    let has_draft = !pane.draft.trim().is_empty() || !pane.draft_editor.text().trim().is_empty();
+    let has_draft = !pane.draft.trim().is_empty();
     let deny = if !has_draft {
         answer(Answer::deny(""))
     } else {
