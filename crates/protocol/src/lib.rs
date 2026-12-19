@@ -1426,6 +1426,9 @@ pub const ERR_UNTRUSTED: &str = "untrusted";
 pub const ERR_DENIED: &str = "denied";
 /// `Response::code`: `WriteFile` saw a different `mtime_ms` on disk than `expected_mtime_ms`.
 pub const ERR_CONFLICT: &str = "conflict";
+/// `Response::code`: the serialized reply exceeded [`MAX_FRAME`] (4 MiB).
+/// The connection stays open so subsequent requests on the same socket succeed.
+pub const ERR_TOO_LARGE: &str = "too_large";
 
 /// An error the daemon answered with; `code` tells kinds apart without reading the message.
 #[derive(Debug, thiserror::Error)]
@@ -1454,6 +1457,12 @@ pub fn is_not_found(e: &anyhow::Error) -> bool {
 pub fn is_conflict(e: &anyhow::Error) -> bool {
     e.downcast_ref::<DaemonError>()
         .is_some_and(|d| d.code.as_deref() == Some(ERR_CONFLICT))
+}
+
+/// The daemon rejected a reply because its serialized payload exceeded [`MAX_FRAME`].
+pub fn is_too_large(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<DaemonError>()
+        .is_some_and(|d| d.code.as_deref() == Some(ERR_TOO_LARGE))
 }
 
 /// The daemon could not parse the request: an older build that does not know this action.
@@ -1896,6 +1905,10 @@ pub struct GitLineChange {
     pub kind: GitLineKind,
 }
 
+/// Maximum per-line diff markers returned in [`GitFileDiffResult::lines`] so huge diffs
+/// stay well below [`MAX_FRAME`] (4 MiB).
+pub const GIT_DIFF_MAX_LINES: usize = 10_000;
+
 /// Reply to [`Request::GitFileDiff`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitFileDiffResult {
@@ -1904,6 +1917,10 @@ pub struct GitFileDiffResult {
     pub tracked: bool,
     #[serde(default)]
     pub lines: Vec<GitLineChange>,
+    /// `true` when `lines` was capped at [`GIT_DIFF_MAX_LINES`]; `added`, `modified`, and
+    /// `deleted` still reflect the full diff counts.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lines_truncated: bool,
     #[serde(default)]
     pub added: u32,
     #[serde(default)]

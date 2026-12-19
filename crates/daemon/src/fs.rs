@@ -126,7 +126,23 @@ pub(crate) fn list_files(
         limit.min(protoagent_protocol::LIST_FILES_LIMIT)
     } as usize;
     let start = (offset as usize).min(entries.len());
-    let end = start.saturating_add(cap).min(entries.len());
+    const LIST_FILES_MAX_BYTES: usize = 2 * 1024 * 1024;
+    let max_end = start.saturating_add(cap).min(entries.len());
+    let mut end = start;
+    let mut bytes = 0usize;
+    while end < max_end {
+        let e = &entries[end];
+        let est = 220usize
+            .saturating_add(e.name.len())
+            .saturating_add(e.path.len())
+            .saturating_add(e.ext.len())
+            .saturating_add(e.symlink_target.as_deref().map_or(0, str::len));
+        if end > start && bytes.saturating_add(est) > LIST_FILES_MAX_BYTES {
+            break;
+        }
+        bytes = bytes.saturating_add(est);
+        end += 1;
+    }
     let truncated = end < entries.len();
     let page = entries.drain(start..end).collect();
     let parent = p.parent().map(|pp| pp.to_string_lossy().into_owned());
@@ -383,6 +399,7 @@ pub(crate) fn find_files(
     anyhow::ensure!(root_path.is_absolute(), "not an absolute path: {root}");
     anyhow::ensure!(root_path.is_dir(), "not a directory: {root}");
 
+    const FIND_FILES_MAX_BYTES: usize = 2 * 1024 * 1024;
     let cap = if limit == 0 {
         protoagent_protocol::FIND_FILES_LIMIT
     } else {
@@ -404,6 +421,7 @@ pub(crate) fn find_files(
     {
         if out.status.success() {
             let mut files = Vec::new();
+            let mut bytes = 0usize;
             let mut truncated = false;
             for chunk in out.stdout.split(|&b| b == 0) {
                 if chunk.is_empty() {
@@ -414,10 +432,14 @@ pub(crate) fn find_files(
                 if !root_path.join(&rel).is_file() {
                     continue;
                 }
-                if files.len() >= cap {
+                let est = rel.len().saturating_add(4);
+                if files.len() >= cap
+                    || (!files.is_empty() && bytes.saturating_add(est) > FIND_FILES_MAX_BYTES)
+                {
                     truncated = true;
                     break;
                 }
+                bytes = bytes.saturating_add(est);
                 files.push(rel);
             }
             return Ok(protoagent_protocol::FindFilesResult {
@@ -430,6 +452,7 @@ pub(crate) fn find_files(
 
     // Fallback: bounded breadth-first walk skipping common VCS and build directories.
     let mut files = Vec::new();
+    let mut bytes = 0usize;
     let mut truncated = false;
     let mut queue = VecDeque::new();
     queue.push_back(root_path.to_path_buf());
@@ -451,11 +474,16 @@ pub(crate) fn find_files(
                 }
             } else if ft.is_file() {
                 if let Ok(rel) = entry.path().strip_prefix(root_path) {
-                    if files.len() >= cap {
+                    let rel_s = rel.to_string_lossy().into_owned();
+                    let est = rel_s.len().saturating_add(4);
+                    if files.len() >= cap
+                        || (!files.is_empty() && bytes.saturating_add(est) > FIND_FILES_MAX_BYTES)
+                    {
                         truncated = true;
                         break;
                     }
-                    files.push(rel.to_string_lossy().into_owned());
+                    bytes = bytes.saturating_add(est);
+                    files.push(rel_s);
                 }
             }
         }
@@ -834,9 +862,12 @@ pub(crate) fn replace_in_files(
     })
 }
 
-/// Parses `git diff -U0` hunk headers into per-line [`protoagent_protocol::GitLineChange`] entries.
-fn parse_git_hunks(diff_u0: &str) -> (Vec<protoagent_protocol::GitLineChange>, u32, u32, u32) {
-    use protoagent_protocol::{GitLineChange, GitLineKind};
+/// Parses `git diff -U0` hunk headers into per-line [`protoagent_protocol::GitLineChange`] entries,
+/// capping `lines` at [`protoagent_protocol::GIT_DIFF_MAX_LINES`] while keeping full summary counts.
+fn parse_git_hunks(
+    diff_u0: &str,
+) -> (Vec<protoagent_protocol::GitLineChange>, bool, u32, u32, u32) {
+    use protoagent_protocol::{GitLineChange, GitLineKind, GIT_DIFF_MAX_LINES};
 
     fn parse_range(spec: &str) -> Option<(u32, u32)> {
         if let Some((start_s, count_s)) = spec.split_once(',') {
@@ -847,7 +878,21 @@ fn parse_git_hunks(diff_u0: &str) -> (Vec<protoagent_protocol::GitLineChange>, u
     }
 
     let mut lines = Vec::new();
+    let mut lines_truncated = false;
     let (mut added, mut modified, mut deleted) = (0u32, 0u32, 0u32);
+    let mut push_range = |start: u32, count: u32, kind: GitLineKind| {
+        let room = GIT_DIFF_MAX_LINES.saturating_sub(lines.len());
+        let take = (count as usize).min(room);
+        if take < count as usize {
+            lines_truncated = true;
+        }
+        for i in 0..take {
+            lines.push(GitLineChange {
+                line: start.saturating_add(i as u32),
+                kind,
+            });
+        }
+    };
     for raw in diff_u0.lines() {
         let Some(rest) = raw.strip_prefix("@@ -") else {
             continue;
@@ -864,43 +909,29 @@ fn parse_git_hunks(diff_u0: &str) -> (Vec<protoagent_protocol::GitLineChange>, u
             continue;
         };
         if old_count == 0 && new_count > 0 {
-            for i in 0..new_count {
-                lines.push(GitLineChange {
-                    line: new_start.saturating_add(i),
-                    kind: GitLineKind::Added,
-                });
-            }
+            push_range(new_start, new_count, GitLineKind::Added);
             added = added.saturating_add(new_count);
         } else if new_count == 0 && old_count > 0 {
-            lines.push(GitLineChange {
-                line: new_start.max(1),
-                kind: GitLineKind::Deleted,
-            });
+            push_range(new_start.max(1), 1, GitLineKind::Deleted);
             deleted = deleted.saturating_add(old_count);
         } else if old_count > 0 && new_count > 0 {
             let mod_count = old_count.min(new_count);
-            for i in 0..mod_count {
-                lines.push(GitLineChange {
-                    line: new_start.saturating_add(i),
-                    kind: GitLineKind::Modified,
-                });
-            }
+            push_range(new_start, mod_count, GitLineKind::Modified);
             modified = modified.saturating_add(mod_count);
             if new_count > old_count {
                 let extra = new_count - old_count;
-                for i in 0..extra {
-                    lines.push(GitLineChange {
-                        line: new_start.saturating_add(mod_count).saturating_add(i),
-                        kind: GitLineKind::Added,
-                    });
-                }
+                push_range(
+                    new_start.saturating_add(mod_count),
+                    extra,
+                    GitLineKind::Added,
+                );
                 added = added.saturating_add(extra);
             } else if old_count > new_count {
                 deleted = deleted.saturating_add(old_count - new_count);
             }
         }
     }
-    (lines, added, modified, deleted)
+    (lines, lines_truncated, added, modified, deleted)
 }
 
 /// `GitFileDiff`: computes per-line working-tree diff markers against `HEAD` for absolute `path`.
@@ -959,7 +990,7 @@ pub(crate) fn git_file_diff(path: &str) -> anyhow::Result<protoagent_protocol::G
         });
     }
     let u0_text = String::from_utf8_lossy(&out.stdout);
-    let (lines, added, modified, deleted) = parse_git_hunks(&u0_text);
+    let (lines, lines_truncated, added, modified, deleted) = parse_git_hunks(&u0_text);
 
     let unified = if added > 0 || modified > 0 || deleted > 0 {
         std::process::Command::new("git")
@@ -991,6 +1022,7 @@ pub(crate) fn git_file_diff(path: &str) -> anyhow::Result<protoagent_protocol::G
     Ok(protoagent_protocol::GitFileDiffResult {
         tracked: true,
         lines,
+        lines_truncated,
         added,
         modified,
         deleted,
@@ -1000,6 +1032,8 @@ pub(crate) fn git_file_diff(path: &str) -> anyhow::Result<protoagent_protocol::G
 
 /// Maximum number of working-tree status entries returned by [`git_repo_status`].
 const MAX_GIT_STATUS_ENTRIES: usize = 10_000;
+/// Maximum estimated JSON bytes returned by [`git_repo_status`].
+const MAX_GIT_STATUS_BYTES: usize = 2 * 1024 * 1024;
 
 /// `GitRepoStatus`: maps absolute file paths to working-tree git status (`M`/`A`/`U`/`D`/`R`)
 /// for the repository containing `root`.
@@ -1042,6 +1076,7 @@ pub(crate) fn git_repo_status(
     }
 
     let mut entries = std::collections::BTreeMap::new();
+    let mut bytes = 0usize;
     let mut parts = out.stdout.split(|&b| b == 0).peekable();
     while let Some(rec) = parts.next() {
         if entries.len() >= MAX_GIT_STATUS_ENTRIES {
@@ -1068,6 +1103,11 @@ pub(crate) fn git_repo_status(
             _ => GitFileStatus::Modified,
         };
         let abs = top_path.join(rel.as_ref()).to_string_lossy().into_owned();
+        let est = abs.len().saturating_add(20);
+        if !entries.is_empty() && bytes.saturating_add(est) > MAX_GIT_STATUS_BYTES {
+            break;
+        }
+        bytes = bytes.saturating_add(est);
         entries.insert(abs, status);
     }
 
@@ -1469,6 +1509,86 @@ mod tests {
             &["/etc/hosts".to_string()],
         );
         assert!(escape.is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_git_hunks_caps_lines_and_preserves_full_counts() {
+        let (lines, truncated, added, modified, deleted) =
+            parse_git_hunks("@@ -1,160000 +1,160000 @@\n");
+        assert_eq!(lines.len(), protoagent_protocol::GIT_DIFF_MAX_LINES);
+        assert!(truncated);
+        assert_eq!(added, 0);
+        assert_eq!(modified, 160_000);
+        assert_eq!(deleted, 0);
+
+        let res = protoagent_protocol::GitFileDiffResult {
+            tracked: true,
+            lines,
+            lines_truncated: truncated,
+            added,
+            modified,
+            deleted,
+            unified: String::new(),
+        };
+        let encoded = serde_json::to_vec(&res).unwrap();
+        assert!(encoded.len() < protoagent_protocol::MAX_FRAME as usize);
+    }
+
+    #[test]
+    fn git_file_diff_large_file_stays_below_max_frame() {
+        use std::fmt::Write as _;
+        let dir = std::env::temp_dir().join(format!("pa-fsbigdiff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("big.txt");
+
+        let total_lines = 155_000usize;
+        let mut old_content = String::with_capacity(total_lines * 8);
+        let mut new_content = String::with_capacity(total_lines * 8);
+        for i in 0..total_lines {
+            let _ = writeln!(old_content, "a{i}");
+            let _ = writeln!(new_content, "b{i}");
+        }
+        std::fs::write(&file, &old_content).unwrap();
+
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "big.txt"]);
+        git(&[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ]);
+        std::fs::write(&file, &new_content).unwrap();
+
+        let diff = git_file_diff(file.to_str().unwrap()).unwrap();
+        assert!(diff.tracked);
+        assert_eq!(diff.lines.len(), protoagent_protocol::GIT_DIFF_MAX_LINES);
+        assert!(diff.lines_truncated);
+        assert_eq!(diff.modified, total_lines as u32);
+        let encoded = serde_json::to_vec(&diff).unwrap();
+        assert!(
+            encoded.len() < protoagent_protocol::MAX_FRAME as usize,
+            "encoded diff too large: {} bytes",
+            encoded.len()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

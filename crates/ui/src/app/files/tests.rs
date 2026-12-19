@@ -296,6 +296,7 @@ fn git_diff_markers_conflict_diff_and_readonly_daemon_guard() {
             modified: 1,
             deleted: 0,
             unified: "@@ -2,1 +2,1 @@\n-fn b() {}\n+fn b2() {}\n".into(),
+            ..Default::default()
         }),
     }));
     let doc = app.files.editor.tabs[0].text_doc().unwrap();
