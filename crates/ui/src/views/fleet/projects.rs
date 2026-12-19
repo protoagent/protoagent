@@ -441,29 +441,27 @@ pub(super) fn projects_create<'a>(app: &'a App, form: &'a NewProjectForm) -> El<
             .padding([SP1, SP2])
             .into(),
     );
-    for (label, target) in [("Home (~)", "~"), ("Projects", "~/projects")] {
-        let item: El<'a> = iced::widget::button(
-            row![
-                components::icon(components::ICON_FOLDER, 13.0, FG_3),
-                t(label.to_string(), T_META, FG_2),
-            ]
-            .spacing(SP_S)
-            .align_y(Alignment::Center)
-            .padding([SP1, SP2])
-            .width(Length::Fill),
-        )
-        .padding(0)
-        .width(Length::Fill)
-        .style(|_, s| iced::widget::button::Style {
-            background: matches!(s, iced::widget::button::Status::Hovered)
-                .then_some(iced::Background::Color(theme::HOVER)),
-            border: components::edge(Color::TRANSPARENT, theme::R_S),
-            ..Default::default()
-        })
-        .on_press(f(FleetMsg::ProjectRemoteBrowse(target.to_string())))
-        .into();
-        side_items.push(item);
-    }
+    let home_item: El<'a> = iced::widget::button(
+        row![
+            components::icon(components::ICON_FOLDER, 13.0, FG_3),
+            t("Home (~)".to_string(), T_META, FG_2),
+        ]
+        .spacing(SP_S)
+        .align_y(Alignment::Center)
+        .padding([SP1, SP2])
+        .width(Length::Fill),
+    )
+    .padding(0)
+    .width(Length::Fill)
+    .style(|_, s| iced::widget::button::Style {
+        background: matches!(s, iced::widget::button::Status::Hovered)
+            .then_some(iced::Background::Color(theme::HOVER)),
+        border: components::edge(Color::TRANSPARENT, theme::R_S),
+        ..Default::default()
+    })
+    .on_press(f(FleetMsg::ProjectRemoteBrowse("~".to_string())))
+    .into();
+    side_items.push(home_item);
 
     let sidebar = container(column(side_items).spacing(2.0))
         .width(EXPLORER_SIDEBAR_W)

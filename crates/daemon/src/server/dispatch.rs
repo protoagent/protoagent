@@ -159,7 +159,13 @@ fn fs(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Request> {
         Request::GitFileDiff { path } => answer(git_file_diff(&path)),
         Request::GitRepoStatus { root } => answer(git_repo_status(&root)),
         Request::GitRevertFile { path } => wrap_ok(git_revert_file(&path)),
-        Request::ListDirs { path } => answer(list_dirs(&manager.reg.home, &path)),
+        Request::ListDirs { path } => {
+            let os_home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| manager.reg.home.clone());
+            answer(list_dirs(&os_home, &path))
+        }
         other => return ControlFlow::Continue(other),
     };
     ControlFlow::Break(resp)
