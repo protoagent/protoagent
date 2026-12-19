@@ -1,6 +1,6 @@
 //! Self-update check and installer for prebuilt GitHub Releases.
 //!
-//! Checks `protoagent/protoagent` latest release (cached 12h in `~/.protoagent/update-check.json`),
+//! Checks `protoagent/protoagent` latest release (cached 1h in `~/.protoagent/update-check.json`),
 //! detects how the running binary was installed (standalone, Homebrew Cask/Formula, or dev build),
 //! and downloads + SHA256-verifies + atomically replaces the binaries.
 
@@ -12,7 +12,7 @@ use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const REPO: &str = "protoagent/protoagent";
-const CACHE_TTL_SECS: u64 = 12 * 3600;
+const CACHE_TTL_SECS: u64 = 3600;
 const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
 
 /// A published GitHub release newer than the running binary.
@@ -177,8 +177,17 @@ fn http_agent(timeout: Duration) -> ureq::Agent {
         .into()
 }
 
-/// Fetches the latest GitHub release metadata directly (no cache).
+/// Fetches the latest GitHub release metadata, falling back to the `/releases/latest` redirect
+/// if the GitHub API is unavailable or rate-limited.
 pub fn fetch_latest() -> Result<ReleaseInfo> {
+    match fetch_latest_api() {
+        Ok(info) => Ok(info),
+        Err(api_err) => fetch_latest_via_redirect()
+            .with_context(|| format!("GitHub API failed ({api_err:#}); redirect fallback failed")),
+    }
+}
+
+fn fetch_latest_api() -> Result<ReleaseInfo> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let mut resp = http_agent(Duration::from_secs(10))
         .get(&url)
@@ -206,7 +215,39 @@ pub fn fetch_latest() -> Result<ReleaseInfo> {
     })
 }
 
-/// Checks if a newer release is available, using a 12-hour on-disk cache unless `force` is true.
+fn fetch_latest_via_redirect() -> Result<ReleaseInfo> {
+    use ureq::ResponseExt;
+
+    let url = format!("https://github.com/{REPO}/releases/latest");
+    let resp = http_agent(Duration::from_secs(10))
+        .head(&url)
+        .call()
+        .context("request releases/latest redirect")?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        bail!("releases/latest returned HTTP {status}");
+    }
+    let final_url = resp.get_uri().to_string();
+    parse_release_redirect_url(&final_url)
+        .with_context(|| format!("could not parse release tag from {final_url}"))
+}
+
+/// Parses a GitHub release tag URL such as `https://github.com/org/repo/releases/tag/v0.8.16`.
+pub fn parse_release_redirect_url(final_url: &str) -> Option<ReleaseInfo> {
+    let clean = final_url.split(['?', '#']).next()?.trim_end_matches('/');
+    let (_, tag) = clean.rsplit_once("/releases/tag/")?;
+    if !tag.starts_with('v') || tag.contains('/') || tag.len() < 2 {
+        return None;
+    }
+    let version = tag.strip_prefix('v').unwrap_or(tag).to_string();
+    Some(ReleaseInfo {
+        tag: tag.to_string(),
+        version,
+        url: clean.to_string(),
+    })
+}
+
+/// Checks if a newer release is available, using a 1-hour on-disk cache unless `force` is true.
 pub fn check_latest_cached(current: &str, force: bool) -> Result<Option<ReleaseInfo>> {
     let path = cache_path();
     let now = now_secs();
@@ -594,6 +635,38 @@ BBBB2222 *protoagent-v0.8.8-x86_64-unknown-linux-gnu.tar.gz\n";
             Some("protoagent-v0.8.8-aarch64-apple-darwin.zip")
         );
         assert_eq!(asset_name("v0.8.8", "windows", "x86_64", false), None);
+    }
+
+    #[test]
+    fn parse_release_redirect_url_extracts_tag() {
+        assert_eq!(
+            parse_release_redirect_url(
+                "https://github.com/protoagent/protoagent/releases/tag/v0.8.16"
+            ),
+            Some(ReleaseInfo {
+                tag: "v0.8.16".into(),
+                version: "0.8.16".into(),
+                url: "https://github.com/protoagent/protoagent/releases/tag/v0.8.16".into(),
+            })
+        );
+        assert_eq!(
+            parse_release_redirect_url(
+                "https://github.com/protoagent/protoagent/releases/tag/v0.9.0/?foo=bar"
+            ),
+            Some(ReleaseInfo {
+                tag: "v0.9.0".into(),
+                version: "0.9.0".into(),
+                url: "https://github.com/protoagent/protoagent/releases/tag/v0.9.0".into(),
+            })
+        );
+        assert_eq!(
+            parse_release_redirect_url("https://github.com/protoagent/protoagent/releases/latest"),
+            None
+        );
+        assert_eq!(
+            parse_release_redirect_url("https://github.com/protoagent/protoagent/releases/tag/"),
+            None
+        );
     }
 
     #[cfg(target_os = "linux")]

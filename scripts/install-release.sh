@@ -126,6 +126,7 @@ if [ "$OS" = "Linux" ]; then
             gtk-update-icon-cache -f -t "$SHARE/icons/hicolor" || true
         fi
         echo "installed protoagent (${TAG}) to $BIN (make sure it is on PATH)"
+        echo "launch UI: protoagent-ui (or open 'protoagent' from your application menu)"
     fi
 else
     # macOS: extract protoagent.app and symlink CLI onto PATH
@@ -138,4 +139,5 @@ else
     LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
     [ -x "$LSREG" ] && "$LSREG" -f "$APP" || true
     echo "installed ${APP} (${TAG}); CLI linked to ${BIN}/protoagent"
+    echo "launch UI: open \"${APP}\" (or open 'protoagent' from Applications/Spotlight)"
 fi

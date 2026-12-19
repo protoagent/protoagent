@@ -59,7 +59,7 @@ pub enum WindowMsg {
     CloseRequested(iced::window::Id),
     /// a window got the OS focus
     Focused(iced::window::Id),
-    /// check GitHub Releases for a newer version (`force` bypasses the 12h cache)
+    /// check GitHub Releases for a newer version (`force` bypasses the 1h cache)
     CheckUpdate(bool),
     UpdateChecked(
         Result<Option<protoagent_core::update::ReleaseInfo>, String>,
@@ -356,7 +356,9 @@ impl App {
                     return Task::none();
                 }
                 self.update.busy = true;
-                self.update.note = Some("Checking for updates…".into());
+                if force {
+                    self.update.note = Some("Checking for updates…".into());
+                }
                 perform(
                     move || {
                         protoagent_core::update::check_latest_cached(
@@ -373,17 +375,27 @@ impl App {
                 match res {
                     Ok(Some(rel)) => {
                         self.update.note = None;
+                        let is_new =
+                            self.update.available.as_ref().map(|r| &r.tag) != Some(&rel.tag);
+                        if is_new {
+                            self.push_event(&format!("update available: {}", rel.tag), None);
+                        }
                         self.update.available = Some(rel);
                     }
                     Ok(None) => {
                         self.update.available = None;
                         if manual {
                             self.update.note = Some("Up to date".into());
+                            self.push_event(
+                                &format!("up to date ({})", protoagent_protocol::VERSION),
+                                None,
+                            );
                         }
                     }
                     Err(e) => {
                         if manual {
                             self.update.note = Some(format!("Update check failed: {e}"));
+                            self.push_event(&format!("update check failed: {e}"), None);
                         }
                     }
                 }
@@ -668,5 +680,42 @@ mod fetch_tests {
         super::prune(&root, SystemTime::now() + 2 * day, day);
         assert!(!root.join("n").exists(), "an old copy and its folders go");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn background_and_manual_update_checks_manage_note_and_events() {
+        use crate::{App, Msg, WindowMsg};
+
+        let mut app = App::default();
+        let _ = app.update(Msg::Window(WindowMsg::CheckUpdate(false)));
+        assert!(app.update.busy);
+        assert!(app.update.note.is_none());
+
+        let rel = protoagent_core::update::ReleaseInfo {
+            tag: "v9.9.9".into(),
+            version: "9.9.9".into(),
+            url: "https://github.com/protoagent/protoagent/releases/tag/v9.9.9".into(),
+        };
+        let _ = app.update(Msg::Window(WindowMsg::UpdateChecked(
+            Ok(Some(rel.clone())),
+            false,
+        )));
+        assert!(!app.update.busy);
+        assert_eq!(app.update.available.as_ref(), Some(&rel));
+        assert_eq!(app.events.len(), 1);
+        assert_eq!(app.events[0].text, "update available: v9.9.9");
+
+        // Repeat background check for the same release does not duplicate the event.
+        let _ = app.update(Msg::Window(WindowMsg::UpdateChecked(Ok(Some(rel)), false)));
+        assert_eq!(app.events.len(), 1);
+
+        // Manual check sets note and emits status feedback.
+        let _ = app.update(Msg::Window(WindowMsg::CheckUpdate(true)));
+        assert_eq!(app.update.note.as_deref(), Some("Checking for updates…"));
+        let _ = app.update(Msg::Window(WindowMsg::UpdateChecked(Ok(None), true)));
+        assert!(app.update.available.is_none());
+        assert_eq!(app.update.note.as_deref(), Some("Up to date"));
+        assert_eq!(app.events.len(), 2);
+        assert!(app.events[1].text.starts_with("up to date ("));
     }
 }

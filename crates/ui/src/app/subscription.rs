@@ -147,6 +147,12 @@ impl App {
                 None
             }));
         }
+        if !cfg!(test) && std::env::var("PROTOAGENT_UI_SHOT").is_err() {
+            subs.push(
+                iced::time::every(std::time::Duration::from_secs(3600))
+                    .map(|_| Msg::Window(WindowMsg::CheckUpdate(false))),
+            );
+        }
         for id in self.nodes.keys() {
             subs.push(Subscription::run_with(id.clone(), |n| {
                 daemon_watch(n.clone())

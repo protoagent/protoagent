@@ -341,6 +341,18 @@ impl App {
                 msg: Msg::Daemon(DaemonMsg::Restart),
             });
         }
+        if let Some(rel) = &self.update.available {
+            items.push(Item {
+                section: "Actions",
+                label: format!("Update protoagent to {}", rel.tag),
+                msg: Msg::Window(WindowMsg::ApplyUpdate),
+            });
+        }
+        items.push(Item {
+            section: "Actions",
+            label: "Check for updates".into(),
+            msg: Msg::Window(WindowMsg::CheckUpdate(true)),
+        });
     }
 
     fn palette_sessions(&self, items: &mut Vec<palette::Item>) {
@@ -498,5 +510,20 @@ mod tests {
             assert_eq!(key(&app.palette), key(&want), "{msgs:?}");
             assert_eq!(app.ui_state(), before, "{msgs:?}");
         }
+    }
+
+    #[test]
+    fn update_actions_appear_in_palette() {
+        let has = |app: &App, label: &str| app.palette_items().iter().any(|i| i.label == label);
+        let mut app = App::default();
+        assert!(has(&app, "Check for updates"));
+        assert!(!has(&app, "Update protoagent to v0.9.0"));
+
+        app.update.available = Some(protoagent_core::update::ReleaseInfo {
+            tag: "v0.9.0".into(),
+            version: "0.9.0".into(),
+            url: "https://github.com/protoagent/protoagent/releases/tag/v0.9.0".into(),
+        });
+        assert!(has(&app, "Update protoagent to v0.9.0"));
     }
 }
