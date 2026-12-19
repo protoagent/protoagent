@@ -62,6 +62,51 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
         },
     )
 }
+
+/// Push-based stream emitting `EditorMsg::LspWake` immediately whenever a local LSP server
+/// queues events, avoiding the 2 s `DaemonMsg::Tick` polling delay and coalescing bursts.
+fn lsp_watch(handle: &crate::app::files::LspSubHandle) -> impl iced::futures::Stream<Item = Msg> {
+    let events = std::sync::Arc::clone(&handle.events);
+    let wake = std::sync::Arc::clone(&handle.wake);
+    let wake_pending = std::sync::Arc::clone(&handle.wake_pending);
+    iced::stream::channel(
+        4,
+        |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
+            use iced::futures::SinkExt;
+            loop {
+                let notified = wake.notified();
+                // Register waiter before inspecting queue to guarantee zero lost wakeups.
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let has_pending = {
+                    let q = events.lock().unwrap();
+                    if !q.is_empty() {
+                        wake_pending.store(true, std::sync::atomic::Ordering::Release);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !has_pending {
+                    notified.await;
+                }
+                if out
+                    .send(Msg::Files(FilesMsg::Editor(crate::app::EditorMsg::LspWake)))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                // If the UI thread has not drained the queue yet, wait for the next transition
+                // instead of spinning on the already non-empty queue.
+                if wake_pending.load(std::sync::atomic::Ordering::Acquire) {
+                    wake.notified().await;
+                }
+            }
+        },
+    )
+}
+
 impl App {
     pub(crate) fn subscription(&self) -> Subscription<Msg> {
         let mut subs = vec![
@@ -157,6 +202,12 @@ impl App {
             subs.push(Subscription::run_with(id.clone(), |n| {
                 daemon_watch(n.clone())
             }));
+        }
+        if self.files.editor.lsp.has_active_servers() {
+            subs.push(Subscription::run_with(
+                self.files.editor.lsp.subscription_handle(),
+                lsp_watch,
+            ));
         }
         for t in self.ws.terms.values() {
             subs.push(termworker::subscription(t));

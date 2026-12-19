@@ -80,10 +80,7 @@ impl App {
                 Task::none()
             }
             EditorMsg::ConfirmCloseWorkspace => {
-                self.files.editor.confirm_close_all = false;
-                self.files.editor.tabs.clear();
-                self.files.editor.active = None;
-                self.files.editor.confirm_close = None;
+                self.files.editor.close_all_tabs();
                 self.files.menu = None;
                 self.files.drag = FileDrag::Idle;
                 self.ws.close_session(&SessionKey::files());

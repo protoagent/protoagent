@@ -86,6 +86,12 @@ impl WindowMsg {
 }
 
 impl App {
+    /// Shuts down active local LSP server processes and SSH tunnels right before exiting.
+    pub(crate) fn shutdown_before_exit(&mut self) {
+        self.files.editor.shutdown_lsp();
+        crate::daemon::drop_tunnels();
+    }
+
     pub(crate) fn handle_window(&mut self, msg: WindowMsg) -> Task<Msg> {
         match msg {
             WindowMsg::CopyText(s, label) => {
@@ -316,7 +322,7 @@ impl App {
                         .spawn()
                 }) {
                     Ok(_) => {
-                        crate::daemon::drop_tunnels();
+                        self.shutdown_before_exit();
                         iced::exit()
                     }
                     Err(e) => {
@@ -333,7 +339,7 @@ impl App {
                     save_ppm(&path, &s);
                 }
                 self.save_ui();
-                crate::daemon::drop_tunnels();
+                self.shutdown_before_exit();
                 iced::exit()
             }
             WindowMsg::MainOpened(id) => {
@@ -348,7 +354,7 @@ impl App {
             }
             WindowMsg::Close => {
                 self.save_ui();
-                crate::daemon::drop_tunnels();
+                self.shutdown_before_exit();
                 iced::exit()
             }
             WindowMsg::CheckUpdate(force) => {

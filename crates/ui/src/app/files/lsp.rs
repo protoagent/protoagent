@@ -6,9 +6,39 @@ use iced_code_editor::{
     lsp_language_for_path, LspClient, LspDocument, LspEvent, LspFormattingOptions, LspPosition,
     LspProcessClient, LspTextChange, LSP_EVENT_QUEUE_CAPACITY,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
+
+/// Maximum queued `LspEvent` items buffered for the UI thread across all servers.
+const MAX_QUEUED_EVENTS: usize = LSP_EVENT_QUEUE_CAPACITY * 4;
+
+static NEXT_HUB_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Stable subscription identity for async push-based `LspEvent` delivery.
+#[derive(Clone)]
+pub struct LspSubHandle {
+    id: u64,
+    pub(crate) events: Arc<Mutex<VecDeque<LspEvent>>>,
+    pub(crate) wake: Arc<tokio::sync::Notify>,
+    pub(crate) wake_pending: Arc<AtomicBool>,
+}
+
+impl PartialEq for LspSubHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for LspSubHandle {}
+
+impl Hash for LspSubHandle {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
 
 /// Thin `LspClient` wrapper allowing multiple open `CodeEditor` tabs to share one LSP server.
 pub struct SharedLspClient(Arc<Mutex<LspProcessClient>>);
@@ -53,18 +83,48 @@ impl LspClient for SharedLspClient {
     }
 }
 
-struct RunningServer {
-    client: Arc<Mutex<LspProcessClient>>,
-    rx: mpsc::Receiver<LspEvent>,
+#[cfg(test)]
+struct DummyServerGuard(Arc<AtomicBool>);
+
+#[cfg(test)]
+impl Drop for DummyServerGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+enum ServerHandle {
+    Process(Arc<Mutex<LspProcessClient>>),
+    #[cfg(test)]
+    Dummy(#[allow(dead_code)] DummyServerGuard),
 }
 
 /// Manages local LSP processes on demand, keyed by `(workspace_root, server_key)`.
-#[derive(Default)]
 pub struct LspHub {
-    servers: HashMap<(String, String), RunningServer>,
+    hub_id: u64,
+    servers: HashMap<(String, String), ServerHandle>,
     unavailable: HashSet<(String, String)>,
     /// Active progress labels keyed by `(server_key, token)`.
     progress: HashMap<(String, String), String>,
+    /// Bounded queue fed by per-server forwarder threads for push-based UI wakeup.
+    events: Arc<Mutex<VecDeque<LspEvent>>>,
+    wake: Arc<tokio::sync::Notify>,
+    /// Coalesces bursts into a single pending `LspWake` until `drain_events` runs.
+    wake_pending: Arc<AtomicBool>,
+}
+
+impl Default for LspHub {
+    fn default() -> Self {
+        Self {
+            hub_id: NEXT_HUB_ID.fetch_add(1, Ordering::Relaxed),
+            servers: HashMap::new(),
+            unavailable: HashSet::new(),
+            progress: HashMap::new(),
+            events: Arc::new(Mutex::new(VecDeque::new())),
+            wake: Arc::new(tokio::sync::Notify::new()),
+            wake_pending: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 
 impl std::fmt::Debug for LspHub {
@@ -76,7 +136,55 @@ impl std::fmt::Debug for LspHub {
     }
 }
 
+/// Spawns a lightweight forwarder thread that moves `LspEvent` items from a server's
+/// `mpsc::Receiver` into the hub's bounded queue and wakes the UI subscription immediately.
+/// Exits automatically when the server process stops and drops its `SyncSender`.
+fn spawn_forwarder(
+    server_key: &str,
+    rx: mpsc::Receiver<LspEvent>,
+    events: Arc<Mutex<VecDeque<LspEvent>>>,
+    wake: Arc<tokio::sync::Notify>,
+    wake_pending: Arc<AtomicBool>,
+) {
+    let name = format!("lsp-fwd-{server_key}");
+    let _ = std::thread::Builder::new().name(name).spawn(move || {
+        while let Ok(ev) = rx.recv() {
+            let should_wake = {
+                let mut q = events.lock().unwrap();
+                if q.len() >= MAX_QUEUED_EVENTS {
+                    q.pop_front();
+                }
+                q.push_back(ev);
+                !wake_pending.swap(true, Ordering::AcqRel)
+            };
+            if should_wake {
+                wake.notify_one();
+            }
+        }
+    });
+}
+
 impl LspHub {
+    /// Returns whether at least one language server is currently running.
+    pub fn has_active_servers(&self) -> bool {
+        !self.servers.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn active_server_count(&self) -> usize {
+        self.servers.len()
+    }
+
+    /// Returns a cloneable handle used by the app's async `lsp_watch` subscription.
+    pub fn subscription_handle(&self) -> LspSubHandle {
+        LspSubHandle {
+            id: self.hub_id,
+            events: Arc::clone(&self.events),
+            wake: Arc::clone(&self.wake),
+            wake_pending: Arc::clone(&self.wake_pending),
+        }
+    }
+
     /// Returns a shared client, document metadata, and server key for local `path` under `root`.
     /// Returns `None` if the extension has no configured language server or the binary is absent.
     pub fn ensure_for_file(
@@ -94,12 +202,16 @@ impl LspHub {
             let root_uri = path_to_file_uri(root);
             match LspProcessClient::new_with_server(&root_uri, tx, lang.server_key) {
                 Ok(client) => {
+                    spawn_forwarder(
+                        lang.server_key,
+                        rx,
+                        Arc::clone(&self.events),
+                        Arc::clone(&self.wake),
+                        Arc::clone(&self.wake_pending),
+                    );
                     self.servers.insert(
                         key.clone(),
-                        RunningServer {
-                            client: Arc::new(Mutex::new(client)),
-                            rx,
-                        },
+                        ServerHandle::Process(Arc::new(Mutex::new(client))),
                     );
                 }
                 Err(_) => {
@@ -108,21 +220,55 @@ impl LspHub {
                 }
             }
         }
-        let srv = self.servers.get(&key)?;
-        let client: Box<dyn LspClient> = Box::new(SharedLspClient(Arc::clone(&srv.client)));
+        let client_arc = match self.servers.get(&key)? {
+            ServerHandle::Process(client) => Arc::clone(client),
+            #[cfg(test)]
+            ServerHandle::Dummy(_) => return None,
+        };
+        let client: Box<dyn LspClient> = Box::new(SharedLspClient(client_arc));
         let doc = LspDocument::new(path_to_file_uri(path), lang.language_id);
         Some((client, doc, lang.server_key))
     }
 
+    /// Inserts a dummy server entry wired to the real forwarder thread and wakeup primitive.
+    #[cfg(test)]
+    pub(crate) fn insert_dummy_server(
+        &mut self,
+        root: &str,
+        server_key: &str,
+    ) -> (Arc<AtomicBool>, mpsc::SyncSender<LspEvent>) {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel::<LspEvent>(LSP_EVENT_QUEUE_CAPACITY);
+        spawn_forwarder(
+            server_key,
+            rx,
+            Arc::clone(&self.events),
+            Arc::clone(&self.wake),
+            Arc::clone(&self.wake_pending),
+        );
+        self.servers.insert(
+            (root.to_string(), server_key.to_string()),
+            ServerHandle::Dummy(DummyServerGuard(Arc::clone(&dropped))),
+        );
+        (dropped, tx)
+    }
+
     /// Drains all currently queued `LspEvent` messages across running servers without blocking.
     pub fn drain_events(&mut self) -> Vec<LspEvent> {
-        let mut out = Vec::new();
-        for srv in self.servers.values() {
-            while let Ok(ev) = srv.rx.try_recv() {
-                out.push(ev);
-            }
-        }
+        let mut q = self.events.lock().unwrap();
+        let out = q.drain(..).collect();
+        // Reset under the queue lock so events pushed right after this always notify.
+        self.wake_pending.store(false, Ordering::Release);
         out
+    }
+
+    /// Drops any running server not present in `active` and clears its progress tokens.
+    pub fn retain_active(&mut self, active: &HashSet<(&str, &str)>) {
+        self.servers
+            .retain(|(root, srv), _| active.contains(&(root.as_str(), srv.as_str())));
+        let live_keys: HashSet<&str> = self.servers.keys().map(|(_, srv)| srv.as_str()).collect();
+        self.progress
+            .retain(|(sk, _), _| live_keys.contains(sk.as_str()));
     }
 
     /// Records or clears an active LSP progress token for `server_key`.
@@ -160,11 +306,14 @@ impl LspHub {
             .map(|(_, v)| v.as_str())
     }
 
-    /// Stops and clears all active servers and cached availability failures.
+    /// Stops and clears all active servers, queued events, progress tokens, and failure cache.
     pub fn shutdown_all(&mut self) {
         self.servers.clear();
         self.unavailable.clear();
         self.progress.clear();
+        let mut q = self.events.lock().unwrap();
+        q.clear();
+        self.wake_pending.store(false, Ordering::Release);
     }
 }
 
@@ -218,5 +367,39 @@ mod tests {
         assert!(uri.starts_with("file:///home/mike/my%20project/"));
         assert_eq!(file_uri_to_path(&uri).as_deref(), Some(p));
         assert_eq!(file_uri_to_path("https://example.com"), None);
+    }
+
+    #[test]
+    fn retain_active_prunes_stale_progress_tokens() {
+        let mut hub = LspHub::default();
+        let (dropped_a, _tx_a) = hub.insert_dummy_server("/ws-a", "rust-analyzer");
+        let (dropped_b, _tx_b) = hub.insert_dummy_server("/ws-b", "typescript");
+        hub.update_progress(
+            "rust-analyzer".into(),
+            "t1".into(),
+            "indexing".into(),
+            None,
+            Some(50),
+            false,
+        );
+        hub.update_progress(
+            "typescript".into(),
+            "t2".into(),
+            "loading".into(),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(hub.progress_for("rust-analyzer"), Some("50%"));
+        assert_eq!(hub.progress_for("typescript"), Some("loading"));
+
+        let mut active = HashSet::new();
+        active.insert(("/ws-b", "typescript"));
+        hub.retain_active(&active);
+
+        assert!(dropped_a.load(Ordering::Acquire));
+        assert!(!dropped_b.load(Ordering::Acquire));
+        assert_eq!(hub.progress_for("rust-analyzer"), None);
+        assert_eq!(hub.progress_for("typescript"), Some("loading"));
     }
 }

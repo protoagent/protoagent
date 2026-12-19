@@ -112,6 +112,8 @@ pub struct TextDoc {
     pub diff_view: Option<DiffOverlay>,
     /// Attached local LSP server name (e.g. `"rust-analyzer"`), if active.
     pub lsp_server: Option<&'static str>,
+    /// Workspace root associated with `lsp_server` for reference-tracked server shutdown.
+    pub lsp_root: Option<String>,
     /// Hover tooltip & completion menu state for the attached local LSP server.
     pub lsp_overlay: LspOverlayState,
 }
@@ -228,6 +230,7 @@ impl TextDoc {
             git_diff: None,
             diff_view: None,
             lsp_server: None,
+            lsp_root: None,
             lsp_overlay: LspOverlayState::new(),
         }
     }
@@ -303,6 +306,17 @@ impl TextDoc {
     pub fn set_lsp_diagnostics(&mut self, diags: Vec<Diagnostic>) {
         self.lsp_diagnostics = diags;
         self.recompute_diagnostics();
+    }
+
+    /// Detaches any attached LSP client and clears transient hover/completion overlays.
+    pub fn detach_lsp(&mut self) {
+        if self.lsp_server.is_some() || self.lsp_root.is_some() {
+            self.editor.detach_lsp();
+            self.lsp_server = None;
+            self.lsp_root = None;
+            self.lsp_overlay.clear_hover();
+            self.lsp_overlay.clear_completions();
+        }
     }
 
     /// Advances the Markdown parse generation and mirrors it to the shared atomic so any earlier
@@ -641,6 +655,7 @@ impl EditorTabs {
                     if syn != doc.syntax {
                         doc.syntax = syn;
                         doc.editor.set_syntax(syn);
+                        doc.detach_lsp();
                     }
                     doc.is_markdown = is_markdown_ext(&ext);
                     doc.deleted_on_disk = false;
@@ -649,6 +664,7 @@ impl EditorTabs {
                 }
             }
         }
+        self.prune_unused_lsp_servers();
     }
 
     /// Marks any open tab whose file (or parent directory) was deleted from disk.
@@ -739,21 +755,68 @@ impl EditorTabs {
         self.tab_menu = None;
     }
 
+    /// Drops any running LSP server no longer referenced by an open editor tab.
+    pub fn prune_unused_lsp_servers(&mut self) {
+        let active: HashSet<(&str, &str)> = self
+            .tabs
+            .iter()
+            .filter_map(OpenFileTab::text_doc)
+            .filter_map(|doc| Some((doc.lsp_root.as_deref()?, doc.lsp_server?)))
+            .collect();
+        self.lsp.retain_active(&active);
+    }
+
+    /// Detaches LSP clients from all open tabs and shuts down every running server.
+    pub fn shutdown_lsp(&mut self) {
+        for tab in &mut self.tabs {
+            if let TabBody::Text(doc) = &mut tab.body {
+                doc.detach_lsp();
+            }
+        }
+        self.lsp.shutdown_all();
+    }
+
+    /// Closes every open editor tab, detaching LSP clients and shutting down all servers.
+    pub fn close_all_tabs(&mut self) {
+        self.shutdown_lsp();
+        self.tabs.clear();
+        self.active = None;
+        self.tab_menu = None;
+        self.confirm_close = None;
+        self.confirm_close_all = false;
+        self.sidebar_open = true;
+    }
+
     /// Closes all unmodified tabs except `keep` (dirty tabs stay open to avoid data loss).
     pub fn close_other_tabs(&mut self, keep: usize) {
         if keep >= self.tabs.len() {
             return;
         }
         let keep_key = self.tabs[keep].key.clone();
+        for tab in &mut self.tabs {
+            if tab.key != keep_key && !tab.is_dirty() {
+                if let TabBody::Text(doc) = &mut tab.body {
+                    doc.detach_lsp();
+                }
+            }
+        }
         self.tabs.retain(|t| t.key == keep_key || t.is_dirty());
         self.active = self.tabs.iter().position(|t| t.key == keep_key).or(Some(0));
         self.tab_menu = None;
         self.confirm_close = None;
+        self.prune_unused_lsp_servers();
     }
 
     /// Closes every unmodified tab.
     pub fn close_saved_tabs(&mut self) {
         let active_key = self.active_tab().map(|t| t.key.clone());
+        for tab in &mut self.tabs {
+            if !tab.is_dirty() {
+                if let TabBody::Text(doc) = &mut tab.body {
+                    doc.detach_lsp();
+                }
+            }
+        }
         self.tabs.retain(OpenFileTab::is_dirty);
         self.tab_menu = None;
         self.confirm_close = None;
@@ -766,6 +829,7 @@ impl EditorTabs {
                 .and_then(|k| self.tabs.iter().position(|t| t.key == k))
                 .or(Some(0));
         }
+        self.prune_unused_lsp_servers();
     }
 
     /// Removes tab `idx` and keeps `active` valid.
@@ -775,6 +839,7 @@ impl EditorTabs {
         }
         if let TabBody::Text(doc) = &mut self.tabs[idx].body {
             doc.editor.lose_focus();
+            doc.detach_lsp();
         }
         self.tabs.remove(idx);
         self.tab_menu = None;
@@ -792,6 +857,7 @@ impl EditorTabs {
             };
             self.active = Some(next);
         }
+        self.prune_unused_lsp_servers();
     }
 
     /// Evicts the oldest unmodified non-active tab when at capacity.
@@ -899,6 +965,8 @@ pub enum EditorMsg {
     LspRequestCompletion,
     /// Requests LSP Go to Definition at the cursor (`F12`).
     LspGotoDefinition,
+    /// Wake notification emitted immediately when a local LSP server pushes an event.
+    LspWake,
     Save {
         force: bool,
     },
@@ -1011,6 +1079,7 @@ impl App {
             | EditorMsg::LspOverlay(..)
             | EditorMsg::LspRequestCompletion
             | EditorMsg::LspGotoDefinition
+            | EditorMsg::LspWake
             | EditorMsg::Event(..)
             | EditorMsg::MdPreviewParsed { .. } => self.handle_editor_edit(msg),
             EditorMsg::Save { .. }
