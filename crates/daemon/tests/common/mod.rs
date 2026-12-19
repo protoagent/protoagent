@@ -18,15 +18,12 @@ pub fn temp_home(prefix: &str) -> PathBuf {
     home
 }
 
-/// Serves `manager` on `sock`, one thread per connection, as the daemon does.
+/// Serves `manager` on `sock` via the daemon's non-blocking `mio` event loop.
 pub fn listen(manager: &Arc<Manager>, sock: &Path) {
     let listener = UnixListener::bind(sock).unwrap();
     let manager = Arc::clone(manager);
     std::thread::spawn(move || {
-        for s in listener.incoming().flatten() {
-            let m = Arc::clone(&manager);
-            std::thread::spawn(move || protoagent_daemon::server::serve(m, s));
-        }
+        let _ = protoagent_daemon::server::serve_listener(manager, listener);
     });
 }
 

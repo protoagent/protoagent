@@ -43,6 +43,25 @@ pub fn session_members(sid: i32) -> Vec<i32> {
         .collect()
 }
 
+/// Batched single-pass variant of [`session_members`] for stopping many sessions at once:
+/// scans the process table once and groups live member pids by their session id.
+pub fn session_members_map(sids: &[i32]) -> std::collections::HashMap<i32, Vec<i32>> {
+    use std::collections::{HashMap, HashSet};
+    let wanted: HashSet<i32> = sids.iter().copied().filter(|&sid| sid > 0).collect();
+    if wanted.is_empty() {
+        return HashMap::new();
+    }
+    let mut out: HashMap<i32, Vec<i32>> = HashMap::new();
+    for pid in pids() {
+        if let Some(sid) = live_sid(pid) {
+            if wanted.contains(&sid) {
+                out.entry(sid).or_default().push(pid);
+            }
+        }
+    }
+    out
+}
+
 /// `waitid(P_ALL, WEXITED | WNOWAIT)`: blocks until a child exits and returns its pid
 /// without reaping it, so the caller can leave children it does not own to their waiter.
 pub fn peek_exited() -> std::io::Result<Option<i32>> {
@@ -169,6 +188,39 @@ pub fn local_hms(unix_secs: i64) -> (i32, i32, i32) {
 pub fn send_sigterm(pid: i32) -> bool {
     // SAFETY: kill takes plain integers; ESRCH/EPERM simply return -1.
     unsafe { libc::kill(pid, libc::SIGTERM) == 0 }
+}
+
+/// Raises the soft `RLIMIT_NOFILE` limit up to `target.min(rlim_max)` without ever lowering it.
+/// Returns the resulting soft limit (or `0` if `getrlimit` failed).
+pub fn raise_nofile_limit(target: u64) -> u64 {
+    // SAFETY: rlimit is plain integers, all-zero is a valid value.
+    let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: `rl` is a valid, writable rlimit that outlives the call.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
+        return 0;
+    }
+    let cur = rl.rlim_cur as u64;
+    let desired = if rl.rlim_max == libc::RLIM_INFINITY {
+        target
+    } else {
+        target.min(rl.rlim_max as u64)
+    };
+    if desired <= cur {
+        return cur;
+    }
+    rl.rlim_cur = desired as libc::rlim_t;
+    // SAFETY: `rl` is a valid rlimit with `rlim_cur <= rlim_max`.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rl) } == 0 {
+        desired
+    } else {
+        cur
+    }
+}
+
+/// Returns true when an I/O error indicates process or system file-descriptor exhaustion
+/// (`EMFILE` or `ENFILE`).
+pub fn is_fd_limit_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
 }
 
 /// Run a helper without waiting for it; reap it off-thread so it does not linger as a zombie.
@@ -305,6 +357,18 @@ mod tests {
     }
 
     #[test]
+    fn session_members_map_matches_session_members() {
+        let me = std::process::id() as i32;
+        // SAFETY: getsid(0) reads this process's session id; no pointers involved.
+        let sid = unsafe { libc::getsid(0) };
+        let map = super::session_members_map(&[sid, -1, 0]);
+        let members = map.get(&sid).expect("own sid present");
+        assert!(members.contains(&me), "{members:?}");
+        assert!(!map.contains_key(&0) && !map.contains_key(&-1));
+        assert!(super::session_members_map(&[]).is_empty());
+    }
+
+    #[test]
     fn sees_itself() {
         let me = std::process::id() as i32;
         let p = super::proc_info(me).expect("own process is readable");
@@ -384,5 +448,25 @@ mod tests {
         assert!(super::hostname().is_some_and(|h| !h.is_empty()));
         let (h, m, s) = super::local_hms(0);
         assert!((0..=23).contains(&h) && (0..=59).contains(&m) && (0..=60).contains(&s));
+    }
+
+    #[test]
+    fn raise_nofile_limit_is_monotonic_and_detects_fd_errors() {
+        let initial = super::raise_nofile_limit(0);
+        assert!(initial > 0, "expected positive RLIMIT_NOFILE soft limit");
+        let after_lower = super::raise_nofile_limit(1);
+        assert_eq!(after_lower, initial, "must never lower RLIMIT_NOFILE");
+        let after_same = super::raise_nofile_limit(initial);
+        assert_eq!(after_same, initial);
+
+        assert!(super::is_fd_limit_error(
+            &std::io::Error::from_raw_os_error(libc::EMFILE)
+        ));
+        assert!(super::is_fd_limit_error(
+            &std::io::Error::from_raw_os_error(libc::ENFILE)
+        ));
+        assert!(!super::is_fd_limit_error(
+            &std::io::Error::from_raw_os_error(libc::EACCES)
+        ));
     }
 }

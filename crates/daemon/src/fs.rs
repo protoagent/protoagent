@@ -409,9 +409,21 @@ pub(crate) fn find_files(
     root: &str,
     limit: u32,
 ) -> anyhow::Result<protoagent_protocol::FindFilesResult> {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    find_files_cancellable(root, limit, &cancel)
+}
+
+/// Cancellable variant of [`find_files`] that aborts promptly when `cancel` is set.
+pub(crate) fn find_files_cancellable(
+    root: &str,
+    limit: u32,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> anyhow::Result<protoagent_protocol::FindFilesResult> {
     use std::collections::VecDeque;
     use std::path::Path;
+    use std::sync::atomic::Ordering;
 
+    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "request cancelled");
     let root_path = Path::new(root);
     anyhow::ensure!(root_path.is_absolute(), "not an absolute path: {root}");
     anyhow::ensure!(root_path.is_dir(), "not a directory: {root}");
@@ -438,7 +450,10 @@ pub(crate) fn find_files(
             let mut files = Vec::new();
             let mut bytes = 0usize;
             let mut truncated = false;
-            for chunk in out.stdout.split(|&b| b == 0) {
+            for (idx, chunk) in out.stdout.split(|&b| b == 0).enumerate() {
+                if idx.is_multiple_of(64) && cancel.load(Ordering::Relaxed) {
+                    anyhow::bail!("request cancelled");
+                }
                 if chunk.is_empty() {
                     continue;
                 }
@@ -472,12 +487,18 @@ pub(crate) fn find_files(
     let mut queue = VecDeque::new();
     queue.push_back(root_path.to_path_buf());
     while let Some(dir) = queue.pop_front() {
+        if cancel.load(Ordering::Relaxed) {
+            anyhow::bail!("request cancelled");
+        }
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
         };
         let mut children: Vec<_> = rd.filter_map(Result::ok).collect();
         children.sort_by_key(|e| e.file_name());
         for entry in children {
+            if cancel.load(Ordering::Relaxed) {
+                anyhow::bail!("request cancelled");
+            }
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
@@ -671,34 +692,40 @@ struct SearchOpts<'a> {
 }
 
 /// Scans one file line by line, pushing matches into `out` up to `opts.cap`.
+/// Returns `false` if aborted early via `cancel`.
 fn search_one_file(
     path: &std::path::Path,
     opts: &SearchOpts<'_>,
     out: &mut Vec<protoagent_protocol::FileSearchMatch>,
     truncated: &mut bool,
-) {
+    cancel: &std::sync::atomic::AtomicBool,
+) -> bool {
     use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+    use std::sync::atomic::Ordering;
 
+    if cancel.load(Ordering::Relaxed) {
+        return false;
+    }
     let Ok(meta) = std::fs::metadata(path) else {
-        return;
+        return true;
     };
     if !meta.is_file() {
-        return;
+        return true;
     }
     if opts.max_file_bytes.is_some_and(|max_b| meta.len() > max_b) {
-        return;
+        return true;
     }
     let Ok(mut f) = std::fs::File::open(path) else {
-        return;
+        return true;
     };
     // Skip binary files by checking the first 4 KiB for NUL bytes.
     let mut probe = [0u8; 4096];
     let n = f.read(&mut probe).unwrap_or(0);
     if probe[..n].contains(&0) {
-        return;
+        return true;
     }
     if f.seek(SeekFrom::Start(0)).is_err() {
-        return;
+        return true;
     }
 
     let path_str = path.to_string_lossy().into_owned();
@@ -707,6 +734,9 @@ fn search_one_file(
     let mut line_no: u32 = 0;
     let mut offset: u64 = 0;
     loop {
+        if line_no.is_multiple_of(256) && cancel.load(Ordering::Relaxed) {
+            return false;
+        }
         buf.clear();
         let Ok(read) = reader.read_until(b'\n', &mut buf) else {
             break;
@@ -731,10 +761,12 @@ fn search_one_file(
         }
         offset = offset.saturating_add(read as u64);
     }
+    true
 }
 
 /// `SearchFiles`: searches UTF-8 text files under absolute directory `root` (or streams a single
 /// file when `root` points to a regular file, including files larger than 2 MiB).
+#[allow(dead_code)]
 pub(crate) fn search_files(
     root: &str,
     query: &str,
@@ -742,6 +774,28 @@ pub(crate) fn search_files(
     use_regex: bool,
     include_glob: &str,
     limit: u32,
+) -> anyhow::Result<protoagent_protocol::SearchFilesResult> {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    search_files_cancellable(
+        root,
+        query,
+        case_sensitive,
+        use_regex,
+        include_glob,
+        limit,
+        &cancel,
+    )
+}
+
+/// Cancellable variant of [`search_files`] that aborts promptly when `cancel` is set.
+pub(crate) fn search_files_cancellable(
+    root: &str,
+    query: &str,
+    case_sensitive: bool,
+    use_regex: bool,
+    include_glob: &str,
+    limit: u32,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> anyhow::Result<protoagent_protocol::SearchFilesResult> {
     search_files_listing(
         root,
@@ -751,6 +805,7 @@ pub(crate) fn search_files(
         include_glob,
         limit,
         SEARCH_LIST_LIMIT,
+        cancel,
     )
 }
 
@@ -758,6 +813,7 @@ pub(crate) fn search_files(
 const SEARCH_LIST_LIMIT: u32 = 10_000;
 
 /// `search_files` over at most `list_limit` files of a directory.
+#[allow(clippy::too_many_arguments)]
 fn search_files_listing(
     root: &str,
     query: &str,
@@ -766,9 +822,12 @@ fn search_files_listing(
     include_glob: &str,
     limit: u32,
     list_limit: u32,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> anyhow::Result<protoagent_protocol::SearchFilesResult> {
     use std::path::Path;
+    use std::sync::atomic::Ordering;
 
+    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "request cancelled");
     let root_path = Path::new(root);
     anyhow::ensure!(root_path.is_absolute(), "not an absolute path: {root}");
     if query.is_empty() {
@@ -791,7 +850,9 @@ fn search_files_listing(
             max_file_bytes: None,
             cap,
         };
-        search_one_file(root_path, &opts, &mut matches, &mut truncated);
+        if !search_one_file(root_path, &opts, &mut matches, &mut truncated, cancel) {
+            anyhow::bail!("request cancelled");
+        }
         return Ok(protoagent_protocol::SearchFilesResult { matches, truncated });
     }
 
@@ -801,10 +862,13 @@ fn search_files_listing(
         max_file_bytes: Some(protoagent_protocol::MAX_WRITE_FILE as u64),
         cap,
     };
-    let listed = find_files(root, list_limit)?;
+    let listed = find_files_cancellable(root, list_limit, cancel)?;
     // files past the listing limit were not searched
     truncated |= listed.truncated;
     for rel in listed.files {
+        if cancel.load(Ordering::Relaxed) {
+            anyhow::bail!("request cancelled");
+        }
         if !glob_matches(include_glob, &rel) {
             continue;
         }
@@ -812,7 +876,15 @@ fn search_files_listing(
             truncated = true;
             break;
         }
-        search_one_file(&root_path.join(&rel), &opts, &mut matches, &mut truncated);
+        if !search_one_file(
+            &root_path.join(&rel),
+            &opts,
+            &mut matches,
+            &mut truncated,
+            cancel,
+        ) {
+            anyhow::bail!("request cancelled");
+        }
     }
 
     Ok(protoagent_protocol::SearchFilesResult { matches, truncated })
@@ -1615,10 +1687,11 @@ mod tests {
             std::fs::write(dir.join(name), "nothing here\n").unwrap();
         }
         let root = dir.to_str().unwrap();
-        let r = search_files_listing(root, "NEEDLE", false, false, "", 0, 2).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let r = search_files_listing(root, "NEEDLE", false, false, "", 0, 2, &cancel).unwrap();
         assert!(r.matches.is_empty());
         assert!(r.truncated, "one file was never read");
-        let all = search_files_listing(root, "NEEDLE", false, false, "", 0, 100).unwrap();
+        let all = search_files_listing(root, "NEEDLE", false, false, "", 0, 100, &cancel).unwrap();
         assert!(!all.truncated);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1890,5 +1963,21 @@ index 1111111..2222222 100644
         assert_eq!((added, modified, deleted), (0, 0, 1));
         assert_eq!(lines.len(), 1);
         assert_eq!((lines[0].line, lines[0].kind), (1, GitLineKind::Deleted));
+    }
+
+    #[test]
+    fn find_and_search_files_abort_when_cancelled() {
+        let dir = std::env::temp_dir().join(format!("pa-fs-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello world\n").unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let root = dir.to_string_lossy();
+        let err = find_files_cancellable(&root, 100, &cancel).unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        let err =
+            search_files_cancellable(&root, "hello", false, false, "", 100, &cancel).unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -22,6 +22,7 @@ base64 = { workspace = true }
 thiserror = { workspace = true }
 libc = { workspace = true }
 crossbeam-channel = { workspace = true }
+mio = { version = "1", features = ["os-poll", "net"] }
 regex = { workspace = true }
 portable-pty = "0.8"
 nix = { version = "0.29", features = ["signal", "process", "fs"] }

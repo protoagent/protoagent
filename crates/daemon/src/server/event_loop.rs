@@ -1,0 +1,906 @@
+//! Non-blocking `mio` event loop serving daemon Unix sockets with zero per-connection or
+//! per-attach threads. Blocking RPCs run on [`super::worker_pool::WorkerPool`] with cooperative
+//! cancellation when a client disconnects.
+
+use super::worker_pool::{RpcJob, WorkerPool};
+use super::{
+    batch, err, error_response, prepare_attach, PreparedAttach, Replay, ServerResponse,
+    HANDSHAKE_TIMEOUT, MAX_CONNS, WRITE_TIMEOUT,
+};
+use crate::hub::{HubEvent, HubRx};
+use crate::manager::Manager;
+use crate::registry::Session;
+use crossbeam_channel::TryRecvError;
+use mio::net::{UnixListener as MioListener, UnixStream as MioStream};
+use mio::{Events, Interest, Poll, Token, Waker};
+use protoagent_protocol::{
+    AttachEvent, AttachMode, Hello, HelloAck, Request, WireRequest, FLAG_BINARY, MAX_FRAME,
+    PROTO_VERSION,
+};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::net::UnixListener;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const LISTENER_TOKEN: Token = Token(0);
+const WAKER_TOKEN: Token = Token(1);
+const FIRST_CONN_TOKEN: usize = 2;
+
+const WATCH_HEARTBEAT: Duration = Duration::from_secs(5);
+const ATTACH_WRITE_BACKPRESSURE: usize = 512 * 1024;
+const MAX_READ_BUF_KEEP: usize = 64 * 1024;
+const MAX_READ_BUF_BYTES: usize = (MAX_FRAME as usize) + 5 + 8192;
+const ACCEPT_FD_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Coalesced wakeup handle shared with `Hub` subscribers, the RPC worker pool, and the
+/// single `watch-notifier` thread.
+struct LoopWaker {
+    waker: Waker,
+    pending: AtomicBool,
+}
+
+impl LoopWaker {
+    fn new(waker: Waker) -> Arc<Self> {
+        Arc::new(Self {
+            waker,
+            pending: AtomicBool::new(false),
+        })
+    }
+
+    fn wake(&self) {
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            let _ = self.waker.wake();
+        }
+    }
+
+    fn clear(&self) {
+        self.pending.store(false, Ordering::Release);
+    }
+}
+
+struct WriteChunk {
+    bytes: Vec<u8>,
+    off: usize,
+}
+
+enum ConnState {
+    Handshake {
+        deadline: Instant,
+    },
+    Control {
+        in_flight: Option<Arc<AtomicBool>>,
+    },
+    Watch {
+        last: Option<Arc<[u8]>>,
+        last_written: Instant,
+    },
+    Attach {
+        session: Arc<Session>,
+        sub_id: u64,
+        rx: HubRx,
+        mode: AttachMode,
+        close_after_flush: bool,
+    },
+}
+
+struct Conn {
+    stream: MioStream,
+    read_buf: Vec<u8>,
+    write_queue: VecDeque<WriteChunk>,
+    write_bytes: usize,
+    write_since: Option<Instant>,
+    interest: Interest,
+    close_after_flush: bool,
+    state: ConnState,
+}
+
+impl Conn {
+    fn new(stream: MioStream, handshake_timeout: Duration) -> Self {
+        Self {
+            stream,
+            read_buf: Vec::new(),
+            write_queue: VecDeque::new(),
+            write_bytes: 0,
+            write_since: None,
+            interest: Interest::READABLE,
+            close_after_flush: false,
+            state: ConnState::Handshake {
+                deadline: Instant::now() + handshake_timeout,
+            },
+        }
+    }
+
+    fn enqueue_frame(&mut self, payload: &[u8], binary: bool) {
+        if payload.len() > MAX_FRAME as usize {
+            self.close_after_flush = true;
+            return;
+        }
+        let mut frame = Vec::with_capacity(5 + payload.len());
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.push(if binary { FLAG_BINARY } else { 0 });
+        frame.extend_from_slice(payload);
+        self.enqueue_raw(frame);
+    }
+
+    fn enqueue_json(&mut self, val: &impl serde::Serialize) -> bool {
+        match serde_json::to_vec(val) {
+            Ok(bytes) => {
+                if bytes.len() > MAX_FRAME as usize {
+                    return false;
+                }
+                self.enqueue_frame(&bytes, false);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn enqueue_response(&mut self, resp: &ServerResponse) {
+        let mut bytes = Vec::new();
+        let res = serde_json::to_writer(&mut bytes, resp)
+            .map_err(protoagent_protocol::FrameError::from)
+            .and_then(|()| {
+                let len = bytes.len();
+                if len > MAX_FRAME as usize {
+                    Err(protoagent_protocol::FrameError::TooLarge(
+                        len.min(u32::MAX as usize) as u32,
+                    ))
+                } else {
+                    Ok(())
+                }
+            });
+        match res {
+            Ok(()) => self.enqueue_frame(&bytes, false),
+            Err(protoagent_protocol::FrameError::TooLarge(len)) => {
+                dwarn!(
+                    "daemon",
+                    "response {} exceeded MAX_FRAME ({len} > {} bytes)",
+                    resp.id,
+                    MAX_FRAME
+                );
+                let fallback = ServerResponse {
+                    id: resp.id,
+                    ok: false,
+                    code: Some(protoagent_protocol::ERR_TOO_LARGE.to_string()),
+                    error: Some(format!(
+                        "response exceeded maximum frame size ({len} > {} bytes)",
+                        MAX_FRAME
+                    )),
+                    ..Default::default()
+                };
+                let _ = self.enqueue_json(&fallback);
+            }
+            Err(protoagent_protocol::FrameError::Json(e)) => {
+                dwarn!("daemon", "serialize response {}: {e}", resp.id);
+                let fallback = err(resp.id, &format!("failed to serialize response: {e}"));
+                let _ = self.enqueue_json(&fallback);
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn enqueue_raw(&mut self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.write_queue.is_empty() {
+            self.write_since = Some(Instant::now());
+        }
+        self.write_bytes = self.write_bytes.saturating_add(bytes.len());
+        self.write_queue.push_back(WriteChunk { bytes, off: 0 });
+    }
+
+    /// Reads until `WouldBlock`. Returns `false` if the connection closed, errored, or
+    /// buffered more than [`MAX_READ_BUF_BYTES`] without completing a valid frame.
+    fn read_available(&mut self) -> bool {
+        let mut tmp = [0u8; 8192];
+        loop {
+            match self.stream.read(&mut tmp) {
+                Ok(0) => return false,
+                Ok(n) => {
+                    if self.read_buf.len().saturating_add(n) > MAX_READ_BUF_BYTES {
+                        return false;
+                    }
+                    self.read_buf.extend_from_slice(&tmp[..n]);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return true,
+                Err(_) => return false,
+            }
+        }
+    }
+
+    /// Attempts to extract one complete wire frame from `read_buf`.
+    /// Returns `Err(())` if the frame header exceeds `MAX_FRAME`.
+    fn next_frame(&mut self) -> Result<Option<(bool, Vec<u8>)>, ()> {
+        if self.read_buf.len() < 5 {
+            return Ok(None);
+        }
+        let len = u32::from_le_bytes([
+            self.read_buf[0],
+            self.read_buf[1],
+            self.read_buf[2],
+            self.read_buf[3],
+        ]);
+        if len > MAX_FRAME {
+            return Err(());
+        }
+        let total = 5usize.saturating_add(len as usize);
+        if self.read_buf.len() < total {
+            return Ok(None);
+        }
+        let binary = (self.read_buf[4] & FLAG_BINARY) != 0;
+        let payload = self.read_buf[5..total].to_vec();
+        self.read_buf.drain(..total);
+        if self.read_buf.is_empty() && self.read_buf.capacity() > MAX_READ_BUF_KEEP {
+            self.read_buf.shrink_to(0);
+        }
+        Ok(Some((binary, payload)))
+    }
+
+    /// Drains queued writes until empty or `WouldBlock`. Returns `false` on error or stall timeout.
+    fn flush_writes(&mut self, write_timeout: Duration) -> bool {
+        while let Some(front) = self.write_queue.front_mut() {
+            let rem = &front.bytes[front.off..];
+            match self.stream.write(rem) {
+                Ok(0) => return false,
+                Ok(n) => {
+                    front.off += n;
+                    self.write_bytes = self.write_bytes.saturating_sub(n);
+                    self.write_since = Some(Instant::now());
+                    if front.off >= front.bytes.len() {
+                        self.write_queue.pop_front();
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if self
+                        .write_since
+                        .is_some_and(|since| since.elapsed() >= write_timeout)
+                    {
+                        return false;
+                    }
+                    return true;
+                }
+                Err(_) => return false,
+            }
+        }
+        self.write_since = None;
+        true
+    }
+
+    fn desired_interest(&self) -> Interest {
+        if self.write_queue.is_empty() {
+            Interest::READABLE
+        } else {
+            Interest::READABLE | Interest::WRITABLE
+        }
+    }
+
+    fn cleanup(&mut self) {
+        match &mut self.state {
+            ConnState::Control { in_flight } => {
+                if let Some(cancel) = in_flight.take() {
+                    cancel.store(true, Ordering::Release);
+                }
+            }
+            ConnState::Attach {
+                session, sub_id, ..
+            } => {
+                session.hub.unsubscribe(*sub_id);
+            }
+            ConnState::Handshake { .. } | ConnState::Watch { .. } => {}
+        }
+    }
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+pub fn serve_listener(manager: Arc<Manager>, listener: UnixListener) -> anyhow::Result<()> {
+    let stop = Arc::new(AtomicBool::new(false));
+    serve_listener_with_timeouts(
+        manager,
+        listener,
+        HANDSHAKE_TIMEOUT,
+        WRITE_TIMEOUT,
+        MAX_CONNS,
+        stop,
+    )
+}
+
+pub fn serve_listener_with_timeouts(
+    manager: Arc<Manager>,
+    listener: UnixListener,
+    handshake_timeout: Duration,
+    write_timeout: Duration,
+    max_conns: usize,
+    stop: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    listener.set_nonblocking(true)?;
+    let mut mio_listener = MioListener::from_std(listener);
+    let mut poll = Poll::new()?;
+    poll.registry()
+        .register(&mut mio_listener, LISTENER_TOKEN, Interest::READABLE)?;
+
+    let waker = LoopWaker::new(Waker::new(poll.registry(), WAKER_TOKEN)?);
+    let wake_fn: Arc<dyn Fn() + Send + Sync> = {
+        let w = Arc::clone(&waker);
+        Arc::new(move || w.wake())
+    };
+    let pool = WorkerPool::new(Arc::clone(&wake_fn));
+
+    let notifier_stop = Arc::clone(&stop);
+    let notifier_reg = manager.reg.clone();
+    let notifier_wake = Arc::clone(&waker);
+    let notifier = std::thread::Builder::new()
+        .name("watch-notifier".into())
+        .spawn(move || {
+            let mut seen = notifier_reg.generation();
+            while !notifier_stop.load(Ordering::Acquire) {
+                let next = notifier_reg.wait_change(seen, Duration::from_millis(250));
+                if next != seen {
+                    seen = next;
+                    notifier_wake.wake();
+                }
+            }
+        })?;
+
+    let poll_timeout = Duration::from_millis(50)
+        .min(write_timeout / 2)
+        .max(Duration::from_millis(5));
+    let mut events = Events::with_capacity(256);
+    let mut conns: HashMap<Token, Conn> = HashMap::new();
+    let mut next_token: usize = FIRST_CONN_TOKEN;
+    let mut last_watch_gen = manager.reg.generation();
+    let mut accept_paused_until: Option<Instant> = None;
+
+    while !stop.load(Ordering::Acquire) {
+        if let Err(e) = poll.poll(&mut events, Some(poll_timeout)) {
+            if e.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            dwarn!("daemon", "mio poll error: {e}");
+            break;
+        }
+
+        let mut wake_fired = false;
+        let mut accept_ready = false;
+        let mut readable = Vec::new();
+        let mut writable = Vec::new();
+
+        for ev in &events {
+            match ev.token() {
+                LISTENER_TOKEN => accept_ready = true,
+                WAKER_TOKEN => wake_fired = true,
+                tok => {
+                    if ev.is_readable() {
+                        readable.push(tok);
+                    }
+                    if ev.is_writable() {
+                        writable.push(tok);
+                    }
+                }
+            }
+        }
+
+        if accept_ready && accept_paused_until.is_none() {
+            loop {
+                match mio_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        if conns.len() >= max_conns {
+                            dwarn!(
+                                "daemon",
+                                "connection limit ({max_conns}) reached, dropping client"
+                            );
+                            continue;
+                        }
+                        let mut tok = Token(next_token);
+                        while tok.0 < FIRST_CONN_TOKEN || conns.contains_key(&tok) {
+                            next_token = next_token.wrapping_add(1).max(FIRST_CONN_TOKEN);
+                            tok = Token(next_token);
+                        }
+                        next_token = next_token.wrapping_add(1).max(FIRST_CONN_TOKEN);
+                        if poll
+                            .registry()
+                            .register(&mut stream, tok, Interest::READABLE)
+                            .is_ok()
+                        {
+                            conns.insert(tok, Conn::new(stream, handshake_timeout));
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if protoagent_sys::is_fd_limit_error(&e) => {
+                        dwarn!(
+                            "daemon",
+                            "accept hit fd limit ({e}); pausing accept for {}ms",
+                            ACCEPT_FD_BACKOFF.as_millis()
+                        );
+                        let _ = poll.registry().deregister(&mut mio_listener);
+                        accept_paused_until = Some(Instant::now() + ACCEPT_FD_BACKOFF);
+                        break;
+                    }
+                    Err(e) => {
+                        dwarn!("daemon", "accept: {e}");
+                        break;
+                    }
+                }
+            }
+        }
+
+        if wake_fired {
+            // Clear before draining so concurrent producers re-arm the waker instead of losing a wakeup.
+            waker.clear();
+        }
+
+        // Drain completed RPC worker results.
+        while let Some(res) = pool.try_recv_result() {
+            if let Some(conn) = conns.get_mut(&res.token) {
+                if let ConnState::Control { in_flight } = &mut conn.state {
+                    in_flight.take();
+                    conn.enqueue_response(&res.resp);
+                }
+            }
+        }
+
+        let mut to_close: HashSet<Token> = HashSet::new();
+
+        for tok in readable {
+            let Some(conn) = conns.get_mut(&tok) else {
+                continue;
+            };
+            if !conn.read_available() {
+                to_close.insert(tok);
+                continue;
+            }
+            if !process_incoming(tok, conn, &manager, &pool, &wake_fn) {
+                to_close.insert(tok);
+            }
+        }
+
+        for tok in writable {
+            let Some(conn) = conns.get_mut(&tok) else {
+                continue;
+            };
+            if !conn.flush_writes(write_timeout) {
+                to_close.insert(tok);
+            }
+        }
+
+        // Process Control buffered frames (after an RPC completes), Watch updates/heartbeats,
+        // Attach live Hub events, handshake deadlines, and write stall timeouts.
+        let cur_watch_gen = manager.reg.generation();
+        let watch_changed = cur_watch_gen != last_watch_gen;
+        if watch_changed {
+            last_watch_gen = cur_watch_gen;
+        }
+        let now = Instant::now();
+
+        for (&tok, conn) in &mut conns {
+            if to_close.contains(&tok) {
+                continue;
+            }
+            if matches!(conn.state, ConnState::Handshake { deadline } if now >= deadline) {
+                to_close.insert(tok);
+                continue;
+            }
+            if matches!(conn.state, ConnState::Control { in_flight: None })
+                && !conn.read_buf.is_empty()
+                && !process_incoming(tok, conn, &manager, &pool, &wake_fn)
+            {
+                to_close.insert(tok);
+                continue;
+            }
+            let watch_to_send = match &mut conn.state {
+                ConnState::Watch { last, last_written } => {
+                    let due_hb = now.duration_since(*last_written) >= WATCH_HEARTBEAT;
+                    if watch_changed || due_hb {
+                        let bytes = manager.watch_update(cur_watch_gen);
+                        if last.as_ref() != Some(&bytes) || due_hb {
+                            *last = Some(Arc::clone(&bytes));
+                            *last_written = now;
+                            Some(bytes)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(bytes) = watch_to_send {
+                conn.enqueue_frame(&bytes, false);
+            }
+            let is_live_attach = matches!(
+                conn.state,
+                ConnState::Attach {
+                    close_after_flush: false,
+                    ..
+                }
+            );
+            if is_live_attach && !drain_attach_hub(conn) {
+                to_close.insert(tok);
+                continue;
+            }
+            if !conn.flush_writes(write_timeout) {
+                to_close.insert(tok);
+                continue;
+            }
+            let finished = conn.close_after_flush && conn.write_queue.is_empty()
+                || matches!(
+                    conn.state,
+                    ConnState::Attach {
+                        close_after_flush: true,
+                        ..
+                    }
+                ) && conn.write_queue.is_empty();
+            if finished {
+                to_close.insert(tok);
+                continue;
+            }
+            let want = conn.desired_interest();
+            if want != conn.interest {
+                if poll
+                    .registry()
+                    .reregister(&mut conn.stream, tok, want)
+                    .is_ok()
+                {
+                    conn.interest = want;
+                } else {
+                    to_close.insert(tok);
+                }
+            }
+        }
+
+        let closed_any = !to_close.is_empty();
+        for tok in to_close {
+            if let Some(mut conn) = conns.remove(&tok) {
+                let _ = poll.registry().deregister(&mut conn.stream);
+            }
+        }
+
+        if let Some(until) = accept_paused_until {
+            if closed_any || Instant::now() >= until {
+                if poll
+                    .registry()
+                    .register(&mut mio_listener, LISTENER_TOKEN, Interest::READABLE)
+                    .is_ok()
+                {
+                    accept_paused_until = None;
+                } else {
+                    accept_paused_until = Some(Instant::now() + ACCEPT_FD_BACKOFF);
+                }
+            }
+        }
+    }
+
+    stop.store(true, Ordering::Release);
+    let _ = notifier.join();
+    drop(conns);
+    drop(pool);
+    Ok(())
+}
+
+/// Processes complete incoming frames from `conn.read_buf` according to its current phase.
+/// Returns `false` if the connection should be closed immediately.
+fn process_incoming(
+    tok: Token,
+    conn: &mut Conn,
+    manager: &Arc<Manager>,
+    pool: &WorkerPool,
+    wake_fn: &Arc<dyn Fn() + Send + Sync>,
+) -> bool {
+    loop {
+        if conn.close_after_flush {
+            return true;
+        }
+        match &conn.state {
+            ConnState::Control {
+                in_flight: Some(_), ..
+            } => return true,
+            ConnState::Watch { .. } => return true,
+            ConnState::Attach {
+                close_after_flush: true,
+                ..
+            } => return true,
+            ConnState::Handshake { .. }
+            | ConnState::Control { in_flight: None }
+            | ConnState::Attach {
+                close_after_flush: false,
+                ..
+            } => {}
+        }
+
+        let Ok(opt) = conn.next_frame() else {
+            return false;
+        };
+        let Some((binary, payload)) = opt else {
+            return true;
+        };
+
+        match &mut conn.state {
+            ConnState::Handshake { .. } => {
+                if binary {
+                    return false;
+                }
+                let Ok(hello) = serde_json::from_slice::<Hello>(&payload) else {
+                    return false;
+                };
+                if hello.proto != PROTO_VERSION {
+                    dwarn!(
+                        "daemon",
+                        "rejecting client {} (proto {} != {PROTO_VERSION})",
+                        hello.client,
+                        hello.proto
+                    );
+                    let _ = conn.enqueue_json(&HelloAck {
+                        proto: PROTO_VERSION,
+                        server: format!("incompatible (want {PROTO_VERSION})"),
+                        caps: None,
+                    });
+                    conn.close_after_flush = true;
+                    return true;
+                }
+                ddebug!("daemon", "client connected: {}", hello.client);
+                if !conn.enqueue_json(&HelloAck {
+                    proto: PROTO_VERSION,
+                    server: format!("protoagentd/{}", protoagent_protocol::VERSION),
+                    caps: Some(
+                        protoagent_protocol::cap::ALL
+                            .iter()
+                            .map(|c| c.to_string())
+                            .collect(),
+                    ),
+                }) {
+                    return false;
+                }
+                conn.state = ConnState::Control { in_flight: None };
+            }
+            ConnState::Control { in_flight } => {
+                if binary {
+                    return false;
+                }
+                let wire = match WireRequest::from_slice(&payload) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        conn.enqueue_response(&err(0, &e.to_string()));
+                        continue;
+                    }
+                };
+                let req_id = wire.id;
+                match wire.action {
+                    Request::Watch => {
+                        conn.enqueue_response(&ServerResponse {
+                            id: req_id,
+                            ok: true,
+                            ..Default::default()
+                        });
+                        let seen = manager.reg.generation();
+                        let bytes = manager.watch_update(seen);
+                        conn.enqueue_frame(&bytes, false);
+                        conn.state = ConnState::Watch {
+                            last: Some(bytes),
+                            last_written: Instant::now(),
+                        };
+                        return true;
+                    }
+                    Request::Attach {
+                        name,
+                        after_off,
+                        feed,
+                        mode,
+                    } => {
+                        let session = match manager.reg.get(&name) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                let mut resp = error_response(&e);
+                                resp.id = req_id;
+                                conn.enqueue_response(&resp);
+                                continue;
+                            }
+                        };
+                        conn.enqueue_response(&ServerResponse {
+                            id: req_id,
+                            ok: true,
+                            ..Default::default()
+                        });
+                        let PreparedAttach {
+                            tail,
+                            size,
+                            replay,
+                            total,
+                            sub_id,
+                            rx,
+                        } = prepare_attach(&session, after_off, feed, Some(Arc::clone(wake_fn)));
+                        if replay == Replay::Gap {
+                            let _ = conn.enqueue_json(&AttachEvent::Gap { dropped: after_off });
+                        }
+                        for chunk in tail.chunks(32 * 1024) {
+                            conn.enqueue_frame(chunk, true);
+                        }
+                        if let Some((cols, rows)) = size {
+                            let _ = conn.enqueue_json(&AttachEvent::Size { cols, rows });
+                        }
+                        let _ = conn.enqueue_json(&AttachEvent::TailEnd { offset: total });
+
+                        let status = session.status();
+                        if status != crate::registry::Status::Running {
+                            let code = session.snapshot().exit_code;
+                            let _ = conn.enqueue_json(&AttachEvent::Status {
+                                status: status.as_str().into(),
+                                exit_code: code,
+                            });
+                            session.hub.unsubscribe(sub_id);
+                            conn.close_after_flush = true;
+                            return true;
+                        }
+                        conn.state = ConnState::Attach {
+                            session,
+                            sub_id,
+                            rx,
+                            mode,
+                            close_after_flush: false,
+                        };
+                    }
+                    req => {
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        let job = RpcJob {
+                            token: tok,
+                            req_id,
+                            req,
+                            cancel: Arc::clone(&cancel),
+                            manager: Arc::clone(manager),
+                        };
+                        match pool.try_submit(job) {
+                            Ok(()) => {
+                                *in_flight = Some(cancel);
+                                return true;
+                            }
+                            Err(j) => {
+                                conn.enqueue_response(&err(j.req_id, "daemon busy, try again"));
+                            }
+                        }
+                    }
+                }
+            }
+            ConnState::Attach {
+                session,
+                mode,
+                close_after_flush,
+                ..
+            } => {
+                if *mode == AttachMode::ReadOnly {
+                    continue;
+                }
+                if binary {
+                    let child = session.child.lock().unwrap().clone();
+                    let Some(child) = child else {
+                        *close_after_flush = true;
+                        return true;
+                    };
+                    if child.write(&payload).is_err() {
+                        *close_after_flush = true;
+                        return true;
+                    }
+                    session.queue_echo(&payload);
+                    if session.user_input(&payload) {
+                        manager.reg.notify();
+                    }
+                } else if *mode == AttachMode::Interactive {
+                    if let Ok(ev) = serde_json::from_slice::<super::ResizeMsg>(&payload) {
+                        let _ = session.resize(ev.cols, ev.rows);
+                    }
+                }
+            }
+            ConnState::Watch { .. } => return true,
+        }
+    }
+}
+
+/// Drains live `Hub` events for an attached client without blocking, respecting write backpressure
+/// and disconnecting immediately if the subscriber fell behind `LAG_LIMIT`.
+/// Returns `false` if the connection should be dropped right away.
+fn drain_attach_hub(conn: &mut Conn) -> bool {
+    let mut queued_frames: Vec<(Vec<u8>, bool)> = Vec::new();
+    let mut closed = false;
+    let lagged = match &conn.state {
+        ConnState::Attach { rx, .. } => {
+            if rx.is_lagged() {
+                return false;
+            }
+            let mut budget = ATTACH_WRITE_BACKPRESSURE.saturating_sub(conn.write_bytes);
+            let mut hit_lag = false;
+            while budget > 0 {
+                let ev = match rx.try_recv() {
+                    Ok(ev) => ev,
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return false,
+                };
+                match ev {
+                    HubEvent::Status(status, exit_code) => {
+                        if let Ok(bytes) =
+                            serde_json::to_vec(&AttachEvent::Status { status, exit_code })
+                        {
+                            queued_frames.push((bytes, false));
+                        }
+                        closed = true;
+                        break;
+                    }
+                    HubEvent::Size(cols, rows) => {
+                        if let Ok(bytes) = serde_json::to_vec(&AttachEvent::Size { cols, rows }) {
+                            budget = budget.saturating_sub(bytes.len() + 5);
+                            queued_frames.push((bytes, false));
+                        }
+                    }
+                    HubEvent::Output(data) => {
+                        if let Ok(next) = rx.try_recv() {
+                            let mut next = Some(next);
+                            let queued = || next.take().or_else(|| rx.try_recv().ok());
+                            let mut batch_buf = Vec::with_capacity(data.len() * 2);
+                            batch_buf.extend_from_slice(&data);
+                            let ctl = batch(&mut batch_buf, queued);
+                            if rx.is_lagged() {
+                                hit_lag = true;
+                                break;
+                            }
+                            budget = budget.saturating_sub(batch_buf.len() + 5);
+                            queued_frames.push((batch_buf, true));
+                            match ctl {
+                                Some(HubEvent::Status(status, exit_code)) => {
+                                    if let Ok(bytes) = serde_json::to_vec(&AttachEvent::Status {
+                                        status,
+                                        exit_code,
+                                    }) {
+                                        queued_frames.push((bytes, false));
+                                    }
+                                    closed = true;
+                                    break;
+                                }
+                                Some(HubEvent::Size(cols, rows)) => {
+                                    if let Ok(bytes) =
+                                        serde_json::to_vec(&AttachEvent::Size { cols, rows })
+                                    {
+                                        budget = budget.saturating_sub(bytes.len() + 5);
+                                        queued_frames.push((bytes, false));
+                                    }
+                                }
+                                Some(HubEvent::Output(_)) | None => {}
+                            }
+                        } else {
+                            if rx.is_lagged() {
+                                hit_lag = true;
+                                break;
+                            }
+                            budget = budget.saturating_sub(data.len() + 5);
+                            queued_frames.push((data.to_vec(), true));
+                        }
+                    }
+                }
+            }
+            hit_lag || rx.is_lagged()
+        }
+        _ => return true,
+    };
+    if lagged {
+        return false;
+    }
+    for (bytes, binary) in queued_frames {
+        conn.enqueue_frame(&bytes, binary);
+    }
+    if closed {
+        if let ConnState::Attach {
+            close_after_flush, ..
+        } = &mut conn.state
+        {
+            *close_after_flush = true;
+        }
+    }
+    true
+}
