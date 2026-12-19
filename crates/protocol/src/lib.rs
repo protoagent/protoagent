@@ -29,7 +29,9 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 pub mod agent;
 pub mod client;
+pub mod control;
 pub use agent::{AgentCaps, AgentKind, PermissionFlags, PromptArg};
+pub use control::{PermissionDecision, SessionControl};
 
 /// Protocol version exchanged in [`Hello`] / [`HelloAck`]; a mismatch ends the connection.
 pub const PROTO_VERSION: u16 = 2;
@@ -90,6 +92,8 @@ pub mod cap {
     pub const PR_VIEWER: &str = "pr_viewer";
     /// `Request::GithubPrAction` for interactive PR review and lifecycle mutations.
     pub const PR_ACTIONS: &str = "pr_actions";
+    /// `Request::SessionPermission` and `Request::SessionControl` semantic control enums.
+    pub const SEMANTIC_CONTROL: &str = "semantic_control";
 
     /// Everything this build's daemon reports.
     pub const ALL: &[&str] = &[
@@ -101,6 +105,7 @@ pub mod cap {
         MOVE_PACKED,
         PR_VIEWER,
         PR_ACTIONS,
+        SEMANTIC_CONTROL,
     ];
 }
 
@@ -567,7 +572,20 @@ pub enum Request {
         name: String,
         data: Vec<u8>,
     },
-    /// The answer to a headless agent's `can_use_tool` question: `response` is the CLI's
+    /// Semantic reply to a headless agent's pending permission question. Translated by the
+    /// daemon through the session's `HeadlessProtocol` backend.
+    SessionPermission {
+        name: String,
+        request_id: String,
+        decision: PermissionDecision,
+    },
+    /// Semantic control command for a running headless session. Translated by the daemon
+    /// through the session's `HeadlessProtocol` backend.
+    SessionControl {
+        name: String,
+        control: SessionControl,
+    },
+    /// Legacy raw answer to a headless agent's `can_use_tool` question: `response` is the CLI's
     /// own object (`{"behavior":"allow","updatedInput":…}` or `{"behavior":"deny",
     /// "message":…}`), passed through. Once per question; an old daemon rejects it.
     ///
@@ -2019,7 +2037,7 @@ mod frame_tests {
         assert_eq!(
             serde_json::to_value(&ack).unwrap(),
             serde_json::json!({"proto": 2, "server": "d",
-                "caps": ["assignments", "linear", "hook", "read_file", "write_file", "move_read_packed", "pr_viewer", "pr_actions"]})
+                "caps": ["assignments", "linear", "hook", "read_file", "write_file", "move_read_packed", "pr_viewer", "pr_actions", "semantic_control"]})
         );
         // each name is the request's own action tag
         for (c, req) in [

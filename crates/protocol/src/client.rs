@@ -389,6 +389,55 @@ impl Connection {
         Ok(())
     }
 
+    /// Answers a headless agent's pending permission question using the semantic
+    /// [`super::PermissionDecision`] request, falling back to legacy `Request::AnswerPermission`
+    /// for older daemons without [`super::cap::SEMANTIC_CONTROL`].
+    pub fn session_permission(
+        &mut self,
+        name: &str,
+        request_id: &str,
+        decision: super::PermissionDecision,
+    ) -> Result<()> {
+        if self.lacks(super::cap::SEMANTIC_CONTROL) {
+            return self.answer_permission(name, request_id, decision.to_legacy_claude());
+        }
+        let req = Request::SessionPermission {
+            name: name.into(),
+            request_id: request_id.into(),
+            decision: decision.clone(),
+        };
+        match self.call(&req) {
+            Ok(_) => Ok(()),
+            Err(e) if super::is_unknown_request(&e) => {
+                self.answer_permission(name, request_id, decision.to_legacy_claude())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Sends a semantic [`super::SessionControl`] command to a headless agent, falling back to
+    /// legacy `Request::Control` for older daemons without [`super::cap::SEMANTIC_CONTROL`].
+    pub fn session_control(
+        &mut self,
+        name: &str,
+        control: super::SessionControl,
+    ) -> Result<serde_json::Value> {
+        if self.lacks(super::cap::SEMANTIC_CONTROL) {
+            return self.control(name, control.to_legacy_claude());
+        }
+        let req = Request::SessionControl {
+            name: name.into(),
+            control: control.clone(),
+        };
+        match self.call(&req) {
+            Ok(resp) => Ok(resp.data.unwrap_or_default()),
+            Err(e) if super::is_unknown_request(&e) => {
+                self.control(name, control.to_legacy_claude())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Answers a headless agent's `can_use_tool` question (see `Request::AnswerPermission`).
     pub fn answer_permission(
         &mut self,
@@ -416,7 +465,7 @@ impl Connection {
 
     /// Stops a headless agent's current turn; the CLI cancels its pending questions itself.
     pub fn interrupt(&mut self, name: &str) -> Result<()> {
-        self.control(name, serde_json::json!({"subtype": "interrupt"}))?;
+        self.session_control(name, super::SessionControl::Interrupt)?;
         Ok(())
     }
 

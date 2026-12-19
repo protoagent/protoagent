@@ -242,6 +242,20 @@ impl Answer {
     pub fn to_value(&self) -> Value {
         serde_json::to_value(self).expect("an Answer is plain JSON")
     }
+
+    /// Converts this answer into the agent-agnostic protocol [`protoagent_protocol::PermissionDecision`].
+    pub fn to_decision(&self) -> protoagent_protocol::PermissionDecision {
+        match self {
+            Self::Allow { input, save } => protoagent_protocol::PermissionDecision::Allow {
+                updated_input: Some(input.clone()),
+                remember: save.clone(),
+            },
+            Self::Deny { message, interrupt } => protoagent_protocol::PermissionDecision::Deny {
+                message: message.clone(),
+                interrupt: *interrupt,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

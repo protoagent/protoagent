@@ -284,16 +284,29 @@ const ICON_AGENT_OPENCODE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" vi
 const ICON_AGENT_SHELL: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m4.5 7 5.5 5-5.5 5"/><path d="M12.5 17h7"/></svg>"##;
 const ICON_AGENT_GENERIC: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><path d="M12 3 19.8 7.5v9L12 21l-7.8-4.5v-9L12 3Z" stroke="#fff" stroke-width="2.0" stroke-linejoin="round"/><circle cx="12" cy="12" r="2.2" fill="#fff"/></svg>"##;
 
+/// Brand accent color for an agent family.
+pub const fn agent_accent(kind: protoagent_core::agent::AgentKind) -> Color {
+    use protoagent_core::agent::AgentKind;
+    match kind {
+        AgentKind::Claude => AGENT_CLAUDE,
+        AgentKind::Agy => AGENT_AGY,
+        AgentKind::Opencode => AGENT_OPENCODE,
+        AgentKind::Codex | AgentKind::Generic => FG_2,
+    }
+}
+
 fn agent_visual(agent: &str) -> (&'static str, Color, bool) {
     use protoagent_core::agent::AgentKind;
     if agent == "shell" || agent == "sh" {
         return (ICON_AGENT_SHELL, FG_2, false);
     }
-    match AgentKind::from_name(agent) {
-        AgentKind::Claude => (ICON_AGENT_CLAUDE, AGENT_CLAUDE, true),
-        AgentKind::Agy => (ICON_AGENT_AGY, AGENT_AGY, true),
-        AgentKind::Opencode => (ICON_AGENT_OPENCODE, AGENT_OPENCODE, true),
-        AgentKind::Codex | AgentKind::Generic => (ICON_AGENT_GENERIC, FG_2, false),
+    let kind = AgentKind::from_name(agent);
+    let accent = agent_accent(kind);
+    match kind {
+        AgentKind::Claude => (ICON_AGENT_CLAUDE, accent, true),
+        AgentKind::Agy => (ICON_AGENT_AGY, accent, true),
+        AgentKind::Opencode => (ICON_AGENT_OPENCODE, accent, true),
+        AgentKind::Codex | AgentKind::Generic => (ICON_AGENT_GENERIC, accent, false),
     }
 }
 

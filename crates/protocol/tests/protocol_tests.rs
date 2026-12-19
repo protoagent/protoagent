@@ -382,3 +382,238 @@ fn session_info_agent_kind_wire_roundtrip_and_backcompat() {
     .expect("future agent_kind should not fail deserialization");
     assert_eq!(future.agent_kind, Some(AgentKind::Generic));
 }
+
+#[test]
+fn semantic_permission_and_control_wire_roundtrip() {
+    use protoagent_protocol::{cap, PermissionDecision, SessionControl};
+
+    assert!(cap::ALL.contains(&cap::SEMANTIC_CONTROL));
+
+    let allow = PermissionDecision::Allow {
+        updated_input: Some(serde_json::json!({"command": "ls"})),
+        remember: Some(serde_json::json!([{"type": "setMode", "mode": "acceptEdits"}])),
+    };
+    let req_perm = Request::SessionPermission {
+        name: "s1".into(),
+        request_id: "r1".into(),
+        decision: allow.clone(),
+    };
+    let val = serde_json::to_value(&req_perm).expect("serialize session_permission");
+    assert_eq!(val["action"], "session_permission");
+    assert_eq!(val["decision"]["decision"], "allow");
+    let back: Request = serde_json::from_value(val).expect("deserialize session_permission");
+    assert!(matches!(back, Request::SessionPermission { decision, .. } if decision == allow));
+
+    assert_eq!(
+        allow.to_legacy_claude(),
+        serde_json::json!({
+            "behavior": "allow",
+            "updatedInput": {"command": "ls"},
+            "updatedPermissions": [{"type": "setMode", "mode": "acceptEdits"}],
+        })
+    );
+
+    let deny = PermissionDecision::Deny {
+        message: "stopped".into(),
+        interrupt: true,
+    };
+    assert_eq!(
+        deny.to_legacy_claude(),
+        serde_json::json!({"behavior": "deny", "message": "stopped", "interrupt": true})
+    );
+
+    let controls = [
+        (
+            SessionControl::Interrupt,
+            serde_json::json!({"subtype": "interrupt"}),
+        ),
+        (
+            SessionControl::Initialize,
+            serde_json::json!({"subtype": "initialize"}),
+        ),
+        (
+            SessionControl::SetModel {
+                model: "opus".into(),
+            },
+            serde_json::json!({"subtype": "set_model", "model": "opus"}),
+        ),
+        (
+            SessionControl::SetEffort {
+                effort: "high".into(),
+            },
+            serde_json::json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": "high"}}),
+        ),
+        (
+            SessionControl::SetPermissionMode {
+                mode: "plan".into(),
+            },
+            serde_json::json!({"subtype": "set_permission_mode", "mode": "plan"}),
+        ),
+        (
+            SessionControl::GetContextUsage,
+            serde_json::json!({"subtype": "get_context_usage"}),
+        ),
+        (
+            SessionControl::RewindFiles {
+                user_message_id: "u1".into(),
+                dry_run: true,
+            },
+            serde_json::json!({"subtype": "rewind_files", "user_message_id": "u1", "dry_run": true}),
+        ),
+        (
+            SessionControl::FileSuggestions {
+                query: "src".into(),
+            },
+            serde_json::json!({"subtype": "file_suggestions", "query": "src"}),
+        ),
+        (
+            SessionControl::SetMaxThinkingTokens {
+                max_thinking_tokens: Some(4096),
+            },
+            serde_json::json!({"subtype": "set_max_thinking_tokens", "max_thinking_tokens": 4096}),
+        ),
+        (
+            SessionControl::McpStatus,
+            serde_json::json!({"subtype": "mcp_status"}),
+        ),
+        (
+            SessionControl::StopTask {
+                task_id: "t1".into(),
+            },
+            serde_json::json!({"subtype": "stop_task", "task_id": "t1"}),
+        ),
+    ];
+
+    for (ctrl, legacy) in controls {
+        let req = Request::SessionControl {
+            name: "s1".into(),
+            control: ctrl.clone(),
+        };
+        let encoded = serde_json::to_value(&req).expect("serialize session_control");
+        assert_eq!(encoded["action"], "session_control");
+        let decoded: Request =
+            serde_json::from_value(encoded).expect("deserialize session_control");
+        assert!(matches!(decoded, Request::SessionControl { control, .. } if control == ctrl));
+        assert_eq!(ctrl.to_legacy_claude(), legacy);
+    }
+}
+
+#[test]
+fn semantic_requests_fall_back_to_legacy_on_unknown_request_and_missing_cap() {
+    use protoagent_protocol::{
+        client::Connection, read_json, write_json, Hello, HelloAck, PermissionDecision, Response,
+        SessionControl, PROTO_VERSION,
+    };
+    use std::os::unix::net::UnixListener;
+
+    fn run_mock(
+        caps: Option<Vec<String>>,
+        reject_semantic: bool,
+    ) -> (std::path::PathBuf, std::thread::JoinHandle<Vec<String>>) {
+        let sock = std::env::temp_dir().join(format!(
+            "pa-semantic-fallback-{}-{}-{}.sock",
+            std::process::id(),
+            caps.is_some() as u8,
+            reject_semantic as u8
+        ));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).expect("bind mock daemon");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _hello: Hello = read_json(&mut stream).expect("hello");
+            write_json(
+                &mut stream,
+                &HelloAck {
+                    proto: PROTO_VERSION,
+                    server: "mock-old".into(),
+                    caps,
+                },
+            )
+            .expect("hello ack");
+            let mut actions = Vec::new();
+            for _ in 0..(if reject_semantic { 4 } else { 2 }) {
+                let req: serde_json::Value = read_json(&mut stream).expect("request");
+                let id = req["id"].as_u64().unwrap_or(0);
+                let action = req["action"].as_str().unwrap_or_default().to_string();
+                actions.push(action.clone());
+                if reject_semantic
+                    && matches!(action.as_str(), "session_permission" | "session_control")
+                {
+                    write_json(
+                        &mut stream,
+                        &Response {
+                            id,
+                            ok: false,
+                            error: Some(format!(
+                                "bad request: unknown variant `{action}`, expected `list`"
+                            )),
+                            code: None,
+                            data: None,
+                        },
+                    )
+                    .expect("unknown err");
+                } else {
+                    write_json(
+                        &mut stream,
+                        &Response {
+                            id,
+                            ok: true,
+                            error: None,
+                            code: None,
+                            data: Some(serde_json::json!({"ok": true})),
+                        },
+                    )
+                    .expect("ok");
+                }
+            }
+            actions
+        });
+        (sock, handle)
+    }
+
+    // Case 1: older daemon advertises caps without `semantic_control` -> sends legacy directly.
+    let (sock1, h1) = run_mock(Some(vec![]), false);
+    let mut c1 = Connection::connect_to(&sock1).expect("connect1");
+    c1.session_permission(
+        "s1",
+        "r1",
+        PermissionDecision::Deny {
+            message: "no".into(),
+            interrupt: false,
+        },
+    )
+    .expect("perm fallback via caps");
+    c1.session_control("s1", SessionControl::Interrupt)
+        .expect("ctrl fallback via caps");
+    drop(c1);
+    let seen1 = h1.join().expect("join1");
+    let _ = std::fs::remove_file(&sock1);
+    assert_eq!(seen1, vec!["answer_permission", "control"]);
+
+    // Case 2: daemon reports `caps: None` -> tries semantic, falls back on `unknown request`.
+    let (sock2, h2) = run_mock(None, true);
+    let mut c2 = Connection::connect_to(&sock2).expect("connect2");
+    c2.session_permission(
+        "s1",
+        "r1",
+        PermissionDecision::Deny {
+            message: "no".into(),
+            interrupt: false,
+        },
+    )
+    .expect("perm fallback via unknown request");
+    c2.session_control("s1", SessionControl::Interrupt)
+        .expect("ctrl fallback via unknown request");
+    drop(c2);
+    let seen2 = h2.join().expect("join2");
+    let _ = std::fs::remove_file(&sock2);
+    assert_eq!(
+        seen2,
+        vec![
+            "session_permission",
+            "answer_permission",
+            "session_control",
+            "control",
+        ]
+    );
+}

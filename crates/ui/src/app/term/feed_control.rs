@@ -74,7 +74,9 @@ impl App {
                     .clone();
                 let cur = t.mode.as_deref().unwrap_or(&feed_mode);
                 let next = crate::views::feed::composer::next_mode(cur, t.supports_auto_mode);
-                let r = serde_json::json!({"subtype": "set_permission_mode", "mode": next});
+                let r = protoagent_protocol::SessionControl::SetPermissionMode {
+                    mode: next.to_string(),
+                };
                 control(session, r, TermMsg::FeedControlled)
             }
             TermMsg::FeedStop(session) => {
@@ -105,7 +107,9 @@ impl App {
                 if !t.stopping_tasks.insert(task_id.clone()) {
                     return Task::none();
                 }
-                let req = serde_json::json!({"subtype": "stop_task", "task_id": task_id});
+                let req = protoagent_protocol::SessionControl::StopTask {
+                    task_id: task_id.clone(),
+                };
                 let tid = task_id;
                 control(session, req, move |s, r| {
                     TermMsg::FeedTaskStopped(s, tid, r)
@@ -129,7 +133,7 @@ impl App {
                     None => return Task::none(),
                 };
                 if opened {
-                    let req = serde_json::json!({"subtype": "mcp_status"});
+                    let req = protoagent_protocol::SessionControl::McpStatus;
                     control(session, req, TermMsg::FeedMcpLoaded)
                 } else {
                     Task::none()
@@ -159,7 +163,7 @@ impl App {
                 {
                     return Task::none();
                 }
-                let init = serde_json::json!({"subtype": "initialize"});
+                let init = protoagent_protocol::SessionControl::Initialize;
                 control(session, init, TermMsg::FeedModelsLoaded)
             }
             TermMsg::FeedModelsLoaded(session, r) => {
@@ -205,10 +209,10 @@ impl App {
                 if let Some(t) = self.ws.terms.get_mut(&session) {
                     t.rewind = dry.then(|| (uuid.clone(), None));
                 }
-                let mut r = serde_json::json!({"subtype": "rewind_files", "user_message_id": uuid});
-                if dry {
-                    r["dry_run"] = true.into();
-                }
+                let r = protoagent_protocol::SessionControl::RewindFiles {
+                    user_message_id: uuid.clone(),
+                    dry_run: dry,
+                };
                 control(session, r, move |s, r| {
                     TermMsg::FeedRewound(s, uuid, dry, r)
                 })

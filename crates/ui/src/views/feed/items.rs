@@ -2,6 +2,7 @@
 
 use super::*;
 use iced::widget::{column, row};
+use iced::Color;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn item<'a>(

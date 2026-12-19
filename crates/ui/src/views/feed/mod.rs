@@ -38,7 +38,7 @@ use diff::{
 use highlight::{bash_spans, user_message_spans};
 use iced::widget::text::Wrapping;
 use iced::widget::{column, mouse_area, scrollable, space, Column};
-use iced::{Background, Border, Color, Padding};
+use iced::{Background, Border, Padding};
 use markdown::render_cached_blocks;
 use protoagent_core::agent::AgentKind;
 use protoagent_core::feed::{
@@ -52,10 +52,11 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use theme::{
-    AGENT_AGY, AGENT_CLAUDE, AGENT_OPENCODE, CANVAS, DEPTH, FG, FG_2, FG_3, LINE, LINE_2, MONO,
-    MONO_SEMI, OVERLAY, RAISED, R_L, R_M, R_PILL, R_S, SANS_SEMI, SP1, SP2, SP3, SP4, SP_XS,
-    TERM_ASK, T_BODY, T_CAP, T_META,
+    CANVAS, DEPTH, FG, FG_2, FG_3, LINE, LINE_2, MONO, MONO_SEMI, OVERLAY, RAISED, R_L, R_M,
+    R_PILL, R_S, SANS_SEMI, SP1, SP2, SP3, SP4, SP_XS, TERM_ASK, T_BODY, T_CAP, T_META,
 };
+
+pub(super) use protoagent_ui_lib::components::agent_accent;
 
 /// Human-facing agent display name used in feed composer/permission copy.
 pub(super) const fn agent_display_name(kind: AgentKind) -> &'static str {
@@ -65,16 +66,6 @@ pub(super) const fn agent_display_name(kind: AgentKind) -> &'static str {
         AgentKind::Codex => "Codex",
         AgentKind::Opencode => "OpenCode",
         AgentKind::Generic => "agent",
-    }
-}
-
-/// Brand accent color for the active agent family (matching `components::primitives`).
-pub(super) const fn agent_accent(kind: AgentKind) -> Color {
-    match kind {
-        AgentKind::Claude => AGENT_CLAUDE,
-        AgentKind::Agy => AGENT_AGY,
-        AgentKind::Opencode => AGENT_OPENCODE,
-        AgentKind::Codex | AgentKind::Generic => FG_2,
     }
 }
 

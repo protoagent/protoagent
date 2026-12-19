@@ -27,7 +27,6 @@ use protoagent_ui_lib::theme::{
     PICKED, POS, RAISED, R_L, R_M, R_PILL, R_S, SANS, SANS_SEMI, SCRIM, SP1, SP2, SP3, SP_S, SP_XS,
     SYN_FN, SYN_KW, T_BODY, T_CAP, T_META,
 };
-use serde_json::json;
 
 /// Base permission modes the picker offers; `auto` is added when the model catalog supports it.
 const BASE_MODES: [&str; 3] = ["default", "acceptEdits", "plan"];
@@ -598,7 +597,7 @@ pub(crate) fn composer<'a>(
     let set_mode = {
         let key = key.clone();
         move |m: String| {
-            let r = json!({"subtype": "set_permission_mode", "mode": m});
+            let r = protoagent_protocol::SessionControl::SetPermissionMode { mode: m };
             Msg::Term(TermMsg::FeedControl(key.clone(), r))
         }
     };

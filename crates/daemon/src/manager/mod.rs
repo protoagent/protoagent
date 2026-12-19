@@ -433,6 +433,43 @@ impl Manager {
         Ok(())
     }
 
+    /// Writes a semantic [`protoagent_protocol::PermissionDecision`] to a headless agent's
+    /// stdin by translating it through the session's `HeadlessProtocol` backend.
+    pub fn session_permission(
+        &self,
+        name: &str,
+        request_id: &str,
+        decision: protoagent_protocol::PermissionDecision,
+    ) -> anyhow::Result<()> {
+        let (s, child) = self.running_child(name)?;
+        anyhow::ensure!(s.headless, "session \"{name}\" is not headless");
+        let response = protoagent_core::backend::backend(s.kind)
+            .headless()
+            .and_then(|hp| hp.encode_permission(&decision))
+            .ok_or_else(|| anyhow::anyhow!("agent of \"{name}\" takes no permission replies"))?;
+        self.send_permission_reply(&s, &child, name, request_id, response)
+    }
+
+    /// Sends a semantic [`protoagent_protocol::SessionControl`] command to a headless agent by
+    /// translating it through the session's `HeadlessProtocol` backend.
+    pub fn session_control(
+        &self,
+        name: &str,
+        control: protoagent_protocol::SessionControl,
+    ) -> anyhow::Result<serde_json::Value> {
+        let (s, child) = self.running_child(name)?;
+        anyhow::ensure!(s.headless, "session \"{name}\" is not headless");
+        anyhow::ensure!(
+            s.kind.caps().control_requests,
+            "agent of \"{name}\" takes no control requests"
+        );
+        let request = protoagent_core::backend::backend(s.kind)
+            .headless()
+            .and_then(|hp| hp.encode_control(&control))
+            .ok_or_else(|| anyhow::anyhow!("agent of \"{name}\" takes no control requests"))?;
+        Self::send_control_request(&s, &child, name, control.label(), &request)
+    }
+
     /// Writes the answer to a pending `can_use_tool` question to the agent's stdin, once. A
     /// question already answered or cancelled is refused: the CLI expects no second reply.
     pub fn answer_permission(
@@ -444,19 +481,7 @@ impl Manager {
         serde_json::from_value::<protoagent_core::feed::Answer>(response.clone())
             .map_err(|e| anyhow::anyhow!("not a permission answer: {e}"))?;
         let (s, child) = self.running_child(name)?;
-        anyhow::ensure!(
-            s.asks.lock().unwrap().remove(request_id),
-            "no pending question {request_id} in \"{name}\""
-        );
-        let line = serde_json::json!({
-            "type": "control_response",
-            "response": {"subtype": "success", "request_id": request_id, "response": response},
-        });
-        child.write(format!("{line}\n").as_bytes())?;
-        if s.on_turn(Event::Input) {
-            self.reg.notify();
-        }
-        Ok(())
+        self.send_permission_reply(&s, &child, name, request_id, response)
     }
 
     /// Sends a control request (`{"subtype": …, …}`) to a headless agent and returns the
@@ -478,6 +503,39 @@ impl Manager {
             s.kind.caps().control_requests,
             "agent of \"{name}\" takes no control requests"
         );
+        Self::send_control_request(&s, &child, name, subtype, &request)
+    }
+
+    fn send_permission_reply(
+        &self,
+        s: &Session,
+        child: &crate::pty::PtyChild,
+        name: &str,
+        request_id: &str,
+        response: serde_json::Value,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            s.asks.lock().unwrap().remove(request_id),
+            "no pending question {request_id} in \"{name}\""
+        );
+        let line = serde_json::json!({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": request_id, "response": response},
+        });
+        child.write(format!("{line}\n").as_bytes())?;
+        if s.on_turn(Event::Input) {
+            self.reg.notify();
+        }
+        Ok(())
+    }
+
+    fn send_control_request(
+        s: &Session,
+        child: &crate::pty::PtyChild,
+        name: &str,
+        subtype: &str,
+        request: &serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = format!("pa-{}", NEXT.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = std::sync::mpsc::channel();
