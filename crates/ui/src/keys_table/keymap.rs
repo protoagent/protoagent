@@ -81,6 +81,7 @@ pub(super) fn mac_own(a: Action) -> Option<&'static [&'static str]> {
         // Option arrows stay the shell's word jumps
         SplitRight => &["Cmd+D"],
         SplitDown => &["Cmd+Shift+D"],
+        ClosePane => &["Cmd+W"],
         FocusLeft => &["Cmd+Alt+Left"],
         FocusRight => &["Cmd+Alt+Right"],
         FocusUp => &["Cmd+Alt+Up"],

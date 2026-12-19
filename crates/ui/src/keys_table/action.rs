@@ -240,7 +240,7 @@ impl Action {
             // Warp layout (Linux): Ctrl+Shift+D/E split, W closes the pane
             SplitRight => &["Ctrl+Shift+D"],
             SplitDown => &["Ctrl+Shift+E"],
-            ClosePane => &["Ctrl+Shift+W"],
+            ClosePane => &["Ctrl+W", "Ctrl+Shift+W"],
             TabNext => &["Ctrl+Tab", "Ctrl+PageDown"],
             TabPrev => &["Ctrl+Shift+Tab", "Ctrl+PageUp"],
             FocusLeft => &["Alt+Left"],
