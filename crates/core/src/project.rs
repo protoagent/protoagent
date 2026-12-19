@@ -542,11 +542,10 @@ fn group_linked_by_profile<'a>(
     profiles: &'a [Profile],
     assignments: &'a [Assignment],
 ) -> Vec<(&'a Profile, Vec<(&'a str, &'a str)>)> {
-    let by_name: HashMap<&str, usize> = profiles
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (p.name.as_str(), i))
-        .collect();
+    let mut by_name: HashMap<&str, usize> = HashMap::with_capacity(profiles.len());
+    for (i, p) in profiles.iter().enumerate() {
+        by_name.entry(p.name.as_str()).or_insert(i);
+    }
     let mut buckets: Vec<Vec<(&str, &str)>> = vec![Vec::new(); profiles.len()];
     for a in assignments {
         if a.agent_session_id.is_empty() {
@@ -787,7 +786,10 @@ fn summary_jobs_from(
     profiles: &[Profile],
     summaries: &HashMap<String, crate::summary::Summary>,
 ) -> Vec<crate::summary::Job> {
-    let by_name: HashMap<&str, &Profile> = profiles.iter().map(|p| (p.name.as_str(), p)).collect();
+    let mut by_name: HashMap<&str, &Profile> = HashMap::with_capacity(profiles.len());
+    for p in profiles {
+        by_name.entry(p.name.as_str()).or_insert(p);
+    }
     let now = std::time::SystemTime::now();
     let mut jobs = Vec::new();
     for a in assignments {
