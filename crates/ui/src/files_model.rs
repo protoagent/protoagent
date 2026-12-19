@@ -663,6 +663,67 @@ pub fn syntax_for_path(path: &str) -> &'static str {
     }
 }
 
+/// True for text/code/config/Markdown file artifacts that should open in the built-in editor.
+/// Excludes images (including `.svg`), PDFs, archives, media, and unknown extensionless binaries.
+pub fn is_text_artifact_path(path: &str) -> bool {
+    let p = Path::new(path);
+    let ext = p
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "svg" {
+        return false;
+    }
+    if syntax_for_path(path) != "txt" {
+        return true;
+    }
+    if matches!(
+        ext.as_str(),
+        "txt"
+            | "text"
+            | "log"
+            | "csv"
+            | "tsv"
+            | "rst"
+            | "org"
+            | "tex"
+            | "bib"
+            | "env"
+            | "lock"
+            | "list"
+            | "map"
+            | "out"
+            | "err"
+    ) {
+        return true;
+    }
+    if ext.is_empty() {
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        return matches!(
+            name.as_str(),
+            "readme"
+                | "license"
+                | "licence"
+                | "changelog"
+                | "authors"
+                | "contributors"
+                | "notice"
+                | "todo"
+                | "hosts"
+                | "procfile"
+                | "gemfile"
+                | "rakefile"
+                | "brewfile"
+                | "podfile"
+                | "vagrantfile"
+        );
+    }
+    false
+}
+
 /// Heuristic binary check: NUL byte within the first 8 KiB.
 pub fn looks_binary(bytes: &[u8]) -> bool {
     let sample = &bytes[..bytes.len().min(8192)];

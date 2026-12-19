@@ -9,6 +9,9 @@ impl App {
         match msg {
             EditorMsg::Open { path, edit } => self.open_file_in_editor(path, edit),
             EditorMsg::OpenOn { node, path } => self.open_file_on(node, path, false),
+            EditorMsg::OpenInWindow { node, path, line } => {
+                self.open_file_in_window(node, path, line)
+            }
             EditorMsg::OpenPreview(path) => self.open_file_preview(path),
             EditorMsg::OpenAtLine { path, line, col } => self.open_file_at_line(path, line, col),
             EditorMsg::OpenExternal(path) => self.open_file_externally(path),
@@ -139,10 +142,16 @@ impl App {
         }
     }
 
-    /// Brings the Files workspace tab forward on `Screen::Terminal` (used by Quick Open and
-    /// file-open actions triggered while another screen or terminal tab is active).
+    /// Brings the Files workspace tab forward. When `Files` already lives in an auxiliary OS
+    /// window, activates it there without hijacking `self.screen` on the main window.
     pub(in crate::app::files) fn focus_files_workspace_tab(&mut self) {
         let files = SessionKey::files();
+        if let Some((at, idx)) = self.ws.locate(&files) {
+            if matches!(at.win, crate::workspace::Win::Os(_)) {
+                self.ws.activate(at, idx);
+                return;
+            }
+        }
         if self.screen != crate::Screen::Terminal || self.ws.focused_key() != Some(&files) {
             self.ws.open(&ProjectKey::local(""), &files, None);
             self.screen = crate::Screen::Terminal;
@@ -215,6 +224,30 @@ impl App {
     /// `open_file_in_editor` for a file on `node`.
     pub(crate) fn open_file_on(&mut self, node: NodeId, path: String, edit: bool) -> Task<Msg> {
         self.focus_files_workspace_tab();
+        self.open_file_tab(node, path, edit, None)
+    }
+
+    /// Opens `path` on `node` in the reusable auxiliary editor OS window without switching the
+    /// main window's active screen.
+    pub(crate) fn open_file_in_window(
+        &mut self,
+        node: NodeId,
+        path: String,
+        line: Option<usize>,
+    ) -> Task<Msg> {
+        let load = self.open_file_tab(node, path, line.is_some(), line.map(|l| (l, 0)));
+        let win = self.open_tab_in_window(SessionKey::files());
+        Task::batch([load, win])
+    }
+
+    /// Opens or activates a file tab in `self.files.editor` without touching workspace window/screen.
+    pub(crate) fn open_file_tab(
+        &mut self,
+        node: NodeId,
+        path: String,
+        edit: bool,
+        jump: Option<(usize, usize)>,
+    ) -> Task<Msg> {
         let key = FileTabKey {
             node,
             path: path.clone(),
@@ -223,7 +256,21 @@ impl App {
             self.files.editor.blur_active();
             self.files.editor.tabs[existing].preview = false;
             self.files.editor.active = Some(existing);
-            if edit {
+            let mut jump_task = Task::none();
+            if let Some((line, col)) = jump {
+                if let TabBody::Text(doc) = &mut self.files.editor.tabs[existing].body {
+                    if doc.is_markdown && doc.md_mode == MdMode::Preview {
+                        doc.md_mode = MdMode::Split;
+                    }
+                    doc.editor.request_focus();
+                    jump_task = doc
+                        .editor
+                        .update(&CodeMsg::GotoPosition(line, col))
+                        .map(|m| Msg::Files(FilesMsg::Editor(EditorMsg::Event(m))));
+                } else {
+                    self.files.editor.tabs[existing].pending_jump = Some((line, col));
+                }
+            } else if edit {
                 if let TabBody::Text(doc) = &mut self.files.editor.tabs[existing].body {
                     if doc.is_markdown && doc.md_mode == MdMode::Preview {
                         doc.md_mode = MdMode::Split;
@@ -231,7 +278,7 @@ impl App {
                     doc.editor.request_focus();
                 }
             }
-            return self.check_active_tab_external();
+            return Task::batch([self.check_active_tab_external(), jump_task]);
         }
         self.files.editor.blur_active();
         self.files.editor.evict_if_full();
@@ -248,7 +295,7 @@ impl App {
             preview: false,
             restored_md_mode: None,
             restored_wrap: None,
-            pending_jump: None,
+            pending_jump: jump,
         });
         self.files.editor.active = Some(self.files.editor.tabs.len() - 1);
         self.fetch_file_for_tab(key, gen, edit)
@@ -310,23 +357,9 @@ impl App {
 
     /// Opens `path` (or activates its existing tab) and jumps the cursor to 0-based `(line, col)`.
     pub(crate) fn open_file_at_line(&mut self, path: String, line: usize, col: usize) -> Task<Msg> {
-        let task = self.open_file_in_editor(path, true);
-        let Some(idx) = self.files.editor.active else {
-            return task;
-        };
-        if let TabBody::Text(doc) = &mut self.files.editor.tabs[idx].body {
-            if doc.is_markdown && doc.md_mode == MdMode::Preview {
-                doc.md_mode = MdMode::Split;
-            }
-            doc.editor.request_focus();
-            let jump = doc
-                .editor
-                .update(&CodeMsg::GotoPosition(line, col))
-                .map(|m| Msg::Files(FilesMsg::Editor(EditorMsg::Event(m))));
-            return Task::batch([task, jump]);
-        }
-        self.files.editor.tabs[idx].pending_jump = Some((line, col));
-        task
+        let node = self.files.node.clone();
+        self.focus_files_workspace_tab();
+        self.open_file_tab(node, path, true, Some((line, col)))
     }
 
     pub(crate) fn open_file_externally(&mut self, path: String) -> Task<Msg> {

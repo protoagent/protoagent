@@ -751,6 +751,13 @@ pub enum EditorMsg {
         node: NodeId,
         path: String,
     },
+    /// Opens `path` on `node` in a reusable auxiliary editor OS window without leaving the
+    /// main window's active screen; optionally jumps to 0-based `line`.
+    OpenInWindow {
+        node: NodeId,
+        path: String,
+        line: Option<usize>,
+    },
     /// Opens `path` into the reusable preview tab (italic title); pins if already open.
     OpenPreview(String),
     /// Opens `path` and jumps cursor to 0-based `(line, col)`.
@@ -885,6 +892,7 @@ impl App {
         match msg {
             EditorMsg::Open { .. }
             | EditorMsg::OpenOn { .. }
+            | EditorMsg::OpenInWindow { .. }
             | EditorMsg::OpenPreview(..)
             | EditorMsg::OpenAtLine { .. }
             | EditorMsg::OpenExternal(..)
