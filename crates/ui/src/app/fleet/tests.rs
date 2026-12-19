@@ -39,6 +39,7 @@ fn new_session_rows_keep_down_nodes_but_skip_them() {
         seen: 0,
         busy: false,
         last_polled: None,
+        last_machine_rev: None,
     });
     app.local_node().ok = true;
     app.local_node().home.cards = vec![card(&NodeId::local(), "/a", "alpha")];

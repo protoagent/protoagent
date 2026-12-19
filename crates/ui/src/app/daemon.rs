@@ -13,6 +13,8 @@ pub enum DaemonMsg {
     Tick,
     /// a node's daemon changed project data (`SessionsUpdate::projects_gen`)
     ProjectsChanged(NodeId, u64),
+    /// revision counters pushed by a node's daemon watch (`WatchDelta` or legacy `projects_gen`)
+    Revisions(NodeId, protoagent_protocol::WatchRevisions),
     /// session list pushed by a node's daemon watch; None — the daemon is unreachable
     Sessions(NodeId, Option<Vec<protoagent_protocol::SessionInfo>>),
     HomeLoaded(NodeId, HomeData),
@@ -51,6 +53,8 @@ pub struct NodeView {
     /// the last project generation the watch pushed; None — the daemon is down or too old to
     /// push it, so its projects are polled every tick
     pub projects_gen: Option<u64>,
+    /// the last revision counters pushed by `watch_delta` (all `None` on legacy `watch`)
+    pub revisions: protoagent_protocol::WatchRevisions,
     /// the colours this window kept locally went to the node's watch (`push_local_colors`)
     pub colors_pushed: bool,
 }
@@ -144,14 +148,18 @@ impl App {
     }
 
     /// Returns the reachable nodes whose projects should reload on this tick: nodes lacking
-    /// `projects_gen` (older daemons) reload every tick, while pushing nodes only reload on the
-    /// periodic safety tick while focused.
-    fn reload_due_nodes(&mut self) -> Vec<NodeId> {
+    /// `projects_gen` (older daemons) reload every tick; local and legacy remote daemons run
+    /// the periodic safety tick while focused; delta-capable remote daemons skip idle safety
+    /// reloads because they push `projects_gen` and `health_rev`.
+    pub(crate) fn reload_due_nodes(&mut self) -> Vec<NodeId> {
         self.ticks = self.ticks.wrapping_add(1);
         let safety = self.window_focused && self.ticks.is_multiple_of(SAFETY_TICKS);
         self.nodes
             .iter()
-            .filter(|(_, n)| n.ok && (n.projects_gen.is_none() || safety))
+            .filter(|(id, n)| {
+                n.ok && (n.projects_gen.is_none()
+                    || (safety && (id.is_local() || n.revisions.health_rev.is_none())))
+            })
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -200,10 +208,40 @@ impl App {
             DaemonMsg::ProjectsChanged(node, gen) => match self.nodes.get_mut(&node) {
                 Some(n) if n.projects_gen != Some(gen) => {
                     n.projects_gen = Some(gen);
+                    n.revisions.projects_gen = Some(gen);
                     self.reload(Some(&node))
                 }
                 _ => Task::none(),
             },
+            DaemonMsg::Revisions(node, rev) => {
+                let (reload_home, poll_gh, poll_linear) = match self.nodes.get_mut(&node) {
+                    Some(n) => {
+                        let prev = n.revisions;
+                        let reload = (rev.projects_gen.is_some()
+                            && n.projects_gen != rev.projects_gen)
+                            || (rev.health_rev.is_some() && prev.health_rev != rev.health_rev);
+                        let gh = rev.github_rev.is_some() && prev.github_rev != rev.github_rev;
+                        let linear = rev.linear_rev.is_some() && prev.linear_rev != rev.linear_rev;
+                        n.revisions = rev;
+                        if rev.projects_gen.is_some() {
+                            n.projects_gen = rev.projects_gen;
+                        }
+                        (reload, gh, linear)
+                    }
+                    None => return Task::none(),
+                };
+                let mut tasks = Vec::new();
+                if reload_home {
+                    tasks.push(self.reload(Some(&node)));
+                }
+                if poll_gh {
+                    tasks.push(self.gh_poll_node(&node));
+                }
+                if poll_linear {
+                    tasks.push(self.linear_poll_node(&node));
+                }
+                Task::batch(tasks)
+            }
             DaemonMsg::Sessions(node, list) => {
                 // a node the window no longer holds: its watch is about to end
                 let Some(n) = self.nodes.get_mut(&node) else {
@@ -212,7 +250,13 @@ impl App {
                 n.ok = list.is_some();
                 if list.is_none() {
                     n.projects_gen = None; // the next watch counts from its own start
+                    n.revisions = Default::default();
                     n.colors_pushed = false; // a restarted daemon may be a newer one
+                    n.gh.reset_poll_state();
+                    n.linear.reset_poll_state();
+                    if let Some(r) = self.fl.fleet.get_mut(&node) {
+                        r.last_machine_rev = None;
+                    }
                 }
                 if let Some(l) = &list {
                     for id in crate::termworker::newly_running(&n.sessions, l) {

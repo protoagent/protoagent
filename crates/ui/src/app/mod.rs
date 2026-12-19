@@ -1,6 +1,8 @@
 //! `App::handle` split by domain: each module handles its group of `Msg` variants.
 
 mod daemon;
+#[cfg(test)]
+pub(crate) use daemon::SAFETY_TICKS;
 mod drag;
 pub mod favicon;
 pub use favicon::host as favicon_host;

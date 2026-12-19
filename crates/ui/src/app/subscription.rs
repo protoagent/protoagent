@@ -17,34 +17,41 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
                 if tx.is_closed() {
                     return;
                 }
-                if let Ok(mut w) = daemon.connect().and_then(|c| c.watch()) {
+                if let Ok(mut w) = daemon.connect().and_then(|c| c.watch_best()) {
                     down_sent = false;
                     // per connection: a restarted daemon counts from 0 again
-                    let mut gen = None;
-                    let mut last = None;
-                    while let Ok(u) = w.next_full() {
+                    let mut last_revs: Option<protoagent_protocol::WatchRevisions> = None;
+                    while let Ok(ev) = w.next_event() {
                         if !node.is_local() {
                             if let Some(t) = daemon::tunnel(&node) {
                                 t.note_activity();
                             }
                         }
-                        // the daemon's 5 s heartbeat repeats the list: each one swapped every
-                        // project's sessions and rebuilt the view
-                        if last.as_ref() != Some(&u.sessions) {
-                            last = Some(u.sessions.clone());
-                            let msg =
-                                Msg::Daemon(DaemonMsg::Sessions(node.clone(), Some(u.sessions)));
-                            if tx.send(msg).is_err() {
-                                return;
+                        match ev {
+                            protoagent_protocol::client::WatchEvent::Keepalive => {
+                                if tx.is_closed() {
+                                    return; // the keepalive no longer sends: the window may be gone
+                                }
                             }
-                        } else if tx.is_closed() {
-                            return; // the heartbeat no longer sends: the window may be gone
-                        }
-                        if let Some(g) = u.projects_gen.filter(|g| Some(*g) != gen) {
-                            gen = Some(g);
-                            let msg = Msg::Daemon(DaemonMsg::ProjectsChanged(node.clone(), g));
-                            if tx.send(msg).is_err() {
-                                return;
+                            protoagent_protocol::client::WatchEvent::Update {
+                                sessions,
+                                revisions,
+                            } => {
+                                if let Some(list) = sessions {
+                                    let msg =
+                                        Msg::Daemon(DaemonMsg::Sessions(node.clone(), Some(list)));
+                                    if tx.send(msg).is_err() {
+                                        return;
+                                    }
+                                }
+                                if last_revs != Some(revisions) {
+                                    last_revs = Some(revisions);
+                                    let msg =
+                                        Msg::Daemon(DaemonMsg::Revisions(node.clone(), revisions));
+                                    if tx.send(msg).is_err() {
+                                        return;
+                                    }
+                                }
                             }
                         }
                     }

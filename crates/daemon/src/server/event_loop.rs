@@ -8,14 +8,14 @@ use super::{
     HANDSHAKE_TIMEOUT, MAX_CONNS, WRITE_TIMEOUT,
 };
 use crate::hub::{HubEvent, HubRx};
-use crate::manager::Manager;
+use crate::manager::{diff_sessions, Manager, WatchSnapshot};
 use crate::registry::Session;
 use crossbeam_channel::TryRecvError;
 use mio::net::{UnixListener as MioListener, UnixStream as MioStream};
 use mio::{Events, Interest, Poll, Token, Waker};
 use protoagent_protocol::{
-    AttachEvent, AttachMode, Hello, HelloAck, Request, WireRequest, FLAG_BINARY, MAX_FRAME,
-    PROTO_VERSION,
+    AttachEvent, AttachMode, Hello, HelloAck, Request, WatchDeltaFrame, WireRequest, FLAG_BINARY,
+    MAX_FRAME, PROTO_VERSION,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
@@ -29,6 +29,7 @@ const WAKER_TOKEN: Token = Token(1);
 const FIRST_CONN_TOKEN: usize = 2;
 
 const WATCH_HEARTBEAT: Duration = Duration::from_secs(5);
+const WATCH_DELTA_PING: &[u8] = br#"{"type":"ping"}"#;
 const ATTACH_WRITE_BACKPRESSURE: usize = 512 * 1024;
 const MAX_READ_BUF_KEEP: usize = 64 * 1024;
 const MAX_READ_BUF_BYTES: usize = (MAX_FRAME as usize) + 5 + 8192;
@@ -74,6 +75,10 @@ enum ConnState {
     },
     Watch {
         last: Option<Arc<[u8]>>,
+        last_written: Instant,
+    },
+    WatchDelta {
+        last: Arc<WatchSnapshot>,
         last_written: Instant,
     },
     Attach {
@@ -291,7 +296,9 @@ impl Conn {
             } => {
                 session.hub.unsubscribe(*sub_id);
             }
-            ConnState::Handshake { .. } | ConnState::Watch { .. } => {}
+            ConnState::Handshake { .. }
+            | ConnState::Watch { .. }
+            | ConnState::WatchDelta { .. } => {}
         }
     }
 }
@@ -359,6 +366,7 @@ pub fn serve_listener_with_timeouts(
     let mut next_token: usize = FIRST_CONN_TOKEN;
     let mut last_watch_gen = manager.reg.generation();
     let mut accept_paused_until: Option<Instant> = None;
+    let ping_bytes: Arc<[u8]> = Arc::from(WATCH_DELTA_PING);
 
     while !stop.load(Ordering::Acquire) {
         if let Err(e) = poll.poll(&mut events, Some(poll_timeout)) {
@@ -481,6 +489,8 @@ pub fn serve_listener_with_timeouts(
             last_watch_gen = cur_watch_gen;
         }
         let now = Instant::now();
+        let mut cur_snap: Option<Arc<WatchSnapshot>> = None;
+        let mut delta_cache: HashMap<u64, Option<Arc<[u8]>>> = HashMap::new();
 
         for (&tok, conn) in &mut conns {
             if to_close.contains(&tok) {
@@ -497,7 +507,7 @@ pub fn serve_listener_with_timeouts(
                 to_close.insert(tok);
                 continue;
             }
-            let watch_to_send = match &mut conn.state {
+            let watch_to_send: Option<Arc<[u8]>> = match &mut conn.state {
                 ConnState::Watch { last, last_written } => {
                     let due_hb = now.duration_since(*last_written) >= WATCH_HEARTBEAT;
                     if watch_changed || due_hb {
@@ -509,6 +519,50 @@ pub fn serve_listener_with_timeouts(
                         } else {
                             None
                         }
+                    } else {
+                        None
+                    }
+                }
+                ConnState::WatchDelta { last, last_written } => {
+                    let due_hb = now.duration_since(*last_written) >= WATCH_HEARTBEAT;
+                    if watch_changed && last.gen != cur_watch_gen {
+                        let snap =
+                            cur_snap.get_or_insert_with(|| manager.watch_snapshot(cur_watch_gen));
+                        let prev_gen = last.gen;
+                        let delta_bytes = delta_cache
+                            .entry(prev_gen)
+                            .or_insert_with(|| {
+                                let (changed, removed) =
+                                    diff_sessions(&last.sessions, &snap.sessions);
+                                let rev_changed = last.revisions() != snap.revisions();
+                                if changed.is_empty() && removed.is_empty() && !rev_changed {
+                                    return None;
+                                }
+                                let frame = WatchDeltaFrame::Delta {
+                                    changed,
+                                    removed,
+                                    projects_gen: snap.projects_gen,
+                                    health_rev: snap.health_rev,
+                                    machine_rev: snap.machine_rev,
+                                    github_rev: snap.github_rev,
+                                    linear_rev: snap.linear_rev,
+                                };
+                                serde_json::to_vec(&frame).ok().map(Into::into)
+                            })
+                            .clone();
+                        *last = Arc::clone(snap);
+                        if let Some(bytes) = delta_bytes {
+                            *last_written = now;
+                            Some(bytes)
+                        } else if due_hb {
+                            *last_written = now;
+                            Some(Arc::clone(&ping_bytes))
+                        } else {
+                            None
+                        }
+                    } else if due_hb {
+                        *last_written = now;
+                        Some(Arc::clone(&ping_bytes))
                     } else {
                         None
                     }
@@ -605,7 +659,7 @@ fn process_incoming(
             ConnState::Control {
                 in_flight: Some(_), ..
             } => return true,
-            ConnState::Watch { .. } => return true,
+            ConnState::Watch { .. } | ConnState::WatchDelta { .. } => return true,
             ConnState::Attach {
                 close_after_flush: true,
                 ..
@@ -687,6 +741,21 @@ fn process_incoming(
                         conn.enqueue_frame(&bytes, false);
                         conn.state = ConnState::Watch {
                             last: Some(bytes),
+                            last_written: Instant::now(),
+                        };
+                        return true;
+                    }
+                    Request::WatchDelta => {
+                        conn.enqueue_response(&ServerResponse {
+                            id: req_id,
+                            ok: true,
+                            ..Default::default()
+                        });
+                        let seen = manager.reg.generation();
+                        let snap = manager.watch_snapshot(seen);
+                        conn.enqueue_frame(&snap.snapshot_bytes, false);
+                        conn.state = ConnState::WatchDelta {
+                            last: snap,
                             last_written: Instant::now(),
                         };
                         return true;
@@ -799,7 +868,7 @@ fn process_incoming(
                     }
                 }
             }
-            ConnState::Watch { .. } => return true,
+            ConnState::Watch { .. } | ConnState::WatchDelta { .. } => return true,
         }
     }
 }

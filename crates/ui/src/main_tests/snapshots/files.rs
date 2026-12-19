@@ -54,6 +54,7 @@ fn files_screen() {
         seen: 0,
         busy: false,
         last_polled: None,
+        last_machine_rev: None,
     });
     app.nodes.entry(NodeId::new("gpu")).or_default();
     let _ = app.handle(Msg::Files(FilesMsg::OpenNode(NodeId::local())));

@@ -965,6 +965,52 @@ impl Connection {
         })
     }
 
+    /// Opens an incremental delta watch stream (`Request::WatchDelta`). Older daemons reject it;
+    /// prefer [`watch_best`](Self::watch_best) for automatic fallback to [`watch`](Self::watch).
+    pub fn watch_delta(mut self) -> Result<WatchDeltaStream> {
+        self.call_ok(&Request::WatchDelta)?;
+        let _ = self.set_io_timeout(None);
+        Ok(WatchDeltaStream {
+            reader: self.reader,
+        })
+    }
+
+    /// Opens [`watch_delta`](Self::watch_delta) when supported, falling back cleanly to legacy
+    /// [`watch`](Self::watch) when the daemon lacks `cap::WATCH_DELTA` or replies with an
+    /// unknown-request error.
+    pub fn watch_best(mut self) -> Result<WatchClient> {
+        let mode = if !self.lacks(super::cap::WATCH_DELTA) {
+            match self.call_ok(&Request::WatchDelta) {
+                Ok(()) => {
+                    let _ = self.set_io_timeout(None);
+                    WatchClientMode::Delta {
+                        sessions: std::collections::BTreeMap::new(),
+                    }
+                }
+                Err(e) if super::is_unknown_request(&e) => {
+                    self.call_ok(&Request::Watch)?;
+                    let _ = self.set_io_timeout(None);
+                    WatchClientMode::Legacy {
+                        last_sessions: None,
+                        last_projects_gen: None,
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            self.call_ok(&Request::Watch)?;
+            let _ = self.set_io_timeout(None);
+            WatchClientMode::Legacy {
+                last_sessions: None,
+                last_projects_gen: None,
+            }
+        };
+        Ok(WatchClient {
+            reader: self.reader,
+            mode,
+        })
+    }
+
     /// Attaches to the session's output from the tail; see [`attach_at`](Self::attach_at).
     ///
     /// ```no_run
@@ -1209,6 +1255,143 @@ impl WatchStream {
     /// The next frame whole, with the project generation.
     pub fn next_full(&mut self) -> Result<super::SessionsUpdate> {
         Ok(read_json(&mut self.reader)?)
+    }
+}
+
+/// A connection subscribed to incremental delta watch updates; returned by
+/// [`Connection::watch_delta`].
+pub struct WatchDeltaStream {
+    reader: BufReader<UnixStream>,
+}
+
+impl WatchDeltaStream {
+    /// The next delta frame or idle keepalive ping; an error means the daemon went away.
+    pub fn next_frame(&mut self) -> Result<super::WatchDeltaFrame> {
+        Ok(read_json(&mut self.reader)?)
+    }
+}
+
+/// Event yielded by [`WatchClient::next_event`].
+#[derive(Debug, Clone)]
+pub enum WatchEvent {
+    /// Session list and/or revision tokens changed.
+    /// `sessions` is `Some` on initial snapshot or when sessions actually changed; `None`
+    /// when only revision tokens moved.
+    Update {
+        sessions: Option<Vec<SessionInfo>>,
+        revisions: super::WatchRevisions,
+    },
+    /// Idle keepalive (no state change).
+    Keepalive,
+}
+
+enum WatchClientMode {
+    Delta {
+        sessions: std::collections::BTreeMap<String, SessionInfo>,
+    },
+    Legacy {
+        last_sessions: Option<Vec<SessionInfo>>,
+        last_projects_gen: Option<u64>,
+    },
+}
+
+/// Watch client supporting incremental `WatchDelta` with automatic fallback to legacy `Watch`.
+pub struct WatchClient {
+    reader: BufReader<UnixStream>,
+    mode: WatchClientMode,
+}
+
+impl WatchClient {
+    /// True when the connection negotiated the incremental `WatchDelta` stream.
+    pub fn is_delta(&self) -> bool {
+        matches!(self.mode, WatchClientMode::Delta { .. })
+    }
+
+    /// Reads the next event from the watch stream; an error means the daemon went away.
+    pub fn next_event(&mut self) -> Result<WatchEvent> {
+        match &mut self.mode {
+            WatchClientMode::Delta { sessions } => {
+                let frame: super::WatchDeltaFrame = read_json(&mut self.reader)?;
+                match frame {
+                    super::WatchDeltaFrame::Ping => Ok(WatchEvent::Keepalive),
+                    super::WatchDeltaFrame::Snapshot {
+                        sessions: list,
+                        projects_gen,
+                        health_rev,
+                        machine_rev,
+                        github_rev,
+                        linear_rev,
+                    } => {
+                        sessions.clear();
+                        for info in list {
+                            sessions.insert(info.name.clone(), info);
+                        }
+                        Ok(WatchEvent::Update {
+                            sessions: Some(sessions.values().cloned().collect()),
+                            revisions: super::WatchRevisions {
+                                projects_gen: Some(projects_gen),
+                                health_rev: Some(health_rev),
+                                machine_rev: Some(machine_rev),
+                                github_rev: Some(github_rev),
+                                linear_rev: Some(linear_rev),
+                            },
+                        })
+                    }
+                    super::WatchDeltaFrame::Delta {
+                        changed,
+                        removed,
+                        projects_gen,
+                        health_rev,
+                        machine_rev,
+                        github_rev,
+                        linear_rev,
+                    } => {
+                        let any_session = !changed.is_empty() || !removed.is_empty();
+                        for name in removed {
+                            sessions.remove(&name);
+                        }
+                        for info in changed {
+                            sessions.insert(info.name.clone(), info);
+                        }
+                        Ok(WatchEvent::Update {
+                            sessions: any_session.then(|| sessions.values().cloned().collect()),
+                            revisions: super::WatchRevisions {
+                                projects_gen: Some(projects_gen),
+                                health_rev: Some(health_rev),
+                                machine_rev: Some(machine_rev),
+                                github_rev: Some(github_rev),
+                                linear_rev: Some(linear_rev),
+                            },
+                        })
+                    }
+                }
+            }
+            WatchClientMode::Legacy {
+                last_sessions,
+                last_projects_gen,
+            } => {
+                let u: super::SessionsUpdate = read_json(&mut self.reader)?;
+                let sessions_changed = last_sessions.as_ref() != Some(&u.sessions);
+                let gen_changed = *last_projects_gen != u.projects_gen;
+                if !sessions_changed && !gen_changed {
+                    return Ok(WatchEvent::Keepalive);
+                }
+                *last_projects_gen = u.projects_gen;
+                let sessions = if sessions_changed {
+                    *last_sessions = Some(u.sessions.clone());
+                    Some(u.sessions)
+                } else {
+                    None
+                };
+                Ok(WatchEvent::Update {
+                    sessions,
+                    revisions: super::WatchRevisions {
+                        projects_gen: u.projects_gen,
+                        ..Default::default()
+                    },
+                })
+            }
+        }
     }
 }
 

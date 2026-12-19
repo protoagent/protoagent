@@ -398,6 +398,7 @@ fn integrations(
             });
             if r.is_ok() {
                 github::invalidate(&manager.github, &url);
+                manager.reg.github_changed();
             }
             gh_answer(r.map(|()| serde_json::Value::Null))
         }
@@ -444,6 +445,7 @@ fn integrations(
                 parsed.and_then(|act| with_github(manager, |c| github::pr_action(c, &url, &act)));
             if r.is_ok() {
                 github::invalidate(&manager.github, &url);
+                manager.reg.github_changed();
             }
             gh_answer(r.map(|()| serde_json::Value::Null))
         }

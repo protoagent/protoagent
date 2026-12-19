@@ -83,8 +83,8 @@ to remote daemons over SSH and manages their sessions just like local ones.
 | Transport | TCP+TLS, `--listen` | SSH tunnel to daemon unix socket (D5); no network listener |
 | Auth, pairing, ACL, audit | token/certificate | none and not needed with SSH: all protection is 0700 permissions on home dir and node `authorized_keys`; `Hello.auth` is ignored |
 | Cursor-attach | M6 | implemented (`after_off`) |
-| Heartbeat | 5s | `watch` has its own; channel kept alive by ssh `ServerAliveInterval` |
-| Subscriptions, Ping, zstd, batching | yes | no; `watch` covers sessions/status topics and per-session metrics |
+| Heartbeat | 5s | `watch_delta` sends 15-byte `{"type":"ping"}` (legacy `watch` repeats full list); SSH channel kept alive by `ServerAliveInterval` |
+| Subscriptions, Ping, zstd, batching | yes | `watch_delta` (`cap::WATCH_DELTA`) pushes incremental session diffs + `projects_gen`/`health_rev`/`machine_rev`/`github_rev`/`linear_rev` and 5 s `ping` keepalives; no zstd or multiplexing yet |
 | Node stats | CPU/RAM/disks | `machine` + per-session metrics, gauges on the node screen |
 | Reading assignments, git, GitHub | via protocol | node daemon only: `projects` / `project` / `assignments`, branches via node `git`, GitHub via node token |
 | Node selection | `{node, …}` in actions | node = socket (`Connection::connect_to`), no field in `Request`; CLI `--node` |
@@ -164,8 +164,12 @@ to remote daemons over SSH and manages their sessions just like local ones.
   (`viewer`, `problem`, `rate`, `entries`, `remotes`). `problem: {"kind":"no_token"}` renders as
   "No GitHub token on <node>". Actions: `github_pr` (mergeability, failed job),
   `github_merge {url, head_oid}` (the node re-reads the PR and merges, `expectedHeadOid` = what the
-  user confirmed), `github_ci_log {url, lines}` (log tail). The UI queries `github` on
-  every Tick and never contacts GitHub directly. If the daemon lacks these requests (or crashed), the UI shows the last known data and a "daemon
+  user confirmed), `github_ci_log {url, lines}` (log tail). On legacy daemons the UI queries
+  `github` on every Tick; on `watch_delta` daemons the UI fetches `Health`, `Machine`, `Github`, and
+  `Linear` when their pushed revision counters move (plus slower 30 s / 120 s / 60 s fallback
+  refreshes when targets exist, and zero steady-state RPCs on idle remote nodes beyond 15-byte
+  `{"type":"ping"}` keepalives). The UI never contacts GitHub directly. If the daemon lacks these
+  requests (or crashed), the UI shows the last known data and a "daemon
   unavailable" state without hitting GitHub itself (the local poller was removed in stage 4).
   "No GitHub token on <node>" is shown in the inspector and on the node screen.
 

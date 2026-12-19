@@ -512,6 +512,7 @@ mod tooltip_tests {
             seen: 0,
             busy: false,
             last_polled: None,
+            last_machine_rev: None,
         }
     }
 

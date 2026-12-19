@@ -838,6 +838,7 @@ fn fleet_tick_skips_recently_polled_remote_off_node_screen() {
         seen: 0,
         busy: false,
         last_polled: Some(std::time::Instant::now()),
+        last_machine_rev: None,
     });
     app.screen = Screen::Home;
     let t0 = app.fl.fleet.nodes[0].last_polled.unwrap();
@@ -847,4 +848,82 @@ fn fleet_tick_skips_recently_polled_remote_off_node_screen() {
     app.screen = Screen::Node(id);
     let _ = app.fleet_tick();
     assert!(app.fl.fleet.nodes[0].busy);
+}
+
+#[test]
+fn idle_remote_node_produces_no_steady_state_rpcs_on_ticks() {
+    let mut app = App::default();
+    let id = NodeId::new("remote-delta");
+    let node = protoagent_core::client::nodes::Node {
+        id: id.to_string(),
+        host: "example.invalid".into(),
+        socket: "/s".into(),
+        label: String::new(),
+        icon: String::new(),
+    };
+    app.fl.fleet.nodes.push(fleet::Remote {
+        node,
+        state: protoagent_core::client::nodes::NodeState::Connected,
+        latency_ms: 0,
+        machine: None,
+        seen: 0,
+        busy: false,
+        last_polled: None,
+        last_machine_rev: None,
+    });
+    app.nodes.entry(id.clone()).or_default().ok = true;
+    app.screen = Screen::Home;
+    app.window_focused = true;
+
+    let initial_revs = protoagent_protocol::WatchRevisions {
+        projects_gen: Some(1),
+        health_rev: Some(1),
+        machine_rev: Some(1),
+        github_rev: Some(1),
+        linear_rev: Some(1),
+    };
+    let _ = app.handle_daemon(DaemonMsg::Revisions(id.clone(), initial_revs));
+    let _ = app.fleet_tick();
+    let _ = app.gh_poll();
+    // Simulate initial responses finishing without keeping requests in flight.
+    app.fl.fleet.nodes[0].busy = false;
+    let _ = app.handle_gh(
+        id.clone(),
+        Ok(protoagent_core::github::View {
+            problem: Some(protoagent_core::github::Problem::NoToken),
+            ..Default::default()
+        }),
+    );
+    let _ = app.handle_linear(id.clone(), Err("offline test".into()));
+
+    // Across 30 ticks (2x SAFETY_TICKS = 60 simulated seconds), an idle remote node with
+    // watch_delta revisions emits zero reload, fleet::poll, Github, or Linear RPCs.
+    for _ in 0..(crate::app::SAFETY_TICKS * 2) {
+        let _ = app.fleet_tick();
+        let _ = app.gh_poll();
+        assert!(!app.reload_due_nodes().contains(&id));
+        assert!(!app.fl.fleet.nodes[0].busy, "unexpected fleet::poll RPC");
+        assert!(!app.gh(&id).busy_for_test(), "unexpected Github RPC");
+        assert!(
+            !app.node(&id).linear.busy_for_test(),
+            "unexpected Linear RPC"
+        );
+    }
+
+    // Bumping revisions immediately re-triggers the corresponding polls.
+    let bumped = protoagent_protocol::WatchRevisions {
+        machine_rev: Some(2),
+        github_rev: Some(2),
+        ..initial_revs
+    };
+    let _ = app.handle_daemon(DaemonMsg::Revisions(id.clone(), bumped));
+    assert!(
+        app.gh(&id).busy_for_test(),
+        "github_rev bump must trigger Github poll"
+    );
+    let _ = app.fleet_tick();
+    assert!(
+        app.fl.fleet.nodes[0].busy,
+        "machine_rev bump must trigger fleet::poll"
+    );
 }
