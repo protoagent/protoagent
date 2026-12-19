@@ -172,14 +172,13 @@ impl App {
                         if let TabBody::Text(doc) = &mut self.files.editor.tabs[idx].body {
                             let buf = doc.editor.content();
                             let lines = unified_diff_lines(&disk_text, &buf, 3);
-                            doc.diff_view = Some(DiffOverlay {
-                                title: format!("Diff: disk (-) vs unsaved buffer (+) · {name}"),
-                                lang: doc.syntax,
+                            doc.diff_view = Some(DiffOverlay::new(
+                                format!("Diff: disk (-) vs unsaved buffer (+) · {name}"),
+                                doc.syntax,
                                 lines,
-                                mode: DiffViewMode::Unified,
-                                is_conflict: true,
-                                confirm_revert: false,
-                            });
+                                DiffViewMode::Unified,
+                                true,
+                            ));
                         }
                     }
                     Err(e) => {
@@ -198,14 +197,13 @@ impl App {
                         doc.diff_view = None;
                     } else if let Some(git) = &doc.git_diff {
                         if !git.unified.is_empty() {
-                            doc.diff_view = Some(DiffOverlay {
-                                title: format!("Git diff vs HEAD · {name}"),
-                                lang: doc.syntax,
-                                lines: parse_unified_diff(&git.unified),
-                                mode: DiffViewMode::Unified,
-                                is_conflict: false,
-                                confirm_revert: false,
-                            });
+                            doc.diff_view = Some(DiffOverlay::new(
+                                format!("Git diff vs HEAD · {name}"),
+                                doc.syntax,
+                                parse_unified_diff(&git.unified),
+                                DiffViewMode::Unified,
+                                false,
+                            ));
                         }
                     }
                 }
@@ -220,6 +218,23 @@ impl App {
                     .and_then(|d| d.diff_view.as_mut())
                 {
                     overlay.mode = mode;
+                    overlay.scroll_y = 0.0;
+                }
+                Task::none()
+            }
+            EditorMsg::DiffScrolled {
+                offset_y,
+                viewport_h,
+            } => {
+                if let Some(overlay) = self
+                    .files
+                    .editor
+                    .active_tab_mut()
+                    .and_then(OpenFileTab::text_doc_mut)
+                    .and_then(|d| d.diff_view.as_mut())
+                {
+                    overlay.scroll_y = offset_y;
+                    overlay.viewport_h = viewport_h;
                 }
                 Task::none()
             }

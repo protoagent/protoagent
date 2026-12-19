@@ -452,22 +452,26 @@ pub(in crate::views) fn diff_overlay_view(overlay: &DiffOverlay) -> El<'_> {
         .width(Length::Fill)
         .style(|_| surface(RAISED, LINE, 0.0));
 
-    let diff_content: El<'_> = if overlay.lines.is_empty() {
+    let diff_content: El<'_> = if overlay.precomputed.is_empty() {
         container(t("No textual differences.", T_META, FG_3))
             .padding(SP3)
             .into()
     } else {
-        components::view_diff(
-            &overlay.lines,
-            components::DiffRenderOpts {
-                lang: overlay.lang,
-                shown: overlay.lines.len(),
-                mode: overlay.mode,
-            },
+        components::view_precomputed_diff(
+            &overlay.precomputed,
+            overlay.mode,
+            overlay.scroll_y,
+            overlay.viewport_h,
         )
     };
 
     let body = scrollable(diff_content)
+        .on_scroll(|vp| {
+            Msg::Files(FilesMsg::Editor(EditorMsg::DiffScrolled {
+                offset_y: vp.absolute_offset().y,
+                viewport_h: vp.bounds().height,
+            }))
+        })
         .width(Length::Fill)
         .height(Length::Fill);
 
