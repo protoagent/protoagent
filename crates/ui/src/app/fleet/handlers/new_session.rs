@@ -51,10 +51,19 @@ impl App {
                 return Task::done(msg);
             }
             FleetMsg::NewSetup(open) => {
-                let live = self.new_session_pick().is_some();
+                let pick = self.new_session_pick().map(|w| w.project);
                 if let Some(Dialog::NewSession { setup, .. }) = &mut self.fl.dialog {
                     match (open, setup.is_some()) {
-                        (true, false) if live => *setup = Some(0),
+                        (true, false) => {
+                            if let Some(project) = pick {
+                                *setup = Some(0);
+                                return self.fetch_agent_catalog(
+                                    project.node,
+                                    Some(project.path),
+                                    false,
+                                );
+                            }
+                        }
                         (false, true) => {
                             *setup = None;
                             return iced::widget::operation::focus(NEW_INPUT);

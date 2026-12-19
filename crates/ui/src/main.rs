@@ -342,11 +342,6 @@ fn done(r: anyhow::Result<String>, session: Option<SessionKey>) -> Msg {
 impl App {
     fn boot() -> (Self, Task<Msg>) {
         let mut app = App::from_ui(persist::load_ui_state());
-        let agy_cache = protoagent_core::paths::home().join("cache/agy-models.json");
-        if let Some(cached) = protoagent_core::detect::load_cached_agy_models(&agy_cache) {
-            app.launch.agy_models = cached;
-            app.launch.agy_models_gen = app.launch.agy_models_gen.wrapping_add(1);
-        }
         let (d1, d2) = (Daemon::local(), Daemon::local());
         // the nodes of nodes.json and their tunnels from the start, not from the first tick
         let fleet = app.fleet_tick();
@@ -361,15 +356,6 @@ impl App {
                 |h| Msg::Daemon(DaemonMsg::HomeLoaded(NodeId::local(), h)),
             ),
         ];
-        if protoagent_core::detect::agy_models_stale(
-            &agy_cache,
-            std::time::Duration::from_secs(6 * 3600),
-        ) {
-            tasks.push(perform(
-                move || protoagent_core::detect::refresh_agy_models(&agy_cache).unwrap_or_default(),
-                |models| Msg::View(ViewMsg::AgyModelsLoaded(models)),
-            ));
-        }
         if !cfg!(test) && std::env::var("PROTOAGENT_UI_SHOT").is_err() {
             tasks.push(perform(
                 || {
@@ -745,14 +731,20 @@ impl App {
                     .unwrap_or(&[]),
                 _ => &[],
             };
+            let modal_node = match kind {
+                modal::Kind::Role { project, .. } => project.node.clone(),
+                _ => self
+                    .current_project()
+                    .map(|p| p.node)
+                    .unwrap_or_else(NodeId::local),
+            };
             layers.push(modal::view(
                 kind,
                 &self.fields,
                 &self.launch.opts,
                 &self.roles.prompt,
                 &self.keys.map,
-                &self.launch.agy_models,
-                &self.launch.agy_custom_agents,
+                self.launch.node_catalogs(&modal_node),
                 project_commands,
             ));
         }

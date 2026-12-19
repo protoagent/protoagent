@@ -71,12 +71,15 @@ impl App {
                 .map(|a| (a.clone(), Msg::View(ViewMsg::SetAgent(a))))
                 .collect(),
         }];
+        let node = self
+            .new_session_pick()
+            .map(|w| w.project.node)
+            .unwrap_or_else(NodeId::local);
         let set = |o| Msg::View(ViewMsg::SetLaunch(o));
         for f in crate::modal::launch_fields(
             &self.launch.agent,
             &self.launch.opts,
-            &self.launch.agy_models,
-            &self.launch.agy_custom_agents,
+            self.launch.node_catalogs(&node),
         ) {
             rows.push(SetupRow {
                 title: f.title,

@@ -724,29 +724,29 @@ pub(crate) fn ram_gb(ram: &str) -> f32 {
 }
 
 /// Returns cached [`ComposerDefaults`] for `t`, rebuilding only when
-/// `(kind, agent, args, agy_models_gen)` changes.
+/// `(kind, agent, args, catalog_gen)` changes.
 fn cached_composer_defaults(
     app: &App,
     t: &TermScreen,
     kind: protoagent_core::agent::AgentKind,
     a: &Assignment,
 ) -> Arc<super::feed::ComposerDefaults> {
-    let agy_gen = app.launch.agy_models_gen;
+    let catalog_gen = app.launch.catalog_gen;
     if let Some(cached) = t.composer_defaults_cache.lock().unwrap().as_ref() {
         if cached.kind == kind
-            && cached.agy_models_gen == agy_gen
+            && cached.catalog_gen == catalog_gen
             && cached.agent == a.agent
             && cached.args == a.args
         {
             return Arc::clone(&cached.defaults);
         }
     }
-    let defaults = Arc::new(app.composer_defaults_for(kind, a));
+    let defaults = Arc::new(app.composer_defaults_for_node(&t.session.node, kind, a));
     *t.composer_defaults_cache.lock().unwrap() = Some(crate::workspace::CachedComposerDefaults {
         kind,
         agent: a.agent.clone(),
         args: a.args.clone(),
-        agy_models_gen: agy_gen,
+        catalog_gen,
         defaults: Arc::clone(&defaults),
     });
     defaults

@@ -126,6 +126,17 @@ legacy `Request::AnswerPermission` / `Request::Control` when `HelloAck::caps` om
 `cap::SEMANTIC_CONTROL` or on `is_unknown_request`. The legacy request variants remain supported
 on the daemon for older clients.
 
+### Per-Node Agent Catalogs (`cap::AGENT_CATALOG`)
+
+`Request::AgentCatalog { workdir, refresh }` returns `Vec<AgentCatalog>` (`crates/protocol/src/catalog.rs`):
+each entry carries `kind: AgentKind`, `models: Vec<CatalogModel>` (`id`, `label`, `efforts`), and
+`custom_agents: Vec<String>` discovered on that daemon's host. Daemons refresh stale (or explicitly
+requested) CLI model caches through `AgentBackend::{catalog, catalog_stale, refresh_catalog}` under
+a single-flight mutex with a 60 s failure cooldown when `!refresh`.
+`Connection::agent_catalog` returns `Ok(None)` when `HelloAck::caps` omits `cap::AGENT_CATALOG` or
+on `is_unknown_request` so the UI falls back to local discovery only for the local node (never
+showing local catalogs for remote fleet nodes).
+
 Session move (fleet.md, "Session move") goes through the client: daemons do not talk to each other.
 The package lives in `<home>/moves/<token>/`: `repo.bundle` (worktree branch `--not --remotes=origin`;
 if absent — everything is already on origin, `head` suffices) and `convo/` (transcript and `<sid>/` directory from the

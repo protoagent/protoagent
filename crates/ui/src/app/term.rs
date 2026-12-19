@@ -511,21 +511,26 @@ impl App {
     }
 
     /// Purely derives composer model catalog and CLI defaults (`--model`, `--effort`) from
-    /// `App` + resolved `AgentKind` + `Assignment` via the agent's [`feed_strategy::FeedStrategy`].
-    pub(crate) fn composer_defaults_for(
+    /// `App` + `node` + resolved `AgentKind` + `Assignment` via [`feed_strategy::FeedStrategy`].
+    pub(crate) fn composer_defaults_for_node(
         &self,
+        node: &NodeId,
         kind: protoagent_core::agent::AgentKind,
         a: &Assignment,
     ) -> crate::views::feed::ComposerDefaults {
         let catalogs = feed_strategy::ModelCatalogs {
-            agy: &self.launch.agy_models,
+            node: self.launch.node_catalogs(node),
         };
         feed_strategy::for_agent(kind).composer_defaults(kind, a, catalogs)
     }
 
     #[cfg(test)]
     pub(crate) fn composer_defaults(&self, a: &Assignment) -> crate::views::feed::ComposerDefaults {
-        self.composer_defaults_for(protoagent_core::agent::AgentKind::from_name(&a.agent), a)
+        self.composer_defaults_for_node(
+            &NodeId::local(),
+            protoagent_core::agent::AgentKind::from_name(&a.agent),
+            a,
+        )
     }
 
     /// Initializes feed composer metadata (slash commands, and `initialize` control request for
@@ -622,6 +627,44 @@ mod tests {
     }
 
     #[test]
+    fn open_launch_and_role_edit_fetch_catalog_async_without_sync_fs_scan() {
+        use super::*;
+        let dir = std::env::temp_dir().join(format!("pa-cat-ui-{}", std::process::id()));
+        let agents_dir = dir.join(".gemini/agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(agents_dir.join("sync-canary.md"), "# canary\n").unwrap();
+
+        let proj = ProjectKey::local(dir.to_string_lossy().as_ref());
+        let mut app = App {
+            screen: Screen::Project(proj.clone()),
+            ..Default::default()
+        };
+
+        let t_launch = app.handle_view(ViewMsg::OpenLaunch);
+        assert!(t_launch.units() >= 1, "OpenLaunch fetches catalog async");
+        assert!(
+            app.launch
+                .custom_agents_for(&NodeId::local(), protoagent_core::agent::AgentKind::Agy)
+                .is_empty(),
+            "OpenLaunch must not scan agy_custom_agents synchronously"
+        );
+
+        let t_role = app.handle_roles(RoleMsg::Edit {
+            project: proj,
+            role: None,
+        });
+        assert!(t_role.units() >= 1, "RoleMsg::Edit fetches catalog async");
+        assert!(
+            app.launch
+                .custom_agents_for(&NodeId::local(), protoagent_core::agent::AgentKind::Agy)
+                .is_empty(),
+            "RoleMsg::Edit must not scan agy_custom_agents synchronously"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn base64_encodes_rfc4648_vectors() {
         assert_eq!(base64_encode(b""), "");
         assert_eq!(base64_encode(b"f"), "Zg==");
@@ -635,7 +678,7 @@ mod tests {
         use super::*;
         let mut app = App::default();
 
-        // Agy: fallback catalog + CLI flags, then live refresh via AgyModelsLoaded.
+        // Agy: fallback catalog + CLI flags, then live refresh via AgentCatalogLoaded.
         let agy = Assignment {
             id: "agy1".into(),
             agent: "agy".into(),
@@ -703,17 +746,56 @@ mod tests {
             Some("gemini-4-hydrogen-medium")
         );
 
-        let _ = app.update(Msg::View(ViewMsg::AgyModelsLoaded(vec![
-            protoagent_core::detect::AgyModel {
-                id: "gemini-4-custom".into(),
-                label: "Custom".into(),
-                efforts: vec!["low".into(), "high".into()],
-            },
-        ])));
+        let _ = app.update(Msg::View(ViewMsg::AgentCatalogLoaded {
+            node: NodeId::local(),
+            catalogs: Some(vec![protoagent_protocol::AgentCatalog {
+                kind: protoagent_core::agent::AgentKind::Agy,
+                models: vec![protoagent_protocol::CatalogModel {
+                    id: "gemini-4-custom".into(),
+                    label: "Custom".into(),
+                    efforts: vec!["low".into(), "high".into()],
+                }],
+                custom_agents: Vec::new(),
+            }]),
+        }));
         let d2 = app.composer_defaults(&agy);
         assert_eq!(d2.models.len(), 1);
         assert_eq!(d2.models[0].value, "gemini-4-custom");
         assert_eq!(d2.models[0].effort_levels, vec!["low", "high"]);
+
+        // Remote nodes keep isolated catalogs: local custom models never leak to a remote node.
+        let remote = NodeId::new("remote-a");
+        let d_remote =
+            app.composer_defaults_for_node(&remote, protoagent_core::agent::AgentKind::Agy, &agy);
+        assert!(
+            d_remote.models.iter().all(|m| m.value != "gemini-4-custom"),
+            "local catalog must not leak into remote node"
+        );
+        let _ = app.update(Msg::View(ViewMsg::AgentCatalogLoaded {
+            node: remote.clone(),
+            catalogs: Some(vec![protoagent_protocol::AgentCatalog {
+                kind: protoagent_core::agent::AgentKind::Agy,
+                models: vec![protoagent_protocol::CatalogModel {
+                    id: "gemini-4-remote".into(),
+                    label: "Remote".into(),
+                    efforts: vec!["medium".into()],
+                }],
+                custom_agents: vec!["remote-agent".into()],
+            }]),
+        }));
+        let d_remote_loaded =
+            app.composer_defaults_for_node(&remote, protoagent_core::agent::AgentKind::Agy, &agy);
+        assert_eq!(d_remote_loaded.models.len(), 1);
+        assert_eq!(d_remote_loaded.models[0].value, "gemini-4-remote");
+        assert_eq!(
+            app.launch
+                .custom_agents_for(&remote, protoagent_core::agent::AgentKind::Agy),
+            &["remote-agent".to_string()]
+        );
+        assert!(app
+            .launch
+            .custom_agents_for(&NodeId::local(), protoagent_core::agent::AgentKind::Agy)
+            .is_empty());
 
         let agy_no_model = Assignment {
             id: "agy2".into(),
@@ -820,7 +902,7 @@ mod tests {
         assert!(kind.caps().supports_no_settings);
         assert!(!kind.caps().effort_requires_model);
 
-        let defaults = app.composer_defaults_for(kind, found_a);
+        let defaults = app.composer_defaults_for_node(&sk.node, kind, found_a);
         assert_eq!(defaults.model.as_deref(), Some("opus"));
         assert_eq!(defaults.effort.as_deref(), Some("high"));
 

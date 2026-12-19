@@ -74,7 +74,7 @@ pub struct TermScreen {
     pub mcp_servers: Vec<protoagent_core::feed::McpServer>,
     /// whether the MCP status popover above the composer is open
     pub mcp_open: bool,
-    /// Cached composer model/effort defaults derived from `(agent, args, agy_models_gen)`.
+    /// Cached composer model/effort defaults derived from `(agent, args, catalog_gen)`.
     pub(crate) composer_defaults_cache: Mutex<Option<CachedComposerDefaults>>,
     /// AskUserQuestion options picked so far: request id -> question text -> labels
     pub picks: HashMap<String, HashMap<String, Vec<String>>>,
@@ -86,7 +86,7 @@ pub(crate) struct CachedComposerDefaults {
     pub kind: protoagent_core::agent::AgentKind,
     pub agent: String,
     pub args: Vec<String>,
-    pub agy_models_gen: u64,
+    pub catalog_gen: u64,
     pub defaults: Arc<crate::views::feed::ComposerDefaults>,
 }
 

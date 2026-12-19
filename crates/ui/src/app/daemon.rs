@@ -240,6 +240,7 @@ impl App {
                 self.push_local_colors(&node)
             }
             DaemonMsg::HomeLoaded(node, h) => {
+                let daemon_ok = h.daemon_ok;
                 if let Some(n) = self.nodes.get_mut(&node) {
                     n.ok = h.daemon_ok;
                     n.stale = h.stale;
@@ -247,6 +248,12 @@ impl App {
                     if h.daemon_ok || node.is_local() {
                         n.home = h;
                     }
+                }
+                if daemon_ok
+                    && !self.launch.catalogs.contains_key(&node)
+                    && self.launch.catalog_pending.insert(node.clone())
+                {
+                    return self.fetch_agent_catalog(node, None, false);
                 }
                 Task::none()
             }

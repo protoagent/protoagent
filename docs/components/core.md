@@ -170,9 +170,11 @@ or child conversations by `parent_conversation_id` and `/swarm` sibling workers 
 `conversation_summaries.db` (preserving `agent_name`) and their
 `brain/<child_id>/.system_generated/logs/transcript.jsonl` (`agy`).
 `detect::refresh_agy_models` / `load_cached_agy_models` cache deduplicated model families from
-`agy models` (`~/.protoagent/cache/agy-models.json`), and `detect::agy_custom_agents` discovers
-custom `--agent <name>` profiles from `~/.gemini/antigravity-cli/agents/*.md` and
-`<workdir>/.gemini/agents/*.md`.
+`agy models` (`~/.protoagent/cache/agy-models.json`, re-exporting `protoagent_protocol::CatalogModel`
+as `AgyModel`), and `detect::agy_custom_agents` discovers custom `--agent <name>` profiles from
+`~/.gemini/antigravity-cli/agents/*.md` and `<workdir>/.gemini/agents/*.md`. Backends expose these
+via `AgentBackend::{catalog, catalog_stale, refresh_catalog}` and `backend::agent_catalogs` so each
+daemon serves its own host's catalogs over `Request::AgentCatalog`.
 `project::activity(home, workdir, key)` serves the `activity` request: the assignment's
 transcript through its profile's `detect.dir`, re-parsed when its (mtime, size) changes.
 

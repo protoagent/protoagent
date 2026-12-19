@@ -10,8 +10,12 @@ pub(super) fn role_drawer<'a>(
     agents: &[String],
     f: &Fields,
     prompt: &'a iced::widget::text_editor::Content,
-    agy_models: &[protoagent_core::detect::AgyModel],
-    custom_agents: &[String],
+    catalogs: Option<
+        &std::collections::HashMap<
+            protoagent_core::agent::AgentKind,
+            protoagent_protocol::AgentCatalog,
+        >,
+    >,
     project_commands: &[protoagent_core::project::ProjectCommand],
 ) -> Element<'a, Msg> {
     use components::{chip, Kind as K};
@@ -150,8 +154,7 @@ pub(super) fn role_drawer<'a>(
                 agent_fields(
                     &f.agent,
                     &f.launch,
-                    agy_models,
-                    custom_agents,
+                    catalogs,
                     |x| Msg::Role(RoleMsg::Launch(x)),
                     field,
                 ),
@@ -209,7 +212,7 @@ pub(super) fn launch_chips<'a>(
 /// Model chips for an agent family (UI-owned labels; domain flags stay in `protoagent_core`).
 pub(crate) fn model_chips(
     kind: crate::persist::AgentKind,
-    agy_models: &[protoagent_core::detect::AgyModel],
+    models: &[protoagent_protocol::CatalogModel],
 ) -> Vec<(String, String)> {
     use crate::persist::AgentKind;
     let pairs = |s: &[(&str, &str)]| -> Vec<(String, String)> {
@@ -217,6 +220,11 @@ pub(crate) fn model_chips(
             .map(|(v, l)| ((*v).to_string(), (*l).to_string()))
             .collect()
     };
+    if !models.is_empty() {
+        let mut out = vec![(String::new(), "Default".into())];
+        out.extend(models.iter().map(|m| (m.id.clone(), m.label.clone())));
+        return out;
+    }
     match kind {
         AgentKind::Claude => pairs(&[
             ("", "Default"),
@@ -227,18 +235,14 @@ pub(crate) fn model_chips(
         ]),
         AgentKind::Agy => {
             let mut out = vec![(String::new(), "Default".into())];
-            if agy_models.is_empty() {
-                out.extend(pairs(&[
-                    ("gemini-4-neon", "Neon"),
-                    ("gemini-4-carbon", "Carbon"),
-                    ("gemini-4-argon", "Argon"),
-                    ("gemini-3.8-flash", "Flash"),
-                    ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
-                    ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
-                ]));
-            } else {
-                out.extend(agy_models.iter().map(|m| (m.id.clone(), m.label.clone())));
-            }
+            out.extend(pairs(&[
+                ("gemini-4-neon", "Neon"),
+                ("gemini-4-carbon", "Carbon"),
+                ("gemini-4-argon", "Argon"),
+                ("gemini-3.8-flash", "Flash"),
+                ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+                ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+            ]));
             out
         }
         AgentKind::Codex => pairs(&[
@@ -285,8 +289,12 @@ pub(crate) struct LaunchField {
 pub(crate) fn launch_fields(
     agent: &str,
     launch: &crate::persist::LaunchOpts,
-    agy_models: &[protoagent_core::detect::AgyModel],
-    custom_agents: &[String],
+    catalogs: Option<
+        &std::collections::HashMap<
+            protoagent_core::agent::AgentKind,
+            protoagent_protocol::AgentCatalog,
+        >,
+    >,
 ) -> Vec<LaunchField> {
     use crate::persist::{AgentKind, LaunchOpts, Perm};
     let kind = AgentKind::from_name(agent);
@@ -325,7 +333,10 @@ pub(crate) fn launch_fields(
         Perm::Bypass => "bypass",
     };
     let mut out = Vec::new();
-    let models = model_chips(kind, agy_models);
+    let catalog = catalogs.and_then(|m| m.get(&kind));
+    let cat_models = catalog.map(|c| c.models.as_slice()).unwrap_or(&[]);
+    let custom_agents = catalog.map(|c| c.custom_agents.as_slice()).unwrap_or(&[]);
+    let models = model_chips(kind, cat_models);
     if caps.supports_model && !models.is_empty() {
         let refs: Vec<(&str, &str)> = models
             .iter()
@@ -388,13 +399,17 @@ pub(crate) fn launch_fields(
 pub(super) fn agent_fields<'a>(
     agent: &str,
     launch: &crate::persist::LaunchOpts,
-    agy_models: &[protoagent_core::detect::AgyModel],
-    custom_agents: &[String],
+    catalogs: Option<
+        &std::collections::HashMap<
+            protoagent_core::agent::AgentKind,
+            protoagent_protocol::AgentCatalog,
+        >,
+    >,
     on: fn(crate::persist::LaunchOpts) -> Msg,
     field: impl Fn(&'static str, Element<'a, Msg>) -> Element<'a, Msg>,
 ) -> Element<'a, Msg> {
     let mut c = column![].spacing(SP3);
-    for f in launch_fields(agent, launch, agy_models, custom_agents) {
+    for f in launch_fields(agent, launch, catalogs) {
         let mut r = row![].spacing(SP1);
         for (i, (label, n)) in f.opts.into_iter().enumerate() {
             r = r.push(components::chip(&label, None, i == f.cur, on(n)));
@@ -408,8 +423,12 @@ pub(super) fn agent_fields<'a>(
 pub(super) fn launch_body<'a>(
     launch: &crate::persist::LaunchOpts,
     agent: &str,
-    agy_models: &[protoagent_core::detect::AgyModel],
-    custom_agents: &[String],
+    catalogs: Option<
+        &std::collections::HashMap<
+            protoagent_core::agent::AgentKind,
+            protoagent_protocol::AgentCatalog,
+        >,
+    >,
 ) -> Element<'a, Msg> {
     use crate::persist::LaunchOpts as O;
     use components::{label, Kind as Btn};
@@ -444,8 +463,7 @@ pub(super) fn launch_body<'a>(
         c = c.push(agent_fields(
             agent,
             launch,
-            agy_models,
-            custom_agents,
+            catalogs,
             |m| Msg::View(ViewMsg::SetLaunch(m)),
             field,
         ));
