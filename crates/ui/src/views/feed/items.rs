@@ -3,7 +3,14 @@
 use super::*;
 use iced::widget::{column, row};
 
-pub(super) fn item<'a>(pane: &'a TermScreen, idx: usize, item: &Item, controls: bool) -> El<'a> {
+pub(super) fn item<'a>(
+    pane: &'a TermScreen,
+    idx: usize,
+    item: &Item,
+    controls: bool,
+    keymap: &'a crate::keys_table::Keymap,
+    input_blocked: bool,
+) -> El<'a> {
     match item {
         Item::User { text, uuid } => user(pane, text, uuid),
         Item::Text { text } => assistant_text(pane, idx, &feed_md::parse(text), text),
@@ -34,7 +41,16 @@ pub(super) fn item<'a>(pane: &'a TermScreen, idx: usize, item: &Item, controls: 
             suggestions,
             state,
             ..
-        } => permission(pane, request_id, tool_name, input, suggestions, *state),
+        } => permission(
+            pane,
+            request_id,
+            tool_name,
+            input,
+            suggestions,
+            *state,
+            keymap,
+            input_blocked,
+        ),
         Item::TurnEnd { cost_usd, error } => turn_end(*cost_usd, error.as_deref()),
         Item::Notice { text } => notice_line(text),
         Item::Unknown(raw) => t(raw.chars().take(200).collect::<String>(), fs(T_CAP), FG_3)

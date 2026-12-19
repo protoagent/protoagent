@@ -8,6 +8,7 @@ use keyboard::Key;
 use pane_grid::{Axis, Direction};
 
 mod dispatch;
+pub(crate) use dispatch::is_project_search_chord;
 // the keys of single screens, for the tests next to this file and in `app/files`
 #[cfg(test)]
 pub(crate) use dispatch::*;

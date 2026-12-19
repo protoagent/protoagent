@@ -6,6 +6,7 @@ use iced::widget::{column, row};
 
 /// A permission question: what the tool would do (Plan Mode Markdown card for `ExitPlanMode`,
 /// inline diff for file edits, highlighted command for Bash), and the action buttons.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn permission<'a>(
     pane: &'a TermScreen,
     request_id: &str,
@@ -13,6 +14,8 @@ pub(super) fn permission<'a>(
     input: &Value,
     suggestions: &Value,
     state: PermissionState,
+    keymap: &'a crate::keys_table::Keymap,
+    input_blocked: bool,
 ) -> El<'a> {
     let state_line = match state {
         PermissionState::Pending => None,
@@ -229,6 +232,15 @@ pub(super) fn permission<'a>(
             .height(Length::Shrink)
             .max_height(320)
             .padding(SP2)
+            .key_binding(move |kp| {
+                if input_blocked
+                    || !matches!(kp.status, iced::widget::text_editor::Status::Focused { .. })
+                    || composer::is_app_hotkey(keymap, &kp)
+                {
+                    return None;
+                }
+                iced::widget::text_editor::Binding::from_key_press(kp)
+            })
             .style(|_, s| iced::widget::text_editor::Style {
                 background: DEPTH.into(),
                 border: components::edge(

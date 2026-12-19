@@ -79,6 +79,8 @@ fn feed_pane() {
             &views::feed::ComposerDefaults::default(),
             crate::persist::default_feed_font(),
             crate::persist::default_feed_width(),
+            &crate::keys_table::Keymap::linux(),
+            false,
         ),
     );
 }
@@ -118,6 +120,8 @@ fn feed_composer() {
             &views::feed::ComposerDefaults::default(),
             crate::persist::default_feed_font(),
             crate::persist::default_feed_width(),
+            &crate::keys_table::Keymap::linux(),
+            false,
         ),
     );
 }
@@ -157,6 +161,8 @@ fn feed_focus_plan() {
             &views::feed::ComposerDefaults::default(),
             crate::persist::default_feed_font(),
             crate::persist::default_feed_width(),
+            &crate::keys_table::Keymap::linux(),
+            false,
         ),
     );
 }
@@ -191,6 +197,8 @@ fn feed_agy() {
             &views::feed::ComposerDefaults::default(),
             crate::persist::default_feed_font(),
             crate::persist::default_feed_width(),
+            &crate::keys_table::Keymap::linux(),
+            false,
         ),
     );
 }
@@ -259,6 +267,8 @@ Linear: https://linear.app/cancore/issue/BUG-1972
             &views::feed::ComposerDefaults::default(),
             crate::persist::default_feed_font(),
             crate::persist::default_feed_width(),
+            &crate::keys_table::Keymap::linux(),
+            false,
         ),
     );
 }
