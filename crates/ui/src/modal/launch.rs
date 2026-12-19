@@ -262,7 +262,7 @@ pub(crate) fn effort_chips(
             ("medium", "Med"),
             ("high", "High"),
         ],
-        _ => &[
+        AgentKind::Claude | AgentKind::Agy | AgentKind::Opencode | AgentKind::Generic => &[
             ("", "Auto"),
             ("low", "Low"),
             ("medium", "Med"),

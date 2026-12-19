@@ -174,10 +174,10 @@ impl App {
                             // Agents without `headless_images` (e.g. `agy`) only accept text
                             // content on stream-json stdin — upload/save the PNG on the session's
                             // node and paste its path into the composer instead.
-                            let accepts_images = self
-                                .find(&k)
-                                .is_some_and(|(p, a)| p.resolved_kind(a).caps().headless_images);
-                            if !accepts_images {
+                            let Some((p, a)) = self.find(&k) else {
+                                return Task::none();
+                            };
+                            if !p.resolved_kind(a).caps().headless_images {
                                 return paste_image(k, img);
                             }
                             if let (Some(t), Ok(att)) =
