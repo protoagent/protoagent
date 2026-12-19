@@ -1,5 +1,31 @@
 //! File-system helpers behind the file browser and project-picker requests.
 
+/// Runs `git -C <dir> <args...>` via `protoagent_sys::output` so the daemon's subreaper
+/// thread never steals the child PID (`ECHILD`) and git never blocks on a prompt.
+fn git_output(dir: &std::path::Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    protoagent_sys::output(&mut cmd)
+}
+
+/// Same as [`git_output`], appending a path/filename argument (`&OsStr`) after `args`.
+fn git_output_file(
+    dir: &std::path::Path,
+    args: &[&str],
+    file: &std::ffi::OsStr,
+) -> std::io::Result<std::process::Output> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .args(args)
+        .arg(file)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    protoagent_sys::output(&mut cmd)
+}
+
 /// `ReadFile`: a chunk of the file at the absolute `path`. The socket is the user's own, and a
 /// client can already run anything in a session, so any file the user can read is served.
 pub(crate) fn read_chunk(
@@ -346,11 +372,7 @@ pub(crate) fn create_project(
     let full = parent_dir.join(name);
     std::fs::create_dir_all(&full).with_context(|| format!("create folder {}", full.display()))?;
     if init_git && !full.join(".git").exists() {
-        let out = std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&full)
-            .output()
-            .context("run git init")?;
+        let out = git_output(&full, &["init", "-q"]).context("run git init")?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
             anyhow::bail!("git init failed: {err}");
@@ -407,18 +429,16 @@ pub(crate) fn find_files(
     } as usize;
 
     // Fast path: git repository (`--cached --others --exclude-standard` honors .gitignore).
-    if let Ok(out) = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root_path)
-        .args([
+    if let Ok(out) = git_output(
+        root_path,
+        &[
             "ls-files",
             "-z",
             "--cached",
             "--others",
             "--exclude-standard",
-        ])
-        .output()
-    {
+        ],
+    ) {
         if out.status.success() {
             let mut files = Vec::new();
             let mut bytes = 0usize;
@@ -952,33 +972,23 @@ pub(crate) fn git_file_diff(path: &str) -> anyhow::Result<protoagent_protocol::G
         return Ok(protoagent_protocol::GitFileDiffResult::default());
     }
 
-    let in_repo = std::process::Command::new("git")
-        .arg("-C")
-        .arg(parent)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
+    let in_repo = git_output(parent, &["rev-parse", "--is-inside-work-tree"])
         .is_ok_and(|o| o.status.success());
     if !in_repo {
         return Ok(protoagent_protocol::GitFileDiffResult::default());
     }
 
-    let tracked = std::process::Command::new("git")
-        .arg("-C")
-        .arg(parent)
-        .args(["ls-files", "--error-unmatch", "--"])
-        .arg(file_name)
-        .output()
+    let tracked = git_output_file(parent, &["ls-files", "--error-unmatch", "--"], file_name)
         .is_ok_and(|o| o.status.success());
     if !tracked {
         return Ok(protoagent_protocol::GitFileDiffResult::default());
     }
 
-    let diff_u0 = std::process::Command::new("git")
-        .arg("-C")
-        .arg(parent)
-        .args(["diff", "--no-color", "-U0", "HEAD", "--"])
-        .arg(file_name)
-        .output();
+    let diff_u0 = git_output_file(
+        parent,
+        &["diff", "--no-color", "-U0", "HEAD", "--"],
+        file_name,
+    );
     let Ok(out) = diff_u0 else {
         return Ok(protoagent_protocol::GitFileDiffResult {
             tracked: true,
@@ -995,28 +1005,27 @@ pub(crate) fn git_file_diff(path: &str) -> anyhow::Result<protoagent_protocol::G
     let (lines, lines_truncated, added, modified, deleted) = parse_git_hunks(&u0_text);
 
     let unified = if added > 0 || modified > 0 || deleted > 0 {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(parent)
-            .args(["diff", "--no-color", "-U3", "HEAD", "--"])
-            .arg(file_name)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| {
-                let text = String::from_utf8_lossy(&o.stdout);
-                const MAX_UNIFIED_BYTES: usize = 128 * 1024;
-                if text.len() <= MAX_UNIFIED_BYTES {
-                    text.into_owned()
-                } else {
-                    let mut end = MAX_UNIFIED_BYTES;
-                    while !text.is_char_boundary(end) {
-                        end = end.saturating_sub(1);
-                    }
-                    format!("{}\n... (diff truncated)\n", &text[..end])
+        git_output_file(
+            parent,
+            &["diff", "--no-color", "-U3", "HEAD", "--"],
+            file_name,
+        )
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            let text = String::from_utf8_lossy(&o.stdout);
+            const MAX_UNIFIED_BYTES: usize = 128 * 1024;
+            if text.len() <= MAX_UNIFIED_BYTES {
+                text.into_owned()
+            } else {
+                let mut end = MAX_UNIFIED_BYTES;
+                while !text.is_char_boundary(end) {
+                    end = end.saturating_sub(1);
                 }
-            })
-            .unwrap_or_default()
+                format!("{}\n... (diff truncated)\n", &text[..end])
+            }
+        })
+        .unwrap_or_default()
     } else {
         String::new()
     };
@@ -1051,11 +1060,7 @@ pub(crate) fn git_repo_status(
         return Ok(GitRepoStatusResult::default());
     }
 
-    let top = std::process::Command::new("git")
-        .arg("-C")
-        .arg(p)
-        .args(["rev-parse", "--show-toplevel"])
-        .output();
+    let top = git_output(p, &["rev-parse", "--show-toplevel"]);
     let Ok(top_out) = top else {
         return Ok(GitRepoStatusResult::default());
     };
@@ -1068,11 +1073,10 @@ pub(crate) fn git_repo_status(
     }
     let top_path = Path::new(&toplevel);
 
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(top_path)
-        .args(["status", "--porcelain", "-z", "--untracked-files=all"])
-        .output()?;
+    let out = git_output(
+        top_path,
+        &["status", "--porcelain", "-z", "--untracked-files=all"],
+    )?;
     if !out.status.success() {
         return Ok(GitRepoStatusResult::default());
     }
@@ -1130,21 +1134,11 @@ pub(crate) fn git_revert_file(path: &str) -> anyhow::Result<()> {
         .file_name()
         .ok_or_else(|| anyhow::anyhow!("not a file path: {path}"))?;
 
-    let tracked = std::process::Command::new("git")
-        .arg("-C")
-        .arg(parent)
-        .args(["ls-files", "--error-unmatch", "--"])
-        .arg(file_name)
-        .output()
+    let tracked = git_output_file(parent, &["ls-files", "--error-unmatch", "--"], file_name)
         .is_ok_and(|o| o.status.success());
     anyhow::ensure!(tracked, "file is not tracked by git: {path}");
 
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(parent)
-        .args(["checkout", "HEAD", "--"])
-        .arg(file_name)
-        .output()?;
+    let out = git_output_file(parent, &["checkout", "HEAD", "--"], file_name)?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         anyhow::bail!(
@@ -1333,7 +1327,6 @@ mod tests {
     #[test]
     fn find_search_and_git_file_diff_work_end_to_end() {
         use protoagent_protocol::GitLineKind;
-        use std::process::Command;
 
         let dir = std::env::temp_dir().join(format!("pa-fssearch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1341,13 +1334,8 @@ mod tests {
         std::fs::create_dir_all(dir.join("target")).unwrap();
 
         let git = |args: &[&str]| {
-            let st = Command::new("git")
-                .arg("-C")
-                .arg(&dir)
-                .args(args)
-                .status()
-                .unwrap();
-            assert!(st.success(), "git {args:?} failed");
+            let out = git_output(&dir, args).unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
         };
         git(&["init"]);
         git(&["config", "user.name", "Test"]);
@@ -1571,13 +1559,8 @@ mod tests {
         std::fs::write(&file, &old_content).unwrap();
 
         let git = |args: &[&str]| {
-            let st = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&dir)
-                .args(args)
-                .status()
-                .expect("git");
-            assert!(st.success(), "git {args:?} failed");
+            let out = git_output(&dir, args).expect("git");
+            assert!(out.status.success(), "git {args:?} failed");
         };
         git(&["init", "-q"]);
         git(&["add", "big.txt"]);
