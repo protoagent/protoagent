@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use crate::profiles::ExtractCfg;
 
 /// Artifact extracted from an agent's output stream.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Hash, Serialize, Deserialize)]
 pub struct Artifact {
     pub kind: String,
     pub text: String,

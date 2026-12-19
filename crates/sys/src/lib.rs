@@ -137,8 +137,9 @@ pub fn disk_usage(path: &std::path::Path) -> (u64, u64) {
         return (0, 0);
     }
     let frsize = st.f_frsize as u64;
-    let total = st.f_blocks as u64 * frsize;
-    (total.saturating_sub(st.f_bfree as u64 * frsize), total)
+    let total = (st.f_blocks as u64).saturating_mul(frsize);
+    let free = (st.f_bfree as u64).saturating_mul(frsize);
+    (total.saturating_sub(free), total)
 }
 
 /// The host name reported by the OS, or `None` if unavailable or empty.

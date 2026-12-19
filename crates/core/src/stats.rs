@@ -78,10 +78,7 @@ pub fn usage_by_session(
 ) -> std::collections::HashMap<i32, Usage> {
     let mut out: std::collections::HashMap<i32, Usage> = Default::default();
     for pid in protoagent_sys::pids() {
-        if !protoagent_sys::live_sid(pid).is_some_and(|sid| sids.contains(&sid)) {
-            continue;
-        }
-        if let Some(p) = protoagent_sys::proc_info(pid) {
+        if let Some(p) = protoagent_sys::proc_info_if(pid, |p| !p.zombie && sids.contains(&p.sid)) {
             out.entry(p.sid).or_default().add(&Usage::from(&p));
         }
     }

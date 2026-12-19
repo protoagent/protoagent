@@ -2,20 +2,124 @@
 
 use super::*;
 use crate::lock_order::{self, Ranked};
-use crate::registry::LoopKey;
+use crate::registry::{LoopKey, ScopeCache};
 use protoagent_core::stats::{IncrementalLoopScan, LoopScan};
+use std::collections::HashSet;
 use std::sync::atomic::AtomicU64;
+
+static REGISTRIES: Mutex<Vec<(u64, Registry)>> = Mutex::new(Vec::new());
+static NEXT_REAPER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn register_reaper(reg: &Registry) -> u64 {
+    let id = NEXT_REAPER_ID.fetch_add(1, Ordering::Relaxed);
+    REGISTRIES.lock().unwrap().push((id, reg.clone()));
+    id
+}
+
+pub(super) fn deregister_reaper(id: u64) {
+    REGISTRIES.lock().unwrap().retain(|(rid, _)| *rid != id);
+}
+
+type DelayedKill = (Instant, Arc<PtyChild>);
+
+/// Schedules `child.kill()` after `delay` on a single lazily-started timer queue thread,
+/// avoiding a detached OS thread per exiting session leader.
+fn schedule_delayed_kill(child: Arc<PtyChild>, delay: Duration) {
+    use std::sync::{mpsc, OnceLock};
+    static TX: OnceLock<Option<mpsc::Sender<DelayedKill>>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<DelayedKill>();
+        match std::thread::Builder::new()
+            .name("reaper-kill".into())
+            .spawn(move || {
+                let mut queue: Vec<DelayedKill> = Vec::new();
+                loop {
+                    let now = Instant::now();
+                    queue.retain(|(deadline, c)| {
+                        if *deadline <= now {
+                            c.kill();
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    let next_deadline = queue.iter().map(|(d, _)| *d).min();
+                    let msg = match next_deadline {
+                        None => match rx.recv() {
+                            Ok(item) => Some(item),
+                            Err(_) => break,
+                        },
+                        Some(d) => {
+                            match rx.recv_timeout(d.saturating_duration_since(Instant::now())) {
+                                Ok(item) => Some(item),
+                                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                    };
+                    if let Some(item) = msg {
+                        queue.push(item);
+                    }
+                }
+            }) {
+            Ok(_) => Some(tx),
+            Err(e) => {
+                dwarn!("daemon", "spawn reaper-kill: {e}");
+                None
+            }
+        }
+    });
+    if let Some(tx) = tx {
+        let _ = tx.send((Instant::now() + delay, child));
+    } else {
+        child.kill();
+    }
+}
+
+struct SlowBatch {
+    tick: u64,
+    storage_jobs: Vec<(Arc<Session>, String, String)>,
+    wt_jobs: Vec<(Arc<Session>, PathBuf)>,
+    sub_jobs: Vec<(Arc<Session>, PathBuf)>,
+    sub_agy_jobs: Vec<(Arc<Session>, PathBuf, String)>,
+    codex_jobs: Vec<(Arc<Session>, String, String)>,
+    loop_jobs: Vec<(Arc<Session>, PathBuf)>,
+    art_jobs: Vec<(
+        Arc<Session>,
+        PathBuf,
+        protoagent_core::extract::TranscriptFormat,
+    )>,
+}
+
+impl SlowBatch {
+    fn is_empty(&self) -> bool {
+        self.storage_jobs.is_empty()
+            && self.wt_jobs.is_empty()
+            && self.sub_jobs.is_empty()
+            && self.sub_agy_jobs.is_empty()
+            && self.codex_jobs.is_empty()
+            && self.loop_jobs.is_empty()
+            && self.art_jobs.is_empty()
+    }
+}
+
+const SCOPE_GRACE: Duration = Duration::from_secs(5);
+const EXITS_MAX_LEN: usize = 4096;
+const EXITS_KEEP_AGE: Duration = Duration::from_secs(30);
 
 impl Manager {
     /// Reaper: subreaper + waitpid(-1) — agent children and grandchildren.
     /// Blocking: sleeps until a child exits (polling used to wake the daemon 50 times/sec in vain).
     /// One thread per process, whatever the number of Managers: a wait on any child takes
-    /// the children of all of them, so each exit goes to every registered registry (the one
-    /// whose session it was finds its pid; the others keep an unused code until pruning).
+    /// the children of all of them, so each exit goes to every registered registry (deregistered
+    /// on `Manager::drop`).
     pub(super) fn spawn_reaper(&self) {
-        static REGISTRIES: Mutex<Vec<Registry>> = Mutex::new(Vec::new());
         static STARTED: std::sync::Once = std::sync::Once::new();
-        REGISTRIES.lock().unwrap().push(self.reg.clone());
+        let id = register_reaper(&self.reg);
+        let prev = self.reaper_id.swap(id, Ordering::Relaxed);
+        if prev != 0 {
+            deregister_reaper(prev);
+        }
         STARTED.call_once(|| {
             std::thread::Builder::new()
                 .name("reaper".into())
@@ -34,15 +138,20 @@ impl Manager {
                             },
                             Ok(None) => None,
                             // no children — nothing to wait for; waitpid would return immediately, so sleep.
-                            // 500 ms < the reader's 1500 ms wait for the code (`Registry::wait_exit`)
+                            // 50 ms keeps the first short-lived session exit snappy without busy-waiting.
                             Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
-                                std::thread::sleep(Duration::from_millis(500));
+                                std::thread::sleep(Duration::from_millis(50));
                                 None
                             }
                             Err(_) => None,
                         };
                         let Some((pid, code)) = exited else { continue };
-                        let registries = REGISTRIES.lock().unwrap().clone();
+                        let registries: Vec<Registry> = REGISTRIES
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|(_, r)| r.clone())
+                            .collect();
                         for reg in registries {
                             reg.record_exit(pid.as_raw(), code);
                             // The session leader is gone but its children may still hold the PTY open
@@ -58,10 +167,7 @@ impl Manager {
                             });
                             if let Some(child) = leader {
                                 child.terminate();
-                                std::thread::spawn(move || {
-                                    std::thread::sleep(Duration::from_secs(1));
-                                    child.kill();
-                                });
+                                schedule_delayed_kill(child, Duration::from_secs(1));
                             }
                         }
                     }
@@ -70,14 +176,114 @@ impl Manager {
         });
     }
 
-    /// Watchdog: memory peaks, prune exits.
+    /// Watchdog: fast 1 s metrics/flush/reclaim/exit-prune loop, handing slow disk-walk and
+    /// transcript jobs off to a separate `"watchdog-slow"` worker thread.
     pub(super) fn spawn_watchdog(&self) {
         let reg = self.reg.clone();
+        let slow_reg = self.reg.clone();
+        let (slow_tx, slow_rx) = std::sync::mpsc::sync_channel::<SlowBatch>(1);
+        std::thread::Builder::new()
+            .name("watchdog-slow".into())
+            .spawn(move || {
+                while let Ok(batch) = slow_rx.recv() {
+                    let mut badge_changed = false;
+                    let mut art_jobs = batch.art_jobs;
+                    let mut loop_jobs = batch.loop_jobs;
+                    for (s, cwd, agent_session_id) in batch.storage_jobs {
+                        let ctx = protoagent_core::storage::SessionStorageCtx {
+                            cwd: &cwd,
+                            agent_session_id: &agent_session_id,
+                            detect_dir: &s.detect_dir,
+                            detect_db: &s.detect_db,
+                        };
+                        let entries = protoagent_core::storage::measure(s.kind, &ctx);
+                        let legacy = protoagent_core::storage::legacy_tmp(s.kind, &entries);
+                        let mut info = s.info.lock().unwrap();
+                        info.storage = entries;
+                        if let Some((dir, n)) = legacy {
+                            info.tmp_dir = dir;
+                            info.tmp_bytes = n;
+                        }
+                    }
+                    for (s, dir) in batch.wt_jobs {
+                        if dir.is_dir() {
+                            let n = protoagent_core::stats::dir_size(&dir);
+                            s.info.lock().unwrap().worktree_bytes = n;
+                        }
+                    }
+                    for (s, detect_dir, sid) in batch.codex_jobs {
+                        if let Some(t) =
+                            protoagent_core::detect::codex_transcript_in(&detect_dir, &sid)
+                        {
+                            art_jobs.push((
+                                Arc::clone(&s),
+                                t.clone(),
+                                protoagent_core::extract::TranscriptFormat::Codex,
+                            ));
+                            if batch.tick % 10 == 0 {
+                                loop_jobs.push((s, t));
+                            }
+                        }
+                    }
+                    for (s, t) in loop_jobs {
+                        let md = std::fs::metadata(&t).ok();
+                        let modified = md.as_ref().and_then(|m| m.modified().ok());
+                        let idle = modified.and_then(|m| m.elapsed().ok()).unwrap_or_default();
+                        let key = (modified, md.map_or(0, |m| m.len()));
+                        let on = cached_loop_scan(&s.loop_scan, key, |inc| inc.update_file(&t))
+                            .active(idle);
+                        let mut info = s.info.lock().unwrap();
+                        if info.loop_active != on {
+                            info.loop_active = on;
+                            badge_changed = true;
+                        }
+                    }
+                    for (s, dir) in batch.sub_jobs {
+                        let (total, active) =
+                            protoagent_core::stats::subagent_counts(&dir, Duration::from_secs(10));
+                        let mut info = s.info.lock().unwrap();
+                        if info.subagents_total != total || info.subagents_active != active {
+                            info.subagents_total = total;
+                            info.subagents_active = active;
+                            badge_changed = true;
+                        }
+                    }
+                    for (s, db, parent_id) in batch.sub_agy_jobs {
+                        let (total, active) = protoagent_core::detect::agy_subagent_counts(
+                            &db.to_string_lossy(),
+                            &parent_id,
+                            Duration::from_secs(10),
+                        );
+                        let mut info = s.info.lock().unwrap();
+                        if info.subagents_total != total || info.subagents_active != active {
+                            info.subagents_total = total;
+                            info.subagents_active = active;
+                            badge_changed = true;
+                        }
+                    }
+                    // links and PRs come from the transcript, which no PTY read announces: the
+                    // clients reload projects when a live session's set changes
+                    let mut changed = false;
+                    for (s, t, fmt) in art_jobs {
+                        changed |= artifacts_changed(&s.arts_sig, &t, fmt);
+                    }
+                    if changed {
+                        slow_reg.projects_changed();
+                    } else if badge_changed {
+                        slow_reg.notify();
+                    }
+                }
+            })
+            .ok();
         std::thread::Builder::new()
             .name("watchdog".into())
             .spawn(move || {
-                let mut last_metrics_push = std::time::Instant::now();
+                let mut last_metrics_push = Instant::now();
+                let mut last_tick = Instant::now();
                 for tick in 0u64..=u64::MAX {
+                    let now = Instant::now();
+                    let elapsed = now.saturating_duration_since(last_tick);
+                    last_tick = now;
                     let mut storage_jobs = Vec::new();
                     let mut wt_jobs = Vec::new();
                     let mut sub_jobs = Vec::new();
@@ -87,8 +293,8 @@ impl Manager {
                     let mut art_jobs = Vec::new();
                     let mut flush_jobs = Vec::new();
                     let mut feed_reclaim_jobs = Vec::new();
+                    let mut live_pids = HashSet::new();
                     let mut any_running = false;
-                    let mut badge_changed = false;
                     {
                         // the session's process tree, not just `sh -c` (the agent is its child);
                         // walking all processes (~100 ms/s at hundreds) — only for sessions without a scope
@@ -106,9 +312,14 @@ impl Manager {
                             let Some(pid) = s.child.lock().unwrap().as_ref().map(|c| c.pid) else {
                                 continue;
                             };
+                            live_pids.insert(pid);
                             // own cgroup is more accurate than sid: setsid descendants and tmpfs; otherwise — by sid
-                            let scope =
-                                cached_scope(&s.scope, pid, protoagent_core::stats::own_scope);
+                            let scope = cached_scope(
+                                &s.scope,
+                                pid,
+                                SCOPE_GRACE,
+                                protoagent_core::stats::own_scope,
+                            );
                             let u = scope
                                 .as_deref()
                                 .and_then(protoagent_core::stats::cgroup_usage)
@@ -134,9 +345,10 @@ impl Manager {
                             s.peak_mem_kb.fetch_max(u.rss_kb, Ordering::Relaxed);
                             // max: a process that died without being reaped takes its ticks/bytes with it
                             let prev = s.cpu_ms.fetch_max(u.cpu_ms, Ordering::Relaxed);
-                            // tick once per second: Δms/10 = % of one core
-                            s.cpu_pct
-                                .store(u.cpu_ms.saturating_sub(prev) / 10, Ordering::Relaxed);
+                            s.cpu_pct.store(
+                                calc_cpu_pct(u.cpu_ms.saturating_sub(prev), elapsed),
+                                Ordering::Relaxed,
+                            );
                             s.disk_read.fetch_max(u.disk_read, Ordering::Relaxed);
                             s.disk_write.fetch_max(u.disk_write, Ordering::Relaxed);
                             let mut info = s.info.lock().unwrap();
@@ -206,11 +418,8 @@ impl Manager {
                                 }
                             }
                         }
-                        let mut exits = reg.exits.0.lock().unwrap();
-                        if exits.len() > 4096 {
-                            exits.clear();
-                        }
                     }
+                    reg.prune_exits(EXITS_MAX_LEN, EXITS_KEEP_AGE, &live_pids);
                     // Flush buffered log writes outside `sessions` and `info` locks.
                     for s in flush_jobs {
                         s.log.lock().unwrap().flush();
@@ -231,97 +440,25 @@ impl Manager {
                             }
                         }
                     }
-                    for (s, cwd, agent_session_id) in storage_jobs {
-                        let ctx = protoagent_core::storage::SessionStorageCtx {
-                            cwd: &cwd,
-                            agent_session_id: &agent_session_id,
-                            detect_dir: &s.detect_dir,
-                            detect_db: &s.detect_db,
-                        };
-                        let entries = protoagent_core::storage::measure(s.kind, &ctx);
-                        let legacy = protoagent_core::storage::legacy_tmp(s.kind, &entries);
-                        let mut info = s.info.lock().unwrap();
-                        info.storage = entries;
-                        if let Some((dir, n)) = legacy {
-                            info.tmp_dir = dir;
-                            info.tmp_bytes = n;
-                        }
+                    let batch = SlowBatch {
+                        tick,
+                        storage_jobs,
+                        wt_jobs,
+                        sub_jobs,
+                        sub_agy_jobs,
+                        codex_jobs,
+                        loop_jobs,
+                        art_jobs,
+                    };
+                    if !batch.is_empty() {
+                        let _ = slow_tx.try_send(batch);
                     }
-                    for (s, dir) in wt_jobs {
-                        if dir.is_dir() {
-                            let n = protoagent_core::stats::dir_size(&dir);
-                            s.info.lock().unwrap().worktree_bytes = n;
-                        }
-                    }
-                    for (s, detect_dir, sid) in codex_jobs {
-                        if let Some(t) =
-                            protoagent_core::detect::codex_transcript_in(&detect_dir, &sid)
-                        {
-                            art_jobs.push((
-                                Arc::clone(&s),
-                                t.clone(),
-                                protoagent_core::extract::TranscriptFormat::Codex,
-                            ));
-                            if tick % 10 == 0 {
-                                loop_jobs.push((s, t));
-                            }
-                        }
-                    }
-                    for (s, t) in loop_jobs {
-                        let md = std::fs::metadata(&t).ok();
-                        let modified = md.as_ref().and_then(|m| m.modified().ok());
-                        let idle = modified.and_then(|m| m.elapsed().ok()).unwrap_or_default();
-                        let key = (modified, md.map_or(0, |m| m.len()));
-                        let on = cached_loop_scan(&s.loop_scan, key, |inc| inc.update_file(&t))
-                            .active(idle);
-                        let mut info = s.info.lock().unwrap();
-                        if info.loop_active != on {
-                            info.loop_active = on;
-                            badge_changed = true;
-                        }
-                    }
-                    for (s, dir) in sub_jobs {
-                        let (total, active) =
-                            protoagent_core::stats::subagent_counts(&dir, Duration::from_secs(10));
-                        let mut info = s.info.lock().unwrap();
-                        if info.subagents_total != total || info.subagents_active != active {
-                            info.subagents_total = total;
-                            info.subagents_active = active;
-                            badge_changed = true;
-                        }
-                    }
-                    for (s, db, parent_id) in sub_agy_jobs {
-                        let (total, active) = protoagent_core::detect::agy_subagent_counts(
-                            &db.to_string_lossy(),
-                            &parent_id,
-                            Duration::from_secs(10),
-                        );
-                        let mut info = s.info.lock().unwrap();
-                        if info.subagents_total != total || info.subagents_active != active {
-                            info.subagents_total = total;
-                            info.subagents_active = active;
-                            badge_changed = true;
-                        }
-                    }
-                    // links and PRs come from the transcript, which no PTY read announces: the
-                    // clients reload projects when a live session's set changes
-                    let mut changed = false;
-                    for (s, t, fmt) in art_jobs {
-                        changed |= artifacts_changed(&s.arts_sig, &t, fmt);
-                    }
-                    if changed {
-                        reg.projects_changed();
-                        last_metrics_push = std::time::Instant::now();
-                    } else if should_notify_watch(
-                        any_running,
-                        badge_changed,
-                        last_metrics_push.elapsed(),
-                    ) {
+                    if should_notify_watch(any_running, false, last_metrics_push.elapsed()) {
                         // lifecycle/turn/badge changes push immediately; pure counter ticks
                         // (rss_kb, cpu_ms, out_bytes) are coalesced to avoid 1 Hz full-list
                         // broadcasts over SSH tunnels, and an idle daemon stays quiet
                         reg.notify();
-                        last_metrics_push = std::time::Instant::now();
+                        last_metrics_push = Instant::now();
                     }
                     std::thread::sleep(Duration::from_secs(1));
                 }
@@ -395,21 +532,44 @@ fn should_notify_watch(any_running: bool, badge_changed: bool, since_push: Durat
     badge_changed || (any_running && since_push >= METRICS_PUSH_INTERVAL)
 }
 
-/// The scope of the child `pid`, looked up once per process: only a found scope is kept, since
-/// right after a spawn `systemd-run` may not have moved the child into it yet.
+/// CPU usage as a percentage of one core using the actual elapsed interval between samples,
+/// so a stalled tick does not inflate `cpu_pct`.
+fn calc_cpu_pct(delta_ms: u64, elapsed: Duration) -> u64 {
+    let elapsed_ms = elapsed.as_millis() as u64;
+    if elapsed_ms == 0 {
+        return 0;
+    }
+    delta_ms.saturating_mul(100) / elapsed_ms
+}
+
+/// The scope of the child `pid`, looked up once per process: positive results are cached
+/// immediately; negative (`None`) results are cached once `first_seen.elapsed() >= grace`,
+/// since right after a spawn `systemd-run` may not have moved the child into it yet.
 fn cached_scope(
-    cache: &Ranked<Option<(i32, PathBuf)>, { lock_order::LEAF }>,
+    cache: &Ranked<Option<ScopeCache>, { lock_order::LEAF }>,
     pid: i32,
+    grace: Duration,
     lookup: impl FnOnce(i32) -> Option<PathBuf>,
 ) -> Option<PathBuf> {
+    let now = Instant::now();
     let mut c = cache.lock().unwrap();
-    if let Some((p, path)) = c.as_ref() {
-        if *p == pid {
-            return Some(path.clone());
+    if let Some(entry) = c.as_ref() {
+        if entry.pid == pid && entry.settled {
+            return entry.path.clone();
         }
     }
+    let first_seen = match c.as_ref() {
+        Some(entry) if entry.pid == pid => entry.first_seen,
+        _ => now,
+    };
     let found = lookup(pid);
-    *c = found.clone().map(|path| (pid, path));
+    let settled = found.is_some() || now.saturating_duration_since(first_seen) >= grace;
+    *c = Some(ScopeCache {
+        pid,
+        path: found.clone(),
+        first_seen,
+        settled,
+    });
     found
 }
 
@@ -444,10 +604,7 @@ fn artifacts_changed(
     use std::hash::{Hash, Hasher};
     let arts = protoagent_core::project::cached_artifacts_for(t, format).unwrap_or_default();
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    // Artifact has no Hash: its wire form stands in
-    serde_json::to_string(&arts)
-        .unwrap_or_default()
-        .hash(&mut h);
+    arts.hash(&mut h);
     let now = h.finish().max(1);
     let was = sig.swap(now, Ordering::Relaxed);
     was != 0 && was != now
@@ -525,22 +682,48 @@ mod tests {
     }
 
     #[test]
-    fn cached_scope_keeps_only_a_found_scope_per_pid() {
+    fn calc_cpu_pct_scales_with_real_elapsed_duration() {
+        assert_eq!(calc_cpu_pct(1000, Duration::from_secs(1)), 100);
+        assert_eq!(calc_cpu_pct(1000, Duration::from_secs(10)), 10);
+        assert_eq!(calc_cpu_pct(2500, Duration::from_secs(1)), 250);
+        assert_eq!(calc_cpu_pct(500, Duration::ZERO), 0);
+        assert_eq!(calc_cpu_pct(500, Duration::from_micros(500)), 0);
+        assert_eq!(
+            calc_cpu_pct(u64::MAX, Duration::from_secs(1)),
+            u64::MAX / 1000
+        );
+    }
+
+    #[test]
+    fn cached_scope_caches_negative_after_grace_and_resets_on_new_pid() {
         let cache = Ranked::new(None);
         let scope = || Some(PathBuf::from("/sys/fs/cgroup/run-1.scope"));
-        assert_eq!(cached_scope(&cache, 7, |_| None), None);
-        assert!(
-            cache.lock().unwrap().is_none(),
-            "not moved into its scope yet: ask again"
-        );
-        assert_eq!(cached_scope(&cache, 7, |_| scope()), scope());
-        let cached = cached_scope(&cache, 7, |_| panic!("cached"));
-        assert_eq!(cached, scope());
+        let grace = Duration::from_secs(5);
+
+        // Within grace window: None is not yet settled.
+        assert_eq!(cached_scope(&cache, 7, grace, |_| None), None);
+        assert!(cache.lock().unwrap().as_ref().is_some_and(|e| !e.settled));
+        assert_eq!(cached_scope(&cache, 7, grace, |_| scope()), scope());
         assert_eq!(
-            cached_scope(&cache, 8, |_| None),
-            None,
-            "a restart is a new process"
+            cached_scope(&cache, 7, grace, |_| panic!("positive cached")),
+            scope()
         );
+
+        // New pid resets cache; after grace expires, None settles and avoids further lookups.
+        assert_eq!(cached_scope(&cache, 8, grace, |_| None), None);
+        assert!(cache.lock().unwrap().as_ref().is_some_and(|e| !e.settled));
+        if let Some(entry) = cache.lock().unwrap().as_mut() {
+            entry.first_seen = Instant::now() - grace - Duration::from_millis(10);
+        }
+        assert_eq!(cached_scope(&cache, 8, grace, |_| None), None);
+        assert!(cache.lock().unwrap().as_ref().is_some_and(|e| e.settled));
+        assert_eq!(
+            cached_scope(&cache, 8, grace, |_| panic!("negative cached")),
+            None
+        );
+
+        // Another pid resets settled negative cache.
+        assert_eq!(cached_scope(&cache, 9, grace, |_| scope()), scope());
     }
 
     #[test]
