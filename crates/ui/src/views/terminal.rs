@@ -726,6 +726,10 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
             .find(&t.session)
             .map(|(_, a)| app.composer_defaults(a))
             .unwrap_or_default();
+        let overlay_open = app.queue.overlay != crate::Overlay::Closed
+            || app.modal.is_some()
+            || app.palette.open
+            || app.fl.dialog.is_some();
         let body = super::feed::feed_pane(
             t,
             busy,
@@ -733,6 +737,8 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
             &defaults,
             app.prefs.feed_font,
             app.prefs.feed_width,
+            &app.keys.map,
+            overlay_open,
         );
         return match super::fleet::hold(app, &t.session.node) {
             Some(h) => iced::widget::stack![body, h].into(),

@@ -84,6 +84,7 @@ pub(super) fn read_width() -> f32 {
 pub(crate) use composer::ComposerDefaults;
 
 /// A headless session's pane body.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn feed_pane<'a>(
     pane: &'a TermScreen,
     busy: bool,
@@ -91,6 +92,8 @@ pub(crate) fn feed_pane<'a>(
     defaults: &ComposerDefaults,
     font: f32,
     width: f32,
+    keymap: &'a crate::keys_table::Keymap,
+    input_blocked: bool,
 ) -> El<'a> {
     // every feed text size scales with the body size (`Prefs::feed_font`); width 0 is the pane
     let width = if width > 0.0 { width } else { f32::INFINITY };
@@ -156,7 +159,7 @@ pub(crate) fn feed_pane<'a>(
                     i += 1;
                 }
                 if i - start >= 2 {
-                    rendered.push(explore_group(pane, &all[start..i]));
+                    rendered.push(explore_group(pane, &all[start..i], keymap, input_blocked));
                     continue;
                 }
                 i = start;
@@ -166,7 +169,7 @@ pub(crate) fn feed_pane<'a>(
                     let parsed = md.entry(i).or_insert_with(|| feed_md::parse(text));
                     assistant_text(pane, i, parsed, text)
                 }
-                other => item(pane, i, other, caps.control_requests),
+                other => item(pane, i, other, caps.control_requests, keymap, input_blocked),
             };
             rendered.push(el);
             i += 1;
@@ -220,6 +223,8 @@ pub(crate) fn feed_pane<'a>(
         busy,
         caps.control_requests,
         defaults,
+        keymap,
+        input_blocked,
     );
 
     container(column![list, comp])

@@ -10,6 +10,7 @@ pub use fleet::NodeLoad;
 mod gh;
 pub use gh::gh_problem_title;
 mod keys;
+pub(crate) use keys::is_project_search_chord;
 mod launch;
 mod layout;
 mod modal;

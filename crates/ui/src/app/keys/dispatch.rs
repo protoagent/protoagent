@@ -128,15 +128,10 @@ impl App {
             return Task::done(Msg::Files(FilesMsg::CancelDrag));
         }
         // Global project text search (Ctrl+Shift+F / Cmd+Shift+F) when no modal/palette is open
-        let cmd_shift = (m.command() || m.control()) && m.shift() && !m.alt();
         if self.modal.is_none()
             && !self.palette.open
             && self.fl.dialog.is_none()
-            && cmd_shift
-            && [Some(&key), latin.as_ref()]
-                .into_iter()
-                .flatten()
-                .any(|k| matches!(k, Key::Character(c) if c.eq_ignore_ascii_case("f")))
+            && is_project_search_chord(&key, latin.as_ref(), m)
         {
             return Task::done(Msg::Files(FilesMsg::OpenProjectSearch));
         }
@@ -648,4 +643,18 @@ fn pr_viewer_key(
         }
     }
     None
+}
+
+/// Global project text search chord (`Ctrl+Shift+F` / `Cmd+Shift+F`), including non-Latin layouts.
+pub(crate) fn is_project_search_chord(
+    key: &Key,
+    latin: Option<&Key>,
+    m: keyboard::Modifiers,
+) -> bool {
+    let cmd_shift = (m.command() || m.control()) && m.shift() && !m.alt();
+    cmd_shift
+        && [Some(key), latin]
+            .into_iter()
+            .flatten()
+            .any(|k| matches!(k, Key::Character(c) if c.eq_ignore_ascii_case("f")))
 }

@@ -331,6 +331,20 @@ impl App {
                         return iced::advanced::widget::operate(op)
                             .map(|text| Msg::Term(TermMsg::FeedSelectionCollected(text)));
                     }
+                    if self.shows_feed(&t.session) {
+                        if let Some(s) = t.draft_editor.selection().filter(|s| !s.is_empty()) {
+                            let ok = super::window::set_clipboard(s);
+                            self.push_event(
+                                if ok {
+                                    "selection copied"
+                                } else {
+                                    "clipboard unavailable"
+                                },
+                                None,
+                            );
+                            return Task::none();
+                        }
+                    }
                 }
                 let text = self
                     .ws

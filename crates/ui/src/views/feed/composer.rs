@@ -290,6 +290,24 @@ pub(crate) fn feed_composer_id(session: &crate::SessionKey) -> iced::widget::Id 
     iced::widget::Id::from(format!("feed-composer:{}:{}", session.node, session.id))
 }
 
+/// Returns `true` when `kp` matches an app shortcut in `Ctx::Terminal` or the global
+/// project-search chord (`Ctrl/Cmd+Shift+F`), so `text_editor` yields it to `App::handle_key`.
+pub(crate) fn is_app_hotkey(keymap: &crate::keys_table::Keymap, kp: &KeyPress) -> bool {
+    let m = kp.modifiers;
+    let latin = crate::keys_table::latin_key(&kp.key, kp.physical_key);
+    if crate::app::is_project_search_chord(&kp.key, latin.as_ref(), m) {
+        return true;
+    }
+    let ctx = crate::keys_table::Ctx::Terminal;
+    keymap
+        .hit(&kp.key, &kp.modified_key, m, ctx)
+        .or_else(|| {
+            let l = latin.as_ref()?;
+            keymap.hit(l, l, m, ctx)
+        })
+        .is_some()
+}
+
 /// Render the floating completion / MCP popup + VS Code-style multiline composer dock.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn composer<'a>(
@@ -301,6 +319,8 @@ pub(crate) fn composer<'a>(
     busy: bool,
     controls: bool,
     defaults: &ComposerDefaults,
+    keymap: &'a crate::keys_table::Keymap,
+    input_blocked: bool,
 ) -> El<'a> {
     let key = &pane.session;
     let query = active_query(&pane.draft_editor)
@@ -346,6 +366,12 @@ pub(crate) fn composer<'a>(
             })
             .highlight_with::<ComposerHighlighter>((), composer_format)
             .key_binding(move |kp: KeyPress| {
+                if input_blocked || !matches!(kp.status, text_editor::Status::Focused { .. }) {
+                    return None;
+                }
+                if is_app_hotkey(keymap, &kp) {
+                    return None;
+                }
                 let named = match kp.key.as_ref() {
                     keyboard::Key::Named(n) => Some(n),
                     _ => None,
@@ -1103,11 +1129,23 @@ mod tests {
         let id = feed_composer_id(&session);
         let mut pane = TermScreen::new(crate::ProjectKey::local("/p"), session);
         let defaults = ComposerDefaults::default();
+        let keymap = crate::keys_table::Keymap::linux();
         let facts = ("claude-sonnet".to_string(), "default".to_string(), 0, 0);
 
         // 1. Initial render (popup closed, no attachments), focus the editor.
         let mut tree = {
-            let mut el = composer(&pane, facts.clone(), &[], &[], None, false, true, &defaults);
+            let mut el = composer(
+                &pane,
+                facts.clone(),
+                &[],
+                &[],
+                None,
+                false,
+                true,
+                &defaults,
+                &keymap,
+                false,
+            );
             let mut tree = iced::advanced::widget::Tree::new(&el);
             focus_editor(&mut el, &mut tree, &renderer, &id);
             assert!(
@@ -1120,8 +1158,18 @@ mod tests {
         // 2. Typing `/` opens the completion popup: focus must remain in the editor.
         pane.set_draft("/");
         {
-            let mut el_popup =
-                composer(&pane, facts.clone(), &[], &[], None, false, true, &defaults);
+            let mut el_popup = composer(
+                &pane,
+                facts.clone(),
+                &[],
+                &[],
+                None,
+                false,
+                true,
+                &defaults,
+                &keymap,
+                false,
+            );
             tree.diff(&el_popup);
             assert!(
                 is_editor_focused(&mut el_popup, &mut tree, &renderer, &id),
@@ -1132,8 +1180,18 @@ mod tests {
         // 3. Picking a command closes the popup: focus must remain in the editor.
         apply_completion(&mut pane, "/compact ");
         {
-            let mut el_picked =
-                composer(&pane, facts.clone(), &[], &[], None, false, true, &defaults);
+            let mut el_picked = composer(
+                &pane,
+                facts.clone(),
+                &[],
+                &[],
+                None,
+                false,
+                true,
+                &defaults,
+                &keymap,
+                false,
+            );
             tree.diff(&el_picked);
             assert!(
                 is_editor_focused(&mut el_picked, &mut tree, &renderer, &id),
@@ -1149,7 +1207,18 @@ mod tests {
             size_kb: 1,
         });
         {
-            let mut el_att = composer(&pane, facts.clone(), &[], &[], None, false, true, &defaults);
+            let mut el_att = composer(
+                &pane,
+                facts.clone(),
+                &[],
+                &[],
+                None,
+                false,
+                true,
+                &defaults,
+                &keymap,
+                false,
+            );
             tree.diff(&el_att);
             assert!(
                 is_editor_focused(&mut el_att, &mut tree, &renderer, &id),
@@ -1160,11 +1229,435 @@ mod tests {
         // 5. Removing the attachment chip: focus must remain in the editor.
         pane.attachments.clear();
         {
-            let mut el_no_att = composer(&pane, facts, &[], &[], None, false, true, &defaults);
+            let mut el_no_att = composer(
+                &pane,
+                facts,
+                &[],
+                &[],
+                None,
+                false,
+                true,
+                &defaults,
+                &keymap,
+                false,
+            );
             tree.diff(&el_no_att);
             assert!(
                 is_editor_focused(&mut el_no_att, &mut tree, &renderer, &id),
                 "editor must stay focused when attachment chip is removed"
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_composer_key(
+        el: &mut El<'_>,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &iced::Renderer,
+        key: keyboard::Key,
+        modified_key: keyboard::Key,
+        physical_key: key::Physical,
+        modifiers: keyboard::Modifiers,
+        text: Option<&str>,
+    ) -> (bool, Vec<Msg>) {
+        let limits =
+            iced::advanced::layout::Limits::new(iced::Size::ZERO, iced::Size::new(800.0, 600.0));
+        let node = el.as_widget_mut().layout(tree, renderer, &limits);
+        let layout = iced::advanced::Layout::new(&node);
+        let mut msgs = Vec::new();
+        let mut shell = iced::advanced::Shell::new(&mut msgs);
+        let mut clipboard = iced::advanced::clipboard::Null;
+        let event = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modified_key,
+            physical_key,
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: text.map(Into::into),
+            repeat: false,
+        });
+        el.as_widget_mut().update(
+            tree,
+            &event,
+            layout,
+            iced::mouse::Cursor::Unavailable,
+            renderer,
+            &mut clipboard,
+            &mut shell,
+            &iced::Rectangle::with_size(iced::Size::new(800.0, 600.0)),
+        );
+        (shell.is_event_captured(), msgs)
+    }
+
+    #[test]
+    fn focused_composer_yields_app_hotkeys_to_app() {
+        let renderer = iced::futures::executor::block_on(
+            <iced::Renderer as iced::advanced::renderer::Headless>::new(
+                iced::Font::DEFAULT,
+                iced::Pixels(14.0),
+                Some("tiny-skia"),
+            ),
+        )
+        .expect("headless renderer");
+
+        let session = crate::SessionKey::local("feed-hotkey-test");
+        let id = feed_composer_id(&session);
+        let pane = TermScreen::new(crate::ProjectKey::local("/p"), session);
+        let defaults = ComposerDefaults::default();
+        let facts = ("claude-sonnet".to_string(), "default".to_string(), 0, 0);
+
+        let linux = crate::keys_table::Keymap::linux();
+        let mut el = composer(
+            &pane,
+            facts.clone(),
+            &[],
+            &[],
+            None,
+            false,
+            true,
+            &defaults,
+            &linux,
+            false,
+        );
+        let mut tree = iced::advanced::widget::Tree::new(&el);
+        focus_editor(&mut el, &mut tree, &renderer, &id);
+
+        let ch = |s: &str| keyboard::Key::Character(s.into());
+        let code = |c: key::Code| key::Physical::Code(c);
+        let m = keyboard::Modifiers::CTRL;
+        let ms = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
+
+        let linux_cases = [
+            (
+                "Ctrl+B",
+                ch("b"),
+                ch("b"),
+                code(key::Code::KeyB),
+                m,
+                Some("b"),
+            ),
+            (
+                "Ctrl+1",
+                ch("1"),
+                ch("1"),
+                code(key::Code::Digit1),
+                m,
+                Some("1"),
+            ),
+            (
+                "Ctrl+,",
+                ch(","),
+                ch(","),
+                code(key::Code::Comma),
+                m,
+                Some(","),
+            ),
+            (
+                "Ctrl+Shift+D",
+                ch("d"),
+                ch("D"),
+                code(key::Code::KeyD),
+                ms,
+                Some("D"),
+            ),
+            (
+                "Ctrl+Shift+F",
+                ch("f"),
+                ch("F"),
+                code(key::Code::KeyF),
+                ms,
+                Some("F"),
+            ),
+            (
+                "Alt+ArrowLeft",
+                keyboard::Key::Named(key::Named::ArrowLeft),
+                keyboard::Key::Named(key::Named::ArrowLeft),
+                code(key::Code::ArrowLeft),
+                keyboard::Modifiers::ALT,
+                None,
+            ),
+            (
+                "Alt+Shift+ArrowDown",
+                keyboard::Key::Named(key::Named::ArrowDown),
+                keyboard::Key::Named(key::Named::ArrowDown),
+                code(key::Code::ArrowDown),
+                keyboard::Modifiers::ALT | keyboard::Modifiers::SHIFT,
+                None,
+            ),
+            (
+                "Ctrl+PageDown",
+                keyboard::Key::Named(key::Named::PageDown),
+                keyboard::Key::Named(key::Named::PageDown),
+                code(key::Code::PageDown),
+                m,
+                None,
+            ),
+            (
+                "Ctrl+Shift+C",
+                ch("c"),
+                ch("C"),
+                code(key::Code::KeyC),
+                ms,
+                Some("C"),
+            ),
+            // Russian layout: physical Latin key maps via `latin_key`
+            (
+                "Ctrl+и (Ru B)",
+                ch("и"),
+                ch("и"),
+                code(key::Code::KeyB),
+                m,
+                Some("и"),
+            ),
+            (
+                "Ctrl+Shift+В (Ru D)",
+                ch("в"),
+                ch("В"),
+                code(key::Code::KeyD),
+                ms,
+                Some("В"),
+            ),
+            (
+                "Ctrl+б (Ru ,)",
+                ch("б"),
+                ch("б"),
+                code(key::Code::Comma),
+                m,
+                Some("б"),
+            ),
+        ];
+
+        for (label, key, mod_key, phys, mods, text) in linux_cases {
+            let (captured, msgs) = send_composer_key(
+                &mut el, &mut tree, &renderer, key, mod_key, phys, mods, text,
+            );
+            assert!(!captured, "{label} should not be captured by composer");
+            assert!(msgs.is_empty(), "{label} should not publish composer msgs");
+        }
+
+        // Focused composer still handles normal Russian typing, Enter, and Linux Ctrl+C
+        let (captured_ru, _) = send_composer_key(
+            &mut el,
+            &mut tree,
+            &renderer,
+            ch("п"),
+            ch("п"),
+            code(key::Code::KeyG),
+            keyboard::Modifiers::empty(),
+            Some("п"),
+        );
+        assert!(captured_ru, "plain Russian character should be captured");
+
+        let (captured_ctrl_c, _) = send_composer_key(
+            &mut el,
+            &mut tree,
+            &renderer,
+            ch("c"),
+            ch("c"),
+            code(key::Code::KeyC),
+            m,
+            None,
+        );
+        assert!(
+            captured_ctrl_c,
+            "plain Ctrl+C on Linux should be captured by editor"
+        );
+
+        let (captured_enter, enter_msgs) = send_composer_key(
+            &mut el,
+            &mut tree,
+            &renderer,
+            keyboard::Key::Named(key::Named::Enter),
+            keyboard::Key::Named(key::Named::Enter),
+            code(key::Code::Enter),
+            keyboard::Modifiers::empty(),
+            None,
+        );
+        assert!(captured_enter, "focused Enter should be captured");
+        assert!(
+            enter_msgs
+                .iter()
+                .any(|m| matches!(m, Msg::Term(TermMsg::FeedSend(_)))),
+            "focused Enter should publish FeedSend"
+        );
+
+        // macOS keymap: Cmd+T, Cmd+B, Cmd+1
+        let macos = crate::keys_table::Keymap::macos();
+        let mut el_mac = composer(
+            &pane,
+            facts,
+            &[],
+            &[],
+            None,
+            false,
+            true,
+            &defaults,
+            &macos,
+            false,
+        );
+        let mut tree_mac = iced::advanced::widget::Tree::new(&el_mac);
+        focus_editor(&mut el_mac, &mut tree_mac, &renderer, &id);
+        let cmd = keyboard::Modifiers::LOGO;
+        for (label, key, phys, text) in [
+            ("Cmd+T", ch("t"), code(key::Code::KeyT), Some("t")),
+            ("Cmd+B", ch("b"), code(key::Code::KeyB), Some("b")),
+            ("Cmd+1", ch("1"), code(key::Code::Digit1), Some("1")),
+        ] {
+            let (captured, msgs) = send_composer_key(
+                &mut el_mac,
+                &mut tree_mac,
+                &renderer,
+                key.clone(),
+                key,
+                phys,
+                cmd,
+                text,
+            );
+            assert!(!captured, "{label} should not be captured by composer");
+            assert!(msgs.is_empty(), "{label} should not publish composer msgs");
+        }
+    }
+
+    #[test]
+    fn unfocused_composer_ignores_enter_and_paste() {
+        let renderer = iced::futures::executor::block_on(
+            <iced::Renderer as iced::advanced::renderer::Headless>::new(
+                iced::Font::DEFAULT,
+                iced::Pixels(14.0),
+                Some("tiny-skia"),
+            ),
+        )
+        .expect("headless renderer");
+
+        let session = crate::SessionKey::local("feed-unfocused-test");
+        let pane = TermScreen::new(crate::ProjectKey::local("/p"), session);
+        let defaults = ComposerDefaults::default();
+        let keymap = crate::keys_table::Keymap::linux();
+        let facts = ("claude-sonnet".to_string(), "default".to_string(), 0, 0);
+
+        let mut el = composer(
+            &pane,
+            facts,
+            &[],
+            &[],
+            None,
+            false,
+            true,
+            &defaults,
+            &keymap,
+            false,
+        );
+        let mut tree = iced::advanced::widget::Tree::new(&el);
+
+        let (captured_enter, msgs_enter) = send_composer_key(
+            &mut el,
+            &mut tree,
+            &renderer,
+            keyboard::Key::Named(key::Named::Enter),
+            keyboard::Key::Named(key::Named::Enter),
+            key::Physical::Code(key::Code::Enter),
+            keyboard::Modifiers::empty(),
+            None,
+        );
+        assert!(!captured_enter, "unfocused Enter must not be captured");
+        assert!(msgs_enter.is_empty(), "unfocused Enter must not send");
+
+        let (captured_paste, msgs_paste) = send_composer_key(
+            &mut el,
+            &mut tree,
+            &renderer,
+            keyboard::Key::Character("v".into()),
+            keyboard::Key::Character("v".into()),
+            key::Physical::Code(key::Code::KeyV),
+            keyboard::Modifiers::CTRL,
+            None,
+        );
+        assert!(!captured_paste, "unfocused Ctrl+V must not be captured");
+        assert!(msgs_paste.is_empty(), "unfocused Ctrl+V must not paste");
+    }
+
+    #[test]
+    fn focused_composer_yields_all_keys_when_overlay_open() {
+        let renderer = iced::futures::executor::block_on(
+            <iced::Renderer as iced::advanced::renderer::Headless>::new(
+                iced::Font::DEFAULT,
+                iced::Pixels(14.0),
+                Some("tiny-skia"),
+            ),
+        )
+        .expect("headless renderer");
+
+        let session = crate::SessionKey::local("feed-overlay-test");
+        let id = feed_composer_id(&session);
+        let pane = TermScreen::new(crate::ProjectKey::local("/p"), session);
+        let defaults = ComposerDefaults::default();
+        let keymap = crate::keys_table::Keymap::linux();
+        let facts = ("claude-sonnet".to_string(), "default".to_string(), 0, 0);
+
+        let mut el = composer(
+            &pane,
+            facts,
+            &[],
+            &[],
+            None,
+            false,
+            true,
+            &defaults,
+            &keymap,
+            true,
+        );
+        let mut tree = iced::advanced::widget::Tree::new(&el);
+        focus_editor(&mut el, &mut tree, &renderer, &id);
+
+        let ch = |s: &str| keyboard::Key::Character(s.into());
+        let code = |c: key::Code| key::Physical::Code(c);
+        for (label, key, phys, mods, text) in [
+            (
+                "Alt+ArrowDown",
+                keyboard::Key::Named(key::Named::ArrowDown),
+                code(key::Code::ArrowDown),
+                keyboard::Modifiers::ALT,
+                None,
+            ),
+            (
+                "1",
+                ch("1"),
+                code(key::Code::Digit1),
+                keyboard::Modifiers::empty(),
+                Some("1"),
+            ),
+            (
+                "Enter",
+                keyboard::Key::Named(key::Named::Enter),
+                code(key::Code::Enter),
+                keyboard::Modifiers::empty(),
+                None,
+            ),
+            (
+                "a",
+                ch("a"),
+                code(key::Code::KeyA),
+                keyboard::Modifiers::empty(),
+                Some("a"),
+            ),
+        ] {
+            let (captured, msgs) = send_composer_key(
+                &mut el,
+                &mut tree,
+                &renderer,
+                key.clone(),
+                key,
+                phys,
+                mods,
+                text,
+            );
+            assert!(
+                !captured,
+                "{label} must not be captured when an overlay blocks feed input"
+            );
+            assert!(
+                msgs.is_empty(),
+                "{label} must not publish composer msgs when an overlay blocks feed input"
             );
         }
     }
