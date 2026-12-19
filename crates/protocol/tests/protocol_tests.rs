@@ -95,6 +95,7 @@ fn foreign_session_markers() {
         "ANTIGRAVITY_AGENT",
         "ANTIGRAVITY_CONVERSATION_ID",
         "ANTIGRAVITY_LS_ADDRESS",
+        "CODEX_THREAD_ID",
     ] {
         assert!(f(k), "{k}");
     }

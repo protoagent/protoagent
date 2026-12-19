@@ -22,6 +22,7 @@ pub use agy::{
     load_cached_agy_models, parse_agy_models, refresh_agy_models, AgyModel, AgySubagent,
 };
 pub use claude::{claude_dir, claude_transcript};
+pub(crate) use codex::clean_prompt;
 pub use codex::{codex_transcript, codex_transcript_in};
 pub use live::live_sessions;
 

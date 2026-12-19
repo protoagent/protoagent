@@ -368,7 +368,7 @@ fn hook_fallback(raw: &str) -> Option<(&'static str, String, bool)> {
             .contains(&v["notification_type"].as_str().unwrap_or_default());
     let Some(event) = v["hook_event_name"].as_str() else {
         if v["type"].as_str() == Some("agent-turn-complete") {
-            return Some(("done", text("last-assistant-message"), false));
+            return Some(("stop", text("last-assistant-message"), false));
         }
         return None;
     };
@@ -449,6 +449,14 @@ mod hook_tests {
         );
         let stop = r#"{"hook_event_name":"Stop","last_assistant_message":"Done?"}"#;
         assert_eq!(hook_fallback(stop), Some(("stop", "Done?".into(), false)));
+        let codex = r#"{"type":"agent-turn-complete","last-assistant-message":"All done"}"#;
+        let (kind, msg, worker) = hook_fallback(codex).expect("codex fallback");
+        assert_eq!((kind, msg.as_str(), worker), ("stop", "All done", false));
+        assert_eq!(
+            serde_json::from_value::<protoagent_protocol::NotifyKind>(serde_json::json!(kind))
+                .expect("valid NotifyKind"),
+            protoagent_protocol::NotifyKind::Stop
+        );
         let bg = r#"{"hook_event_name":"Notification","message":"m","notification_type":"agent_needs_input"}"#;
         assert_eq!(hook_fallback(bg), Some(("wait", "m".into(), true)));
         let done = r#"{"hook_event_name":"SubagentStop","agent_id":"a1"}"#;

@@ -31,7 +31,7 @@ depend on `daemon`.
 - `agent.rs` — CLI agent families (`AgentKind`) and their domain capabilities (`AgentCaps`)
 - `profiles.rs` — agent profiles (TOML, layers); `roles.rs` — project roles (`roles.json`)
 - `detect/` — agent session id detection, history and live sessions (`claude`, `agy`, `codex`, `opencode`, `live`); `extract.rs` — artifacts from output (ANSI-strip + regex + OSC 8/9/99/777/7501)
-- `activity/` — Claude and `agy` transcripts by turns and notable steps (Activity tab); `summary.rs` — Haiku session summaries
+- `activity/` — Claude, `agy`, and Codex transcripts by turns and notable steps (Activity tab); `summary.rs` — session summaries
 - `budgets.rs` — cgroups/prlimit; `stats.rs` — resource accounting; `time.rs`, `paths.rs`, `menu.rs`
 - `pipeline/` — `spec.rs` (pipeline TOML), `run.rs` (`run.json`), `next.rs` (pure transition
   function), `trust.rs` (command trust), `metrics.rs`
