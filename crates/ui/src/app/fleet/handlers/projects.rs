@@ -1,9 +1,9 @@
-//! The Projects dialog: its list, the New project form and the remote folder browser.
+//! The Projects dialog: its list and the unified local/remote folder explorer.
 
 use super::*;
 
 impl App {
-    /// The Projects dialog list step: open, filter, pick, browse and the switch to the create step.
+    /// The Projects dialog list step: open, filter, pick, browse and switch to the explorer step.
     pub(in crate::app::fleet) fn handle_projects_list(&mut self, msg: FleetMsg) -> Task<Msg> {
         match msg {
             FleetMsg::ProjectsOpen => {
@@ -26,21 +26,26 @@ impl App {
                 self.palette.close();
                 self.modal = None;
                 let parent = self.default_project_parent_for(&node);
+                let path_input = tilde_for(&parent, &node);
                 self.fl.dialog = Some(Dialog::Projects {
                     filter: String::new(),
                     sel: 0,
                     create: Some(NewProjectForm {
                         node,
-                        create_new: false,
-                        parent,
-                        name: String::new(),
-                        desc: String::new(),
-                        init_git: true,
-                        browser: None,
+                        path_input,
+                        browser: FolderBrowser {
+                            loading: true,
+                            path: parent.clone(),
+                            ..Default::default()
+                        },
+                        new_folder: None,
                         error: None,
                     }),
                 });
-                return iced::widget::operation::focus(PROJECT_NAME_INPUT);
+                return Task::batch([
+                    self.handle_fleet(FleetMsg::ProjectRemoteBrowse(parent)),
+                    iced::widget::operation::focus(PROJECT_NAME_INPUT),
+                ]);
             }
             FleetMsg::ProjectsFilter(f) => {
                 if let Some(Dialog::Projects { filter, sel, .. }) = &mut self.fl.dialog {
@@ -85,22 +90,28 @@ impl App {
                 if let Some(Dialog::Projects { create, .. }) = &mut self.fl.dialog {
                     match (open, create.is_some()) {
                         (true, false) => {
+                            let path_input = tilde_for(&parent, &default_node);
                             *create = Some(NewProjectForm {
                                 node: default_node,
-                                create_new: false,
-                                parent,
-                                name: String::new(),
-                                desc: String::new(),
-                                init_git: true,
-                                browser: None,
+                                path_input,
+                                browser: FolderBrowser {
+                                    loading: true,
+                                    path: parent.clone(),
+                                    ..Default::default()
+                                },
+                                new_folder: None,
                                 error: None,
                             });
-                            return iced::widget::operation::focus(PROJECT_NAME_INPUT);
+                            return Task::batch([
+                                self.handle_fleet(FleetMsg::ProjectRemoteBrowse(parent)),
+                                iced::widget::operation::focus(PROJECT_NAME_INPUT),
+                            ]);
                         }
                         (false, true) => {
                             if let Some(form) = create.as_mut() {
-                                if form.browser.is_some() {
-                                    form.browser = None;
+                                if form.new_folder.is_some() {
+                                    form.new_folder = None;
+                                    form.error = None;
                                     return Task::none();
                                 }
                             }
@@ -117,30 +128,28 @@ impl App {
         Task::none()
     }
 
-    /// The New project form: mode, node, parent folder, fields, submit and its result.
+    /// The Add project form: node, path input, inline `+ New folder`, submit and result.
     pub(in crate::app::fleet) fn handle_project_form(&mut self, msg: FleetMsg) -> Task<Msg> {
         match msg {
-            FleetMsg::ProjectMode(create_new) => {
-                if let Some(Dialog::Projects {
-                    create: Some(form), ..
-                }) = &mut self.fl.dialog
-                {
-                    form.create_new = create_new;
-                    form.error = None;
-                }
-            }
             FleetMsg::ProjectNode(node) => {
                 let parent = self.default_project_parent_for(&node);
-                if let Some(Dialog::Projects {
+                let Some(Dialog::Projects {
                     create: Some(form), ..
                 }) = &mut self.fl.dialog
-                {
-                    if form.node != node {
-                        form.node = node;
-                        form.parent = parent;
-                        form.browser = None;
-                        form.error = None;
-                    }
+                else {
+                    return Task::none();
+                };
+                if form.node != node {
+                    form.path_input = tilde_for(&parent, &node);
+                    form.node = node;
+                    form.new_folder = None;
+                    form.error = None;
+                    form.browser = FolderBrowser {
+                        loading: true,
+                        path: parent.clone(),
+                        ..Default::default()
+                    };
+                    return self.handle_fleet(FleetMsg::ProjectRemoteBrowse(parent));
                 }
             }
             FleetMsg::ProjectParent(s) => {
@@ -148,68 +157,120 @@ impl App {
                     create: Some(form), ..
                 }) = &mut self.fl.dialog
                 {
-                    form.parent = s;
+                    form.path_input = s;
                     form.error = None;
                 }
             }
-            FleetMsg::ProjectBrowseParent => {
+            FleetMsg::ProjectPathSubmit => {
                 let Some(Dialog::Projects {
                     create: Some(form), ..
                 }) = &self.fl.dialog
                 else {
                     return Task::none();
                 };
-                if !form.node.is_local() {
-                    let p = form.parent.trim().to_string();
-                    return self.handle_fleet(FleetMsg::ProjectRemoteBrowse(p));
+                let target = form.path_input.trim().to_string();
+                if !target.is_empty() {
+                    return self.handle_fleet(FleetMsg::ProjectRemoteBrowse(target));
                 }
-                let start = if !form.parent.trim().is_empty() {
-                    Some(expand_tilde(form.parent.trim()))
-                } else {
-                    Some(self.default_project_parent())
+            }
+            FleetMsg::ProjectNewFolderToggle(open) => {
+                if let Some(Dialog::Projects {
+                    create: Some(form), ..
+                }) = &mut self.fl.dialog
+                {
+                    form.new_folder = open.then(String::new);
+                    form.error = None;
+                    if open {
+                        return iced::widget::operation::focus(PROJECT_NEW_FOLDER_INPUT);
+                    }
+                }
+            }
+            FleetMsg::ProjectNewFolderName(s) => {
+                if let Some(Dialog::Projects {
+                    create: Some(form), ..
+                }) = &mut self.fl.dialog
+                {
+                    form.new_folder = Some(s);
+                    form.error = None;
+                }
+            }
+            FleetMsg::ProjectNewFolderCreate => {
+                let Some(Dialog::Projects {
+                    create: Some(form), ..
+                }) = &mut self.fl.dialog
+                else {
+                    return Task::none();
                 };
-                return Task::perform(pick_folder("Choose parent folder", start), |r| {
-                    Msg::Fleet(FleetMsg::ProjectParentPicked(r))
-                });
+                let name = form.new_folder.as_deref().unwrap_or("").trim().to_string();
+                if let Some(err) = validate_folder_name(&name) {
+                    form.error = Some(err.to_string());
+                    return Task::none();
+                }
+                let node = form.node.clone();
+                let parent = if !form.browser.path.is_empty() {
+                    form.browser.path.clone()
+                } else {
+                    form.path_input.trim().to_string()
+                };
+                if node.is_local() {
+                    let node_for_msg = node.clone();
+                    return Task::perform(
+                        tokio::task::spawn_blocking(move || create_local_dir(&parent, &name)),
+                        move |r| match r {
+                            Ok(res) => {
+                                Msg::Fleet(FleetMsg::ProjectNewFolderCreated(node_for_msg, res))
+                            }
+                            Err(e) => Msg::Fleet(FleetMsg::ProjectNewFolderCreated(
+                                node_for_msg,
+                                Err(e.to_string()),
+                            )),
+                        },
+                    );
+                }
+                let full = format!("{}/{}", parent.trim_end_matches('/'), name);
+                let d = Daemon::for_node(&node);
+                let node_for_msg = node.clone();
+                return Task::perform(
+                    tokio::task::spawn_blocking(move || {
+                        d.with_conn(|c| c.create_dir(&full))
+                            .map(|()| full)
+                            .map_err(|e| {
+                                if protoagent_protocol::is_unknown_request(&e) {
+                                    "this daemon cannot create folders yet: update and restart it"
+                                        .to_string()
+                                } else {
+                                    format!("{e:#}")
+                                }
+                            })
+                    }),
+                    move |r| match r {
+                        Ok(res) => Msg::Fleet(FleetMsg::ProjectNewFolderCreated(node_for_msg, res)),
+                        Err(e) => Msg::Fleet(FleetMsg::ProjectNewFolderCreated(
+                            node_for_msg,
+                            Err(e.to_string()),
+                        )),
+                    },
+                );
             }
-            FleetMsg::ProjectParentPicked(Ok(path)) => {
-                if let Some(Dialog::Projects {
+            FleetMsg::ProjectNewFolderCreated(node, res) => {
+                let Some(Dialog::Projects {
                     create: Some(form), ..
                 }) = &mut self.fl.dialog
-                {
-                    form.parent = path;
-                    form.error = None;
+                else {
+                    return Task::none();
+                };
+                if form.node != node {
+                    return Task::none();
                 }
-            }
-            FleetMsg::ProjectParentPicked(Err(e)) => {
-                if e != "cancelled" {
-                    self.push_event(&e, None);
-                }
-            }
-            FleetMsg::ProjectName(s) => {
-                if let Some(Dialog::Projects {
-                    create: Some(form), ..
-                }) = &mut self.fl.dialog
-                {
-                    form.name = s;
-                    form.error = None;
-                }
-            }
-            FleetMsg::ProjectDesc(s) => {
-                if let Some(Dialog::Projects {
-                    create: Some(form), ..
-                }) = &mut self.fl.dialog
-                {
-                    form.desc = s;
-                    form.error = None;
-                }
-            }
-            FleetMsg::ProjectInitGit(v) => {
-                if let Some(Dialog::Projects {
-                    create: Some(form), ..
-                }) = &mut self.fl.dialog
-                {
-                    form.init_git = v;
+                match res {
+                    Ok(created_path) => {
+                        form.new_folder = None;
+                        form.error = None;
+                        return self.handle_fleet(FleetMsg::ProjectRemoteBrowse(created_path));
+                    }
+                    Err(e) => {
+                        form.error = Some(e);
+                    }
                 }
             }
             FleetMsg::ProjectCreateSubmit => {
@@ -220,70 +281,32 @@ impl App {
                     return Task::none();
                 };
                 let node = form.node.clone();
-                let raw_parent = form.parent.trim().to_string();
-                if !form.create_new {
-                    if raw_parent.is_empty() {
-                        form.error = Some("Enter or browse a project folder".to_string());
-                        return Task::none();
-                    }
-                    if node.is_local() {
-                        let path = expand_tilde(&raw_parent);
-                        self.fl.dialog = None;
-                        return Task::done(Msg::Nav(NavMsg::OpenProject(ProjectKey {
-                            node,
-                            path,
-                        })));
-                    }
-                    // the node's daemon validates the folder: its error stays in the form
-                    let (d, summarize) = (Daemon::for_node(&node), self.prefs.summaries);
-                    return Task::perform(
-                        tokio::task::spawn_blocking(move || {
-                            crate::data::open_project(&d, &raw_parent, summarize)
-                                .map(|_| ProjectKey {
-                                    node,
-                                    path: raw_parent,
-                                })
-                                .map_err(|e| format!("{e:#}"))
-                        }),
-                        |r| match r {
-                            Ok(res) => Msg::Fleet(FleetMsg::ProjectCreateResult(res)),
-                            Err(e) => Msg::Fleet(FleetMsg::ProjectCreateResult(Err(e.to_string()))),
-                        },
-                    );
-                }
-                let name = form.name.trim().to_string();
-                let desc = form.desc.trim().to_string();
-                let init_git = form.init_git;
-                if let Some(err) = validate_new_project(&raw_parent, &name) {
-                    form.error = Some(err.to_string());
+                let typed = form.path_input.trim().to_string();
+                let raw_path = if !form.browser.path.is_empty()
+                    && typed == tilde_for(&form.browser.path, &node)
+                {
+                    form.browser.path.clone()
+                } else {
+                    typed
+                };
+                if raw_path.is_empty() {
+                    form.error = Some("Enter or browse a project folder".to_string());
                     return Task::none();
                 }
                 if node.is_local() {
-                    let parent = expand_tilde(&raw_parent);
-                    let full = std::path::PathBuf::from(&parent).join(&name);
-                    return Task::perform(
-                        tokio::task::spawn_blocking(move || {
-                            create_project_on_disk(&full, &name, &desc, init_git)
-                        }),
-                        |r| match r {
-                            Ok(res) => Msg::Fleet(FleetMsg::ProjectCreateResult(res)),
-                            Err(e) => Msg::Fleet(FleetMsg::ProjectCreateResult(Err(e.to_string()))),
-                        },
-                    );
+                    let path = expand_tilde(&raw_path);
+                    self.fl.dialog = None;
+                    return Task::done(Msg::Nav(NavMsg::OpenProject(ProjectKey { node, path })));
                 }
-                let d = Daemon::for_node(&node);
+                let (d, summarize) = (Daemon::for_node(&node), self.prefs.summaries);
                 return Task::perform(
                     tokio::task::spawn_blocking(move || {
-                        d.with_conn(|c| c.project_create(&raw_parent, &name, &desc, init_git))
-                            .map(|path| ProjectKey { node, path })
-                            .map_err(|e| {
-                                if protoagent_protocol::is_unknown_request(&e) {
-                                    "this daemon cannot create projects yet: update and restart it"
-                                        .to_string()
-                                } else {
-                                    format!("{e:#}")
-                                }
+                        crate::data::open_project(&d, &raw_path, summarize)
+                            .map(|_| ProjectKey {
+                                node,
+                                path: raw_path,
                             })
+                            .map_err(|e| format!("{e:#}"))
                     }),
                     |r| match r {
                         Ok(res) => Msg::Fleet(FleetMsg::ProjectCreateResult(res)),
@@ -310,7 +333,7 @@ impl App {
         Task::none()
     }
 
-    /// The remote folder browser of the New project form.
+    /// Unified local and remote folder listing for the Add project explorer.
     pub(in crate::app::fleet) fn handle_project_remote(&mut self, msg: FleetMsg) -> Task<Msg> {
         match msg {
             FleetMsg::ProjectRemoteBrowse(path) => {
@@ -321,19 +344,23 @@ impl App {
                     return Task::none();
                 };
                 let node = form.node.clone();
-                form.browser = Some(RemoteBrowser {
-                    loading: true,
-                    path: path.clone(),
-                    parent: form.browser.as_ref().and_then(|b| b.parent.clone()),
-                    dirs: form
-                        .browser
-                        .as_ref()
-                        .map(|b| b.dirs.clone())
-                        .unwrap_or_default(),
-                    error: None,
-                });
-                let d = Daemon::for_node(&node);
+                form.browser.loading = true;
+                form.browser.error = None;
+                form.error = None;
                 let node_for_msg = node.clone();
+                if node.is_local() {
+                    return Task::perform(
+                        tokio::task::spawn_blocking(move || list_local_dirs(&path)),
+                        move |r| {
+                            let res = match r {
+                                Ok(inner) => inner,
+                                Err(e) => Err(e.to_string()),
+                            };
+                            Msg::Fleet(FleetMsg::ProjectRemoteListed(node_for_msg, res))
+                        },
+                    );
+                }
+                let d = Daemon::for_node(&node);
                 return Task::perform(
                     tokio::task::spawn_blocking(move || {
                         d.with_conn(|c| c.list_dirs(&path)).map_err(|e| {
@@ -364,61 +391,22 @@ impl App {
                     }
                     match res {
                         Ok(listing) => {
-                            form.browser = Some(RemoteBrowser {
+                            form.path_input = tilde_for(&listing.path, &node);
+                            form.browser = FolderBrowser {
                                 loading: false,
                                 path: listing.path,
                                 parent: listing.parent,
                                 dirs: listing.dirs,
+                                project_dirs: listing.project_dirs,
                                 error: None,
-                            });
+                            };
                         }
                         Err(e) => {
-                            form.browser = Some(RemoteBrowser {
-                                loading: false,
-                                path: form
-                                    .browser
-                                    .as_ref()
-                                    .map(|b| b.path.clone())
-                                    .unwrap_or_else(|| form.parent.clone()),
-                                parent: None,
-                                dirs: Vec::new(),
-                                error: Some(e),
-                            });
+                            form.browser.loading = false;
+                            form.browser.error = Some(e);
                         }
                     }
                 }
-            }
-            FleetMsg::ProjectRemoteClose => {
-                if let Some(Dialog::Projects {
-                    create: Some(form), ..
-                }) = &mut self.fl.dialog
-                {
-                    form.browser = None;
-                }
-            }
-            FleetMsg::ProjectRemotePickParent(path) => {
-                if let Some(Dialog::Projects {
-                    create: Some(form), ..
-                }) = &mut self.fl.dialog
-                {
-                    form.parent = path;
-                    form.browser = None;
-                    form.error = None;
-                }
-            }
-            FleetMsg::ProjectRemoteOpenFolder(path) => {
-                let Some(Dialog::Projects {
-                    create: Some(form), ..
-                }) = &self.fl.dialog
-                else {
-                    return Task::none();
-                };
-                let project = ProjectKey {
-                    node: form.node.clone(),
-                    path,
-                };
-                self.fl.dialog = None;
-                return Task::done(Msg::Nav(NavMsg::OpenProject(project)));
             }
             _ => unreachable!("handle_fleet routes only this group here"),
         }

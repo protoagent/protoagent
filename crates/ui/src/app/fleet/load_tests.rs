@@ -19,20 +19,26 @@ fn summary_lists_running_then_agents() {
 }
 
 #[test]
-fn validate_and_create_project_on_disk() {
-    assert!(validate_new_project("", "demo").is_some());
-    assert!(validate_new_project("/tmp", "").is_some());
-    assert!(validate_new_project("/tmp", "a/b").is_some());
-    assert!(validate_new_project("/tmp", "..").is_some());
-    assert!(validate_new_project("/tmp", "demo").is_none());
+fn validate_and_create_local_dir_and_list() {
+    assert!(validate_folder_name("").is_some());
+    assert!(validate_folder_name("a/b").is_some());
+    assert!(validate_folder_name("..").is_some());
+    assert!(validate_folder_name("demo").is_none());
 
-    let tmp = std::env::temp_dir().join(format!("protoagent-proj-create-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("protoagent-proj-dir-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
-    let target = tmp.join("billing-service");
-    let key = create_project_on_disk(&target, "billing-service", "Billing API", true)
-        .expect("project creates");
-    assert_eq!(key.path, target.to_string_lossy());
-    assert!(target.join(".protoagent").is_dir());
-    assert!(target.join(".git").is_dir());
+    std::fs::create_dir_all(&tmp).unwrap();
+    let created =
+        create_local_dir(&tmp.to_string_lossy(), "billing-service").expect("folder creates");
+    assert!(std::path::Path::new(&created).is_dir());
+    assert!(!std::path::Path::new(&created).join(".protoagent").exists());
+
+    let proj_dir = tmp.join("existing-proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    protoagent_core::store::project_init(&proj_dir.to_string_lossy(), "existing-proj", "").unwrap();
+
+    let listing = list_local_dirs(&tmp.to_string_lossy()).expect("list_local_dirs");
+    assert_eq!(listing.dirs, vec!["billing-service", "existing-proj"]);
+    assert_eq!(listing.project_dirs, vec!["existing-proj"]);
     let _ = std::fs::remove_dir_all(&tmp);
 }

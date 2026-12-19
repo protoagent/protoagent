@@ -5,7 +5,7 @@ use super::project::{launch_tags, pill};
 use super::*;
 use crate::app::{
     AddNode, Dialog, FleetMsg, NewProjectForm, ADD_INPUT, LOOK_INPUT, NEW_INPUT, PROJECTS_INPUT,
-    PROJECT_NAME_INPUT,
+    PROJECT_NAME_INPUT, PROJECT_NEW_FOLDER_INPUT,
 };
 use crate::NodeId;
 use components::{

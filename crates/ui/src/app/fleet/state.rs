@@ -84,21 +84,17 @@ pub enum FleetMsg {
     ProjectsOpenSelected,
     /// Open the native folder picker from the Projects dialog
     ProjectsBrowse,
-    /// Tab / Esc in the Projects dialog: to the add/create step and back
+    /// Tab / Esc in the Projects dialog: to the add project step and back
     ProjectsCreateStep(bool),
-    ProjectMode(bool),
     ProjectNode(NodeId),
     ProjectParent(String),
-    ProjectBrowseParent,
-    ProjectParentPicked(Result<String, String>),
+    ProjectPathSubmit,
     ProjectRemoteBrowse(String),
     ProjectRemoteListed(NodeId, Result<protoagent_protocol::DirListing, String>),
-    ProjectRemoteClose,
-    ProjectRemotePickParent(String),
-    ProjectRemoteOpenFolder(String),
-    ProjectName(String),
-    ProjectDesc(String),
-    ProjectInitGit(bool),
+    ProjectNewFolderToggle(bool),
+    ProjectNewFolderName(String),
+    ProjectNewFolderCreate,
+    ProjectNewFolderCreated(NodeId, Result<String, String>),
     ProjectCreateSubmit,
     ProjectCreateResult(Result<ProjectKey, String>),
     /// ↑↓ in a dialog
@@ -136,27 +132,25 @@ pub enum Dialog {
     },
 }
 
-/// State of the inline remote directory browser inside step 2 of `Dialog::Projects`.
+/// State of the unified local/remote folder browser inside step 2 of `Dialog::Projects`.
 #[derive(Debug, Clone, Default)]
-pub struct RemoteBrowser {
+pub struct FolderBrowser {
     pub loading: bool,
     pub path: String,
     pub parent: Option<String>,
     pub dirs: Vec<String>,
+    pub project_dirs: Vec<String>,
     pub error: Option<String>,
 }
 
-/// State of step 2 (Add / Create project) inside `Dialog::Projects`.
+/// State of step 2 (Add project) inside `Dialog::Projects`.
 #[derive(Debug, Clone, Default)]
 pub struct NewProjectForm {
     pub node: NodeId,
-    /// false = open an existing folder on `node`; true = create `parent/name`
-    pub create_new: bool,
-    pub parent: String,
-    pub name: String,
-    pub desc: String,
-    pub init_git: bool,
-    pub browser: Option<RemoteBrowser>,
+    pub path_input: String,
+    pub browser: FolderBrowser,
+    /// When `Some`, the inline "+ New folder" input bar is open with this text.
+    pub new_folder: Option<String>,
     pub error: Option<String>,
 }
 
@@ -220,5 +214,6 @@ pub const LOOK_INPUT: &str = "node-look-label";
 pub const NEW_INPUT: &str = "new-session-filter";
 pub const PROJECTS_INPUT: &str = "projects-filter";
 pub const PROJECT_NAME_INPUT: &str = "project-name";
+pub const PROJECT_NEW_FOLDER_INPUT: &str = "project-new-folder";
 /// a toast stays this many ticks (2 s each, 10 s in the background)
 pub(super) const TOAST_TICKS: u8 = 3;

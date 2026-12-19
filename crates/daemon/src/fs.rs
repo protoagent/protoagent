@@ -354,6 +354,7 @@ pub(crate) fn list_dirs(
     let target = expand_home(home, raw);
     let resolved = std::fs::canonicalize(&target).unwrap_or(target);
     let mut dirs = Vec::new();
+    let mut project_dirs = Vec::new();
     for entry in std::fs::read_dir(&resolved)
         .with_context(|| format!("read directory {}", resolved.display()))?
     {
@@ -364,11 +365,16 @@ pub(crate) fn list_dirs(
         if name.starts_with('.') {
             continue;
         }
-        if entry.path().is_dir() {
+        let path = entry.path();
+        if path.is_dir() {
+            if protoagent_core::store::project_exists(&path.to_string_lossy()) {
+                project_dirs.push(name.clone());
+            }
             dirs.push(name);
         }
     }
     dirs.sort_by_key(|d| d.to_lowercase());
+    project_dirs.sort_by_key(|d| d.to_lowercase());
     let parent = resolved
         .parent()
         .map(|p| p.to_string_lossy().to_string())
@@ -377,6 +383,7 @@ pub(crate) fn list_dirs(
         path: resolved.to_string_lossy().to_string(),
         parent,
         dirs,
+        project_dirs,
     })
 }
 
@@ -1308,6 +1315,7 @@ mod tests {
 
         let listing = list_dirs(&dir, "~/projects").unwrap();
         assert_eq!(listing.dirs, vec!["alpha", "beta"]);
+        assert_eq!(listing.project_dirs, vec!["beta"]);
         assert!(listing.parent.is_some());
 
         assert!(create_project(&dir, "~/projects", "../escape", "", false).is_err());

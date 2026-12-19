@@ -64,8 +64,13 @@ impl App {
                 }
                 Some(Dialog::NewSession { .. }) => return self.handle_fleet(FleetMsg::NewStart),
                 Some(Dialog::Projects {
-                    create: Some(_), ..
-                }) => return self.handle_fleet(FleetMsg::ProjectCreateSubmit),
+                    create: Some(form), ..
+                }) => {
+                    if form.new_folder.is_some() {
+                        return self.handle_fleet(FleetMsg::ProjectNewFolderCreate);
+                    }
+                    return self.handle_fleet(FleetMsg::ProjectCreateSubmit);
+                }
                 Some(Dialog::Projects { create: None, .. }) => {
                     return self.handle_fleet(FleetMsg::ProjectsOpenSelected)
                 }
