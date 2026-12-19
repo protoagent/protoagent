@@ -143,6 +143,9 @@ pub fn run() -> anyhow::Result<()> {
 const MAX_CONNS: usize = 512;
 /// Maximum time a freshly accepted client may take to finish the `Hello` handshake.
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Maximum time any post-handshake socket write may block (control replies, Watch updates,
+/// Attach tail/live frames) before the daemon drops the stalled client.
+const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 struct ConnSlot {
     counter: Arc<std::sync::atomic::AtomicUsize>,
@@ -174,15 +177,22 @@ impl Drop for ConnSlot {
 }
 
 pub fn serve(manager: Arc<Manager>, stream: UnixStream) {
-    serve_with_timeout(manager, stream, HANDSHAKE_TIMEOUT);
+    serve_with_timeouts(manager, stream, HANDSHAKE_TIMEOUT, WRITE_TIMEOUT);
 }
 
-fn serve_with_timeout(
+fn serve_with_timeouts(
     manager: Arc<Manager>,
     stream: UnixStream,
     handshake_timeout: std::time::Duration,
+    write_timeout: std::time::Duration,
 ) {
-    let mut w = stream.try_clone().expect("try_clone");
+    let mut w = match stream.try_clone() {
+        Ok(w) => w,
+        Err(e) => {
+            dwarn!("daemon", "clone client stream: {e}");
+            return;
+        }
+    };
     let mut r = stream;
 
     // Bound the pre-handshake read/write so a silent client cannot pin a conn thread forever.
@@ -223,9 +233,10 @@ fn serve_with_timeout(
         return;
     }
 
-    // Clear handshake timeouts: Watch/Attach connections may legitimately stay idle.
+    // Clear handshake read timeout (idle control/Watch/Attach readers may stay silent),
+    // but keep writes bounded so a stalled client cannot pin threads and ConnSlots forever.
     let _ = r.set_read_timeout(None);
-    let _ = w.set_write_timeout(None);
+    let _ = w.set_write_timeout(Some(write_timeout));
 
     // requests
     loop {
@@ -239,7 +250,9 @@ fn serve_with_timeout(
         let wire: WireRequest = match serde_json::from_slice(&payload) {
             Ok(x) => x,
             Err(e) => {
-                let _ = write_json(&mut w, &err(0, &e.to_string()));
+                if write_json(&mut w, &err(0, &e.to_string())).is_err() {
+                    return;
+                }
                 continue;
             }
         };
@@ -461,23 +474,65 @@ fn attach_stream(
         };
         (tail, replay, total, session.hub.subscribe())
     };
+    let mut unsub = HubUnsub::new(Arc::clone(&session), sub_id);
     if !send_tail(w, &tail, replay, after_off, total) || send_ended(w, &session) {
         // the client is gone, or a finished session has no live events: no thread to hold
-        session.hub.unsubscribe(sub_id);
         return;
     }
 
-    let input_thread = spawn_input(manager, &session, r, name);
+    let input_thread = match spawn_input(manager, &session, r, name, sub_id) {
+        Ok(h) => h,
+        Err(e) => {
+            dwarn!("daemon", "spawn input thread for {name}: {e}");
+            let _ = r.shutdown(std::net::Shutdown::Both);
+            return;
+        }
+    };
     if let Some((status, exit_code)) = stream_live(w, &rx) {
         let _ = write_json(w, &AttachEvent::Status { status, exit_code });
     }
 
-    session.hub.unsubscribe(sub_id);
+    unsub.unsubscribe_now();
     // the input thread is blocked in read_frame, and r/w close only after join — without shutdown
     // that would deadlock: the hub dropped a lagging client, and the client waits for data forever.
     // EOF → client reconnects with cursor and receives Gap + tail.
     let _ = r.shutdown(std::net::Shutdown::Both);
     let _ = input_thread.join();
+}
+
+/// Unsubscribes a hub subscriber on drop unless disarmed, ensuring idle-attach disconnects
+/// or early returns never leak connection threads, `ConnSlot`s, or `Hub` entries.
+struct HubUnsub {
+    session: Arc<crate::registry::Session>,
+    sub_id: u64,
+    active: bool,
+}
+
+impl HubUnsub {
+    fn new(session: Arc<crate::registry::Session>, sub_id: u64) -> Self {
+        Self {
+            session,
+            sub_id,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+
+    fn unsubscribe_now(&mut self) {
+        if self.active {
+            self.active = false;
+            self.session.hub.unsubscribe(self.sub_id);
+        }
+    }
+}
+
+impl Drop for HubUnsub {
+    fn drop(&mut self) {
+        self.unsubscribe_now();
+    }
 }
 
 /// A cursor further behind than this is stale: `Gap` + snapshot instead of the missed bytes.
@@ -512,16 +567,15 @@ fn replay_from(after_off: u64, total: u64) -> Replay {
 /// counts into the client's cursor like output; `tail_end` resets the cursor right after.
 /// False when the client is gone.
 fn send_tail(w: &mut UnixStream, tail: &[u8], replay: Replay, after_off: u64, total: u64) -> bool {
-    if replay == Replay::Gap {
-        let _ = write_json(w, &AttachEvent::Gap { dropped: after_off });
+    if replay == Replay::Gap && write_json(w, &AttachEvent::Gap { dropped: after_off }).is_err() {
+        return false;
     }
     for chunk in tail.chunks(32 * 1024) {
         if write_frame(w, chunk, true).is_err() {
             return false;
         }
     }
-    let _ = write_json(w, &AttachEvent::TailEnd { offset: total });
-    true
+    write_json(w, &AttachEvent::TailEnd { offset: total }).is_ok()
 }
 
 /// Sends the status of a session that is already over; true then: no live events follow.
@@ -542,39 +596,48 @@ fn send_ended(w: &mut UnixStream, session: &crate::registry::Session) -> bool {
 }
 
 /// Reads client input and resizes: binary frames go to the PTY, JSON frames are resizes.
-/// Ends when the socket or the child is gone.
+/// Ends when the socket or the child is gone. Unsubscribes `sub_id` on client EOF/error so
+/// an idle attach wakes `stream_live` immediately.
 fn spawn_input(
     manager: &Arc<Manager>,
     session: &Arc<crate::registry::Session>,
     r: &UnixStream,
     name: &str,
-) -> std::thread::JoinHandle<()> {
+    sub_id: u64,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
     let session_for_input = Arc::clone(session);
     let reg = manager.reg.clone();
-    let mut r2 = r.try_clone().expect("try_clone");
+    let mut r2 = r.try_clone()?;
     std::thread::Builder::new()
         .name(format!("in-{name}"))
-        .spawn(move || loop {
-            match read_frame(&mut r2) {
-                Ok((binary, payload)) => {
-                    let child = session_for_input.child.lock().unwrap().clone();
-                    let Some(child) = child else { return };
-                    if binary {
-                        if child.write(&payload).is_err() {
+        .spawn(move || {
+            let mut unsub = HubUnsub::new(Arc::clone(&session_for_input), sub_id);
+            loop {
+                match read_frame(&mut r2) {
+                    Ok((binary, payload)) => {
+                        let child = session_for_input.child.lock().unwrap().clone();
+                        let Some(child) = child else {
+                            // session already exiting: let stream_live deliver final output + Status
+                            unsub.disarm();
                             return;
+                        };
+                        if binary {
+                            if child.write(&payload).is_err() {
+                                unsub.disarm();
+                                return;
+                            }
+                            session_for_input.queue_echo(&payload);
+                            if session_for_input.user_input(&payload) {
+                                reg.notify();
+                            }
+                        } else if let Ok(ev) = serde_json::from_slice::<ResizeMsg>(&payload) {
+                            let _ = session_for_input.resize(ev.cols, ev.rows);
                         }
-                        session_for_input.queue_echo(&payload);
-                        if session_for_input.user_input(&payload) {
-                            reg.notify();
-                        }
-                    } else if let Ok(ev) = serde_json::from_slice::<ResizeMsg>(&payload) {
-                        let _ = session_for_input.resize(ev.cols, ev.rows);
                     }
+                    Err(_) => return,
                 }
-                Err(_) => return,
             }
         })
-        .expect("spawn input thread")
 }
 
 /// Streams session output and size changes until its status (returned, to be sent as the last
@@ -604,7 +667,7 @@ fn stream_live(w: &mut UnixStream, rx: &crate::hub::HubRx) -> Option<(String, i3
                 (&buf, ctl)
             }
         };
-        if write_frame(w, out, true).is_err() {
+        if rx.is_lagged() || write_frame(w, out, true).is_err() {
             return None;
         }
         if let Some(Break(end)) = ctl.map(|ev| control(w, ev)) {
@@ -826,12 +889,209 @@ mod tests {
         let manager = Arc::new(Manager::new(dir.clone(), std::process::id() as i32));
         let (server_end, _client_end) = UnixStream::pair().expect("pair");
         let t0 = std::time::Instant::now();
-        serve_with_timeout(manager, server_end, std::time::Duration::from_millis(50));
+        serve_with_timeouts(
+            manager,
+            server_end,
+            std::time::Duration::from_millis(50),
+            WRITE_TIMEOUT,
+        );
         assert!(
             t0.elapsed() < std::time::Duration::from_secs(1),
             "stalled handshake did not time out promptly: {:?}",
             t0.elapsed()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_manager(tag: &str) -> (std::path::PathBuf, Arc<Manager>) {
+        let dir = std::env::temp_dir().join(format!("pa-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        let manager = Arc::new(Manager::new(dir.clone(), std::process::id() as i32));
+        (dir, manager)
+    }
+
+    fn register_running_session(
+        manager: &Manager,
+        dir: &std::path::Path,
+        name: &str,
+    ) -> Arc<crate::registry::Session> {
+        let info = protoagent_protocol::SessionInfo {
+            name: name.into(),
+            workdir: dir.display().to_string(),
+            status: Status::Running,
+            ..Default::default()
+        };
+        let session = Arc::new(crate::registry::Session::new(
+            name,
+            "claude",
+            "claude",
+            info,
+            None,
+            &dir.join("logs"),
+        ));
+        manager
+            .reg
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(name.into(), Arc::clone(&session));
+        session
+    }
+
+    fn client_handshake(stream: &mut UnixStream) {
+        write_json(
+            stream,
+            &Hello {
+                proto: PROTO_VERSION,
+                client: "test".into(),
+                auth: None,
+            },
+        )
+        .expect("send hello");
+        let _: HelloAck = read_json(stream).expect("read hello ack");
+    }
+
+    fn client_attach(stream: &mut UnixStream, name: &str) {
+        let req = serde_json::json!({
+            "action": "attach",
+            "name": name,
+            "after_off": 0,
+            "id": 1,
+        });
+        write_frame(stream, req.to_string().as_bytes(), false).expect("send attach");
+        let (_, resp) = read_frame(stream).expect("read attach resp");
+        assert!(serde_json::from_slice::<Response>(&resp).unwrap().ok);
+        loop {
+            let (binary, payload) = read_frame(stream).expect("read tail");
+            if !binary {
+                let ev: AttachEvent = serde_json::from_slice(&payload).unwrap();
+                if matches!(ev, AttachEvent::TailEnd { .. }) {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn idle_attach_disconnect_releases_hub_subscriber_and_conn_slot() {
+        let (dir, manager) = temp_manager("idle-attach");
+        let session = register_running_session(&manager, &dir, "idle");
+        let active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slot = ConnSlot::try_acquire(&active_conns, MAX_CONNS).expect("slot");
+        let (server_end, mut client_end) = UnixStream::pair().expect("pair");
+        let m = Arc::clone(&manager);
+        let server_thread = std::thread::spawn(move || {
+            let _slot = slot;
+            serve_with_timeouts(m, server_end, HANDSHAKE_TIMEOUT, WRITE_TIMEOUT);
+        });
+
+        client_handshake(&mut client_end);
+        client_attach(&mut client_end, "idle");
+        assert_eq!(session.hub.subscribers(), 1);
+        assert_eq!(active_conns.load(Ordering::Acquire), 1);
+
+        // Disconnect cleanly while zero PTY output is produced.
+        drop(client_end);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while active_conns.load(Ordering::Acquire) != 0 || session.hub.subscribers() != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "idle attach leaked: conns={}, subs={}",
+                active_conns.load(Ordering::Acquire),
+                session.hub.subscribers()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        server_thread.join().expect("server thread");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stalled_attach_reader_times_out_and_releases_conn_slot() {
+        let (dir, manager) = temp_manager("stalled-attach");
+        let session = register_running_session(&manager, &dir, "stalled");
+        let active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slot = ConnSlot::try_acquire(&active_conns, MAX_CONNS).expect("slot");
+        let (server_end, mut client_end) = UnixStream::pair().expect("pair");
+        let m = Arc::clone(&manager);
+        let server_thread = std::thread::spawn(move || {
+            let _slot = slot;
+            serve_with_timeouts(
+                m,
+                server_end,
+                HANDSHAKE_TIMEOUT,
+                std::time::Duration::from_millis(150),
+            );
+        });
+
+        client_handshake(&mut client_end);
+        client_attach(&mut client_end, "stalled");
+        assert_eq!(session.hub.subscribers(), 1);
+
+        // Keep client_end open without reading; send enough bytes to fill the Unix socket buffer
+        // while staying strictly below LAG_LIMIT (4 MiB) so write_timeout is what drops it.
+        let chunk = vec![b'a'; 64 << 10];
+        for _ in 0..16 {
+            session.hub.broadcast_output(&chunk);
+        }
+        const { assert!(16 * (64 << 10) < crate::hub::LAG_LIMIT) };
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while active_conns.load(Ordering::Acquire) != 0 || session.hub.subscribers() != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stalled attach did not time out: conns={}, subs={}",
+                active_conns.load(Ordering::Acquire),
+                session.hub.subscribers()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        server_thread.join().expect("server thread");
+        drop(client_end);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stalled_watch_reader_times_out_and_releases_conn_slot() {
+        let (dir, manager) = temp_manager("stalled-watch");
+        for i in 0..20 {
+            register_running_session(&manager, &dir, &format!("s-{i:02}"));
+        }
+        let active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slot = ConnSlot::try_acquire(&active_conns, MAX_CONNS).expect("slot");
+        let (server_end, mut client_end) = UnixStream::pair().expect("pair");
+        let m = Arc::clone(&manager);
+        let server_thread = std::thread::spawn(move || {
+            let _slot = slot;
+            serve_with_timeouts(
+                m,
+                server_end,
+                HANDSHAKE_TIMEOUT,
+                std::time::Duration::from_millis(150),
+            );
+        });
+
+        client_handshake(&mut client_end);
+        let req = serde_json::json!({"action": "watch", "id": 1});
+        write_frame(&mut client_end, req.to_string().as_bytes(), false).expect("send watch");
+        let (_, resp) = read_frame(&mut client_end).expect("read watch resp");
+        assert!(serde_json::from_slice::<Response>(&resp).unwrap().ok);
+        let _ = read_frame(&mut client_end).expect("read initial watch snapshot");
+
+        // Keep client_end open without reading and churn watch updates to fill the socket buffer.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while active_conns.load(Ordering::Acquire) != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stalled watch did not time out"
+            );
+            manager.reg.projects_changed();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        server_thread.join().expect("server thread");
+        drop(client_end);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

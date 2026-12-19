@@ -1,5 +1,6 @@
 use crossbeam_channel::{Receiver, RecvError, Sender, TryRecvError};
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -32,23 +33,32 @@ struct Sub {
     tx: Sender<HubEvent>,
     /// output bytes sent but not yet received
     pending: Arc<AtomicUsize>,
+    /// set when evicted for exceeding `LAG_LIMIT` so `HubRx` stops without draining stale frames
+    lagged: Arc<AtomicBool>,
 }
 
 impl Sub {
     /// Queues `ev` (`bytes` of output); false drops the subscriber.
     fn offer(&self, ev: &HubEvent, bytes: usize) -> bool {
         // client too far behind — detach, it re-reads from the tail
-        if self.pending.fetch_add(bytes, Ordering::Relaxed) + bytes > LAG_LIMIT {
+        if self
+            .pending
+            .fetch_add(bytes, Ordering::Relaxed)
+            .saturating_add(bytes)
+            > LAG_LIMIT
+        {
+            self.lagged.store(true, Ordering::Release);
             return false;
         }
         self.tx.send(ev.clone()).is_ok()
     }
 }
 
-/// Receiving end of a subscription; keeps the pending byte count of its subscriber.
+/// Receiving end of a subscription; keeps the pending byte count and lag flag of its subscriber.
 pub struct HubRx {
     rx: Receiver<HubEvent>,
     pending: Arc<AtomicUsize>,
+    lagged: Arc<AtomicBool>,
 }
 
 impl HubRx {
@@ -59,12 +69,30 @@ impl HubRx {
         ev
     }
 
+    pub fn is_lagged(&self) -> bool {
+        self.lagged.load(Ordering::Acquire)
+    }
+
     pub fn recv(&self) -> Result<HubEvent, RecvError> {
-        self.rx.recv().map(|ev| self.took(ev))
+        if self.is_lagged() {
+            return Err(RecvError);
+        }
+        let ev = self.rx.recv().map(|ev| self.took(ev))?;
+        if self.is_lagged() {
+            return Err(RecvError);
+        }
+        Ok(ev)
     }
 
     pub fn try_recv(&self) -> Result<HubEvent, TryRecvError> {
-        self.rx.try_recv().map(|ev| self.took(ev))
+        if self.is_lagged() {
+            return Err(TryRecvError::Disconnected);
+        }
+        let ev = self.rx.try_recv().map(|ev| self.took(ev))?;
+        if self.is_lagged() {
+            return Err(TryRecvError::Disconnected);
+        }
+        Ok(ev)
     }
 }
 
@@ -76,13 +104,22 @@ impl Hub {
     pub fn subscribe(&self) -> (u64, HubRx) {
         let (tx, rx) = crossbeam_channel::unbounded();
         let pending = Arc::new(AtomicUsize::new(0));
+        let lagged = Arc::new(AtomicBool::new(false));
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let sub = Sub {
             tx,
             pending: Arc::clone(&pending),
+            lagged: Arc::clone(&lagged),
         };
         self.subs.lock().unwrap().insert(id, sub);
-        (id, HubRx { rx, pending })
+        (
+            id,
+            HubRx {
+                rx,
+                pending,
+                lagged,
+            },
+        )
     }
 
     /// Attached clients right now; a test waits on it to see a lagging one dropped.
@@ -147,5 +184,32 @@ mod tests {
             0,
             "received bytes leave the count"
         );
+    }
+
+    #[test]
+    fn lagged_subscriber_stops_immediately_without_draining_queued_frames() {
+        let hub = Hub::new();
+        let (_, rx) = hub.subscribe();
+        let chunk = vec![b'x'; 64 << 10];
+        while hub.subscribers() > 0 {
+            hub.broadcast_output(&chunk);
+        }
+        assert!(rx.is_lagged());
+        assert_eq!(rx.try_recv().unwrap_err(), TryRecvError::Disconnected);
+        assert!(rx.recv().is_err());
+    }
+
+    #[test]
+    fn clean_unsubscribe_still_delivers_queued_status() {
+        let hub = Hub::new();
+        let (id, rx) = hub.subscribe();
+        hub.send_status("stopped", 0);
+        hub.unsubscribe(id);
+        assert!(!rx.is_lagged());
+        assert!(matches!(
+            rx.recv(),
+            Ok(HubEvent::Status(ref status, 0)) if status == "stopped"
+        ));
+        assert!(rx.recv().is_err());
     }
 }
