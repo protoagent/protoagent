@@ -58,7 +58,7 @@ in create/ensure/fork is under `Manager::spawn_lock`.
 | `reaper` (single) | blocking `waitpid(-1)`; ECHILD → sleep 500ms | exit code → `exits`; leader exited → SIGTERM to group, after 1s SIGKILL; ZOMBIES=0 |
 | `watchdog` (single) | RSS/pids/CPU/disk/shmem by session's own cgroup or by sid (`sys::processes`); agent tmp dir every 10s; prune `exits`; notify watchers | 1 sec tick |
 | `conn` (per connection) | handshake → requests / attach / watch | — |
-| `in-<name>` (per attach) | client input and resize → PTY | — |
+| `in-<name>` (per attach) | client input and resize → PTY; unsubscribes on client EOF so idle attaches tear down immediately | — |
 | `engine` (single) | sole writer of `run.json`: events (handoff, actions, session state) → `pipeline::next` → actions; pipeline.md | woken by message, registry change, or 1s tick |
 | `pipeline-watch` (single) | registry changes → `engine` | — |
 | `summarizer` (single, from first `project {summarize}`) | session summaries one by one: `core::summary::make` (`claude -p --model claude-haiku-5-5` / `agy -p --model "Gemini 3.8 Flash (Low)"`, falling back to `conversation_summaries.db` for `agy`); does not re-queue a pending assignment or one that failed on the same transcript | queue 64; ~5 s and ~$0.003 per summary |
@@ -158,8 +158,12 @@ move). The file survives daemon restarts. `off` — the file is deleted. Clients
 - Profile budgets — command wrapper (`core::budgets::wrap_command`):
   `systemd-run --user --scope` (memory+pids delegated) → `prlimit --nproc`
   → unlimited. Mode is reported in health: `budget_mode: cgroup|prlimit|none`.
-- Lagging subscriber: queue > `LAG_LIMIT` (4MB) → detached, socket closed;
-  client reconnects with cursor (Gap + tail). Producer never waits.
+- Lagging subscriber: queue > `LAG_LIMIT` (4MB) → evicted with a lag flag so `stream_live` stops
+  immediately without draining stale queued frames, socket closed; client reconnects with cursor
+  (Gap + tail). Producer never waits.
+- Post-handshake socket writes (control replies, `Watch` updates, `Attach` tail/live frames) are
+  bounded by `WRITE_TIMEOUT` (10 s) so a stalled client cannot pin connection threads or `ConnSlot`s
+  forever; idle readers keep read timeouts disabled.
 - Planned: OOM status via `memory.events`, `cpu.weight`, runaway detection.
 
 ## Persistence

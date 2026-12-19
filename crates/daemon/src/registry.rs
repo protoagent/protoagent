@@ -562,10 +562,13 @@ impl Registry {
         }
         // every change to the registry ends in a persist: watchers learn about it here
         self.projects_changed();
-        self.ensure_persist_worker();
-        let mut q = self.persist_worker.state.lock().unwrap();
-        q.dirty = true;
-        self.persist_worker.cv.notify_one();
+        {
+            let mut q = self.persist_worker.state.lock().unwrap();
+            q.dirty = true;
+        }
+        if self.ensure_persist_worker() {
+            self.persist_worker.cv.notify_one();
+        }
     }
 
     pub fn persist_now(&self) {
@@ -586,16 +589,16 @@ impl Registry {
         );
     }
 
-    fn ensure_persist_worker(&self) {
+    fn ensure_persist_worker(&self) -> bool {
         let mut slot = self.persist_worker.thread.lock().unwrap();
         if slot.is_some() {
-            return;
+            return true;
         }
         let worker = Arc::downgrade(&self.persist_worker);
         let sessions = Arc::downgrade(&self.sessions);
         let persist_lock = Arc::clone(&self.persist_lock);
         let home = self.home.clone();
-        let handle = std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("registry-persist".into())
             .spawn(move || loop {
                 let Some(w) = worker.upgrade() else {
@@ -619,9 +622,16 @@ impl Registry {
                     break;
                 };
                 write_sessions_snapshot(&sess_arc, &persist_lock, &home, &w);
-            })
-            .expect("spawn registry-persist");
-        *slot = Some(handle);
+            }) {
+            Ok(handle) => {
+                *slot = Some(handle);
+                true
+            }
+            Err(e) => {
+                dwarn!("daemon", "spawn registry-persist: {e}");
+                false
+            }
+        }
     }
 
     /// Sessions whose agent is running now.
