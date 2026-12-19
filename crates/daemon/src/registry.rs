@@ -6,7 +6,7 @@ use crate::turn::{Event, Turn};
 use protoagent_protocol::{Health, SessionInfo};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// `(mtime, len)` of a file a cached result was read from.
@@ -44,9 +44,13 @@ pub struct Session {
     pub info: Ranked<SessionInfo, { lock_order::INFO }>,
     pub hub: Hub,
     pub log: Ranked<RotatingLog, { lock_order::LOG }>,
-    /// the session's terminal as the agent drew it; fed with the log, under its lock, so a
-    /// snapshot and the log offset always agree
-    pub screen: Ranked<crate::screen::Screen, { lock_order::SCREEN }>,
+    /// the session's terminal as the agent drew it; allocated lazily on first use and dropped
+    /// when a session stops (`screen_locked` rebuilds from `SCREEN_TAIL`)
+    pub screen: Ranked<Option<crate::screen::Screen>, { lock_order::SCREEN }>,
+    /// last PTY size packed as `(cols << 16) | rows` so lazy `Screen` creation matches the PTY
+    pub last_size: AtomicU32,
+    /// unix seconds when `feed` was first seen with 0 hub subscribers (0 = active or absent)
+    pub feed_idle_since: AtomicU64,
     /// a stopped session loaded at start: its screen is built from the log tail on first use
     /// (`screen_locked`), not for every session before the socket is bound
     pub screen_pending: AtomicBool,
@@ -114,21 +118,113 @@ pub struct Session {
     >,
 }
 
+/// Guard dereferencing to a lazily allocated [`crate::screen::Screen`] under `lock_order::SCREEN`.
+pub struct ScreenGuard<'a>(RankedGuard<'a, Option<crate::screen::Screen>, { lock_order::SCREEN }>);
+
+impl std::ops::Deref for ScreenGuard<'_> {
+    type Target = crate::screen::Screen;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("screen_locked initializes Screen")
+    }
+}
+
+impl std::ops::DerefMut for ScreenGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("screen_locked initializes Screen")
+    }
+}
+
 impl Session {
     /// Output into the feed, if one is kept; the caller holds the log's lock, as the append.
     pub fn feed_output(&self, data: &[u8]) {
-        if let Some(s) = self.feed.lock().unwrap().as_mut() {
-            s.push(data);
+        self.feed_output_with(data, |_| {});
+    }
+
+    /// Output into the feed, if one is kept, invoking `on_event` once per parsed JSON object.
+    /// Returns `true` when the feed was present and consumed `data` (so the caller skips a
+    /// second JSON parse).
+    pub fn feed_output_with(&self, data: &[u8], on_event: impl FnMut(&serde_json::Value)) -> bool {
+        let mut feed = self.feed.lock().unwrap();
+        if let Some(s) = feed.as_mut() {
+            s.push_with(data, on_event);
             // trimmed in steps: a drain per line would move the whole list each time
             if s.feed.items.len() > 2 * FEED_ITEMS {
                 s.feed.keep_last(FEED_ITEMS);
             }
+            true
+        } else {
+            false
         }
+    }
+
+    /// Builds or reuses the headless feed snapshot and subscribes atomically to `hub`.
+    ///
+    /// On a cold cache (`self.feed` is `None`), flushes and snapshots the segment list under
+    /// `session.log`, releases `session.log` while reading and parsing up to 256 MiB from disk
+    /// (preventing stalls in the `out-<name>` reader thread), then re-acquires `session.log`,
+    /// replays only delta bytes written concurrently (or falls back to `HEADLESS_TAIL` if a
+    /// rotation deleted a segment mid-read), serializes `&s.feed` without cloning, and subscribes.
+    pub fn attach_feed_snapshot(&self) -> (Vec<u8>, u64, (u64, crate::hub::HubRx)) {
+        // Fast path: feed already built.
+        let plan = {
+            let mut log = self.log.lock().unwrap();
+            let mut feed = self.feed.lock().unwrap();
+            if let Some(s) = feed.as_mut() {
+                s.feed.keep_last(FEED_ITEMS);
+                let snap = s.snapshot();
+                let total = log.total_len();
+                let sub = self.hub.subscribe();
+                self.feed_idle_since.store(0, Ordering::Relaxed);
+                return (snap, total, sub);
+            }
+            drop(feed);
+            log.snapshot_plan()
+        };
+        let (snap_end, dropped, segments) = plan;
+        // Cold build runs unlocked so the PTY/pipe reader never stalls.
+        let rebuilt = RotatingLog::read_segments(&segments).map(|bytes| {
+            let mut s = protoagent_core::feed::Stream::for_kind(self.kind);
+            s.push(&bytes);
+            s
+        });
+        let mut log = self.log.lock().unwrap();
+        let mut feed = self.feed.lock().unwrap();
+        let s = match feed.as_mut() {
+            Some(existing) => existing,
+            None => {
+                let mut stream = match rebuilt {
+                    Some(mut built) if log.dropped_len() == dropped => {
+                        let delta = log.total_len().saturating_sub(snap_end);
+                        if delta > 0 {
+                            let extra = log.tail(delta as usize);
+                            built.push(&extra);
+                        }
+                        built
+                    }
+                    _ => {
+                        // A segment rotated away or disappeared mid-read; rebuild from bounded tail.
+                        let mut fallback = protoagent_core::feed::Stream::for_kind(self.kind);
+                        fallback.push(&log.tail(HEADLESS_TAIL));
+                        fallback
+                    }
+                };
+                stream.feed.keep_last(FEED_ITEMS);
+                feed.insert(stream)
+            }
+        };
+        s.feed.keep_last(FEED_ITEMS);
+        let snap = s.snapshot();
+        let total = log.total_len();
+        let sub = self.hub.subscribe();
+        self.feed_idle_since.store(0, Ordering::Relaxed);
+        (snap, total, sub)
     }
 
     /// The feed as a snapshot line, built from the whole log the first time. `log` is the
     /// held lock: the snapshot and the subscription that follows see the same bytes.
-    pub fn feed_snapshot(&self, log: &crate::log::RotatingLog) -> Vec<u8> {
+    #[cfg(test)]
+    pub fn feed_snapshot(&self, log: &mut crate::log::RotatingLog) -> Vec<u8> {
         let mut feed = self.feed.lock().unwrap();
         let s = feed.get_or_insert_with(|| {
             let mut s = protoagent_core::feed::Stream::for_kind(self.kind);
@@ -166,8 +262,12 @@ impl Session {
                 logs_dir.join(name),
                 logs_dir.to_path_buf(),
             )),
+            // Screen is allocated lazily on first use (`screen_locked`), saving several MiB
+            // for headless and stopped sessions.
+            screen: Ranked::new(None),
             // the PTY starts at 80×24 (PtyChild::spawn); resize() keeps both in step
-            screen: Ranked::new(crate::screen::Screen::new(80, 24)),
+            last_size: AtomicU32::new((80u32 << 16) | 24),
+            feed_idle_since: AtomicU64::new(0),
             child: Ranked::new(child),
             finalizing: AtomicBool::default(),
             user_stopped: AtomicBool::default(),
@@ -209,24 +309,39 @@ impl Session {
         }
     }
 
-    /// The screen, built from the log tail first if it is still pending. `log` is the session's
-    /// log, locked by the caller: the screen is fed under it, so the snapshot and the log
-    /// offset agree (lock order: log, then screen).
-    pub fn screen_locked(
-        &self,
-        log: &RotatingLog,
-    ) -> RankedGuard<'_, crate::screen::Screen, { lock_order::SCREEN }> {
-        let mut screen = self.screen.lock().unwrap();
-        if self.screen_pending.swap(false, Ordering::AcqRel) {
-            screen.feed(&log.tail(SCREEN_TAIL));
+    /// The screen, allocated lazily and built from the log tail first if it is still pending.
+    /// `log` is the session's log, locked by the caller: the screen is fed under it, so the
+    /// snapshot and the log offset agree (lock order: log, then screen).
+    pub fn screen_locked(&self, log: &mut RotatingLog) -> ScreenGuard<'_> {
+        let mut guard = self.screen.lock().unwrap();
+        let pending = self.screen_pending.swap(false, Ordering::AcqRel);
+        if guard.is_none() {
+            let packed = self.last_size.load(Ordering::Relaxed);
+            let cols = ((packed >> 16) as u16).max(1);
+            let rows = ((packed & 0xffff) as u16).max(1);
+            let mut scr = crate::screen::Screen::new(cols, rows);
+            if pending {
+                scr.feed(&log.tail(SCREEN_TAIL));
+            }
+            *guard = Some(scr);
+        } else if pending {
+            if let Some(scr) = guard.as_mut() {
+                scr.feed(&log.tail(SCREEN_TAIL));
+            }
         }
-        screen
+        ScreenGuard(guard)
     }
 
     /// Resizes the PTY and the daemon's copy of the screen together.
     /// Every attached client hears the new size, so its grid follows the PTY.
     pub fn resize(&self, cols: u16, rows: u16) -> anyhow::Result<()> {
-        self.screen.lock().unwrap().resize(cols, rows);
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        self.last_size
+            .store(((cols as u32) << 16) | (rows as u32), Ordering::Relaxed);
+        if let Some(screen) = self.screen.lock().unwrap().as_mut() {
+            screen.resize(cols, rows);
+        }
         let Some(child) = self.child.lock().unwrap().clone() else {
             return Ok(());
         };
@@ -378,6 +493,11 @@ impl Session {
         };
         self.set_status(status, exit_code);
         self.log.lock().unwrap().close();
+        // Reclaim the terminal emulator grid immediately on stop; attaches rebuild from log tail.
+        if !self.headless {
+            *self.screen.lock().unwrap() = None;
+            self.screen_pending.store(true, Ordering::Release);
+        }
         let child = self.child.lock().unwrap().take();
         before_done(status);
         if let Some(c) = child {
@@ -763,8 +883,8 @@ mod tests {
         s.log.lock().unwrap().append(b"hello from the log\r\n");
         s.screen_pending.store(true, Ordering::Relaxed);
         let text = |s: &Session| {
-            let log = s.log.lock().unwrap();
-            let rows = s.screen_locked(&log).styled_tail(5);
+            let mut log = s.log.lock().unwrap();
+            let rows = s.screen_locked(&mut log).styled_tail(5);
             rows.iter()
                 .map(|l| l.iter().map(|g| g.text.as_str()).collect::<String>())
                 .collect::<Vec<_>>()
@@ -904,5 +1024,99 @@ mod tests {
         let before = buf.clone();
         push_bounded_echo(&mut buf, &[b'x'; 31], 30);
         assert_eq!(buf, before);
+    }
+
+    #[test]
+    fn screen_is_allocated_lazily_dropped_on_finalize_and_rebuilt() {
+        let dir = std::env::temp_dir().join(format!("pa-screen-reclaim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let info = SessionInfo {
+            name: "s".into(),
+            workdir: dir.display().to_string(),
+            status: Status::Running,
+            ..Default::default()
+        };
+        let s = Session::new("s", "claude", "claude", info, None, &dir);
+        assert!(s.screen.lock().unwrap().is_none(), "starts unallocated");
+        {
+            let mut log = s.log.lock().unwrap();
+            log.append(b"persisted-screen-text\r\n");
+            s.screen_locked(&mut log).feed(b"persisted-screen-text\r\n");
+        }
+        assert!(s.screen.lock().unwrap().is_some());
+        s.finalize(0);
+        assert!(s.screen.lock().unwrap().is_none(), "reclaimed on stop");
+        assert!(s.screen_pending.load(Ordering::Acquire));
+
+        let mut log = s.log.lock().unwrap();
+        let rows = s.screen_locked(&mut log).styled_tail(5);
+        let text: String = rows
+            .iter()
+            .map(|l| l.iter().map(|g| g.text.as_str()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("persisted-screen-text"), "{text:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attach_feed_snapshot_concurrent_append_has_no_gaps_or_duplicates() {
+        let dir = std::env::temp_dir().join(format!("pa-feed-conc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let info = SessionInfo {
+            name: "h".into(),
+            workdir: dir.display().to_string(),
+            status: Status::Running,
+            ..Default::default()
+        };
+        let s = Arc::new(Session {
+            headless: true,
+            ..Session::new("h", "claude", "claude", info, None, &dir)
+        });
+        for i in 0..50 {
+            let line = format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"pre-{i}"}}]}}}}"#
+            );
+            s.log.lock().unwrap().append(format!("{line}\n").as_bytes());
+        }
+        let writer_s = Arc::clone(&s);
+        let writer = std::thread::spawn(move || {
+            for i in 0..50 {
+                let line = format!(
+                    r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"live-{i}"}}]}}}}"#
+                );
+                let bytes = format!("{line}\n").into_bytes();
+                let mut log = writer_s.log.lock().unwrap();
+                log.append(&bytes);
+                writer_s.feed_output(&bytes);
+                writer_s.hub.broadcast_output(&bytes);
+                drop(log);
+                std::thread::yield_now();
+            }
+        });
+        let (snap, _total, (_id, rx)) = s.attach_feed_snapshot();
+        let mut combined = protoagent_core::feed::Stream::for_kind(s.kind);
+        combined.push(&snap);
+        writer.join().unwrap();
+        while let Ok(HubEvent::Output(chunk)) = rx.try_recv() {
+            combined.push(&chunk);
+        }
+        let texts: Vec<String> = combined
+            .feed
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                protoagent_core::feed::Item::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        let expected: Vec<String> = (0..50)
+            .map(|i| format!("pre-{i}"))
+            .chain((0..50).map(|i| format!("live-{i}")))
+            .collect();
+        assert_eq!(texts, expected);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

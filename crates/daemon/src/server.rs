@@ -482,35 +482,40 @@ fn attach_stream(
     // a stopped session shows the daemon's screen, not the raw log: the log was drawn for sizes
     // the pane no longer has, and replayed at another width its redraws overlap
     let stopped = session.status() == Status::Stopped;
-    let (tail, replay, total, (sub_id, rx)) = {
-        let log = session.log.lock().unwrap();
+    let (tail, replay, total, (sub_id, rx)) = if session.headless && feed && after_off == 0 {
+        let (snap, total, sub) = session.attach_feed_snapshot();
+        (snap, Replay::Snapshot, total, sub)
+    } else {
+        let mut log = session.log.lock().unwrap();
         let total = log.total_len();
         let replay = replay_from(after_off, total);
-        let tail = match replay {
-            Replay::Missed(n) => log.tail(n as usize),
-            // headless output is raw NDJSON, never a VT100 screen snapshot
-            // the feed the daemon keeps, not the raw log: no deltas, nothing cut by a tail
-            Replay::Snapshot | Replay::Gap if session.headless && feed => {
-                session.feed_snapshot(&log)
-            }
-            Replay::Snapshot | Replay::Gap if session.headless => {
-                log.tail(crate::registry::HEADLESS_TAIL)
-            }
-            _ if stopped => session.screen_locked(&log).snapshot(),
-            // a screen still pending would be built at 80×24, not the width the log was drawn
-            // for; the client parses the raw tail at its own size instead.
-            // shortcut: a peek that built the screen first brings the 80×24 snapshot back;
-            // persist the PTY size if that shows up
-            Replay::Snapshot | Replay::Gap
-                if session
-                    .screen_pending
-                    .load(std::sync::atomic::Ordering::Acquire) =>
-            {
-                log.tail(crate::registry::SCREEN_TAIL)
-            }
-            Replay::Snapshot | Replay::Gap => session.screen_locked(&log).snapshot(),
-        };
-        (tail, replay, total, session.hub.subscribe())
+        if session.headless && feed && matches!(replay, Replay::Snapshot | Replay::Gap) {
+            drop(log);
+            let (snap, total, sub) = session.attach_feed_snapshot();
+            (snap, replay, total, sub)
+        } else {
+            let tail = match replay {
+                Replay::Missed(n) => log.tail(n as usize),
+                // headless output is raw NDJSON, never a VT100 screen snapshot
+                Replay::Snapshot | Replay::Gap if session.headless => {
+                    log.tail(crate::registry::HEADLESS_TAIL)
+                }
+                _ if stopped => session.screen_locked(&mut log).snapshot(),
+                // a screen still pending would be built at 80×24, not the width the log was drawn
+                // for; the client parses the raw tail at its own size instead.
+                // shortcut: a peek that built the screen first brings the 80×24 snapshot back;
+                // persist the PTY size if that shows up
+                Replay::Snapshot | Replay::Gap
+                    if session
+                        .screen_pending
+                        .load(std::sync::atomic::Ordering::Acquire) =>
+                {
+                    log.tail(crate::registry::SCREEN_TAIL)
+                }
+                Replay::Snapshot | Replay::Gap => session.screen_locked(&mut log).snapshot(),
+            };
+            (tail, replay, total, session.hub.subscribe())
+        }
     };
     let mut unsub = HubUnsub::new(Arc::clone(&session), sub_id);
     if !send_tail(w, &tail, replay, after_off, total) || send_ended(w, &session) {

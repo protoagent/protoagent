@@ -32,7 +32,18 @@ fn scan_history(
 impl Session {
     /// PTY output → log, screen and subscribers; true if it rang the bell.
     /// Headless sessions carry NDJSON, not VT100 escapes, so they skip `Screen`.
+    #[cfg(test)]
     fn record_output(&self, data: &[u8]) -> bool {
+        self.record_output_with(data, None).0
+    }
+
+    /// PTY/pipe output → log, feed/screen and subscribers. For headless sessions with an active
+    /// `Feed`, parses each NDJSON line once for both `Feed` and `headless_scan`.
+    fn record_output_with(
+        &self,
+        data: &[u8],
+        mut headless_scan: Option<&mut HeadlessStreamScanner>,
+    ) -> (bool, Vec<HeadlessEvent>) {
         // log and broadcast under the same lock: attach reads
         // the tail and subscribes atomically — no gaps or duplicates
         let mut log = self.log.lock().unwrap();
@@ -47,20 +58,48 @@ impl Session {
                 }
             }
             log.append(data);
-            self.feed_output(data);
+            let mut events = Vec::new();
+            let consumed = if let Some(scan) = headless_scan.as_deref_mut() {
+                if let Some(proto) = scan.protocol {
+                    self.feed_output_with(data, |ev| {
+                        if let Some(e) = proto.parse_event_value(ev, !scan.init_known) {
+                            if matches!(e, HeadlessEvent::Init(_)) {
+                                scan.init_known = true;
+                            }
+                            events.push(e);
+                        }
+                    })
+                } else {
+                    self.feed_output(data);
+                    true
+                }
+            } else {
+                self.feed_output(data);
+                false
+            };
             self.hub.broadcast_output(data);
             if let Some(&last) = data.last() {
                 self.at_line_start.store(last == b'\n', Ordering::Relaxed);
             }
-            return false;
+            if consumed {
+                if let Some(scan) = headless_scan {
+                    scan.reset_partial();
+                }
+            } else {
+                drop(log);
+                if let Some(scan) = headless_scan {
+                    events = scan.feed(data);
+                }
+            }
+            return (false, events);
         }
         // before the append: a pending screen is built from the tail,
         // which must not hold these bytes yet
-        let mut screen = self.screen_locked(&log);
+        let mut screen = self.screen_locked(&mut log);
         log.append(data);
         screen.feed(data);
         self.hub.broadcast_output(data);
-        screen.take_bell()
+        (screen.take_bell(), Vec::new())
     }
 }
 
@@ -79,6 +118,20 @@ impl HeadlessStreamScanner {
     /// Drop single NDJSON lines larger than this so memory stays bounded. Large: a dropped
     /// `can_use_tool` (a Write of a big file) would leave its turn waiting for good.
     const MAX_LINE_BYTES: usize = 64 << 20;
+    /// Shrink `buf` back down after clearing a huge line so peak memory does not stick forever.
+    const SHRINK_BYTES: usize = 256 << 10;
+
+    fn clear_buf(&mut self) {
+        self.buf.clear();
+        if self.buf.capacity() > Self::SHRINK_BYTES {
+            self.buf.shrink_to(0);
+        }
+    }
+
+    fn reset_partial(&mut self) {
+        self.clear_buf();
+        self.discarding_line = false;
+    }
 
     fn new(kind: protoagent_core::agent::AgentKind, init_known: bool) -> Self {
         Self {
@@ -115,13 +168,13 @@ impl HeadlessStreamScanner {
                         events.push(ev);
                     }
                     drop(line);
-                    self.buf.clear();
+                    self.clear_buf();
                 } else {
-                    self.buf.clear();
+                    self.clear_buf();
                 }
                 rest = &rest[nl + 1..];
             } else if self.buf.len() + rest.len() > Self::MAX_LINE_BYTES {
-                self.buf.clear();
+                self.clear_buf();
                 self.discarding_line = true;
                 break;
             } else {
@@ -178,9 +231,10 @@ impl Manager {
                         Ok(0) => break,
                         Ok(n) => {
                             session.out_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                            let bell = session.record_output(&buf[..n]);
+                            let (bell, headless_events) =
+                                session.record_output_with(&buf[..n], Some(&mut headless_scan));
                             if session.headless {
-                                for ev in headless_scan.feed(&buf[..n]) {
+                                for ev in headless_events {
                                     match ev {
                                         HeadlessEvent::Init(sid) => {
                                             let recorded = {
@@ -373,6 +427,8 @@ mod tests {
             .screen
             .lock()
             .unwrap()
+            .as_ref()
+            .unwrap()
             .styled_tail(24)
             .concat()
             .iter()
@@ -470,8 +526,8 @@ mod tests {
         assert!(!s.record_output(line), "headless ignores terminal BEL");
         assert_eq!(s.log.lock().unwrap().tail(256), line);
         assert!(
-            s.screen.lock().unwrap().styled_tail(24).is_empty(),
-            "Screen stays untouched"
+            s.screen.lock().unwrap().is_none(),
+            "headless session never allocates Screen"
         );
         let Ok(crate::hub::HubEvent::Output(got)) = rx.try_recv() else {
             panic!("hub still receives headless output");
@@ -542,5 +598,61 @@ mod tests {
             known.feed(b"{\"event\":\"init\",\"conversation_id\":\"conv-abc\"}\n"),
             Vec::<HeadlessEvent>::new()
         );
+    }
+
+    #[test]
+    fn headless_stream_scanner_shrinks_buffer_after_large_line() {
+        let mut scan = HeadlessStreamScanner::new(protoagent_core::agent::AgentKind::Claude, true);
+        let big = vec![b'a'; 512 << 10];
+        assert!(scan.feed(&big).is_empty());
+        assert!(scan.buf.capacity() >= 512 << 10);
+        assert!(scan.feed(b"\n").is_empty());
+        assert!(
+            scan.buf.capacity() <= HeadlessStreamScanner::SHRINK_BYTES,
+            "buf stayed large: {}",
+            scan.buf.capacity()
+        );
+    }
+
+    #[test]
+    fn record_output_with_handles_mid_line_feed_attach_and_reclaim() {
+        let home = temp("midline");
+        let info = SessionInfo {
+            workdir: home.display().to_string(),
+            ..Default::default()
+        };
+        let s = Session {
+            headless: true,
+            kind: protoagent_core::agent::AgentKind::Claude,
+            ..Session::new("m", "claude", "claude", info, None, &home)
+        };
+        let mut scan = HeadlessStreamScanner::new(s.kind, false);
+
+        // Start a line while `feed` is None (buffers partial bytes in `scan.buf`).
+        let (_, ev1) = s.record_output_with(br#"{"type":"result","#, Some(&mut scan));
+        assert!(ev1.is_empty());
+        assert!(!scan.buf.is_empty());
+
+        // Attach `feed` mid-line; cold snapshot loads the partial bytes from the log.
+        let (_snap, _total, _sub) = s.attach_feed_snapshot();
+        // Complete the line while `feed` is Some: single-pass parse emits TurnEnd and resets `scan.buf`.
+        let (_, ev2) = s.record_output_with(br#""result":"Finished ok"}"#, Some(&mut scan));
+        assert!(ev2.is_empty());
+        let (_, ev3) = s.record_output_with(b"\n", Some(&mut scan));
+        assert_eq!(ev3, vec![HeadlessEvent::TurnEnd("Finished ok".into())]);
+        assert!(scan.buf.is_empty(), "partial buffer cleared on handoff");
+
+        // Reclaim `feed` cleanly (no partial line) and process the next event with `feed` == None.
+        assert!(!s.feed.lock().unwrap().as_ref().unwrap().has_partial_line());
+        *s.feed.lock().unwrap() = None;
+        let (_, ev4) = s.record_output_with(
+            br#"{"type":"assistant","message":{}}"#.as_slice(),
+            Some(&mut scan),
+        );
+        assert!(ev4.is_empty());
+        let (_, ev5) = s.record_output_with(b"\n", Some(&mut scan));
+        assert_eq!(ev5, vec![HeadlessEvent::TurnStart]);
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

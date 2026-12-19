@@ -198,8 +198,11 @@ impl TranscriptAdapter for ClaudeTranscript {
 struct ClaudeHeadless;
 
 impl HeadlessProtocol for ClaudeHeadless {
-    fn parse_event(&self, line: &str, capture_init: bool) -> Option<HeadlessEvent> {
-        let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    fn parse_event_value(
+        &self,
+        v: &serde_json::Value,
+        capture_init: bool,
+    ) -> Option<HeadlessEvent> {
         if v["event"].is_string() {
             return None;
         }
@@ -211,7 +214,7 @@ impl HeadlessProtocol for ClaudeHeadless {
                 .map(|s| HeadlessEvent::Init(s.to_string())),
             Some("user" | "assistant" | "stream_event") => Some(HeadlessEvent::TurnStart),
             Some("control_request" | "control_cancel_request" | "control_response") => {
-                match feed::control(&v)? {
+                match feed::control(v)? {
                     feed::Control::Ask {
                         request_id,
                         tool_name,
@@ -236,14 +239,11 @@ impl HeadlessProtocol for ClaudeHeadless {
         }
     }
 
-    fn apply_feed_line(&self, feed: &mut Feed, line: &str) {
-        let Ok(ev) = serde_json::from_str::<serde_json::Value>(line) else {
-            return;
-        };
+    fn apply_feed_value(&self, feed: &mut Feed, ev: &serde_json::Value, line: &str) {
         if ev["event"].is_string() {
             return;
         }
-        feed::apply_claude(feed, &ev, line);
+        feed::apply_claude(feed, ev, line);
     }
 
     fn parse_step_result(&self, line: &str) -> Option<StepResult> {

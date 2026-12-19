@@ -53,7 +53,7 @@ pub struct Turn {
     waiting_since: String,
 }
 
-/// What clients see: the projected fields, compared to tell whether an event changed them.
+/// What clients see: the projected fields, compared without allocating `SessionInfo::default()`.
 type View = (bool, String, String, String);
 
 impl Turn {
@@ -84,9 +84,19 @@ impl Turn {
     }
 
     fn view(&self) -> View {
-        let mut i = SessionInfo::default();
-        self.project(&mut i);
-        (i.idle, i.idle_since, i.waiting_since, i.waiting_msg)
+        (
+            self.idle,
+            self.idle_since.clone(),
+            self.waiting_since.clone(),
+            self.message().to_string(),
+        )
+    }
+
+    fn view_eq(&self, before: &View) -> bool {
+        self.idle == before.0
+            && self.idle_since == before.1
+            && self.waiting_since == before.2
+            && self.message() == before.3
     }
 
     /// Applies one signal at time `now`. True if that changed anything clients see.
@@ -136,7 +146,7 @@ impl Turn {
         } else if self.waiting_since.is_empty() {
             self.waiting_since = now.to_string();
         }
-        self.view() != before
+        !self.view_eq(&before)
     }
 
     fn ask(&mut self, asker: Asker, msg: &str) {

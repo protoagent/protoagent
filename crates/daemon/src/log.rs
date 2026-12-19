@@ -1,12 +1,22 @@
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// Buffer capacity for `RotatingLog`'s active segment writer (avoids a `write(2)` syscall per
+/// tiny PTY chunk while bounding unflushed tail loss on hard crash).
+const LOG_BUF_CAP: usize = 16 * 1024;
+/// Maximum time buffered writes wait inside `append()` during sustained output before flushing
+/// (the first write after `open()` flushes immediately so fresh session banners appear at once).
+const LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Append-only session log (output history). Rotation: active + 3 archived segments
 /// of 64 MB each (`.log`, `.log.1`…`.log.3`) — up to 256 MB per session.
 pub struct RotatingLog {
     base: PathBuf,
     dir: PathBuf,
-    file: Option<std::fs::File>,
+    file: Option<BufWriter<std::fs::File>>,
+    dirty: bool,
+    last_flush: Option<Instant>,
     /// the last open failed and was reported: one line per outage, not one per chunk
     open_failed: bool,
     written: u64,
@@ -29,6 +39,8 @@ impl RotatingLog {
             base,
             dir: logs_dir,
             file: None,
+            dirty: false,
+            last_flush: None,
             open_failed: false,
             written,
             dropped: 0,
@@ -59,8 +71,24 @@ impl RotatingLog {
         self.base.with_extension("log.dropped")
     }
 
-    /// Releases the active `.log` file descriptor; the next `append` reopens it with `O_APPEND`.
+    /// Flushes buffered writes to the active `.log` file descriptor.
+    pub fn flush(&mut self) {
+        if self.dirty {
+            if let Some(f) = self.file.as_mut() {
+                if f.flush().is_ok() {
+                    self.dirty = false;
+                    self.last_flush = Some(Instant::now());
+                }
+            } else {
+                self.dirty = false;
+            }
+        }
+    }
+
+    /// Flushes and releases the active `.log` file descriptor; the next `append` reopens it
+    /// with `O_APPEND`.
     pub fn close(&mut self) {
+        self.flush();
         self.file = None;
     }
 
@@ -71,12 +99,13 @@ impl RotatingLog {
 
     fn open(&mut self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
-        self.file = Some(
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.segment_name(0))?,
-        );
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.segment_name(0))?;
+        self.file = Some(BufWriter::with_capacity(LOG_BUF_CAP, f));
+        self.dirty = false;
+        self.last_flush = None;
         Ok(())
     }
 
@@ -98,11 +127,19 @@ impl RotatingLog {
         if let Some(f) = self.file.as_mut() {
             if f.write_all(data).is_ok() {
                 self.written += data.len() as u64;
+                self.dirty = true;
             }
+        }
+        if self
+            .last_flush
+            .is_none_or(|at| at.elapsed() >= LOG_FLUSH_INTERVAL)
+        {
+            self.flush();
         }
     }
 
     fn rotate(&mut self) {
+        self.flush();
         self.file = None;
         // the oldest segment is overwritten below; without counting it the cursor fell by its
         // size and every client reconnecting after a rotation got a Gap and a screen reset
@@ -130,8 +167,49 @@ impl RotatingLog {
         let _ = self.open();
     }
 
-    /// History tail: the last `limit` bytes across all segments (in write order).
-    pub fn tail(&self, limit: usize) -> Vec<u8> {
+    /// Captures `(total_len, dropped, segments_oldest_first)` after flushing, so a cold
+    /// `feed_snapshot` can release `session.log` before reading segment files from disk.
+    pub fn snapshot_plan(&mut self) -> (u64, u64, Vec<(PathBuf, u64)>) {
+        self.flush();
+        let mut segments = Vec::new();
+        for g in (0..=self.keep as u64).rev() {
+            let path = self.segment_name(g);
+            if let Ok(md) = std::fs::metadata(&path) {
+                if md.len() > 0 {
+                    segments.push((path, md.len()));
+                }
+            }
+        }
+        (self.total_len(), self.dropped, segments)
+    }
+
+    /// Dropped byte count across rotated-out segments (used to detect mid-read rotation).
+    pub fn dropped_len(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Reads the recorded segment lengths into a single byte vector (oldest first). Returns
+    /// `None` if a segment vanished or shrank concurrently (e.g. rotated mid-read).
+    pub fn read_segments(segments: &[(PathBuf, u64)]) -> Option<Vec<u8>> {
+        let total: usize = segments
+            .iter()
+            .try_fold(0usize, |acc, (_, len)| acc.checked_add(*len as usize))?;
+        let mut out = vec![0u8; total];
+        let mut off = 0usize;
+        for (path, len) in segments {
+            use std::io::Read;
+            let len = *len as usize;
+            let mut f = std::fs::File::open(path).ok()?;
+            f.read_exact(&mut out[off..off + len]).ok()?;
+            off += len;
+        }
+        Some(out)
+    }
+
+    /// History tail: flushes pending buffered writes, then returns the last `limit` bytes
+    /// across all segments (in write order).
+    pub fn tail(&mut self, limit: usize) -> Vec<u8> {
+        self.flush();
         // from the active (newest) segment back until `limit`: (segment, bytes to take)
         let mut takes = Vec::new();
         let mut total = 0usize;
@@ -165,6 +243,12 @@ impl RotatingLog {
     /// Total history length (for cursor).
     pub fn total_len(&self) -> u64 {
         self.dropped + self.archived + self.written
+    }
+}
+
+impl Drop for RotatingLog {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -303,8 +387,29 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        log.flush();
         let reopened = RotatingLog::new(dir.join("s"), dir.clone());
         assert_eq!(reopened.total_len(), log.total_len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn buffered_writes_flush_on_tail_and_snapshot_plan_reads_exact_bytes() {
+        let dir = std::env::temp_dir().join(format!("pa-log-buf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut log = RotatingLog::new(dir.join("s"), dir.clone());
+        log.append(b"small-buffered-write\n");
+        // tail() must flush the BufWriter before reading from disk.
+        assert_eq!(log.tail(100), b"small-buffered-write\n");
+        log.append(b"second-line\n");
+        let (total, dropped, segs) = log.snapshot_plan();
+        assert_eq!(dropped, 0);
+        assert_eq!(total, 33);
+        assert_eq!(
+            RotatingLog::read_segments(&segs).unwrap(),
+            b"small-buffered-write\nsecond-line\n"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

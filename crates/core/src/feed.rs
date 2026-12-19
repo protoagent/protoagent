@@ -969,52 +969,85 @@ impl Stream {
         self.kind = Some(kind);
     }
 
+    /// Whether a partial (newline-unterminated) line is currently buffered.
+    pub fn has_partial_line(&self) -> bool {
+        !self.line.is_empty()
+    }
+
     /// Folds `data` in. Only lines that start as a JSON object are parsed, so a terminal's
     /// output costs a scan for newlines. True when a snapshot line replaced the whole feed.
     pub fn push(&mut self, data: &[u8]) -> bool {
+        self.push_with(data, |_| {})
+    }
+
+    /// Folds `data` in, passing each parsed non-snapshot JSON event value to `on_event` so
+    /// callers (e.g. the daemon's headless reader) do not parse every NDJSON line twice.
+    pub fn push_with(&mut self, data: &[u8], mut on_event: impl FnMut(&Value)) -> bool {
         // a terminal line this long is no stream-json event worth keeping in memory
         const MAX_LINE: usize = 64 << 20;
-        let prefix = format!(r#"{{"type":"{SNAPSHOT}""#);
+        const SNAPSHOT_PREFIX: &[u8] = br#"{"type":"protoagent_feed""#;
+        const SHRINK_THRESHOLD: usize = 256 << 10;
         let mut replaced = false;
         let mut rest = data;
         while let Some(nl) = rest.iter().position(|&b| b == b'\n') {
             self.line.extend_from_slice(&rest[..nl]);
-            if self.line.starts_with(prefix.as_bytes()) {
+            if self.line.starts_with(SNAPSHOT_PREFIX) {
                 if let Ok(snap) = serde_json::from_slice::<Snapshot>(&self.line) {
                     self.feed = snap.feed;
                     replaced = true;
                 }
             } else if self.line.first() == Some(&b'{') {
                 let line = String::from_utf8_lossy(&self.line);
-                if let Some(kind) = self.kind {
-                    self.feed.apply_for(kind, &line);
-                } else {
-                    self.feed.apply(&line);
+                if let Ok(ev) = serde_json::from_str::<Value>(&line) {
+                    on_event(&ev);
+                    if let Some(kind) = self.kind {
+                        if let Some(hp) = crate::backend::backend(kind).headless() {
+                            hp.apply_feed_value(&mut self.feed, &ev, &line);
+                        }
+                    } else if ev["event"].is_string() {
+                        agy::apply(&mut self.feed, &ev, &line);
+                    } else {
+                        apply_claude(&mut self.feed, &ev, &line);
+                    }
                 }
             }
             self.line.clear();
+            if self.line.capacity() > SHRINK_THRESHOLD {
+                self.line.shrink_to(0);
+            }
             rest = &rest[nl + 1..];
         }
         if self.line.len() + rest.len() <= MAX_LINE {
             self.line.extend_from_slice(rest);
         } else {
             self.line.clear();
+            if self.line.capacity() > SHRINK_THRESHOLD {
+                self.line.shrink_to(0);
+            }
         }
         replaced
     }
 
     /// What a fresh `Stream` takes to become this one: the feed as one snapshot line, then
-    /// the line not yet ended, which the next output completes.
+    /// the line not yet ended, which the next output completes. Serializes `&self.feed` directly
+    /// without cloning.
     pub fn snapshot(&self) -> Vec<u8> {
-        let snap = Snapshot {
-            r#type: SNAPSHOT.into(),
-            feed: self.feed.clone(),
+        let snap = SnapshotRef {
+            r#type: SNAPSHOT,
+            feed: &self.feed,
         };
         let mut out = serde_json::to_vec(&snap).unwrap_or_default();
         out.push(b'\n');
         out.extend_from_slice(&self.line);
         out
     }
+}
+
+/// Borrowed snapshot line serializer (avoids cloning `Feed`).
+#[derive(Serialize)]
+struct SnapshotRef<'a> {
+    r#type: &'static str,
+    feed: &'a Feed,
 }
 
 /// The snapshot line; `type` first, so a reader tells it by its prefix.
@@ -1476,5 +1509,23 @@ mod tests {
             panic!("expected cancelled Permission");
         };
         assert_eq!(*state, PermissionState::Cancelled);
+    }
+
+    #[test]
+    fn stream_line_shrinks_after_large_line_and_snapshot_prefix_matches() {
+        let expected_prefix = format!(r#"{{"type":"{SNAPSHOT}""#);
+        let mut stream = Stream::for_kind(crate::agent::AgentKind::Claude);
+        let snap = stream.snapshot();
+        assert!(snap.starts_with(expected_prefix.as_bytes()));
+
+        let big = vec![b'x'; 512 << 10];
+        assert!(!stream.push(&big));
+        assert!(stream.line.capacity() >= 512 << 10);
+        assert!(!stream.push(b"\n"));
+        assert!(
+            stream.line.capacity() <= 256 << 10,
+            "stream line stayed large: {}",
+            stream.line.capacity()
+        );
     }
 }
