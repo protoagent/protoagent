@@ -186,19 +186,71 @@ fn project_pipelines() {
     check("project-pipelines", &app);
 }
 
-/// The two-step Projects dialog (Ctrl Shift N): list step, then create-new step.
+/// The two-step Projects dialog (Ctrl Shift N): list step, then Explorer step.
 #[test]
 fn projects_dialog() {
+    use crate::app::{Dialog, FolderBrowser, NewProjectForm};
+    use protoagent_core::client::nodes::{Node, NodeState};
+
     let mut app = live(Screen::Home);
     let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectsOpen));
     check("projects", &app);
-    let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectsCreateStep(true)));
-    let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectMode(true)));
-    let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectParent(
-        "/home/mike/projects/mike".into(),
-    )));
-    let _ = app.update(Msg::Fleet(crate::FleetMsg::ProjectName(
-        "billing-service".into(),
-    )));
+
+    let alf = NodeId::new("alf");
+    app.fl.fleet.nodes.push(fleet::Remote {
+        node: Node {
+            id: "alf".into(),
+            host: "192.168.31.181".into(),
+            socket: "/s".into(),
+            label: "Alf".into(),
+            icon: "server".into(),
+        },
+        state: NodeState::Connected,
+        latency_ms: 4,
+        machine: None,
+        seen: 0,
+        busy: false,
+    });
+    app.nodes.entry(alf.clone()).or_default();
+    let _ = app.handle_daemon(app::DaemonMsg::HomeLoaded(
+        alf.clone(),
+        data::HomeData {
+            cards: vec![data::HomeCard {
+                node: alf.clone(),
+                path: "/home/mike/projects/protoagent".into(),
+                name: "protoagent".into(),
+                total: 4,
+                ..Default::default()
+            }],
+            daemon_ok: true,
+            ..Default::default()
+        },
+    ));
+
+    app.fl.dialog = Some(Dialog::Projects {
+        filter: String::new(),
+        sel: 0,
+        create: Some(NewProjectForm {
+            node: alf,
+            path_input: "/home/mike/projects".into(),
+            browser: FolderBrowser {
+                loading: false,
+                path: "/home/mike/projects".into(),
+                parent: Some("/home/mike".into()),
+                dirs: vec![
+                    "cancore".into(),
+                    "Cancore".into(),
+                    "mike".into(),
+                    "protoagent".into(),
+                    "sandbox".into(),
+                    "tools".into(),
+                ],
+                project_dirs: vec!["cancore".into(), "protoagent".into(), "tools".into()],
+                error: None,
+            },
+            new_folder: None,
+            error: None,
+        }),
+    });
     check("projects-create", &app);
 }

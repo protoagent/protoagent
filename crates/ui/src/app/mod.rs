@@ -37,9 +37,11 @@ pub(crate) use files::{
     can_format_config, DiffOverlay, DiffViewMode, EditorDivider, EditorMsg, FileDrag, FilesMsg,
     FilesUi, InlineAction, OpenFileTab, TabBody, TextDoc, ThumbKey,
 };
+#[cfg(test)]
+pub(crate) use fleet::FolderBrowser;
 pub(crate) use fleet::{
     AddNode, Dialog, FleetMsg, FleetUi, NewProjectForm, ADD_INPUT, LOOK_INPUT, NEW_INPUT,
-    PROJECTS_INPUT, PROJECT_NAME_INPUT,
+    PROJECTS_INPUT, PROJECT_NAME_INPUT, PROJECT_NEW_FOLDER_INPUT,
 };
 pub(crate) use gh::Gh;
 pub(crate) use keys::{hotkey_list, KeysMsg, KeysUi, Rebind};

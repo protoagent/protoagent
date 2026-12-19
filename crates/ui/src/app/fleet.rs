@@ -197,21 +197,18 @@ impl App {
             | FleetMsg::ProjectsOpenSelected
             | FleetMsg::ProjectsBrowse
             | FleetMsg::ProjectsCreateStep(..)) => self.handle_projects_list(msg),
-            msg @ (FleetMsg::ProjectMode(..)
-            | FleetMsg::ProjectNode(..)
+            msg @ (FleetMsg::ProjectNode(..)
             | FleetMsg::ProjectParent(..)
-            | FleetMsg::ProjectBrowseParent
-            | FleetMsg::ProjectParentPicked(..)
-            | FleetMsg::ProjectName(..)
-            | FleetMsg::ProjectDesc(..)
-            | FleetMsg::ProjectInitGit(..)
+            | FleetMsg::ProjectPathSubmit
+            | FleetMsg::ProjectNewFolderToggle(..)
+            | FleetMsg::ProjectNewFolderName(..)
+            | FleetMsg::ProjectNewFolderCreate
+            | FleetMsg::ProjectNewFolderCreated(..)
             | FleetMsg::ProjectCreateSubmit
             | FleetMsg::ProjectCreateResult(..)) => self.handle_project_form(msg),
-            msg @ (FleetMsg::ProjectRemoteBrowse(..)
-            | FleetMsg::ProjectRemoteListed(..)
-            | FleetMsg::ProjectRemoteClose
-            | FleetMsg::ProjectRemotePickParent(..)
-            | FleetMsg::ProjectRemoteOpenFolder(..)) => self.handle_project_remote(msg),
+            msg @ (FleetMsg::ProjectRemoteBrowse(..) | FleetMsg::ProjectRemoteListed(..)) => {
+                self.handle_project_remote(msg)
+            }
             msg @ (FleetMsg::Move(..) | FleetMsg::Enter | FleetMsg::DialogClose) => {
                 self.handle_dialog_keys(msg)
             }

@@ -285,6 +285,9 @@ pub struct DirListing {
     /// Sorted names of visible subdirectories inside `path`.
     #[serde(default)]
     pub dirs: Vec<String>,
+    /// Sorted names of subdirectories inside `path` that already contain `.protoagent/project.json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_dirs: Vec<String>,
 }
 
 /// The answer to [`Request::Machine`]. A value the OS does not give is 0.
@@ -2248,6 +2251,7 @@ mod frame_tests {
             path: "/home/mike/projects".into(),
             parent: Some("/home/mike".into()),
             dirs: vec!["alpha".into(), "beta".into()],
+            project_dirs: vec!["alpha".into()],
         };
         let raw = serde_json::to_string(&listing).unwrap();
         let parsed: DirListing = serde_json::from_str(&raw).unwrap();
