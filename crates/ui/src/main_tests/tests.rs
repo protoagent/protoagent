@@ -575,3 +575,70 @@ fn mouse_press_in_split_pane_switches_focus() {
     )));
     assert_eq!(app.ws.focused_key(), Some(&s2));
 }
+
+#[test]
+fn auxiliary_window_stays_visible_and_ticks_files_when_main_is_home() {
+    let mut app = App {
+        restore: None,
+        ..App::default()
+    };
+    let main_id = iced::window::Id::unique();
+    let aux_id = iced::window::Id::unique();
+    app.os.main = Some(main_id);
+
+    let p = ProjectKey::local("/p");
+    let main_term = SessionKey::local("main-term");
+    let aux_hidden = SessionKey::local("aux-hidden");
+    let aux_term = SessionKey::local("aux-term");
+
+    app.ws.open(&p, &main_term, None);
+    app.ws
+        .open(&p, &aux_hidden, Some(pane_grid::Axis::Vertical));
+    app.ws.open(&p, &aux_term, None);
+
+    let (aux_at, _) = app.ws.locate(&aux_term).expect("aux term open");
+    let _ = app.window_opened_for_test(aux_id, aux_at);
+    app.ws.adopt(
+        workspace::Win::Os(aux_id),
+        workspace::Group::new(SessionKey::files()),
+    );
+
+    app.screen = Screen::Home;
+    app.sync_visible();
+
+    assert!(
+        app.ws.terms[&aux_term].shared.lock().unwrap().visible,
+        "active terminal in auxiliary window stays visible when main is on Home"
+    );
+    assert!(
+        !app.ws.terms[&main_term].shared.lock().unwrap().visible,
+        "main window terminal is hidden when main is on Home"
+    );
+    assert!(
+        !app.ws.terms[&aux_hidden].shared.lock().unwrap().visible,
+        "inactive tab in auxiliary window is hidden"
+    );
+    assert!(app.files_shown());
+
+    let _ = app.handle_daemon(DaemonMsg::Tick);
+    assert_eq!(app.files.git_status_tick, 1);
+
+    app.window_focused(aux_id);
+    assert!(app.terminal_focused());
+    assert_eq!(app.key_ctx(), crate::keys_table::Ctx::Terminal);
+
+    app.window_focused(main_id);
+    assert!(!app.terminal_focused());
+    assert_eq!(app.key_ctx(), crate::keys_table::Ctx::Screen);
+
+    let _ = app.window_close(aux_id);
+    app.screen = Screen::Home;
+    app.sync_visible();
+
+    assert!(!app.ws.terms[&aux_term].shared.lock().unwrap().visible);
+    assert!(!app.ws.terms[&main_term].shared.lock().unwrap().visible);
+    assert!(!app.files_shown());
+
+    let _ = app.handle_daemon(DaemonMsg::Tick);
+    assert_eq!(app.files.git_status_tick, 1);
+}

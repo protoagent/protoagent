@@ -185,9 +185,9 @@ impl App {
                 if self.reload_due() {
                     tasks.push(self.reload(None));
                 }
-                // Live auto-reload check while the Files workspace tab is visible on screen (even
-                // in a split pane beside a running AI agent terminal).
-                if self.screen == Screen::Terminal && self.ws.shown().any(|k| k.is_files()) {
+                // Live auto-reload check while the Files workspace tab is visible on screen (in
+                // Win::Main on Screen::Terminal or in any auxiliary OS window).
+                if self.files_shown() {
                     tasks.push(self.tick_git_status());
                     if self.files.editor.has_tabs() {
                         tasks.push(self.check_active_tab_external());

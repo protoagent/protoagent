@@ -209,7 +209,7 @@ pub struct FilesUi {
     /// Working-tree git status badges keyed by absolute file path for the current repo.
     pub git_status: HashMap<String, protoagent_protocol::GitFileStatus>,
     pub(super) git_status_in_flight: bool,
-    pub(super) git_status_tick: u8,
+    pub(crate) git_status_tick: u8,
     pub(super) last_click: Option<(String, std::time::Instant)>,
 }
 
