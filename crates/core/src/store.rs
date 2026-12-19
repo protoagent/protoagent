@@ -284,7 +284,14 @@ impl Store {
         out.sort_by(|x, y| (&y.created_at, &y.id).cmp(&(&x.created_at, &x.id)));
         // then the manual order; ids not in it (new ones) go first, newest first
         let order = self.order();
-        out.sort_by_key(|a| order.iter().position(|x| *x == a.id).map_or(0, |i| i + 1));
+        if !order.is_empty() {
+            let mut pos: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::with_capacity(order.len());
+            for (i, id) in order.iter().enumerate() {
+                pos.entry(id.as_str()).or_insert(i + 1);
+            }
+            out.sort_by_key(|a| pos.get(a.id.as_str()).copied().unwrap_or(0));
+        }
         Ok(out)
     }
 
@@ -595,4 +602,51 @@ pub fn recent_add(home: &Path, workdir: &str, info: &ProjectInfo) -> Result<()> 
         &home.join("recent.json"),
         serde_json::to_vec_pretty(&r)?.as_slice(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_preserves_order_json_with_unlisted_and_duplicates() {
+        let root = std::env::temp_dir().join(format!(
+            "pa_store_order_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let wd = std::fs::canonicalize(&repo)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let store = Store::open_in(&home, &wd).unwrap();
+
+        for (i, id) in ["a1", "a2", "a3", "a4", "a5"].iter().enumerate() {
+            store
+                .save(&Assignment {
+                    id: (*id).into(),
+                    name: (*id).into(),
+                    workdir: wd.clone(),
+                    created_at: format!("2026-12-0{}T00:00:00Z", i + 1),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        store
+            .set_order(&["a4".into(), "a2".into(), "a4".into(), "a1".into()])
+            .unwrap();
+
+        let ids: Vec<String> = store.list().unwrap().into_iter().map(|a| a.id).collect();
+        assert_eq!(ids, ["a5", "a3", "a4", "a2", "a1"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

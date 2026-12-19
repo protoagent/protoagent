@@ -34,12 +34,44 @@ pub(super) fn dir_for(profile: &Profile) -> PathBuf {
     }
 }
 
+#[cfg(test)]
+fn rollout_walks() -> &'static Mutex<Option<HashMap<PathBuf, usize>>> {
+    static WALKS: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
+    &WALKS
+}
+
+#[cfg(test)]
+pub(crate) fn rollout_walk_count(root: &Path) -> usize {
+    rollout_walks()
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(root).copied())
+        .unwrap_or(0)
+}
+
 /// Collects `(path, mtime_ns, size)` for all `.jsonl` files under `root` (up to depth 4,
 /// matching `YYYY/MM/DD/rollout-*.jsonl` as well as flat test layouts).
 fn rollout_files(root: &Path) -> Vec<(PathBuf, i64, u64)> {
+    #[cfg(test)]
+    {
+        *rollout_walks()
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashMap::new)
+            .entry(root.to_path_buf())
+            .or_default() += 1;
+    }
     let mut out = Vec::new();
     collect_jsonl(root, 0, &mut out);
     out
+}
+
+fn file_stamp(path: &Path) -> Option<(i64, u64)> {
+    let md = std::fs::metadata(path).ok()?;
+    let mt = md.modified().ok()?;
+    let dur = mt.duration_since(UNIX_EPOCH).ok()?;
+    Some((dur.as_nanos() as i64, md.len()))
 }
 
 fn collect_jsonl(dir: &Path, depth: u8, out: &mut Vec<(PathBuf, i64, u64)>) {
@@ -497,6 +529,65 @@ pub(super) fn delete_session(profile: &Profile, _workdir: &str, id: &str) -> Res
     Ok(())
 }
 
+fn lookup_rollouts(dir: &Path, ids: &HashSet<&str>) -> HashMap<String, RolloutMeta> {
+    if ids.is_empty() {
+        return HashMap::new();
+    }
+    let mut found = HashMap::with_capacity(ids.len());
+    let mut missing = ids.clone();
+    let mut candidates = Vec::new();
+    {
+        let mut guard = id_path_cache().lock().unwrap();
+        if let Some(map) = guard.as_mut() {
+            for &id in ids {
+                let key = (dir.to_path_buf(), id.to_string());
+                if let Some((path, used)) = map.get_mut(&key) {
+                    *used = Instant::now();
+                    candidates.push((id, path.clone()));
+                }
+            }
+        }
+    }
+
+    let mut stale = Vec::new();
+    for (id, path) in candidates {
+        if let Some((mtime_ns, size)) = file_stamp(&path) {
+            let meta = rollout_meta(&path, mtime_ns, size);
+            if meta.id.as_deref() == Some(id) {
+                found.insert(id.to_string(), meta);
+                missing.remove(id);
+                continue;
+            }
+        }
+        stale.push((dir.to_path_buf(), id.to_string()));
+    }
+    if !stale.is_empty() {
+        let mut guard = id_path_cache().lock().unwrap();
+        if let Some(map) = guard.as_mut() {
+            for key in stale {
+                map.remove(&key);
+            }
+        }
+    }
+
+    if !missing.is_empty() {
+        for (path, mtime_ns, size) in rollout_files(dir) {
+            let meta = rollout_meta(&path, mtime_ns, size);
+            if let Some(id) = meta.id.as_deref() {
+                if missing.remove(id) {
+                    cache_id_path(dir, id, &path);
+                    found.insert(id.to_string(), meta);
+                    if missing.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    found
+}
+
 pub(super) fn session_titles(
     profile: &Profile,
     sessions: &[(&str, &str)],
@@ -520,39 +611,53 @@ pub(super) fn session_titles(
     if wanted.is_empty() {
         return out;
     }
-    for (path, mtime_ns, size) in rollout_files(&dir) {
-        let meta = rollout_meta(&path, mtime_ns, size);
-        if let (Some(id), Some(title)) = (meta.id, meta.title) {
-            if wanted.remove(id.as_str()) {
-                out.push((id, title));
-                if wanted.is_empty() {
-                    break;
-                }
-            }
+    for (id, meta) in lookup_rollouts(&dir, &wanted) {
+        if let Some(title) = meta.title {
+            out.push((id, title));
         }
     }
     out
 }
 
 pub(super) fn session_turns(profile: &Profile, sessions: &[(&str, &str)]) -> Vec<(String, u32)> {
-    let mut wanted: HashSet<&str> = sessions.iter().map(|&(_, id)| id).collect();
+    let wanted: HashSet<&str> = sessions.iter().map(|&(_, id)| id).collect();
     if wanted.is_empty() {
         return Vec::new();
     }
     let dir = dir_for(profile);
-    let mut out = Vec::with_capacity(wanted.len());
-    for (path, mtime_ns, size) in rollout_files(&dir) {
-        let meta = rollout_meta(&path, mtime_ns, size);
-        if let Some(id) = meta.id {
-            if meta.turns > 0 && wanted.remove(id.as_str()) {
-                out.push((id, meta.turns));
-                if wanted.is_empty() {
-                    break;
-                }
-            }
+    lookup_rollouts(&dir, &wanted)
+        .into_iter()
+        .filter_map(|(id, meta)| (meta.turns > 0).then_some((id, meta.turns)))
+        .collect()
+}
+
+pub(super) fn session_titles_and_turns(
+    profile: &Profile,
+    sessions: &[(&str, &str)],
+) -> super::TitlesAndTurns {
+    let wanted: HashSet<&str> = sessions.iter().map(|&(_, id)| id).collect();
+    if wanted.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let dir = dir_for(profile);
+    let index_names = session_index_names(&dir);
+    let metas = lookup_rollouts(&dir, &wanted);
+    let mut titles = Vec::with_capacity(wanted.len());
+    let mut turns = Vec::with_capacity(wanted.len());
+    for id in wanted {
+        let meta = metas.get(id);
+        if let Some(title) = index_names
+            .get(id)
+            .cloned()
+            .or_else(|| meta.and_then(|m| m.title.clone()))
+        {
+            titles.push((id.to_string(), title));
+        }
+        if let Some(t) = meta.map(|m| m.turns).filter(|&t| t > 0) {
+            turns.push((id.to_string(), t));
         }
     }
-    out
+    (titles, turns)
 }
 
 #[cfg(test)]

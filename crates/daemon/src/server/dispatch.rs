@@ -235,13 +235,14 @@ fn projects(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Reque
             summarize,
         } => {
             let home = &manager.reg.home;
-            if summarize {
-                // a project that cannot be read answers its error below
-                if let Ok(jobs) = protoagent_core::project::summary_jobs(home, &workdir) {
-                    manager.summarizer.offer(jobs);
-                }
-            }
-            answer(protoagent_core::project::snapshot(home, &workdir, open))
+            let res = protoagent_core::project::snapshot_with_jobs(home, &workdir, open, summarize)
+                .map(|(snap, jobs)| {
+                    if !jobs.is_empty() {
+                        manager.summarizer.offer(jobs);
+                    }
+                    snap
+                });
+            answer(res)
         }
         Request::Activity { workdir, key } => answer(protoagent_core::project::activity(
             &manager.reg.home,
