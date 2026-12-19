@@ -229,3 +229,66 @@ fn state_from_sorts_closed_sessions_newest_first() {
     assert_eq!(st.assignments.len(), 1);
     assert_eq!(st.turns.get("s1"), Some(&4));
 }
+
+#[test]
+fn info_of_uses_session_index_and_stays_in_sync_with_set_sessions() {
+    let mk = |name: &str, peak_kb: u64| SessionInfo {
+        name: name.into(),
+        peak_kb,
+        ..Default::default()
+    };
+    let list1 = std::sync::Arc::new(vec![mk("a", 10), mk("b", 20), mk("a", 99)]);
+    let index1 = index_sessions(&list1);
+    let (mut p, mut q) = (ProjectState::default(), ProjectState::default());
+    p.set_sessions_with_index(&list1, &index1);
+    q.set_sessions_with_index(&list1, &index1);
+
+    assert!(std::sync::Arc::ptr_eq(&p.session_index, &q.session_index));
+    assert_eq!(p.info_of("a").map(|s| s.peak_kb), Some(10));
+    assert_eq!(p.info_of("b").map(|s| s.peak_kb), Some(20));
+    assert!(p.info_of("missing").is_none());
+
+    // Replacing the list reorders/removes entries and keeps lookups accurate.
+    let list2 = std::sync::Arc::new(vec![mk("b", 30), mk("c", 40)]);
+    p.set_sessions(&list2);
+    assert!(p.info_of("a").is_none());
+    assert_eq!(p.info_of("b").map(|s| s.peak_kb), Some(30));
+    assert_eq!(p.info_of("c").map(|s| s.peak_kb), Some(40));
+
+    // Direct mutation in tests invalidates the length guard and falls back cleanly.
+    std::sync::Arc::make_mut(&mut p.daemon_status).push(mk("d", 50));
+    assert_eq!(p.info_of("d").map(|s| s.peak_kb), Some(50));
+}
+
+#[test]
+fn rail_order_and_ordered_preserve_first_match_and_unlisted() {
+    let card = |path: &str| HomeCard {
+        node: NodeId::local(),
+        path: path.into(),
+        ..Default::default()
+    };
+    let cards = [card("/a"), card("/b"), card("/c"), card("/d")];
+    let pinned = BTreeSet::from([ProjectKey::local("/d")]);
+    let order = vec![
+        ProjectKey::local("/c"),
+        ProjectKey::local("/b"),
+        ProjectKey::local("/c"),
+    ];
+    let got_paths: Vec<&str> = rail_order(cards.iter(), &order, &pinned)
+        .into_iter()
+        .map(|c| c.path.as_str())
+        .collect();
+    assert_eq!(got_paths, ["/d", "/c", "/b", "/a"]);
+
+    let mk = |id: &str| Assignment {
+        id: id.into(),
+        ..Default::default()
+    };
+    let list = [mk("a"), mk("b"), mk("c"), mk("d")];
+    let ord = vec!["c".into(), "a".into(), "c".into()];
+    let got_ids: Vec<&str> = ordered(&list, Some(&ord))
+        .into_iter()
+        .map(|a| a.id.as_str())
+        .collect();
+    assert_eq!(got_ids, ["b", "d", "c", "a"]);
+}

@@ -235,9 +235,10 @@ impl App {
                 let Some(n) = self.nodes.get_mut(&node) else {
                     return Task::none();
                 };
+                let index = crate::data::index_sessions(&n.sessions);
                 let states = self.states.iter_mut().filter(|(k, _)| k.node == node);
                 for st in states.map(|(_, st)| st).chain([&mut n.live]) {
-                    st.set_sessions(&n.sessions);
+                    st.set_sessions_with_index(&n.sessions, &index);
                 }
                 self.push_local_colors(&node)
             }

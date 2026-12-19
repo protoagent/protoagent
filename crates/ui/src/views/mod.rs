@@ -55,9 +55,19 @@ type El<'a> = Element<'a, Msg>;
 
 // ═══ shell ═══
 
+/// Per-frame data shared across `header`, `rail`, and `home` so `App::view()` computes
+/// `rail_cards()` and `needs_me` once per frame.
+pub(in crate::views) struct FrameData<'a> {
+    pub(in crate::views) cards: Vec<&'a HomeCard>,
+    pub(in crate::views) attention: rail::AttentionData,
+}
+
 pub fn shell(app: &App) -> El<'_> {
+    let cards = app.rail_cards();
+    let attention = rail::compute_attention(app, &cards);
+    let frame = FrameData { cards, attention };
     let center: El = match &app.screen {
-        Screen::Home => home(app),
+        Screen::Home => home(app, &frame),
         Screen::Project(path) => match app.states.get(path) {
             Some(p) => project(app, p),
             None => loading(),
@@ -73,7 +83,7 @@ pub fn shell(app: &App) -> El<'_> {
     };
     let mut main = Row::new().height(Length::Fill);
     if app.layout.rail_open {
-        main = main.push(rail(app));
+        main = main.push(rail(app, &frame));
         // resize handle: "↔" cursor, dragged with mouse
         main = main.push(drag_handle(true));
     }
@@ -151,7 +161,7 @@ pub fn shell(app: &App) -> El<'_> {
             .interaction(iced::mouse::Interaction::ResizingHorizontally)
             .on_move(|p| Msg::Layout(LayoutMsg::Resize(p)));
     }
-    let shell = container(column![header(app), main])
+    let shell = container(column![header(app, &frame), main])
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {

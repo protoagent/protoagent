@@ -16,36 +16,42 @@ const ORDER: [PrState; 4] = [
     PrState::Approved,
 ];
 
-pub(super) fn home(app: &App) -> El<'_> {
-    let cards = app.rail_cards();
+pub(super) fn home<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
+    let cards = &frame.cards;
 
     // ── needs you ──
     let all: Vec<(&HomeCard, &Assignment)> = cards
         .iter()
         .flat_map(|c| c.assignments.iter().map(move |a| (*c, a)))
         .collect();
+    let by_session: std::collections::HashMap<(&crate::NodeId, &str), (&HomeCard, &Assignment)> =
+        all.iter()
+            .map(|&(c, a)| ((&c.node, a.id.as_str()), (c, a)))
+            .collect();
     let mut projects = std::collections::BTreeSet::new();
-    let rows: Vec<El> = super::rail::needs_me(app, &cards)
-        .into_iter()
+    let rows: Vec<El> = frame
+        .attention
+        .items
+        .iter()
         .filter_map(|(k, st)| {
             let s = match k {
                 NeedKey::Session(s) => s,
                 NeedKey::Run(project, id) => {
-                    let p = app.states.get(&project)?;
-                    let r = p.runs.iter().find(|r| r.id == id)?;
+                    let p = app.states.get(project)?;
+                    let r = p.runs.iter().find(|r| r.id == *id)?;
                     projects.insert(project.path.clone());
-                    let open = Msg::View(ViewMsg::OpenRun(project, id));
+                    let open = Msg::View(ViewMsg::OpenRun(project.clone(), id.clone()));
                     return Some(super::project::run_line(p, r, open));
                 }
             };
-            let &(c, a) = (all.iter()).find(|(c, a)| a.id == s.id && c.key().node == s.node)?;
+            let &(c, a) = by_session.get(&(&s.node, s.id.as_str()))?;
             projects.insert(c.path.clone());
             let (project, session) = (c.key(), c.key().session(&a.id));
             let pr = app.own_pr(&project.node, a).and_then(pr_view);
             let v = session_view(
                 a,
                 app.node(&project.node).live.info_of(&a.id),
-                st,
+                *st,
                 app.states.get(&project),
                 pr.as_ref(),
             );
@@ -96,9 +102,9 @@ pub(super) fn home(app: &App) -> El<'_> {
     // review requests on other PRs need a search query in app/gh.rs.
     // each node's sessions, with the GitHub login of that node's token
     let mine = for_me(all.iter().flat_map(|(c, a)| {
-        let node = c.key().node;
-        let me = app.gh(&node).login();
-        app.session_prs(&node, a).into_iter().map(move |s| (s, me))
+        let node = &c.node;
+        let me = app.gh(node).login();
+        app.session_prs(node, a).into_iter().map(move |s| (s, me))
     }));
     // a node's GitHub problem first; then loading while a node is still connecting
     let ghs = || app.nodes.values().map(|n| &n.gh);
@@ -217,21 +223,40 @@ fn project_row<'a>(app: &App, c: &'a HomeCard) -> El<'a> {
     } else {
         Msg::Nav(NavMsg::OpenProject(c.key()))
     };
-    let pinned = app.rail.pinned.contains(&c.key());
-    let live = &app.node(&c.key().node).live;
+    let key = c.key();
+    let pinned = app.rail.pinned.contains(&key);
+    let live = &app.node(&c.node).live;
+    let mut counts = [0usize; 4];
+    let mut any_alive = false;
+    for a in &c.assignments {
+        let info = live.info_of(&a.id);
+        if info.is_some_and(|i| {
+            matches!(
+                i.status,
+                protoagent_protocol::Status::Running | protoagent_protocol::Status::Restarting
+            )
+        }) {
+            any_alive = true;
+        }
+        match data::session_state(info, live.review.contains(&a.id)) {
+            SessionState::Waiting => counts[0] += 1,
+            SessionState::Error => counts[1] += 1,
+            SessionState::Ready => counts[2] += 1,
+            SessionState::Running => counts[3] += 1,
+            SessionState::Stopped | SessionState::Done => {}
+        }
+    }
     let mut marks = row![].spacing(SP2).align_y(Alignment::Center);
     let mut any = false;
-    for k in [
+    for (k, n) in [
         SessionState::Waiting,
         SessionState::Error,
         SessionState::Ready,
         SessionState::Running,
-    ] {
-        let n = c
-            .assignments
-            .iter()
-            .filter(|a| live.dot_status(a) == k)
-            .count();
+    ]
+    .into_iter()
+    .zip(counts)
+    {
         if n > 0 {
             any = true;
             marks = marks.push(
@@ -250,7 +275,7 @@ fn project_row<'a>(app: &App, c: &'a HomeCard) -> El<'a> {
         marks = marks.push(t(l, T_META, FG_3));
     }
     let mut end = row![marks].spacing(SP3).align_y(Alignment::Center);
-    if removable(live, c) {
+    if !c.general && !any_alive {
         let forget = Msg::Nav(NavMsg::ForgetOpen(c.key(), c.name.clone()));
         end = end.push(icon_btn_s(ICON_TRASH, Kind::Quiet, forget));
     }
@@ -275,6 +300,7 @@ fn project_row<'a>(app: &App, c: &'a HomeCard) -> El<'a> {
 
 /// Remove… is offered for a project other than General with no alive agent ("done" is one
 /// between turns): removing it would hide the agent from the rail.
+#[cfg(test)]
 fn removable(live: &ProjectState, c: &HomeCard) -> bool {
     let alive = |a: &Assignment| {
         live.info_of(&a.id).is_some_and(|i| {

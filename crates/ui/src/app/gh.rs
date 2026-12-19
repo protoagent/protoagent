@@ -75,6 +75,44 @@ impl Gh {
     }
 }
 
+/// Deduplicates borrowed PR URLs without allocating for the common ≤4 URL case, promoting to a
+/// `HashSet` once a session carries more than 4 distinct PRs.
+enum SeenUrls<'a> {
+    Small { buf: [&'a str; 4], len: usize },
+    Set(HashSet<&'a str>),
+}
+
+impl Default for SeenUrls<'_> {
+    fn default() -> Self {
+        Self::Small {
+            buf: [""; 4],
+            len: 0,
+        }
+    }
+}
+
+impl<'a> SeenUrls<'a> {
+    fn insert(&mut self, url: &'a str) -> bool {
+        match self {
+            Self::Set(set) => set.insert(url),
+            Self::Small { buf, len } => {
+                if buf[..*len].contains(&url) {
+                    return false;
+                }
+                if *len < buf.len() {
+                    buf[*len] = url;
+                    *len += 1;
+                } else {
+                    let mut set: HashSet<&'a str> = buf.iter().copied().collect();
+                    set.insert(url);
+                    *self = Self::Set(set);
+                }
+                true
+            }
+        }
+    }
+}
+
 impl App {
     /// GitHub as `node` sees it.
     pub fn gh(&self, node: &NodeId) -> &Gh {
@@ -106,11 +144,46 @@ impl App {
             .flat_map(move |(_, p)| p.artifacts_of(id))
     }
 
+    /// Loaded `ProjectState` for assignment `a` on `node` when `a.workdir` is populated.
+    fn state_for<'a>(&'a self, node: &'a NodeId, a: &'a Assignment) -> Option<&'a ProjectState> {
+        if a.workdir.is_empty() {
+            return None;
+        }
+        let key = ProjectKey {
+            node: node.clone(),
+            path: a.workdir.clone(),
+        };
+        self.states.get(&key)
+    }
+
+    /// Calls `f` for each artifact of `a` on `node` without allocating a `Vec`.
+    fn for_each_artifact(
+        &self,
+        node: &NodeId,
+        a: &Assignment,
+        state: Option<&ProjectState>,
+        mut f: impl FnMut(&UiArtifact),
+    ) {
+        if let Some(p) = state {
+            for x in p.artifacts_of(&a.id) {
+                f(x);
+            }
+        } else {
+            for x in self.node_artifacts(node, &a.id) {
+                f(x);
+            }
+        }
+    }
+
     /// `github::classify` with what the artifacts of session `a` (of `node`) know about `s`.
     pub fn pr_class(&self, node: &NodeId, a: &Assignment, s: &Status) -> github::Class {
-        let created = self
-            .node_artifacts(node, &a.id)
-            .any(|x| x.created && x.url == s.url);
+        let state = self.state_for(node, a);
+        let mut created = false;
+        self.for_each_artifact(node, a, state, |x| {
+            if x.created && x.url == s.url {
+                created = true;
+            }
+        });
         let login = self.gh(node).login();
         github::classify(s, login, &a.branch, &a.created_at, created)
     }
@@ -119,31 +192,76 @@ impl App {
     /// `/issues/N` links that GitHub resolves to a PR; each PR once.
     pub fn session_prs(&self, node: &NodeId, a: &Assignment) -> Vec<&Status> {
         let gh = self.gh(node);
-        let head = gh.head(a).map(|t| t.key());
-        let urls = self
-            .node_artifacts(node, &a.id)
-            .filter(|x| x.kind == "pr" || x.kind == "issue")
-            .map(|x| x.url.clone());
+        if gh.cache.is_empty() {
+            return Vec::new();
+        }
         let mut out: Vec<&Status> = Vec::new();
-        for key in head.into_iter().chain(urls) {
-            for st in gh.cache.get(&key).map(|e| &e.prs[..]).unwrap_or_default() {
+        let mut seen = SeenUrls::default();
+        let mut collect = |key: &str| {
+            for st in gh.cache.get(key).map(|e| &e.prs[..]).unwrap_or_default() {
                 // an issue key also caches a real issue: only a PR's url has /pull/
-                if is_pr_url(&st.url) && !out.iter().any(|o| o.url == st.url) {
+                if is_pr_url(&st.url) && seen.insert(st.url.as_str()) {
                     out.push(st);
                 }
             }
+        };
+        if let Some(head) = gh.head(a).map(|t| t.key()) {
+            collect(&head);
         }
+        let state = self.state_for(node, a);
+        self.for_each_artifact(node, a, state, |x| {
+            if x.kind == "pr" || x.kind == "issue" {
+                collect(x.url.as_str());
+            }
+        });
         out
     }
 
     /// The own open PR of session `a` of `node`: authored from its branch, neither merged nor
     /// closed.
     pub fn own_pr(&self, node: &NodeId, a: &Assignment) -> Option<&Status> {
-        self.session_prs(node, a).into_iter().find(|s| {
-            let c = self.pr_class(node, a, s);
-            c.relation == github::Relation::Authored
-                && !matches!(c.group, github::Group::Merged | github::Group::Closed)
-        })
+        let gh = self.gh(node);
+        if gh.cache.is_empty() {
+            return None;
+        }
+        let login = gh.login();
+        let state = self.state_for(node, a);
+        let is_created = |url: &str| {
+            let mut created = false;
+            self.for_each_artifact(node, a, state, |x| {
+                if x.created && x.url == url {
+                    created = true;
+                }
+            });
+            created
+        };
+        let mut seen = SeenUrls::default();
+        let mut check = |key: &str| -> Option<&Status> {
+            for st in gh.cache.get(key).map(|e| &e.prs[..]).unwrap_or_default() {
+                if !is_pr_url(&st.url) || !seen.insert(st.url.as_str()) {
+                    continue;
+                }
+                let c = github::classify(st, login, &a.branch, &a.created_at, is_created(&st.url));
+                if c.relation == github::Relation::Authored
+                    && !matches!(c.group, github::Group::Merged | github::Group::Closed)
+                {
+                    return Some(st);
+                }
+            }
+            None
+        };
+        if let Some(head) = gh.head(a).map(|t| t.key()) {
+            if let Some(st) = check(&head) {
+                return Some(st);
+            }
+        }
+        let mut found = None;
+        self.for_each_artifact(node, a, state, |x| {
+            if found.is_none() && (x.kind == "pr" || x.kind == "issue") {
+                found = check(x.url.as_str());
+            }
+        });
+        found
     }
 
     fn all_assignments(&self, node: &NodeId) -> impl Iterator<Item = &Assignment> {

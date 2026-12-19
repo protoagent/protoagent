@@ -1,4 +1,4 @@
-use super::rail::{needs_me, tally};
+use super::rail::tally;
 use super::*;
 use crate::data::SessionState;
 use components::{
@@ -14,7 +14,7 @@ use theme::{
 
 // ═══ header (docs/ui/mockup/b4.html) ═══
 
-pub(super) fn header(app: &App) -> El<'_> {
+pub(super) fn header<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
     let badge: El = container(icon(ICON_BRAND, 15.0, FG))
         .center(22)
         .style(|_| surface(RAISED, LINE_2, R_M))
@@ -105,7 +105,7 @@ pub(super) fn header(app: &App) -> El<'_> {
         brand.into(),
         container(search).padding(Padding::ZERO.left(SP4)).into(),
         space::horizontal().into(),
-        attention(app),
+        attention(&frame.attention.items),
     ];
     if let Some(rel) = &app.update.available {
         let label = if app.update.busy {
@@ -150,10 +150,9 @@ pub(super) fn header(app: &App) -> El<'_> {
 
 /// "◯ 3 waiting ◆ 1 error ■ 1 ready"; a click opens the queue.
 /// Neutral: the colour is in the marks only.
-fn attention(app: &App) -> El<'_> {
-    let nm = needs_me(app, &app.rail_cards());
+fn attention<'a>(nm: &[(NeedKey, SessionState)]) -> El<'a> {
     let mut r = row![].spacing(SP3).align_y(Alignment::Center);
-    let counts = tally(&nm);
+    let counts = tally(nm);
     if counts.is_empty() {
         r = r.push(t("Nothing needs you", T_BODY, FG_2));
     }
