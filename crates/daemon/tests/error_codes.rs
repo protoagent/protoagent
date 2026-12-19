@@ -59,3 +59,47 @@ fn missing_session_is_reported_by_code() {
         .unwrap_err();
     assert!(!is_not_found(&e), "not running is a different error: {e:#}");
 }
+
+#[test]
+fn oversized_response_returns_too_large_and_preserves_connection() {
+    use protoagent_daemon::registry::Session;
+    use protoagent_protocol::{is_too_large, DaemonError, SessionInfo, Status, ERR_TOO_LARGE};
+
+    let home = common::temp_home("pa-error-too-large");
+    let sock = home.join("daemon.sock");
+    let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
+    common::listen(&manager, &sock);
+
+    let big_cmd = "x".repeat(10_000);
+    for i in 0..500 {
+        let name = format!("s-{i:04}");
+        let info = SessionInfo {
+            name: name.clone(),
+            cmd: big_cmd.clone(),
+            workdir: home.display().to_string(),
+            status: Status::Stopped,
+            ..Default::default()
+        };
+        let session = Arc::new(Session::new(
+            &name,
+            "claude",
+            "claude",
+            info,
+            None,
+            &home.join("logs"),
+        ));
+        manager.reg.sessions.lock().unwrap().insert(name, session);
+    }
+
+    let mut conn = Connection::connect_to(&sock).unwrap();
+    let err = conn.list().unwrap_err();
+    assert!(is_too_large(&err), "expected too_large: {err:#}");
+    assert_eq!(
+        err.downcast_ref::<DaemonError>()
+            .and_then(|d| d.code.as_deref()),
+        Some(ERR_TOO_LARGE)
+    );
+    // Connection remains open and usable for subsequent requests.
+    assert!(conn.call(&protoagent_protocol::Request::Health).is_ok());
+    let _ = std::fs::remove_dir_all(&home);
+}

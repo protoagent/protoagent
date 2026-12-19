@@ -250,7 +250,7 @@ fn serve_with_timeouts(
         let wire: WireRequest = match serde_json::from_slice(&payload) {
             Ok(x) => x,
             Err(e) => {
-                if write_json(&mut w, &err(0, &e.to_string())).is_err() {
+                if write_response(&mut w, &err(0, &e.to_string())).is_err() {
                     return;
                 }
                 continue;
@@ -265,15 +265,16 @@ fn serve_with_timeouts(
             feed,
         } = &req
         {
-            let resp = match manager.reg.get(name) {
+            let mut resp = match manager.reg.get(name) {
                 Ok(_) => Response {
                     ok: true,
                     ..Default::default()
                 },
                 Err(e) => error_response(&e),
             };
+            resp.id = req_id;
             let ok = resp.ok;
-            if write_json(&mut w, &resp).is_err() {
+            if write_response(&mut w, &resp).is_err() {
                 return;
             }
             if !ok {
@@ -290,7 +291,7 @@ fn serve_with_timeouts(
                 id: req_id,
                 ..Default::default()
             };
-            if write_json(&mut w, &resp).is_ok() {
+            if write_response(&mut w, &resp).is_ok() {
                 watch_stream(&manager, &mut w);
             }
             return;
@@ -298,7 +299,7 @@ fn serve_with_timeouts(
 
         let mut resp = dispatch(&manager, req);
         resp.id = req_id;
-        if write_json(&mut w, &resp).is_err() {
+        if write_response(&mut w, &resp).is_err() {
             return;
         }
     }
@@ -382,11 +383,48 @@ fn err(id: u64, msg: &str) -> Response {
     }
 }
 
+/// Writes a control [`Response`] frame. If the serialized response exceeds `MAX_FRAME`
+/// (before any bytes touch the stream), replies with a small structured `ERR_TOO_LARGE`
+/// error carrying the same `id` and keeps the connection open (`Ok(())`).
+fn write_response<W: std::io::Write>(w: &mut W, resp: &Response) -> Result<(), ()> {
+    match write_json(w, resp) {
+        Ok(()) => Ok(()),
+        Err(protoagent_protocol::FrameError::TooLarge(len)) => {
+            dwarn!(
+                "daemon",
+                "response {} exceeded MAX_FRAME ({len} > {} bytes)",
+                resp.id,
+                protoagent_protocol::MAX_FRAME
+            );
+            let fallback = Response {
+                id: resp.id,
+                ok: false,
+                code: Some(protoagent_protocol::ERR_TOO_LARGE.to_string()),
+                error: Some(format!(
+                    "response exceeded maximum frame size ({len} > {} bytes)",
+                    protoagent_protocol::MAX_FRAME
+                )),
+                ..Default::default()
+            };
+            write_json(w, &fallback).map_err(|_| ())
+        }
+        Err(protoagent_protocol::FrameError::Json(e)) => {
+            dwarn!("daemon", "serialize response {}: {e}", resp.id);
+            let fallback = err(resp.id, &format!("failed to serialize response: {e}"));
+            write_json(w, &fallback).map_err(|_| ())
+        }
+        Err(_) => Err(()),
+    }
+}
+
 fn json_ok(data: impl serde::Serialize) -> Response {
-    Response {
-        ok: true,
-        data: Some(serde_json::to_value(data).unwrap_or_default()),
-        ..Default::default()
+    match serde_json::to_value(data) {
+        Ok(val) => Response {
+            ok: true,
+            data: Some(val),
+            ..Default::default()
+        },
+        Err(e) => err(0, &format!("failed to serialize response data: {e}")),
     }
 }
 
@@ -1092,6 +1130,118 @@ mod tests {
         }
         server_thread.join().expect("server thread");
         drop(client_end);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_ok_propagates_serialization_error() {
+        struct Boom;
+        impl serde::Serialize for Boom {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("boom"))
+            }
+        }
+        let resp = json_ok(Boom);
+        assert!(!resp.ok);
+        assert!(resp.data.is_none());
+        assert!(resp.error.as_deref().unwrap_or("").contains("boom"));
+        let wire = serde_json::to_value(&resp).expect("serialize response");
+        assert_eq!(wire["ok"], false);
+        assert!(wire.get("data").is_none());
+    }
+
+    #[test]
+    fn attach_response_echoes_request_id_on_ok_and_not_found() {
+        let (dir, manager) = temp_manager("attach-req-id");
+        register_running_session(&manager, &dir, "live");
+        let (server_end, mut client_end) = UnixStream::pair().expect("pair");
+        let m = Arc::clone(&manager);
+        let server_thread = std::thread::spawn(move || {
+            serve_with_timeouts(m, server_end, HANDSHAKE_TIMEOUT, WRITE_TIMEOUT);
+        });
+
+        client_handshake(&mut client_end);
+        let missing = serde_json::json!({
+            "action": "attach",
+            "name": "missing",
+            "after_off": 0,
+            "id": 42,
+        });
+        write_frame(&mut client_end, missing.to_string().as_bytes(), false).expect("send missing");
+        let resp: Response = read_json(&mut client_end).expect("read missing resp");
+        assert_eq!(resp.id, 42);
+        assert!(!resp.ok);
+        assert_eq!(
+            resp.code.as_deref(),
+            Some(protoagent_protocol::ERR_NOT_FOUND)
+        );
+
+        let present = serde_json::json!({
+            "action": "attach",
+            "name": "live",
+            "after_off": 0,
+            "id": 99,
+        });
+        write_frame(&mut client_end, present.to_string().as_bytes(), false).expect("send live");
+        let resp: Response = read_json(&mut client_end).expect("read live resp");
+        assert_eq!(resp.id, 99);
+        assert!(resp.ok);
+
+        drop(client_end);
+        server_thread.join().expect("server thread");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_response_returns_too_large_and_keeps_connection_open() {
+        let (dir, manager) = temp_manager("too-large");
+        let big_cmd = "x".repeat(10_000);
+        for i in 0..500 {
+            let name = format!("s-{i:04}");
+            let info = protoagent_protocol::SessionInfo {
+                name: name.clone(),
+                cmd: big_cmd.clone(),
+                workdir: dir.display().to_string(),
+                status: Status::Stopped,
+                ..Default::default()
+            };
+            let session = Arc::new(crate::registry::Session::new(
+                &name,
+                "claude",
+                "claude",
+                info,
+                None,
+                &dir.join("logs"),
+            ));
+            manager.reg.sessions.lock().unwrap().insert(name, session);
+        }
+
+        let (server_end, mut client_end) = UnixStream::pair().expect("pair");
+        let m = Arc::clone(&manager);
+        let server_thread = std::thread::spawn(move || {
+            serve_with_timeouts(m, server_end, HANDSHAKE_TIMEOUT, WRITE_TIMEOUT);
+        });
+
+        client_handshake(&mut client_end);
+        let list_req = serde_json::json!({"action": "list", "id": 7});
+        write_frame(&mut client_end, list_req.to_string().as_bytes(), false).expect("send list");
+        let resp: Response = read_json(&mut client_end).expect("read too_large resp");
+        assert_eq!(resp.id, 7);
+        assert!(!resp.ok);
+        assert_eq!(
+            resp.code.as_deref(),
+            Some(protoagent_protocol::ERR_TOO_LARGE)
+        );
+
+        let health_req = serde_json::json!({"action": "health", "id": 8});
+        write_frame(&mut client_end, health_req.to_string().as_bytes(), false)
+            .expect("send health");
+        let resp: Response = read_json(&mut client_end).expect("read health resp");
+        assert_eq!(resp.id, 8);
+        assert!(resp.ok);
+
+        drop(client_end);
+        server_thread.join().expect("server thread");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

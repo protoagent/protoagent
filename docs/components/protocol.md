@@ -52,7 +52,7 @@ delete_path {path, recursive?}       // delete file/symlink/directory (refuses `
 find_files {root, limit?}            // recursive project file list (`FindFilesResult`, respects `.gitignore`)
 search_files {root, query, case_sensitive?, regex?, include_glob?, limit?} // substring/regex search across project (with glob filter) or inside a single large file (`SearchFilesResult`)
 replace_in_files {root, query, replacement, case_sensitive?, regex?, include_glob?, paths?} // atomic replace across project (`ReplaceFilesResult`)
-git_file_diff {path}                 // changed lines of file relative to `HEAD` and unified diff (`GitFileDiffResult`)
+git_file_diff {path}                 // changed lines of file relative to `HEAD` (capped at `GIT_DIFF_MAX_LINES = 10_000`, `lines_truncated`) and bounded unified diff (`GitFileDiffResult`)
 git_repo_status {root}               // repository working tree statuses (`M`/`A`/`U`/`D`/`R`) (`GitRepoStatusResult`)
 git_revert_file {path}               // revert tracked file to `HEAD` (`git checkout HEAD -- <file>`)
 halt {on}         // on: kills all sessions and forbids any launch until halt {on: false}; flag is in health.halted
@@ -104,9 +104,11 @@ for `github_pr` — `PrDetail`, for `github_ci_log` — `CiLog {job, tail}`; for
 `error`. Tokens never travel over the protocol in either direction. `code` is a machine-readable error kind
 so clients don't parse text: `ERR_NOT_FOUND = "not_found"` (session missing), `ERR_UNTRUSTED =
 "untrusted"` (`run_start` of a pipeline whose commands a human hasn't confirmed: text lists the commands,
-retry with `trust: true`), and `ERR_CONFLICT = "conflict"` (`write_file`, if `mtime_ms` of the file on
-disk changed since it was opened); on client — `DaemonError` / `is_not_found()` / `is_conflict()`. Unparseable
-request → response with `id: 0`.
+retry with `trust: true`), `ERR_CONFLICT = "conflict"` (`write_file`, if `mtime_ms` of the file on
+disk changed since it was opened), and `ERR_TOO_LARGE = "too_large"` (serialized reply exceeded
+`MAX_FRAME`; connection stays open); on client — `DaemonError` / `is_not_found()` / `is_conflict()` /
+`is_too_large()`. Unparseable request → response with `id: 0`. `list_files`, `find_files`, and
+`git_repo_status` also apply a 2 MiB estimated JSON byte budget so large listings stay below `MAX_FRAME`.
 
 Session move (fleet.md, "Session move") goes through the client: daemons do not talk to each other.
 The package lives in `<home>/moves/<token>/`: `repo.bundle` (worktree branch `--not --remotes=origin`;
@@ -189,7 +191,9 @@ Request::Subscribe{ topics }, Request::Ping, Cursor = (file_gen, byte_off)
 [u32 LE len][u8 flags][payload]
 flags bit0: payload is raw bytes (PTY output/input), otherwise JSON
 ```
-- Frame limit: 4 MB (`MAX_FRAME`); exceeding it is an error, connection drops.
+- Frame limit: 4 MB (`MAX_FRAME`). When a daemon control reply exceeds `MAX_FRAME`, the daemon
+  answers with `ERR_TOO_LARGE` (`"too_large"`) carrying the same `id` and keeps the connection open;
+  otherwise exceeding the frame limit is an error and drops the connection.
 - A frame is written in a single `write`. Raw bytes in frames, no base64.
 
 ## Tests
