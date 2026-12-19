@@ -474,11 +474,13 @@ pub(crate) fn find_files(
                 }
             } else if ft.is_file() {
                 if let Ok(rel) = entry.path().strip_prefix(root_path) {
+                    if files.len() >= cap {
+                        truncated = true;
+                        break;
+                    }
                     let rel_s = rel.to_string_lossy().into_owned();
                     let est = rel_s.len().saturating_add(4);
-                    if files.len() >= cap
-                        || (!files.is_empty() && bytes.saturating_add(est) > FIND_FILES_MAX_BYTES)
-                    {
+                    if !files.is_empty() && bytes.saturating_add(est) > FIND_FILES_MAX_BYTES {
                         truncated = true;
                         break;
                     }
@@ -1534,6 +1536,21 @@ mod tests {
         };
         let encoded = serde_json::to_vec(&res).unwrap();
         assert!(encoded.len() < protoagent_protocol::MAX_FRAME as usize);
+    }
+
+    #[test]
+    fn parse_git_hunks_mixed_and_delete_hunks_across_cap() {
+        use protoagent_protocol::GitLineKind;
+        let (lines, truncated, added, modified, deleted) =
+            parse_git_hunks("@@ -1,5000 +1,12000 @@\n@@ -5001,10 +12000,0 @@\n");
+        assert_eq!(lines.len(), protoagent_protocol::GIT_DIFF_MAX_LINES);
+        assert!(truncated);
+        assert_eq!(modified, 5_000);
+        assert_eq!(added, 7_000);
+        assert_eq!(deleted, 10);
+        assert_eq!(lines[0].kind, GitLineKind::Modified);
+        assert_eq!(lines[4_999].kind, GitLineKind::Modified);
+        assert_eq!(lines[5_000].kind, GitLineKind::Added);
     }
 
     #[test]
