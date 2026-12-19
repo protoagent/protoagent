@@ -500,3 +500,36 @@ fn a_binding_survives_ui_json() {
         app.keys.map.chords(Action::NewTerminal)
     );
 }
+
+#[test]
+fn ctrl_w_and_cmd_w_close_pane_without_closing_session() {
+    use iced::keyboard::key::{Code, Physical};
+    use keyboard::Modifiers as M;
+
+    let ch = |s: &str| Key::Character(s.into());
+    let expected = Some(format!("{:?}", Msg::Pane(PaneMsg::Close(None))));
+
+    let linux_term = App {
+        screen: Screen::Terminal,
+        ..app()
+    };
+    assert_eq!(msg(&linux_term, ch("w"), M::CTRL), expected);
+    // Russian layout (`ц` on physical W) also closes the pane
+    let ru = keys_table::latin_key(&ch("ц"), Physical::Code(Code::KeyW));
+    assert_eq!(
+        linux_term
+            .key_hit(&ch("ц"), &ch("ц"), M::CTRL, ru.as_ref())
+            .map(|h| h.action),
+        Some(Action::ClosePane)
+    );
+
+    let mac_term = App {
+        screen: Screen::Terminal,
+        keys: KeysUi {
+            map: keys_table::Keymap::macos(),
+            ..Default::default()
+        },
+        ..App::default()
+    };
+    assert_eq!(msg(&mac_term, ch("w"), M::LOGO), expected);
+}
