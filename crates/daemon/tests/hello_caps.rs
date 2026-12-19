@@ -18,5 +18,9 @@ fn hello_ack_reports_all_caps() {
     for name in cap::ALL {
         assert_eq!(conn.supports(name), Some(true), "cap {name}");
     }
+    let ui_conn = Connection::connect_to_as(&sock, "ui/test").unwrap();
+    for name in cap::ALL {
+        assert_eq!(ui_conn.supports(name), Some(true), "ui cap {name}");
+    }
     let _ = std::fs::remove_dir_all(&home);
 }

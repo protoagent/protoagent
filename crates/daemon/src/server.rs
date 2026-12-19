@@ -3,13 +3,40 @@ use crate::manager::Manager;
 use crate::registry::Status;
 use protoagent_core::github;
 use protoagent_protocol::{
-    read_frame, read_json, write_frame, write_json, AttachEvent, Hello, HelloAck, Request,
-    Response, WireRequest, PROTO_VERSION,
+    read_frame_into, read_json, write_frame, write_json, AttachEvent, Hello, HelloAck, Request,
+    WireRequest, PROTO_VERSION,
 };
+use serde::Serialize;
+use serde_json::value::RawValue;
+use std::io::BufReader;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+
+const REUSABLE_BUF_CAP: usize = 64 * 1024;
+
+/// Control response serialized directly from pre-encoded JSON `RawValue` data without building
+/// an intermediate `serde_json::Value` DOM on the daemon.
+#[derive(Default, Serialize)]
+struct ServerResponse {
+    #[serde(default)]
+    id: u64,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<Box<RawValue>>,
+}
+
+fn shrink_buf(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > REUSABLE_BUF_CAP {
+        buf.shrink_to(0);
+    }
+}
 
 mod dispatch;
 use dispatch::dispatch;
@@ -193,10 +220,10 @@ fn serve_with_timeouts(
             return;
         }
     };
-    let mut r = stream;
+    let mut r = BufReader::new(stream);
 
     // Bound the pre-handshake read/write so a silent client cannot pin a conn thread forever.
-    let _ = r.set_read_timeout(Some(handshake_timeout));
+    let _ = r.get_ref().set_read_timeout(Some(handshake_timeout));
     let _ = w.set_write_timeout(Some(handshake_timeout));
 
     // handshake
@@ -205,6 +232,12 @@ fn serve_with_timeouts(
         Err(_) => return,
     };
     if hello.proto != PROTO_VERSION {
+        dwarn!(
+            "daemon",
+            "rejecting client {} (proto {} != {PROTO_VERSION})",
+            hello.client,
+            hello.proto
+        );
         let _ = write_json(
             &mut w,
             &HelloAck {
@@ -215,6 +248,7 @@ fn serve_with_timeouts(
         );
         return;
     }
+    ddebug!("daemon", "client connected: {}", hello.client);
     if write_json(
         &mut w,
         &HelloAck {
@@ -235,22 +269,27 @@ fn serve_with_timeouts(
 
     // Clear handshake read timeout (idle control/Watch/Attach readers may stay silent),
     // but keep writes bounded so a stalled client cannot pin threads and ConnSlots forever.
-    let _ = r.set_read_timeout(None);
+    let _ = r.get_ref().set_read_timeout(None);
     let _ = w.set_write_timeout(Some(write_timeout));
+
+    let mut recv_buf = Vec::new();
+    let mut send_buf = Vec::new();
 
     // requests
     loop {
-        let (binary, payload) = match read_frame(&mut r) {
-            Ok(x) => x,
+        let binary = match read_frame_into(&mut r, &mut recv_buf) {
+            Ok(b) => b,
             Err(_) => return, // client disconnected
         };
         if binary {
             return; // binary frames only from attach clients on an attach connection
         }
-        let wire: WireRequest = match serde_json::from_slice(&payload) {
+        let wire = WireRequest::from_slice(&recv_buf);
+        shrink_buf(&mut recv_buf);
+        let wire = match wire {
             Ok(x) => x,
             Err(e) => {
-                if write_response(&mut w, &err(0, &e.to_string())).is_err() {
+                if write_response(&mut w, &err(0, &e.to_string()), &mut send_buf).is_err() {
                     return;
                 }
                 continue;
@@ -266,7 +305,7 @@ fn serve_with_timeouts(
         } = &req
         {
             let mut resp = match manager.reg.get(name) {
-                Ok(_) => Response {
+                Ok(_) => ServerResponse {
                     ok: true,
                     ..Default::default()
                 },
@@ -274,24 +313,24 @@ fn serve_with_timeouts(
             };
             resp.id = req_id;
             let ok = resp.ok;
-            if write_response(&mut w, &resp).is_err() {
+            if write_response(&mut w, &resp, &mut send_buf).is_err() {
                 return;
             }
             if !ok {
                 continue;
             }
-            // attach connection becomes dedicated
-            attach_stream(&manager, &mut r, &mut w, name, *after_off, *feed);
+            // attach connection becomes dedicated; move `BufReader` directly so no buffered bytes drop
+            attach_stream(&manager, r, &mut w, name, *after_off, *feed);
             return;
         }
 
         if let Request::Watch = req {
-            let resp = Response {
+            let resp = ServerResponse {
                 ok: true,
                 id: req_id,
                 ..Default::default()
             };
-            if write_response(&mut w, &resp).is_ok() {
+            if write_response(&mut w, &resp, &mut send_buf).is_ok() {
                 watch_stream(&manager, &mut w);
             }
             return;
@@ -299,7 +338,7 @@ fn serve_with_timeouts(
 
         let mut resp = dispatch(&manager, req);
         resp.id = req_id;
-        if write_response(&mut w, &resp).is_err() {
+        if write_response(&mut w, &resp, &mut send_buf).is_err() {
             return;
         }
     }
@@ -316,7 +355,7 @@ fn with_github<T>(
 }
 
 /// A GitHub action's result; the error is GitHub's (or the node's token problem) as text.
-fn gh_answer<T: serde::Serialize>(r: Result<T, String>) -> Response {
+fn gh_answer<T: serde::Serialize>(r: Result<T, String>) -> ServerResponse {
     match r {
         Ok(v) => json_ok(v),
         Err(e) => err(0, &e),
@@ -324,7 +363,7 @@ fn gh_answer<T: serde::Serialize>(r: Result<T, String>) -> Response {
 }
 
 /// A request's value as the answer's data, or its error with the error's code.
-fn answer<T: serde::Serialize>(r: anyhow::Result<T>) -> Response {
+fn answer<T: serde::Serialize>(r: anyhow::Result<T>) -> ServerResponse {
     match r {
         Ok(v) => json_ok(v),
         Err(e) => error_response(&e),
@@ -334,7 +373,7 @@ fn answer<T: serde::Serialize>(r: anyhow::Result<T>) -> Response {
 fn wrap_assignment(
     manager: &Manager,
     r: anyhow::Result<protoagent_core::store::Assignment>,
-) -> Response {
+) -> ServerResponse {
     // a failed request may have written too (worktree added, session started)
     manager.reg.projects_changed();
     answer(r)
@@ -348,9 +387,9 @@ fn outcome<T>(r: &anyhow::Result<T>) -> String {
     }
 }
 
-fn wrap_ok(r: anyhow::Result<()>) -> Response {
+fn wrap_ok(r: anyhow::Result<()>) -> ServerResponse {
     match r {
-        Ok(()) => Response {
+        Ok(()) => ServerResponse {
             ok: true,
             ..Default::default()
         },
@@ -359,7 +398,7 @@ fn wrap_ok(r: anyhow::Result<()>) -> Response {
 }
 
 /// An error answer with its machine-readable code, if the error has one.
-fn error_response(e: &anyhow::Error) -> Response {
+fn error_response(e: &anyhow::Error) -> ServerResponse {
     let code = if e.is::<crate::registry::SessionNotFound>() {
         Some(protoagent_protocol::ERR_NOT_FOUND.to_string())
     } else if e.is::<crate::pipelines::Untrusted>() {
@@ -369,25 +408,35 @@ fn error_response(e: &anyhow::Error) -> Response {
     } else {
         None
     };
-    Response {
+    ServerResponse {
         code,
         ..err(0, &e.to_string())
     }
 }
 
-fn err(id: u64, msg: &str) -> Response {
-    Response {
+fn err(id: u64, msg: &str) -> ServerResponse {
+    ServerResponse {
         id,
         error: Some(msg.into()),
         ..Default::default()
     }
 }
 
-/// Writes a control [`Response`] frame. If the serialized response exceeds `MAX_FRAME`
-/// (before any bytes touch the stream), replies with a small structured `ERR_TOO_LARGE`
-/// error carrying the same `id` and keeps the connection open (`Ok(())`).
-fn write_response<W: std::io::Write>(w: &mut W, resp: &Response) -> Result<(), ()> {
-    match write_json(w, resp) {
+/// Writes a control [`ServerResponse`] frame directly into `send_buf` (avoiding an intermediate
+/// `serde_json::Value` DOM). If the serialized response exceeds `MAX_FRAME` (before any bytes
+/// touch the stream), replies with a small structured `ERR_TOO_LARGE` error carrying the same
+/// `id` and keeps the connection open (`Ok(())`).
+fn write_response<W: std::io::Write>(
+    w: &mut W,
+    resp: &ServerResponse,
+    send_buf: &mut Vec<u8>,
+) -> Result<(), ()> {
+    send_buf.clear();
+    let res = serde_json::to_writer(&mut *send_buf, resp)
+        .map_err(protoagent_protocol::FrameError::from)
+        .and_then(|()| write_frame(w, send_buf, false));
+    shrink_buf(send_buf);
+    match res {
         Ok(()) => Ok(()),
         Err(protoagent_protocol::FrameError::TooLarge(len)) => {
             dwarn!(
@@ -396,7 +445,7 @@ fn write_response<W: std::io::Write>(w: &mut W, resp: &Response) -> Result<(), (
                 resp.id,
                 protoagent_protocol::MAX_FRAME
             );
-            let fallback = Response {
+            let fallback = ServerResponse {
                 id: resp.id,
                 ok: false,
                 code: Some(protoagent_protocol::ERR_TOO_LARGE.to_string()),
@@ -417,11 +466,11 @@ fn write_response<W: std::io::Write>(w: &mut W, resp: &Response) -> Result<(), (
     }
 }
 
-fn json_ok(data: impl serde::Serialize) -> Response {
-    match serde_json::to_value(data) {
-        Ok(val) => Response {
+fn json_ok(data: impl serde::Serialize) -> ServerResponse {
+    match serde_json::value::to_raw_value(&data) {
+        Ok(raw) => ServerResponse {
             ok: true,
-            data: Some(val),
+            data: Some(raw),
             ..Default::default()
         },
         Err(e) => err(0, &format!("failed to serialize response data: {e}")),
@@ -457,7 +506,7 @@ fn watch_stream(manager: &Arc<Manager>, w: &mut UnixStream) {
 /// and the end (final status, unsubscribe, socket shutdown).
 fn attach_stream(
     manager: &Arc<Manager>,
-    r: &mut UnixStream,
+    r: BufReader<UnixStream>,
     w: &mut UnixStream,
     name: &str,
     after_off: u64,
@@ -527,7 +576,7 @@ fn attach_stream(
         Ok(h) => h,
         Err(e) => {
             dwarn!("daemon", "spawn input thread for {name}: {e}");
-            let _ = r.shutdown(std::net::Shutdown::Both);
+            let _ = w.shutdown(std::net::Shutdown::Both);
             return;
         }
     };
@@ -536,10 +585,10 @@ fn attach_stream(
     }
 
     unsub.unsubscribe_now();
-    // the input thread is blocked in read_frame, and r/w close only after join — without shutdown
-    // that would deadlock: the hub dropped a lagging client, and the client waits for data forever.
-    // EOF → client reconnects with cursor and receives Gap + tail.
-    let _ = r.shutdown(std::net::Shutdown::Both);
+    // the input thread is blocked in read_frame_into, and r/w close only after join — without
+    // shutdown that would deadlock: the hub dropped a lagging client, and the client waits for
+    // data forever. EOF → client reconnects with cursor and receives Gap + tail.
+    let _ = w.shutdown(std::net::Shutdown::Both);
     let _ = input_thread.join();
 }
 
@@ -644,20 +693,20 @@ fn send_ended(w: &mut UnixStream, session: &crate::registry::Session) -> bool {
 fn spawn_input(
     manager: &Arc<Manager>,
     session: &Arc<crate::registry::Session>,
-    r: &UnixStream,
+    mut r: BufReader<UnixStream>,
     name: &str,
     sub_id: u64,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     let session_for_input = Arc::clone(session);
     let reg = manager.reg.clone();
-    let mut r2 = r.try_clone()?;
     std::thread::Builder::new()
         .name(format!("in-{name}"))
         .spawn(move || {
             let mut unsub = HubUnsub::new(Arc::clone(&session_for_input), sub_id);
+            let mut buf = Vec::new();
             loop {
-                match read_frame(&mut r2) {
-                    Ok((binary, payload)) => {
+                match read_frame_into(&mut r, &mut buf) {
+                    Ok(binary) => {
                         let child = session_for_input.child.lock().unwrap().clone();
                         let Some(child) = child else {
                             // session already exiting: let stream_live deliver final output + Status
@@ -665,17 +714,18 @@ fn spawn_input(
                             return;
                         };
                         if binary {
-                            if child.write(&payload).is_err() {
+                            if child.write(&buf).is_err() {
                                 unsub.disarm();
                                 return;
                             }
-                            session_for_input.queue_echo(&payload);
-                            if session_for_input.user_input(&payload) {
+                            session_for_input.queue_echo(&buf);
+                            if session_for_input.user_input(&buf) {
                                 reg.notify();
                             }
-                        } else if let Ok(ev) = serde_json::from_slice::<ResizeMsg>(&payload) {
+                        } else if let Ok(ev) = serde_json::from_slice::<ResizeMsg>(&buf) {
                             let _ = session_for_input.resize(ev.cols, ev.rows);
                         }
+                        shrink_buf(&mut buf);
                     }
                     Err(_) => return,
                 }
@@ -841,6 +891,7 @@ fn machine(manager: &Manager) -> protoagent_protocol::Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use protoagent_protocol::{read_frame, Response};
 
     /// The second of two calls at once answers the last value, not about 0 % (#318).
     #[test]

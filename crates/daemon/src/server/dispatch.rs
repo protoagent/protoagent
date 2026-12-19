@@ -10,7 +10,7 @@ use crate::fs::{
 use std::ops::ControlFlow;
 
 /// One domain's handler: `Break` with the answer to a request it owns, `Continue` with any other.
-type Handler = fn(&Arc<Manager>, Request) -> ControlFlow<Response, Request>;
+type Handler = fn(&Arc<Manager>, Request) -> ControlFlow<ServerResponse, Request>;
 
 const HANDLERS: [Handler; 7] = [
     sessions,
@@ -22,7 +22,7 @@ const HANDLERS: [Handler; 7] = [
     moves,
 ];
 
-pub(super) fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
+pub(super) fn dispatch(manager: &Arc<Manager>, req: Request) -> ServerResponse {
     let mut req = req;
     for handler in HANDLERS {
         match handler(manager, req) {
@@ -34,7 +34,7 @@ pub(super) fn dispatch(manager: &Arc<Manager>, req: Request) -> Response {
 }
 
 /// Session lifecycle, input and screen; daemon health and machine stats.
-fn sessions(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Request> {
+fn sessions(manager: &Arc<Manager>, req: Request) -> ControlFlow<ServerResponse, Request> {
     let resp = match req {
         Request::List => json_ok(manager.list()),
         Request::Health => json_ok(manager.reg.health(manager.daemon_pid)),
@@ -115,7 +115,7 @@ fn sessions(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Reque
 }
 
 /// File-system requests of the file browser and the project picker (`crate::fs`).
-fn fs(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Request> {
+fn fs(manager: &Arc<Manager>, req: Request) -> ControlFlow<ServerResponse, Request> {
     let resp = match req {
         Request::ReadFile { path, offset, len } => answer(read_chunk(&path, offset, len)),
         Request::WriteFile {
@@ -183,7 +183,7 @@ fn fs(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Request> {
 }
 
 /// Assignment create / open / update / delete and their order.
-fn assignments(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Request> {
+fn assignments(manager: &Arc<Manager>, req: Request) -> ControlFlow<ServerResponse, Request> {
     let resp = match req {
         Request::AssignmentNew {
             workdir,
@@ -220,7 +220,7 @@ fn assignments(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Re
 }
 
 /// Project list, snapshot and creation; project roles and budgets.
-fn projects(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Request> {
+fn projects(manager: &Arc<Manager>, req: Request) -> ControlFlow<ServerResponse, Request> {
     let resp = match req {
         Request::Projects => json_ok(protoagent_core::project::summaries(&manager.reg.home)),
         Request::ProjectForget { workdir } => {
@@ -339,7 +339,7 @@ fn projects(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Reque
 }
 
 /// GitHub and Linear polls and PR actions.
-fn integrations(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Request> {
+fn integrations(manager: &Arc<Manager>, req: Request) -> ControlFlow<ServerResponse, Request> {
     let resp = match req {
         Request::Github {
             urls,
@@ -422,7 +422,7 @@ fn integrations(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, R
 }
 
 /// Pipelines and their runs.
-fn pipelines(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Request> {
+fn pipelines(manager: &Arc<Manager>, req: Request) -> ControlFlow<ServerResponse, Request> {
     let resp = match req {
         Request::Pipelines { workdir } => answer(manager.pipelines(&workdir)),
         Request::RunStart {
@@ -446,7 +446,7 @@ fn pipelines(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Requ
 }
 
 /// Moving an assignment between nodes.
-fn moves(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Request> {
+fn moves(manager: &Arc<Manager>, req: Request) -> ControlFlow<ServerResponse, Request> {
     let resp = match req {
         Request::MovePlan { workdir, key } => answer(manager.move_plan(&workdir, &key)),
         Request::MoveExport { workdir, key, to } => {

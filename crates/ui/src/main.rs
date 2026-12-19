@@ -861,6 +861,7 @@ fn is_wgpu_shader_panic(payload: &(dyn std::any::Any + Send)) -> bool {
 
 fn main() -> iced::Result {
     termw::prof::since_start();
+    protoagent_protocol::client::set_default_client("ui");
     // before any thread and before the daemon starts: it inherits this environment
     #[cfg(target_os = "macos")]
     shell_env::import();

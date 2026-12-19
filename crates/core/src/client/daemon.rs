@@ -61,8 +61,7 @@ pub fn connect_fresh() -> Result<(Connection, DaemonBuild)> {
 /// Sends `req` and parses the reply's data. The daemon is the only writer of assignment files:
 /// the assignment requests below return the assignment as written.
 fn call_as<T: serde::de::DeserializeOwned>(conn: &mut Connection, req: &Request) -> Result<T> {
-    let data = conn.call(req)?.data.unwrap_or_default();
-    Ok(serde_json::from_value(data)?)
+    conn.call_as_or_null(req)
 }
 
 /// Load of the daemon's machine; the first call takes ~1 s (CPU is measured over it).
