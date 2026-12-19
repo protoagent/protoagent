@@ -232,23 +232,52 @@ impl App {
         match msg {
             TermMsg::Output(_) => Task::none(),
             TermMsg::TailEnd(session) => {
+                if !self.should_ping_pong_tail_end(&session) {
+                    return Task::none();
+                }
                 let Some(t) = self.ws.terms.get(&session) else {
                     return Task::none();
                 };
                 let shared = std::sync::Arc::clone(&t.shared);
-                let size = move || shared.lock().unwrap().want();
                 let (id, d) = (t.session.id.clone(), Daemon::for_node(&t.session.node));
-                // SIGWINCH ping-pong: forces the TUI to redraw for the current size
+                // SIGWINCH ping-pong: forces the TUI to redraw for the current size without
+                // holding a pooled daemon connection across the sleep.
                 perform(
                     move || {
-                        let _ = d.with_conn(|conn| {
-                            let (c, r) = size();
-                            conn.resize(&id, c, r.saturating_sub(1))?;
-                            std::thread::sleep(std::time::Duration::from_millis(120));
-                            // re-read: a fit during the sleep would otherwise be overwritten by a stale size
-                            let (c, r) = size();
-                            conn.resize(&id, c, r)
-                        });
+                        let (c0, r0) = {
+                            let s = shared.lock().unwrap();
+                            if !s.focused {
+                                return;
+                            }
+                            s.want()
+                        };
+                        if r0 <= 1 {
+                            return;
+                        }
+                        let shrunk = (c0, r0 - 1);
+                        if d.with_conn(|conn| conn.resize(&id, shrunk.0, shrunk.1))
+                            .is_err()
+                        {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(120));
+                        // Re-read: a fit during the sleep updates the restored size. If focus
+                        // moved away during the sleep, still restore when the PTY is still at
+                        // our shrunk size so we never leave it 1 row short — without overwriting
+                        // another client's resize.
+                        let target = {
+                            let s = shared.lock().unwrap();
+                            if s.focused {
+                                Some(s.want())
+                            } else if (s.cols() as u16, s.rows() as u16) == shrunk {
+                                Some((c0, r0))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((c, r)) = target {
+                            let _ = d.with_conn(|conn| conn.resize(&id, c, r));
+                        }
                     },
                     |_| Msg::Noop,
                 )
@@ -508,6 +537,19 @@ impl App {
         } else {
             Task::none()
         }
+    }
+
+    /// Returns `true` when `TailEnd` should trigger the TUI SIGWINCH ping-pong resize.
+    /// Skipped for headless sessions, unfocused windows/panes, and panes that do not currently
+    /// own the PTY geometry.
+    pub(crate) fn should_ping_pong_tail_end(&self, session: &SessionKey) -> bool {
+        if self.shows_feed(session) || !self.window_focused {
+            return false;
+        }
+        self.ws.terms.get(session).is_some_and(|t| {
+            let s = t.shared.lock().unwrap();
+            s.focused && s.reclaim().is_none()
+        })
     }
 
     /// Purely derives composer model catalog and CLI defaults (`--model`, `--effort`) from
@@ -919,5 +961,64 @@ mod tests {
                 String::new(),
             ]
         );
+    }
+
+    #[test]
+    fn tail_end_ping_pong_skips_headless_unfocused_and_non_owning_panes() {
+        use crate::{workspace::TermScreen, App, NodeId, ProjectKey, ProjectState};
+        use protoagent_core::store::Assignment;
+
+        let mut app = App::default();
+        let pk = ProjectKey::local("/proj");
+        let headless_sk = pk.session("h1");
+        let pty_sk = pk.session("p1");
+        app.states.insert(
+            pk.clone(),
+            ProjectState {
+                node: NodeId::local(),
+                path: "/proj".into(),
+                assignments: vec![
+                    Assignment {
+                        id: "h1".into(),
+                        agent: "claude".into(),
+                        headless: true,
+                        ..Default::default()
+                    },
+                    Assignment {
+                        id: "p1".into(),
+                        agent: "claude".into(),
+                        headless: false,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        app.ws.terms.insert(
+            headless_sk.clone(),
+            TermScreen::new(pk.clone(), headless_sk.clone()),
+        );
+        app.ws
+            .terms
+            .insert(pty_sk.clone(), TermScreen::new(pk.clone(), pty_sk.clone()));
+
+        assert!(!app.should_ping_pong_tail_end(&headless_sk));
+        assert!(app.should_ping_pong_tail_end(&pty_sk));
+
+        app.window_focused = false;
+        assert!(!app.should_ping_pong_tail_end(&pty_sk));
+        app.window_focused = true;
+
+        app.ws.terms[&pty_sk].shared.lock().unwrap().focused = false;
+        assert!(!app.should_ping_pong_tail_end(&pty_sk));
+        app.ws.terms[&pty_sk].shared.lock().unwrap().focused = true;
+
+        // Another client's size is on the PTY: this pane does not own it yet.
+        app.ws.terms[&pty_sk]
+            .shared
+            .lock()
+            .unwrap()
+            .set_pty(120, 40);
+        assert!(!app.should_ping_pong_tail_end(&pty_sk));
     }
 }

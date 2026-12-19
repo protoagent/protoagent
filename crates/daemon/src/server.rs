@@ -3,8 +3,8 @@ use crate::manager::Manager;
 use crate::registry::Status;
 use protoagent_core::github;
 use protoagent_protocol::{
-    read_frame_into, read_json, write_frame, write_json, AttachEvent, Hello, HelloAck, Request,
-    WireRequest, PROTO_VERSION,
+    read_frame_into, read_json, write_frame, write_json, AttachEvent, AttachMode, Hello, HelloAck,
+    Request, WireRequest, PROTO_VERSION,
 };
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -302,6 +302,7 @@ fn serve_with_timeouts(
             name,
             after_off,
             feed,
+            mode,
         } = &req
         {
             let mut resp = match manager.reg.get(name) {
@@ -320,7 +321,7 @@ fn serve_with_timeouts(
                 continue;
             }
             // attach connection becomes dedicated; move `BufReader` directly so no buffered bytes drop
-            attach_stream(&manager, r, &mut w, name, *after_off, *feed);
+            attach_stream(&manager, r, &mut w, name, *after_off, *feed, *mode);
             return;
         }
 
@@ -511,6 +512,7 @@ fn attach_stream(
     name: &str,
     after_off: u64,
     feed: bool,
+    mode: AttachMode,
 ) {
     let session = match manager.reg.get(name) {
         Ok(s) => s,
@@ -531,9 +533,9 @@ fn attach_stream(
     // a stopped session shows the daemon's screen, not the raw log: the log was drawn for sizes
     // the pane no longer has, and replayed at another width its redraws overlap
     let stopped = session.status() == Status::Stopped;
-    let (tail, replay, total, (sub_id, rx)) = if session.headless && feed && after_off == 0 {
+    let (tail, size, replay, total, (sub_id, rx)) = if session.headless && feed && after_off == 0 {
         let (snap, total, sub) = session.attach_feed_snapshot();
-        (snap, Replay::Snapshot, total, sub)
+        (snap, None, Replay::Snapshot, total, sub)
     } else {
         let mut log = session.log.lock().unwrap();
         let total = log.total_len();
@@ -541,15 +543,24 @@ fn attach_stream(
         if session.headless && feed && matches!(replay, Replay::Snapshot | Replay::Gap) {
             drop(log);
             let (snap, total, sub) = session.attach_feed_snapshot();
-            (snap, replay, total, sub)
+            (snap, None, replay, total, sub)
         } else {
-            let tail = match replay {
-                Replay::Missed(n) => log.tail(n as usize),
+            // Subscribe before reading `size()` / `screen_locked()` so any concurrent
+            // `Session::resize` either precedes the snapshot or arrives as `HubEvent::Size`.
+            let sub = session.hub.subscribe();
+            let (tail, size) = match replay {
+                Replay::Missed(n) => (
+                    log.tail(n as usize),
+                    (!session.headless).then(|| session.size()),
+                ),
                 // headless output is raw NDJSON, never a VT100 screen snapshot
                 Replay::Snapshot | Replay::Gap if session.headless => {
-                    log.tail(crate::registry::HEADLESS_TAIL)
+                    (log.tail(crate::registry::HEADLESS_TAIL), None)
                 }
-                _ if stopped => session.screen_locked(&mut log).snapshot(),
+                _ if stopped => {
+                    let scr = session.screen_locked(&mut log);
+                    (scr.snapshot(), Some(scr.size()))
+                }
                 // a screen still pending would be built at 80×24, not the width the log was drawn
                 // for; the client parses the raw tail at its own size instead.
                 // shortcut: a peek that built the screen first brings the 80×24 snapshot back;
@@ -559,20 +570,23 @@ fn attach_stream(
                         .screen_pending
                         .load(std::sync::atomic::Ordering::Acquire) =>
                 {
-                    log.tail(crate::registry::SCREEN_TAIL)
+                    (log.tail(crate::registry::SCREEN_TAIL), Some(session.size()))
                 }
-                Replay::Snapshot | Replay::Gap => session.screen_locked(&mut log).snapshot(),
+                Replay::Snapshot | Replay::Gap => {
+                    let scr = session.screen_locked(&mut log);
+                    (scr.snapshot(), Some(scr.size()))
+                }
             };
-            (tail, replay, total, session.hub.subscribe())
+            (tail, size, replay, total, sub)
         }
     };
     let mut unsub = HubUnsub::new(Arc::clone(&session), sub_id);
-    if !send_tail(w, &tail, replay, after_off, total) || send_ended(w, &session) {
+    if !send_tail(w, &tail, size, replay, after_off, total) || send_ended(w, &session) {
         // the client is gone, or a finished session has no live events: no thread to hold
         return;
     }
 
-    let input_thread = match spawn_input(manager, &session, r, name, sub_id) {
+    let input_thread = match spawn_input(manager, &session, r, name, sub_id, mode) {
         Ok(h) => h,
         Err(e) => {
             dwarn!("daemon", "spawn input thread for {name}: {e}");
@@ -655,15 +669,27 @@ fn replay_from(after_off: u64, total: u64) -> Replay {
     }
 }
 
-/// Sends `Gap` (if stale), the tail in frames of at most 32 KB and `tail_end`. A snapshot
-/// counts into the client's cursor like output; `tail_end` resets the cursor right after.
-/// False when the client is gone.
-fn send_tail(w: &mut UnixStream, tail: &[u8], replay: Replay, after_off: u64, total: u64) -> bool {
+/// Sends `Gap` (if stale), the tail in frames of at most 32 KB, the snapshot's `Size` (for PTY
+/// sessions), and `tail_end`. A snapshot counts into the client's cursor like output; `tail_end`
+/// resets the cursor right after. False when the client is gone.
+fn send_tail(
+    w: &mut UnixStream,
+    tail: &[u8],
+    size: Option<(u16, u16)>,
+    replay: Replay,
+    after_off: u64,
+    total: u64,
+) -> bool {
     if replay == Replay::Gap && write_json(w, &AttachEvent::Gap { dropped: after_off }).is_err() {
         return false;
     }
     for chunk in tail.chunks(32 * 1024) {
         if write_frame(w, chunk, true).is_err() {
+            return false;
+        }
+    }
+    if let Some((cols, rows)) = size {
+        if write_json(w, &AttachEvent::Size { cols, rows }).is_err() {
             return false;
         }
     }
@@ -696,6 +722,7 @@ fn spawn_input(
     mut r: BufReader<UnixStream>,
     name: &str,
     sub_id: u64,
+    mode: AttachMode,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     let session_for_input = Arc::clone(session);
     let reg = manager.reg.clone();
@@ -707,13 +734,17 @@ fn spawn_input(
             loop {
                 match read_frame_into(&mut r, &mut buf) {
                     Ok(binary) => {
-                        let child = session_for_input.child.lock().unwrap().clone();
-                        let Some(child) = child else {
-                            // session already exiting: let stream_live deliver final output + Status
-                            unsub.disarm();
-                            return;
-                        };
+                        if mode == AttachMode::ReadOnly {
+                            shrink_buf(&mut buf);
+                            continue;
+                        }
                         if binary {
+                            let child = session_for_input.child.lock().unwrap().clone();
+                            let Some(child) = child else {
+                                // session already exiting: let stream_live deliver final output + Status
+                                unsub.disarm();
+                                return;
+                            };
                             if child.write(&buf).is_err() {
                                 unsub.disarm();
                                 return;
@@ -722,8 +753,10 @@ fn spawn_input(
                             if session_for_input.user_input(&buf) {
                                 reg.notify();
                             }
-                        } else if let Ok(ev) = serde_json::from_slice::<ResizeMsg>(&buf) {
-                            let _ = session_for_input.resize(ev.cols, ev.rows);
+                        } else if mode == AttachMode::Interactive {
+                            if let Ok(ev) = serde_json::from_slice::<ResizeMsg>(&buf) {
+                                let _ = session_for_input.resize(ev.cols, ev.rows);
+                            }
                         }
                         shrink_buf(&mut buf);
                     }

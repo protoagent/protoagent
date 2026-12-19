@@ -341,9 +341,9 @@ impl Worker {
 
     fn stream(&mut self, mut stream: AttachStream, t_attach: std::time::Instant) -> Phase {
         let (key, shared, tx) = (&self.key, &self.shared, &self.tx);
-        // Fresh connection — send the current size to the PTY.
-        let (c, r) = shared.lock().unwrap().want();
-        let _ = stream.send_resize(c, r);
+        // Adopt the daemon's initial `AttachEvent::Size` instead of pushing this pane's size
+        // unconditionally on every fresh attach or reconnect; focus/input/layout resizes still
+        // flow via `pending_pty` and `reclaim()`.
         let mut fed = 0usize;
         // past TailEnd (and no Gap since): a replayed OSC 52 is an old copy and must not overwrite the clipboard
         let mut live = false;

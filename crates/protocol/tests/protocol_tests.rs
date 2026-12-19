@@ -56,14 +56,20 @@ fn wire_request_flatten_parse() {
 
 #[test]
 fn attach_cursor_params_serialize() {
+    use protoagent_protocol::AttachMode;
     let v = serde_json::to_value(Request::Attach {
         name: "s".into(),
         after_off: 12345,
         feed: true,
+        mode: AttachMode::Interactive,
     })
     .unwrap();
     assert_eq!(v["after_off"], 12345);
     assert_eq!(v["feed"], true);
+    assert!(
+        v.get("mode").is_none(),
+        "interactive mode is omitted on the wire for older daemons"
+    );
     assert!(
         v.get("after_gen").is_none(),
         "the unused field is gone from the wire"
@@ -77,6 +83,41 @@ fn attach_cursor_params_serialize() {
         Request::Attach {
             after_off: 7,
             feed: false,
+            mode: AttachMode::Interactive,
+            ..
+        }
+    ));
+
+    let ro = serde_json::to_value(Request::Attach {
+        name: "s".into(),
+        after_off: 0,
+        feed: false,
+        mode: AttachMode::ReadOnly,
+    })
+    .unwrap();
+    assert_eq!(ro["mode"], "read_only");
+    let ro_back: Request = serde_json::from_value(ro).unwrap();
+    assert!(matches!(
+        ro_back,
+        Request::Attach {
+            mode: AttachMode::ReadOnly,
+            ..
+        }
+    ));
+
+    let follow = serde_json::to_value(Request::Attach {
+        name: "s".into(),
+        after_off: 0,
+        feed: false,
+        mode: AttachMode::Follow,
+    })
+    .unwrap();
+    assert_eq!(follow["mode"], "follow");
+    let follow_back: Request = serde_json::from_value(follow).unwrap();
+    assert!(matches!(
+        follow_back,
+        Request::Attach {
+            mode: AttachMode::Follow,
             ..
         }
     ));

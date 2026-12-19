@@ -376,21 +376,39 @@ impl Session {
         ScreenGuard(guard)
     }
 
-    /// Resizes the PTY and the daemon's copy of the screen together.
-    /// Every attached client hears the new size, so its grid follows the PTY.
+    /// Last applied PTY dimensions `(cols, rows)`.
+    pub fn size(&self) -> (u16, u16) {
+        let packed = self.last_size.load(Ordering::Relaxed);
+        (
+            ((packed >> 16) as u16).max(1),
+            ((packed & 0xffff) as u16).max(1),
+        )
+    }
+
+    /// Resizes the PTY and the daemon's copy of the screen atomically under
+    /// `child` (`CHILD`) -> `screen` (`SCREEN`).
+    ///
+    /// Serializing `TIOCSWINSZ`, `Screen::resize`, `last_size`, and `HubEvent::Size` prevents
+    /// concurrent resizes from leaving the PTY, screen snapshot, and clients out of sync.
     pub fn resize(&self, cols: u16, rows: u16) -> anyhow::Result<()> {
         let cols = cols.max(1);
         let rows = rows.max(1);
+        let child_guard = self.child.lock().unwrap();
+        let has_child = if let Some(child) = child_guard.as_ref() {
+            child.resize(cols, rows)?;
+            true
+        } else {
+            false
+        };
+        let mut screen = self.screen.lock().unwrap();
+        if let Some(scr) = screen.as_mut() {
+            scr.resize(cols, rows);
+        }
         self.last_size
             .store(((cols as u32) << 16) | (rows as u32), Ordering::Relaxed);
-        if let Some(screen) = self.screen.lock().unwrap().as_mut() {
-            screen.resize(cols, rows);
+        if has_child {
+            self.hub.broadcast(&HubEvent::Size(cols, rows));
         }
-        let Some(child) = self.child.lock().unwrap().clone() else {
-            return Ok(());
-        };
-        child.resize(cols, rows)?;
-        self.hub.broadcast(&HubEvent::Size(cols, rows));
         Ok(())
     }
 

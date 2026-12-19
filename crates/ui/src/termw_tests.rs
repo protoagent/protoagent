@@ -270,6 +270,19 @@ fn fit_reports_only_a_size_change() {
     assert!(!s.fit(10.0, 10.0), "a crumb layout is ignored");
 }
 
+#[test]
+fn unfocused_fit_updates_want_without_queueing_pending_pty() {
+    let mut s = TermShared::new(10, 4);
+    s.focused = false;
+    let (w, h) = (40.0 * cell_w(), 20.0 * cell_h());
+    assert!(s.fit(w, h));
+    assert_eq!(s.want(), (s.cols() as u16, s.rows() as u16));
+    assert_eq!(
+        s.pending_pty, None,
+        "unfocused panes must not hijack the PTY on layout resize"
+    );
+}
+
 /// The grid follows the PTY whoever resized it, and the pane keeps the size it wants: a
 /// later layout at the same size does not fight the other client, typing does.
 #[test]

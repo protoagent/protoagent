@@ -468,7 +468,11 @@ impl TermShared {
             self.want = want;
             // the daemon echoes the size back (`set_pty`); resizing now saves a frame at the old one
             self.resize(cols, rows);
-            self.pending_pty = Some(want);
+            // Only a focused pane pushes its size to the PTY; unfocused layout changes wait
+            // for focus or user input so background panes do not hijack a shared session.
+            if self.focused {
+                self.pending_pty = Some(want);
+            }
         }
         changed
     }
