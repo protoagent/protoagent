@@ -894,7 +894,9 @@ mod tests {
         assert_eq!(v["type"], "user");
         assert_eq!(v["message"]["content"], "fix the test");
 
+        child.close_input();
         child.kill();
+        let _ = nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(child.pid), None);
         let _ = std::fs::remove_dir_all(&home);
     }
 }

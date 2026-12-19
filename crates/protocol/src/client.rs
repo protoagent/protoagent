@@ -908,6 +908,23 @@ impl Connection {
 /// absorb big tail snapshots and live output bursts without stalling the socket reader thread.
 const ATTACH_CHANNEL_CAP: usize = 4096;
 
+/// Error returned by [`AttachStream`] once the reader thread observes EOF or disconnects.
+#[derive(Debug)]
+struct StreamClosed;
+
+impl std::fmt::Display for StreamClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("connection closed")
+    }
+}
+
+impl std::error::Error for StreamClosed {}
+
+/// True when `err` came from an [`AttachStream`] closing cleanly (reader disconnected / EOF).
+pub fn is_connection_closed(err: &anyhow::Error) -> bool {
+    err.chain().any(|c| c.is::<StreamClosed>())
+}
+
 /// Parses an attach connection event (JSON frame tagged with `type`); `None` if not an event.
 fn parse_event(payload: &[u8]) -> Option<AttachEvent> {
     serde_json::from_slice(payload).ok()
@@ -973,7 +990,7 @@ impl AttachStream {
                 Ok(AttachFrame::Event(ev)) => return Ok(Some(self.track(ev))),
                 Err(crossbeam_channel::TryRecvError::Empty) => return Ok(None),
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                    bail!("connection closed")
+                    return Err(StreamClosed.into());
                 }
             }
         }

@@ -873,7 +873,9 @@ mod tests {
         m.session_write("agy-hl", payload).unwrap();
         assert_eq!(s.echo.lock().unwrap().as_slice(), payload);
 
+        child.close_input();
         child.kill();
+        let _ = nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(child.pid), None);
         let _ = std::fs::remove_dir_all(&home);
     }
 }

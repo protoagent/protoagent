@@ -1005,7 +1005,7 @@ fn log(mut conn: Connection, wd: &str, name: &str) -> Result<()> {
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(8)),
             Err(e) => {
                 // Stop cleanly on channel disconnect (daemon closed the stream) or broken stdout pipe.
-                let clean = e.to_string() == "connection closed"
+                let clean = protoagent_protocol::client::is_connection_closed(&e)
                     || e.downcast_ref::<std::io::Error>()
                         .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe);
                 if clean {

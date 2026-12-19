@@ -414,12 +414,14 @@ fn log_streams_live_output_after_tail_end_until_status() {
         }
     });
 
+    let mut collected = String::new();
     let mut saw_before = false;
     let deadline = Instant::now() + Duration::from_secs(10);
     while !saw_before {
         let rem = deadline.saturating_duration_since(Instant::now());
         assert!(!rem.is_zero(), "protoagent log did not print before-tail");
         let line = rx.recv_timeout(rem).expect("before-tail line");
+        collected.push_str(&line);
         if line.contains("before-tail") {
             saw_before = true;
         }
@@ -433,7 +435,6 @@ fn log_streams_live_output_after_tail_end_until_status() {
 
     std::fs::write(&gate, b"go").unwrap();
 
-    let mut collected = String::from("before-tail\n");
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         if let Ok(line) = rx.recv_timeout(Duration::from_millis(100)) {
