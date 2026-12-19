@@ -161,8 +161,25 @@ pub trait TranscriptAdapter: Sync {
 
 /// NDJSON dialect parser and formatter for headless (`stream-json`) sessions.
 pub trait HeadlessProtocol: Sync {
-    fn parse_event(&self, line: &str, capture_init: bool) -> Option<HeadlessEvent>;
-    fn apply_feed_line(&self, feed: &mut Feed, line: &str);
+    fn parse_event(&self, line: &str, capture_init: bool) -> Option<HeadlessEvent> {
+        let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+        self.parse_event_value(&v, capture_init)
+    }
+
+    /// Parses a pre-parsed NDJSON event value (avoids double JSON parsing when also feeding a
+    /// [`Feed`]).
+    fn parse_event_value(&self, v: &serde_json::Value, capture_init: bool)
+        -> Option<HeadlessEvent>;
+
+    fn apply_feed_line(&self, feed: &mut Feed, line: &str) {
+        let Ok(ev) = serde_json::from_str::<serde_json::Value>(line) else {
+            return;
+        };
+        self.apply_feed_value(feed, &ev, line);
+    }
+
+    /// Folds a pre-parsed NDJSON event value into `feed`.
+    fn apply_feed_value(&self, feed: &mut Feed, ev: &serde_json::Value, line: &str);
     fn parse_step_result(&self, line: &str) -> Option<StepResult>;
     fn user_message_with_images(&self, text: &str, images: &[(String, String)]) -> String;
 

@@ -85,6 +85,8 @@ impl Manager {
                     let mut codex_jobs = Vec::new();
                     let mut loop_jobs = Vec::new();
                     let mut art_jobs = Vec::new();
+                    let mut flush_jobs = Vec::new();
+                    let mut feed_reclaim_jobs = Vec::new();
                     let mut any_running = false;
                     let mut badge_changed = false;
                     {
@@ -149,6 +151,10 @@ impl Manager {
                                     info.agent_session_id.clone(),
                                 ));
                             }
+                            flush_jobs.push(Arc::clone(s));
+                            if s.headless && tick % 10 == 0 {
+                                feed_reclaim_jobs.push(Arc::clone(s));
+                            }
                             // a worktree may hold a build dir: walk it once a minute
                             if tick % 60 == 0 && !info.cwd.is_empty() {
                                 wt_jobs.push((Arc::clone(s), PathBuf::from(&info.cwd)));
@@ -203,6 +209,26 @@ impl Manager {
                         let mut exits = reg.exits.0.lock().unwrap();
                         if exits.len() > 4096 {
                             exits.clear();
+                        }
+                    }
+                    // Flush buffered log writes outside `sessions` and `info` locks.
+                    for s in flush_jobs {
+                        s.log.lock().unwrap().flush();
+                    }
+                    // Reclaim headless `Feed` after 60 s with zero subscribers.
+                    for s in feed_reclaim_jobs {
+                        let mut feed = s.feed.lock().unwrap();
+                        if s.hub.subscribers() > 0 {
+                            s.feed_idle_since.store(0, Ordering::Relaxed);
+                        } else if feed.as_ref().is_some_and(|st| !st.has_partial_line()) {
+                            let now = protoagent_core::time::unix_now();
+                            let since = s.feed_idle_since.load(Ordering::Relaxed);
+                            if since == 0 {
+                                s.feed_idle_since.store(now, Ordering::Relaxed);
+                            } else if now.saturating_sub(since) >= 60 {
+                                *feed = None;
+                                s.feed_idle_since.store(0, Ordering::Relaxed);
+                            }
                         }
                     }
                     for (s, cwd, agent_session_id) in storage_jobs {

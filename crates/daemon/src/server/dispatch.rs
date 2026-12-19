@@ -93,11 +93,11 @@ fn sessions(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Reque
         Request::Resize { name, cols, rows } => wrap_ok(manager.session_resize(&name, cols, rows)),
         Request::Artifacts { name } => answer(manager.artifacts(&name)),
         Request::Screen { name, lines } => answer(manager.reg.get(&name).map(|s| {
-            let log = s.log.lock().unwrap();
+            let mut log = s.log.lock().unwrap();
             if s.headless {
                 plain_tail(&log.tail(crate::registry::SCREEN_TAIL), lines as usize)
             } else {
-                s.screen_locked(&log).styled_tail(lines as usize)
+                s.screen_locked(&mut log).styled_tail(lines as usize)
             }
         })),
         Request::Signal { name, sig } => wrap_ok(manager.signal(&name, sig)),

@@ -131,8 +131,9 @@ impl Screen {
         (first..=last)
             .map(|line| {
                 let row = &grid[Line(line)];
+                let end = trailing(line);
                 let mut segs: Vec<Segment> = Vec::new();
-                for c in 0..trailing(line) {
+                for c in 0..end {
                     let cell = &row[Column(c)];
                     if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                         continue;
@@ -176,7 +177,12 @@ impl Screen {
     /// UI's resize ping-pong after attach makes TUIs repaint and set it again.
     pub fn snapshot(&self) -> Vec<u8> {
         let mode = *self.term.mode();
-        let mut out = String::from("\x1b[0m");
+        let grid = self.term.grid();
+        let (rows, cols) = (grid.screen_lines(), grid.columns());
+        let first = -(grid.history_size() as i32);
+        let est = (rows + grid.history_size()).saturating_mul(cols + 16) + 256;
+        let mut out = String::with_capacity(est.min(4 << 20));
+        out.push_str("\x1b[0m");
         // modes first: the alternate screen decides where the cells below are drawn
         if mode.contains(TermMode::ALT_SCREEN) {
             out.push_str("\x1b[?1049h\x1b[H\x1b[2J");
@@ -215,9 +221,6 @@ impl Screen {
 
         // history then screen, one line after another: the client scrolls the history into
         // its own scrollback and keeps the last screen-full in view
-        let grid = self.term.grid();
-        let (rows, cols) = (grid.screen_lines(), grid.columns());
-        let first = -(grid.history_size() as i32);
         // trailing blank default cells are not drawn
         let width = |line: i32| {
             (0..cols)

@@ -313,8 +313,11 @@ impl TranscriptAdapter for AgyTranscript {
 struct AgyHeadless;
 
 impl HeadlessProtocol for AgyHeadless {
-    fn parse_event(&self, line: &str, capture_init: bool) -> Option<HeadlessEvent> {
-        let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    fn parse_event_value(
+        &self,
+        v: &serde_json::Value,
+        capture_init: bool,
+    ) -> Option<HeadlessEvent> {
         let ev = v["event"].as_str()?;
         match ev {
             "init" if capture_init => v["conversation_id"]
@@ -340,14 +343,11 @@ impl HeadlessProtocol for AgyHeadless {
         }
     }
 
-    fn apply_feed_line(&self, feed: &mut Feed, line: &str) {
-        let Ok(ev) = serde_json::from_str::<serde_json::Value>(line) else {
-            return;
-        };
+    fn apply_feed_value(&self, feed: &mut Feed, ev: &serde_json::Value, line: &str) {
         if !ev["event"].is_string() {
             return;
         }
-        feed::agy::apply(feed, &ev, line);
+        feed::agy::apply(feed, ev, line);
     }
 
     fn parse_step_result(&self, line: &str) -> Option<StepResult> {
