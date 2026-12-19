@@ -549,6 +549,18 @@ fn settings_screens() {
         &live(Screen::Settings(SettingsPage::General)),
     );
     check(
+        "settings-appearance",
+        &live(Screen::Settings(SettingsPage::Appearance)),
+    );
+    check(
+        "settings-terminal",
+        &live(Screen::Settings(SettingsPage::Terminal)),
+    );
+    check(
+        "settings-editor",
+        &live(Screen::Settings(SettingsPage::Editor)),
+    );
+    check(
         "settings-shortcuts",
         &live(Screen::Settings(SettingsPage::Shortcuts)),
     );

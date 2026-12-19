@@ -70,6 +70,9 @@ pub enum Screen {
 pub enum SettingsPage {
     #[default]
     General,
+    Appearance,
+    Terminal,
+    Editor,
     Shortcuts,
     About,
 }
