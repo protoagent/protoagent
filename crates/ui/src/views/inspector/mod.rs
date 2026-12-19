@@ -52,7 +52,7 @@ fn node_badge<'a>(app: &'a App, node: &crate::NodeId) -> Option<El<'a>> {
     }
     let glyph = crate::views::fleet::node_glyph(app, node, ICON_BTN_S, FG_2)
         .unwrap_or_else(|| t("⌂", ICON_BTN_S, FG_2).into());
-    let btn: El = iced::widget::button(container(glyph).center(18))
+    let btn: El = iced::widget::button(container(glyph).center(ICON_M))
         .padding(0)
         .style(|_, s| {
             let hot = matches!(
@@ -115,27 +115,12 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         })
         .and_then(|x| adapt::pr_view(x.st));
     let v = adapt::session_view(a, info, state, Some(p), own_pr.as_ref());
-    let open_term = Msg::Session(SessionMsg::OpenTerminal {
-        project: p.key(),
-        session: p.key().session(&a.id),
-    });
-    let head_right = head_right_widget(app, node, &a.agent);
-    let head = container(session_row(
-        &v,
-        Var::Header,
-        RowCtx {
-            on: false,
-            num: None,
-            show_num: false,
-            end: None,
-            right: Some(head_right),
-            project: &p.info.name,
-            press: Msg::Noop,
-            action: Msg::Noop,
-            terminal: open_term.clone(),
-        },
-    ))
-    .padding([SP2, SP4]);
+    let open_term = || {
+        Msg::Session(SessionMsg::OpenTerminal {
+            project: p.key(),
+            session: p.key().session(&a.id),
+        })
+    };
 
     let arts: Vec<&UiArtifact> = p.artifacts_of(&a.id).collect();
     // PR artifacts are counted through `prs`; the rest are plain rows
@@ -171,7 +156,7 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
         hline()
     ];
     let pane: El = match app.insp.tab {
-        InspectorTab::Artifacts => artifacts(app, p, a, state, &v.why, &prs, &others, open_term),
+        InspectorTab::Artifacts => artifacts(app, p, a, state, &v.why, &prs, &others, open_term()),
         InspectorTab::Resources => {
             // a remote session: the round trip to its node
             let node = &p.key().node;
@@ -186,9 +171,25 @@ fn session<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment) -> El<'a> {
     };
     // the summary takes the header's place: the row in the table and the rail already name the
     // session and its state
-    let top = match p.summaries.get(&a.id).filter(|_| app.prefs.summaries) {
+    let top: El = match p.summaries.get(&a.id).filter(|_| app.prefs.summaries) {
         Some(s) => summary(&s.text, node_badge(app, node)),
-        None => head.into(),
+        None => container(session_row(
+            &v,
+            Var::Header,
+            RowCtx {
+                on: false,
+                num: None,
+                show_num: false,
+                end: None,
+                right: Some(head_right_widget(app, node, &a.agent)),
+                project: &p.info.name,
+                press: Msg::Noop,
+                action: Msg::Noop,
+                terminal: open_term(),
+            },
+        ))
+        .padding([SP2, SP4])
+        .into(),
     };
     column![top, hline(), tabs, scroll(container(pane).padding(SP3))].into()
 }

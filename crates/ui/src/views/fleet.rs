@@ -393,6 +393,17 @@ pub(crate) fn node_glyph<'a>(
     Some(container(mark).center(size).into())
 }
 
+/// Non-live state label for a remote node's tooltip; `None` for local or live nodes.
+fn node_tooltip_state(fleet: &crate::fleet::Fleet, node: &NodeId) -> Option<&'static str> {
+    if node.is_local() {
+        return None;
+    }
+    match fleet.get(node) {
+        None => Some("removed"),
+        Some(v) => (!v.live()).then(|| v.state.word()),
+    }
+}
+
 /// Hover tooltip for a node icon: `"Runs on <host>"` plus non-live state when applicable.
 pub(super) fn node_tooltip<'a>(
     app: &'a App,
@@ -400,12 +411,7 @@ pub(super) fn node_tooltip<'a>(
     content: El<'a>,
     pos: iced::widget::tooltip::Position,
 ) -> El<'a> {
-    let state = (!node.is_local())
-        .then(|| match app.fl.fleet.get(node) {
-            None => Some("removed"),
-            Some(v) => (!v.live()).then(|| v.state.word()),
-        })
-        .flatten();
+    let state = node_tooltip_state(&app.fl.fleet, node);
     let mut tip = row![
         t("Runs on", T_META, FG_2),
         t(app.node_host(node), T_META, FG).font(MONO)
@@ -484,4 +490,51 @@ pub fn toast(app: &App) -> Option<El<'_>> {
         text.clone(),
         Msg::Fleet(FleetMsg::ToastClose),
     ))
+}
+
+#[cfg(test)]
+mod tooltip_tests {
+    use super::*;
+    use protoagent_core::client::nodes::{Node, NodeState};
+
+    fn remote(id: &str, state: NodeState) -> crate::fleet::Remote {
+        crate::fleet::Remote {
+            node: Node {
+                id: id.into(),
+                host: "10.0.0.2".into(),
+                socket: "/s".into(),
+                label: "GPU".into(),
+                icon: String::new(),
+            },
+            state,
+            latency_ms: 0,
+            machine: None,
+            seen: 0,
+            busy: false,
+        }
+    }
+
+    #[test]
+    fn tooltip_state_covers_local_removed_live_and_offline() {
+        let mut fleet = crate::fleet::Fleet::default();
+        fleet.nodes.push(remote("live", NodeState::Connected));
+        fleet.nodes.push(remote(
+            "down",
+            NodeState::Offline {
+                last_seen: 0,
+                error: "timeout".into(),
+            },
+        ));
+
+        assert_eq!(node_tooltip_state(&fleet, &NodeId::local()), None);
+        assert_eq!(
+            node_tooltip_state(&fleet, &NodeId::new("missing")),
+            Some("removed")
+        );
+        assert_eq!(node_tooltip_state(&fleet, &NodeId::new("live")), None);
+        assert_eq!(
+            node_tooltip_state(&fleet, &NodeId::new("down")),
+            Some("offline")
+        );
+    }
 }
