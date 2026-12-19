@@ -729,3 +729,122 @@ fn auxiliary_window_stays_visible_and_ticks_files_when_main_is_home() {
     let _ = app.handle_daemon(DaemonMsg::Tick);
     assert_eq!(app.files.git_status_tick, 1);
 }
+
+#[test]
+fn close_others_and_close_group_prune_pr_viewer_open() {
+    let mut app = App::default();
+    let pk = ProjectKey::local("/p");
+    let make_pr = |n: u64| {
+        let key = crate::PrKey {
+            node: NodeId::local(),
+            owner: "o".into(),
+            repo: "r".into(),
+            number: n,
+        };
+        let url = format!("https://github.com/o/r/pull/{n}");
+        (key.clone(), SessionKey::pr(&key), url)
+    };
+    let (k1, s1, u1) = make_pr(1);
+    let (k2, s2, u2) = make_pr(2);
+    let (k3, s3, u3) = make_pr(3);
+    for (k, s, u) in [(&k1, &s1, &u1), (&k2, &s2, &u2), (&k3, &s3, &u3)] {
+        app.pr_viewer.open.insert(
+            k.clone(),
+            app::PrTabState::new(k.clone(), u.clone(), None, String::new()),
+        );
+        app.ws.open(&pk, s, None);
+    }
+    let at = app.ws.locate(&s1).unwrap().0;
+    let _ = app.handle_panes(PaneMsg::CloseOthers(at, 1));
+    assert!(!app.pr_viewer.open.contains_key(&k1));
+    assert!(app.pr_viewer.open.contains_key(&k2));
+    assert!(!app.pr_viewer.open.contains_key(&k3));
+
+    let at = app.ws.locate(&s2).unwrap().0;
+    let _ = app.handle_panes(PaneMsg::CloseGroup(at));
+    assert!(app.pr_viewer.open.is_empty());
+}
+
+#[test]
+fn forget_removes_project_state_and_activity() {
+    let mut app = App::default();
+    let pk = ProjectKey::local("/forget-me");
+    let sk = pk.session("a1");
+    app.states
+        .insert(pk.clone(), state("/forget-me", vec![adhoc("a1")]));
+    app.states_lru.push_back(pk.clone());
+    app.activity.insert(sk.clone(), ActivityFeed::OldDaemon);
+    app.activity_lru.push_back(sk.clone());
+
+    let _ = app.handle_nav(NavMsg::Forget(pk.clone()));
+    assert!(!app.states.contains_key(&pk));
+    assert!(!app.states_lru.contains(&pk));
+    assert!(!app.activity.contains_key(&sk));
+    assert!(!app.activity_lru.contains(&sk));
+}
+
+#[test]
+fn node_removal_cleans_activity_and_pr_viewer() {
+    let mut app = App::default();
+    let node = NodeId::new("gone-box");
+    app.nodes.insert(node.clone(), app::NodeView::default());
+    let sk = SessionKey {
+        node: node.clone(),
+        id: "s1".into(),
+    };
+    let pr_key = crate::PrKey {
+        node: node.clone(),
+        owner: "o".into(),
+        repo: "r".into(),
+        number: 9,
+    };
+    app.activity.insert(sk.clone(), ActivityFeed::OldDaemon);
+    app.activity_lru.push_back(sk.clone());
+    app.pr_viewer.open.insert(
+        pr_key.clone(),
+        app::PrTabState::new(
+            pr_key.clone(),
+            "https://github.com/o/r/pull/9".into(),
+            None,
+            String::new(),
+        ),
+    );
+
+    app.apply_fleet_sync(fleet::Sync {
+        removed: vec![node],
+        ..Default::default()
+    });
+    assert!(!app.activity.contains_key(&sk));
+    assert!(app.activity_lru.is_empty());
+    assert!(!app.pr_viewer.open.contains_key(&pr_key));
+}
+
+#[test]
+fn fleet_tick_skips_recently_polled_remote_off_node_screen() {
+    let mut app = App::default();
+    let id = NodeId::new("remote-a");
+    let node = protoagent_core::client::nodes::Node {
+        id: id.to_string(),
+        host: "example.invalid".into(),
+        socket: "/s".into(),
+        label: String::new(),
+        icon: String::new(),
+    };
+    app.fl.fleet.nodes.push(fleet::Remote {
+        node,
+        state: protoagent_core::client::nodes::NodeState::Connected,
+        latency_ms: 0,
+        machine: None,
+        seen: 0,
+        busy: false,
+        last_polled: Some(std::time::Instant::now()),
+    });
+    app.screen = Screen::Home;
+    let t0 = app.fl.fleet.nodes[0].last_polled.unwrap();
+    let _ = app.fleet_tick();
+    assert_eq!(app.fl.fleet.nodes[0].last_polled.unwrap(), t0);
+
+    app.screen = Screen::Node(id);
+    let _ = app.fleet_tick();
+    assert!(app.fl.fleet.nodes[0].busy);
+}

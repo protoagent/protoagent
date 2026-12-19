@@ -23,6 +23,11 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
                     let mut gen = None;
                     let mut last = None;
                     while let Ok(u) = w.next_full() {
+                        if !node.is_local() {
+                            if let Some(t) = daemon::tunnel(&node) {
+                                t.note_activity();
+                            }
+                        }
                         // the daemon's 5 s heartbeat repeats the list: each one swapped every
                         // project's sessions and rebuilt the view
                         if last.as_ref() != Some(&u.sessions) {

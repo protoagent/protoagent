@@ -222,8 +222,16 @@ impl App {
         }
     }
 
-    /// After closing a pane/tab: if no terminals remain, return to the project screen.
+    /// After closing a pane/tab: prune orphaned PR viewer and activity entries, and if no
+    /// terminals remain, return to the project screen.
     pub(crate) fn after_close(&mut self) -> Task<Msg> {
+        self.pr_viewer
+            .open
+            .retain(|pr_key, _| self.ws.locate(&SessionKey::pr(pr_key)).is_some());
+        self.activity.retain(|s, _| {
+            self.ws.terms.contains_key(s) || self.selected.as_ref().is_some_and(|(_, cur)| cur == s)
+        });
+        self.activity_lru.retain(|s| self.activity.contains_key(s));
         if self.ws.is_empty() && self.screen == Screen::Terminal {
             self.screen = match self.selected.as_ref() {
                 Some((p, _)) => Screen::Project(p.clone()),

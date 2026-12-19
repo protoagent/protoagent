@@ -21,6 +21,8 @@ pub struct Remote {
     pub seen: i64,
     /// a poll is in flight
     pub busy: bool,
+    /// when the last background or foreground poll started
+    pub last_polled: Option<Instant>,
 }
 
 impl Remote {
@@ -127,6 +129,7 @@ impl Fleet {
                         machine: None,
                         seen: 0,
                         busy: false,
+                        last_polled: None,
                     });
                     out.added.push(id);
                 }

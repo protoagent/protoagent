@@ -143,15 +143,17 @@ impl App {
         tasks
     }
 
-    /// The tick reloads projects: some reachable node does not push changes (an old daemon), or
-    /// the safety reload of a focused window is due. A node that is down has nothing to load;
-    /// its watch reconnects and pushes a generation, which reloads.
-    fn reload_due(&mut self) -> bool {
+    /// Returns the reachable nodes whose projects should reload on this tick: nodes lacking
+    /// `projects_gen` (older daemons) reload every tick, while pushing nodes only reload on the
+    /// periodic safety tick while focused.
+    fn reload_due_nodes(&mut self) -> Vec<NodeId> {
         self.ticks = self.ticks.wrapping_add(1);
+        let safety = self.window_focused && self.ticks.is_multiple_of(SAFETY_TICKS);
         self.nodes
-            .values()
-            .any(|n| n.ok && n.projects_gen.is_none())
-            || (self.window_focused && self.ticks.is_multiple_of(SAFETY_TICKS))
+            .iter()
+            .filter(|(_, n)| n.ok && (n.projects_gen.is_none() || safety))
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     /// The projects a reload reads: the current one and the one of the selected session.
@@ -182,8 +184,8 @@ impl App {
                     self.palette.update_items(&items);
                 }
                 let mut tasks = Vec::new();
-                if self.reload_due() {
-                    tasks.push(self.reload(None));
+                for node in self.reload_due_nodes() {
+                    tasks.push(self.reload(Some(&node)));
                 }
                 // Live auto-reload check while the Files workspace tab is visible on screen (in
                 // Win::Main on Screen::Terminal or in any auxiliary OS window).
@@ -403,25 +405,29 @@ mod tests {
     #[test]
     fn projects_reload_on_push_and_slowly_otherwise() {
         let mut app = App::default();
+        let local = NodeId::local();
         // an old daemon (up, no generation): every tick reloads, as before
-        let _ = app.handle_daemon(DaemonMsg::Sessions(NodeId::local(), Some(Vec::new())));
-        assert!(app.reload_due() && app.reload_due());
-        let _ = app.handle_daemon(DaemonMsg::ProjectsChanged(NodeId::local(), 7));
+        let _ = app.handle_daemon(DaemonMsg::Sessions(local.clone(), Some(Vec::new())));
+        assert_eq!(app.reload_due_nodes(), vec![local.clone()]);
+        assert_eq!(app.reload_due_nodes(), vec![local.clone()]);
+        let _ = app.handle_daemon(DaemonMsg::ProjectsChanged(local.clone(), 7));
         assert_eq!(app.local().projects_gen, Some(7));
         // a pushing daemon: only the safety reload, every SAFETY_TICKS ticks, focused only
         app.ticks = 0;
-        let due = (0..SAFETY_TICKS * 2).filter(|_| app.reload_due()).count();
+        let due = (0..SAFETY_TICKS * 2)
+            .filter(|_| app.reload_due_nodes().contains(&local))
+            .count();
         assert_eq!(due, 2);
         app.window_focused = false;
-        assert!(!(0..SAFETY_TICKS * 2).any(|_| app.reload_due()));
+        assert!(!(0..SAFETY_TICKS * 2).any(|_| !app.reload_due_nodes().is_empty()));
         // a node that is down is not polled: nothing to load until its watch is back (#373)
         let other = NodeId::new("box");
         app.nodes.insert(other.clone(), NodeView::default());
         let _ = app.handle_daemon(DaemonMsg::Sessions(other.clone(), None));
-        assert!(!(0..SAFETY_TICKS * 2).any(|_| app.reload_due()));
-        // back up with an old daemon: polled again
-        let _ = app.handle_daemon(DaemonMsg::Sessions(other, Some(Vec::new())));
-        assert!(app.reload_due());
+        assert!(!(0..SAFETY_TICKS * 2).any(|_| !app.reload_due_nodes().is_empty()));
+        // back up with an old daemon: only `box` reloads, not pushing `local`
+        let _ = app.handle_daemon(DaemonMsg::Sessions(other.clone(), Some(Vec::new())));
+        assert_eq!(app.reload_due_nodes(), vec![other]);
     }
 
     #[test]

@@ -21,6 +21,7 @@ use protoagent_protocol::client::Connection;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -43,8 +44,19 @@ const HANDSHAKE: Duration = Duration::from_secs(5);
 const HEALTH_TICKS: u64 = 25;
 /// Failed checks in a row before the tunnel is taken down.
 const HEALTH_FAILS: u32 = 2;
+/// Skip redundant handshake probes when Watch or RPC traffic arrived within this window.
+const ACTIVITY_FRESH_MS: u64 = 10_000;
 /// ssh's stderr kept for `classify`.
 const ERR_TAIL: usize = 4096;
+
+fn now_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+fn is_activity_fresh(last_ms: u64, now_ms: u64) -> bool {
+    last_ms != 0 && now_ms.saturating_sub(last_ms) <= ACTIVITY_FRESH_MS
+}
 
 enum Cmd {
     Retry,
@@ -57,6 +69,7 @@ pub struct Tunnel {
     sock: PathBuf,
     state: Arc<Mutex<NodeState>>,
     info: Arc<Mutex<Option<NodeInfo>>>,
+    last_activity: Arc<AtomicU64>,
     cmd: Sender<Cmd>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -80,6 +93,7 @@ impl Tunnel {
         let sock = nodes::local_sock(home, &node.id);
         let state = Arc::new(Mutex::new(NodeState::Connecting));
         let info = Arc::new(Mutex::new(None));
+        let last_activity = Arc::new(AtomicU64::new(0));
         let (cmd, rx) = channel();
         let sup = Supervisor {
             node: node.clone(),
@@ -90,6 +104,7 @@ impl Tunnel {
             sock: sock.clone(),
             state: state.clone(),
             info: info.clone(),
+            last_activity: last_activity.clone(),
             rx,
         };
         let thread = std::thread::Builder::new()
@@ -102,6 +117,7 @@ impl Tunnel {
             sock,
             state,
             info,
+            last_activity,
             cmd,
             thread,
         }
@@ -125,6 +141,12 @@ impl Tunnel {
     /// while another process keeps the tunnel up.
     pub fn info(&self) -> Option<NodeInfo> {
         self.info.lock().unwrap().clone()
+    }
+
+    /// Records confirmed traffic (e.g. Watch heartbeat or successful RPC) so the supervisor
+    /// skips redundant 5 s handshake probes while the link is demonstrably alive.
+    pub fn note_activity(&self) {
+        self.last_activity.store(now_ms(), Ordering::Relaxed);
     }
 
     /// "Retry now" / "Test again": skip the backoff, or retry a state that waits for the user.
@@ -207,6 +229,7 @@ struct Supervisor {
     sock: PathBuf,
     state: Arc<Mutex<NodeState>>,
     info: Arc<Mutex<Option<NodeInfo>>>,
+    last_activity: Arc<AtomicU64>,
     rx: Receiver<Cmd>,
 }
 
@@ -219,6 +242,10 @@ enum End {
 impl Supervisor {
     fn set(&self, s: NodeState) {
         *self.state.lock().unwrap() = s;
+    }
+
+    fn has_recent_activity(&self) -> bool {
+        is_activity_fresh(self.last_activity.load(Ordering::Relaxed), now_ms())
     }
 
     /// The node was deleted from `nodes.json`; the file is parsed again only when it changed.
@@ -285,6 +312,7 @@ impl Supervisor {
     }
 
     fn attempt(&self) -> End {
+        self.last_activity.store(0, Ordering::Relaxed);
         if answers(&self.sock) {
             return self.follow_shared();
         }
@@ -366,7 +394,11 @@ impl Supervisor {
                 };
             }
             if up && tick % HEALTH_TICKS == HEALTH_TICKS - 1 {
-                fails = if answers(&self.sock) { 0 } else { fails + 1 };
+                if self.has_recent_activity() || answers(&self.sock) {
+                    fails = 0;
+                } else {
+                    fails += 1;
+                }
                 if fails >= HEALTH_FAILS {
                     kill(&mut child);
                     return End::Failed {
@@ -441,12 +473,25 @@ impl Supervisor {
             if self.removed() {
                 return End::Stop;
             }
-            if !answers(&self.sock) {
+            if !self.has_recent_activity() && !answers(&self.sock) {
                 return End::Failed {
                     state: NodeState::offline("the shared tunnel closed"),
                     was_up: true,
                 };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activity_freshness_respects_window() {
+        assert!(!is_activity_fresh(0, 100), "zero means never observed");
+        assert!(is_activity_fresh(1_000, 5_000));
+        assert!(is_activity_fresh(1_000, 1_000 + ACTIVITY_FRESH_MS));
+        assert!(!is_activity_fresh(1_000, 1_000 + ACTIVITY_FRESH_MS + 1));
     }
 }

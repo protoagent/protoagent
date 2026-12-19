@@ -16,9 +16,10 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Max idle control connections kept per node and how long an idle one may stay pooled.
+/// Max idle control connections kept per node, idle TTL, and per-RPC IO timeout.
 const POOL_MAX_PER_NODE: usize = 4;
 const POOL_IDLE_TTL: Duration = Duration::from_secs(60);
+const POOL_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Pooled {
     conn: Connection,
@@ -73,12 +74,26 @@ pub fn set_tunnel(node: &NodeId, t: Option<Tunnel>) {
     };
 }
 
+/// Drops all items concurrently when there is more than one, avoiding sequential shutdown stalls.
+fn drop_all_parallel<T: Send>(items: impl IntoIterator<Item = T>) {
+    let mut items: Vec<T> = items.into_iter().collect();
+    if items.len() <= 1 {
+        drop(items);
+        return;
+    }
+    std::thread::scope(|scope| {
+        for item in items.drain(..) {
+            scope.spawn(move || drop(item));
+        }
+    });
+}
+
 /// Ends every tunnel (their ssh processes with them) before the window exits: statics are
 /// not dropped at exit, and an orphaned `ssh -N` would outlive the window.
 pub fn drop_tunnels() {
     POOL.lock().unwrap().clear();
     let all = std::mem::take(&mut *TUNNELS.lock().unwrap());
-    drop(all);
+    drop_all_parallel(all.into_values());
 }
 
 /// The tunnel of a remote node the window holds.
@@ -160,14 +175,35 @@ impl Daemon {
         open: impl Fn() -> Result<Connection>,
         mut f: impl FnMut(&mut Connection) -> Result<T>,
     ) -> Result<T> {
+        self.with_conn_timeout(retry, Some(POOL_RPC_TIMEOUT), open, &mut f)
+    }
+
+    fn note_activity(&self) {
+        if !self.node.is_local() {
+            if let Some(t) = tunnel(&self.node) {
+                t.note_activity();
+            }
+        }
+    }
+
+    fn with_conn_timeout<T>(
+        &self,
+        retry: bool,
+        timeout: Option<Duration>,
+        open: impl Fn() -> Result<Connection>,
+        mut f: impl FnMut(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
         if let Some(mut conn) = take_pooled(&self.node) {
+            let _ = conn.set_io_timeout(timeout);
             let res = f(&mut conn);
             match &res {
                 Ok(_) => {
+                    self.note_activity();
                     put_pooled(&self.node, conn);
                     return res;
                 }
                 Err(e) if e.is::<DaemonError>() => {
+                    self.note_activity();
                     put_pooled(&self.node, conn);
                     return res;
                 }
@@ -176,8 +212,10 @@ impl Daemon {
             }
         }
         let mut conn = open()?;
+        let _ = conn.set_io_timeout(timeout);
         let res = f(&mut conn);
         if res.is_ok() || res.as_ref().is_err_and(|e| e.is::<DaemonError>()) {
+            self.note_activity();
             put_pooled(&self.node, conn);
         }
         res
@@ -389,6 +427,75 @@ mod tests {
                 },
             );
         }
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_all_parallel_runs_destructors_concurrently() {
+        use std::sync::{Arc, Barrier};
+
+        struct WaitOnDrop(Arc<Barrier>);
+        impl Drop for WaitOnDrop {
+            fn drop(&mut self) {
+                self.0.wait();
+            }
+        }
+
+        let barrier = Arc::new(Barrier::new(3));
+        let items = vec![
+            WaitOnDrop(Arc::clone(&barrier)),
+            WaitOnDrop(Arc::clone(&barrier)),
+            WaitOnDrop(Arc::clone(&barrier)),
+        ];
+        // Would deadlock forever if dropped sequentially.
+        drop_all_parallel(items);
+    }
+
+    #[test]
+    fn pooled_rpc_timeout_fails_stuck_server_call() {
+        use protoagent_protocol::{write_json, HelloAck, PROTO_VERSION};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("pa-ui-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("stuck.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let Ok((mut s, _)) = listener.accept() else {
+                return;
+            };
+            let _: protoagent_protocol::Hello = protoagent_protocol::read_json(&mut s).unwrap();
+            let _ = write_json(
+                &mut s,
+                &HelloAck {
+                    proto: PROTO_VERSION,
+                    server: "stuck".into(),
+                    caps: None,
+                },
+            );
+            // Hold the socket open without answering the request.
+            std::thread::sleep(Duration::from_millis(400));
+        });
+
+        let d = Daemon::for_node(&NodeId::new("timeout-test"));
+        clear_pool(d.node());
+        let t0 = Instant::now();
+        let err = d
+            .with_conn_timeout(
+                false,
+                Some(Duration::from_millis(80)),
+                || Connection::connect_to(&sock),
+                |c| c.call(&protoagent_protocol::Request::List),
+            )
+            .unwrap_err();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "timeout fired: {err}"
+        );
+        assert!(!err.is::<DaemonError>());
+        clear_pool(d.node());
         let _ = server.join();
         let _ = std::fs::remove_dir_all(&dir);
     }

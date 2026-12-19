@@ -9,13 +9,17 @@ use crate::*;
 use protoagent_core::github::{self, Cache, Problem, Rate, Status, Target};
 use protoagent_core::linear;
 use protoagent_protocol::{GithubHead, LinearItem};
-use std::collections::BTreeMap;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+
+const GITHUB_CACHE_MAX: usize = 512;
+const GITHUB_REMOTES_MAX: usize = 128;
+const LINEAR_ENTRIES_MAX: usize = 256;
 
 /// What the views read: the cache, who we are, and why GitHub may be unavailable.
 #[derive(Default)]
 pub struct Gh {
     pub cache: Cache,
+    cache_lru: VecDeque<String>,
     /// whose token answers on the node
     pub viewer: Option<github::Viewer>,
     /// the last failure (connect or fetch); None = fine or still connecting
@@ -27,6 +31,7 @@ pub struct Gh {
     busy: bool,
     /// GitHub (owner, repo) of a session's cwd; None = not a GitHub checkout
     remotes: HashMap<String, Option<(String, String)>>,
+    remotes_lru: VecDeque<String>,
 }
 
 /// Linear issue status of a node: what its daemon answered to `linear`.
@@ -34,6 +39,7 @@ pub struct Gh {
 pub struct Linear {
     /// by issue URL
     pub entries: BTreeMap<String, linear::Entry>,
+    entries_lru: VecDeque<String>,
     /// one request in flight at most
     busy: bool,
 }
@@ -302,7 +308,7 @@ impl App {
     }
 
     fn gh_poll_node(&mut self, node: &NodeId) -> Task<Msg> {
-        if self.gh(node).busy {
+        if !self.node_live(node) || self.gh(node).busy {
             return Task::none();
         }
         let heads: Vec<GithubHead> = self
@@ -339,6 +345,9 @@ impl App {
     /// Asks `node` for the Linear issues linked from its projects opened in this window, each
     /// with its project's dir (where the key lives).
     fn linear_poll_node(&mut self, node: &NodeId) -> Task<Msg> {
+        if !self.node_live(node) {
+            return Task::none();
+        }
         let items: Vec<LinearItem> = (self.states.iter())
             .filter(|(k, _)| k.node == *node)
             .flat_map(|(k, p)| p.artifacts.iter().map(move |x| (k, x)))
@@ -376,7 +385,17 @@ impl App {
         };
         n.linear.busy = false;
         if let Ok(v) = r {
-            n.linear.entries.extend(v.entries);
+            for (k, val) in v.entries {
+                n.linear.entries_lru.retain(|x| x != &k);
+                n.linear.entries_lru.push_back(k.clone());
+                n.linear.entries.insert(k, val);
+            }
+            while n.linear.entries.len() > LINEAR_ENTRIES_MAX {
+                let Some(old) = n.linear.entries_lru.pop_front() else {
+                    break;
+                };
+                n.linear.entries.remove(&old);
+            }
         }
         Task::none()
     }
@@ -390,8 +409,28 @@ impl App {
         gh.busy = false;
         // Err: no daemon; the views show that, the last answer stays
         if let Ok(v) = r {
-            gh.cache.extend(v.entries);
-            gh.remotes.extend(v.remotes);
+            for (k, val) in v.entries {
+                gh.cache_lru.retain(|x| x != &k);
+                gh.cache_lru.push_back(k.clone());
+                gh.cache.insert(k, val);
+            }
+            while gh.cache.len() > GITHUB_CACHE_MAX {
+                let Some(old) = gh.cache_lru.pop_front() else {
+                    break;
+                };
+                gh.cache.remove(&old);
+            }
+            for (k, val) in v.remotes {
+                gh.remotes_lru.retain(|x| x != &k);
+                gh.remotes_lru.push_back(k.clone());
+                gh.remotes.insert(k, val);
+            }
+            while gh.remotes.len() > GITHUB_REMOTES_MAX {
+                let Some(old) = gh.remotes_lru.pop_front() else {
+                    break;
+                };
+                gh.remotes.remove(&old);
+            }
             gh.viewer = v.viewer;
             gh.problem = v.problem;
             gh.rate = v.rate;
@@ -514,5 +553,32 @@ mod tests {
             .map(|s| s.number)
             .collect();
         assert_eq!(got, [5]);
+    }
+
+    #[test]
+    fn offline_node_is_skipped_in_gh_and_linear_polls() {
+        let mut app = App::default();
+        let remote = NodeId::new("offline-box");
+        app.nodes
+            .insert(remote.clone(), crate::app::NodeView::default());
+        let pk = ProjectKey {
+            node: remote.clone(),
+            path: "/proj".into(),
+        };
+        let mut st = ProjectState::default();
+        st.artifacts.push(UiArtifact {
+            assign: "a1".into(),
+            kind: "link".into(),
+            text: "LIN-1".into(),
+            url: "https://linear.app/team/issue/LIN-1/title".into(),
+            count: 1,
+            created: false,
+            proven: true,
+        });
+        app.states.insert(pk, st);
+        assert_eq!(app.gh_poll_node(&remote).units(), 0);
+        assert!(!app.gh(&remote).busy);
+        assert_eq!(app.linear_poll_node(&remote).units(), 0);
+        assert!(!app.node(&remote).linear.busy);
     }
 }

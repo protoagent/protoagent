@@ -25,6 +25,8 @@ pub enum NavMsg {
     Forget(ProjectKey),
 }
 
+const STATES_MAX: usize = 32;
+
 impl App {
     pub(crate) fn handle_nav(&mut self, msg: NavMsg) -> Task<Msg> {
         match msg {
@@ -42,6 +44,14 @@ impl App {
                 // the inspector would keep showing a session of a project no longer listed
                 if self.selected.as_ref().is_some_and(|(p, _)| *p == project) {
                     self.selected = None;
+                }
+                self.states_lru.retain(|k| *k != project);
+                if let Some(removed) = self.states.remove(&project) {
+                    for a in removed.assignments {
+                        let sk = project.session(&a.id);
+                        self.activity.remove(&sk);
+                        self.activity_lru.retain(|k| *k != sk);
+                    }
                 }
                 let d = Daemon::for_node(&project.node);
                 perform(
@@ -99,7 +109,25 @@ impl App {
                         .sort_by_key(|a| rank.get(a.id.as_str()).copied().unwrap_or(0));
                 }
                 state.set_sessions(&self.node(&key.node).sessions);
+                self.states_lru.retain(|k| *k != key);
+                self.states_lru.push_back(key.clone());
                 self.states.insert(key.clone(), state);
+                if self.states.len() > STATES_MAX {
+                    let open = self.open_projects();
+                    let mut i = 0;
+                    while self.states.len() > STATES_MAX && i < self.states_lru.len() {
+                        let candidate = &self.states_lru[i];
+                        let pinned = open.contains(candidate)
+                            || self.ws.terms.values().any(|t| t.project == *candidate);
+                        if pinned {
+                            i += 1;
+                            continue;
+                        }
+                        if let Some(old) = self.states_lru.remove(i) {
+                            self.states.remove(&old);
+                        }
+                    }
+                }
                 self.sync_feed_views();
                 // a run of this project opened while it loaded stays open
                 if navigate && !matches!(&self.screen, Screen::Run(k, _) if *k == key) {

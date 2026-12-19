@@ -51,8 +51,8 @@ impl App {
                 if let Some(st) = self.pr_viewer.open.get_mut(&key) {
                     st.loading = true;
                     st.error = None;
-                    st.diffs.clear();
-                    st.job_logs.clear();
+                    st.clear_diffs();
+                    st.clear_job_logs();
                 }
                 return self.fetch_pr_overview(key);
             }
@@ -204,7 +204,7 @@ impl App {
                     }
                     Err(e) => FileDiffLoad::Error(e),
                 };
-                st.diffs.insert(path, load);
+                st.insert_diff(path, load);
             }
             PrViewerMsg::ImageDiffLoaded(key, path, res) => {
                 let Some(st) = self.pr_viewer.open.get_mut(&key) else {
@@ -223,7 +223,7 @@ impl App {
                     },
                     Err(e) => FileDiffLoad::Error(e),
                 };
-                st.diffs.insert(path, load);
+                st.insert_diff(path, load);
             }
             PrViewerMsg::SetDiffMode(key, mode) => {
                 if let Some(st) = self.pr_viewer.open.get_mut(&key) {
@@ -240,7 +240,7 @@ impl App {
                 let mut reload = None;
                 if let Some(st) = self.pr_viewer.open.get_mut(&key) {
                     st.ignore_ws = !st.ignore_ws;
-                    st.diffs.clear();
+                    st.clear_diffs();
                     st.diff_scroll_y = 0.0;
                     reload = st.selected_file.clone();
                 }
@@ -252,7 +252,7 @@ impl App {
                 let mut reload = None;
                 if let Some(st) = self.pr_viewer.open.get_mut(&key) {
                     st.full_context = !st.full_context;
-                    st.diffs.clear();
+                    st.clear_diffs();
                     st.diff_scroll_y = 0.0;
                     reload = st.selected_file.clone();
                 }
@@ -273,7 +273,7 @@ impl App {
                         };
                         Some((prev, c.oid.clone(), c.short_oid.clone()))
                     });
-                    st.diffs.clear();
+                    st.clear_diffs();
                     st.diff_scroll_y = 0.0;
                     if commit_idx.is_some() {
                         st.tab = PrViewerTab::Files;
@@ -321,7 +321,7 @@ impl App {
                         Ok(log) => JobLogLoad::Loaded(log.tail),
                         Err(e) => JobLogLoad::Error(e),
                     };
-                    st.job_logs.insert(job_id, load);
+                    st.insert_job_log(job_id, load);
                 }
             }
             PrViewerMsg::PopOut(key) => {

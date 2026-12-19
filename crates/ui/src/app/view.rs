@@ -189,9 +189,29 @@ impl App {
                 Task::none()
             }
             ViewMsg::Activity(session, feed) => {
+                const ACTIVITY_MAX: usize = 32;
+                self.activity_lru.retain(|k| *k != session);
                 match feed {
-                    Some(f) => self.activity.insert(session, f),
-                    None => self.activity.remove(&session),
+                    Some(f) => {
+                        self.activity_lru.push_back(session.clone());
+                        self.activity.insert(session, f);
+                        let mut i = 0;
+                        while self.activity.len() > ACTIVITY_MAX && i < self.activity_lru.len() {
+                            let cand = &self.activity_lru[i];
+                            let pinned = self.selected.as_ref().is_some_and(|(_, s)| s == cand)
+                                || self.ws.focused_key() == Some(cand);
+                            if pinned {
+                                i += 1;
+                                continue;
+                            }
+                            if let Some(old) = self.activity_lru.remove(i) {
+                                self.activity.remove(&old);
+                            }
+                        }
+                    }
+                    None => {
+                        self.activity.remove(&session);
+                    }
                 };
                 Task::none()
             }

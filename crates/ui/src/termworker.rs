@@ -536,8 +536,7 @@ impl Worker {
 
     fn running(&self) -> bool {
         self.daemon
-            .connect()
-            .and_then(|mut c| c.list())
+            .with_conn_retry(|c| c.list())
             .map(|l| {
                 l.iter().any(|i| {
                     i.name == self.key.id && i.status == protoagent_protocol::Status::Running

@@ -52,7 +52,22 @@ pub fn decode(bytes: &[u8]) -> Option<Icon> {
     })
 }
 
+/// Maximum number of host favicon entries kept in memory.
+const FAVICONS_MAX: usize = 256;
+
 impl App {
+    fn insert_favicon(&mut self, host: String, icon: Option<Icon>) {
+        self.favicons_lru.retain(|h| h != &host);
+        self.favicons_lru.push_back(host.clone());
+        self.favicons.insert(host, icon);
+        while self.favicons.len() > FAVICONS_MAX {
+            let Some(old) = self.favicons_lru.pop_front() else {
+                break;
+            };
+            self.favicons.remove(&old);
+        }
+    }
+
     /// Starts fetching the icons of hosts not asked yet; a host in flight is marked None until
     /// its answer.
     pub(crate) fn favicon_poll(&mut self) -> Task<Msg> {
@@ -71,7 +86,7 @@ impl App {
         }
         let home = protoagent_core::paths::home();
         Task::batch(hosts.into_iter().map(|h| {
-            self.favicons.insert(h.clone(), None);
+            self.insert_favicon(h.clone(), None);
             let home = home.clone();
             perform(
                 move || {
@@ -84,7 +99,7 @@ impl App {
     }
 
     pub(crate) fn handle_favicon(&mut self, host: String, icon: Option<Icon>) -> Task<Msg> {
-        self.favicons.insert(host, icon);
+        self.insert_favicon(host, icon);
         Task::none()
     }
 }
