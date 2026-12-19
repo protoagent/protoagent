@@ -231,7 +231,7 @@ impl Session {
     /// Headless input written to the agent: kept for the output if the agent will not echo it.
     pub fn queue_echo(&self, data: &[u8]) {
         if self.headless && !self.kind.caps().echoes_input {
-            self.echo.lock().unwrap().extend_from_slice(data);
+            push_bounded_echo(&mut self.echo.lock().unwrap(), data, MAX_ECHO_BYTES);
         }
     }
 
@@ -348,8 +348,10 @@ impl Session {
         info
     }
 
-    /// Finalization (idempotent).
-    pub fn finalize(&self, exit_code: i32) {
+    /// Finalization (idempotent): sets terminal status, closes the active `.log` FD, runs
+    /// `before_done` (e.g. writing run stats to disk) with no locks held, and only then
+    /// signals `PtyChild::set_done` so `stop()` / shutdown cannot exit mid-write.
+    pub fn finalize_with(&self, exit_code: i32, before_done: impl FnOnce(Status)) {
         if self.finalizing.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -360,10 +362,42 @@ impl Session {
             Status::Failed
         };
         self.set_status(status, exit_code);
-        if let Some(c) = self.child.lock().unwrap().take() {
+        self.log.lock().unwrap().close();
+        let child = self.child.lock().unwrap().take();
+        before_done(status);
+        if let Some(c) = child {
             c.set_done(); // stop() waits for exactly this
         }
     }
+
+    /// Finalization (idempotent).
+    pub fn finalize(&self, exit_code: i32) {
+        self.finalize_with(exit_code, |_| {});
+    }
+}
+
+/// Upper bound on buffered headless echo / stderr NDJSON lines waiting for the next
+/// stdout line boundary (`docs/ARCHITECTURE.md` §3.2: no unbounded queues).
+pub(crate) const MAX_ECHO_BYTES: usize = 256 * 1024;
+
+/// Appends `data` to `buf`, dropping the oldest complete `\n`-delimited lines if the
+/// buffer would exceed `max_bytes`. Drops a single chunk larger than `max_bytes` rather
+/// than breaking NDJSON framing.
+pub(crate) fn push_bounded_echo(buf: &mut Vec<u8>, data: &[u8], max_bytes: usize) {
+    if data.is_empty() || data.len() > max_bytes {
+        return;
+    }
+    let needed = buf.len().saturating_add(data.len());
+    if needed > max_bytes {
+        let excess = needed - max_bytes;
+        let cut = buf[excess..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|p| excess + p + 1)
+            .unwrap_or(buf.len());
+        buf.drain(..cut);
+    }
+    buf.extend_from_slice(data);
 }
 
 /// Log bytes a stopped session's screen is rebuilt from.
@@ -812,5 +846,48 @@ mod tests {
 
         drop(reg);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_closes_log_fd_and_reopens_on_append() {
+        let dir = std::env::temp_dir().join(format!("pa-fin-close-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let info = SessionInfo {
+            name: "s".into(),
+            workdir: dir.display().to_string(),
+            status: Status::Running,
+            ..Default::default()
+        };
+        let s = Session::new("s", "claude", "claude", info, None, &dir);
+        s.log.lock().unwrap().append(b"before\n");
+        assert!(s.log.lock().unwrap().is_open());
+
+        s.finalize(0);
+        assert!(!s.log.lock().unwrap().is_open());
+
+        s.log.lock().unwrap().append(b"after\n");
+        assert!(s.log.lock().unwrap().is_open());
+        assert_eq!(s.log.lock().unwrap().tail(100), b"before\nafter\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_bounded_echo_caps_bytes_and_preserves_newlines() {
+        let mut buf = Vec::new();
+        for i in 0..20 {
+            push_bounded_echo(&mut buf, format!("line-{i:02}\n").as_bytes(), 30);
+        }
+        assert!(buf.len() <= 30, "len={}", buf.len());
+        let text = String::from_utf8(buf.clone()).unwrap();
+        assert!(text.ends_with("line-19\n"), "{text:?}");
+        assert!(
+            text.lines().all(|l| l.starts_with("line-")),
+            "expected complete lines: {text:?}"
+        );
+        // A single chunk larger than max_bytes is dropped without breaking framing.
+        let before = buf.clone();
+        push_bounded_echo(&mut buf, &[b'x'; 31], 30);
+        assert_eq!(buf, before);
     }
 }

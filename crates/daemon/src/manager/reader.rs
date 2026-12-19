@@ -388,20 +388,21 @@ impl Manager {
                     .wait_exit(pid, Duration::from_millis(1500))
                     .unwrap_or(-1);
                 let started = session.snapshot().started_at;
-                session.finalize(code);
+                session.finalize_with(code, |status| {
+                    let _ = protoagent_core::stats::append_run(
+                        &session.stats_path,
+                        &protoagent_core::stats::Run {
+                            started,
+                            finished: protoagent_protocol::now_rfc3339(),
+                            exit_code: code,
+                            peak_mem_kb: session.peak_mem_kb.load(Ordering::Relaxed),
+                            out_bytes: session.out_bytes.load(Ordering::Relaxed),
+                            cpu_ms: session.cpu_ms.load(Ordering::Relaxed),
+                            reason: status.as_str().into(),
+                        },
+                    );
+                });
                 reg.persist(); // stopped/failed sessions are not resumed on the next start
-                let _ = protoagent_core::stats::append_run(
-                    &session.stats_path,
-                    &protoagent_core::stats::Run {
-                        started,
-                        finished: protoagent_protocol::now_rfc3339(),
-                        exit_code: code,
-                        peak_mem_kb: session.peak_mem_kb.load(Ordering::Relaxed),
-                        out_bytes: session.out_bytes.load(Ordering::Relaxed),
-                        cpu_ms: session.cpu_ms.load(Ordering::Relaxed),
-                        reason: session.status().as_str().into(),
-                    },
-                );
             })?;
         Ok(())
     }

@@ -90,14 +90,26 @@ impl Manager {
             }
             std::fs::create_dir_all(&self.reg.logs_dir)?;
             let mut file = std::fs::File::create(self.reg.logs_dir.join(format!("{name}.stderr")))?;
+            const MAX_STDERR_FILE_BYTES: u64 = 16 * 1024 * 1024;
+            let mut stderr_written = 0u64;
             let lines = Arc::clone(&echo);
             PtyChild::spawn_pipes(&cmdline, &cwd, &merged_env, move |line| {
                 use std::io::Write;
                 // shortcut: a stderr line waits for the agent's next stdout line to show,
                 // fine while every warning comes before a reply; flush on a timer if not
-                let _ = file.write_all(line);
+                if stderr_written < MAX_STDERR_FILE_BYTES {
+                    let room = (MAX_STDERR_FILE_BYTES - stderr_written) as usize;
+                    let slice = &line[..line.len().min(room)];
+                    if file.write_all(slice).is_ok() {
+                        stderr_written += slice.len() as u64;
+                    }
+                }
                 let ndjson = protoagent_core::feed::stderr_line(line);
-                lines.lock().unwrap().extend_from_slice(ndjson.as_bytes());
+                crate::registry::push_bounded_echo(
+                    &mut lines.lock().unwrap(),
+                    ndjson.as_bytes(),
+                    crate::registry::MAX_ECHO_BYTES,
+                );
             })?
         } else {
             PtyChild::spawn(&cmdline, &cwd, &merged_env, 80, 24)?
