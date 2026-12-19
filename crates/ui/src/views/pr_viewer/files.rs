@@ -3,9 +3,21 @@
 use super::*;
 use iced::widget::{column, row};
 
+/// Counts unresolved review threads per file path in a single O(T) pass.
+fn count_unresolved_by_file(threads: &[PrThread]) -> std::collections::HashMap<&str, usize> {
+    let mut counts = std::collections::HashMap::new();
+    for th in threads {
+        if !th.is_resolved {
+            *counts.entry(th.path.as_str()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
 pub(super) fn files_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
     let key = &st.key;
     let q = st.file_filter.to_lowercase();
+    let unresolved_by_file = count_unresolved_by_file(&ov.threads);
 
     let mut split = Row::new().width(Length::Fill).height(Length::Fill);
 
@@ -73,11 +85,10 @@ pub(super) fn files_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
                     "RENAMED" => "R",
                     _ => "M",
                 };
-                let threads = ov
-                    .threads
-                    .iter()
-                    .filter(|th| th.path == f.path && !th.is_resolved)
-                    .count();
+                let threads = unresolved_by_file
+                    .get(f.path.as_str())
+                    .copied()
+                    .unwrap_or(0);
                 let mut meta = row![
                     t(format!("+{}", f.additions), T_CAP, POS).font(MONO),
                     t(format!("−{}", f.deletions), T_CAP, NEG).font(MONO),
@@ -475,4 +486,33 @@ pub(super) fn image_diff_view<'a>(
             .padding(SP4)
             .width(Length::Fill),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unresolved_thread_counts_per_file() {
+        let mk = |path: &str, is_resolved: bool| PrThread {
+            id: String::new(),
+            path: path.into(),
+            line: Some(1),
+            is_resolved,
+            is_outdated: false,
+            comments: Vec::new(),
+        };
+        let threads = [
+            mk("src/a.rs", false),
+            mk("src/a.rs", true),
+            mk("src/a.rs", false),
+            mk("src/b.rs", true),
+            mk("src/c.rs", false),
+        ];
+        let counts = count_unresolved_by_file(&threads);
+        assert_eq!(counts.get("src/a.rs"), Some(&2));
+        assert_eq!(counts.get("src/b.rs"), None);
+        assert_eq!(counts.get("src/c.rs"), Some(&1));
+        assert_eq!(counts.len(), 2);
+    }
 }

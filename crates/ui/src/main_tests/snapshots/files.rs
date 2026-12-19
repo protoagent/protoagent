@@ -234,6 +234,21 @@ fn files_editor_tabs_dirty_guard_and_markdown_split() {
     let _ = app.handle(Msg::Files(FilesMsg::Editor(EditorMsg::Event(
         iced_code_editor::Message::Paste("## Live\n\n".into()),
     ))));
+    let pending_md = app.files.editor.tabs[1].text_doc().map(|doc| {
+        let key = app.files.editor.tabs[1].key.clone();
+        let gen = doc.md_parse_gen();
+        let src = doc.editor.content();
+        (key, gen, src)
+    });
+    if let Some((key, gen, src)) = pending_md {
+        let parsed = protoagent_ui_lib::components::MdDoc::parse(&src);
+        let _ = app.handle(Msg::Files(FilesMsg::Editor(EditorMsg::MdPreviewParsed {
+            key,
+            gen,
+            src,
+            doc: parsed,
+        })));
+    }
     if let TabBody::Text(doc) = &app.files.editor.tabs[1].body {
         let md = doc.md_doc.as_ref().expect("md_doc populated");
         assert!(matches!(

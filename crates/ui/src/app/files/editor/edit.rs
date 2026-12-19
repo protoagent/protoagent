@@ -2,6 +2,110 @@
 
 use super::*;
 
+/// Classifies whether an `iced_code_editor::Message` can mutate document text.
+/// Lists every known variant in `iced-code-editor 0.7.1`; unknown future variants (`#[non_exhaustive]`)
+/// conservatively return `true` so preview/diagnostics never go silently stale.
+pub(in crate::app::files) fn is_content_mutating_code_msg(ev: &CodeMsg) -> bool {
+    match ev {
+        CodeMsg::CharacterInput(_)
+        | CodeMsg::VimKey(_)
+        | CodeMsg::Backspace
+        | CodeMsg::Delete
+        | CodeMsg::Enter
+        | CodeMsg::Tab
+        | CodeMsg::Backtab
+        | CodeMsg::Cut
+        | CodeMsg::Paste(_)
+        | CodeMsg::DeleteSelection
+        | CodeMsg::DeleteWordBack
+        | CodeMsg::DeleteWordForward
+        | CodeMsg::Undo
+        | CodeMsg::Redo
+        | CodeMsg::ReplaceNext
+        | CodeMsg::ReplaceAll
+        | CodeMsg::ImeCommit(_)
+        | CodeMsg::MoveLineUp
+        | CodeMsg::MoveLineDown
+        | CodeMsg::DuplicateLineUp
+        | CodeMsg::DuplicateLineDown
+        | CodeMsg::ToggleComment
+        | CodeMsg::CommandPaletteSelected(_)
+        | CodeMsg::SubmitCommandPalette => true,
+        CodeMsg::ToggleVimMode
+        | CodeMsg::WriteRequested
+        | CodeMsg::ArrowKey(..)
+        | CodeMsg::MouseClick(_)
+        | CodeMsg::MouseDrag(_)
+        | CodeMsg::MouseHover(_)
+        | CodeMsg::MouseRelease
+        | CodeMsg::SelectionAutoScroll(_)
+        | CodeMsg::DoubleClick(_)
+        | CodeMsg::TripleClick(_)
+        | CodeMsg::ContextMenuRequested(_)
+        | CodeMsg::CustomContextMenuAction(_)
+        | CodeMsg::RevealInFileManager
+        | CodeMsg::Copy
+        | CodeMsg::SelectAll
+        | CodeMsg::Tick
+        | CodeMsg::PageUp(_)
+        | CodeMsg::PageDown(_)
+        | CodeMsg::Home(_)
+        | CodeMsg::End(_)
+        | CodeMsg::CtrlHome
+        | CodeMsg::CtrlEnd
+        | CodeMsg::WordLeft(_)
+        | CodeMsg::WordRight(_)
+        | CodeMsg::GotoPosition(..)
+        | CodeMsg::OpenGotoLine
+        | CodeMsg::CloseGotoLine
+        | CodeMsg::GotoLineChanged(_)
+        | CodeMsg::SubmitGotoLine
+        | CodeMsg::OpenCommandPalette
+        | CodeMsg::CloseCommandPalette
+        | CodeMsg::CommandPaletteChanged(_)
+        | CodeMsg::CommandPaletteNavigate(_)
+        | CodeMsg::CommandPaletteAction(_)
+        | CodeMsg::Scrolled(_)
+        | CodeMsg::HorizontalScrolled(_)
+        | CodeMsg::OpenSearch
+        | CodeMsg::OpenSearchReplace
+        | CodeMsg::CloseSearch
+        | CodeMsg::SearchQueryChanged(_)
+        | CodeMsg::ReplaceQueryChanged(_)
+        | CodeMsg::ToggleCaseSensitive
+        | CodeMsg::ToggleWholeWord
+        | CodeMsg::ToggleSearchRegex
+        | CodeMsg::ToggleSearchMultiline
+        | CodeMsg::ToggleSearchReplace
+        | CodeMsg::SearchInputAction(_)
+        | CodeMsg::ReplaceInputAction(_)
+        | CodeMsg::SelectAllSearchMatches
+        | CodeMsg::FindNext
+        | CodeMsg::FindPrevious
+        | CodeMsg::SearchDialogTab
+        | CodeMsg::SearchDialogShiftTab
+        | CodeMsg::CanvasFocusGained
+        | CodeMsg::CanvasFocusLost
+        | CodeMsg::JumpClick(_)
+        | CodeMsg::ImeOpened
+        | CodeMsg::ImePreedit(..)
+        | CodeMsg::ImeClosed
+        | CodeMsg::AltClick(_)
+        | CodeMsg::ShiftClick(_)
+        | CodeMsg::AddCursorAbove
+        | CodeMsg::AddCursorBelow
+        | CodeMsg::SelectNextOccurrence
+        | CodeMsg::ToggleFold(_)
+        | CodeMsg::ToggleFoldAtCursor
+        | CodeMsg::FoldAll
+        | CodeMsg::UnfoldAll
+        | CodeMsg::StickyScrollJump(_) => false,
+        // `iced_code_editor::Message` is `#[non_exhaustive]`; treat unknown future variants as
+        // potentially mutating so preview/diagnostics stay accurate on crate upgrades.
+        _ => true,
+    }
+}
+
 impl App {
     /// `EditorMsg` variants of this module, routed here by `handle_editor`.
     pub(in crate::app::files) fn handle_editor_edit(&mut self, msg: EditorMsg) -> Task<Msg> {
@@ -157,6 +261,30 @@ impl App {
                 }
                 self.pump_lsp_events()
             }
+            EditorMsg::MdPreviewParsed { key, gen, src, doc } => {
+                let Some(idx) = self.files.editor.find_tab(&key) else {
+                    return Task::none();
+                };
+                let applied = if let TabBody::Text(tab_doc) = &mut self.files.editor.tabs[idx].body
+                {
+                    if tab_doc.md_parse_gen == gen
+                        && tab_doc.is_markdown
+                        && tab_doc.md_mode != MdMode::Source
+                    {
+                        tab_doc.md_doc = Some(doc);
+                        tab_doc.md_rendered_src = src;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if applied {
+                    return self.request_md_images(idx);
+                }
+                Task::none()
+            }
             EditorMsg::Event(ev) => {
                 if matches!(ev, CodeMsg::WriteRequested) {
                     return self.save_active_tab(false, false);
@@ -172,58 +300,54 @@ impl App {
                     CodeMsg::Scrolled(vp) => Some((vp.absolute_offset().y, vp.relative_offset().y)),
                     _ => None,
                 };
-                let check_edits = !matches!(
-                    ev,
-                    CodeMsg::MouseHover(_)
-                        | CodeMsg::Scrolled(_)
-                        | CodeMsg::HorizontalScrolled(_)
-                        | CodeMsg::Tick
-                );
+                let check_edits = is_content_mutating_code_msg(&ev);
                 let Some(idx) = self.files.editor.active else {
                     return Task::none();
                 };
-                let path = self.files.editor.tabs[idx].key.path.clone();
                 let mut tasks = Vec::new();
-                let mut need_md_images = false;
-                if let Some(TabBody::Text(doc)) =
-                    self.files.editor.tabs.get_mut(idx).map(|t| &mut t.body)
-                {
-                    if let CodeMsg::MouseHover(pt) = ev {
-                        if doc.lsp_server.is_some() {
-                            doc.lsp_overlay.set_hover_position(pt);
-                            doc.editor.lsp_request_hover_at(pt);
+                if let Some(tab) = self.files.editor.tabs.get_mut(idx) {
+                    let tab_key = &tab.key;
+                    if let TabBody::Text(doc) = &mut tab.body {
+                        if let CodeMsg::MouseHover(pt) = ev {
+                            if doc.lsp_server.is_some() {
+                                doc.lsp_overlay.set_hover_position(pt);
+                                doc.editor.lsp_request_hover_at(pt);
+                            }
+                        } else if let CodeMsg::MouseClick(pt) = ev {
+                            if self.keys.cmd_held && doc.lsp_server.is_some() {
+                                doc.editor.lsp_request_definition_at(pt);
+                            }
                         }
-                    } else if let CodeMsg::MouseClick(pt) = ev {
-                        if self.keys.cmd_held && doc.lsp_server.is_some() {
-                            doc.editor.lsp_request_definition_at(pt);
+                        tasks.push(
+                            doc.editor
+                                .update(&ev)
+                                .map(|m| Msg::Files(FilesMsg::Editor(EditorMsg::Event(m)))),
+                        );
+                        if let Some((abs_y, rel_y)) = scroll_sync {
+                            if doc.is_markdown && doc.md_mode == MdMode::Split {
+                                let target_y = if let Some(md) = &doc.md_doc {
+                                    let lh = doc.editor.line_height().max(1.0);
+                                    let top_line = (abs_y / lh).max(0.0) as usize;
+                                    md.scroll_fraction_for_line(top_line)
+                                } else {
+                                    rel_y.clamp(0.0, 1.0)
+                                };
+                                tasks.push(iced::widget::operation::snap_to(
+                                    doc.md_scroll_id.clone(),
+                                    iced::widget::scrollable::RelativeOffset {
+                                        x: 0.0,
+                                        y: target_y,
+                                    },
+                                ));
+                            }
                         }
-                    }
-                    tasks.push(
-                        doc.editor
-                            .update(&ev)
-                            .map(|m| Msg::Files(FilesMsg::Editor(EditorMsg::Event(m)))),
-                    );
-                    if let Some((abs_y, rel_y)) = scroll_sync {
-                        if doc.is_markdown && doc.md_mode == MdMode::Split {
-                            let target_y = if let Some(md) = &doc.md_doc {
-                                let lh = doc.editor.line_height().max(1.0);
-                                let top_line = (abs_y / lh).max(0.0) as usize;
-                                md.scroll_fraction_for_line(top_line)
-                            } else {
-                                rel_y.clamp(0.0, 1.0)
-                            };
-                            tasks.push(iced::widget::operation::snap_to(
-                                doc.md_scroll_id.clone(),
-                                iced::widget::scrollable::RelativeOffset {
-                                    x: 0.0,
-                                    y: target_y,
-                                },
-                            ));
+                        if check_edits {
+                            let content = doc.editor.content();
+                            doc.refresh_diagnostics_from(&tab_key.path, &content);
+                            if doc.is_markdown && doc.md_mode != MdMode::Source {
+                                tasks.push(doc.schedule_markdown_preview(tab_key.clone(), content));
+                            }
                         }
-                    }
-                    if check_edits {
-                        doc.refresh_diagnostics(&path);
-                        need_md_images = doc.sync_markdown_preview();
                     }
                 }
                 if self
@@ -234,9 +358,6 @@ impl App {
                     .is_some_and(OpenFileTab::is_dirty)
                 {
                     self.files.editor.tabs[idx].preview = false;
-                }
-                if need_md_images {
-                    tasks.push(self.request_md_images(idx));
                 }
                 if self.prefs.editor.lsp_enabled {
                     tasks.push(self.pump_lsp_events());

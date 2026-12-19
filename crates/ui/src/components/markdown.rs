@@ -161,6 +161,8 @@ pub struct MdDoc {
     pub blocks: Vec<MdBlock>,
     /// 0-based source line where each top-level block in `blocks` begins.
     pub block_lines: Vec<usize>,
+    /// Prefix-sum estimated Y offsets for each block (`len == blocks.len() + 1`, last = total height).
+    pub block_cum_y: Vec<f32>,
     /// Total source line count (at least 1).
     pub total_lines: usize,
     /// All image URLs referenced in the document (in encounter order, deduplicated).
@@ -204,33 +206,20 @@ impl MdDoc {
     }
 
     /// Maps a 0-based Markdown source line to a rendered preview scroll fraction (`0.0..=1.0`)
-    /// using per-block estimated visual heights (so images, tables, and code blocks stay aligned).
+    /// using precomputed per-block estimated visual height prefix sums (zero allocations per call).
     pub fn scroll_fraction_for_line(&self, source_line: usize) -> f32 {
         if self.blocks.is_empty() || source_line == 0 {
             return 0.0;
         }
-        let mut cum_y = Vec::with_capacity(self.blocks.len() + 1);
-        let mut y = 0.0f32;
-        for b in &self.blocks {
-            cum_y.push(y);
-            y += estimate_block_height(b) + SP3;
-        }
-        let total_h = y.max(1.0);
-        cum_y.push(total_h);
-
         let total_lines = self.total_lines.max(1);
         if source_line >= total_lines.saturating_sub(1) {
             return 1.0;
         }
-
-        let mut idx = 0usize;
-        for (i, &ln) in self.block_lines.iter().enumerate() {
-            if ln <= source_line {
-                idx = i;
-            } else {
-                break;
-            }
-        }
+        let total_h = self.block_cum_y.last().copied().unwrap_or(1.0).max(1.0);
+        let idx = self
+            .block_lines
+            .partition_point(|&ln| ln <= source_line)
+            .saturating_sub(1);
         let start_line = self.block_lines.get(idx).copied().unwrap_or(0);
         let end_line = self
             .block_lines
@@ -240,8 +229,8 @@ impl MdDoc {
             .max(start_line + 1);
         let t = ((source_line.saturating_sub(start_line)) as f32 / (end_line - start_line) as f32)
             .clamp(0.0, 1.0);
-        let y0 = cum_y.get(idx).copied().unwrap_or(0.0);
-        let y1 = cum_y.get(idx + 1).copied().unwrap_or(total_h);
+        let y0 = self.block_cum_y.get(idx).copied().unwrap_or(0.0);
+        let y1 = self.block_cum_y.get(idx + 1).copied().unwrap_or(total_h);
         ((y0 + (y1 - y0) * t) / total_h).clamp(0.0, 1.0)
     }
 }
@@ -346,5 +335,44 @@ name = "protoagent"
         let full: String = inlines.iter().map(|i| i.text.as_str()).collect();
         assert!(full.contains("BUG-1972. (http://example.com/a(b))"));
         assert!(full.ends_with("https://"));
+    }
+
+    #[test]
+    fn scroll_fraction_for_line_matches_cached_prefix_sums() {
+        let empty = MdDoc::parse("");
+        assert_eq!(empty.scroll_fraction_for_line(0), 0.0);
+        assert_eq!(empty.scroll_fraction_for_line(5), 0.0);
+
+        let src = "# Title\n\nParagraph text.\n\n![hero](a.png)\n\n```rust\nfn a() {}\nfn b() {}\n```\n\n| A | B |\n| - | - |\n| 1 | 2 |\n\nEnd.\n";
+        let md = MdDoc::parse(src);
+        assert_eq!(md.block_cum_y.len(), md.blocks.len() + 1);
+        assert_eq!(md.block_cum_y[0], 0.0);
+
+        // Compare against naive recomputation for every source line.
+        let mut naive = Vec::with_capacity(md.blocks.len() + 1);
+        let mut y = 0.0f32;
+        for b in &md.blocks {
+            naive.push(y);
+            y += estimate_block_height(b) + SP3;
+        }
+        let total_h = y.max(1.0);
+        naive.push(total_h);
+        assert_eq!(md.block_cum_y, naive);
+
+        let mut prev = 0.0f32;
+        for line in 0..=md.total_lines {
+            let frac = md.scroll_fraction_for_line(line);
+            assert!(
+                (0.0..=1.0).contains(&frac),
+                "fraction out of range at line {line}: {frac}"
+            );
+            assert!(
+                frac + f32::EPSILON >= prev,
+                "fraction regressed at line {line}: {prev} -> {frac}"
+            );
+            prev = frac;
+        }
+        assert_eq!(md.scroll_fraction_for_line(0), 0.0);
+        assert_eq!(md.scroll_fraction_for_line(md.total_lines), 1.0);
     }
 }

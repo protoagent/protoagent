@@ -470,9 +470,18 @@ impl Builder {
             Some(Frame::Root(b)) => b,
             _ => Vec::new(),
         };
+        let mut block_cum_y = Vec::with_capacity(blocks.len() + 1);
+        let mut y = 0.0f32;
+        for b in &blocks {
+            block_cum_y.push(y);
+            y += estimate_block_height(b) + SP3;
+        }
+        let total_h = y.max(1.0);
+        block_cum_y.push(total_h);
         MdDoc {
             blocks,
             block_lines: self.block_lines,
+            block_cum_y,
             total_lines: self.line_starts.len().max(1),
             images: self.images,
         }

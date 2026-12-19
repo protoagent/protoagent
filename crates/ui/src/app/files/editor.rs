@@ -26,6 +26,11 @@ use protoagent_ui_lib::files_model::{
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+/// Delay before running background `MdDoc::parse` after a content-mutating keystroke.
+const MD_PREVIEW_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(180);
 
 mod disk;
 mod edit;
@@ -79,6 +84,10 @@ pub struct TextDoc {
     pub outline_open: bool,
     /// Text snapshot that `md_doc` was last parsed from, avoiding redundant reparses.
     md_rendered_src: String,
+    /// Monotonic generation counter guarding debounced off-UI-thread Markdown parses.
+    md_parse_gen: u64,
+    /// Shared mirror of `md_parse_gen` so superseded debounced tasks skip `spawn_blocking`.
+    md_parse_latest: Arc<AtomicU64>,
     /// Decoded relative/local images (raster or SVG) referenced inside a Markdown preview.
     pub md_images: HashMap<String, Option<MdImage>>,
     md_images_in_flight: HashSet<String>,
@@ -201,6 +210,8 @@ impl TextDoc {
             md_scroll_id: iced::widget::Id::unique(),
             outline_open: false,
             md_rendered_src,
+            md_parse_gen: 0,
+            md_parse_latest: Arc::new(AtomicU64::new(0)),
             md_images: HashMap::new(),
             md_images_in_flight: HashSet::new(),
             config_diagnostics: diagnostics.clone(),
@@ -271,11 +282,21 @@ impl TextDoc {
         self.diagnostics = merged;
     }
 
+    /// Current Markdown preview parse generation (incremented on scheduled edits and sync parses).
+    pub fn md_parse_gen(&self) -> u64 {
+        self.md_parse_gen
+    }
+
+    /// Re-runs live config diagnostics against an already-fetched buffer snapshot.
+    pub(in crate::app::files) fn refresh_diagnostics_from(&mut self, path: &str, content: &str) {
+        self.config_diagnostics = validate_config(path, content);
+        self.recompute_diagnostics();
+    }
+
     /// Re-runs live config diagnostics and updates `CodeEditor` underlines.
     pub fn refresh_diagnostics(&mut self, path: &str) {
         let content = self.editor.content();
-        self.config_diagnostics = validate_config(path, &content);
-        self.recompute_diagnostics();
+        self.refresh_diagnostics_from(path, &content);
     }
 
     /// Replaces the LSP diagnostics for this tab without clobbering config diagnostics.
@@ -284,18 +305,70 @@ impl TextDoc {
         self.recompute_diagnostics();
     }
 
-    /// Re-parses `md_doc` if this is a Markdown file with a visible preview and the buffer changed.
+    /// Advances the Markdown parse generation and mirrors it to the shared atomic so any earlier
+    /// in-flight debounced task is cancelled before parsing or ignored on completion.
+    fn bump_md_parse_gen(&mut self) -> u64 {
+        self.md_parse_gen = self.md_parse_gen.wrapping_add(1);
+        self.md_parse_latest
+            .store(self.md_parse_gen, Ordering::Release);
+        self.md_parse_gen
+    }
+
+    /// Re-parses `md_doc` synchronously if this is a Markdown file with a visible preview and the
+    /// buffer changed (used for explicit one-shot actions: mode switch, task toggle, image paste,
+    /// rename). Cancels any older in-flight debounced parse.
     fn sync_markdown_preview(&mut self) -> bool {
         if !self.is_markdown || self.md_mode == MdMode::Source {
             return false;
         }
         let current = self.editor.content();
+        self.bump_md_parse_gen();
         if current == self.md_rendered_src && self.md_doc.is_some() {
             return false;
         }
         self.md_doc = Some(MdDoc::parse(&current));
         self.md_rendered_src = current;
         true
+    }
+
+    /// Schedules a debounced background `MdDoc::parse` for `content`, discarding superseded edits
+    /// both before `spawn_blocking` (via `md_parse_latest`) and on arrival (via `md_parse_gen`).
+    pub(in crate::app::files) fn schedule_markdown_preview(
+        &mut self,
+        key: FileTabKey,
+        content: String,
+    ) -> Task<Msg> {
+        if !self.is_markdown || self.md_mode == MdMode::Source {
+            return Task::none();
+        }
+        if content == self.md_rendered_src && self.md_doc.is_some() {
+            return Task::none();
+        }
+        let gen = self.bump_md_parse_gen();
+        let latest = Arc::clone(&self.md_parse_latest);
+        Task::perform(
+            async move {
+                tokio::time::sleep(MD_PREVIEW_DEBOUNCE).await;
+                if latest.load(Ordering::Acquire) != gen {
+                    return None;
+                }
+                tokio::task::spawn_blocking(move || {
+                    let doc = MdDoc::parse(&content);
+                    (content, doc)
+                })
+                .await
+                .ok()
+            },
+            move |res| match res {
+                Some((src, doc)) => Msg::Files(FilesMsg::Editor(EditorMsg::MdPreviewParsed {
+                    key,
+                    gen,
+                    src,
+                    doc,
+                })),
+                None => Msg::Noop,
+            },
+        )
     }
 }
 
@@ -855,6 +928,18 @@ pub enum EditorMsg {
     ShowGitDiff,
     /// Switches the active diff overlay between Unified and side-by-side Split views.
     SetDiffMode(DiffViewMode),
+    /// Updates the virtualized diff overlay viewport scroll offset and height.
+    DiffScrolled {
+        offset_y: f32,
+        viewport_h: f32,
+    },
+    /// Completion of a debounced off-UI-thread `MdDoc::parse` for a Markdown tab.
+    MdPreviewParsed {
+        key: FileTabKey,
+        gen: u64,
+        src: String,
+        doc: MdDoc,
+    },
     /// Opens inline confirmation to revert the active tracked file to `HEAD`.
     RequestRevert,
     /// Executes `Request::GitRevertFile` for the active tracked file.
@@ -926,7 +1011,8 @@ impl App {
             | EditorMsg::LspOverlay(..)
             | EditorMsg::LspRequestCompletion
             | EditorMsg::LspGotoDefinition
-            | EditorMsg::Event(..) => self.handle_editor_edit(msg),
+            | EditorMsg::Event(..)
+            | EditorMsg::MdPreviewParsed { .. } => self.handle_editor_edit(msg),
             EditorMsg::Save { .. }
             | EditorMsg::Saved { .. }
             | EditorMsg::Reload
@@ -936,6 +1022,7 @@ impl App {
             | EditorMsg::ConflictDiffLoaded { .. }
             | EditorMsg::ShowGitDiff
             | EditorMsg::SetDiffMode(_)
+            | EditorMsg::DiffScrolled { .. }
             | EditorMsg::RequestRevert
             | EditorMsg::ConfirmRevert
             | EditorMsg::CancelRevert

@@ -312,7 +312,7 @@ fn git_diff_markers_conflict_diff_and_readonly_daemon_guard() {
         .expect("git diff overlay opened");
     assert!(!overlay.is_conflict);
     assert_eq!(overlay.mode, DiffViewMode::Unified);
-    assert!(overlay.lines.iter().any(|r| r.sign == '+'));
+    assert!(overlay.precomputed.lines.iter().any(|r| r.line.sign == '+'));
 
     let _ = app.handle_files(FilesMsg::Editor(EditorMsg::SetDiffMode(
         DiffViewMode::Split,
@@ -341,9 +341,10 @@ fn git_diff_markers_conflict_diff_and_readonly_daemon_guard() {
         .expect("conflict diff overlay");
     assert!(overlay.is_conflict);
     assert!(overlay
+        .precomputed
         .lines
         .iter()
-        .any(|r| r.text == "fn disk_version() {}"));
+        .any(|r| r.line.text == "fn disk_version() {}"));
 
     let _ = app.handle_files(FilesMsg::Editor(EditorMsg::CloseDiff));
     assert!(app.files.editor.tabs[0]
@@ -794,4 +795,152 @@ fn open_file_tab_with_line_switches_markdown_preview_to_split() {
         app.files.editor.tabs[0].text_doc().map(|d| d.md_mode),
         Some(MdMode::Split)
     );
+}
+
+#[test]
+fn cursor_move_code_msg_skips_diagnostics_and_md_parse() {
+    use iced_code_editor::{ArrowDirection, Message as CodeMsg};
+    use protoagent_ui_lib::files_model::MdMode;
+
+    let mut app = App::default();
+    load_text_tab(&mut app, "/proj/README.md", "# Initial\n\nhello\n", true);
+    let doc = app.files.editor.tabs[0].text_doc().unwrap();
+    assert_eq!(doc.md_mode, MdMode::Split);
+    let gen0 = doc.md_parse_gen();
+    let doc0 = doc.md_doc.clone();
+
+    let non_mutating = [
+        CodeMsg::ArrowKey(ArrowDirection::Right, false),
+        CodeMsg::ArrowKey(ArrowDirection::Down, true),
+        CodeMsg::MouseClick(iced::Point::new(10.0, 10.0)),
+        CodeMsg::Home(false),
+        CodeMsg::End(false),
+        CodeMsg::SelectAll,
+        CodeMsg::Copy,
+        CodeMsg::CanvasFocusGained,
+        CodeMsg::Tick,
+    ];
+    for ev in non_mutating {
+        let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Event(ev)));
+    }
+    let doc = app.files.editor.tabs[0].text_doc().unwrap();
+    assert_eq!(
+        doc.md_parse_gen(),
+        gen0,
+        "cursor/selection/focus CodeMsg events must not schedule MdDoc::parse"
+    );
+    assert_eq!(doc.md_doc, doc0);
+
+    // Content-mutating events schedule a debounced parse (incrementing md_parse_gen).
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Event(CodeMsg::CharacterInput(
+        '!',
+    ))));
+    assert_eq!(
+        app.files.editor.tabs[0].text_doc().unwrap().md_parse_gen(),
+        gen0 + 1
+    );
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Event(CodeMsg::Paste(
+        " more".into(),
+    ))));
+    assert_eq!(
+        app.files.editor.tabs[0].text_doc().unwrap().md_parse_gen(),
+        gen0 + 2
+    );
+}
+
+#[test]
+fn stale_debounced_md_preview_parse_is_ignored() {
+    use iced_code_editor::Message as CodeMsg;
+    use protoagent_ui_lib::components::MdDoc;
+
+    let mut app = App::default();
+    load_text_tab(&mut app, "/proj/notes.md", "# First\n", true);
+    let key = app.files.editor.tabs[0].key.clone();
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Event(CodeMsg::Paste(
+        "# Second\n".into(),
+    ))));
+    let gen1 = app.files.editor.tabs[0].text_doc().unwrap().md_parse_gen();
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Event(CodeMsg::Paste(
+        "# Third\n".into(),
+    ))));
+    let gen2 = app.files.editor.tabs[0].text_doc().unwrap().md_parse_gen();
+    assert!(gen2 > gen1);
+
+    // Stale completion for gen1 must be discarded.
+    let stale_src = "# Stale\n".to_string();
+    let stale_doc = MdDoc::parse(&stale_src);
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::MdPreviewParsed {
+        key: key.clone(),
+        gen: gen1,
+        src: stale_src,
+        doc: stale_doc,
+    }));
+    let cur = app.files.editor.tabs[0]
+        .text_doc()
+        .unwrap()
+        .md_doc
+        .as_ref()
+        .unwrap();
+    assert_eq!(cur.outline()[0].text, "First");
+
+    // Current completion for gen2 applies.
+    let fresh_src = "# Fresh\n".to_string();
+    let fresh_doc = MdDoc::parse(&fresh_src);
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::MdPreviewParsed {
+        key,
+        gen: gen2,
+        src: fresh_src,
+        doc: fresh_doc,
+    }));
+    let updated = app.files.editor.tabs[0]
+        .text_doc()
+        .unwrap()
+        .md_doc
+        .as_ref()
+        .unwrap();
+    assert_eq!(updated.outline()[0].text, "Fresh");
+}
+
+#[test]
+fn diff_overlay_precomputes_once_and_resets_scroll_on_mode_switch() {
+    let mut app = App::default();
+    load_text_tab(&mut app, "/proj/lib.rs", "fn a() {}\n", true);
+    let key = app.files.editor.tabs[0].key.clone();
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::ConflictDiffLoaded {
+        key,
+        disk: Ok("fn old() {}\n".into()),
+    }));
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::DiffScrolled {
+        offset_y: 240.0,
+        viewport_h: 500.0,
+    }));
+    let ov = app.files.editor.tabs[0]
+        .text_doc()
+        .unwrap()
+        .diff_view
+        .as_ref()
+        .unwrap();
+    assert_eq!(ov.scroll_y, 240.0);
+    assert_eq!(ov.viewport_h, 500.0);
+    assert!(!ov.precomputed.is_empty());
+    assert!(!ov.precomputed.split.is_empty());
+    let lines_before = ov.precomputed.lines.len();
+    let split_before = ov.precomputed.split.len();
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::SetDiffMode(
+        DiffViewMode::Split,
+    )));
+    let ov = app.files.editor.tabs[0]
+        .text_doc()
+        .unwrap()
+        .diff_view
+        .as_ref()
+        .unwrap();
+    assert_eq!(ov.mode, DiffViewMode::Split);
+    assert_eq!(ov.scroll_y, 0.0);
+    assert_eq!(ov.viewport_h, 500.0);
+    assert_eq!(ov.precomputed.lines.len(), lines_before);
+    assert_eq!(ov.precomputed.split.len(), split_before);
 }
