@@ -9,9 +9,7 @@ use iced_code_editor::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
-#[cfg(test)]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 /// Maximum queued `LspEvent` items buffered for the UI thread across all servers.
@@ -25,6 +23,7 @@ pub struct LspSubHandle {
     id: u64,
     pub(crate) events: Arc<Mutex<VecDeque<LspEvent>>>,
     pub(crate) wake: Arc<tokio::sync::Notify>,
+    pub(crate) wake_pending: Arc<AtomicBool>,
 }
 
 impl PartialEq for LspSubHandle {
@@ -110,6 +109,8 @@ pub struct LspHub {
     /// Bounded queue fed by per-server forwarder threads for push-based UI wakeup.
     events: Arc<Mutex<VecDeque<LspEvent>>>,
     wake: Arc<tokio::sync::Notify>,
+    /// Coalesces bursts into a single pending `LspWake` until `drain_events` runs.
+    wake_pending: Arc<AtomicBool>,
 }
 
 impl Default for LspHub {
@@ -121,6 +122,7 @@ impl Default for LspHub {
             progress: HashMap::new(),
             events: Arc::new(Mutex::new(VecDeque::new())),
             wake: Arc::new(tokio::sync::Notify::new()),
+            wake_pending: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -142,18 +144,22 @@ fn spawn_forwarder(
     rx: mpsc::Receiver<LspEvent>,
     events: Arc<Mutex<VecDeque<LspEvent>>>,
     wake: Arc<tokio::sync::Notify>,
+    wake_pending: Arc<AtomicBool>,
 ) {
     let name = format!("lsp-fwd-{server_key}");
     let _ = std::thread::Builder::new().name(name).spawn(move || {
         while let Ok(ev) = rx.recv() {
-            {
+            let should_wake = {
                 let mut q = events.lock().unwrap();
                 if q.len() >= MAX_QUEUED_EVENTS {
                     q.pop_front();
                 }
                 q.push_back(ev);
+                !wake_pending.swap(true, Ordering::AcqRel)
+            };
+            if should_wake {
+                wake.notify_one();
             }
-            wake.notify_one();
         }
     });
 }
@@ -175,6 +181,7 @@ impl LspHub {
             id: self.hub_id,
             events: Arc::clone(&self.events),
             wake: Arc::clone(&self.wake),
+            wake_pending: Arc::clone(&self.wake_pending),
         }
     }
 
@@ -200,6 +207,7 @@ impl LspHub {
                         rx,
                         Arc::clone(&self.events),
                         Arc::clone(&self.wake),
+                        Arc::clone(&self.wake_pending),
                     );
                     self.servers.insert(
                         key.clone(),
@@ -236,6 +244,7 @@ impl LspHub {
             rx,
             Arc::clone(&self.events),
             Arc::clone(&self.wake),
+            Arc::clone(&self.wake_pending),
         );
         self.servers.insert(
             (root.to_string(), server_key.to_string()),
@@ -247,7 +256,10 @@ impl LspHub {
     /// Drains all currently queued `LspEvent` messages across running servers without blocking.
     pub fn drain_events(&mut self) -> Vec<LspEvent> {
         let mut q = self.events.lock().unwrap();
-        q.drain(..).collect()
+        let out = q.drain(..).collect();
+        // Reset under the queue lock so events pushed right after this always notify.
+        self.wake_pending.store(false, Ordering::Release);
+        out
     }
 
     /// Drops any running server not present in `active` and clears its progress tokens.
@@ -299,7 +311,9 @@ impl LspHub {
         self.servers.clear();
         self.unavailable.clear();
         self.progress.clear();
-        self.events.lock().unwrap().clear();
+        let mut q = self.events.lock().unwrap();
+        q.clear();
+        self.wake_pending.store(false, Ordering::Release);
     }
 }
 
