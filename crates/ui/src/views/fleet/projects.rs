@@ -238,11 +238,12 @@ fn classify_folder(
     } else {
         format!("{base}/{name}")
     };
-    if app
-        .nodes
-        .get(node)
-        .is_some_and(|nv| nv.home.cards.iter().any(|c| c.path == full))
-    {
+    if app.nodes.get(node).is_some_and(|nv| {
+        nv.home
+            .cards
+            .iter()
+            .any(|c| c.path.trim_end_matches('/') == full.trim_end_matches('/'))
+    }) {
         return FolderKind::Added;
     }
     if project_dirs.iter().any(|x| x == name) {
@@ -475,7 +476,6 @@ pub(super) fn projects_create<'a>(app: &'a App, form: &'a NewProjectForm) -> El<
     let mut path_bar = row![input("~/projects", &form.path_input, true)
         .id(PROJECT_NAME_INPUT)
         .on_input(|s| Msg::Fleet(FleetMsg::ProjectParent(s)))
-        .on_submit(f(FleetMsg::ProjectPathSubmit))
         .width(Length::Fill),]
     .spacing(SP2)
     .align_y(Alignment::Center);
@@ -501,7 +501,6 @@ pub(super) fn projects_create<'a>(app: &'a App, form: &'a NewProjectForm) -> El<
                 input("Folder name…", nf, true)
                     .id(PROJECT_NEW_FOLDER_INPUT)
                     .on_input(|s| Msg::Fleet(FleetMsg::ProjectNewFolderName(s)))
-                    .on_submit(f(FleetMsg::ProjectNewFolderCreate))
                     .width(Length::Fill),
                 btn(
                     "Create",

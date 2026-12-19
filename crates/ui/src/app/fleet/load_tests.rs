@@ -32,6 +32,7 @@ fn validate_and_create_local_dir_and_list() {
         create_local_dir(&tmp.to_string_lossy(), "billing-service").expect("folder creates");
     assert!(std::path::Path::new(&created).is_dir());
     assert!(!std::path::Path::new(&created).join(".protoagent").exists());
+    assert!(create_local_dir(&tmp.to_string_lossy(), "billing-service").is_err());
 
     let proj_dir = tmp.join("existing-proj");
     std::fs::create_dir_all(&proj_dir).unwrap();

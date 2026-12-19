@@ -249,6 +249,7 @@ fn projects_dialog() {
                 error: None,
             },
             new_folder: None,
+            gen: 0,
             error: None,
         }),
     });
