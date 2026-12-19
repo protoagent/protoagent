@@ -330,8 +330,12 @@ impl Manager {
                             for ev in sig.osc7501 {
                                 match ev {
                                     protoagent_core::extract::Osc7501::Query => {
-                                        if let Some(child) = session.child.lock().unwrap().as_ref()
-                                        {
+                                        // Clone the Arc and drop the Session::child lock in a
+                                        // separate statement before the blocking PTY write (in
+                                        // Rust 2021, a temporary guard inside `if let` lives for
+                                        // the whole block).
+                                        let child = session.child.lock().unwrap().clone();
+                                        if let Some(child) = child {
                                             let _ = child
                                                 .write(protoagent_core::extract::OSC7501_REPLY);
                                         }

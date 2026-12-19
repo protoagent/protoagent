@@ -103,6 +103,38 @@ fn project_key(dir: &str) -> Option<String> {
     key_from(&std::fs::read_to_string(Path::new(dir).join(ENV_FILE)).ok()?)
 }
 
+/// RAII guard for `Poller::busy`: clears `busy` even if a fetch panics/unwinds.
+struct BusyGuard<'a> {
+    poller: &'a std::sync::Mutex<Poller>,
+    active: bool,
+}
+
+impl<'a> BusyGuard<'a> {
+    fn new(poller: &'a std::sync::Mutex<Poller>, g: &mut Poller) -> Self {
+        debug_assert!(!g.busy);
+        g.busy = true;
+        Self {
+            poller,
+            active: true,
+        }
+    }
+
+    /// Clears `busy` under an already-held lock guard (avoids a second lock on the happy path).
+    fn release(mut self, g: &mut Poller) {
+        g.busy = false;
+        self.active = false;
+    }
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut g = self.poller.lock().unwrap_or_else(|e| e.into_inner());
+            g.busy = false;
+        }
+    }
+}
+
 /// Answers from the cache after refreshing what is due: `items` are (project dir, issue URL);
 /// each project's URLs are fetched with that project's key. Blocks for the network; the lock
 /// is not held meanwhile, and only one refresh runs at a time.
@@ -111,7 +143,7 @@ pub fn poll(p: &std::sync::Mutex<Poller>, items: &[protoagent_protocol::LinearIt
     let mut out = View::default();
     // URLs due, grouped by key; a project without a key answers right away
     let mut due: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    let start = {
+    let busy = {
         let mut g = p.lock().unwrap();
         for it in items {
             let Some(id) = issue_id(&it.url) else {
@@ -141,12 +173,15 @@ pub fn poll(p: &std::sync::Mutex<Poller>, items: &[protoagent_protocol::LinearIt
                 }
             }
         }
-        g.busy = !due.is_empty();
-        g.busy
+        if !g.busy && !due.is_empty() {
+            Some(BusyGuard::new(p, &mut g))
+        } else {
+            None
+        }
     };
-    if !start {
+    let Some(busy) = busy else {
         return out;
-    }
+    };
     let mut got = Vec::new();
     for (key, list) in &due {
         for chunk in list.chunks(MAX_ALIASES) {
@@ -154,13 +189,13 @@ pub fn poll(p: &std::sync::Mutex<Poller>, items: &[protoagent_protocol::LinearIt
         }
     }
     let mut g = p.lock().unwrap();
-    g.busy = false;
     for (url, e) in got {
         out.entries.insert(url.clone(), e.clone());
         g.cache.insert(url, e);
     }
     // bounded by idle time: an issue no client asked about for an hour is dropped
     g.cache.retain(|_, e| now < e.fetched_at + IDLE);
+    busy.release(&mut g);
     out
 }
 
@@ -386,5 +421,40 @@ mod tests {
         assert!(e.error.contains(".env.proto"), "{}", e.error);
         assert_eq!(e.fetched_at, 0);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn busy_guard_resets_on_release_and_unwind() {
+        let p = std::sync::Mutex::new(Poller::default());
+        {
+            let mut g = p.lock().unwrap();
+            let busy = BusyGuard::new(&p, &mut g);
+            assert!(g.busy);
+            busy.release(&mut g);
+            assert!(!g.busy);
+        }
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut g = p.lock().unwrap();
+            let _busy = BusyGuard::new(&p, &mut g);
+            drop(g);
+            panic!("boom");
+        }));
+        assert!(panicked.is_err());
+        assert!(!p.lock().unwrap().busy);
+    }
+
+    #[test]
+    fn concurrent_poll_while_busy_preserves_busy_flag() {
+        let p = std::sync::Mutex::new(Poller {
+            busy: true,
+            ..Poller::default()
+        });
+        let items = [protoagent_protocol::LinearItem {
+            dir: "/nonexistent".into(),
+            url: "https://linear.app/w/issue/CAN-1".into(),
+        }];
+        let v = poll(&p, &items);
+        assert!(v.entries.is_empty());
+        assert!(p.lock().unwrap().busy, "must not clobber in-flight busy");
     }
 }

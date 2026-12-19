@@ -65,6 +65,44 @@ const REMOTE_TTL: u64 = 300;
 /// Clients name the checkouts: past this many, the ones not asked now are forgotten.
 const REMOTES_MAX: usize = 256;
 
+/// Notified whenever an in-flight `connect()` or `fetch()` clears `Poller::busy`,
+/// letting concurrent `client()` callers wait instead of duplicating handshakes.
+static BUSY_DONE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// RAII guard for `Poller::busy`: clears `busy` and wakes waiters even on panic/unwind.
+struct BusyGuard<'a> {
+    poller: &'a std::sync::Mutex<Poller>,
+    active: bool,
+}
+
+impl<'a> BusyGuard<'a> {
+    fn new(poller: &'a std::sync::Mutex<Poller>, g: &mut Poller) -> Self {
+        debug_assert!(!g.busy);
+        g.busy = true;
+        Self {
+            poller,
+            active: true,
+        }
+    }
+
+    /// Clears `busy` under an already-held lock guard (avoids a second lock on the happy path).
+    fn release(mut self, g: &mut Poller) {
+        g.busy = false;
+        self.active = false;
+        BUSY_DONE.notify_all();
+    }
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut g = self.poller.lock().unwrap_or_else(|e| e.into_inner());
+            g.busy = false;
+            BUSY_DONE.notify_all();
+        }
+    }
+}
+
 /// Answers from the cache after refreshing what `plan` says is due: PR / issue `urls` and the
 /// PRs opened from each (checkout dir, branch) of `heads`. Blocks for the network; the lock is
 /// not held meanwhile, and only one refresh runs at a time. `home` holds the disk cache.
@@ -118,11 +156,10 @@ pub fn poll(
     let keys: Vec<String> = targets.iter().map(Target::key).collect();
     if !g.busy && now >= g.retry_at {
         if g.client.is_none() {
-            g.busy = true;
+            let busy = BusyGuard::new(p, &mut g);
             drop(g);
             let r = connect();
             g = p.lock().unwrap();
-            g.busy = false;
             match r {
                 Ok(c) => {
                     g.client = Some(c);
@@ -139,6 +176,7 @@ pub fn poll(
                     g.problem = Some(e);
                 }
             }
+            busy.release(&mut g);
         }
         if let Some(client) = g.client.clone() {
             let now_utc = protoagent_protocol::now_rfc3339();
@@ -153,11 +191,10 @@ pub fn poll(
                 }
             }
             if !due_targets.is_empty() {
-                g.busy = true;
+                let busy = BusyGuard::new(p, &mut g);
                 drop(g);
                 let r = fetch(&client, &due_targets, now);
                 g = p.lock().unwrap();
-                g.busy = false;
                 match r {
                     Ok(f) => {
                         if !f.entries.is_empty() {
@@ -176,6 +213,7 @@ pub fn poll(
                         g.problem = Some(e);
                     }
                 }
+                busy.release(&mut g);
             }
         }
     }
@@ -195,13 +233,49 @@ pub fn poll(
 }
 
 /// The node's validated client for an explicit action, connecting if needed.
+/// Coordinates with `Poller::busy` so concurrent callers wait for an in-flight
+/// connect instead of running duplicate handshakes.
 pub fn client(p: &std::sync::Mutex<Poller>) -> Result<Client, Problem> {
-    if let Some(c) = p.lock().unwrap().client.clone() {
-        return Ok(c);
+    client_with(p, connect)
+}
+
+fn client_with(
+    p: &std::sync::Mutex<Poller>,
+    do_connect: impl FnOnce() -> Result<Client, Problem>,
+) -> Result<Client, Problem> {
+    let mut g = p.lock().unwrap();
+    let mut waited = false;
+    loop {
+        if let Some(c) = g.client.clone() {
+            return Ok(c);
+        }
+        if !g.busy {
+            if waited {
+                if let Some(problem) = g.problem.clone() {
+                    return Err(problem);
+                }
+            }
+            let busy = BusyGuard::new(p, &mut g);
+            drop(g);
+            let res = do_connect();
+            let mut g = p.lock().unwrap();
+            match res {
+                Ok(c) => {
+                    g.client = Some(c.clone());
+                    g.problem = None;
+                    busy.release(&mut g);
+                    return Ok(c);
+                }
+                Err(e) => {
+                    g.problem = Some(e.clone());
+                    busy.release(&mut g);
+                    return Err(e);
+                }
+            }
+        }
+        g = BUSY_DONE.wait(g).unwrap();
+        waited = true;
     }
-    let c = connect()?;
-    p.lock().unwrap().client = Some(c.clone());
-    Ok(c)
 }
 
 /// After a merge: entries holding `url` refresh on the next poll.
@@ -210,5 +284,110 @@ pub fn invalidate(p: &std::sync::Mutex<Poller>, url: &str) {
         if e.prs.iter().any(|s| s.url == url) {
             e.fetched_at = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn fake_client() -> Client {
+        Client {
+            token: "tok".into(),
+            login: "alice".into(),
+            source: "GITHUB_TOKEN",
+        }
+    }
+
+    #[test]
+    fn busy_guard_resets_on_release_and_unwind() {
+        let p = std::sync::Mutex::new(Poller::default());
+        {
+            let mut g = p.lock().unwrap();
+            let busy = BusyGuard::new(&p, &mut g);
+            assert!(g.busy);
+            busy.release(&mut g);
+            assert!(!g.busy);
+        }
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut g = p.lock().unwrap();
+            let _busy = BusyGuard::new(&p, &mut g);
+            drop(g);
+            panic!("boom");
+        }));
+        assert!(panicked.is_err());
+        assert!(!p.lock().unwrap().busy);
+    }
+
+    #[test]
+    fn client_coalesces_concurrent_connect_calls() {
+        let p = Arc::new(std::sync::Mutex::new(Poller::default()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let p1 = Arc::clone(&p);
+        let c1 = Arc::clone(&calls);
+        let t1 = std::thread::spawn(move || {
+            client_with(&p1, || {
+                c1.fetch_add(1, Ordering::SeqCst);
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(fake_client())
+            })
+        });
+
+        entered_rx.recv().unwrap();
+        let p2 = Arc::clone(&p);
+        let c2 = Arc::clone(&calls);
+        let t2 = std::thread::spawn(move || {
+            client_with(&p2, || {
+                c2.fetch_add(1, Ordering::SeqCst);
+                Ok(fake_client())
+            })
+        });
+
+        // Give t2 a moment to enter the condvar wait while t1 still holds `busy`.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        release_tx.send(()).unwrap();
+
+        let r1 = t1.join().unwrap().unwrap();
+        let r2 = t2.join().unwrap().unwrap();
+        assert_eq!(r1.login, "alice");
+        assert_eq!(r2.login, "alice");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!p.lock().unwrap().busy);
+    }
+
+    #[test]
+    fn client_recovers_after_connecting_thread_panics() {
+        let p = Arc::new(std::sync::Mutex::new(Poller::default()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let p1 = Arc::clone(&p);
+        let t1 = std::thread::spawn(move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                client_with(&p1, || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    panic!("connect boom");
+                })
+            }))
+        });
+
+        entered_rx.recv().unwrap();
+        let p2 = Arc::clone(&p);
+        let t2 = std::thread::spawn(move || client_with(&p2, || Ok(fake_client())));
+
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        release_tx.send(()).unwrap();
+
+        assert!(t1.join().unwrap().is_err());
+        let r2 = t2.join().unwrap().unwrap();
+        assert_eq!(r2.login, "alice");
+        assert!(!p.lock().unwrap().busy);
     }
 }
