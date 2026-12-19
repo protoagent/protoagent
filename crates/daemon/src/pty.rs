@@ -28,6 +28,16 @@ enum Io {
     Pipe(Mutex<Option<std::process::ChildStdout>>),
 }
 
+/// Sends `sig` to the process group leader `pid` and any pre-collected session `members`.
+fn signal_group_and_members(pid: i32, members: &[i32], sig: nix::sys::signal::Signal) {
+    if pid > 0 {
+        let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid), sig);
+        for &m in members {
+            let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(m), sig);
+        }
+    }
+}
+
 /// The process signals of a session leader that runs in its own session (`setsid`).
 fn signals(pid: i32) -> (Signal, Signal) {
     // the group first, then the rest of the session: descendants that moved to their own
@@ -35,10 +45,8 @@ fn signals(pid: i32) -> (Signal, Signal) {
     // keep the session id of the leader
     let signal = move |sig: nix::sys::signal::Signal| {
         if pid > 0 {
-            let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid), sig);
-            for m in protoagent_sys::session_members(pid) {
-                let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(m), sig);
-            }
+            let members = protoagent_sys::session_members(pid);
+            signal_group_and_members(pid, &members, sig);
         }
     };
     (
@@ -178,6 +186,10 @@ impl PtyChild {
             .0
     }
 
+    pub fn is_done(&self) -> bool {
+        *self.done.0.lock().unwrap()
+    }
+
     pub fn write(&self, data: &[u8]) -> std::io::Result<()> {
         match self.writer.lock().unwrap().as_mut() {
             Some(w) => w.write_all(data),
@@ -217,8 +229,16 @@ impl PtyChild {
         (self.terminate)();
     }
 
+    pub fn terminate_with_members(&self, members: &[i32]) {
+        signal_group_and_members(self.pid, members, nix::sys::signal::SIGTERM);
+    }
+
     pub fn kill(&self) {
         (self.force_kill)();
+    }
+
+    pub fn kill_with_members(&self, members: &[i32]) {
+        signal_group_and_members(self.pid, members, nix::sys::signal::SIGKILL);
     }
 }
 

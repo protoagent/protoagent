@@ -210,6 +210,17 @@ impl Session {
     /// replays only delta bytes written concurrently (or falls back to `HEADLESS_TAIL` if a
     /// rotation deleted a segment mid-read), serializes `&s.feed` without cloning, and subscribes.
     pub fn attach_feed_snapshot(&self) -> (Vec<u8>, u64, (u64, crate::hub::HubRx)) {
+        self.attach_feed_snapshot_with_wake(None)
+    }
+
+    pub fn attach_feed_snapshot_with_wake(
+        &self,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> (Vec<u8>, u64, (u64, crate::hub::HubRx)) {
+        let sub = |s: &Self| match &wake {
+            Some(w) => s.hub.subscribe_with_wake(Arc::clone(w)),
+            None => s.hub.subscribe(),
+        };
         // Fast path: feed already built.
         let plan = {
             let mut log = self.log.lock().unwrap();
@@ -218,7 +229,7 @@ impl Session {
                 s.feed.keep_last(FEED_ITEMS);
                 let snap = s.snapshot();
                 let total = log.total_len();
-                let sub = self.hub.subscribe();
+                let sub = sub(self);
                 self.feed_idle_since.store(0, Ordering::Relaxed);
                 return (snap, total, sub);
             }
@@ -260,7 +271,7 @@ impl Session {
         s.feed.keep_last(FEED_ITEMS);
         let snap = s.snapshot();
         let total = log.total_len();
-        let sub = self.hub.subscribe();
+        let sub = sub(self);
         self.feed_idle_since.store(0, Ordering::Relaxed);
         (snap, total, sub)
     }

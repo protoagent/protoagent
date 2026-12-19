@@ -515,6 +515,79 @@ impl Manager {
         Ok(())
     }
 
+    /// Stops all currently running sessions with batched single-pass `/proc` scans for SIGTERM
+    /// and SIGKILL (avoiding N concurrent `/proc` walks and N-thread fan-out on halt/shutdown).
+    pub fn stop_all_running(&self) {
+        let sessions: Vec<Arc<Session>> = self
+            .reg
+            .sessions
+            .read()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        let mut children: Vec<Arc<PtyChild>> = Vec::new();
+        for s in sessions {
+            if s.status() != Status::Running {
+                continue;
+            }
+            s.user_stopped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(child) = s.child.lock().unwrap().clone() {
+                children.push(child);
+            }
+        }
+        if children.is_empty() {
+            return;
+        }
+
+        // Phase 1: close pipe stdin on headless sessions so they flush and exit gracefully.
+        let mut closed_pipe = Vec::new();
+        for child in &children {
+            if child.close_input() {
+                closed_pipe.push(Arc::clone(child));
+            }
+        }
+        if !closed_pipe.is_empty() {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            for child in &closed_pipe {
+                child.wait_done(deadline.saturating_duration_since(std::time::Instant::now()));
+            }
+        }
+
+        // Phase 2: single /proc pass + SIGTERM for everything still alive.
+        children.retain(|c| !c.is_done());
+        if children.is_empty() {
+            return;
+        }
+        let pids: Vec<i32> = children.iter().map(|c| c.pid).collect();
+        let members = protoagent_sys::session_members_map(&pids);
+        for child in &children {
+            let m = members.get(&child.pid).map_or(&[][..], Vec::as_slice);
+            child.terminate_with_members(m);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        for child in &children {
+            child.wait_done(deadline.saturating_duration_since(std::time::Instant::now()));
+        }
+
+        // Phase 3: single /proc pass + SIGKILL for survivors.
+        children.retain(|c| !c.is_done());
+        if children.is_empty() {
+            return;
+        }
+        let pids: Vec<i32> = children.iter().map(|c| c.pid).collect();
+        let members = protoagent_sys::session_members_map(&pids);
+        for child in &children {
+            let m = members.get(&child.pid).map_or(&[][..], Vec::as_slice);
+            child.kill_with_members(m);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        for child in &children {
+            child.wait_done(deadline.saturating_duration_since(std::time::Instant::now()));
+        }
+    }
+
     /// Halt on: no session starts until it is off (the `halted` file, so it outlives the
     /// daemon) and every running one is stopped, all at once. Off: sessions start again.
     pub fn halt(&self, on: bool) -> anyhow::Result<()> {
@@ -530,21 +603,7 @@ impl Manager {
             }
         }
         if on {
-            let running: Vec<String> = self
-                .list()
-                .into_iter()
-                .filter(|s| s.status == Status::Running)
-                .map(|s| s.name)
-                .collect();
-            std::thread::scope(|scope| {
-                for name in &running {
-                    scope.spawn(move || {
-                        if let Err(e) = self.stop(name) {
-                            dwarn!("daemon", "halt: stop {name}: {e:#}");
-                        }
-                    });
-                }
-            });
+            self.stop_all_running();
         }
         // clients read the flag from `Health`, reloaded on a project generation
         self.reg.projects_changed();

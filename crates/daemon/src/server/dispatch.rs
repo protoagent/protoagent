@@ -3,14 +3,15 @@
 
 use super::*;
 use crate::fs::{
-    create_dir_path, create_project, delete_fs_path, find_files, git_file_diff, git_repo_status,
-    git_revert_file, list_dirs, list_files, read_chunk, rename_fs_path, replace_in_files,
-    search_files, stat_file, write_fs_file,
+    create_dir_path, create_project, delete_fs_path, find_files_cancellable, git_file_diff,
+    git_repo_status, git_revert_file, list_dirs, list_files, read_chunk, rename_fs_path,
+    replace_in_files, search_files_cancellable, stat_file, write_fs_file,
 };
 use std::ops::ControlFlow;
+use std::sync::atomic::AtomicBool;
 
 /// One domain's handler: `Break` with the answer to a request it owns, `Continue` with any other.
-type Handler = fn(&Arc<Manager>, Request) -> ControlFlow<ServerResponse, Request>;
+type Handler = fn(&Arc<Manager>, Request, &AtomicBool) -> ControlFlow<ServerResponse, Request>;
 
 const HANDLERS: [Handler; 7] = [
     sessions,
@@ -23,9 +24,18 @@ const HANDLERS: [Handler; 7] = [
 ];
 
 pub(super) fn dispatch(manager: &Arc<Manager>, req: Request) -> ServerResponse {
+    let cancel = AtomicBool::new(false);
+    dispatch_cancellable(manager, req, &cancel)
+}
+
+pub(super) fn dispatch_cancellable(
+    manager: &Arc<Manager>,
+    req: Request,
+    cancel: &AtomicBool,
+) -> ServerResponse {
     let mut req = req;
     for handler in HANDLERS {
-        match handler(manager, req) {
+        match handler(manager, req, cancel) {
             ControlFlow::Break(resp) => return resp,
             ControlFlow::Continue(other) => req = other,
         }
@@ -34,7 +44,11 @@ pub(super) fn dispatch(manager: &Arc<Manager>, req: Request) -> ServerResponse {
 }
 
 /// Session lifecycle, input and screen; daemon health and machine stats.
-fn sessions(manager: &Arc<Manager>, req: Request) -> ControlFlow<ServerResponse, Request> {
+fn sessions(
+    manager: &Arc<Manager>,
+    req: Request,
+    _cancel: &AtomicBool,
+) -> ControlFlow<ServerResponse, Request> {
     let resp = match req {
         Request::List => json_ok(manager.list()),
         Request::Health => json_ok(manager.reg.health(manager.daemon_pid)),
@@ -115,7 +129,11 @@ fn sessions(manager: &Arc<Manager>, req: Request) -> ControlFlow<ServerResponse,
 }
 
 /// File-system requests of the file browser and the project picker (`crate::fs`).
-fn fs(manager: &Arc<Manager>, req: Request) -> ControlFlow<ServerResponse, Request> {
+fn fs(
+    manager: &Arc<Manager>,
+    req: Request,
+    cancel: &AtomicBool,
+) -> ControlFlow<ServerResponse, Request> {
     let resp = match req {
         Request::ReadFile { path, offset, len } => answer(read_chunk(&path, offset, len)),
         Request::WriteFile {
@@ -134,7 +152,7 @@ fn fs(manager: &Arc<Manager>, req: Request) -> ControlFlow<ServerResponse, Reque
         Request::DeletePath { path, recursive } => {
             wrap_ok(delete_fs_path(&manager.reg.home, &path, recursive))
         }
-        Request::FindFiles { root, limit } => answer(find_files(&root, limit)),
+        Request::FindFiles { root, limit } => answer(find_files_cancellable(&root, limit, cancel)),
         Request::SearchFiles {
             root,
             query,
@@ -142,13 +160,14 @@ fn fs(manager: &Arc<Manager>, req: Request) -> ControlFlow<ServerResponse, Reque
             regex,
             include_glob,
             limit,
-        } => answer(search_files(
+        } => answer(search_files_cancellable(
             &root,
             &query,
             case_sensitive,
             regex,
             &include_glob,
             limit,
+            cancel,
         )),
         Request::ReplaceInFiles {
             root,
@@ -183,7 +202,11 @@ fn fs(manager: &Arc<Manager>, req: Request) -> ControlFlow<ServerResponse, Reque
 }
 
 /// Assignment create / open / update / delete and their order.
-fn assignments(manager: &Arc<Manager>, req: Request) -> ControlFlow<ServerResponse, Request> {
+fn assignments(
+    manager: &Arc<Manager>,
+    req: Request,
+    _cancel: &AtomicBool,
+) -> ControlFlow<ServerResponse, Request> {
     let resp = match req {
         Request::AssignmentNew {
             workdir,
@@ -220,7 +243,11 @@ fn assignments(manager: &Arc<Manager>, req: Request) -> ControlFlow<ServerRespon
 }
 
 /// Project list, snapshot and creation; project roles and budgets.
-fn projects(manager: &Arc<Manager>, req: Request) -> ControlFlow<ServerResponse, Request> {
+fn projects(
+    manager: &Arc<Manager>,
+    req: Request,
+    _cancel: &AtomicBool,
+) -> ControlFlow<ServerResponse, Request> {
     let resp = match req {
         Request::Projects => json_ok(protoagent_core::project::summaries(&manager.reg.home)),
         Request::ProjectForget { workdir } => {
@@ -339,7 +366,11 @@ fn projects(manager: &Arc<Manager>, req: Request) -> ControlFlow<ServerResponse,
 }
 
 /// GitHub and Linear polls and PR actions.
-fn integrations(manager: &Arc<Manager>, req: Request) -> ControlFlow<ServerResponse, Request> {
+fn integrations(
+    manager: &Arc<Manager>,
+    req: Request,
+    _cancel: &AtomicBool,
+) -> ControlFlow<ServerResponse, Request> {
     let resp = match req {
         Request::Github {
             urls,
@@ -422,7 +453,11 @@ fn integrations(manager: &Arc<Manager>, req: Request) -> ControlFlow<ServerRespo
 }
 
 /// Pipelines and their runs.
-fn pipelines(manager: &Arc<Manager>, req: Request) -> ControlFlow<ServerResponse, Request> {
+fn pipelines(
+    manager: &Arc<Manager>,
+    req: Request,
+    _cancel: &AtomicBool,
+) -> ControlFlow<ServerResponse, Request> {
     let resp = match req {
         Request::Pipelines { workdir } => answer(manager.pipelines(&workdir)),
         Request::RunStart {
@@ -446,7 +481,11 @@ fn pipelines(manager: &Arc<Manager>, req: Request) -> ControlFlow<ServerResponse
 }
 
 /// Moving an assignment between nodes.
-fn moves(manager: &Arc<Manager>, req: Request) -> ControlFlow<ServerResponse, Request> {
+fn moves(
+    manager: &Arc<Manager>,
+    req: Request,
+    _cancel: &AtomicBool,
+) -> ControlFlow<ServerResponse, Request> {
     let resp = match req {
         Request::MovePlan { workdir, key } => answer(manager.move_plan(&workdir, &key)),
         Request::MoveExport { workdir, key, to } => {

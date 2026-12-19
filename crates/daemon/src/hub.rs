@@ -35,9 +35,17 @@ struct Sub {
     pending: Arc<AtomicUsize>,
     /// set when evicted for exceeding `LAG_LIMIT` so `HubRx` stops without draining stale frames
     lagged: Arc<AtomicBool>,
+    /// optional coalesced wakeup callback (e.g. `mio::Waker`)
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Sub {
+    fn wake(&self) {
+        if let Some(w) = &self.wake {
+            w();
+        }
+    }
+
     /// Queues `ev` (`bytes` of output); false drops the subscriber.
     fn offer(&self, ev: &HubEvent, bytes: usize) -> bool {
         // client too far behind — detach, it re-reads from the tail
@@ -48,9 +56,14 @@ impl Sub {
             > LAG_LIMIT
         {
             self.lagged.store(true, Ordering::Release);
+            self.wake();
             return false;
         }
-        self.tx.send(ev.clone()).is_ok()
+        let ok = self.tx.send(ev.clone()).is_ok();
+        if ok {
+            self.wake();
+        }
+        ok
     }
 }
 
@@ -102,6 +115,16 @@ impl Hub {
     }
 
     pub fn subscribe(&self) -> (u64, HubRx) {
+        self.subscribe_inner(None)
+    }
+
+    /// Like [`Self::subscribe`], invoking `wake` whenever an event is queued or the subscriber
+    /// is evicted for lagging behind `LAG_LIMIT`.
+    pub fn subscribe_with_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) -> (u64, HubRx) {
+        self.subscribe_inner(Some(wake))
+    }
+
+    fn subscribe_inner(&self, wake: Option<Arc<dyn Fn() + Send + Sync>>) -> (u64, HubRx) {
         let (tx, rx) = crossbeam_channel::unbounded();
         let pending = Arc::new(AtomicUsize::new(0));
         let lagged = Arc::new(AtomicBool::new(false));
@@ -110,6 +133,7 @@ impl Hub {
             tx,
             pending: Arc::clone(&pending),
             lagged: Arc::clone(&lagged),
+            wake,
         };
         self.subs.lock().unwrap().insert(id, sub);
         (

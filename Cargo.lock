@@ -3772,6 +3772,7 @@ dependencies = [
  "base64 0.22.1",
  "crossbeam-channel",
  "libc",
+ "mio",
  "nix 0.29.0",
  "portable-pty",
  "protoagent-core",

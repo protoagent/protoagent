@@ -16,8 +16,9 @@ Map of code and docs — [`INDEX.md`](INDEX.md).
    in a documented way, never silently.
 4. **`core` is a synchronous library without tokio**: runs in the daemon, CLI, and UI, and is tested synchronously.
    Pure logic is separated from IO (e.g., `pipeline/next.rs`: no IO and no clock).
-5. **No async runtime in the daemon** — only `std::thread`. `tokio::process` conflicts with the
-   `waitpid(-1)` reaper loop. tokio — only in the UI.
+5. **No async runtime in the daemon** — only `std::thread` and a non-blocking `mio` event loop
+   for client sockets (Issue #775, Option 1 chosen over `tokio::net`). `tokio::process` conflicts
+   with the `waitpid(-1)` reaper loop. `tokio` stays strictly in the UI.
 6. **UI talks to the daemon only via `crates/ui/src/daemon.rs`** (`Daemon::for_node`); to the daemon
    client — via `core::client`.
 7. **Zero HTML** in the product. HTML is only for mockups in `docs/ui/mockup/`.

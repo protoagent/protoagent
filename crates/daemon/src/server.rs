@@ -39,7 +39,11 @@ fn shrink_buf(buf: &mut Vec<u8>) {
 }
 
 mod dispatch;
+mod event_loop;
+mod worker_pool;
 use dispatch::dispatch;
+pub use event_loop::serve_listener;
+pub use event_loop::serve_listener_with_timeouts;
 
 /// Exclusive "I am this home's daemon" lock for the process lifetime.
 /// Checking the socket alone is not enough: on restart the window and CLI can start
@@ -76,6 +80,8 @@ pub fn run() -> anyhow::Result<()> {
     }
     let _ = std::fs::remove_file(&sock);
     let daemon_pid = std::process::id() as i32;
+    let nofile = protoagent_sys::raise_nofile_limit(65_536);
+    ddebug!("daemon", "RLIMIT_NOFILE soft limit: {nofile}");
     // orphaned agent processes are re-parented to the daemon, so the reaper collects them
     protoagent_sys::become_subreaper()?;
     let manager = Arc::new(Manager::new(home.clone(), daemon_pid));
@@ -125,45 +131,13 @@ pub fn run() -> anyhow::Result<()> {
                 // snapshot with running → the next start will resume them (resume-on-start)
                 manager.reg.persist_now();
                 manager.shutdown.store(true, Ordering::SeqCst);
-                std::thread::scope(|scope| {
-                    for info in manager.list() {
-                        if info.status == Status::Running {
-                            let m = &manager;
-                            scope.spawn(move || m.stop(&info.name));
-                        }
-                    }
-                });
+                manager.stop_all_running();
                 let _ = std::fs::remove_file(&sock);
                 std::process::exit(0);
             }
         });
     }
-    let active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    for stream in listener.incoming() {
-        match stream {
-            Ok(s) => {
-                let Some(slot) = ConnSlot::try_acquire(&active_conns, MAX_CONNS) else {
-                    dwarn!(
-                        "daemon",
-                        "connection limit ({MAX_CONNS}) reached, dropping client"
-                    );
-                    continue;
-                };
-                let manager = Arc::clone(&manager);
-                if let Err(e) = std::thread::Builder::new()
-                    .name("conn".into())
-                    .spawn(move || {
-                        let _slot = slot;
-                        serve(manager, s);
-                    })
-                {
-                    dwarn!("daemon", "spawn conn thread: {e}");
-                }
-            }
-            Err(e) => dwarn!("daemon", "accept: {e}"),
-        }
-    }
-    Ok(())
+    serve_listener(manager, listener)
 }
 
 /// Upper bound on concurrent daemon client connections to prevent thread exhaustion.
@@ -174,10 +148,12 @@ const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5)
 /// Attach tail/live frames) before the daemon drops the stalled client.
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+#[cfg(test)]
 struct ConnSlot {
     counter: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+#[cfg(test)]
 impl ConnSlot {
     fn try_acquire(counter: &Arc<std::sync::atomic::AtomicUsize>, max: usize) -> Option<Self> {
         let mut cur = counter.load(Ordering::Relaxed);
@@ -197,6 +173,7 @@ impl ConnSlot {
     }
 }
 
+#[cfg(test)]
 impl Drop for ConnSlot {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::AcqRel);
@@ -505,6 +482,97 @@ fn watch_stream(manager: &Arc<Manager>, w: &mut UnixStream) {
 /// Phases, in wire order: the replay (`Gap`, tail frames, `tail_end`), the status of a
 /// session that is already over, then live output with client input on its own thread,
 /// and the end (final status, unsubscribe, socket shutdown).
+/// Snapshot and live subscription prepared atomically for an attach stream.
+pub(super) struct PreparedAttach {
+    pub(super) tail: Vec<u8>,
+    pub(super) size: Option<(u16, u16)>,
+    pub(super) replay: Replay,
+    pub(super) total: u64,
+    pub(super) sub_id: u64,
+    pub(super) rx: crate::hub::HubRx,
+}
+
+/// Atomically captures the attach tail (or feed/VT100 snapshot), snapshot dimensions,
+/// replay mode, log cursor, and a `Hub` subscription under the session's `log` lock.
+pub(super) fn prepare_attach(
+    session: &Arc<crate::registry::Session>,
+    after_off: u64,
+    feed: bool,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> PreparedAttach {
+    let subscribe = |s: &crate::registry::Session| match &wake {
+        Some(w) => s.hub.subscribe_with_wake(Arc::clone(w)),
+        None => s.hub.subscribe(),
+    };
+    let stopped = session.status() == Status::Stopped;
+    if session.headless && feed && after_off == 0 {
+        let (tail, total, (sub_id, rx)) = session.attach_feed_snapshot_with_wake(wake);
+        return PreparedAttach {
+            tail,
+            size: None,
+            replay: Replay::Snapshot,
+            total,
+            sub_id,
+            rx,
+        };
+    }
+    let mut log = session.log.lock().unwrap();
+    let total = log.total_len();
+    let replay = replay_from(after_off, total);
+    if session.headless && feed && matches!(replay, Replay::Snapshot | Replay::Gap) {
+        drop(log);
+        let (tail, total, (sub_id, rx)) = session.attach_feed_snapshot_with_wake(wake);
+        return PreparedAttach {
+            tail,
+            size: None,
+            replay,
+            total,
+            sub_id,
+            rx,
+        };
+    }
+    // Subscribe before reading `size()` / `screen_locked()` so any concurrent
+    // `Session::resize` either precedes the snapshot or arrives as `HubEvent::Size`.
+    let (sub_id, rx) = subscribe(session);
+    let (tail, size) = match replay {
+        Replay::Missed(n) => (
+            log.tail(n as usize),
+            (!session.headless).then(|| session.size()),
+        ),
+        // headless output is raw NDJSON, never a VT100 screen snapshot
+        Replay::Snapshot | Replay::Gap if session.headless => {
+            (log.tail(crate::registry::HEADLESS_TAIL), None)
+        }
+        _ if stopped => {
+            let scr = session.screen_locked(&mut log);
+            (scr.snapshot(), Some(scr.size()))
+        }
+        // a screen still pending would be built at 80×24, not the width the log was drawn
+        // for; the client parses the raw tail at its own size instead.
+        // shortcut: a peek that built the screen first brings the 80×24 snapshot back;
+        // persist the PTY size if that shows up
+        Replay::Snapshot | Replay::Gap
+            if session
+                .screen_pending
+                .load(std::sync::atomic::Ordering::Acquire) =>
+        {
+            (log.tail(crate::registry::SCREEN_TAIL), Some(session.size()))
+        }
+        Replay::Snapshot | Replay::Gap => {
+            let scr = session.screen_locked(&mut log);
+            (scr.snapshot(), Some(scr.size()))
+        }
+    };
+    PreparedAttach {
+        tail,
+        size,
+        replay,
+        total,
+        sub_id,
+        rx,
+    }
+}
+
 fn attach_stream(
     manager: &Arc<Manager>,
     r: BufReader<UnixStream>,
@@ -528,58 +596,14 @@ fn attach_stream(
         }
     };
 
-    // Tail, position, and subscription are under the log lock: the session reader writes the
-    // log and broadcasts under the same lock, so there are no gaps/duplicates between tail and live.
-    // a stopped session shows the daemon's screen, not the raw log: the log was drawn for sizes
-    // the pane no longer has, and replayed at another width its redraws overlap
-    let stopped = session.status() == Status::Stopped;
-    let (tail, size, replay, total, (sub_id, rx)) = if session.headless && feed && after_off == 0 {
-        let (snap, total, sub) = session.attach_feed_snapshot();
-        (snap, None, Replay::Snapshot, total, sub)
-    } else {
-        let mut log = session.log.lock().unwrap();
-        let total = log.total_len();
-        let replay = replay_from(after_off, total);
-        if session.headless && feed && matches!(replay, Replay::Snapshot | Replay::Gap) {
-            drop(log);
-            let (snap, total, sub) = session.attach_feed_snapshot();
-            (snap, None, replay, total, sub)
-        } else {
-            // Subscribe before reading `size()` / `screen_locked()` so any concurrent
-            // `Session::resize` either precedes the snapshot or arrives as `HubEvent::Size`.
-            let sub = session.hub.subscribe();
-            let (tail, size) = match replay {
-                Replay::Missed(n) => (
-                    log.tail(n as usize),
-                    (!session.headless).then(|| session.size()),
-                ),
-                // headless output is raw NDJSON, never a VT100 screen snapshot
-                Replay::Snapshot | Replay::Gap if session.headless => {
-                    (log.tail(crate::registry::HEADLESS_TAIL), None)
-                }
-                _ if stopped => {
-                    let scr = session.screen_locked(&mut log);
-                    (scr.snapshot(), Some(scr.size()))
-                }
-                // a screen still pending would be built at 80×24, not the width the log was drawn
-                // for; the client parses the raw tail at its own size instead.
-                // shortcut: a peek that built the screen first brings the 80×24 snapshot back;
-                // persist the PTY size if that shows up
-                Replay::Snapshot | Replay::Gap
-                    if session
-                        .screen_pending
-                        .load(std::sync::atomic::Ordering::Acquire) =>
-                {
-                    (log.tail(crate::registry::SCREEN_TAIL), Some(session.size()))
-                }
-                Replay::Snapshot | Replay::Gap => {
-                    let scr = session.screen_locked(&mut log);
-                    (scr.snapshot(), Some(scr.size()))
-                }
-            };
-            (tail, size, replay, total, sub)
-        }
-    };
+    let PreparedAttach {
+        tail,
+        size,
+        replay,
+        total,
+        sub_id,
+        rx,
+    } = prepare_attach(&session, after_off, feed, None);
     let mut unsub = HubUnsub::new(Arc::clone(&session), sub_id);
     if !send_tail(w, &tail, size, replay, after_off, total) || send_ended(w, &session) {
         // the client is gone, or a finished session has no live events: no thread to hold
@@ -646,7 +670,7 @@ const TAIL_MAX: u64 = 512 * 1024;
 
 /// What an attach replays before live output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Replay {
+pub(super) enum Replay {
     /// `after_off == 0`: a client starting from a blank terminal gets the screen as it is
     /// now, not a replay that starts mid-screen without the modes set at startup.
     Snapshot,

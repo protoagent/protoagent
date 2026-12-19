@@ -57,8 +57,9 @@ in create/ensure/fork is under `Manager::spawn_lock`.
 | `discover-<name>` (per session without id) | discover agent session id → sessions.json + assignment file | up to 10 min |
 | `reaper` (single) | blocking `waitpid(-1)`; ECHILD → sleep 500ms | exit code → `exits`; leader exited → SIGTERM to group, after 1s SIGKILL; ZOMBIES=0 |
 | `watchdog` (single) | RSS/pids/CPU/disk/shmem by session's own cgroup or by sid (`sys::processes`); agent tmp dir every 10s; prune `exits`; notify watchers | 1 sec tick |
-| `conn` (per connection) | handshake → requests / attach / watch | — |
-| `in-<name>` (per attach) | client input and resize → PTY; unsubscribes on client EOF so idle attaches tear down immediately | — |
+| `mio-server` (single) | non-blocking `mio` event loop for all client sockets (handshake, control, `Watch`, `Attach` live output & input) with zero per-connection or per-attach threads (Option 1 chosen over `tokio` to preserve `ARCHITECTURE.md` §1.5 and isolate `waitpid(-1)`) | up to `MAX_CONNS = 512` sockets |
+| `watch-notifier` (single) | waits on `Registry::wait_change` and wakes the `mio` loop via coalesced `LoopWaker` | — |
+| `rpc-worker-*` (bounded pool) | executes blocking control RPCs (`fs`, `git`, `github`, `control`, etc.) with cooperative cancellation for `FindFiles` / `SearchFiles` when the client disconnects | `clamp(cores, 4, 16)` threads, queue 256 |
 | `engine` (single) | sole writer of `run.json`: events (handoff, actions, session state) → `pipeline::next` → actions; pipeline.md | woken by message, registry change, or 1s tick |
 | `pipeline-watch` (single) | registry changes → `engine` | — |
 | `summarizer` (single, from first `project {summarize}`) | session summaries one by one: `core::summary::make` (`claude -p --model claude-haiku-5-5` / `agy -p --model "Gemini 3.8 Flash (Low)"`, falling back to `conversation_summaries.db` for `agy`); does not re-queue a pending assignment or one that failed on the same transcript | queue 64; ~5 s and ~$0.003 per summary |
