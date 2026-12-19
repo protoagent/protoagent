@@ -314,6 +314,18 @@ fn serve_with_timeouts(
             return;
         }
 
+        if let Request::WatchDelta = req {
+            let resp = ServerResponse {
+                ok: true,
+                id: req_id,
+                ..Default::default()
+            };
+            if write_response(&mut w, &resp, &mut send_buf).is_ok() {
+                watch_delta_stream(&manager, &mut w);
+            }
+            return;
+        }
+
         let mut resp = dispatch(&manager, req);
         resp.id = req_id;
         if write_response(&mut w, &resp, &mut send_buf).is_err() {
@@ -474,6 +486,54 @@ fn watch_stream(manager: &Arc<Manager>, w: &mut UnixStream) {
             written = std::time::Instant::now();
         }
         seen = manager.reg.wait_change(seen, HEARTBEAT);
+    }
+}
+
+/// Delta watch connection: initial `Snapshot`, then `Delta` frames with `changed`/`removed`
+/// sessions and revision counters, or a tiny `Ping` keepalive after 5 s of idle time.
+fn watch_delta_stream(manager: &Arc<Manager>, w: &mut UnixStream) {
+    const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(5);
+    const PING: &[u8] = br#"{"type":"ping"}"#;
+    let mut seen = manager.reg.generation();
+    let mut last = manager.watch_snapshot(seen);
+    if write_frame(w, &last.snapshot_bytes, false).is_err() {
+        return;
+    }
+    let mut written = std::time::Instant::now();
+    loop {
+        let next = manager.reg.wait_change(seen, HEARTBEAT);
+        let due_hb = written.elapsed() >= HEARTBEAT;
+        if next != seen {
+            seen = next;
+            let snap = manager.watch_snapshot(seen);
+            let (changed, removed) = crate::manager::diff_sessions(&last.sessions, &snap.sessions);
+            let rev_changed = last.revisions() != snap.revisions();
+            last = Arc::clone(&snap);
+            if !changed.is_empty() || !removed.is_empty() || rev_changed {
+                let frame = protoagent_protocol::WatchDeltaFrame::Delta {
+                    changed,
+                    removed,
+                    projects_gen: snap.projects_gen,
+                    health_rev: snap.health_rev,
+                    machine_rev: snap.machine_rev,
+                    github_rev: snap.github_rev,
+                    linear_rev: snap.linear_rev,
+                };
+                if let Ok(bytes) = serde_json::to_vec(&frame) {
+                    if write_frame(w, &bytes, false).is_err() {
+                        return;
+                    }
+                    written = std::time::Instant::now();
+                }
+                continue;
+            }
+        }
+        if due_hb {
+            if write_frame(w, PING, false).is_err() {
+                return;
+            }
+            written = std::time::Instant::now();
+        }
     }
 }
 

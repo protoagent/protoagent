@@ -160,3 +160,238 @@ fn idle_daemon_does_not_churn_registry_generation() {
     );
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn watch_delta_streams_snapshot_deltas_and_revisions() {
+    use protoagent_protocol::client::WatchEvent;
+    use protoagent_protocol::WatchDeltaFrame;
+
+    let home = common::temp_home("pa-watch-delta");
+    let sock = home.join("daemon.sock");
+    let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
+    manager.start_background_tasks();
+    common::listen(&manager, &sock);
+    let workdir = home.join("work");
+    let agents = workdir.join(".protoagent").join("agents.d");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join("idle.toml"),
+        "name = \"idle\"\nlaunch = \"sleep 100\"\n\n[detect]\nkind = \"none\"\n",
+    )
+    .unwrap();
+
+    // Raw delta stream to assert `changed` omits unchanged siblings.
+    let mut raw = Connection::connect_to(&sock)
+        .unwrap()
+        .watch_delta()
+        .unwrap();
+    let mut client = Connection::connect_to(&sock).unwrap().watch_best().unwrap();
+    assert!(client.is_delta());
+
+    match raw.next_frame().unwrap() {
+        WatchDeltaFrame::Snapshot {
+            sessions,
+            health_rev,
+            machine_rev,
+            ..
+        } => {
+            assert!(sessions.is_empty());
+            assert!(health_rev >= 1 && machine_rev >= 1);
+        }
+        other => panic!("expected snapshot, got {other:?}"),
+    }
+    let init_health_rev = match client.next_event().unwrap() {
+        WatchEvent::Update {
+            sessions: Some(list),
+            revisions,
+        } => {
+            assert!(list.is_empty());
+            revisions.health_rev.expect("health_rev")
+        }
+        other => panic!("expected initial update, got {other:?}"),
+    };
+
+    manager
+        .create(
+            "a",
+            "idle",
+            &workdir.to_string_lossy(),
+            None,
+            BTreeMap::new(),
+        )
+        .unwrap();
+    let wait_raw = |raw: &mut protoagent_protocol::client::WatchDeltaStream,
+                    pred: &dyn Fn(&WatchDeltaFrame) -> bool| {
+        let t0 = std::time::Instant::now();
+        loop {
+            assert!(
+                t0.elapsed() < Duration::from_secs(5),
+                "timed out waiting for delta"
+            );
+            let f = raw.next_frame().unwrap();
+            if pred(&f) {
+                return f;
+            }
+        }
+    };
+    let _ = wait_raw(
+        &mut raw,
+        &|f| matches!(f, WatchDeltaFrame::Delta { changed, .. } if changed.iter().any(|s| s.name == "a")),
+    );
+
+    manager
+        .create(
+            "b",
+            "idle",
+            &workdir.to_string_lossy(),
+            None,
+            BTreeMap::new(),
+        )
+        .unwrap();
+    let added_b = wait_raw(
+        &mut raw,
+        &|f| matches!(f, WatchDeltaFrame::Delta { changed, .. } if changed.iter().any(|s| s.name == "b")),
+    );
+    if let WatchDeltaFrame::Delta {
+        changed, removed, ..
+    } = added_b
+    {
+        assert!(
+            !changed.iter().any(|s| s.name == "a"),
+            "unchanged sibling 'a' should not be resent in delta: {changed:?}"
+        );
+        assert!(removed.is_empty());
+    }
+
+    manager.delete("a").unwrap();
+    let removed_a = wait_raw(
+        &mut raw,
+        &|f| matches!(f, WatchDeltaFrame::Delta { removed, .. } if removed.iter().any(|n| n == "a")),
+    );
+    if let WatchDeltaFrame::Delta {
+        changed, removed, ..
+    } = removed_a
+    {
+        assert!(removed.iter().any(|n| n == "a"));
+        assert!(!changed.iter().any(|s| s.name == "b"));
+    }
+
+    // Drain WatchClient until it reflects {"b"} and check health_rev advanced on halt(true).
+    manager.halt(true).unwrap();
+    let t0 = std::time::Instant::now();
+    let mut saw_b_only = false;
+    let mut saw_health_bump = false;
+    while t0.elapsed() < Duration::from_secs(5) && !(saw_b_only && saw_health_bump) {
+        if let WatchEvent::Update {
+            sessions,
+            revisions,
+        } = client.next_event().unwrap()
+        {
+            if let Some(list) = sessions {
+                let names: Vec<&str> = list.iter().map(|s| s.name.as_str()).collect();
+                if names == vec!["b"] {
+                    saw_b_only = true;
+                }
+            }
+            if revisions.health_rev.is_some_and(|r| r > init_health_rev) {
+                saw_health_bump = true;
+            }
+        }
+    }
+    assert!(saw_b_only, "WatchClient did not converge to [\"b\"]");
+    assert!(saw_health_bump, "halt(true) did not bump health_rev");
+    let _ = manager.stop("b");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn watch_delta_idle_heartbeat_is_tiny_ping() {
+    use protoagent_protocol::WatchDeltaFrame;
+
+    let home = common::temp_home("pa-watch-delta-ping");
+    let sock = home.join("daemon.sock");
+    let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
+    manager.start_background_tasks();
+    common::listen(&manager, &sock);
+    let mut watch = Connection::connect_to(&sock)
+        .unwrap()
+        .watch_delta()
+        .unwrap();
+    assert!(matches!(
+        watch.next_frame().unwrap(),
+        WatchDeltaFrame::Snapshot { .. }
+    ));
+    let (tx, rx) = crossbeam_channel::unbounded();
+    std::thread::spawn(move || {
+        let _ = tx.send(watch.next_frame().ok());
+    });
+    let frame = rx
+        .recv_timeout(Duration::from_secs(8))
+        .expect("no ping heartbeat within 8 s")
+        .expect("stream closed");
+    assert_eq!(frame, WatchDeltaFrame::Ping);
+    assert_eq!(serde_json::to_vec(&frame).unwrap(), br#"{"type":"ping"}"#);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn watch_best_falls_back_to_legacy_watch_when_cap_absent() {
+    use protoagent_protocol::client::WatchEvent;
+    use protoagent_protocol::{
+        read_frame, read_json, write_json, Hello, HelloAck, Request, SessionsUpdate, WireRequest,
+        PROTO_VERSION,
+    };
+    use std::os::unix::net::UnixListener;
+
+    let home = common::temp_home("pa-watch-fallback");
+    let sock = home.join("old.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let srv = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let _hello: Hello = read_json(&mut s).unwrap();
+        write_json(
+            &mut s,
+            &HelloAck {
+                proto: PROTO_VERSION,
+                server: "old".into(),
+                caps: Some(vec![]),
+            },
+        )
+        .unwrap();
+        let (_, payload) = read_frame(&mut s).unwrap();
+        let wire = WireRequest::from_slice(&payload).unwrap();
+        assert!(
+            matches!(wire.action, Request::Watch),
+            "expected legacy Watch when watch_delta cap absent, got {:?}",
+            wire.action
+        );
+        write_json(&mut s, &serde_json::json!({"id": wire.id, "ok": true})).unwrap();
+        let update = SessionsUpdate {
+            sessions: vec![],
+            projects_gen: Some(3),
+        };
+        write_json(&mut s, &update).unwrap();
+        // Identical heartbeat frame should map to WatchEvent::Keepalive.
+        write_json(&mut s, &update).unwrap();
+    });
+
+    let mut client = Connection::connect_to(&sock).unwrap().watch_best().unwrap();
+    assert!(!client.is_delta());
+    match client.next_event().unwrap() {
+        WatchEvent::Update {
+            sessions: Some(list),
+            revisions,
+        } => {
+            assert!(list.is_empty());
+            assert_eq!(revisions.projects_gen, Some(3));
+            assert_eq!(revisions.health_rev, None);
+        }
+        other => panic!("expected initial legacy update, got {other:?}"),
+    }
+    assert!(matches!(
+        client.next_event().unwrap(),
+        WatchEvent::Keepalive
+    ));
+    srv.join().unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+}

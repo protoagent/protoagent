@@ -24,8 +24,8 @@ replies `HelloAck{proto, server}`. `proto != PROTO_VERSION` (2) → ack with
 `server: "incompatible (want 2)"` and connection closes. `auth` is ignored for now (M6).
 
 `HelloAck.caps` (optional, since #614): which of the requests named in
-`protoagent_protocol::cap` this daemon knows — today `assignments`, `linear`, `hook`,
-`read_file`, `write_file`, `move_read_packed`. Absent (an older daemon) means "unknown": the client sends the request and falls
+`protoagent_protocol::cap` this daemon knows — including `assignments`, `linear`, `hook`,
+`read_file`, `write_file`, `move_read_packed`, `watch_delta`, etc. (see `cap::ALL`). Absent (an older daemon) means "unknown": the client sends the request and falls
 back on `is_unknown_request`. Present, a missing `cap` name means the daemon lacks that request:
 `Connection::lacks(cap)` lets the client take its fallback without sending it. The list covers
 only names defined in `cap`; it says nothing about other requests. Other `is_unknown_request`
@@ -87,7 +87,8 @@ move_write {token, name, off, data}  // write chunk of package file on target no
 move_read_packed {token, name, off}  // ≤ MOVE_CHUNK_PACKED (2 MB) bytes of package file: deflate + base64 (pack_chunk)
 move_write_packed {token, name, off, data} // move_write with data from pack_chunk (cap `move_read_packed`)
 move_import {workdir, package}       // final step on target: unpack, start; new assignment
-watch                                // connect → SessionsUpdate stream
+watch                                // connect → SessionsUpdate stream (legacy full-list)
+watch_delta                          // connect → WatchDeltaFrame stream (cap `watch_delta`)
 attach  {name, after_off, feed?, mode?} // connect → output stream (mode: interactive|read_only|follow; omitted when interactive)
 ```
 
@@ -158,6 +159,34 @@ the open projects (the current one and the selected session's) only when it move
 reload while focused; a project that becomes open again is reloaded at once. Backward compatible: an
 old client ignores the field; a new client of an old daemon sees no field and polls every 2 s.
 The counter restarts with the daemon; the client compares per watch connection.
+
+#### Incremental delta watch (`watch_delta`, `cap::WATCH_DELTA`, since #776)
+
+New clients call `Connection::watch_best()`, which opens `Request::WatchDelta` when supported and
+falls back transparently to legacy `Request::Watch` when `HelloAck::caps` omits `watch_delta` or
+returns `is_unknown_request`. Legacy `Request::Watch` stays unchanged for older clients.
+
+After `watch_delta` → ack, the server sends tagged JSON `WatchDeltaFrame` messages:
+
+```json
+// 1. Immediate initial snapshot
+{"type":"snapshot","sessions":[...],"projects_gen":1,"health_rev":1,"machine_rev":1,"github_rev":1,"linear_rev":1}
+
+// 2. Subsequent change (empty `changed`/`removed` arrays are omitted)
+{"type":"delta","changed":[...],"removed":["old"],"projects_gen":2,"health_rev":2,"machine_rev":2,"github_rev":1,"linear_rev":1}
+
+// 3. Idle keepalive sent 5 s after the last write (15 bytes instead of resending the full list)
+{"type":"ping"}
+```
+
+Revision counters (`health_rev`, `machine_rev`, `github_rev`, `linear_rev`) start at `1` on daemon
+start and advance only when the corresponding state changes (`health_rev` on session lifecycle or
+`halt`; `machine_rev` on session lifecycle or metrics ticks; `github_rev` on cache invalidations
+such as PR merges/actions; `linear_rev` on Linear state changes). Clients compute deltas once per
+generation pair across watchers and fetch `Health`/`Machine`/`Github`/`Linear` only when the
+matching revision moves (or targets change / fallback interval expires). On idle remote nodes
+with no PR/branch targets, steady-state traffic drops to the 15-byte `{"type":"ping"}` keepalive
+every 5 s.
 
 ### Attach connection
 

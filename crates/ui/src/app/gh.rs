@@ -14,6 +14,9 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 const GITHUB_CACHE_MAX: usize = 512;
 const GITHUB_REMOTES_MAX: usize = 128;
 const LINEAR_ENTRIES_MAX: usize = 256;
+const GITHUB_FOCUSED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+const GITHUB_BG_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(120);
+const LINEAR_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// What the views read: the cache, who we are, and why GitHub may be unavailable.
 #[derive(Default)]
@@ -32,6 +35,10 @@ pub struct Gh {
     /// GitHub (owner, repo) of a session's cwd; None = not a GitHub checkout
     remotes: HashMap<String, Option<(String, String)>>,
     remotes_lru: VecDeque<String>,
+    /// last poll timestamp and revision/target state to suppress idle remote polling
+    pub(crate) last_polled: Option<std::time::Instant>,
+    pub(crate) last_rev: Option<u64>,
+    pub(crate) last_targets_hash: u64,
 }
 
 /// Linear issue status of a node: what its daemon answered to `linear`.
@@ -42,6 +49,23 @@ pub struct Linear {
     entries_lru: VecDeque<String>,
     /// one request in flight at most
     busy: bool,
+    /// last poll timestamp and revision/item state to suppress idle remote polling
+    pub(crate) last_polled: Option<std::time::Instant>,
+    pub(crate) last_rev: Option<u64>,
+    pub(crate) last_items_hash: u64,
+}
+
+impl Linear {
+    pub(crate) fn reset_poll_state(&mut self) {
+        self.last_polled = None;
+        self.last_rev = None;
+        self.last_items_hash = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn busy_for_test(&self) -> bool {
+        self.busy
+    }
 }
 
 /// Title of the "no PR data" block: a missing token is not a network failure.
@@ -53,6 +77,17 @@ pub fn gh_problem_title(p: &Problem) -> &'static str {
 }
 
 impl Gh {
+    pub(crate) fn reset_poll_state(&mut self) {
+        self.last_polled = None;
+        self.last_rev = None;
+        self.last_targets_hash = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn busy_for_test(&self) -> bool {
+        self.busy
+    }
+
     /// "@login via gh CLI", the problem, or "connecting…": a line for the views.
     pub fn status_line(&self) -> String {
         match (&self.problem, &self.viewer) {
@@ -307,7 +342,7 @@ impl App {
         )
     }
 
-    fn gh_poll_node(&mut self, node: &NodeId) -> Task<Msg> {
+    pub(crate) fn gh_poll_node(&mut self, node: &NodeId) -> Task<Msg> {
         if !self.node_live(node) || self.gh(node).busy {
             return Task::none();
         }
@@ -321,17 +356,48 @@ impl App {
             .collect();
         // shortcut: artifacts only of projects opened in this window (`states`); loading
         // every project's artifacts belongs to the Today screen (stage 10)
-        let urls: Vec<String> = (self.states.iter())
+        let mut urls: Vec<String> = (self.states.iter())
             .filter(|(k, _)| k.node == *node)
             .flat_map(|(_, p)| &p.artifacts)
             .filter(|x| x.kind == "pr" || x.kind == "issue")
             .map(|x| x.url.clone())
             .collect();
+        urls.sort();
+        urls.dedup();
         let focused = self.window_focused;
+        let targets_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            urls.hash(&mut h);
+            for head in &heads {
+                head.cwd.hash(&mut h);
+                head.branch.hash(&mut h);
+            }
+            h.finish()
+        };
         let Some(n) = self.nodes.get_mut(node) else {
             return Task::none();
         };
+        let github_rev = n.revisions.github_rev;
+        let interval = if focused {
+            GITHUB_FOCUSED_POLL_INTERVAL
+        } else {
+            GITHUB_BG_POLL_INTERVAL
+        };
+        if let Some(last) = n.gh.last_polled {
+            if n.gh.last_rev == github_rev && n.gh.last_targets_hash == targets_hash {
+                let empty_targets = urls.is_empty() && heads.is_empty();
+                let settled = n.gh.viewer.is_some() || n.gh.problem.is_some();
+                if (empty_targets && settled) || (github_rev.is_some() && last.elapsed() < interval)
+                {
+                    return Task::none();
+                }
+            }
+        }
         n.gh.busy = true;
+        n.gh.last_polled = Some(std::time::Instant::now());
+        n.gh.last_rev = github_rev;
+        n.gh.last_targets_hash = targets_hash;
         let (d, node) = (Daemon::for_node(node), node.clone());
         perform(
             move || {
@@ -344,11 +410,11 @@ impl App {
 
     /// Asks `node` for the Linear issues linked from its projects opened in this window, each
     /// with its project's dir (where the key lives).
-    fn linear_poll_node(&mut self, node: &NodeId) -> Task<Msg> {
+    pub(crate) fn linear_poll_node(&mut self, node: &NodeId) -> Task<Msg> {
         if !self.node_live(node) {
             return Task::none();
         }
-        let items: Vec<LinearItem> = (self.states.iter())
+        let mut items: Vec<LinearItem> = (self.states.iter())
             .filter(|(k, _)| k.node == *node)
             .flat_map(|(k, p)| p.artifacts.iter().map(move |x| (k, x)))
             .filter(|(_, x)| linear::issue_id(&x.url).is_some())
@@ -357,13 +423,37 @@ impl App {
                 url: x.url.clone(),
             })
             .collect();
+        items.sort_by(|a, b| (&a.dir, &a.url).cmp(&(&b.dir, &b.url)));
+        items.dedup_by(|a, b| a.dir == b.dir && a.url == b.url);
+        let items_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for item in &items {
+                item.dir.hash(&mut h);
+                item.url.hash(&mut h);
+            }
+            h.finish()
+        };
         let Some(n) = self.nodes.get_mut(node) else {
             return Task::none();
         };
         if items.is_empty() || n.linear.busy {
             return Task::none();
         }
+        let linear_rev = n.revisions.linear_rev;
+        if let Some(last) = n.linear.last_polled {
+            if n.linear.last_rev == linear_rev
+                && n.linear.last_items_hash == items_hash
+                && linear_rev.is_some()
+                && last.elapsed() < LINEAR_POLL_INTERVAL
+            {
+                return Task::none();
+            }
+        }
         n.linear.busy = true;
+        n.linear.last_polled = Some(std::time::Instant::now());
+        n.linear.last_rev = linear_rev;
+        n.linear.last_items_hash = items_hash;
         let (d, node) = (Daemon::for_node(node), node.clone());
         perform(
             move || {

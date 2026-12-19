@@ -23,6 +23,8 @@ pub struct Remote {
     pub busy: bool,
     /// when the last background or foreground poll started
     pub last_polled: Option<Instant>,
+    /// last `machine_rev` from a `watch_delta` daemon that has been polled
+    pub last_machine_rev: Option<u64>,
 }
 
 impl Remote {
@@ -130,6 +132,7 @@ impl Fleet {
                         seen: 0,
                         busy: false,
                         last_polled: None,
+                        last_machine_rev: None,
                     });
                     out.added.push(id);
                 }

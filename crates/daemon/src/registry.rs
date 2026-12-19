@@ -685,6 +685,11 @@ pub struct Registry {
     )>,
     /// generation of project data clients cache (`SessionsUpdate::projects_gen`)
     projects_gen: Arc<AtomicU64>,
+    /// pushed revision counters for `Request::WatchDelta` clients (initialized to 1)
+    health_rev: Arc<AtomicU64>,
+    machine_rev: Arc<AtomicU64>,
+    github_rev: Arc<AtomicU64>,
+    linear_rev: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
@@ -757,6 +762,10 @@ impl Registry {
             persist_worker: Arc::new(PersistWorker::new()),
             changes: Arc::default(),
             projects_gen: Arc::default(),
+            health_rev: Arc::new(AtomicU64::new(1)),
+            machine_rev: Arc::new(AtomicU64::new(1)),
+            github_rev: Arc::new(AtomicU64::new(1)),
+            linear_rev: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -777,6 +786,8 @@ impl Registry {
 
     /// Something in the session list changed (status, a session added or removed, turn state).
     pub fn notify(&self) {
+        self.health_rev.fetch_add(1, Ordering::Release);
+        self.machine_rev.fetch_add(1, Ordering::Release);
         let (gen, cv) = &*self.changes;
         let mut g = gen.lock().unwrap();
         g.0 += 1;
@@ -786,9 +797,50 @@ impl Registry {
 
     /// Pure metrics tick (rss, cpu, bytes): wakes session-list watchers, not `pipeline-watch`.
     pub fn notify_metrics(&self) {
+        self.machine_rev.fetch_add(1, Ordering::Release);
         let (gen, cv) = &*self.changes;
         gen.lock().unwrap().0 += 1;
         cv.notify_all();
+    }
+
+    /// Bumps the daemon health revision and wakes watch clients without waking `pipeline-watch`.
+    pub fn health_changed(&self) {
+        self.health_rev.fetch_add(1, Ordering::Release);
+        let (gen, cv) = &*self.changes;
+        gen.lock().unwrap().0 += 1;
+        cv.notify_all();
+    }
+
+    /// Bumps the GitHub revision and wakes watch clients without waking `pipeline-watch`.
+    pub fn github_changed(&self) {
+        self.github_rev.fetch_add(1, Ordering::Release);
+        let (gen, cv) = &*self.changes;
+        gen.lock().unwrap().0 += 1;
+        cv.notify_all();
+    }
+
+    /// Bumps the Linear revision and wakes watch clients without waking `pipeline-watch`.
+    pub fn linear_changed(&self) {
+        self.linear_rev.fetch_add(1, Ordering::Release);
+        let (gen, cv) = &*self.changes;
+        gen.lock().unwrap().0 += 1;
+        cv.notify_all();
+    }
+
+    pub fn health_rev(&self) -> u64 {
+        self.health_rev.load(Ordering::Acquire)
+    }
+
+    pub fn machine_rev(&self) -> u64 {
+        self.machine_rev.load(Ordering::Acquire)
+    }
+
+    pub fn github_rev(&self) -> u64 {
+        self.github_rev.load(Ordering::Acquire)
+    }
+
+    pub fn linear_rev(&self) -> u64 {
+        self.linear_rev.load(Ordering::Acquire)
     }
 
     pub fn generation(&self) -> u64 {

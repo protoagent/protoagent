@@ -347,6 +347,7 @@ fn rail_fleet() {
         seen: 0,
         busy: false,
         last_polled: None,
+        last_machine_rev: None,
     });
     let mut cards = app.nodes[&NodeId::local()].home.cards.clone();
     for c in &mut cards {
@@ -375,6 +376,7 @@ fn halt_menu_fleet() {
         seen: 0,
         busy: false,
         last_polled: None,
+        last_machine_rev: None,
     });
     let l = &app.nodes[&NodeId::local()];
     let (mut health, mut cards) = (l.home.health.clone(), l.home.cards.clone());

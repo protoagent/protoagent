@@ -145,6 +145,8 @@ pub mod cap {
     pub const GITHUB: &str = "github";
     /// `Request::Screen` styled terminal tail snapshot.
     pub const SCREEN: &str = "screen";
+    /// `Request::WatchDelta`; without it a client falls back to legacy full-list `Request::Watch`.
+    pub const WATCH_DELTA: &str = "watch_delta";
 
     /// Everything this build's daemon reports.
     pub const ALL: &[&str] = &[
@@ -169,6 +171,7 @@ pub mod cap {
         MACHINE,
         GITHUB,
         SCREEN,
+        WATCH_DELTA,
     ];
 }
 
@@ -911,6 +914,17 @@ pub enum Request {
     /// Turns the connection into a stream of `SessionsUpdate` frames: the full session list
     /// right away and again whenever it changes — clients stop polling `List`.
     Watch,
+    /// Turns the connection into an incremental [`WatchDeltaFrame`] stream: an initial `Snapshot`,
+    /// `Delta` frames with `changed`/`removed` sessions and revision counters (`projects_gen`,
+    /// `health_rev`, `machine_rev`, `github_rev`, `linear_rev`), and lightweight `Ping` keepalives
+    /// every 5 s while idle. Older daemons reject it; clients fall back to [`Request::Watch`].
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::WatchDelta).unwrap();
+    /// assert_eq!(v, serde_json::json!({"action": "watch_delta"}));
+    /// ```
+    WatchDelta,
     /// An agent hook (`protoagent notify`) reports that the session waits for the user or
     /// no longer does. An old daemon rejects it; the CLI ignores the error.
     Notify {
@@ -1518,6 +1532,53 @@ pub struct SessionsUpdate {
     /// change the daemon makes. `None` from a daemon that predates it: the client polls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projects_gen: Option<u64>,
+}
+
+/// Revision counters carried on a [`Request::WatchDelta`] stream (`None` on legacy `Watch`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WatchRevisions {
+    pub projects_gen: Option<u64>,
+    pub health_rev: Option<u64>,
+    pub machine_rev: Option<u64>,
+    pub github_rev: Option<u64>,
+    pub linear_rev: Option<u64>,
+}
+
+/// A frame on a [`Request::WatchDelta`] connection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WatchDeltaFrame {
+    /// Initial full session list sent immediately after the `WatchDelta` ack.
+    Snapshot {
+        sessions: Vec<SessionInfo>,
+        projects_gen: u64,
+        #[serde(default)]
+        health_rev: u64,
+        #[serde(default)]
+        machine_rev: u64,
+        #[serde(default)]
+        github_rev: u64,
+        #[serde(default)]
+        linear_rev: u64,
+    },
+    /// Incremental session diff and revision counters since the previous frame.
+    Delta {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        changed: Vec<SessionInfo>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removed: Vec<String>,
+        projects_gen: u64,
+        #[serde(default)]
+        health_rev: u64,
+        #[serde(default)]
+        machine_rev: u64,
+        #[serde(default)]
+        github_rev: u64,
+        #[serde(default)]
+        linear_rev: u64,
+    },
+    /// Lightweight keepalive sent after 5 s of idle time instead of resending the full list.
+    Ping,
 }
 
 /// `Response::code`: the named session does not exist (deleted from the CLI or another window).
@@ -2160,12 +2221,14 @@ mod frame_tests {
                     "set_color",
                     "machine",
                     "github",
-                    "screen"
+                    "screen",
+                    "watch_delta"
                 ]
             })
         );
         // each name is the request's own action tag
         for (c, req) in [
+            (cap::WATCH_DELTA, serde_json::to_value(Request::WatchDelta)),
             (
                 cap::MOVE_PACKED,
                 serde_json::to_value(Request::MoveReadPacked {
@@ -2210,6 +2273,82 @@ mod frame_tests {
         ] {
             assert_eq!(req.unwrap()["action"], c);
         }
+    }
+
+    #[test]
+    fn watch_delta_frame_wire_shape() {
+        let ping = serde_json::to_vec(&WatchDeltaFrame::Ping).unwrap();
+        assert_eq!(ping, br#"{"type":"ping"}"#);
+        assert!(
+            ping.len() <= 20,
+            "ping frame should stay tiny: {}",
+            ping.len()
+        );
+        assert_eq!(
+            serde_json::from_slice::<WatchDeltaFrame>(&ping).unwrap(),
+            WatchDeltaFrame::Ping
+        );
+
+        let delta = WatchDeltaFrame::Delta {
+            changed: vec![],
+            removed: vec![],
+            projects_gen: 3,
+            health_rev: 4,
+            machine_rev: 5,
+            github_rev: 6,
+            linear_rev: 7,
+        };
+        let dv = serde_json::to_value(&delta).unwrap();
+        assert_eq!(
+            dv,
+            serde_json::json!({
+                "type": "delta",
+                "projects_gen": 3,
+                "health_rev": 4,
+                "machine_rev": 5,
+                "github_rev": 6,
+                "linear_rev": 7
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<WatchDeltaFrame>(dv).unwrap(),
+            delta
+        );
+
+        let s = SessionInfo {
+            name: "alpha".into(),
+            status: Status::Running,
+            ..Default::default()
+        };
+        let snap = WatchDeltaFrame::Snapshot {
+            sessions: vec![s.clone()],
+            projects_gen: 1,
+            health_rev: 2,
+            machine_rev: 3,
+            github_rev: 4,
+            linear_rev: 5,
+        };
+        let sv = serde_json::to_value(&snap).unwrap();
+        assert_eq!(sv["type"], "snapshot");
+        assert_eq!(sv["sessions"][0]["name"], "alpha");
+        assert_eq!(serde_json::from_value::<WatchDeltaFrame>(sv).unwrap(), snap);
+
+        let delta_non_empty = WatchDeltaFrame::Delta {
+            changed: vec![s],
+            removed: vec!["beta".into()],
+            projects_gen: 8,
+            health_rev: 9,
+            machine_rev: 10,
+            github_rev: 11,
+            linear_rev: 12,
+        };
+        let dnv = serde_json::to_value(&delta_non_empty).unwrap();
+        assert_eq!(dnv["changed"][0]["name"], "alpha");
+        assert_eq!(dnv["removed"], serde_json::json!(["beta"]));
+        assert_eq!(
+            serde_json::from_value::<WatchDeltaFrame>(dnv).unwrap(),
+            delta_non_empty
+        );
     }
 
     #[test]

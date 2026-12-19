@@ -142,16 +142,22 @@ impl App {
             if !v.live() || v.busy {
                 continue;
             }
-            let on_screen = self.screen == Screen::Node(v.id());
-            let due = v
-                .last_polled
-                .is_none_or(|t| now.duration_since(t) >= REMOTE_BG_POLL_INTERVAL);
+            let id = v.id();
+            let on_screen = self.screen == Screen::Node(id.clone());
+            let machine_rev = self.nodes.get(&id).and_then(|n| n.revisions.machine_rev);
+            let due = match machine_rev {
+                Some(rev) => v.last_machine_rev != Some(rev),
+                None => v
+                    .last_polled
+                    .is_none_or(|t| now.duration_since(t) >= REMOTE_BG_POLL_INTERVAL),
+            };
             if !on_screen && !due {
                 continue;
             }
             v.busy = true;
             v.last_polled = Some(now);
-            let (id, d) = (v.id(), Daemon::for_node(&v.id()));
+            v.last_machine_rev = machine_rev;
+            let d = Daemon::for_node(&id);
             tasks.push(perform(
                 move || fleet::poll(&d).map_err(|e| format!("{e:#}")),
                 move |r| Msg::Fleet(FleetMsg::Polled(id, r)),
@@ -172,6 +178,9 @@ impl App {
     fn node_changed(&mut self, id: &NodeId, before: &NodeState, now: &NodeState) {
         let up = *now == NodeState::Connected;
         if *before == NodeState::Connected && !up {
+            if let Some(r) = self.fl.fleet.get_mut(id) {
+                r.last_machine_rev = None;
+            }
             let waiting = self
                 .node(id)
                 .sessions

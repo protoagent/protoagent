@@ -71,6 +71,69 @@ fn check_external_session(session_id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Cached snapshot for `Request::WatchDelta` streams, shared across all delta watchers
+/// for a given `Registry::generation()`.
+pub struct WatchSnapshot {
+    pub gen: u64,
+    pub sessions: Arc<Vec<SessionInfo>>,
+    pub projects_gen: u64,
+    pub health_rev: u64,
+    pub machine_rev: u64,
+    pub github_rev: u64,
+    pub linear_rev: u64,
+    pub snapshot_bytes: Arc<[u8]>,
+}
+
+impl WatchSnapshot {
+    pub fn revisions(&self) -> (u64, u64, u64, u64, u64) {
+        (
+            self.projects_gen,
+            self.health_rev,
+            self.machine_rev,
+            self.github_rev,
+            self.linear_rev,
+        )
+    }
+}
+
+/// Computes `(changed, removed)` between two `name`-sorted session slices in O(N + M).
+pub fn diff_sessions(
+    prev: &[SessionInfo],
+    curr: &[SessionInfo],
+) -> (Vec<SessionInfo>, Vec<String>) {
+    let mut changed = Vec::new();
+    let mut removed = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < prev.len() && j < curr.len() {
+        match prev[i].name.cmp(&curr[j].name) {
+            std::cmp::Ordering::Less => {
+                removed.push(prev[i].name.clone());
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                changed.push(curr[j].clone());
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                if prev[i] != curr[j] {
+                    changed.push(curr[j].clone());
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    while i < prev.len() {
+        removed.push(prev[i].name.clone());
+        i += 1;
+    }
+    while j < curr.len() {
+        changed.push(curr[j].clone());
+        j += 1;
+    }
+    (changed, removed)
+}
+
 pub struct Manager {
     pub reg: Registry,
     pub daemon_pid: i32,
@@ -89,6 +152,8 @@ pub struct Manager {
     pub(crate) engine: crate::pipelines::Queue,
     /// the serialized `SessionsUpdate` of a `changes` generation, shared by all watch clients
     watch_cache: Mutex<Option<(u64, Arc<[u8]>)>>,
+    /// generation-cached snapshot for `Request::WatchDelta` clients
+    watch_snapshot_cache: Mutex<Option<Arc<WatchSnapshot>>>,
     /// session summaries asked for by `Request::Project { summarize }`
     pub summarizer: crate::summarizer::Summarizer,
     /// serializes CLI model-catalog refreshes and tracks recent failures for cooldown
@@ -121,6 +186,7 @@ impl Manager {
             linear: Mutex::default(),
             engine: Default::default(),
             watch_cache: Mutex::default(),
+            watch_snapshot_cache: Mutex::default(),
             summarizer: Default::default(),
             catalog_refresh: Mutex::default(),
             reaper_id: AtomicU64::new(0),
@@ -350,6 +416,56 @@ impl Manager {
         let bytes: Arc<[u8]> = serde_json::to_vec(&update).unwrap_or_default().into();
         *cache = Some((gen, Arc::clone(&bytes)));
         bytes
+    }
+
+    /// Generation-cached snapshot and revision counters for `Request::WatchDelta` clients.
+    pub fn watch_snapshot(&self, gen: u64) -> Arc<WatchSnapshot> {
+        #[derive(serde::Serialize)]
+        struct SnapshotRef<'a> {
+            #[serde(rename = "type")]
+            kind: &'static str,
+            sessions: &'a [SessionInfo],
+            projects_gen: u64,
+            health_rev: u64,
+            machine_rev: u64,
+            github_rev: u64,
+            linear_rev: u64,
+        }
+
+        let mut cache = self.watch_snapshot_cache.lock().unwrap();
+        if let Some(snap) = &*cache {
+            if snap.gen == gen {
+                return Arc::clone(snap);
+            }
+        }
+        let sessions = Arc::new(self.list());
+        let projects_gen = self.reg.projects_gen();
+        let health_rev = self.reg.health_rev();
+        let machine_rev = self.reg.machine_rev();
+        let github_rev = self.reg.github_rev();
+        let linear_rev = self.reg.linear_rev();
+        let frame = SnapshotRef {
+            kind: "snapshot",
+            sessions: &sessions,
+            projects_gen,
+            health_rev,
+            machine_rev,
+            github_rev,
+            linear_rev,
+        };
+        let snapshot_bytes: Arc<[u8]> = serde_json::to_vec(&frame).unwrap_or_default().into();
+        let snap = Arc::new(WatchSnapshot {
+            gen,
+            sessions,
+            projects_gen,
+            health_rev,
+            machine_rev,
+            github_rev,
+            linear_rev,
+            snapshot_bytes,
+        });
+        *cache = Some(Arc::clone(&snap));
+        snap
     }
 
     pub fn create(
@@ -605,7 +721,8 @@ impl Manager {
         if on {
             self.stop_all_running();
         }
-        // clients read the flag from `Health`, reloaded on a project generation
+        // `projects_changed()` calls `notify()`, which also bumps `health_rev` and `machine_rev`
+        // and wakes all watch clients once atomically.
         self.reg.projects_changed();
         Ok(())
     }
@@ -906,6 +1023,62 @@ mod tests {
             "{b:?}"
         );
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn watch_snapshot_is_built_once_per_generation() {
+        let home = std::env::temp_dir().join(format!("pa-watch-snap-{}", std::process::id()));
+        let m = Manager::new(home.clone(), std::process::id() as i32);
+        let gen = m.reg.generation();
+        let a = m.watch_snapshot(gen);
+        assert!(Arc::ptr_eq(&a, &m.watch_snapshot(gen)));
+        assert_eq!(
+            serde_json::from_slice::<protoagent_protocol::WatchDeltaFrame>(&a.snapshot_bytes)
+                .expect("snapshot JSON deserializes cleanly"),
+            protoagent_protocol::WatchDeltaFrame::Snapshot {
+                sessions: (*a.sessions).clone(),
+                projects_gen: a.projects_gen,
+                health_rev: a.health_rev,
+                machine_rev: a.machine_rev,
+                github_rev: a.github_rev,
+                linear_rev: a.linear_rev,
+            }
+        );
+        m.reg.github_changed();
+        let b = m.watch_snapshot(m.reg.generation());
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert!(b.github_rev > a.github_rev);
+        assert_eq!(b.linear_rev, a.linear_rev);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn diff_sessions_detects_added_changed_and_removed() {
+        let s = |name: &str, status: Status| SessionInfo {
+            name: name.into(),
+            status,
+            ..Default::default()
+        };
+        let prev = vec![
+            s("a", Status::Running),
+            s("b", Status::Running),
+            s("c", Status::Stopped),
+        ];
+        let curr = vec![
+            s("a", Status::Running),
+            s("b", Status::Stopped),
+            s("d", Status::Running),
+        ];
+        let (changed, removed) = diff_sessions(&prev, &curr);
+        assert_eq!(
+            changed
+                .iter()
+                .map(|x| (x.name.as_str(), x.status))
+                .collect::<Vec<_>>(),
+            vec![("b", Status::Stopped), ("d", Status::Running)]
+        );
+        assert_eq!(removed, vec!["c"]);
+        assert_eq!(diff_sessions(&curr, &curr), (vec![], vec![]));
     }
 
     /// Headless is for Claude agents (refused before the file exists) and is kept in the file.
