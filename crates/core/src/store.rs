@@ -106,7 +106,32 @@ impl Assignment {
                 crate::agent::PromptArg::None | crate::agent::PromptArg::Trailing => {}
             }
         }
-        for a in &self.args {
+        let kind = crate::agent::AgentKind::from_name(&self.agent);
+        let drop_agy_effort = if kind == crate::agent::AgentKind::Agy {
+            let mut model = None;
+            let mut args_it = self.args.iter();
+            while let Some(a) = args_it.next() {
+                if a == "--model" {
+                    model = args_it.next().map(String::as_str);
+                } else if let Some(val) = a.strip_prefix("--model=") {
+                    model = Some(val);
+                }
+            }
+            !kind.model_supports_effort(model.unwrap_or(""))
+        } else {
+            false
+        };
+        let mut it = self.args.iter();
+        while let Some(a) = it.next() {
+            if drop_agy_effort {
+                if a == "--effort" {
+                    let _ = it.next();
+                    continue;
+                }
+                if a.starts_with("--effort=") {
+                    continue;
+                }
+            }
             out.push(' ');
             out.push_str(&crate::budgets::shell_quote(a));
         }

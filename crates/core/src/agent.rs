@@ -235,6 +235,25 @@ impl AgentKind {
         }
     }
 
+    /// Whether `model` is a composite/orchestrator model that delegates to sub-roles
+    /// (planner + worker) rather than taking a single `--effort` flag.
+    pub fn model_has_sub_roles(self, model: &str) -> bool {
+        matches!(self, Self::Agy) && model.contains("orchestrator")
+    }
+
+    /// Whether `model` supports `--effort` for this agent family.
+    ///
+    /// For `agy`, default (`""`) and orchestrator models reject `--effort` on the CLI.
+    pub fn model_supports_effort(self, model: &str) -> bool {
+        if !self.caps().supports_effort || self.model_has_sub_roles(model) {
+            return false;
+        }
+        match self {
+            Self::Agy => !model.is_empty(),
+            _ => true,
+        }
+    }
+
     /// How `Assignment::prompt` is placed on the command line for `agent` (special-casing `sh`,
     /// which carries pipeline `run` commands via `Assignment::prompt` as a positional argument,
     /// and an unset `""` agent in test fixtures).
@@ -385,5 +404,21 @@ mod tests {
         assert_eq!(blocks[0]["source"]["data"], "AAAA");
         assert_eq!(blocks[1]["type"], "text");
         assert_eq!(blocks[1]["text"], "see this");
+    }
+
+    #[test]
+    fn model_sub_roles_and_effort_isolated_per_agent() {
+        assert!(AgentKind::Agy.model_has_sub_roles("gemini-pro-orchestrator-neon"));
+        assert!(!AgentKind::Agy.model_supports_effort("gemini-pro-orchestrator-neon"));
+        assert!(!AgentKind::Agy.model_supports_effort(""));
+        assert!(AgentKind::Agy.model_supports_effort("gemini-4-neon"));
+
+        // Other agents are unaffected even if a model string happens to contain "orchestrator".
+        assert!(!AgentKind::Claude.model_has_sub_roles("orchestrator"));
+        assert!(AgentKind::Claude.model_supports_effort("orchestrator"));
+        assert!(!AgentKind::Codex.model_has_sub_roles("orchestrator"));
+        assert!(AgentKind::Codex.model_supports_effort("orchestrator"));
+        assert!(!AgentKind::Opencode.model_has_sub_roles("orchestrator"));
+        assert!(!AgentKind::Opencode.model_supports_effort("orchestrator"));
     }
 }

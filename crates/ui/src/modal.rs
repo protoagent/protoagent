@@ -197,7 +197,7 @@ pub fn view<'a>(
     launch: &crate::persist::LaunchOpts,
     prompt: &'a iced::widget::text_editor::Content,
     keys: &crate::keys_table::Keymap,
-    agy_models: &[(String, String)],
+    agy_models: &[protoagent_core::detect::AgyModel],
     custom_agents: &[String],
     project_commands: &[protoagent_core::project::ProjectCommand],
 ) -> Element<'a, Msg> {

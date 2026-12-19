@@ -6,8 +6,8 @@ use crate::persist;
 pub struct LaunchUi {
     pub agent: String,
     pub opts: persist::LaunchOpts,
-    /// dynamically discovered `agy models` pairs `(id, label)`; empty falls back to built-in list
-    pub agy_models: Vec<(String, String)>,
+    /// dynamically discovered `agy models` entries; empty falls back to built-in list
+    pub agy_models: Vec<protoagent_core::detect::AgyModel>,
     /// custom `--agent <name>` definitions available in the current launch/role modal
     pub agy_custom_agents: Vec<String>,
 }

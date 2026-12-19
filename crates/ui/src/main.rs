@@ -344,7 +344,7 @@ impl App {
         let mut app = App::from_ui(persist::load_ui_state());
         let agy_cache = protoagent_core::paths::home().join("cache/agy-models.json");
         if let Some(cached) = protoagent_core::detect::load_cached_agy_models(&agy_cache) {
-            app.launch.agy_models = cached.into_iter().map(|m| (m.id, m.label)).collect();
+            app.launch.agy_models = cached;
         }
         let (d1, d2) = (Daemon::local(), Daemon::local());
         // the nodes of nodes.json and their tunnels from the start, not from the first tick
@@ -365,13 +365,7 @@ impl App {
             std::time::Duration::from_secs(6 * 3600),
         ) {
             tasks.push(perform(
-                move || {
-                    protoagent_core::detect::refresh_agy_models(&agy_cache)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|m| (m.id, m.label))
-                        .collect()
-                },
+                move || protoagent_core::detect::refresh_agy_models(&agy_cache).unwrap_or_default(),
                 |models| Msg::View(ViewMsg::AgyModelsLoaded(models)),
             ));
         }

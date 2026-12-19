@@ -56,6 +56,8 @@ pub struct TermScreen {
     pub model: Option<String>,
     pub mode: Option<String>,
     pub effort: Option<String>,
+    /// Sub-model overrides (e.g. planner / worker for composite models) set from this pane
+    pub sub_models: HashMap<SubModelRole, String>,
     /// messages sent from this pane the agent has not taken yet: the text and the feed's
     /// length when it was sent (its echo comes after that)
     pub queued: Vec<(String, usize)>,
@@ -76,14 +78,33 @@ pub struct TermScreen {
     pub picks: HashMap<String, HashMap<String, Vec<String>>>,
 }
 
+/// A sub-role exposed by a composite model (e.g. Orchestrator planner and worker).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubModelRole {
+    Planner,
+    Executor,
+}
+
+impl SubModelRole {
+    /// Short toolbar label for this sub-role picker.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Planner => "plan",
+            Self::Executor => "worker",
+        }
+    }
+}
+
 /// A model of the feed's picker: the CLI's alias (`value`), what it resolves to, its name,
-/// and supported reasoning effort levels (e.g. `low`, `medium`, `high`, `max`).
+/// supported reasoning effort levels (e.g. `low`, `medium`, `high`, `max`), and any sub-roles
+/// exposed when selected.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelOpt {
     pub value: String,
     pub resolved: String,
     pub label: String,
     pub effort_levels: Vec<String>,
+    pub sub_roles: &'static [SubModelRole],
 }
 
 impl std::fmt::Display for ModelOpt {
@@ -136,6 +157,7 @@ impl TermScreen {
             model: None,
             mode: None,
             effort: None,
+            sub_models: HashMap::new(),
             queued: Vec::new(),
             editing: HashMap::new(),
             rewind: None,

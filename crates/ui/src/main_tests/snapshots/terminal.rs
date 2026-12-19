@@ -96,6 +96,7 @@ fn feed_composer() {
         resolved: "claude-sonnet-5-5".into(),
         label: "Sonnet 5.5".into(),
         effort_levels: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+        sub_roles: &[],
     });
     t.effort = Some("high".into());
     t.commands.push(workspace::SlashCmd {
