@@ -38,6 +38,7 @@ fn remote_session() {
         machine: None,
         seen: 0,
         busy: false,
+        last_polled: None,
     });
     let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
         project: p.clone(),
@@ -210,6 +211,7 @@ fn projects_dialog() {
         machine: None,
         seen: 0,
         busy: false,
+        last_polled: None,
     });
     app.nodes.entry(alf.clone()).or_default();
     let _ = app.handle_daemon(app::DaemonMsg::HomeLoaded(

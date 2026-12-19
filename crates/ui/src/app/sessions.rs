@@ -392,6 +392,8 @@ impl App {
             SessionMsg::Close { project, session } => {
                 let name = self.name_of(&session);
                 self.ws.close_session(&session);
+                self.activity.remove(&session);
+                self.activity_lru.retain(|k| *k != session);
                 if self.screen == Screen::Terminal && self.ws.is_empty() {
                     self.screen = Screen::Project(project.clone());
                 }
@@ -459,6 +461,8 @@ impl App {
                 self.modal = None;
                 let name = self.name_of(&session);
                 self.ws.close_session(&session);
+                self.activity.remove(&session);
+                self.activity_lru.retain(|k| *k != session);
                 if self.screen == Screen::Terminal && self.ws.is_empty() {
                     self.screen = Screen::Project(project.clone());
                 }

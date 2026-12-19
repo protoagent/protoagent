@@ -322,6 +322,13 @@ impl Connection {
         Ok(conn)
     }
 
+    /// Sets read and write timeouts on the underlying socket (`None` clears them).
+    pub fn set_io_timeout(&self, timeout: Option<Duration>) -> Result<()> {
+        self.stream.set_read_timeout(timeout)?;
+        self.stream.set_write_timeout(timeout)?;
+        Ok(())
+    }
+
     /// Whether the daemon knows capability `cap` (a [`crate::cap`] name): `None` for a daemon
     /// that reports no capabilities (older than [`HelloAck::caps`]), whose support is unknown.
     pub fn supports(&self, cap: &str) -> Option<bool> {
@@ -952,6 +959,7 @@ impl Connection {
     /// ```
     pub fn watch(mut self) -> Result<WatchStream> {
         self.call_ok(&Request::Watch)?;
+        let _ = self.set_io_timeout(None);
         Ok(WatchStream {
             reader: self.reader,
         })
@@ -998,6 +1006,7 @@ impl Connection {
         feed: bool,
         mode: crate::AttachMode,
     ) -> Result<AttachStream> {
+        let _ = self.set_io_timeout(None);
         self.send(&Request::Attach {
             name: name.into(),
             after_off,

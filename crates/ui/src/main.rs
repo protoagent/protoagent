@@ -217,6 +217,7 @@ pub struct App {
     pub fl: app::FleetUi,
     /// loaded projects by canonical path
     pub states: HashMap<ProjectKey, ProjectState>,
+    pub(crate) states_lru: std::collections::VecDeque<ProjectKey>,
     /// PR screen: search, side, cursor
     pub prs: app::PrsUi,
     /// built-in PR Viewer workspace tabs, keyed by PR
@@ -250,8 +251,10 @@ pub struct App {
     pub insp: app::InspectorUi,
     /// transcript turns by session, for the inspector's Activity tab
     pub activity: HashMap<SessionKey, ActivityFeed>,
+    pub(crate) activity_lru: std::collections::VecDeque<SessionKey>,
     /// site icons of link artifacts by host; None = the site has none (`app/favicon.rs`)
     pub favicons: HashMap<String, Option<app::favicon::Icon>>,
+    pub(crate) favicons_lru: std::collections::VecDeque<String>,
     /// the queue / peek overlay, its filter and the peek's reply and screen
     pub queue: views::QueueUi,
     pub palette: palette::Palette,
@@ -286,6 +289,7 @@ impl Default for App {
             nodes: BTreeMap::from([(NodeId::local(), app::NodeView::default())]),
             fl: app::FleetUi::default(),
             states: HashMap::new(),
+            states_lru: std::collections::VecDeque::new(),
             ws: Workspace::default(),
             pending_split: None,
             tab_drag: Default::default(),
@@ -302,7 +306,9 @@ impl Default for App {
             bg_ticks: 0,
             insp: app::InspectorUi::default(),
             activity: HashMap::new(),
+            activity_lru: std::collections::VecDeque::new(),
             favicons: HashMap::new(),
+            favicons_lru: std::collections::VecDeque::new(),
             prs: app::PrsUi::default(),
             pr_viewer: app::PrViewerUi::default(),
             queue: views::QueueUi::default(),

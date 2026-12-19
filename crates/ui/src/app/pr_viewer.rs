@@ -128,11 +128,13 @@ pub struct PrTabState {
     /// Optional commit scope `(prev_oid, commit_oid, short_oid)` selected from the Commits tab.
     pub commit_scope: Option<(String, String, String)>,
     pub diffs: HashMap<String, FileDiffLoad>,
+    diffs_lru: std::collections::VecDeque<String>,
     pub diff_scroll_y: f32,
     pub diff_viewport_h: f32,
     pub sidebar_open: bool,
     pub selected_check: Option<usize>,
     pub job_logs: HashMap<u64, JobLogLoad>,
+    job_logs_lru: std::collections::VecDeque<u64>,
     /// Interactive review & composer drafts.
     pub comment_draft: String,
     pub review_open: bool,
@@ -147,6 +149,48 @@ pub struct PrTabState {
 }
 
 impl PrTabState {
+    const PR_DIFF_CACHE_MAX: usize = 32;
+    const PR_JOB_LOG_CACHE_MAX: usize = 16;
+
+    pub(crate) fn insert_diff(&mut self, path: String, load: FileDiffLoad) {
+        self.diffs_lru.retain(|p| p != &path);
+        self.diffs_lru.push_back(path.clone());
+        self.diffs.insert(path, load);
+        while self.diffs.len() > Self::PR_DIFF_CACHE_MAX {
+            let evict_idx = self
+                .diffs_lru
+                .iter()
+                .position(|p| self.selected_file.as_ref() != Some(p))
+                .unwrap_or(0);
+            let Some(old) = self.diffs_lru.remove(evict_idx) else {
+                break;
+            };
+            self.diffs.remove(&old);
+        }
+    }
+
+    pub(crate) fn clear_diffs(&mut self) {
+        self.diffs.clear();
+        self.diffs_lru.clear();
+    }
+
+    pub(crate) fn insert_job_log(&mut self, job_id: u64, load: JobLogLoad) {
+        self.job_logs_lru.retain(|id| *id != job_id);
+        self.job_logs_lru.push_back(job_id);
+        self.job_logs.insert(job_id, load);
+        while self.job_logs.len() > Self::PR_JOB_LOG_CACHE_MAX {
+            let Some(old) = self.job_logs_lru.pop_front() else {
+                break;
+            };
+            self.job_logs.remove(&old);
+        }
+    }
+
+    pub(crate) fn clear_job_logs(&mut self) {
+        self.job_logs.clear();
+        self.job_logs_lru.clear();
+    }
+
     pub(crate) fn new(
         key: PrKey,
         url: String,
@@ -173,11 +217,13 @@ impl PrTabState {
             full_context: false,
             commit_scope: None,
             diffs: HashMap::new(),
+            diffs_lru: std::collections::VecDeque::new(),
             diff_scroll_y: 0.0,
             diff_viewport_h: 800.0,
             sidebar_open: true,
             selected_check: None,
             job_logs: HashMap::new(),
+            job_logs_lru: std::collections::VecDeque::new(),
             comment_draft: String::new(),
             review_open: false,
             review_draft: String::new(),
@@ -443,7 +489,7 @@ impl App {
             st.ignore_ws,
             if st.full_context { 99_999 } else { 3 },
         );
-        st.diffs.insert(path.clone(), FileDiffLoad::Loading);
+        st.insert_diff(path.clone(), FileDiffLoad::Loading);
         let d = Daemon::for_node(&key.node);
         let p_req = path.clone();
 
@@ -491,7 +537,7 @@ impl App {
             return Task::none();
         }
         let url = st.url.clone();
-        st.job_logs.insert(job_id, JobLogLoad::Loading);
+        st.insert_job_log(job_id, JobLogLoad::Loading);
         let d = Daemon::for_node(&key.node);
         perform(
             move || {
@@ -699,5 +745,35 @@ mod tests {
         let tab = SessionKey::pr(&key);
         let _ = app.handle_panes(PaneMsg::Close(Some(tab.clone())));
         assert!(!app.pr_viewer.open.contains_key(&key));
+    }
+
+    #[test]
+    fn pr_tab_state_caps_diffs_and_job_logs_with_lru() {
+        let key = PrKey {
+            node: NodeId::local(),
+            owner: "o".into(),
+            repo: "r".into(),
+            number: 1,
+        };
+        let mut st = PrTabState::new(key, "https://github.com/o/r/pull/1".into(), None, "".into());
+        st.selected_file = Some("f0.rs".into());
+        for i in 0..(PrTabState::PR_DIFF_CACHE_MAX + 5) {
+            st.insert_diff(format!("f{i}.rs"), FileDiffLoad::Loading);
+        }
+        assert_eq!(st.diffs.len(), PrTabState::PR_DIFF_CACHE_MAX);
+        assert!(
+            st.diffs.contains_key("f0.rs"),
+            "selected file must be preserved"
+        );
+        assert!(!st.diffs.contains_key("f1.rs"), "oldest unselected evicted");
+
+        for id in 0..(PrTabState::PR_JOB_LOG_CACHE_MAX + 4) as u64 {
+            st.insert_job_log(id, JobLogLoad::Loading);
+        }
+        assert_eq!(st.job_logs.len(), PrTabState::PR_JOB_LOG_CACHE_MAX);
+        assert!(!st.job_logs.contains_key(&0));
+        assert!(st
+            .job_logs
+            .contains_key(&((PrTabState::PR_JOB_LOG_CACHE_MAX + 3) as u64)));
     }
 }

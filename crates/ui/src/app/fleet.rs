@@ -15,6 +15,9 @@ mod new_project;
 mod queries;
 pub(crate) use new_project::*;
 
+/// Background poll cadence for remote nodes when their node screen is not open.
+const REMOTE_BG_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl App {
     /// Show the node level in the rail: only once a remote node exists (decision 1).
     pub fn has_fleet(&self) -> bool {
@@ -87,14 +90,18 @@ impl App {
     }
 
     /// Applies tunnel and `nodes.json` sync changes to `App` state.
-    fn apply_fleet_sync(&mut self, sync: fleet::Sync) {
+    pub(crate) fn apply_fleet_sync(&mut self, sync: fleet::Sync) {
         for id in sync.added {
             self.nodes.entry(id).or_default();
         }
         for id in &sync.removed {
-            // its projects and panes leave the window; nothing on the node changes
+            // its projects, panes, activity, and PR tabs leave the window; nothing on the node changes
             self.nodes.remove(id);
             self.states.retain(|k, _| k.node != *id);
+            self.states_lru.retain(|k| k.node != *id);
+            self.activity.retain(|k, _| k.node != *id);
+            self.activity_lru.retain(|k| k.node != *id);
+            self.pr_viewer.open.retain(|k, _| k.node != *id);
             if self.screen == Screen::Node(id.clone()) {
                 self.screen = Screen::Home;
             }
@@ -130,11 +137,20 @@ impl App {
             }
         }
         let mut tasks = vec![self.spawn_nodes_probe()];
+        let now = std::time::Instant::now();
         for v in &mut self.fl.fleet.nodes {
             if !v.live() || v.busy {
                 continue;
             }
+            let on_screen = self.screen == Screen::Node(v.id());
+            let due = v
+                .last_polled
+                .is_none_or(|t| now.duration_since(t) >= REMOTE_BG_POLL_INTERVAL);
+            if !on_screen && !due {
+                continue;
+            }
             v.busy = true;
+            v.last_polled = Some(now);
             let (id, d) = (v.id(), Daemon::for_node(&v.id()));
             tasks.push(perform(
                 move || fleet::poll(&d).map_err(|e| format!("{e:#}")),
