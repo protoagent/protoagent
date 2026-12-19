@@ -144,42 +144,46 @@ impl App {
             .flat_map(move |(_, p)| p.artifacts_of(id))
     }
 
-    /// Artifacts of assignment `a` on `node`: O(1) lookup by `a.workdir` when loaded, falling
-    /// back to scanning all open states of `node` when `workdir` is unset or unindexed.
-    fn assignment_artifacts<'a>(
-        &'a self,
-        node: &'a NodeId,
-        a: &'a Assignment,
-    ) -> Vec<&'a UiArtifact> {
-        if !a.workdir.is_empty() {
-            let key = ProjectKey {
-                node: node.clone(),
-                path: a.workdir.clone(),
-            };
-            if let Some(p) = self.states.get(&key) {
-                return p.artifacts_of(&a.id).collect();
+    /// Loaded `ProjectState` for assignment `a` on `node` when `a.workdir` is populated.
+    fn state_for<'a>(&'a self, node: &'a NodeId, a: &'a Assignment) -> Option<&'a ProjectState> {
+        if a.workdir.is_empty() {
+            return None;
+        }
+        let key = ProjectKey {
+            node: node.clone(),
+            path: a.workdir.clone(),
+        };
+        self.states.get(&key)
+    }
+
+    /// Calls `f` for each artifact of `a` on `node` without allocating a `Vec`.
+    fn for_each_artifact(
+        &self,
+        node: &NodeId,
+        a: &Assignment,
+        state: Option<&ProjectState>,
+        mut f: impl FnMut(&UiArtifact),
+    ) {
+        if let Some(p) = state {
+            for x in p.artifacts_of(&a.id) {
+                f(x);
+            }
+        } else {
+            for x in self.node_artifacts(node, &a.id) {
+                f(x);
             }
         }
-        self.node_artifacts(node, &a.id).collect()
     }
 
     /// `github::classify` with what the artifacts of session `a` (of `node`) know about `s`.
     pub fn pr_class(&self, node: &NodeId, a: &Assignment, s: &Status) -> github::Class {
-        let created = if !a.workdir.is_empty() {
-            let key = ProjectKey {
-                node: node.clone(),
-                path: a.workdir.clone(),
-            };
-            if let Some(p) = self.states.get(&key) {
-                p.artifacts_of(&a.id).any(|x| x.created && x.url == s.url)
-            } else {
-                self.node_artifacts(node, &a.id)
-                    .any(|x| x.created && x.url == s.url)
+        let state = self.state_for(node, a);
+        let mut created = false;
+        self.for_each_artifact(node, a, state, |x| {
+            if x.created && x.url == s.url {
+                created = true;
             }
-        } else {
-            self.node_artifacts(node, &a.id)
-                .any(|x| x.created && x.url == s.url)
-        };
+        });
         let login = self.gh(node).login();
         github::classify(s, login, &a.branch, &a.created_at, created)
     }
@@ -188,22 +192,28 @@ impl App {
     /// `/issues/N` links that GitHub resolves to a PR; each PR once.
     pub fn session_prs(&self, node: &NodeId, a: &Assignment) -> Vec<&Status> {
         let gh = self.gh(node);
-        let head = gh.head(a).map(|t| t.key());
-        let artifacts = self.assignment_artifacts(node, a);
-        let urls = artifacts
-            .iter()
-            .filter(|x| x.kind == "pr" || x.kind == "issue")
-            .map(|x| x.url.as_str());
+        if gh.cache.is_empty() {
+            return Vec::new();
+        }
         let mut out: Vec<&Status> = Vec::new();
         let mut seen = SeenUrls::default();
-        for key in head.as_deref().into_iter().chain(urls) {
+        let mut collect = |key: &str| {
             for st in gh.cache.get(key).map(|e| &e.prs[..]).unwrap_or_default() {
                 // an issue key also caches a real issue: only a PR's url has /pull/
                 if is_pr_url(&st.url) && seen.insert(st.url.as_str()) {
                     out.push(st);
                 }
             }
+        };
+        if let Some(head) = gh.head(a).map(|t| t.key()) {
+            collect(&head);
         }
+        let state = self.state_for(node, a);
+        self.for_each_artifact(node, a, state, |x| {
+            if x.kind == "pr" || x.kind == "issue" {
+                collect(x.url.as_str());
+            }
+        });
         out
     }
 
@@ -211,16 +221,22 @@ impl App {
     /// closed.
     pub fn own_pr(&self, node: &NodeId, a: &Assignment) -> Option<&Status> {
         let gh = self.gh(node);
+        if gh.cache.is_empty() {
+            return None;
+        }
         let login = gh.login();
-        let head = gh.head(a).map(|t| t.key());
-        let artifacts = self.assignment_artifacts(node, a);
-        let is_created = |url: &str| artifacts.iter().any(|x| x.created && x.url == url);
-        let urls = artifacts
-            .iter()
-            .filter(|x| x.kind == "pr" || x.kind == "issue")
-            .map(|x| x.url.as_str());
+        let state = self.state_for(node, a);
+        let is_created = |url: &str| {
+            let mut created = false;
+            self.for_each_artifact(node, a, state, |x| {
+                if x.created && x.url == url {
+                    created = true;
+                }
+            });
+            created
+        };
         let mut seen = SeenUrls::default();
-        for key in head.as_deref().into_iter().chain(urls) {
+        let mut check = |key: &str| -> Option<&Status> {
             for st in gh.cache.get(key).map(|e| &e.prs[..]).unwrap_or_default() {
                 if !is_pr_url(&st.url) || !seen.insert(st.url.as_str()) {
                     continue;
@@ -232,8 +248,20 @@ impl App {
                     return Some(st);
                 }
             }
+            None
+        };
+        if let Some(head) = gh.head(a).map(|t| t.key()) {
+            if let Some(st) = check(&head) {
+                return Some(st);
+            }
         }
-        None
+        let mut found = None;
+        self.for_each_artifact(node, a, state, |x| {
+            if found.is_none() && (x.kind == "pr" || x.kind == "issue") {
+                found = check(x.url.as_str());
+            }
+        });
+        found
     }
 
     fn all_assignments(&self, node: &NodeId) -> impl Iterator<Item = &Assignment> {

@@ -368,19 +368,20 @@ impl ProjectState {
         sessions: &std::sync::Arc<Vec<SessionInfo>>,
         index: &std::sync::Arc<HashMap<String, usize>>,
     ) {
-        if !self.assignments.is_empty() {
-            for a in &self.assignments {
-                if let Some(i) = index.get(&a.id).and_then(|&idx| sessions.get(idx)) {
-                    let entry = self.peaks.entry(a.id.clone()).or_insert(0);
-                    *entry = (*entry).max(i.peak_kb);
-                }
-            }
-        }
-        // Also grow existing peaks for ids not currently in `assignments` (e.g. closed/unit-test entries)
+        // Update existing peaks first so steady-state pushes never clone assignment IDs.
         if !self.peaks.is_empty() {
             for (name, peak) in &mut self.peaks {
                 if let Some(i) = index.get(name).and_then(|&idx| sessions.get(idx)) {
                     *peak = (*peak).max(i.peak_kb);
+                }
+            }
+        }
+        if !self.assignments.is_empty() {
+            for a in &self.assignments {
+                if !self.peaks.contains_key(&a.id) {
+                    if let Some(i) = index.get(&a.id).and_then(|&idx| sessions.get(idx)) {
+                        self.peaks.insert(a.id.clone(), i.peak_kb);
+                    }
                 }
             }
         }

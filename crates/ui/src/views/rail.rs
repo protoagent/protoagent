@@ -20,15 +20,16 @@ pub(super) fn compute_attention(app: &App, cards: &[&HomeCard]) -> AttentionData
     let mut need: Vec<(ProjectKey, NeedKey, SessionState, &str)> = Vec::new();
     // an unreachable node's last known question cannot be answered now (fleet decision 3)
     for (node, n) in app.nodes.iter().filter(|(id, _)| app.fl.fleet.live(id)) {
-        for c in cards.iter().filter(|c| c.key().node == *node) {
+        for c in cards.iter().filter(|c| c.node == *node) {
             let all: Vec<(&str, SessionState, &str)> = c
                 .assignments
                 .iter()
                 .map(|a| {
+                    let info = n.live.info_of(&a.id);
                     (
                         a.id.as_str(),
-                        n.live.dot_status(a),
-                        state_since(n.live.info_of(&a.id)),
+                        data::session_state(info, n.live.review.contains(&a.id)),
+                        state_since(info),
                     )
                 })
                 .collect();
@@ -290,7 +291,7 @@ fn project_header<'a>(
 ) -> El<'a> {
     let key = c.key();
     let hover = app.rail.drag.proj_hover.as_ref() == Some(&key);
-    let pinned = app.rail.pinned.contains(&c.key());
+    let pinned = app.rail.pinned.contains(&key);
     let badge: El = match by_project.get(&key) {
         Some((top, count)) => row![state_mark(*top), semi(count.to_string(), T_META, FG)]
             .spacing(theme::SP_S)
@@ -392,15 +393,16 @@ fn rail_row<'a>(
     on: bool,
     groups: &OpenGroups<'_>,
 ) -> El<'a> {
-    let (key, live) = (c.key(), &app.node(&c.key().node).live);
+    let (key, live) = (c.key(), &app.node(&c.node).live);
+    let info = live.info_of(&a.id);
     let v = adapt::session_view(
         a,
-        live.info_of(&a.id),
-        live.dot_status(a),
+        info,
+        data::session_state(info, live.review.contains(&a.id)),
         app.states.get(&key),
         None,
     );
-    let (project, session) = (c.key(), c.key().session(&a.id));
+    let (project, session) = (key.clone(), key.session(&a.id));
     let row = session_row(
         &v,
         Var::Compact,

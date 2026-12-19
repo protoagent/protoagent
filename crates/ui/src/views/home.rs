@@ -102,9 +102,9 @@ pub(super) fn home<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
     // review requests on other PRs need a search query in app/gh.rs.
     // each node's sessions, with the GitHub login of that node's token
     let mine = for_me(all.iter().flat_map(|(c, a)| {
-        let node = c.key().node;
-        let me = app.gh(&node).login();
-        app.session_prs(&node, a).into_iter().map(move |s| (s, me))
+        let node = &c.node;
+        let me = app.gh(node).login();
+        app.session_prs(node, a).into_iter().map(move |s| (s, me))
     }));
     // a node's GitHub problem first; then loading while a node is still connecting
     let ghs = || app.nodes.values().map(|n| &n.gh);
@@ -223,8 +223,9 @@ fn project_row<'a>(app: &App, c: &'a HomeCard) -> El<'a> {
     } else {
         Msg::Nav(NavMsg::OpenProject(c.key()))
     };
-    let pinned = app.rail.pinned.contains(&c.key());
-    let live = &app.node(&c.key().node).live;
+    let key = c.key();
+    let pinned = app.rail.pinned.contains(&key);
+    let live = &app.node(&c.node).live;
     let mut counts = [0usize; 4];
     let mut any_alive = false;
     for a in &c.assignments {
