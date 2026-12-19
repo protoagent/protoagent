@@ -30,35 +30,17 @@ pub(super) fn tool<'a>(
     let toggle_msg = Msg::Term(TermMsg::FeedFold(pane.session.clone(), id.to_string()));
 
     if !is_error {
-        if !open {
-            if let Some((added, removed)) = tool_diff_header_stats(name, input, patch) {
-                let path = input["file_path"].as_str().unwrap_or_default();
-                let split = pane.split_diffs.contains(id);
-                let split_msg =
-                    Msg::Term(TermMsg::FeedSplitDiff(pane.session.clone(), id.to_string()));
-                let copy_msg = Msg::Term(TermMsg::FeedCopyToolDiff(
-                    pane.session.clone(),
-                    id.to_string(),
-                ));
-                let open_msg = (!path.is_empty()).then(|| {
-                    let target = if path.starts_with('/') || pane.project.path.is_empty() {
-                        path.to_string()
-                    } else {
-                        format!("{}/{}", pane.project.path.trim_end_matches('/'), path)
-                    };
-                    Msg::Files(crate::app::FilesMsg::Editor(
-                        crate::app::EditorMsg::OpenOn {
-                            node: pane.session.node.clone(),
-                            path: target,
-                        },
-                    ))
-                });
-                return tool_diff_card(
-                    state, name, path, added, removed, None, shown, false, split, toggle_msg,
-                    split_msg, copy_msg, open_msg,
-                );
-            }
-        } else if let Some(pre) = cache.diffs.get(&idx).filter(|d| !d.is_empty()) {
+        let card = if !open {
+            tool_diff_header_stats(name, input, patch)
+                .map(|(added, removed)| (added, removed, None))
+        } else {
+            cache
+                .diffs
+                .get(&idx)
+                .filter(|d| !d.is_empty())
+                .map(|pre| (pre.added, pre.removed, Some(pre.as_ref())))
+        };
+        if let Some((added, removed, body)) = card {
             let path = input["file_path"].as_str().unwrap_or_default();
             let split = pane.split_diffs.contains(id);
             let split_msg = Msg::Term(TermMsg::FeedSplitDiff(pane.session.clone(), id.to_string()));
@@ -80,19 +62,8 @@ pub(super) fn tool<'a>(
                 ))
             });
             return tool_diff_card(
-                state,
-                name,
-                path,
-                pre.added,
-                pre.removed,
-                Some(pre.as_ref()),
-                shown,
-                true,
-                split,
-                toggle_msg,
-                split_msg,
-                copy_msg,
-                open_msg,
+                state, name, path, added, removed, body, shown, open, split, toggle_msg, split_msg,
+                copy_msg, open_msg,
             );
         }
     }

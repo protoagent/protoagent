@@ -101,7 +101,16 @@ fn hash_json_value(v: &Value, h: &mut impl Hasher) {
         }
         Value::Number(n) => {
             2u8.hash(h);
-            n.to_string().hash(h);
+            if let Some(i) = n.as_i64() {
+                0u8.hash(h);
+                i.hash(h);
+            } else if let Some(u) = n.as_u64() {
+                1u8.hash(h);
+                u.hash(h);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(h);
+                f.to_bits().hash(h);
+            }
         }
         Value::String(s) => {
             3u8.hash(h);
@@ -428,6 +437,7 @@ pub(crate) fn feed_pane<'a>(
             if rel - start >= 2 {
                 rendered.push(explore_group(
                     pane,
+                    skip + start,
                     &visible[start..rel],
                     &cache,
                     keymap,
@@ -830,5 +840,59 @@ mod tests {
         // Second frame reuses cached PrecomputedDiff without running word diffing again.
         render(&pane);
         assert_eq!(diff::WORD_DIFF_CALLS.with(std::cell::Cell::get), after_open);
+    }
+
+    #[test]
+    fn view_uses_cached_image_probe_without_restatting() {
+        let dir =
+            std::env::temp_dir().join(format!("protoagent-feed-img-view-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img_path = dir.join("preview.png");
+        std::fs::write(&img_path, b"stub-image-bytes").unwrap();
+
+        let pk = ProjectKey::local(dir.to_string_lossy().as_ref());
+        let sk = pk.session("s-img");
+        let pane = TermScreen::new(pk, sk);
+        let ndjson = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "id": "read-img-1",
+                    "name": "Read",
+                    "input": { "file_path": img_path.to_string_lossy() }
+                }]
+            }
+        })
+        .to_string()
+            + "\n";
+        protoagent_ui_lib::termw::feed_chunks(&pane.shared, ndjson.as_bytes());
+
+        let key = img_path.to_string_lossy().into_owned();
+        let probed_before = {
+            let s = pane.shared.lock().unwrap();
+            let f = s.feed.lock().unwrap();
+            f.image_probes.get(&key).is_some_and(Option::is_some)
+        };
+        assert!(probed_before, "ingest must cache Handle for existing image");
+
+        // Remove the file from disk before rendering: view() must use the cached probe, not stat().
+        std::fs::remove_file(&img_path).unwrap();
+        let caps = protoagent_core::agent::AgentKind::Claude.caps();
+        let defaults = ComposerDefaults::default();
+        let keymap = crate::keys_table::Keymap::default();
+        let _ = feed_pane(&pane, false, caps, &defaults, 13.0, 820.0, &keymap, false);
+
+        let still_cached = {
+            let s = pane.shared.lock().unwrap();
+            let f = s.feed.lock().unwrap();
+            f.image_probes.get(&key).is_some_and(Option::is_some)
+        };
+        assert!(
+            still_cached,
+            "view() must keep using cached image probe without re-statting"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

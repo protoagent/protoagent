@@ -162,22 +162,69 @@ impl App {
                 Task::none()
             }
             TermMsg::FeedCopyToolDiff(session, id) => {
-                let text = self.ws.terms.get(&session).and_then(|t| {
+                // Release `feed.lock()` before running `tool_diff_copy_text`, and reuse cached
+                // `PrecomputedDiff` lines directly when available (zero LCS).
+                enum CopySource {
+                    Precomputed(std::sync::Arc<protoagent_ui_lib::components::PrecomputedDiff>),
+                    Raw(
+                        String,
+                        serde_json::Value,
+                        Vec<protoagent_core::feed::PatchHunk>,
+                    ),
+                }
+                let src = self.ws.terms.get(&session).and_then(|t| {
                     let feed = std::sync::Arc::clone(&t.shared.lock().unwrap().feed);
                     let f = feed.lock().unwrap();
-                    f.feed().items.iter().rev().find_map(|item| match item {
-                        protoagent_core::feed::Item::Tool {
-                            id: tid,
-                            name,
-                            input,
-                            patch,
-                            ..
-                        } if tid == &id => {
-                            let s = crate::views::feed::tool_diff_copy_text(name, input, patch);
-                            (!s.is_empty()).then_some(s)
+                    let (idx, item) =
+                        f.feed().items.iter().enumerate().rev().find(|(_, item)| {
+                            matches!(
+                                item,
+                                protoagent_core::feed::Item::Tool { id: tid, .. } if tid == &id
+                            )
+                        })?;
+                    let protoagent_core::feed::Item::Tool {
+                        name,
+                        input,
+                        result,
+                        patch,
+                        ..
+                    } = item
+                    else {
+                        return None;
+                    };
+                    if let Some(entry) = f.diffs.get(&idx) {
+                        if entry.patch_len == patch.len()
+                            && entry.has_result == result.is_some()
+                            && !entry.diff.is_empty()
+                        {
+                            return Some(CopySource::Precomputed(std::sync::Arc::clone(
+                                &entry.diff,
+                            )));
                         }
-                        _ => None,
-                    })
+                    }
+                    Some(CopySource::Raw(name.clone(), input.clone(), patch.clone()))
+                });
+                let text = src.and_then(|s| {
+                    let formatted = match s {
+                        CopySource::Precomputed(pre) => {
+                            let mut out = String::new();
+                            for p in &pre.lines {
+                                if p.line.sign == '@' {
+                                    continue;
+                                }
+                                if !out.is_empty() {
+                                    out.push('\n');
+                                }
+                                out.push(p.line.sign);
+                                out.push_str(&p.line.text);
+                            }
+                            out
+                        }
+                        CopySource::Raw(name, input, patch) => {
+                            crate::views::feed::tool_diff_copy_text(&name, &input, &patch)
+                        }
+                    };
+                    (!formatted.is_empty()).then_some(formatted)
                 });
                 if let Some(text) = text {
                     if let Ok(mut cb) = arboard::Clipboard::new() {
