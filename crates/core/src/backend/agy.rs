@@ -47,6 +47,32 @@ impl AgentBackend for AgyBackend {
     fn headless(&self) -> Option<&'static dyn HeadlessProtocol> {
         Some(&AgyHeadless)
     }
+
+    fn catalog(
+        &self,
+        home: &Path,
+        workdir: Option<&Path>,
+    ) -> Option<protoagent_protocol::AgentCatalog> {
+        let cache = home.join("cache/agy-models.json");
+        let models = detect::agy::load_cached_agy_models(&cache).unwrap_or_default();
+        let custom_agents = detect::agy::agy_custom_agents(workdir);
+        Some(protoagent_protocol::AgentCatalog {
+            kind: AgentKind::Agy,
+            models,
+            custom_agents,
+        })
+    }
+
+    fn catalog_stale(&self, home: &Path) -> bool {
+        let cache = home.join("cache/agy-models.json");
+        detect::agy::agy_models_stale(&cache, detect::agy::AGY_MODEL_CACHE_TTL)
+    }
+
+    fn refresh_catalog(&self, home: &Path) -> Result<()> {
+        let cache = home.join("cache/agy-models.json");
+        detect::agy::refresh_agy_models(&cache)?;
+        Ok(())
+    }
 }
 
 struct AgyCli;

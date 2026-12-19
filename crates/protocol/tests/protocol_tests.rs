@@ -617,3 +617,116 @@ fn semantic_requests_fall_back_to_legacy_on_unknown_request_and_missing_cap() {
         ]
     );
 }
+
+#[test]
+fn agent_catalog_wire_roundtrip_and_old_daemon_fallback() {
+    use protoagent_protocol::client::Connection;
+    use protoagent_protocol::{
+        read_json, write_json, AgentCatalog, AgentKind, CatalogModel, Hello, HelloAck, Response,
+        PROTO_VERSION,
+    };
+    use std::os::unix::net::UnixListener;
+
+    let req = Request::AgentCatalog {
+        workdir: Some("/work/app".into()),
+        refresh: true,
+    };
+    let req_json = serde_json::to_value(&req).unwrap();
+    assert_eq!(
+        req_json,
+        serde_json::json!({
+            "action": "agent_catalog",
+            "workdir": "/work/app",
+            "refresh": true
+        })
+    );
+    let back: Request = serde_json::from_value(req_json).unwrap();
+    assert!(matches!(
+        back,
+        Request::AgentCatalog { workdir: Some(ref w), refresh: true } if w == "/work/app"
+    ));
+
+    // Defaults when omitted on the wire.
+    let minimal: Request = serde_json::from_value(serde_json::json!({
+        "action": "agent_catalog"
+    }))
+    .unwrap();
+    assert!(matches!(
+        minimal,
+        Request::AgentCatalog {
+            workdir: None,
+            refresh: false
+        }
+    ));
+
+    let catalog = vec![AgentCatalog {
+        kind: AgentKind::Agy,
+        models: vec![CatalogModel {
+            id: "gemini-4-neon".into(),
+            label: "Neon".into(),
+            efforts: vec!["low".into(), "high".into()],
+        }],
+        custom_agents: vec!["reviewer".into()],
+    }];
+    let encoded = serde_json::to_value(&catalog).unwrap();
+    let decoded: Vec<AgentCatalog> = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded, catalog);
+
+    let run_mock = |caps: Option<Vec<String>>| {
+        let sock = std::env::temp_dir().join(format!(
+            "pa-cat-mock-{}-{}.sock",
+            std::process::id(),
+            caps.is_some() as u8
+        ));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).expect("bind mock daemon");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _hello: Hello = read_json(&mut stream).expect("hello");
+            let has_caps = caps.is_some();
+            write_json(
+                &mut stream,
+                &HelloAck {
+                    proto: PROTO_VERSION,
+                    server: "mock-old".into(),
+                    caps,
+                },
+            )
+            .expect("hello ack");
+            if !has_caps {
+                let req: serde_json::Value = read_json(&mut stream).expect("request");
+                let id = req["id"].as_u64().unwrap_or(0);
+                write_json(
+                    &mut stream,
+                    &Response {
+                        id,
+                        ok: false,
+                        error: Some(
+                            "bad request: unknown variant `agent_catalog`, expected `list`".into(),
+                        ),
+                        code: None,
+                        data: None,
+                    },
+                )
+                .expect("unknown err");
+            }
+        });
+        (sock, handle)
+    };
+
+    // Older daemon advertising caps without `agent_catalog` returns Ok(None) without sending.
+    let (sock1, h1) = run_mock(Some(vec![]));
+    let mut c1 = Connection::connect_to(&sock1).expect("connect1");
+    assert_eq!(c1.agent_catalog(None, false).unwrap(), None);
+    drop(c1);
+    h1.join().unwrap();
+    let _ = std::fs::remove_file(&sock1);
+
+    // Older daemon with `caps: None` returns Ok(None) on `unknown variant`.
+    let (sock2, h2) = run_mock(None);
+    let mut c2 = Connection::connect_to(&sock2).expect("connect2");
+    assert_eq!(c2.agent_catalog(Some("/p"), false).unwrap(), None);
+    drop(c2);
+    h2.join().unwrap();
+    let _ = std::fs::remove_file(&sock2);
+}

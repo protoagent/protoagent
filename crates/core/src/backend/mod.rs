@@ -55,6 +55,26 @@ pub trait AgentBackend: Sync {
     fn hooks(&self) -> Option<&'static dyn HookAdapter> {
         None
     }
+
+    /// Reads the cached node-local model and custom-agent catalog without spawning subprocesses.
+    fn catalog(
+        &self,
+        _home: &Path,
+        _workdir: Option<&Path>,
+    ) -> Option<protoagent_protocol::AgentCatalog> {
+        None
+    }
+
+    /// Whether the backend's on-disk model catalog cache under `home` is missing or stale.
+    fn catalog_stale(&self, _home: &Path) -> bool {
+        false
+    }
+
+    /// Refreshes the backend's on-disk model catalog cache under `home` (may spawn the CLI via
+    /// `protoagent_sys::spawn_own` / `output`).
+    fn refresh_catalog(&self, _home: &Path) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// CLI argument formatting, environment overrides, and session-id validation for an agent.
@@ -192,6 +212,17 @@ pub fn all_backends() -> &'static [&'static dyn AgentBackend] {
         &generic::BACKEND,
     ];
     &ALL
+}
+
+/// Reads cached node-local catalogs across all registered backends without spawning subprocesses.
+pub fn agent_catalogs(
+    home: &Path,
+    workdir: Option<&Path>,
+) -> Vec<protoagent_protocol::AgentCatalog> {
+    all_backends()
+        .iter()
+        .filter_map(|b| b.catalog(home, workdir))
+        .collect()
 }
 
 /// Returns the conversation store backend matching a profile's [`DetectKind`].

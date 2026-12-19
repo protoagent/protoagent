@@ -594,6 +594,29 @@ impl Connection {
         !self.lacks(super::cap::WRITE_FILE)
     }
 
+    /// Queries the daemon node's installed per-agent model and custom-agent catalogs.
+    ///
+    /// Returns `Ok(None)` when the daemon predates [`super::cap::AGENT_CATALOG`] (or rejects the
+    /// request with `is_unknown_request`), letting callers decide whether to fall back to local
+    /// discovery (for the local node only).
+    pub fn agent_catalog(
+        &mut self,
+        workdir: Option<&str>,
+        refresh: bool,
+    ) -> Result<Option<Vec<super::AgentCatalog>>> {
+        if self.lacks(super::cap::AGENT_CATALOG) {
+            return Ok(None);
+        }
+        match self.call(&Request::AgentCatalog {
+            workdir: workdir.map(str::to_string),
+            refresh,
+        }) {
+            Ok(resp) => Self::data(resp).map(Some),
+            Err(e) if super::is_unknown_request(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Recursively lists project file paths under absolute directory `root`.
     /// Older daemons that do not know `find_files` return an empty result.
     pub fn find_files(&mut self, root: &str, limit: u32) -> Result<super::FindFilesResult> {

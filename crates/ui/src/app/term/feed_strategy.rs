@@ -12,13 +12,22 @@ use crate::views::feed::ComposerDefaults;
 use crate::workspace::{ModelOpt, SubModelRole};
 use protoagent_core::agent::AgentKind;
 
-/// Borrowed dynamic model catalogs owned by `App::launch`.
+/// Borrowed per-node dynamic model catalogs owned by `App::launch`.
 ///
 /// Passed to [`FeedStrategy::composer_defaults`] so adding a new client's dynamic model cache
 /// does not change the trait signature.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ModelCatalogs<'a> {
-    pub agy: &'a [protoagent_core::detect::AgyModel],
+    pub node: Option<&'a std::collections::HashMap<AgentKind, protoagent_protocol::AgentCatalog>>,
+}
+
+impl<'a> ModelCatalogs<'a> {
+    pub fn models(&self, kind: AgentKind) -> &'a [protoagent_protocol::CatalogModel] {
+        self.node
+            .and_then(|m| m.get(&kind))
+            .map(|c| c.models.as_slice())
+            .unwrap_or(&[])
+    }
 }
 
 /// Per-agent strategy for feed composer catalog derivation and session control actions.
@@ -252,23 +261,21 @@ fn default_cli_catalog(
     } else {
         Vec::new()
     };
+    let cat_models = catalogs.models(kind);
     let models: Vec<ModelOpt> = if caps.supports_model {
-        crate::modal::model_chips(kind, catalogs.agy)
+        crate::modal::model_chips(kind, cat_models)
             .into_iter()
             .filter(|(v, _)| !v.is_empty())
             .map(|(value, label)| {
                 let model_efforts = if !kind.model_supports_effort(&value) {
                     Vec::new()
-                } else if kind == AgentKind::Agy {
-                    catalogs
-                        .agy
+                } else {
+                    cat_models
                         .iter()
                         .find(|m| m.id == value)
                         .filter(|m| !m.efforts.is_empty())
                         .map(|m| m.efforts.clone())
                         .unwrap_or_else(|| effort_levels.clone())
-                } else {
-                    effort_levels.clone()
                 };
                 let sub_roles: &'static [SubModelRole] = if kind.model_has_sub_roles(&value) {
                     &[SubModelRole::Planner, SubModelRole::Executor]

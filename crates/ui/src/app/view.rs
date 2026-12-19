@@ -52,11 +52,54 @@ pub enum ViewMsg {
     ProjectTab(ProjectTab),
     /// open the screen of a pipeline run: (project, run id)
     OpenRun(ProjectKey, String),
-    /// dynamically discovered `agy models` pairs `(id, label)`
-    AgyModelsLoaded(Vec<protoagent_core::detect::AgyModel>),
+    /// node-local per-agent catalogs loaded from `node`'s daemon (`None` on transport error)
+    AgentCatalogLoaded {
+        node: NodeId,
+        catalogs: Option<Vec<protoagent_protocol::AgentCatalog>>,
+    },
 }
 
 impl App {
+    /// Fetches per-agent model and custom-agent catalogs from `node`'s daemon asynchronously.
+    ///
+    /// Falls back to local backend discovery only when `node` is local and the local daemon
+    /// predates `cap::AGENT_CATALOG`; remote nodes never show the UI host's local catalogs.
+    pub(in crate::app) fn fetch_agent_catalog(
+        &self,
+        node: NodeId,
+        workdir: Option<String>,
+        refresh: bool,
+    ) -> Task<Msg> {
+        let d = Daemon::for_node(&node);
+        let msg_node = node.clone();
+        perform(
+            move || match d.with_conn(|c| c.agent_catalog(workdir.as_deref(), refresh)) {
+                Ok(Some(list)) => Some(list),
+                Ok(None) => {
+                    if node.is_local() {
+                        let home = protoagent_core::paths::home();
+                        for backend in protoagent_core::backend::all_backends() {
+                            if refresh || backend.catalog_stale(&home) {
+                                let _ = backend.refresh_catalog(&home);
+                            }
+                        }
+                        let wd = workdir.as_deref().map(std::path::Path::new);
+                        Some(protoagent_core::backend::agent_catalogs(&home, wd))
+                    } else {
+                        Some(Vec::new())
+                    }
+                }
+                Err(_) => None,
+            },
+            move |catalogs| {
+                Msg::View(ViewMsg::AgentCatalogLoaded {
+                    node: msg_node,
+                    catalogs,
+                })
+            },
+        )
+    }
+
     pub(crate) fn handle_view(&mut self, msg: ViewMsg) -> Task<Msg> {
         match msg {
             ViewMsg::ModifiersChanged(m) => {
@@ -98,16 +141,14 @@ impl App {
                 Task::none()
             }
             ViewMsg::OpenLaunch => {
-                let wd = self
-                    .current_project()
-                    .filter(|p| p.node.is_local())
-                    .map(|p| std::path::PathBuf::from(p.path));
-                self.launch.agy_custom_agents =
-                    protoagent_core::detect::agy_custom_agents(wd.as_deref());
+                let (node, wd) = match self.current_project() {
+                    Some(p) => (p.node, Some(p.path)),
+                    None => (NodeId::local(), None),
+                };
                 self.modal = Some(modal::Kind::Launch {
                     agent: self.launch.agent.clone(),
                 });
-                Task::none()
+                self.fetch_agent_catalog(node, wd, false)
             }
             ViewMsg::SetLaunch(mut o) => {
                 o.sanitize_for_agent(&self.launch.agent);
@@ -164,10 +205,11 @@ impl App {
                 self.runs.sel = None;
                 self.run_tail_poll()
             }
-            ViewMsg::AgyModelsLoaded(models) => {
-                if !models.is_empty() {
-                    self.launch.agy_models = models;
-                    self.launch.agy_models_gen = self.launch.agy_models_gen.wrapping_add(1);
+            ViewMsg::AgentCatalogLoaded { node, catalogs } => {
+                if let Some(list) = catalogs {
+                    self.launch.apply_catalogs(node, list);
+                } else {
+                    self.launch.catalog_pending.remove(&node);
                 }
                 Task::none()
             }

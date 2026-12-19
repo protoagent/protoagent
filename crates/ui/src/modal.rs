@@ -197,8 +197,12 @@ pub fn view<'a>(
     launch: &crate::persist::LaunchOpts,
     prompt: &'a iced::widget::text_editor::Content,
     keys: &crate::keys_table::Keymap,
-    agy_models: &[protoagent_core::detect::AgyModel],
-    custom_agents: &[String],
+    catalogs: Option<
+        &std::collections::HashMap<
+            protoagent_core::agent::AgentKind,
+            protoagent_protocol::AgentCatalog,
+        >,
+    >,
     project_commands: &[protoagent_core::project::ProjectCommand],
 ) -> Element<'a, Msg> {
     let body: Element<'a, Msg> = match kind {
@@ -208,12 +212,11 @@ pub fn view<'a>(
                 agents,
                 f,
                 prompt,
-                agy_models,
-                custom_agents,
+                catalogs,
                 project_commands,
             )
         }
-        Kind::Launch { agent } => launch_body(launch, agent, agy_models, custom_agents),
+        Kind::Launch { agent } => launch_body(launch, agent, catalogs),
         Kind::Pin {
             project,
             session,

@@ -28,9 +28,11 @@
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 pub mod agent;
+pub mod catalog;
 pub mod client;
 pub mod control;
 pub use agent::{AgentCaps, AgentKind, PermissionFlags, PromptArg};
+pub use catalog::{AgentCatalog, CatalogModel};
 pub use control::{PermissionDecision, SessionControl};
 
 /// Protocol version exchanged in [`Hello`] / [`HelloAck`]; a mismatch ends the connection.
@@ -94,6 +96,8 @@ pub mod cap {
     pub const PR_ACTIONS: &str = "pr_actions";
     /// `Request::SessionPermission` and `Request::SessionControl` semantic control enums.
     pub const SEMANTIC_CONTROL: &str = "semantic_control";
+    /// `Request::AgentCatalog` node-local model and custom-agent discovery.
+    pub const AGENT_CATALOG: &str = "agent_catalog";
 
     /// Everything this build's daemon reports.
     pub const ALL: &[&str] = &[
@@ -106,6 +110,7 @@ pub mod cap {
         PR_VIEWER,
         PR_ACTIONS,
         SEMANTIC_CONTROL,
+        AGENT_CATALOG,
     ];
 }
 
@@ -1150,6 +1155,16 @@ pub enum Request {
         high: String,
         max: String,
     },
+    /// Queries the daemon node's installed per-agent model and custom-agent catalogs.
+    ///
+    /// When `workdir` is set, project-local custom agent definitions are included.
+    /// When `refresh` is `true`, stale/fresh caches are bypassed to re-query agent CLIs.
+    AgentCatalog {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workdir: Option<String>,
+        #[serde(default)]
+        refresh: bool,
+    },
     Attach {
         name: String,
         /// cursor of the previous connection (log offset); 0 = from the tail
@@ -2037,7 +2052,7 @@ mod frame_tests {
         assert_eq!(
             serde_json::to_value(&ack).unwrap(),
             serde_json::json!({"proto": 2, "server": "d",
-                "caps": ["assignments", "linear", "hook", "read_file", "write_file", "move_read_packed", "pr_viewer", "pr_actions", "semantic_control"]})
+                "caps": ["assignments", "linear", "hook", "read_file", "write_file", "move_read_packed", "pr_viewer", "pr_actions", "semantic_control", "agent_catalog"]})
         );
         // each name is the request's own action tag
         for (c, req) in [

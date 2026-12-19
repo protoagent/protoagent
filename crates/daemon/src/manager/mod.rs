@@ -7,13 +7,13 @@ use crate::turn::{Asker, Event};
 use protoagent_core::profiles::{load_all, Profile};
 use protoagent_core::store::Assignment;
 use protoagent_protocol::{NotifyKind, SessionInfo};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod reader;
 mod spawn;
@@ -33,6 +33,9 @@ pub const CONTROL_SUBTYPES: &[&str] = &[
     "mcp_status",
     "stop_task",
 ];
+
+/// How long `Manager::agent_catalog` waits before retrying a failed automatic CLI refresh.
+const CATALOG_FAIL_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// How long `Manager::control` waits for the CLI's reply.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -55,6 +58,8 @@ pub struct Manager {
     watch_cache: Mutex<Option<(u64, Arc<[u8]>)>>,
     /// session summaries asked for by `Request::Project { summarize }`
     pub summarizer: crate::summarizer::Summarizer,
+    /// serializes CLI model-catalog refreshes and tracks recent failures for cooldown
+    catalog_refresh: Mutex<HashMap<protoagent_protocol::AgentKind, Instant>>,
 }
 
 impl Manager {
@@ -72,7 +77,49 @@ impl Manager {
             engine: Default::default(),
             watch_cache: Mutex::default(),
             summarizer: Default::default(),
+            catalog_refresh: Mutex::default(),
         }
+    }
+
+    /// Returns node-local per-agent model and custom-agent catalogs, refreshing stale (or
+    /// explicitly requested) CLI caches under a single-flight mutex with failure cooldown.
+    pub fn agent_catalog(
+        &self,
+        workdir: Option<&str>,
+        refresh: bool,
+    ) -> Vec<protoagent_protocol::AgentCatalog> {
+        let home = &self.reg.home;
+        let wd = workdir.map(Path::new);
+        let needs_refresh = refresh
+            || protoagent_core::backend::all_backends()
+                .iter()
+                .any(|b| b.catalog_stale(home));
+        if needs_refresh {
+            let mut failed = self.catalog_refresh.lock().unwrap();
+            for backend in protoagent_core::backend::all_backends() {
+                let stale = backend.catalog_stale(home);
+                if !refresh && !stale {
+                    continue;
+                }
+                if !refresh
+                    && failed
+                        .get(&backend.kind())
+                        .is_some_and(|at| at.elapsed() < CATALOG_FAIL_COOLDOWN)
+                {
+                    continue;
+                }
+                match backend.refresh_catalog(home) {
+                    Ok(()) => {
+                        failed.remove(&backend.kind());
+                    }
+                    Err(e) => {
+                        dwarn!("daemon", "catalog refresh {:?}: {e:#}", backend.kind());
+                        failed.insert(backend.kind(), Instant::now());
+                    }
+                }
+            }
+        }
+        protoagent_core::backend::agent_catalogs(home, wd)
     }
 
     pub fn start_background_tasks(&self) {

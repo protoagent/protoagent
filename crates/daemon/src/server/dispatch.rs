@@ -330,6 +330,9 @@ fn projects(manager: &Arc<Manager>, req: Request) -> ControlFlow<Response, Reque
             })();
             wrap_ok(r)
         }
+        Request::AgentCatalog { workdir, refresh } => {
+            json_ok(manager.agent_catalog(workdir.as_deref(), refresh))
+        }
         other => return ControlFlow::Continue(other),
     };
     ControlFlow::Break(resp)

@@ -9,15 +9,11 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "sqlite")]
 use super::{live_sessions, AgentSession, Marker};
 
-/// A deduplicated model family reported by `agy models` (e.g. `id = "gemini-4-neon"`,
-/// `label = "Neon"`, `efforts = ["low", "medium", "high", "xhigh"]`).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AgyModel {
-    pub id: String,
-    pub label: String,
-    #[serde(default)]
-    pub efforts: Vec<String>,
-}
+/// A deduplicated model family reported by `agy models` (re-exported from `protoagent_protocol`).
+pub use protoagent_protocol::CatalogModel as AgyModel;
+
+/// Default TTL before a cached `agy-models.json` is considered stale.
+pub const AGY_MODEL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
 
 const AGY_MODEL_CACHE_VERSION: u32 = 3;
 const AGY_EFFORT_ORDER: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];

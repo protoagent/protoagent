@@ -117,18 +117,14 @@ impl App {
                 };
                 self.roles.prompt =
                     text_editor::Content::with_text(r.map_or("", |r| r.prompt.as_str()));
-                let wd = project
-                    .node
-                    .is_local()
-                    .then(|| std::path::PathBuf::from(&project.path));
-                self.launch.agy_custom_agents =
-                    protoagent_core::detect::agy_custom_agents(wd.as_deref());
+                let node = project.node.clone();
+                let wd = Some(project.path.clone());
                 self.modal = Some(modal::Kind::Role {
                     project,
                     role: r.map(|r| r.id.clone()),
                     agents,
                 });
-                modal_focus()
+                Task::batch([modal_focus(), self.fetch_agent_catalog(node, wd, false)])
             }
             RoleMsg::Agent(v) => {
                 if persist::AgentKind::from_name(&self.fields.agent)
