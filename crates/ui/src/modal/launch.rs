@@ -262,7 +262,7 @@ pub(crate) fn effort_chips(
             ("medium", "Med"),
             ("high", "High"),
         ],
-        _ => &[
+        AgentKind::Claude | AgentKind::Agy | AgentKind::Opencode | AgentKind::Generic => &[
             ("", "Auto"),
             ("low", "Low"),
             ("medium", "Med"),
@@ -472,7 +472,7 @@ pub(super) fn launch_body<'a>(
             ),
         ));
     }
-    if crate::persist::is_claude(agent) {
+    if caps.supports_no_settings {
         c = c.push(field(
             "Settings",
             chips(

@@ -20,9 +20,6 @@ to `{run_dir}/handoff-{step}.md` and run `protoagent handoff`. If you cannot com
 /// Lets an agent step run `protoagent handoff` without a permission prompt.
 pub const HANDOFF_ALLOW: &str = "Bash(protoagent handoff:*)";
 
-/// Args of a headless agent step: no TUI, one NDJSON event per line in the session log.
-pub const HEADLESS_ARGS: [&str; 4] = ["-p", "--output-format", "stream-json", "--verbose"];
-
 /// Added to the contract of a headless step: nobody answers a permission prompt there, and
 /// Claude checks each part of `a && b | c` on its own, so a compound command is denied when
 /// any part is not allowed (seen in the experiment, `research/context-permissions.md`).

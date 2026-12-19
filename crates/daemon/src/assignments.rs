@@ -17,11 +17,12 @@ impl Manager {
         start: bool,
         fork_from: Option<String>,
     ) -> anyhow::Result<Assignment> {
+        let resolved_kind = self
+            .resolve_profile(workdir, &spec.agent)
+            .map(|p| protoagent_core::agent::for_profile(&p))
+            .unwrap_or_else(|_| protoagent_core::agent::AgentKind::from_name(&spec.agent));
         anyhow::ensure!(
-            !spec.headless
-                || protoagent_core::agent::AgentKind::from_name(&spec.agent)
-                    .caps()
-                    .headless,
+            !spec.headless || resolved_kind.caps().headless,
             "headless mode is not supported for agent \"{}\"",
             spec.agent
         );

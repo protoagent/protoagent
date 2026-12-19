@@ -1,4 +1,6 @@
-use protoagent_protocol::{read_frame, write_frame, Request, SessionInfo, WireRequest, MAX_FRAME};
+use protoagent_protocol::{
+    read_frame, write_frame, AgentKind, Request, SessionInfo, WireRequest, MAX_FRAME,
+};
 
 #[test]
 fn frame_roundtrip_small() {
@@ -347,4 +349,36 @@ fn session_cwd_falls_back_to_workdir() {
         .expect("json")
         .find("cwd")
         .is_none());
+}
+
+#[test]
+fn session_info_agent_kind_wire_roundtrip_and_backcompat() {
+    // Older daemon JSON without `agent_kind` deserializes to None.
+    let old: SessionInfo = serde_json::from_str(
+        r#"{"id":"i","name":"n","cmd":"c","workdir":"/p","status":"running"}"#,
+    )
+    .expect("old session without agent_kind");
+    assert_eq!(old.agent_kind, None);
+    let old_out = serde_json::to_string(&old).expect("serialize none");
+    assert!(
+        !old_out.contains("agent_kind"),
+        "None agent_kind must be omitted on wire: {old_out}"
+    );
+
+    // Known AgentKind round-trips cleanly as kebab-case.
+    let with_kind = SessionInfo {
+        agent_kind: Some(AgentKind::Claude),
+        ..old
+    };
+    let json = serde_json::to_string(&with_kind).expect("serialize some");
+    assert!(json.contains(r#""agent_kind":"claude""#), "got {json}");
+    let back: SessionInfo = serde_json::from_str(&json).expect("deserialize some");
+    assert_eq!(back.agent_kind, Some(AgentKind::Claude));
+
+    // Unknown future wire value degrades lossily to Generic instead of failing.
+    let future: SessionInfo = serde_json::from_str(
+        r#"{"id":"i","name":"n","cmd":"c","workdir":"/p","status":"running","agent_kind":"future-agent"}"#,
+    )
+    .expect("future agent_kind should not fail deserialization");
+    assert_eq!(future.agent_kind, Some(AgentKind::Generic));
 }

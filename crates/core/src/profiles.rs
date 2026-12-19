@@ -11,6 +11,9 @@ pub struct Profile {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    /// Optional explicit agent family overriding `detect.kind` and profile-name prefix heuristics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<crate::agent::AgentKind>,
     pub launch: String,
     #[serde(default)]
     pub resume: String,
@@ -163,6 +166,21 @@ pub fn pickable(p: &Profile) -> bool {
 }
 
 impl Profile {
+    /// Resolves this profile's agent family: explicit `family` first, then `detect.kind`,
+    /// then `AgentKind::from_name(&self.name)`.
+    pub fn kind(&self) -> crate::agent::AgentKind {
+        use crate::agent::AgentKind;
+        if let Some(family) = self.family {
+            return family;
+        }
+        match self.detect.kind {
+            DetectKind::FileGlob => AgentKind::Claude,
+            DetectKind::Agy => AgentKind::Agy,
+            DetectKind::Codex => AgentKind::Codex,
+            DetectKind::Sqlite => AgentKind::Opencode,
+            DetectKind::None => AgentKind::from_name(&self.name),
+        }
+    }
     pub fn builtin(name: &str) -> Option<Profile> {
         let toml = match name {
             "claude" => CLAUDE_TOML,
@@ -475,4 +493,37 @@ pub fn resolve(profiles: &[Profile], name: &str) -> Result<Profile> {
         .find(|p| p.name == name)
         .cloned()
         .with_context(|| format!("profile \"{name}\" not found"))
+}
+
+#[cfg(test)]
+mod family_tests {
+    use super::*;
+
+    #[test]
+    fn profile_family_toml_roundtrip_and_rejects_invalid() {
+        let valid = r#"
+name = "work"
+family = "claude"
+launch = "claude-wrapper"
+
+[detect]
+kind = "none"
+"#;
+        let p: Profile = toml::from_str(valid).expect("valid profile with family");
+        assert_eq!(p.family, Some(crate::agent::AgentKind::Claude));
+        assert_eq!(p.kind(), crate::agent::AgentKind::Claude);
+
+        let invalid = r#"
+name = "work"
+family = "claudee"
+launch = "claude-wrapper"
+
+[detect]
+kind = "none"
+"#;
+        assert!(
+            toml::from_str::<Profile>(invalid).is_err(),
+            "typo in Profile::family must be rejected"
+        );
+    }
 }

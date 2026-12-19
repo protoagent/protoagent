@@ -268,8 +268,8 @@ impl App {
                 // each agent reads its own message line (`AgentKind::headless_user_message`)
                 let kind = self
                     .find(&session)
-                    .map_or(protoagent_core::agent::AgentKind::Claude, |(_, a)| {
-                        protoagent_core::agent::AgentKind::from_name(&a.agent)
+                    .map_or(protoagent_core::agent::AgentKind::Claude, |(p, a)| {
+                        p.resolved_kind(a)
                     });
                 let Some(t) = self.ws.terms.get_mut(&session) else {
                     return Task::none();

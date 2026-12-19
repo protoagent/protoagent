@@ -27,7 +27,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
+pub mod agent;
 pub mod client;
+pub use agent::{AgentCaps, AgentKind, PermissionFlags, PromptArg};
 
 /// Protocol version exchanged in [`Hello`] / [`HelloAck`]; a mismatch ends the connection.
 pub const PROTO_VERSION: u16 = 2;
@@ -172,6 +174,13 @@ pub struct SessionInfo {
     pub finished_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// Resolved agent family (`Profile::family` / `detect.kind` / name); `None` on older daemons.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "agent::deserialize_agent_kind_opt"
+    )]
+    pub agent_kind: Option<AgentKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignment_id: Option<String>,
     /// Agent session id (claude/opencode) — used to resume after a daemon restart.

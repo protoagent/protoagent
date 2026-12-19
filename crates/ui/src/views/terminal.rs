@@ -723,21 +723,27 @@ pub(crate) fn ram_gb(ram: &str) -> f32 {
         .unwrap_or(0.0)
 }
 
-/// Returns cached [`ComposerDefaults`] for `t`, rebuilding only when `(agent, args, agy_models_gen)`
-/// changes.
+/// Returns cached [`ComposerDefaults`] for `t`, rebuilding only when
+/// `(kind, agent, args, agy_models_gen)` changes.
 fn cached_composer_defaults(
     app: &App,
     t: &TermScreen,
+    kind: protoagent_core::agent::AgentKind,
     a: &Assignment,
 ) -> Arc<super::feed::ComposerDefaults> {
     let agy_gen = app.launch.agy_models_gen;
     if let Some(cached) = t.composer_defaults_cache.lock().unwrap().as_ref() {
-        if cached.agy_models_gen == agy_gen && cached.agent == a.agent && cached.args == a.args {
+        if cached.kind == kind
+            && cached.agy_models_gen == agy_gen
+            && cached.agent == a.agent
+            && cached.args == a.args
+        {
             return Arc::clone(&cached.defaults);
         }
     }
-    let defaults = Arc::new(app.composer_defaults(a));
+    let defaults = Arc::new(app.composer_defaults_for(kind, a));
     *t.composer_defaults_cache.lock().unwrap() = Some(crate::workspace::CachedComposerDefaults {
+        kind,
         agent: a.agent.clone(),
         args: a.args.clone(),
         agy_models_gen: agy_gen,
@@ -762,13 +768,12 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
                 crate::data::SessionState::Running | crate::data::SessionState::Waiting
             )
         });
-        let caps = found
-            .map_or(protoagent_core::agent::AgentKind::Generic, |(_, a)| {
-                protoagent_core::agent::AgentKind::from_name(&a.agent)
-            })
-            .caps();
+        let kind = found.map_or(protoagent_core::agent::AgentKind::Generic, |(p, a)| {
+            p.resolved_kind(a)
+        });
+        let caps = kind.caps();
         let defaults = found
-            .map(|(_, a)| cached_composer_defaults(app, t, a))
+            .map(|(_, a)| cached_composer_defaults(app, t, kind, a))
             .unwrap_or_default();
         let overlay_open = app.queue.overlay != crate::Overlay::Closed
             || app.modal.is_some()

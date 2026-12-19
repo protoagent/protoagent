@@ -28,18 +28,20 @@ pub(crate) trait FeedStrategy: Sync {
         false
     }
 
-    /// Purely derives composer model catalog and CLI defaults from `Assignment` + cached catalogs.
+    /// Purely derives composer model catalog and CLI defaults from resolved `kind` + `Assignment`.
     fn composer_defaults(
         &self,
+        kind: AgentKind,
         assignment: &Assignment,
         catalogs: ModelCatalogs<'_>,
     ) -> ComposerDefaults {
-        default_cli_catalog(assignment, catalogs)
+        default_cli_catalog(kind, assignment, catalogs)
     }
 
     /// Applies a model change for the given session.
     fn set_model(
         &self,
+        kind: AgentKind,
         session: SessionKey,
         workdir: &str,
         assignment: &Assignment,
@@ -49,6 +51,7 @@ pub(crate) trait FeedStrategy: Sync {
     /// Applies an effort level change for the given session.
     fn set_effort(
         &self,
+        kind: AgentKind,
         session: SessionKey,
         workdir: &str,
         assignment: &Assignment,
@@ -58,6 +61,7 @@ pub(crate) trait FeedStrategy: Sync {
     /// Applies a sub-role model+effort override for a composite model.
     fn set_sub_model(
         &self,
+        _kind: AgentKind,
         _session: SessionKey,
         _workdir: &str,
         _assignment: &Assignment,
@@ -95,6 +99,7 @@ impl FeedStrategy for ControlRequestStrategy {
 
     fn set_model(
         &self,
+        _kind: AgentKind,
         session: SessionKey,
         _workdir: &str,
         _assignment: &Assignment,
@@ -106,6 +111,7 @@ impl FeedStrategy for ControlRequestStrategy {
 
     fn set_effort(
         &self,
+        _kind: AgentKind,
         session: SessionKey,
         _workdir: &str,
         _assignment: &Assignment,
@@ -131,19 +137,20 @@ struct CliRestartStrategy;
 impl FeedStrategy for CliRestartStrategy {
     fn set_model(
         &self,
+        kind: AgentKind,
         session: SessionKey,
         workdir: &str,
         assignment: &Assignment,
         model: String,
     ) -> Task<Msg> {
-        let caps = AgentKind::from_name(&assignment.agent).caps();
+        let caps = kind.caps();
         if !caps.supports_model {
             return Task::none();
         }
-        let mut opts = crate::persist::LaunchOpts::from_args(&assignment.args, &assignment.agent);
+        let mut opts = crate::persist::LaunchOpts::from_args_for(&assignment.args, kind);
         opts.model = model.clone();
-        opts.sanitize_for_agent(&assignment.agent);
-        let new_args = opts.args(&assignment.agent);
+        opts.sanitize_for_kind(kind);
+        let new_args = opts.args_for(kind);
         apply_args_and_restart(session, workdir.to_string(), new_args, move |s, r| {
             TermMsg::FeedControlled(s, r.map(|_| serde_json::json!({ "model": model })))
         })
@@ -151,18 +158,18 @@ impl FeedStrategy for CliRestartStrategy {
 
     fn set_effort(
         &self,
+        kind: AgentKind,
         session: SessionKey,
         workdir: &str,
         assignment: &Assignment,
         level: String,
     ) -> Task<Msg> {
-        let kind = AgentKind::from_name(&assignment.agent);
-        let mut opts = crate::persist::LaunchOpts::from_args(&assignment.args, &assignment.agent);
+        let mut opts = crate::persist::LaunchOpts::from_args_for(&assignment.args, kind);
         if !kind.model_supports_effort(&opts.model) {
             return Task::none();
         }
         opts.effort = level.clone();
-        let new_args = opts.args(&assignment.agent);
+        let new_args = opts.args_for(kind);
         apply_args_and_restart(session, workdir.to_string(), new_args, move |s, r| {
             TermMsg::FeedEffortSet(s, level, r.map(|_| serde_json::Value::Null))
         })
@@ -170,14 +177,14 @@ impl FeedStrategy for CliRestartStrategy {
 
     fn set_sub_model(
         &self,
+        kind: AgentKind,
         session: SessionKey,
         workdir: &str,
         assignment: &Assignment,
         role: SubModelRole,
         model: String,
     ) -> Task<Msg> {
-        let kind = AgentKind::from_name(&assignment.agent);
-        let mut opts = crate::persist::LaunchOpts::from_args(&assignment.args, &assignment.agent);
+        let mut opts = crate::persist::LaunchOpts::from_args_for(&assignment.args, kind);
         if !kind.model_has_sub_roles(&opts.model) {
             return Task::none();
         }
@@ -185,8 +192,8 @@ impl FeedStrategy for CliRestartStrategy {
             SubModelRole::Planner => opts.orchestrator_planner = model,
             SubModelRole::Executor => opts.orchestrator_executor = model,
         }
-        opts.sanitize_for_agent(&assignment.agent);
-        let new_args = opts.args(&assignment.agent);
+        opts.sanitize_for_kind(kind);
+        let new_args = opts.args_for(kind);
         apply_args_and_restart(session, workdir.to_string(), new_args, |s, r| {
             TermMsg::FeedControlled(s, r.map(|_| serde_json::Value::Null))
         })
@@ -199,6 +206,7 @@ struct ReadOnlyStrategy;
 impl FeedStrategy for ReadOnlyStrategy {
     fn composer_defaults(
         &self,
+        _kind: AgentKind,
         _assignment: &Assignment,
         _catalogs: ModelCatalogs<'_>,
     ) -> ComposerDefaults {
@@ -207,6 +215,7 @@ impl FeedStrategy for ReadOnlyStrategy {
 
     fn set_model(
         &self,
+        _kind: AgentKind,
         _session: SessionKey,
         _workdir: &str,
         _assignment: &Assignment,
@@ -217,6 +226,7 @@ impl FeedStrategy for ReadOnlyStrategy {
 
     fn set_effort(
         &self,
+        _kind: AgentKind,
         _session: SessionKey,
         _workdir: &str,
         _assignment: &Assignment,
@@ -227,9 +237,12 @@ impl FeedStrategy for ReadOnlyStrategy {
 }
 
 /// Shared pure derivation of model catalog, effort levels, and CLI defaults from `modal` +
-/// `LaunchOpts::from_args`.
-fn default_cli_catalog(assignment: &Assignment, catalogs: ModelCatalogs<'_>) -> ComposerDefaults {
-    let kind = AgentKind::from_name(&assignment.agent);
+/// `LaunchOpts::from_args_for`.
+fn default_cli_catalog(
+    kind: AgentKind,
+    assignment: &Assignment,
+    catalogs: ModelCatalogs<'_>,
+) -> ComposerDefaults {
     let caps = kind.caps();
     let effort_levels: Vec<String> = if caps.supports_effort {
         crate::modal::effort_chips(kind)
@@ -302,7 +315,7 @@ fn default_cli_catalog(assignment: &Assignment, catalogs: ModelCatalogs<'_>) -> 
     } else {
         Vec::new()
     };
-    let parsed = crate::persist::LaunchOpts::from_args(&assignment.args, &assignment.agent);
+    let parsed = crate::persist::LaunchOpts::from_args_for(&assignment.args, kind);
     let has_model = !parsed.model.is_empty();
     let supports_effort = kind.model_supports_effort(&parsed.model);
     let mut sub_models = std::collections::HashMap::new();
@@ -318,7 +331,7 @@ fn default_cli_catalog(assignment: &Assignment, catalogs: ModelCatalogs<'_>) -> 
         models,
         model: has_model.then_some(parsed.model),
         effort: (!parsed.effort.is_empty() && supports_effort).then_some(parsed.effort),
-        effort_requires_model: kind == AgentKind::Agy,
+        effort_requires_model: caps.effort_requires_model,
         sub_model_options,
         sub_models,
     }

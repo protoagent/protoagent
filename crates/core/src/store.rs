@@ -78,11 +78,10 @@ impl Assignment {
     }
 
     /// The quoted tail of the agent command for `sh -c`; `fresh` is a start from scratch (not
-    /// resume/fork). A positional prompt goes before the args: a variadic option such as
-    /// Claude's `--add-dir <dirs...>` would take a prompt after it as one more value.
-    pub fn cmd_suffix(&self, fresh: bool) -> String {
+    /// resume/fork). Uses the caller's resolved `kind` (from `Profile::kind`) when available.
+    pub fn cmd_suffix_for(&self, kind: crate::agent::AgentKind, fresh: bool) -> String {
         let mut out = String::new();
-        let prompt_arg = crate::agent::AgentKind::prompt_arg_for(&self.agent);
+        let prompt_arg = crate::agent::AgentKind::prompt_arg_for_kind(kind, &self.agent);
         let has_prompt = fresh && !self.prompt.trim().is_empty();
         if has_prompt {
             match prompt_arg {
@@ -106,8 +105,7 @@ impl Assignment {
                 crate::agent::PromptArg::None | crate::agent::PromptArg::Trailing => {}
             }
         }
-        let kind = crate::agent::AgentKind::from_name(&self.agent);
-        let drop_agy_effort = if kind == crate::agent::AgentKind::Agy {
+        let drop_effort = if kind.caps().supports_effort {
             let mut model = None;
             let mut args_it = self.args.iter();
             while let Some(a) = args_it.next() {
@@ -123,7 +121,7 @@ impl Assignment {
         };
         let mut it = self.args.iter();
         while let Some(a) = it.next() {
-            if drop_agy_effort {
+            if drop_effort {
                 if a == "--effort" {
                     let _ = it.next();
                     continue;
@@ -140,6 +138,11 @@ impl Assignment {
             out.push_str(&crate::budgets::shell_quote(&self.prompt));
         }
         out
+    }
+
+    /// The quoted tail of the agent command for `sh -c`, resolving `AgentKind` from `self.agent`.
+    pub fn cmd_suffix(&self, fresh: bool) -> String {
+        self.cmd_suffix_for(crate::agent::AgentKind::from_name(&self.agent), fresh)
     }
 }
 

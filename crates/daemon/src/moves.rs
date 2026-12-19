@@ -6,7 +6,6 @@
 use crate::assignments::{git, worktree_base, worktree_cwd};
 use crate::manager::Manager;
 use crate::registry::Status;
-use protoagent_core::agent::AgentKind;
 use protoagent_core::detect::{
     agy_data_dir_from_db, agy_export_summary, agy_import_summary, agy_snapshot_db, claude_dir,
     claude_transcript,
@@ -343,7 +342,7 @@ impl Manager {
 /// Checks that the agent family supports cross-node session moves (`AgentCaps::movable`).
 fn movable_only(profile: &Profile, agent: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
-        AgentKind::for_profile(profile).caps().movable
+        protoagent_core::agent::for_profile(profile).caps().movable
             && matches!(profile.detect.kind, DetectKind::FileGlob | DetectKind::Agy),
         "agent \"{agent}\" sessions cannot move yet"
     );

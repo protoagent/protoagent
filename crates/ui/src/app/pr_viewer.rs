@@ -346,7 +346,7 @@ impl App {
     fn headless_kind(&self, session: &SessionKey) -> Option<AgentKind> {
         self.shows_feed(session).then(|| {
             self.find(session)
-                .map_or(AgentKind::Claude, |(_, a)| AgentKind::from_name(&a.agent))
+                .map_or(AgentKind::Claude, |(p, a)| p.resolved_kind(a))
         })
     }
 
