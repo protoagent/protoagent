@@ -62,6 +62,43 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
         },
     )
 }
+/// Push-based stream emitting `EditorMsg::LspWake` immediately whenever a local LSP server
+/// queues events, avoiding the 2 s `DaemonMsg::Tick` polling delay.
+fn lsp_watch(handle: &crate::app::files::LspSubHandle) -> impl iced::futures::Stream<Item = Msg> {
+    let events = std::sync::Arc::clone(&handle.events);
+    let wake = std::sync::Arc::clone(&handle.wake);
+    iced::stream::channel(
+        4,
+        |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
+            use iced::futures::SinkExt;
+            if !events.lock().unwrap().is_empty()
+                && out
+                    .send(Msg::Files(FilesMsg::Editor(crate::app::EditorMsg::LspWake)))
+                    .await
+                    .is_err()
+            {
+                return;
+            }
+            loop {
+                let notified = wake.notified();
+                // Re-check queue after creating the notification future to prevent lost wakeups.
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if events.lock().unwrap().is_empty() {
+                    notified.await;
+                }
+                if out
+                    .send(Msg::Files(FilesMsg::Editor(crate::app::EditorMsg::LspWake)))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        },
+    )
+}
+
 impl App {
     pub(crate) fn subscription(&self) -> Subscription<Msg> {
         let mut subs = vec![
@@ -157,6 +194,12 @@ impl App {
             subs.push(Subscription::run_with(id.clone(), |n| {
                 daemon_watch(n.clone())
             }));
+        }
+        if self.files.editor.lsp.has_active_servers() {
+            subs.push(Subscription::run_with(
+                self.files.editor.lsp.subscription_handle(),
+                lsp_watch,
+            ));
         }
         for t in self.ws.terms.values() {
             subs.push(termworker::subscription(t));

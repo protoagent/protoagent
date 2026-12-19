@@ -191,9 +191,6 @@ impl App {
                     tasks.push(self.tick_git_status());
                     if self.files.editor.has_tabs() {
                         tasks.push(self.check_active_tab_external());
-                        if self.prefs.editor.lsp_enabled {
-                            tasks.push(self.pump_lsp_events());
-                        }
                     }
                 }
                 Task::batch(tasks)

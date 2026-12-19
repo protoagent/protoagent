@@ -944,3 +944,171 @@ fn diff_overlay_precomputes_once_and_resets_scroll_on_mode_switch() {
     assert_eq!(ov.precomputed.lines.len(), lines_before);
     assert_eq!(ov.precomputed.split.len(), split_before);
 }
+
+#[test]
+fn closing_last_tab_shuts_down_workspace_lsp_and_keeps_other_workspaces() {
+    use std::sync::atomic::Ordering;
+
+    let mut app = App::default();
+    load_text_tab(&mut app, "/ws-a/src/a1.rs", "fn a1() {}\n", false);
+    load_text_tab(&mut app, "/ws-a/src/a2.rs", "fn a2() {}\n", false);
+    load_text_tab(&mut app, "/ws-b/src/b1.rs", "fn b1() {}\n", false);
+
+    let (dropped_a, _tx_a) = app
+        .files
+        .editor
+        .lsp
+        .insert_dummy_server("/ws-a", "rust-analyzer");
+    let (dropped_b, _tx_b) = app
+        .files
+        .editor
+        .lsp
+        .insert_dummy_server("/ws-b", "rust-analyzer");
+    for (idx, root) in [(0, "/ws-a"), (1, "/ws-a"), (2, "/ws-b")] {
+        let doc = app.files.editor.tabs[idx].text_doc_mut().unwrap();
+        doc.lsp_root = Some(root.into());
+        doc.lsp_server = Some("rust-analyzer");
+    }
+    assert_eq!(app.files.editor.lsp.active_server_count(), 2);
+
+    // Closing the first tab of /ws-a keeps its server alive because a2.rs still uses it.
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::CloseTab(0)));
+    assert!(!dropped_a.load(Ordering::Acquire));
+    assert!(!dropped_b.load(Ordering::Acquire));
+    assert_eq!(app.files.editor.lsp.active_server_count(), 2);
+
+    // Closing the last tab of /ws-a drops its server while keeping /ws-b alive.
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::CloseTab(0)));
+    assert!(dropped_a.load(Ordering::Acquire));
+    assert!(!dropped_b.load(Ordering::Acquire));
+    assert_eq!(app.files.editor.lsp.active_server_count(), 1);
+
+    // ConfirmCloseWorkspace clears remaining tabs and shuts down /ws-b too.
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::ConfirmCloseWorkspace));
+    assert!(dropped_b.load(Ordering::Acquire));
+    assert_eq!(app.files.editor.lsp.active_server_count(), 0);
+}
+
+#[test]
+fn close_other_and_close_saved_tabs_prune_unused_lsp_servers() {
+    use std::sync::atomic::Ordering;
+
+    let mut app = App::default();
+    load_text_tab(&mut app, "/ws-a/a.rs", "fn a() {}\n", false);
+    load_text_tab(&mut app, "/ws-b/b.rs", "fn b() {}\n", false);
+    let (dropped_a, _tx_a) = app
+        .files
+        .editor
+        .lsp
+        .insert_dummy_server("/ws-a", "rust-analyzer");
+    let (dropped_b, _tx_b) = app
+        .files
+        .editor
+        .lsp
+        .insert_dummy_server("/ws-b", "rust-analyzer");
+    for (idx, root) in [(0, "/ws-a"), (1, "/ws-b")] {
+        let doc = app.files.editor.tabs[idx].text_doc_mut().unwrap();
+        doc.lsp_root = Some(root.into());
+        doc.lsp_server = Some("rust-analyzer");
+    }
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::CloseOtherTabs(1)));
+    assert!(dropped_a.load(Ordering::Acquire));
+    assert!(!dropped_b.load(Ordering::Acquire));
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::CloseSavedTabs));
+    assert!(dropped_b.load(Ordering::Acquire));
+    assert_eq!(app.files.editor.lsp.active_server_count(), 0);
+}
+
+#[test]
+fn window_close_and_restart_shutdown_all_lsp_servers() {
+    use std::sync::atomic::Ordering;
+
+    let mut app = App::default();
+    load_text_tab(&mut app, "/ws-a/main.rs", "fn main() {}\n", false);
+    let (dropped, _tx) = app
+        .files
+        .editor
+        .lsp
+        .insert_dummy_server("/ws-a", "rust-analyzer");
+    {
+        let doc = app.files.editor.tabs[0].text_doc_mut().unwrap();
+        doc.lsp_root = Some("/ws-a".into());
+        doc.lsp_server = Some("rust-analyzer");
+    }
+
+    let _ = app.handle(Msg::Window(crate::WindowMsg::Close));
+    assert!(dropped.load(Ordering::Acquire));
+    assert_eq!(app.files.editor.lsp.active_server_count(), 0);
+    assert!(app.files.editor.tabs[0]
+        .text_doc()
+        .unwrap()
+        .lsp_server
+        .is_none());
+
+    // Also verify the shared shutdown_before_exit path used by RestartUi and Shot.
+    let (dropped2, _tx2) = app
+        .files
+        .editor
+        .lsp
+        .insert_dummy_server("/ws-c", "rust-analyzer");
+    {
+        let doc = app.files.editor.tabs[0].text_doc_mut().unwrap();
+        doc.lsp_root = Some("/ws-c".into());
+        doc.lsp_server = Some("rust-analyzer");
+    }
+    app.shutdown_before_exit();
+    assert!(dropped2.load(Ordering::Acquire));
+    assert_eq!(app.files.editor.lsp.active_server_count(), 0);
+}
+
+#[test]
+fn lsp_events_deliver_asynchronously_without_tick() {
+    use iced_code_editor::LspEvent;
+
+    let mut app = App::default();
+    load_text_tab(&mut app, "/ws-a/main.rs", "fn main() {}\n", false);
+    let (_dropped, tx) = app
+        .files
+        .editor
+        .lsp
+        .insert_dummy_server("/ws-a", "rust-analyzer");
+    {
+        let doc = app.files.editor.tabs[0].text_doc_mut().unwrap();
+        doc.lsp_root = Some("/ws-a".into());
+        doc.lsp_server = Some("rust-analyzer");
+    }
+    let handle = app.files.editor.lsp.subscription_handle();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        let notified = handle.wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        tx.send(LspEvent::Hover {
+            text: "fn main()".into(),
+        })
+        .unwrap();
+        tx.send(LspEvent::Diagnostics {
+            uri: "file:///ws-a/main.rs".into(),
+            diagnostics: Vec::new(),
+        })
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_millis(200), notified)
+            .await
+            .expect("LspEvent must wake async subscription without 2 s Tick");
+    });
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::LspWake));
+    let doc = app.files.editor.tabs[0].text_doc().unwrap();
+    assert!(doc.lsp_overlay.hover_visible);
+    assert!(doc
+        .lsp_overlay
+        .hover_text
+        .as_deref()
+        .is_some_and(|s| s.contains("fn main()")));
+}

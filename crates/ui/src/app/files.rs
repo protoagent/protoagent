@@ -34,6 +34,7 @@ mod state;
 mod validate;
 pub use diff::*;
 pub use editor::*;
+pub use lsp::LspSubHandle;
 pub use state::*;
 pub use validate::can_format_config;
 

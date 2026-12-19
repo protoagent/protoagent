@@ -246,7 +246,7 @@ impl App {
                         doc.editor.lsp_request_completion();
                     }
                 }
-                self.pump_lsp_events()
+                Task::none()
             }
             EditorMsg::LspGotoDefinition => {
                 if let Some(doc) = self
@@ -259,8 +259,9 @@ impl App {
                         doc.editor.lsp_request_definition();
                     }
                 }
-                self.pump_lsp_events()
+                Task::none()
             }
+            EditorMsg::LspWake => self.pump_lsp_events(),
             EditorMsg::MdPreviewParsed { key, gen, src, doc } => {
                 let Some(idx) = self.files.editor.find_tab(&key) else {
                     return Task::none();
@@ -359,9 +360,6 @@ impl App {
                 {
                     self.files.editor.tabs[idx].preview = false;
                 }
-                if self.prefs.editor.lsp_enabled {
-                    tasks.push(self.pump_lsp_events());
-                }
                 Task::batch(tasks)
             }
             _ => unreachable!("handle_editor routes only this module's variants"),
@@ -385,16 +383,10 @@ impl App {
         for tab in &mut self.files.editor.tabs {
             if let TabBody::Text(doc) = &mut tab.body {
                 doc.apply_prefs(&self.prefs.editor);
-                if !lsp_on && doc.lsp_server.is_some() {
-                    doc.editor.detach_lsp();
-                    doc.lsp_server = None;
-                    doc.lsp_overlay.clear_hover();
-                    doc.lsp_overlay.clear_completions();
-                }
             }
         }
         if !lsp_on {
-            self.files.editor.lsp.shutdown_all();
+            self.files.editor.shutdown_lsp();
         } else {
             let n = self.files.editor.tabs.len();
             for i in 0..n {
@@ -428,6 +420,7 @@ impl App {
                 doc.editor.set_lsp_enabled(true);
                 doc.editor.attach_lsp(client, doc_info);
                 doc.lsp_server = Some(server_key);
+                doc.lsp_root = Some(root);
             }
         }
     }
