@@ -313,158 +313,324 @@ pub fn read(data: &str) -> Activity {
 
 /// `sidechain`: the text is a subagent's own transcript, whose lines all carry `isSidechain`.
 fn read_lines(data: &str, sidechain: bool) -> Activity {
-    let mut a = Activity::default();
-    let mut out: Vec<Turn> = Vec::new();
+    let mut scanner = ClaudeActivityScanner::new(sidechain);
+    scanner.feed_lines(data);
+    scanner.finish()
+}
+
+/// Fast substring pre-filter before calling `serde_json::from_str` on Claude transcript lines.
+fn claude_line_relevant(line: &str) -> bool {
+    line.contains("\"user\"")
+        || line.contains("\"assistant\"")
+        || line.contains("\"cost-state\"")
+        || line.contains("\"permission-mode\"")
+        || line.contains("\"pr-link\"")
+        || line.contains("\"queue-operation\"")
+        || line.contains("\"away_summary\"")
+        || line.contains("\"turn_duration\"")
+}
+
+/// Incremental line-by-line parser for Claude JSONL transcripts.
+#[derive(Clone, Default)]
+pub struct ClaudeActivityScanner {
+    a: Activity,
+    out: Vec<Turn>,
     // Claude process start → its last `cost-state`: a resume keeps the start and the running
     // totals, a fresh process starts again from zero
-    let mut costs: std::collections::HashMap<u64, (Usage, Vec<ModelUsage>)> = Default::default();
+    costs: std::collections::HashMap<u64, (Usage, Vec<ModelUsage>)>,
     // a streamed message repeats its usage on each content block's line
-    let mut counted: std::collections::HashSet<String> = Default::default();
+    counted: std::collections::HashSet<String>,
     // tool_use id → (index in the current turn's steps, start)
-    let mut open: std::collections::HashMap<String, (usize, String)> = Default::default();
+    open: std::collections::HashMap<String, (usize, String)>,
     // the current turn got its `turn_duration`: lines after it do not stretch it
-    let mut timed = false;
-    for line in data.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let role = v["type"].as_str().unwrap_or_default();
-        let side = v["isSidechain"] == true && !sidechain;
-        match role {
-            "cost-state" => {
-                let start = v["startTime"].as_u64().unwrap_or_default();
-                costs.insert(start, (Usage::of(&v), models_of(&v)));
+    timed: bool,
+    sidechain: bool,
+}
+
+impl ClaudeActivityScanner {
+    pub fn new(sidechain: bool) -> Self {
+        Self {
+            sidechain,
+            ..Self::default()
+        }
+    }
+
+    pub fn feed_lines(&mut self, data: &str) {
+        let Self {
+            a,
+            out,
+            costs,
+            counted,
+            open,
+            timed,
+            sidechain,
+        } = self;
+        for line in data.lines() {
+            if !claude_line_relevant(line) {
                 continue;
             }
-            "permission-mode" => {
-                a.permission_mode = v["permissionMode"].as_str().unwrap_or_default().into();
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
                 continue;
-            }
-            "pr-link" => {
-                let number = v["prNumber"].as_u64().unwrap_or_default();
-                if !a.prs.iter().any(|p| p.number == number) {
-                    let url = v["prUrl"].as_str().unwrap_or_default().into();
-                    a.prs.push(LinkedPr { number, url });
+            };
+            let role = v["type"].as_str().unwrap_or_default();
+            let side = v["isSidechain"] == true && !*sidechain;
+            match role {
+                "cost-state" => {
+                    let start = v["startTime"].as_u64().unwrap_or_default();
+                    costs.insert(start, (Usage::of(&v), models_of(&v)));
+                    continue;
                 }
-                continue;
-            }
-            "queue-operation" => {
-                let text = v["content"].as_str().unwrap_or_default();
-                if v["operation"] == "enqueue" && !text.starts_with('<') {
-                    a.queued += 1;
+                "permission-mode" => {
+                    a.permission_mode = v["permissionMode"].as_str().unwrap_or_default().into();
+                    continue;
                 }
-                continue;
-            }
-            "system" if v["subtype"] == "away_summary" && !side => {
-                let text = v["content"].as_str().unwrap_or_default();
-                let text = text.trim_end_matches("(disable recaps in /config)").trim();
-                a.recap = Some(Recap {
-                    at: v["timestamp"].as_str().unwrap_or_default().into(),
-                    text: text.into(),
-                });
-                continue;
-            }
-            _ => {}
-        }
-        if role == "system" && v["subtype"] == "turn_duration" && !side {
-            if let (Some(t), Some(ms)) = (out.last_mut(), v["durationMs"].as_u64()) {
-                t.secs = ms / 1000;
-                timed = true;
-            }
-            continue;
-        }
-        if !matches!(role, "user" | "assistant") || side || v["isMeta"] == true {
-            continue;
-        }
-        let ts = v["timestamp"].as_str().unwrap_or_default();
-        if let Some((from, text)) = prompt(&v) {
-            open.clear();
-            timed = false;
-            out.push(Turn {
-                from,
-                text: clip(&text),
-                at: ts.into(),
-                steps: Vec::new(),
-                answer: None,
-                secs: 0,
-                input: 0,
-                output: 0,
-            });
-            continue;
-        }
-        let Some(turn) = out.last_mut() else {
-            continue;
-        };
-        if interrupted(&v) {
-            turn.steps.push(Step::Interrupted);
-            continue;
-        }
-        let m = &v["message"];
-        if let (Some(id), Some(u)) = (m["id"].as_str(), m["usage"].as_object()) {
-            let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or_default();
-            let input =
-                n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
-            if counted.insert(id.to_string()) {
-                turn.input += input;
-                turn.output += n("output_tokens");
-            }
-            let model = m["model"].as_str().unwrap_or_default();
-            if !model.starts_with('<') {
-                (a.context, a.model) = (input, model.into());
-            }
-        }
-        if !timed {
-            turn.secs = secs_between(&turn.at, ts).unwrap_or(turn.secs);
-        }
-        let Some(blocks) = v["message"]["content"].as_array() else {
-            continue;
-        };
-        for b in blocks {
-            match b["type"].as_str() {
-                Some("text") if role == "assistant" => {
-                    turn.answer = b["text"].as_str().map(clip);
-                }
-                Some("tool_use") => {
-                    turn.answer = None;
-                    let id = b["id"].as_str().unwrap_or_default().to_string();
-                    if let Some(i) = call(&mut turn.steps, b) {
-                        open.insert(id, (i, ts.into()));
+                "pr-link" => {
+                    let number = v["prNumber"].as_u64().unwrap_or_default();
+                    if !a.prs.iter().any(|p| p.number == number) {
+                        let url = v["prUrl"].as_str().unwrap_or_default().into();
+                        a.prs.push(LinkedPr { number, url });
                     }
+                    continue;
                 }
-                Some("tool_result") => {
-                    let id = b["tool_use_id"].as_str().unwrap_or_default();
-                    if let Some((i, start)) = open.remove(id) {
-                        let denied = &v["permissionDecision"];
-                        if denied["decision"] == "reject" {
-                            deny(&mut turn.steps, i, denied);
-                        } else {
-                            result(&mut turn.steps, i, b, &v["toolUseResult"], &start, ts);
-                        }
-                        if v["toolUseResult"]["interrupted"] == true {
-                            turn.steps.push(Step::Interrupted);
-                        }
+                "queue-operation" => {
+                    let text = v["content"].as_str().unwrap_or_default();
+                    if v["operation"] == "enqueue" && !text.starts_with('<') {
+                        a.queued += 1;
                     }
+                    continue;
+                }
+                "system" if v["subtype"] == "away_summary" && !side => {
+                    let text = v["content"].as_str().unwrap_or_default();
+                    let text = text.trim_end_matches("(disable recaps in /config)").trim();
+                    a.recap = Some(Recap {
+                        at: v["timestamp"].as_str().unwrap_or_default().into(),
+                        text: text.into(),
+                    });
+                    continue;
                 }
                 _ => {}
             }
-        }
-    }
-    for (u, models) in costs.values() {
-        a.usage.add(u);
-        for m in models {
-            match a.models.iter_mut().find(|x| x.name == m.name) {
-                Some(x) => {
-                    x.cost_usd += m.cost_usd;
-                    x.input += m.input;
-                    x.output += m.output;
+            if role == "system" && v["subtype"] == "turn_duration" && !side {
+                if let (Some(t), Some(ms)) = (out.last_mut(), v["durationMs"].as_u64()) {
+                    t.secs = ms / 1000;
+                    *timed = true;
                 }
-                None => a.models.push(m.clone()),
+                continue;
+            }
+            if !matches!(role, "user" | "assistant") || side || v["isMeta"] == true {
+                continue;
+            }
+            let ts = v["timestamp"].as_str().unwrap_or_default();
+            if let Some((from, text)) = prompt(&v) {
+                open.clear();
+                *timed = false;
+                out.push(Turn {
+                    from,
+                    text: clip(&text),
+                    at: ts.into(),
+                    steps: Vec::new(),
+                    answer: None,
+                    secs: 0,
+                    input: 0,
+                    output: 0,
+                });
+                continue;
+            }
+            let Some(turn) = out.last_mut() else {
+                continue;
+            };
+            if interrupted(&v) {
+                turn.steps.push(Step::Interrupted);
+                continue;
+            }
+            let m = &v["message"];
+            if let (Some(id), Some(u)) = (m["id"].as_str(), m["usage"].as_object()) {
+                let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or_default();
+                let input = n("input_tokens")
+                    + n("cache_read_input_tokens")
+                    + n("cache_creation_input_tokens");
+                if counted.insert(id.to_string()) {
+                    turn.input += input;
+                    turn.output += n("output_tokens");
+                }
+                let model = m["model"].as_str().unwrap_or_default();
+                if !model.starts_with('<') {
+                    (a.context, a.model) = (input, model.into());
+                }
+            }
+            if !*timed {
+                turn.secs = secs_between(&turn.at, ts).unwrap_or(turn.secs);
+            }
+            let Some(blocks) = v["message"]["content"].as_array() else {
+                continue;
+            };
+            for b in blocks {
+                match b["type"].as_str() {
+                    Some("text") if role == "assistant" => {
+                        turn.answer = b["text"].as_str().map(clip);
+                    }
+                    Some("tool_use") => {
+                        turn.answer = None;
+                        let id = b["id"].as_str().unwrap_or_default().to_string();
+                        if let Some(i) = call(&mut turn.steps, b) {
+                            open.insert(id, (i, ts.into()));
+                        }
+                    }
+                    Some("tool_result") => {
+                        let id = b["tool_use_id"].as_str().unwrap_or_default();
+                        if let Some((i, start)) = open.remove(id) {
+                            let denied = &v["permissionDecision"];
+                            if denied["decision"] == "reject" {
+                                deny(&mut turn.steps, i, denied);
+                            } else {
+                                result(&mut turn.steps, i, b, &v["toolUseResult"], &start, ts);
+                            }
+                            if v["toolUseResult"]["interrupted"] == true {
+                                turn.steps.push(Step::Interrupted);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }
-    a.models.sort_by(|x, y| y.cost_usd.total_cmp(&x.cost_usd));
-    a.turns = out;
-    a
+
+    pub fn snapshot(&self) -> Activity {
+        let mut a = self.a.clone();
+        a.usage = Usage::default();
+        a.models.clear();
+        for (u, models) in self.costs.values() {
+            a.usage.add(u);
+            for m in models {
+                match a.models.iter_mut().find(|x| x.name == m.name) {
+                    Some(x) => {
+                        x.cost_usd += m.cost_usd;
+                        x.input += m.input;
+                        x.output += m.output;
+                    }
+                    None => a.models.push(m.clone()),
+                }
+            }
+        }
+        a.models.sort_by(|x, y| y.cost_usd.total_cmp(&x.cost_usd));
+        a.turns = self.out.clone();
+        a
+    }
+
+    pub fn finish(mut self) -> Activity {
+        let mut a = self.a;
+        a.usage = Usage::default();
+        a.models.clear();
+        for (u, models) in self.costs.values() {
+            a.usage.add(u);
+            for m in models {
+                match a.models.iter_mut().find(|x| x.name == m.name) {
+                    Some(x) => {
+                        x.cost_usd += m.cost_usd;
+                        x.input += m.input;
+                        x.output += m.output;
+                    }
+                    None => a.models.push(m.clone()),
+                }
+            }
+        }
+        a.models.sort_by(|x, y| y.cost_usd.total_cmp(&x.cost_usd));
+        a.turns = std::mem::take(&mut self.out);
+        a
+    }
+}
+
+#[derive(Clone)]
+enum ActivityScannerInner {
+    Claude(ClaudeActivityScanner),
+    Agy(agy::AgyActivityScanner),
+}
+
+impl ActivityScannerInner {
+    fn for_kind(kind: crate::agent::AgentKind) -> Self {
+        match kind {
+            crate::agent::AgentKind::Agy => Self::Agy(agy::AgyActivityScanner::default()),
+            _ => Self::Claude(ClaudeActivityScanner::new(false)),
+        }
+    }
+
+    fn feed_lines(&mut self, data: &str) {
+        match self {
+            Self::Claude(s) => s.feed_lines(data),
+            Self::Agy(s) => s.feed_lines(data),
+        }
+    }
+
+    fn snapshot(&self) -> Activity {
+        match self {
+            Self::Claude(s) => s.snapshot(),
+            Self::Agy(s) => s.snapshot(),
+        }
+    }
+}
+
+/// Incremental file-backed [`Activity`] scanner checkpointed by `(offset, ino, head)`.
+///
+/// Only newly appended bytes are read and parsed; truncation, inode replacement, or a changed
+/// file prefix resets the scanner and reads from byte 0.
+#[derive(Clone)]
+pub struct ActivityStream {
+    kind: crate::agent::AgentKind,
+    inner: ActivityScannerInner,
+    offset: u64,
+    ino: u64,
+    head: Vec<u8>,
+}
+
+const ACTIVITY_HEAD_LEN: usize = 1024;
+
+impl ActivityStream {
+    pub fn for_kind(kind: crate::agent::AgentKind) -> Self {
+        Self {
+            kind,
+            inner: ActivityScannerInner::for_kind(kind),
+            offset: 0,
+            ino: 0,
+            head: Vec::new(),
+        }
+    }
+
+    /// Reads newly appended bytes from `path` and returns the updated [`Activity`].
+    pub fn update_file(&mut self, path: &std::path::Path) -> Option<Activity> {
+        use std::io::{Read, Seek, SeekFrom};
+        use std::os::unix::fs::{FileExt, MetadataExt};
+
+        let mut f = std::fs::File::open(path).ok()?;
+        let md = f.metadata().ok()?;
+        let head_changed = !self.head.is_empty() && {
+            let mut h = vec![0u8; self.head.len()];
+            f.read_exact_at(&mut h, 0).is_err() || h != self.head
+        };
+        if md.len() < self.offset || md.ino() != self.ino || head_changed {
+            *self = Self::for_kind(self.kind);
+            self.ino = md.ino();
+        }
+        let mut tail = Vec::new();
+        f.seek(SeekFrom::Start(self.offset)).ok()?;
+        f.read_to_end(&mut tail).ok()?;
+
+        let done = tail.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let more = ACTIVITY_HEAD_LEN.saturating_sub(self.head.len()).min(done);
+        self.head.extend_from_slice(&tail[..more]);
+        if done > 0 {
+            self.inner
+                .feed_lines(&String::from_utf8_lossy(&tail[..done]));
+            self.offset += done as u64;
+        }
+        if done < tail.len() {
+            let mut view = self.inner.clone();
+            view.feed_lines(&String::from_utf8_lossy(&tail[done..]));
+            Some(view.snapshot())
+        } else {
+            Some(self.inner.snapshot())
+        }
+    }
 }
 
 /// `[Request interrupted by user]` (and `… for tool use`): the person pressed Esc.
@@ -1103,5 +1269,51 @@ mod tests {
         assert!(!read_only("sed -i '' s/a/b/ x"));
         assert!(!read_only("cat > x <<'EOF'\nhi\nEOF"));
         assert!(!read_only("cargo test"));
+    }
+
+    #[test]
+    fn activity_stream_matches_full_read_across_arbitrary_cuts_and_rewrite() {
+        let dir = std::env::temp_dir().join(format!("pa-act-inc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("claude.jsonl");
+        let full = concat!(
+            r#"{"type":"permission-mode","permissionMode":"acceptEdits"}"#,
+            "\n",
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:00Z","message":{"content":"Run checks"}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:05Z","message":{"id":"m1","model":"claude-sonnet-5","usage":{"input_tokens":10,"output_tokens":4},"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo test"}}]}}"#,
+            "\n",
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:08Z","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}"#,
+            "\n",
+            r#"{"type":"system","subtype":"turn_duration","durationMs":8000}"#,
+            "\n",
+            r#"{"type":"cost-state","startTime":1,"totalCostUSD":0.05,"totalInputTokens":10,"totalOutputTokens":4,"modelUsage":{"claude-sonnet-5":{"costUSD":0.05,"inputTokens":10,"outputTokens":4}}}"#,
+            "\n",
+        );
+        let full_expected = read(full);
+        let bytes = full.as_bytes();
+        // Cut mid-line, at newline, and near end.
+        let mut cuts: Vec<usize> = vec![10, 45, 90, 180, 320, 480, bytes.len() - 5, bytes.len()];
+        cuts.retain(|&c| c <= bytes.len());
+        let mut stream = ActivityStream::for_kind(crate::agent::AgentKind::Claude);
+        let mut last = None;
+        for &cut in &cuts {
+            std::fs::write(&file, &bytes[..cut]).unwrap();
+            let inc = stream.update_file(&file).unwrap();
+            let expected = read(&String::from_utf8_lossy(&bytes[..cut]));
+            assert_eq!(inc, expected, "mismatch at cut {cut}");
+            last = Some(inc);
+        }
+        assert_eq!(last.unwrap(), full_expected);
+
+        // Truncate/rewrite resets cleanly.
+        let rewritten = concat!(
+            r#"{"type":"user","timestamp":"2026-01-02T00:00:00Z","message":{"content":"Fresh"}}"#,
+            "\n",
+        );
+        std::fs::write(&file, rewritten).unwrap();
+        assert_eq!(stream.update_file(&file).unwrap(), read(rewritten));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
