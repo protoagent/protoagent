@@ -183,8 +183,34 @@ pub(super) fn row<'a>(
             true => space::horizontal().width(0).into(),
             false => folder_btn(url),
         },
-        Msg::Window(WindowMsg::open_on(node, url.to_string())),
+        artifact_open_msg(node, url),
     )
+}
+
+/// Parses a `#L<1-based>` (or `#L<start>-L<end>`) fragment into a 0-based editor line index.
+fn parse_file_url_line(url: &str) -> Option<usize> {
+    let frag = url.split_once('#')?.1;
+    let rest = frag.strip_prefix('L').or_else(|| frag.strip_prefix('l'))?;
+    let end = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let one_based: usize = rest[..end].parse().ok()?;
+    one_based.checked_sub(1)
+}
+
+/// Routes text file artifacts (`file://...`) to the built-in editor in an auxiliary window;
+/// non-text files and web URLs open via the OS handler.
+fn artifact_open_msg(node: &crate::NodeId, url: &str) -> Msg {
+    if let Some(path) = protoagent_core::extract::file_url_path(url) {
+        if protoagent_ui_lib::files_model::is_text_artifact_path(&path) {
+            return Msg::Files(crate::FilesMsg::Editor(
+                crate::app::EditorMsg::OpenInWindow {
+                    node: node.clone(),
+                    path,
+                    line: parse_file_url_line(url),
+                },
+            ));
+        }
+    }
+    Msg::Window(WindowMsg::open_on(node, url.to_string()))
 }
 
 /// A file artifact: a button that opens its folder in the file manager.
@@ -244,5 +270,53 @@ mod tests {
             Some("Status #188".into())
         );
         assert_eq!(d("todo: x"), None);
+    }
+
+    #[test]
+    fn parse_file_url_line_extracts_zero_based_line() {
+        assert_eq!(parse_file_url_line("file:///a/b.rs#L1"), Some(0));
+        assert_eq!(parse_file_url_line("file:///a/b.rs#L42"), Some(41));
+        assert_eq!(parse_file_url_line("file:///a/b.rs#L15-L20"), Some(14));
+        assert_eq!(parse_file_url_line("file:///a/b.rs#L0"), None);
+        assert_eq!(parse_file_url_line("file:///a/b.rs"), None);
+    }
+
+    #[test]
+    fn artifact_open_msg_routes_text_files_to_editor_window() {
+        let local = crate::NodeId::local();
+        let remote = crate::NodeId::new("gpu");
+
+        assert!(matches!(
+            artifact_open_msg(&local, "file:///work/src/main.rs#L12"),
+            Msg::Files(crate::FilesMsg::Editor(crate::app::EditorMsg::OpenInWindow {
+                node,
+                path,
+                line: Some(11),
+            })) if node.is_local() && path == "/work/src/main.rs"
+        ));
+
+        assert!(matches!(
+            artifact_open_msg(&remote, "file:///srv/docs/README.md"),
+            Msg::Files(crate::FilesMsg::Editor(crate::app::EditorMsg::OpenInWindow {
+                node,
+                path,
+                line: None,
+            })) if node == remote && path == "/srv/docs/README.md"
+        ));
+
+        assert!(matches!(
+            artifact_open_msg(&local, "file:///work/report.pdf"),
+            Msg::Window(WindowMsg::OpenUrl(p)) if p == "/work/report.pdf"
+        ));
+
+        assert!(matches!(
+            artifact_open_msg(&remote, "file:///srv/shot.png"),
+            Msg::Window(WindowMsg::OpenRemote(n, p)) if n == remote && p == "/srv/shot.png"
+        ));
+
+        assert!(matches!(
+            artifact_open_msg(&local, "https://github.com/o/r"),
+            Msg::Window(WindowMsg::OpenUrl(u)) if u == "https://github.com/o/r"
+        ));
     }
 }

@@ -673,3 +673,124 @@ fn typing_during_a_save_keeps_the_tab_dirty() {
     let _ = app.handle_files(saved(false));
     assert!(!app.files.editor.tabs[0].is_dirty());
 }
+
+#[test]
+fn open_file_in_window_reuses_auxiliary_window_without_hijacking_main() {
+    let mut app = App::default();
+    let proj = ProjectKey::local("/proj");
+    let term = SessionKey::local("s1");
+    app.ws.open(&proj, &term, None);
+    app.screen = Screen::Home;
+
+    let _ = app.open_file_tab(NodeId::local(), "/proj/a.rs".into(), false, Some((9, 0)));
+    let win_id = iced::window::Id::unique();
+    let _ = app.open_tab_window_for_test(win_id, SessionKey::files());
+
+    assert_eq!(
+        app.screen,
+        Screen::Home,
+        "main window screen stays untouched"
+    );
+    assert_eq!(
+        app.ws.locate(&term).map(|(at, _)| at.win),
+        Some(workspace::Win::Main),
+        "terminal tab stays in main window"
+    );
+    assert_eq!(
+        app.ws.locate(&SessionKey::files()).map(|(at, _)| at.win),
+        Some(workspace::Win::Os(win_id)),
+        "Files tab opens in auxiliary OS window"
+    );
+    assert_eq!(app.files.editor.tabs[0].pending_jump, Some((9, 0)));
+    assert_eq!(app.window_title(win_id), "a.rs — protoagent");
+
+    // Second file reuses the same auxiliary window and updates its title
+    let _ = app.open_file_tab(NodeId::local(), "/proj/b.md".into(), false, None);
+    let _ = app.open_tab_window_for_test(iced::window::Id::unique(), SessionKey::files());
+    assert_eq!(app.files.editor.tabs.len(), 2);
+    assert_eq!(
+        app.ws.locate(&SessionKey::files()).map(|(at, _)| at.win),
+        Some(workspace::Win::Os(win_id)),
+        "reuses existing auxiliary window"
+    );
+    assert_eq!(app.window_title(win_id), "b.md — protoagent");
+
+    // Focusing Files while it lives in Win::Os does not switch Win::Main's screen
+    app.focus_files_workspace_tab();
+    assert_eq!(app.screen, Screen::Home);
+}
+
+#[test]
+fn open_file_in_window_detaches_only_files_tab_from_main_group() {
+    let mut app = App::default();
+    let proj = ProjectKey::local("/proj");
+    let term = SessionKey::local("s1");
+    app.ws.open(&proj, &term, None);
+    app.ws.open(&proj, &SessionKey::files(), None);
+    app.screen = Screen::Terminal;
+
+    let _ = app.open_file_tab(NodeId::local(), "/proj/lib.rs".into(), false, None);
+    let win_id = iced::window::Id::unique();
+    let _ = app.open_tab_window_for_test(win_id, SessionKey::files());
+
+    assert_eq!(
+        app.ws.locate(&term).map(|(at, _)| at.win),
+        Some(workspace::Win::Main),
+        "sibling terminal tab remains in main window"
+    );
+    assert_eq!(
+        app.ws.locate(&SessionKey::files()).map(|(at, _)| at.win),
+        Some(workspace::Win::Os(win_id)),
+        "Files tab moved to auxiliary window"
+    );
+    assert_eq!(
+        app.files.editor.tabs.len(),
+        1,
+        "editor tabs preserved across detach"
+    );
+}
+
+#[test]
+fn open_file_in_window_falls_back_to_home_when_main_loses_last_tab() {
+    let mut app = App::default();
+    let proj = ProjectKey::local("/proj");
+    app.ws.open(&proj, &SessionKey::files(), None);
+    app.screen = Screen::Terminal;
+
+    let win_id = iced::window::Id::unique();
+    let _ = app.open_tab_window_for_test(win_id, SessionKey::files());
+
+    assert_eq!(
+        app.screen,
+        Screen::Home,
+        "main window falls back from empty Terminal to Home"
+    );
+    assert!(app.ws.area(workspace::Win::Main).is_none());
+}
+
+#[test]
+fn open_file_tab_with_line_switches_markdown_preview_to_split() {
+    use protoagent_ui_lib::files_model::MdMode;
+    let mut app = App::default();
+    load_text_tab(
+        &mut app,
+        "/proj/README.md",
+        "# Title\n\nline 3\nline 4\n",
+        false,
+    );
+    assert_eq!(
+        app.files.editor.tabs[0].text_doc().map(|d| d.md_mode),
+        Some(MdMode::Preview)
+    );
+
+    let _ = app.open_file_tab(
+        NodeId::local(),
+        "/proj/README.md".into(),
+        true,
+        Some((2, 0)),
+    );
+    assert_eq!(
+        app.files.editor.tabs[0].text_doc().map(|d| d.md_mode),
+        Some(MdMode::Split)
+    );
+}

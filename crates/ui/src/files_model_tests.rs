@@ -275,3 +275,34 @@ fn syntax_binary_and_relative_path_helpers() {
         None
     );
 }
+
+#[test]
+fn text_artifact_path_classification() {
+    for p in [
+        "/repo/src/main.rs",
+        "/repo/web/app.ts",
+        "/repo/README.md",
+        "/repo/Cargo.toml",
+        "/repo/config.json",
+        "/repo/.env",
+        "/repo/.env.local",
+        "/repo/notes.txt",
+        "/repo/run.log",
+        "/repo/Makefile",
+        "/repo/README",
+        "/repo/Dockerfile",
+    ] {
+        assert!(is_text_artifact_path(p), "expected text artifact: {p}");
+    }
+    for p in [
+        "/repo/report.pdf",
+        "/repo/shot.png",
+        "/repo/photo.jpg",
+        "/repo/diagram.svg",
+        "/repo/archive.zip",
+        "/repo/demo.mp4",
+        "/repo/target/release/mybin",
+    ] {
+        assert!(!is_text_artifact_path(p), "expected non-text artifact: {p}");
+    }
+}
