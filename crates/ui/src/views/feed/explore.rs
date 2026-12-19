@@ -10,6 +10,7 @@ pub(super) fn is_read_only_tool(item: &Item) -> bool {
         item,
         Item::Tool {
             name,
+            kind,
             result: Some(_),
             is_error: false,
             patch,
@@ -17,22 +18,7 @@ pub(super) fn is_read_only_tool(item: &Item) -> bool {
             ..
         } if patch.is_empty()
             && substeps.is_empty()
-            && matches!(
-                name.as_str(),
-                "Read"
-                    | "Grep"
-                    | "Glob"
-                    | "LS"
-                    | "WebSearch"
-                    | "WebFetch"
-                    | "read_file"
-                    | "view_file"
-                    | "grep_search"
-                    | "find_by_name"
-                    | "list_dir"
-                    | "search_web"
-                    | "read_url_content"
-            )
+            && kind.resolve(name).is_read_only()
     )
 }
 
@@ -40,11 +26,18 @@ pub(super) fn is_read_only_tool(item: &Item) -> bool {
 pub(super) fn explore_summary(items: &[Item]) -> String {
     let (mut files, mut searches, mut fetches) = (0usize, 0usize, 0usize);
     for item in items {
-        if let Item::Tool { name, .. } = item {
-            match name.as_str() {
-                "Read" | "LS" | "read_file" | "view_file" | "list_dir" => files += 1,
-                "WebFetch" | "read_url_content" => fetches += 1,
-                _ => searches += 1,
+        if let Item::Tool { name, kind, .. } = item {
+            match kind.resolve(name) {
+                ToolKind::Read => files += 1,
+                ToolKind::Fetch => fetches += 1,
+                ToolKind::Search => searches += 1,
+                ToolKind::Edit
+                | ToolKind::Write
+                | ToolKind::Shell
+                | ToolKind::Subagent
+                | ToolKind::Ask
+                | ToolKind::Plan
+                | ToolKind::Other => {}
             }
         }
     }
@@ -83,6 +76,7 @@ pub(super) fn explore_group<'a>(
     base_idx: usize,
     group: &[Item],
     cache: &FeedRenderCache,
+    agent_kind: AgentKind,
     keymap: &'a crate::keys_table::Keymap,
     input_blocked: bool,
 ) -> El<'a> {
@@ -120,7 +114,18 @@ pub(super) fn explore_group<'a>(
     let children: Vec<El<'a>> = group
         .iter()
         .enumerate()
-        .map(|(k, i)| item(pane, base_idx + k, i, cache, false, keymap, input_blocked))
+        .map(|(k, i)| {
+            item(
+                pane,
+                base_idx + k,
+                i,
+                cache,
+                agent_kind,
+                false,
+                keymap,
+                input_blocked,
+            )
+        })
         .collect();
     column![
         container(head)

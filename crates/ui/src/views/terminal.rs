@@ -771,7 +771,6 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
         let kind = found.map_or(protoagent_core::agent::AgentKind::Generic, |(p, a)| {
             p.resolved_kind(a)
         });
-        let caps = kind.caps();
         let defaults = found
             .map(|(_, a)| cached_composer_defaults(app, t, kind, a))
             .unwrap_or_default();
@@ -782,7 +781,7 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
         let body = super::feed::feed_pane(
             t,
             busy,
-            caps,
+            kind,
             &defaults,
             app.prefs.feed_font,
             app.prefs.feed_width,

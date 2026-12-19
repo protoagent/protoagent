@@ -40,7 +40,10 @@ use iced::widget::text::Wrapping;
 use iced::widget::{column, mouse_area, scrollable, space, Column};
 use iced::{Background, Border, Color, Padding};
 use markdown::render_cached_blocks;
-use protoagent_core::feed::{Answer, Item, LivePhase, PatchHunk, PermissionState, SubStep};
+use protoagent_core::agent::AgentKind;
+use protoagent_core::feed::{
+    Answer, Item, LivePhase, PatchHunk, PermissionState, SubStep, ToolKind,
+};
 use protoagent_ui_lib::components::PrecomputedDiff;
 use protoagent_ui_lib::termw::{
     is_image_path, resolve_read_target, CachedMd, CachedToolDiff, FEED_CACHE_WINDOW,
@@ -49,9 +52,31 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use theme::{
-    AGENT_CLAUDE, CANVAS, DEPTH, FG, FG_2, FG_3, LINE, LINE_2, MONO, MONO_SEMI, OVERLAY, RAISED,
-    R_L, R_M, R_PILL, R_S, SANS_SEMI, SP1, SP2, SP3, SP4, SP_XS, TERM_ASK, T_BODY, T_CAP, T_META,
+    AGENT_AGY, AGENT_CLAUDE, AGENT_OPENCODE, CANVAS, DEPTH, FG, FG_2, FG_3, LINE, LINE_2, MONO,
+    MONO_SEMI, OVERLAY, RAISED, R_L, R_M, R_PILL, R_S, SANS_SEMI, SP1, SP2, SP3, SP4, SP_XS,
+    TERM_ASK, T_BODY, T_CAP, T_META,
 };
+
+/// Human-facing agent display name used in feed composer/permission copy.
+pub(super) const fn agent_display_name(kind: AgentKind) -> &'static str {
+    match kind {
+        AgentKind::Claude => "Claude",
+        AgentKind::Agy => "Agy",
+        AgentKind::Codex => "Codex",
+        AgentKind::Opencode => "OpenCode",
+        AgentKind::Generic => "agent",
+    }
+}
+
+/// Brand accent color for the active agent family (matching `components::primitives`).
+pub(super) const fn agent_accent(kind: AgentKind) -> Color {
+    match kind {
+        AgentKind::Claude => AGENT_CLAUDE,
+        AgentKind::Agy => AGENT_AGY,
+        AgentKind::Opencode => AGENT_OPENCODE,
+        AgentKind::Codex | AgentKind::Generic => FG_2,
+    }
+}
 
 /// Lines of a tool's result or diff shown under its call; the rest is cut with a count.
 const SHOWN: usize = 16;
@@ -169,13 +194,14 @@ pub(crate) use composer::ComposerDefaults;
 pub(crate) fn feed_pane<'a>(
     pane: &'a TermScreen,
     busy: bool,
-    caps: &protoagent_core::agent::AgentCaps,
+    agent_kind: AgentKind,
     defaults: &ComposerDefaults,
     font: f32,
     width: f32,
     keymap: &'a crate::keys_table::Keymap,
     input_blocked: bool,
 ) -> El<'a> {
+    let caps = agent_kind.caps();
     // every feed text size scales with the body size (`Prefs::feed_font`); width 0 is the pane
     let width = if width > 0.0 { width } else { f32::INFINITY };
     LOOK.with(|l| l.set((font / theme::T_BODY, width)));
@@ -240,6 +266,7 @@ pub(crate) fn feed_pane<'a>(
                 Item::Tool {
                     id,
                     name,
+                    kind,
                     input,
                     result,
                     is_error,
@@ -252,15 +279,15 @@ pub(crate) fn feed_pane<'a>(
                         if let Some(entry) = f.diffs.get(&idx) {
                             if entry.patch_len == patch_len && entry.has_result == has_result {
                                 cache.diffs.insert(idx, Arc::clone(&entry.diff));
-                            } else if tool_diff_header_stats(name, input, patch).is_some() {
+                            } else if tool_diff_header_stats(*kind, name, input, patch).is_some() {
                                 diff_misses.push(idx);
                             }
-                        } else if tool_diff_header_stats(name, input, patch).is_some() {
+                        } else if tool_diff_header_stats(*kind, name, input, patch).is_some() {
                             diff_misses.push(idx);
                         }
                     }
                     if pane.session.node.is_local() {
-                        if let Some(p) = resolve_read_target(name, input, &pane.project.path)
+                        if let Some(p) = resolve_read_target(*kind, name, input, &pane.project.path)
                             .filter(|p| is_image_path(p))
                         {
                             if let Some(handle) = f.image_probes.get(&p) {
@@ -272,13 +299,14 @@ pub(crate) fn feed_pane<'a>(
                 Item::Permission {
                     request_id,
                     tool_name,
+                    kind,
                     input,
                     state: PermissionState::Pending,
                     ..
                 } if !pane.answered.contains(request_id)
                     && !pane.editing.contains_key(request_id) =>
                 {
-                    if tool_name == "ExitPlanMode" {
+                    if kind.resolve(tool_name) == ToolKind::Plan {
                         let plan_text = input["plan"].as_str().unwrap_or_default();
                         if !plan_text.is_empty() {
                             if let Some((cached_raw, arc)) = f.perm_md.get(request_id) {
@@ -291,7 +319,7 @@ pub(crate) fn feed_pane<'a>(
                                 perm_md_misses.push(idx);
                             }
                         }
-                    } else if tool_diff_header_stats(tool_name, input, &[]).is_some() {
+                    } else if tool_diff_header_stats(*kind, tool_name, input, &[]).is_some() {
                         let key = hash_perm_diff(tool_name, input);
                         if let Some((cached_key, arc)) = f.perm_diffs.get(request_id) {
                             if *cached_key == key {
@@ -340,6 +368,7 @@ pub(crate) fn feed_pane<'a>(
     for idx in diff_misses {
         if let Some(Item::Tool {
             name,
+            kind,
             input,
             result,
             patch,
@@ -347,7 +376,7 @@ pub(crate) fn feed_pane<'a>(
         }) = visible.get(idx - skip)
         {
             let path = input["file_path"].as_str().unwrap_or_default();
-            let diff = Arc::new(precompute_tool_diff(name, input, patch, path));
+            let diff = Arc::new(precompute_tool_diff(*kind, name, input, patch, path));
             cache.diffs.insert(idx, Arc::clone(&diff));
             new_diffs.push((
                 idx,
@@ -382,12 +411,13 @@ pub(crate) fn feed_pane<'a>(
         if let Some(Item::Permission {
             request_id,
             tool_name,
+            kind,
             input,
             ..
         }) = visible.get(idx - skip)
         {
             let path = input["file_path"].as_str().unwrap_or_default();
-            let diff = Arc::new(precompute_numbered_diff(tool_name, input, path));
+            let diff = Arc::new(precompute_numbered_diff(*kind, tool_name, input, path));
             cache
                 .perm_diffs
                 .insert(request_id.clone(), Arc::clone(&diff));
@@ -440,6 +470,7 @@ pub(crate) fn feed_pane<'a>(
                     skip + start,
                     &visible[start..rel],
                     &cache,
+                    agent_kind,
                     keymap,
                     input_blocked,
                 ));
@@ -462,6 +493,7 @@ pub(crate) fn feed_pane<'a>(
                 abs_idx,
                 other,
                 &cache,
+                agent_kind,
                 caps.control_requests,
                 keymap,
                 input_blocked,
@@ -538,6 +570,7 @@ pub(crate) fn feed_pane<'a>(
         mcps,
         suggestion.as_deref(),
         busy,
+        agent_kind,
         caps.control_requests,
         defaults,
         keymap,
@@ -609,23 +642,29 @@ mod tests {
 
     #[test]
     fn explore_summary_groups_files_searches_and_fetches() {
-        let mk = |name: &str| Item::Tool {
+        let mk = |name: &str, kind: ToolKind| Item::Tool {
             id: "t".into(),
             name: name.into(),
+            kind,
             input: serde_json::json!({}),
             result: Some("ok".into()),
             is_error: false,
             patch: Vec::new(),
             substeps: Vec::new(),
         };
-        let items = [mk("Read"), mk("Read"), mk("Grep"), mk("WebFetch")];
+        let items = [
+            mk("Read", ToolKind::Read),
+            mk("read_file", ToolKind::Read),
+            mk("Grep", ToolKind::Search),
+            mk("WebFetch", ToolKind::Fetch),
+        ];
         assert!(items.iter().all(is_read_only_tool));
         assert_eq!(
             explore_summary(&items),
             "Explored 2 files, 1 search, 1 fetch"
         );
-        assert!(!is_read_only_tool(&mk("Edit")));
-        assert!(!is_read_only_tool(&mk("Bash")));
+        assert!(!is_read_only_tool(&mk("Edit", ToolKind::Edit)));
+        assert!(!is_read_only_tool(&mk("Bash", ToolKind::Shell)));
     }
 
     #[test]
@@ -704,7 +743,7 @@ mod tests {
         }];
 
         let before = diff::WORD_DIFF_CALLS.with(std::cell::Cell::get);
-        let _ = diff::diff_from_tool("Edit", &input, &[]);
+        let _ = diff::diff_from_tool(ToolKind::Edit, "Edit", &input, &[]);
         assert_eq!(
             diff::WORD_DIFF_CALLS.with(std::cell::Cell::get) - before,
             1,
@@ -712,7 +751,7 @@ mod tests {
         );
 
         let before = diff::WORD_DIFF_CALLS.with(std::cell::Cell::get);
-        let _ = diff::diff_from_tool("Edit", &input, &patch);
+        let _ = diff::diff_from_tool(ToolKind::Edit, "Edit", &input, &patch);
         assert_eq!(
             diff::WORD_DIFF_CALLS.with(std::cell::Cell::get) - before,
             1,
@@ -720,7 +759,7 @@ mod tests {
         );
 
         let before = diff::WORD_DIFF_CALLS.with(std::cell::Cell::get);
-        let _ = diff::numbered_diff("Edit", &input);
+        let _ = diff::numbered_diff(ToolKind::Edit, "Edit", &input);
         assert_eq!(
             diff::WORD_DIFF_CALLS.with(std::cell::Cell::get) - before,
             1,
@@ -801,12 +840,12 @@ mod tests {
             + "\n";
         protoagent_ui_lib::termw::feed_chunks(&pane.shared, ndjson.as_bytes());
 
-        let caps = protoagent_core::agent::AgentKind::Claude.caps();
+        let kind = protoagent_core::agent::AgentKind::Claude;
         let defaults = ComposerDefaults::default();
         let keymap = crate::keys_table::Keymap::default();
 
         let render = |p: &TermScreen| {
-            let _ = feed_pane(p, false, caps, &defaults, 13.0, 820.0, &keymap, false);
+            let _ = feed_pane(p, false, kind, &defaults, 13.0, 820.0, &keymap, false);
         };
 
         let before = diff::WORD_DIFF_CALLS.with(std::cell::Cell::get);
@@ -878,10 +917,10 @@ mod tests {
 
         // Remove the file from disk before rendering: view() must use the cached probe, not stat().
         std::fs::remove_file(&img_path).unwrap();
-        let caps = protoagent_core::agent::AgentKind::Claude.caps();
+        let kind = protoagent_core::agent::AgentKind::Claude;
         let defaults = ComposerDefaults::default();
         let keymap = crate::keys_table::Keymap::default();
-        let _ = feed_pane(&pane, false, caps, &defaults, 13.0, 820.0, &keymap, false);
+        let _ = feed_pane(&pane, false, kind, &defaults, 13.0, 820.0, &keymap, false);
 
         let still_cached = {
             let s = pane.shared.lock().unwrap();

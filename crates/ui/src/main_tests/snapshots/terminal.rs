@@ -75,7 +75,7 @@ fn feed_pane() {
         views::feed::feed_pane(
             &t,
             true,
-            protoagent_core::agent::AgentKind::Claude.caps(),
+            protoagent_core::agent::AgentKind::Claude,
             &views::feed::ComposerDefaults::default(),
             crate::persist::default_feed_font(),
             crate::persist::default_feed_width(),
@@ -117,7 +117,7 @@ fn feed_composer() {
         views::feed::feed_pane(
             &t,
             true,
-            protoagent_core::agent::AgentKind::Claude.caps(),
+            protoagent_core::agent::AgentKind::Claude,
             &views::feed::ComposerDefaults::default(),
             crate::persist::default_feed_font(),
             crate::persist::default_feed_width(),
@@ -158,7 +158,7 @@ fn feed_focus_plan() {
         views::feed::feed_pane(
             &t,
             true,
-            protoagent_core::agent::AgentKind::Claude.caps(),
+            protoagent_core::agent::AgentKind::Claude,
             &views::feed::ComposerDefaults::default(),
             crate::persist::default_feed_font(),
             crate::persist::default_feed_width(),
@@ -194,7 +194,7 @@ fn feed_agy() {
         views::feed::feed_pane(
             &t,
             true,
-            protoagent_core::agent::AgentKind::Agy.caps(),
+            protoagent_core::agent::AgentKind::Agy,
             &views::feed::ComposerDefaults::default(),
             crate::persist::default_feed_font(),
             crate::persist::default_feed_width(),
@@ -264,7 +264,7 @@ Linear: https://linear.app/cancore/issue/BUG-1972
         views::feed::feed_pane(
             &t,
             true,
-            protoagent_core::agent::AgentKind::Agy.caps(),
+            protoagent_core::agent::AgentKind::Agy,
             &views::feed::ComposerDefaults::default(),
             crate::persist::default_feed_font(),
             crate::persist::default_feed_width(),

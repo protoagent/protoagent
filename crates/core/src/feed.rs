@@ -40,6 +40,93 @@ pub enum LivePhase {
     },
 }
 
+/// Normalized semantic category of a tool call or permission request across agent families.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolKind {
+    Read,
+    Search,
+    Edit,
+    Write,
+    Shell,
+    Subagent,
+    Ask,
+    Plan,
+    Fetch,
+    #[default]
+    Other,
+}
+
+impl ToolKind {
+    /// Maps a Claude Code tool name to its normalized [`ToolKind`].
+    pub fn from_claude_name(name: &str) -> Self {
+        match name {
+            "Read" | "LS" => Self::Read,
+            "Grep" | "Glob" | "WebSearch" => Self::Search,
+            "WebFetch" => Self::Fetch,
+            "Edit" | "MultiEdit" | "NotebookEdit" => Self::Edit,
+            "Write" => Self::Write,
+            "Bash" => Self::Shell,
+            "Agent" | "Task" => Self::Subagent,
+            "AskUserQuestion" => Self::Ask,
+            "ExitPlanMode" => Self::Plan,
+            _ => Self::Other,
+        }
+    }
+
+    /// Maps an Antigravity CLI (`agy`) tool name to its normalized [`ToolKind`].
+    pub fn from_agy_name(name: &str) -> Self {
+        match name {
+            "read_file" | "view_file" | "list_dir" => Self::Read,
+            "grep_search" | "find_by_name" | "search_web" => Self::Search,
+            "read_url_content" => Self::Fetch,
+            "edit_file" => Self::Edit,
+            "write_file" => Self::Write,
+            "run_command" => Self::Shell,
+            "invoke_subagent" => Self::Subagent,
+            _ => Self::Other,
+        }
+    }
+
+    /// Resolves a normalized [`ToolKind`] from any known agent tool name (used as a fallback
+    /// for older snapshots deserialized without `kind` or callers holding only a raw name).
+    pub fn from_tool_name(name: &str) -> Self {
+        match Self::from_claude_name(name) {
+            Self::Other => Self::from_agy_name(name),
+            known => known,
+        }
+    }
+
+    /// Returns `self` when already normalized, otherwise falls back to [`Self::from_tool_name`].
+    pub fn resolve(self, raw_name: &str) -> Self {
+        if self == Self::Other {
+            Self::from_tool_name(raw_name)
+        } else {
+            self
+        }
+    }
+
+    /// Whether this tool is read-only exploration eligible for Focus View grouping.
+    pub const fn is_read_only(self) -> bool {
+        matches!(self, Self::Read | Self::Search | Self::Fetch)
+    }
+
+    /// Whether this tool modifies a file with diffable `old_string`/`new_string`/`content` input.
+    pub const fn is_file_change(self) -> bool {
+        matches!(self, Self::Edit | Self::Write)
+    }
+}
+
+/// Extracts the canonical target file path from normalized tool input (`file_path` / `path` /
+/// `AbsolutePath`).
+pub fn tool_file_path(input: &Value) -> Option<&str> {
+    input["file_path"]
+        .as_str()
+        .or_else(|| input["path"].as_str())
+        .or_else(|| input["AbsolutePath"].as_str())
+        .filter(|p| !p.is_empty())
+}
+
 /// One entry of the feed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Item {
@@ -59,6 +146,8 @@ pub enum Item {
     Tool {
         id: String,
         name: String,
+        #[serde(default)]
+        kind: ToolKind,
         input: Value,
         result: Option<String>,
         is_error: bool,
@@ -74,6 +163,8 @@ pub enum Item {
         request_id: String,
         tool_use_id: String,
         tool_name: String,
+        #[serde(default)]
+        kind: ToolKind,
         input: Value,
         suggestions: Value,
         state: PermissionState,
@@ -357,15 +448,20 @@ impl Feed {
                         Some("thinking") if !s(&b["thinking"]).is_empty() => Item::Thinking {
                             text: s(&b["thinking"]),
                         },
-                        Some("tool_use") => Item::Tool {
-                            id: s(&b["id"]),
-                            name: s(&b["name"]),
-                            input: b["input"].clone(),
-                            result: None,
-                            is_error: false,
-                            patch: Vec::new(),
-                            substeps: Vec::new(),
-                        },
+                        Some("tool_use") => {
+                            let name = s(&b["name"]);
+                            let kind = ToolKind::from_claude_name(&name);
+                            Item::Tool {
+                                id: s(&b["id"]),
+                                name,
+                                kind,
+                                input: b["input"].clone(),
+                                result: None,
+                                is_error: false,
+                                patch: Vec::new(),
+                                substeps: Vec::new(),
+                            }
+                        }
                         _ => continue,
                     };
                     self.items.push(item);
@@ -377,10 +473,12 @@ impl Feed {
                     tool_name,
                 }) => {
                     let r = &ev["request"];
+                    let kind = ToolKind::from_claude_name(&tool_name);
                     self.items.push(Item::Permission {
                         request_id,
                         tool_use_id: s(&r["tool_use_id"]),
                         tool_name,
+                        kind,
                         input: r["input"].clone(),
                         suggestions: r["permission_suggestions"].clone(),
                         state: PermissionState::Pending,
@@ -823,40 +921,45 @@ impl Feed {
     }
 }
 
-/// What a file tool changes, as diff lines (`'-'` removed, `'+'` added, `' '` kept): Edit
-/// and MultiEdit show each `old_string` against its `new_string` line by line, Write its
-/// whole content as added. Other tools give nothing.
-pub fn diff_lines(tool: &str, input: &Value) -> Vec<(char, String)> {
+/// What a file tool changes, as diff lines (`'-'` removed, `'+'` added, `' '` kept), dispatched
+/// on normalized [`ToolKind`]: `Edit` shows each `(old_string, new_string)` edit pair (from
+/// `input["edits"]` when present, else `input`), `Write` shows its whole `content` as added.
+pub fn diff_lines_for(kind: ToolKind, input: &Value) -> Vec<(char, String)> {
     let pair = |e: &Value| {
         let s = |k: &str| e[k].as_str().unwrap_or_default().to_string();
         (s("old_string"), s("new_string"))
     };
-    let edits: Vec<(String, String)> = match tool {
-        "Edit" => vec![pair(input)],
-        "edit_file" => {
-            if let Some(arr) = input["edits"].as_array().filter(|a| !a.is_empty()) {
+    let edits: Vec<(String, String)> = match kind {
+        ToolKind::Edit => {
+            if let Some(arr) = input["edits"].as_array() {
                 arr.iter().map(pair).collect()
             } else {
                 vec![pair(input)]
             }
         }
-        "MultiEdit" => input["edits"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(pair)
-            .collect(),
-        "Write" | "write_file" => vec![(
+        ToolKind::Write => vec![(
             String::new(),
             input["content"].as_str().unwrap_or_default().to_string(),
         )],
-        _ => return Vec::new(),
+        ToolKind::Read
+        | ToolKind::Search
+        | ToolKind::Shell
+        | ToolKind::Subagent
+        | ToolKind::Ask
+        | ToolKind::Plan
+        | ToolKind::Fetch
+        | ToolKind::Other => return Vec::new(),
     };
     let mut out = Vec::new();
     for (old, new) in edits {
         out.extend(line_diff(&old, &new));
     }
     out
+}
+
+/// What a file tool changes, resolving [`ToolKind`] from the raw tool name.
+pub fn diff_lines(tool: &str, input: &Value) -> Vec<(char, String)> {
+    diff_lines_for(ToolKind::from_tool_name(tool), input)
 }
 
 /// A line diff of `old` against `new`: the shared head and tail are kept as is, the middle
@@ -1139,5 +1242,60 @@ mod tests {
             panic!("expected Tool");
         };
         assert_eq!(result.as_deref(), Some("[image: image/png]"));
+    }
+
+    #[test]
+    fn claude_tools_and_permissions_populate_tool_kind_and_backcompat() {
+        let cases = [
+            ("Edit", ToolKind::Edit),
+            ("Write", ToolKind::Write),
+            ("Bash", ToolKind::Shell),
+            ("Read", ToolKind::Read),
+            ("Grep", ToolKind::Search),
+            ("Glob", ToolKind::Search),
+            ("Agent", ToolKind::Subagent),
+            ("Task", ToolKind::Subagent),
+            ("AskUserQuestion", ToolKind::Ask),
+            ("ExitPlanMode", ToolKind::Plan),
+            ("WebFetch", ToolKind::Fetch),
+            ("CustomTool", ToolKind::Other),
+        ];
+        for (idx, (name, expected)) in cases.iter().enumerate() {
+            let line = serde_json::json!({
+                "type": "assistant",
+                "message": {
+                    "content": [{ "type": "tool_use", "id": format!("t{idx}"), "name": name, "input": {} }]
+                }
+            })
+            .to_string();
+            let f = Feed::from_lines([line.as_str()]);
+            let Item::Tool { kind, .. } = &f.items[0] else {
+                panic!("expected Tool for {name}");
+            };
+            assert_eq!(*kind, *expected, "Claude tool {name}");
+        }
+
+        let perm_line = serde_json::json!({
+            "type": "control_request",
+            "request_id": "p1",
+            "request": { "subtype": "can_use_tool", "tool_name": "ExitPlanMode", "tool_use_id": "u1", "input": {} }
+        })
+        .to_string();
+        let fp = Feed::from_lines([perm_line.as_str()]);
+        let Item::Permission { kind, .. } = &fp.items[0] else {
+            panic!("expected Permission");
+        };
+        assert_eq!(*kind, ToolKind::Plan);
+
+        // Older snapshot JSON without `kind` deserializes to ToolKind::Other and resolves via raw name.
+        let legacy: Item = serde_json::from_str(
+            r#"{"Tool":{"id":"x","name":"Bash","input":{"command":"ls"},"result":null,"is_error":false}}"#,
+        )
+        .unwrap();
+        let Item::Tool { name, kind, .. } = legacy else {
+            panic!("expected legacy Tool");
+        };
+        assert_eq!(kind, ToolKind::Other);
+        assert_eq!(kind.resolve(&name), ToolKind::Shell);
     }
 }
