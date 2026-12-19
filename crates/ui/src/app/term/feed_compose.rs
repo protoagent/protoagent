@@ -42,14 +42,19 @@ impl App {
                 }
                 if want_files {
                     if session.node.is_local() {
-                        tasks.push(load_project_files(session, project_path));
+                        tasks.push(load_project_files(session.clone(), project_path));
                     } else {
                         let req = serde_json::json!({"subtype": "file_suggestions", "query": ""});
                         let p = project_path.clone();
-                        tasks.push(control(session, req, move |s, r| {
+                        tasks.push(control(session.clone(), req, move |s, r| {
                             TermMsg::FeedRemoteFilesLoaded(s, p, r)
                         }));
                     }
+                }
+                if self.ws.focused_key() == Some(&session) {
+                    tasks.push(iced::widget::operation::focus(
+                        crate::views::feed::composer::feed_composer_id(&session),
+                    ));
                 }
                 Task::batch(tasks)
             }
@@ -68,7 +73,13 @@ impl App {
                 if let Some(t) = self.ws.terms.get_mut(&session) {
                     crate::views::feed::composer::apply_completion(t, &replacement);
                 }
-                Task::none()
+                if self.ws.focused_key() == Some(&session) {
+                    iced::widget::operation::focus(crate::views::feed::composer::feed_composer_id(
+                        &session,
+                    ))
+                } else {
+                    Task::none()
+                }
             }
             TermMsg::FeedCompleteDismiss(session) => {
                 if let Some(t) = self.ws.terms.get_mut(&session) {
@@ -108,14 +119,19 @@ impl App {
                 }
                 if want_files {
                     if session.node.is_local() {
-                        tasks.push(load_project_files(session, project_path));
+                        tasks.push(load_project_files(session.clone(), project_path));
                     } else {
                         let req = serde_json::json!({"subtype": "file_suggestions", "query": ""});
                         let p = project_path.clone();
-                        tasks.push(control(session, req, move |s, r| {
+                        tasks.push(control(session.clone(), req, move |s, r| {
                             TermMsg::FeedRemoteFilesLoaded(s, p, r)
                         }));
                     }
+                }
+                if self.ws.focused_key() == Some(&session) {
+                    tasks.push(iced::widget::operation::focus(
+                        crate::views::feed::composer::feed_composer_id(&session),
+                    ));
                 }
                 Task::batch(tasks)
             }
