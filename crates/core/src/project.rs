@@ -865,20 +865,20 @@ pub fn activity(home: &Path, path: &str, key: &str) -> Result<Option<crate::acti
     Ok(transcript_path_for(&a, profile).and_then(|p| cached_activity(&p, kind)))
 }
 
-/// `activity::read_for` of the transcript at `path`, re-read when its (mtime, size) changes.
-/// ponytail: a change re-parses the whole file (15 MB ≈ 50 ms in release), polled only while
-/// a client shows the tab; read past an offset like `extract::Transcript` if that shows up.
+/// `activity::read_for` of the transcript at `path`, incrementally updated when the main
+/// transcript grows and refreshing only subagents when only subagent files change.
 fn cached_activity(
     path: &std::path::Path,
     kind: crate::agent::AgentKind,
 ) -> Option<crate::activity::Activity> {
-    use crate::activity::Activity;
+    use crate::activity::{Activity, ActivityStream};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
     // (mtime, size) of the main file and each subagent's: a subagent writes only its own
     type Stamps = Vec<Option<(std::time::SystemTime, u64)>>;
     struct Entry {
         seen: Stamps,
+        stream: ActivityStream,
         feed: Option<Activity>,
         used: Instant,
     }
@@ -909,6 +909,7 @@ fn cached_activity(
         Arc::clone(cache.entry(key).or_insert_with(|| {
             Arc::new(Mutex::new(Entry {
                 seen: Stamps::new(),
+                stream: ActivityStream::for_kind(kind),
                 feed: None,
                 used: Instant::now(),
             }))
@@ -921,7 +922,15 @@ fn cached_activity(
             return Some(feed.clone());
         }
     }
-    let mut feed = crate::activity::read_for(kind, &std::fs::read_to_string(path).ok()?);
+    if e.seen.first() == stamps.first() {
+        if let Some(mut feed) = e.feed.clone() {
+            feed.subagents = crate::activity::subagents_for(kind, path);
+            e.seen = stamps;
+            e.feed = Some(feed.clone());
+            return Some(feed);
+        }
+    }
+    let mut feed = e.stream.update_file(path)?;
     feed.subagents = crate::activity::subagents_for(kind, path);
     e.seen = stamps;
     e.feed = Some(feed.clone());

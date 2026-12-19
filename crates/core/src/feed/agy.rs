@@ -248,15 +248,7 @@ fn step(feed: &mut Feed, u: &Value) {
                 patch: Vec::new(),
                 substeps: Vec::new(),
             };
-            let open = feed
-                .items
-                .iter_mut()
-                .rev()
-                .find(|i| matches!(i, Item::Tool { id: t, .. } if *t == id));
-            match open {
-                Some(item) => *item = call,
-                None => feed.items.push(call),
-            }
+            feed.upsert_tool(&id, call);
         }
         // `user_input` carries no text (the daemon's echo does), the rest nothing to show
         _ => {}

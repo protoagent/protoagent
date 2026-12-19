@@ -1,7 +1,9 @@
 use anyhow::Result;
 use regex::RegexSet;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 use crate::profiles::ExtractCfg;
 
@@ -27,15 +29,45 @@ pub struct Artifact {
 }
 
 #[derive(Debug)]
-pub struct Extractor {
+struct CompiledPatterns {
     set: RegexSet,
     kinds: Vec<(String, regex::Regex)>, // (kind, same pattern as in set)
+}
+
+const DEFAULT_TODO_PATTERN: &str =
+    r#"(?:^|[\s`])((?:\./|/|[A-Za-z0-9_.-]+/)[A-Za-z0-9_./-]+):(\d+):(?:\d+:)?.*(TODO|FIXME)"#;
+
+fn default_patterns() -> Result<Arc<CompiledPatterns>> {
+    static DEFAULT: OnceLock<Arc<CompiledPatterns>> = OnceLock::new();
+    if let Some(p) = DEFAULT.get() {
+        return Ok(Arc::clone(p));
+    }
+    let set = RegexSet::new([DEFAULT_TODO_PATTERN])?;
+    let kinds = vec![("todo".to_string(), regex::Regex::new(DEFAULT_TODO_PATTERN)?)];
+    let arc = Arc::new(CompiledPatterns { set, kinds });
+    let _ = DEFAULT.set(Arc::clone(&arc));
+    Ok(arc)
+}
+
+fn contains_todo_or_fixme(data: &[u8]) -> bool {
+    data.iter().enumerate().any(|(i, &b)| {
+        (b == b'T' && data[i..].starts_with(b"TODO"))
+            || (b == b'F' && data[i..].starts_with(b"FIXME"))
+    })
+}
+
+#[derive(Debug)]
+pub struct Extractor {
+    patterns: Arc<CompiledPatterns>,
+    default_only: bool,
     buf: String,
     /// OSC sequences of the output: hyperlinks here, notifications for `feed_notify`
     osc: OscNotify,
     /// `strip_ansi` output of the last chunk: one buffer for every chunk
     strip: Vec<u8>,
     artifacts: Vec<Artifact>,
+    /// `artifact.text -> index in self.artifacts` for O(1) dedup
+    index: HashMap<String, usize>,
     path: PathBuf,
     dirty: bool,
 }
@@ -44,6 +76,8 @@ const MAX_LINE: usize = 4096;
 const PR_RE: &str = r#"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/\d+"#;
 const ISSUE_RE: &str = r#"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/\d+"#;
 const MAX_ARTIFACTS: usize = 500;
+/// Lazy pruning threshold: avoid sorting 500+ artifacts on every single push past the cap.
+const PRUNE_AT_ARTIFACTS: usize = MAX_ARTIFACTS + MAX_ARTIFACTS / 4;
 /// The artifacts file tidied, with the kind of old files' links refined; true when that
 /// changed anything (the file is worth rewriting).
 fn read_artifacts(path: &std::path::Path) -> (Vec<Artifact>, bool) {
@@ -286,31 +320,50 @@ fn notification(body: &[u8]) -> Option<String> {
 
 impl Extractor {
     pub fn load(path: PathBuf, cfg: &ExtractCfg) -> Result<Self> {
-        let mut patterns: Vec<(String, String)> = vec![
-            (
-                r#"(?:^|[\s`])((?:\./|/|[A-Za-z0-9_.-]+/)[A-Za-z0-9_./-]+):(\d+):(?:\d+:)?.*(TODO|FIXME)"#.into(),
-                "todo".into(),
-            ),
-        ];
-        for p in &cfg.patterns {
-            patterns.push((p.regex.clone(), p.label.clone()));
-        }
-        let set = RegexSet::new(patterns.iter().map(|(r, _)| r))?;
-        let kinds = patterns
-            .into_iter()
-            .map(|(r, k)| Ok((k, regex::Regex::new(&r)?)))
-            .collect::<Result<Vec<_>>>()?;
+        let (patterns, default_only) = if cfg.patterns.is_empty() {
+            (default_patterns()?, true)
+        } else {
+            let mut list: Vec<(String, String)> =
+                vec![(DEFAULT_TODO_PATTERN.into(), "todo".into())];
+            for p in &cfg.patterns {
+                list.push((p.regex.clone(), p.label.clone()));
+            }
+            let set = RegexSet::new(list.iter().map(|(r, _)| r))?;
+            let kinds = list
+                .into_iter()
+                .map(|(r, k)| Ok((k, regex::Regex::new(&r)?)))
+                .collect::<Result<Vec<_>>>()?;
+            (Arc::new(CompiledPatterns { set, kinds }), false)
+        };
         let (artifacts, dirty) = read_artifacts(&path);
+        let index = Self::build_index(&artifacts);
         Ok(Self {
-            set,
-            kinds,
+            patterns,
+            default_only,
             buf: String::new(),
             osc: OscNotify::default(),
             strip: Vec::new(),
             artifacts,
+            index,
             path,
             dirty,
         })
+    }
+
+    fn build_index(artifacts: &[Artifact]) -> HashMap<String, usize> {
+        artifacts
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.text.clone(), i))
+            .collect()
+    }
+
+    fn prune_to_cap(&mut self) {
+        if self.artifacts.len() > MAX_ARTIFACTS {
+            self.artifacts.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+            self.artifacts.truncate(MAX_ARTIFACTS);
+            self.index = Self::build_index(&self.artifacts);
+        }
     }
 
     /// Feed output bytes (ANSI may remain — stripped here).
@@ -340,7 +393,7 @@ impl Extractor {
                 sig.note = Some(n);
             }
         });
-        if self.set.is_empty() {
+        if self.patterns.set.is_empty() {
             return sig;
         }
         let mut added = false;
@@ -353,6 +406,17 @@ impl Extractor {
                 })
                 .collect();
             added |= self.record(found, true);
+        }
+        // Fast path: with only the default TODO/FIXME regex, clean newline-terminated chunks
+        // without ANSI escapes or the keywords cannot match and skip ANSI stripping entirely.
+        if self.default_only
+            && self.buf.is_empty()
+            && data.last().is_some_and(|&b| b == b'\n' || b == b'\r')
+            && !data.contains(&0x1b)
+            && !contains_todo_or_fixme(data)
+        {
+            sig.added = added;
+            return sig;
         }
         // lines are sliced out of the buffer, not copied; it is taken for `scan_line(&mut self)`
         let mut buf = std::mem::take(&mut self.buf);
@@ -378,6 +442,9 @@ impl Extractor {
         if line.len() < 8 {
             return false;
         }
+        if self.default_only && !line.contains("TODO") && !line.contains("FIXME") {
+            return false;
+        }
         let mut end = line.len().min(MAX_LINE);
         while !line.is_char_boundary(end) {
             end -= 1; // do not split a multibyte character (e.g. Cyrillic) — otherwise panic
@@ -386,8 +453,8 @@ impl Extractor {
         // all matches on the line; same text = one finding with the most specific kind
         // (a PR URL matches both general `link` and `pr` — `pr` wins)
         let mut found: Vec<(String, String)> = Vec::new();
-        for idx in self.set.matches(line).into_iter() {
-            let (kind, re) = &self.kinds[idx];
+        for idx in self.patterns.set.matches(line).into_iter() {
+            let (kind, re) = &self.patterns.kinds[idx];
             let kind = if kind.is_empty() {
                 "link"
             } else {
@@ -416,38 +483,38 @@ impl Extractor {
         let now = protoagent_protocol::now_rfc3339();
         let mut added = false;
         for (text, kind) in found {
-            match self.artifacts.iter_mut().find(|a| a.text == text) {
-                Some(a) => {
+            if let Some(&idx) = self.index.get(&text) {
+                if let Some(a) = self.artifacts.get_mut(idx) {
                     a.count += 1;
                     a.last_seen = now.clone();
                     if a.kind == "link" && kind != "link" {
                         a.kind = kind; // old files: PR recorded as link
                     }
-                }
-                None => {
-                    added = true;
-                    self.artifacts.push(Artifact {
-                        // only URL-like artifacts are openable (TODO is not)
-                        url: if text.starts_with("http") {
-                            text.clone()
-                        } else {
-                            String::new()
-                        },
-                        kind,
-                        text,
-                        first_seen: now.clone(),
-                        last_seen: now.clone(),
-                        count: 1,
-                        hyper,
-                        created: false,
-                        proven: false,
-                    });
+                    continue;
                 }
             }
+            added = true;
+            let idx = self.artifacts.len();
+            self.index.insert(text.clone(), idx);
+            self.artifacts.push(Artifact {
+                // only URL-like artifacts are openable (TODO is not)
+                url: if text.starts_with("http") {
+                    text.clone()
+                } else {
+                    String::new()
+                },
+                kind,
+                text,
+                first_seen: now.clone(),
+                last_seen: now.clone(),
+                count: 1,
+                hyper,
+                created: false,
+                proven: false,
+            });
         }
-        if self.artifacts.len() > MAX_ARTIFACTS {
-            self.artifacts.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
-            self.artifacts.truncate(MAX_ARTIFACTS);
+        if self.artifacts.len() >= PRUNE_AT_ARTIFACTS {
+            self.prune_to_cap();
         }
         self.dirty = true;
         added
@@ -461,18 +528,22 @@ impl Extractor {
 
     /// It extracts: false for `disabled` (no patterns, e.g. a profile whose regex failed).
     pub fn enabled(&self) -> bool {
-        !self.set.is_empty()
+        !self.patterns.set.is_empty()
     }
 
     /// No extraction (extraction disabled in profile).
     pub fn disabled(path: PathBuf) -> Self {
         Self {
-            set: RegexSet::empty(),
-            kinds: Vec::new(),
+            patterns: Arc::new(CompiledPatterns {
+                set: RegexSet::empty(),
+                kinds: Vec::new(),
+            }),
+            default_only: false,
             buf: String::new(),
             osc: OscNotify::default(),
             strip: Vec::new(),
             artifacts: Vec::new(),
+            index: HashMap::new(),
             path,
             dirty: false,
         }
@@ -483,6 +554,7 @@ impl Extractor {
         if !self.dirty {
             return Ok(());
         }
+        self.prune_to_cap();
         crate::paths::atomic_write(
             &self.path,
             serde_json::to_vec_pretty(&self.artifacts)?.as_slice(),
@@ -939,16 +1011,6 @@ impl Scan {
         }
     }
 
-    /// `answers`: read the turns' final texts (a subagent's goes to its parent, not the user).
-    fn file(&mut self, path: &std::path::Path, answers: bool) {
-        let Ok(data) = std::fs::read_to_string(path) else {
-            return;
-        };
-        let mut st = FileScan::default();
-        self.lines(&data, &mut st, answers);
-        self.end(st, answers);
-    }
-
     /// The file ended: its last text is the answer of the turn.
     fn end(&mut self, st: FileScan, answers: bool) {
         if let Some((text, at)) = st.last_text.filter(|_| answers) {
@@ -976,6 +1038,9 @@ impl Scan {
             return;
         };
         for line in data.lines() {
+            if !line.contains("\"user\"") && !line.contains("\"assistant\"") {
+                continue;
+            }
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
             };
@@ -1307,6 +1372,16 @@ impl From<crate::agent::AgentKind> for TranscriptFormat {
     }
 }
 
+/// Incremental checkpoint state for one Claude subagent transcript.
+#[derive(Clone, Default)]
+struct SubagentScanState {
+    scan: Scan,
+    file: FileScan,
+    offset: u64,
+    ino: u64,
+    head: Vec<u8>,
+}
+
 /// A session's transcript scanned up to `offset`: a live one grows by a line per message
 /// and tens of MB are not re-read for each.
 #[derive(Clone, Default)]
@@ -1323,6 +1398,21 @@ pub struct Transcript {
     head: Vec<u8>,
     /// when `scan.repos` (`git remote` per folder) was last emptied: a changed remote shows
     repos_at: Option<std::time::Instant>,
+    /// Incremental per-subagent scanners (Claude `<session>/subagents/*.jsonl`).
+    subagents: HashMap<PathBuf, SubagentScanState>,
+}
+
+fn merge_artifacts(dst: &mut Vec<Artifact>, src: &[Artifact]) {
+    for a in src {
+        if let Some(existing) = dst.iter_mut().find(|e| e.url == a.url) {
+            existing.count += a.count;
+            existing.last_seen = a.last_seen.clone();
+            existing.created |= a.created;
+            existing.proven |= a.proven;
+        } else {
+            dst.push(a.clone());
+        }
+    }
 }
 
 /// How many leading bytes of a transcript `Transcript::head` keeps.
@@ -1340,6 +1430,13 @@ impl Scan {
             return;
         };
         for line in data.lines() {
+            if !line.contains("PLANNER_RESPONSE")
+                && !line.contains("GENERIC")
+                && !line.contains("SYSTEM_MESSAGE")
+                && !line.contains("USER_INPUT")
+            {
+                continue;
+            }
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
             };
@@ -1707,9 +1804,8 @@ impl Transcript {
         }
     }
 
-    /// `transcript_artifacts`, reading only what was appended to `path` since the last call.
-    /// shortcut: subagent transcripts are re-read whole each call; they hang off the main
-    /// file's state (`last_repo`). Make them incremental if they grow as large.
+    /// `transcript_artifacts`, reading only what was appended to `path` and each subagent
+    /// transcript since the last call.
     pub fn update(&mut self, path: &std::path::Path) -> Vec<Artifact> {
         use std::io::{Read, Seek};
         use std::os::unix::fs::MetadataExt;
@@ -1747,41 +1843,117 @@ impl Transcript {
         // below `HEAD_LEN` the head is the whole consumed part, so `tail` continues it
         let more = HEAD_LEN.saturating_sub(self.head.len()).min(done);
         self.head.extend_from_slice(&tail[..more]);
-        let feed_chunk = |scan: &mut Scan, st: &mut FileScan, chunk: &str| match self.format {
+        let format = self.format;
+        let feed_chunk = |scan: &mut Scan, st: &mut FileScan, chunk: &str| match format {
             TranscriptFormat::Claude => scan.lines(chunk, st, true),
             TranscriptFormat::Agy => scan.agy_lines(chunk, st),
             TranscriptFormat::Codex => scan.codex_lines(chunk, st),
         };
-        feed_chunk(
-            &mut self.scan,
-            &mut self.file,
-            &String::from_utf8_lossy(&tail[..done]),
-        );
-        self.offset += done as u64;
-        let mut view = self.scan.clone();
-        let mut st = self.file.clone();
-        feed_chunk(&mut view, &mut st, &String::from_utf8_lossy(&tail[done..]));
-        view.end(st, true);
+        if done > 0 {
+            feed_chunk(
+                &mut self.scan,
+                &mut self.file,
+                &String::from_utf8_lossy(&tail[..done]),
+            );
+            self.offset += done as u64;
+        }
+        let mut out = if done < tail.len() || self.file.last_text.is_some() {
+            let mut view = self.scan.clone();
+            let mut st = self.file.clone();
+            if done < tail.len() {
+                feed_chunk(&mut view, &mut st, &String::from_utf8_lossy(&tail[done..]));
+            }
+            view.end(st, true);
+            // `git remote` answers found while finalizing the view outlive it (`REPOS_TTL`)
+            self.scan.repos.extend(std::mem::take(&mut view.repos));
+            view.out
+        } else {
+            self.scan.out.clone()
+        };
         match self.format {
             TranscriptFormat::Claude => {
-                for p in transcript_files(path).iter().skip(1) {
-                    view.file(p, false);
+                let files = transcript_files(path);
+                let sub_paths = &files[1..];
+                self.subagents
+                    .retain(|p, _| sub_paths.iter().any(|sp| sp == p));
+                for p in sub_paths {
+                    let sub_out = self.update_claude_subagent(p);
+                    merge_artifacts(&mut out, &sub_out);
                 }
             }
             TranscriptFormat::Agy => {
                 for md in agy_artifact_files(path) {
                     let p = md.to_string_lossy();
                     let url = format!("file://{p}");
-                    if !view.out.iter().any(|a| a.url == url) {
-                        view.add("file", url, &p, "", true);
+                    if !out.iter().any(|a| a.url == url) {
+                        out.push(Artifact {
+                            kind: "file".into(),
+                            text: p.into_owned(),
+                            url,
+                            first_seen: String::new(),
+                            last_seen: String::new(),
+                            count: 1,
+                            hyper: true,
+                            created: true,
+                            proven: true,
+                        });
                     }
                 }
             }
             TranscriptFormat::Codex => {}
         }
-        // `git remote` answers found in subagent transcripts outlive the view (`REPOS_TTL`)
-        self.scan.repos.extend(std::mem::take(&mut view.repos));
-        view.out
+        out
+    }
+
+    fn update_claude_subagent(&mut self, path: &std::path::Path) -> Vec<Artifact> {
+        use std::io::{Read, Seek};
+        use std::os::unix::fs::{FileExt, MetadataExt};
+
+        let st = self.subagents.entry(path.to_path_buf()).or_default();
+        let mut tail = Vec::new();
+        let read = std::fs::File::open(path).and_then(|mut f| {
+            let md = f.metadata()?;
+            let head_changed = !st.head.is_empty() && {
+                let mut h = vec![0u8; st.head.len()];
+                f.read_exact_at(&mut h, 0).is_err() || h != st.head
+            };
+            if md.len() < st.offset || md.ino() != st.ino || head_changed {
+                *st = SubagentScanState::default();
+                st.ino = md.ino();
+            }
+            f.seek(std::io::SeekFrom::Start(st.offset))?;
+            f.read_to_end(&mut tail)
+        });
+        if read.is_err() {
+            *st = SubagentScanState::default();
+            return Vec::new();
+        }
+        let done = tail.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let more = HEAD_LEN.saturating_sub(st.head.len()).min(done);
+        st.head.extend_from_slice(&tail[..more]);
+
+        // Share the main transcript's `git remote` cache with zero cloning.
+        std::mem::swap(&mut self.scan.repos, &mut st.scan.repos);
+        if st.scan.last_repo.is_none() {
+            st.scan.last_repo = self.scan.last_repo.clone();
+        }
+        if done > 0 {
+            st.scan
+                .lines(&String::from_utf8_lossy(&tail[..done]), &mut st.file, false);
+            st.offset += done as u64;
+        }
+        let out = if done < tail.len() {
+            let mut view = st.scan.clone();
+            let mut fview = st.file.clone();
+            view.lines(&String::from_utf8_lossy(&tail[done..]), &mut fview, false);
+            view.end(fview, false);
+            st.scan.repos.extend(std::mem::take(&mut view.repos));
+            view.out
+        } else {
+            st.scan.out.clone()
+        };
+        std::mem::swap(&mut self.scan.repos, &mut st.scan.repos);
+        out
     }
 }
 
@@ -2404,5 +2576,90 @@ mod transcript_tests {
             FileScan::for_format(TranscriptFormat::Codex).state,
             FormatScanState::Codex { .. }
         ));
+    }
+
+    #[test]
+    fn transcript_update_matches_full_with_incremental_subagents_and_cuts() {
+        let dir = std::env::temp_dir().join(format!("pa-tr-inc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub_dir = dir.join("sid/subagents");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let main = dir.join("sid.jsonl");
+        let sub = sub_dir.join("agent-1.jsonl");
+
+        let main_data = concat!(
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:00Z","cwd":"/w","message":{"content":[{"type":"tool_use","id":"m1","name":"Bash","input":{"command":"gh pr view 10 --repo acme/app"}}]}}"#,
+            "\n",
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"m1","content":"ok"}]}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:02Z","cwd":"/w","message":{"content":[{"type":"text","text":"See https://example.com/report"}]}}"#,
+            "\n",
+        );
+        let sub_data = concat!(
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:03Z","cwd":"/w","message":{"content":[{"type":"tool_use","id":"s1","name":"Bash","input":{"command":"gh pr view 11 --repo acme/app"}}]}}"#,
+            "\n",
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:04Z","message":{"content":[{"type":"tool_result","tool_use_id":"s1","content":"ok"}]}}"#,
+            "\n",
+        );
+
+        let mut tr = Transcript::for_format(TranscriptFormat::Claude);
+        let mb = main_data.as_bytes();
+        let sb = sub_data.as_bytes();
+        for &(mc, sc) in &[
+            (40, 0),
+            (mb.len() / 2, sb.len() / 2),
+            (mb.len(), sb.len() / 2),
+            (mb.len(), sb.len()),
+        ] {
+            std::fs::write(&main, &mb[..mc]).unwrap();
+            if sc > 0 {
+                std::fs::write(&sub, &sb[..sc]).unwrap();
+            }
+            let got = tr.update(&main);
+            let mut full = Transcript::for_format(TranscriptFormat::Claude);
+            let expected = full.update(&main);
+            let norm = |v: Vec<Artifact>| {
+                let mut pairs: Vec<_> = v
+                    .into_iter()
+                    .map(|a| (a.kind, a.url, a.count, a.created, a.proven))
+                    .collect();
+                pairs.sort();
+                pairs
+            };
+            assert_eq!(norm(got), norm(expected), "mismatch at ({mc}, {sc})");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extractor_default_fast_path_and_lazy_cap_prune_match() {
+        let dir = std::env::temp_dir().join(format!("pa-ext-fast-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("out.json");
+        let cfg = ExtractCfg::default();
+        let mut ex = Extractor::load(p.clone(), &cfg).unwrap();
+
+        // Clean lines with no TODO/FIXME take the fast path.
+        assert!(!ex.feed(b"just normal build output\ncompiling crate\n"));
+        assert!(ex.artifacts().is_empty());
+
+        // ANSI-wrapped TODO and chunk-split FIXME are both detected.
+        assert!(ex.feed(b"\x1b[33msrc/lib.rs:12: TODO fix race\x1b[0m\n"));
+        assert!(!ex.feed(b"src/main.rs:9: FI"));
+        assert!(ex.feed(b"XME handle error\n"));
+        // OSC 8 hyperlink still captured.
+        assert!(ex.feed(b"\x1b]8;;https://github.com/acme/app/pull/7\x07PR\x1b]8;;\x07\n"));
+        assert_eq!(ex.artifacts().len(), 3);
+
+        // Push past MAX_ARTIFACTS (500): lazy cap triggers at PRUNE_AT_ARTIFACTS and flush trims to MAX_ARTIFACTS.
+        for i in 0..550 {
+            let line = format!("src/f{i}.rs:1: TODO item {i}\n");
+            let _ = ex.feed(line.as_bytes());
+        }
+        ex.flush().unwrap();
+        assert_eq!(ex.artifacts().len(), MAX_ARTIFACTS);
+        assert_eq!(Extractor::load_artifacts(p).len(), MAX_ARTIFACTS);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

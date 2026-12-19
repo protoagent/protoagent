@@ -184,12 +184,25 @@ pub struct LoopScan {
 impl LoopScan {
     pub fn of(transcript: &str) -> Self {
         let mut scan = Self::default();
+        scan.feed_lines(transcript);
+        scan
+    }
+
+    /// Folds transcript lines into `self` with a fast substring pre-filter.
+    pub fn feed_lines(&mut self, chunk: &str) {
         // tool_use inputs are raw JSON; the same text inside a message is escaped (\")
-        for l in transcript.lines() {
+        for l in chunk.lines() {
+            if !l.contains("Cron")
+                && !l.contains("ScheduleWakeup")
+                && !l.contains("schedule")
+                && !l.contains("manage_task")
+            {
+                continue;
+            }
             if l.contains(r#""name":"CronCreate","input""#) && l.contains(r#""recurring":true"#) {
-                scan.crons += 1;
+                self.crons += 1;
             } else if l.contains(r#""name":"CronDelete","input""#) {
-                scan.crons -= 1;
+                self.crons -= 1;
             } else if let Some(i) = l.find(r#""name":"ScheduleWakeup","input":{"#) {
                 let input = &l[i..];
                 let stop = input.contains(r#""stop":true"#);
@@ -197,29 +210,87 @@ impl LoopScan {
                     .split(r#""delaySeconds":"#)
                     .nth(1)
                     .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok());
-                scan.wake = if stop { None } else { delay.or(Some(3600)) };
+                self.wake = if stop { None } else { delay.or(Some(3600)) };
             } else if l.contains(r#""name":"schedule""#) {
                 // Antigravity CLI `schedule` tool calls: recurring CronExpression or one-shot DurationSeconds
                 if l.contains(r#""CronExpression""#) {
-                    scan.crons += 1;
+                    self.crons += 1;
                 } else if let Some(rest) = l.split(r#""DurationSeconds":"#).nth(1) {
                     let delay = rest
                         .trim_start_matches(['"', '\\'])
                         .split(|c: char| !c.is_ascii_digit())
                         .next()
                         .and_then(|n| n.parse().ok());
-                    scan.wake = delay.or(Some(3600));
+                    self.wake = delay.or(Some(3600));
                 }
             } else if l.contains(r#""name":"manage_task""#) && l.contains(r#"kill"#) {
-                scan.crons = (scan.crons - 1).max(0);
+                self.crons = (self.crons - 1).max(0);
             }
         }
-        scan
     }
 
     /// A live cron, or a pending wakeup: its wake time plus 10 min not yet past `mtime`→now.
     pub fn active(&self, idle: std::time::Duration) -> bool {
         self.crons > 0 || self.wake.is_some_and(|d| idle.as_secs() <= d + 600)
+    }
+}
+
+/// Incremental file-backed [`LoopScan`] checkpointed by `(offset, ino, head)`.
+///
+/// Only newly appended bytes are read and scanned; truncation, inode replacement, or a changed
+/// file prefix resets the scan and reads from byte 0.
+#[derive(Debug, Clone, Default)]
+pub struct IncrementalLoopScan {
+    scan: LoopScan,
+    offset: u64,
+    ino: u64,
+    head: Vec<u8>,
+}
+
+const LOOP_HEAD_LEN: usize = 1024;
+
+impl IncrementalLoopScan {
+    /// Updates the scan with bytes appended to `path` since the last call.
+    pub fn update_file(&mut self, path: &std::path::Path) -> LoopScan {
+        use std::io::{Read, Seek, SeekFrom};
+        use std::os::unix::fs::{FileExt, MetadataExt};
+
+        let Ok(mut f) = std::fs::File::open(path) else {
+            *self = Self::default();
+            return LoopScan::default();
+        };
+        let Ok(md) = f.metadata() else {
+            *self = Self::default();
+            return LoopScan::default();
+        };
+        let head_changed = !self.head.is_empty() && {
+            let mut h = vec![0u8; self.head.len()];
+            f.read_exact_at(&mut h, 0).is_err() || h != self.head
+        };
+        if md.len() < self.offset || md.ino() != self.ino || head_changed {
+            *self = Self::default();
+            self.ino = md.ino();
+        }
+        let mut tail = Vec::new();
+        if f.seek(SeekFrom::Start(self.offset)).is_err() || f.read_to_end(&mut tail).is_err() {
+            *self = Self::default();
+            return LoopScan::default();
+        }
+        let done = tail.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let more = LOOP_HEAD_LEN.saturating_sub(self.head.len()).min(done);
+        self.head.extend_from_slice(&tail[..more]);
+        if done > 0 {
+            self.scan
+                .feed_lines(&String::from_utf8_lossy(&tail[..done]));
+            self.offset += done as u64;
+        }
+        if done < tail.len() {
+            let mut view = self.scan;
+            view.feed_lines(&String::from_utf8_lossy(&tail[done..]));
+            view
+        } else {
+            self.scan
+        }
     }
 }
 
@@ -288,5 +359,38 @@ mod tests {
         assert!(!loop_active(&format!("{cron}\n{kill}"), min));
         assert!(loop_active(timer, min));
         assert!(!loop_active(timer, Duration::from_secs(600 + 601)));
+    }
+
+    #[test]
+    fn incremental_loop_scan_matches_full_scan_across_cuts_and_rewrite() {
+        let dir = std::env::temp_dir().join(format!("pa-loop-inc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("t.jsonl");
+        let full = concat!(
+            r#"{"type":"user","text":"hello"}"#,
+            "\n",
+            r#"{"name":"CronCreate","input":{"cron":"*/10 * * * *","recurring":true}}"#,
+            "\n",
+            r#"{"name":"ScheduleWakeup","input":{"delaySeconds":900,"prompt":"p"}}"#,
+            "\n",
+            r#"{"name":"CronDelete","input":{"id":"c1"}}"#,
+            "\n",
+            r#"{"name":"ScheduleWakeup","input":{"stop":true}}"#,
+            "\n",
+        );
+        let bytes = full.as_bytes();
+        let mut inc = super::IncrementalLoopScan::default();
+        for cut in [15, 50, 105, 160, 210, bytes.len() - 3, bytes.len()] {
+            std::fs::write(&file, &bytes[..cut]).unwrap();
+            let got = inc.update_file(&file);
+            let expected = super::LoopScan::of(&String::from_utf8_lossy(&bytes[..cut]));
+            assert_eq!(got, expected, "mismatch at cut {cut}");
+        }
+        // Rewrite shorter with an active cron resets cleanly.
+        let rewritten = r#"{"name":"CronCreate","input":{"recurring":true}}"#.to_string() + "\n";
+        std::fs::write(&file, &rewritten).unwrap();
+        assert_eq!(inc.update_file(&file), super::LoopScan::of(&rewritten));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -68,9 +68,15 @@ pub struct Session {
     /// the systemd scope found for the child with this pid (watchdog): it does not change while
     /// the process runs; a restart brings a new pid
     pub scope: Ranked<Option<(i32, PathBuf)>, { lock_order::LEAF }>,
-    /// the loop scan of the transcript and the `(mtime, len)` it was read at (watchdog)
-    pub loop_scan:
-        Ranked<Option<(LoopKey, protoagent_core::stats::LoopScan)>, { lock_order::LEAF }>,
+    /// incremental loop scan of the transcript, its last result, and the `(mtime, len)` read at
+    pub loop_scan: Ranked<
+        Option<(
+            LoopKey,
+            protoagent_core::stats::LoopScan,
+            protoagent_core::stats::IncrementalLoopScan,
+        )>,
+        { lock_order::LEAF },
+    >,
     /// a hash of the transcript's artifacts as the watchdog last saw them; 0 = not seen yet
     pub arts_sig: AtomicU64,
     pub extracted_path: PathBuf,

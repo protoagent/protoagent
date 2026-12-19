@@ -512,17 +512,23 @@ pub(crate) fn snapshot(db_path: &str, workdir: &str) -> Marker {
             known,
         };
     };
-    let q = "SELECT conversation_id, last_modified_time, workspace_uris \
-             FROM conversation_summaries \
-             WHERE parent_conversation_id = '' AND nesting_depth = 0 AND killed = 0";
-    let Ok(mut stmt) = conn.prepare(q) else {
+    let norm_wd = normalize_path(workdir);
+    let patterns = sql_workdir_patterns(&norm_wd);
+    let q = workdir_filter_sql(
+        "SELECT conversation_id, last_modified_time, workspace_uris \
+         FROM conversation_summaries \
+         WHERE parent_conversation_id = '' AND nesting_depth = 0 AND killed = 0",
+        &patterns,
+        "",
+    );
+    let Ok(mut stmt) = conn.prepare(&q) else {
         return Marker::Agy {
             db_path: db_path.to_string(),
             time,
             known,
         };
     };
-    let Ok(rows) = stmt.query_map([], |r| {
+    let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(patterns.iter()), |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -535,7 +541,6 @@ pub(crate) fn snapshot(db_path: &str, workdir: &str) -> Marker {
             known,
         };
     };
-    let norm_wd = normalize_path(workdir);
     for (id, ts, uris) in rows.flatten() {
         if matches_workdir(&uris, &norm_wd) {
             if let Some(secs) = crate::time::secs(&ts) {
@@ -553,20 +558,39 @@ pub(crate) fn snapshot(db_path: &str, workdir: &str) -> Marker {
 
 #[cfg(feature = "sqlite")]
 pub(crate) fn probe(workdir: &str, before: &Marker) -> Result<Option<String>> {
+    use std::collections::{HashMap, HashSet};
     let Marker::Agy { db_path, known, .. } = before else {
         return Ok(None);
     };
     let Some(conn) = open_ro(db_path) else {
         return Ok(None);
     };
-    let q = "SELECT conversation_id, last_modified_time, workspace_uris \
-             FROM conversation_summaries \
-             WHERE parent_conversation_id = '' AND nesting_depth = 0 AND killed = 0 \
-             ORDER BY last_modified_time DESC";
-    let Ok(mut stmt) = conn.prepare(q) else {
+    let norm_wd = normalize_path(workdir);
+    let patterns = sql_workdir_patterns(&norm_wd);
+    let use_not_in = !known.is_empty() && known.len() <= 500;
+    let mut base = String::from(
+        "SELECT conversation_id, last_modified_time, workspace_uris \
+         FROM conversation_summaries \
+         WHERE parent_conversation_id = '' AND nesting_depth = 0 AND killed = 0",
+    );
+    let mut params: Vec<String> = Vec::with_capacity(patterns.len() + known.len());
+    if use_not_in {
+        base.push_str(" AND conversation_id NOT IN (");
+        for i in 0..known.len() {
+            if i > 0 {
+                base.push(',');
+            }
+            base.push('?');
+        }
+        base.push(')');
+        params.extend(known.iter().cloned());
+    }
+    params.extend(patterns.iter().cloned());
+    let q = workdir_filter_sql(&base, &patterns, " ORDER BY last_modified_time DESC");
+    let Ok(mut stmt) = conn.prepare(&q) else {
         return Ok(None);
     };
-    let Ok(rows) = stmt.query_map([], |r| {
+    let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -575,14 +599,17 @@ pub(crate) fn probe(workdir: &str, before: &Marker) -> Result<Option<String>> {
     }) else {
         return Ok(None);
     };
-    let norm_wd = normalize_path(workdir);
-    let live = live_sessions();
+    let known_set: HashSet<&str> = known.iter().map(String::as_str).collect();
+    // Lazily scan `/proc` + lockfiles only when a candidate row actually matches `workdir`.
+    let mut live: Option<HashMap<String, String>> = None;
     let newest = rows
         .flatten()
         .filter(|(id, _, uris)| {
-            !known.iter().any(|k| k == id)
-                && matches_workdir(uris, &norm_wd)
-                && live.get(id).is_none_or(|h| h == "protoagent")
+            if known_set.contains(id.as_str()) || !matches_workdir(uris, &norm_wd) {
+                return false;
+            }
+            let live_map = live.get_or_insert_with(live_sessions);
+            live_map.get(id).is_none_or(|h| h == "protoagent")
         })
         .max_by_key(|(_, ts, _)| crate::time::secs(ts).unwrap_or(0));
     Ok(newest.map(|(id, _, _)| id))
@@ -593,13 +620,19 @@ pub(crate) fn list_sessions(db: &str, workdir: &str) -> Vec<AgentSession> {
     let Some(conn) = open_ro(db) else {
         return Vec::new();
     };
-    let q = "SELECT conversation_id, title, preview, last_modified_time, workspace_uris, status \
-             FROM conversation_summaries \
-             WHERE parent_conversation_id = '' AND nesting_depth = 0 AND killed = 0";
-    let Ok(mut stmt) = conn.prepare(q) else {
+    let norm_wd = normalize_path(workdir);
+    let patterns = sql_workdir_patterns(&norm_wd);
+    let q = workdir_filter_sql(
+        "SELECT conversation_id, title, preview, last_modified_time, workspace_uris, status \
+         FROM conversation_summaries \
+         WHERE parent_conversation_id = '' AND nesting_depth = 0 AND killed = 0",
+        &patterns,
+        "",
+    );
+    let Ok(mut stmt) = conn.prepare(&q) else {
         return Vec::new();
     };
-    let Ok(rows) = stmt.query_map([], |r| {
+    let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(patterns.iter()), |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -611,7 +644,6 @@ pub(crate) fn list_sessions(db: &str, workdir: &str) -> Vec<AgentSession> {
     }) else {
         return Vec::new();
     };
-    let norm_wd = normalize_path(workdir);
     let now = crate::time::unix_now() as i64;
     rows.flatten()
         .filter(|(_, _, _, _, uris, _)| matches_workdir(uris, &norm_wd))
@@ -785,9 +817,114 @@ struct NormPath {
 }
 
 #[cfg(feature = "sqlite")]
+fn cached_canonicalize(p: &str) -> Option<PathBuf> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    const TTL: Duration = Duration::from_secs(60);
+    const PRUNE_AT: usize = 256;
+    const HARD_CAP: usize = 512;
+
+    type Cache = HashMap<String, (Option<PathBuf>, Instant)>;
+    static CANON_CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+
+    let now = Instant::now();
+    {
+        let cache = CANON_CACHE.lock().unwrap();
+        if let Some((path, at)) = cache.as_ref().and_then(|c| c.get(p)) {
+            if now.duration_since(*at) < TTL {
+                return path.clone();
+            }
+        }
+    }
+    let resolved = std::fs::canonicalize(p).ok();
+    let mut cache = CANON_CACHE.lock().unwrap();
+    let map = cache.get_or_insert_with(HashMap::new);
+    if map.len() > PRUNE_AT {
+        map.retain(|_, (_, at)| now.duration_since(*at) < TTL);
+    }
+    if map.len() > HARD_CAP {
+        map.clear();
+    }
+    map.insert(p.to_string(), (resolved.clone(), now));
+    resolved
+}
+
+#[cfg(feature = "sqlite")]
+fn sql_like_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(feature = "sqlite")]
+fn sql_workdir_patterns(wd: &NormPath) -> Vec<String> {
+    if wd.raw.is_empty() || wd.raw == "/" {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        if raw.is_empty() || raw == "/" {
+            return;
+        }
+        let pat = format!("%{}%", sql_like_escape(raw));
+        if !out.contains(&pat) {
+            out.push(pat);
+        }
+        if raw.contains(' ') {
+            let encoded = raw.replace(' ', "%20");
+            let epat = format!("%{}%", sql_like_escape(&encoded));
+            if !out.contains(&epat) {
+                out.push(epat);
+            }
+        }
+    };
+    push(&wd.raw);
+    if let Some(stripped) = wd.raw.strip_prefix("/private") {
+        push(stripped);
+    }
+    if let Some(canon) = &wd.canon {
+        if let Some(s) = canon.to_str() {
+            let trimmed = trim_trailing_slash(s);
+            push(trimmed);
+            if let Some(stripped) = trimmed.strip_prefix("/private") {
+                push(stripped);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(feature = "sqlite")]
+fn workdir_filter_sql(base: &str, patterns: &[String], suffix: &str) -> String {
+    let mut q = String::from(base);
+    if !patterns.is_empty() {
+        q.push_str(" AND (");
+        for i in 0..patterns.len() {
+            if i > 0 {
+                q.push_str(" OR ");
+            }
+            q.push_str("workspace_uris LIKE ? ESCAPE '\\'");
+        }
+        q.push(')');
+    }
+    q.push_str(suffix);
+    q
+}
+
+#[cfg(feature = "sqlite")]
 fn normalize_path(p: &str) -> NormPath {
     let raw = trim_trailing_slash(p).to_string();
-    let canon = std::fs::canonicalize(p).ok();
+    let canon = cached_canonicalize(p);
     NormPath { raw, canon }
 }
 
@@ -816,7 +953,7 @@ fn matches_workdir(workspace_uris_json: &str, wd: &NormPath) -> bool {
             return true;
         }
         if let Some(canon_wd) = &wd.canon {
-            if let Ok(canon_uri) = std::fs::canonicalize(trimmed) {
+            if let Some(canon_uri) = cached_canonicalize(trimmed) {
                 return canon_uri == *canon_wd;
             }
         }
@@ -1325,6 +1462,58 @@ claude-opus-5-5-high\tClaude Opus 5.5 (High)
         );
         std::fs::write(&file, data).unwrap();
         assert_eq!(count_agy_turns(&file), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn sql_workdir_patterns_and_canonical_match_handle_spaces_and_symlinks() {
+        let dir = std::env::temp_dir().join(format!("pa-agy-sql-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real = dir.join("my project");
+        let link = dir.join("proj-link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let norm = normalize_path(link.to_str().unwrap());
+        let pats = sql_workdir_patterns(&norm);
+        assert!(pats.iter().any(|p| p.contains("proj-link")));
+        // `%20` is escaped for SQLite `LIKE ... ESCAPE '\'` so it matches literal `%20`.
+        assert!(pats.iter().any(|p| p.contains(r"my\%20project")));
+        let encoded_uri = format!(
+            r#"["file://{}"]"#,
+            real.to_str().unwrap().replace(' ', "%20")
+        );
+        assert!(matches_workdir(&encoded_uri, &norm));
+        // Prove the generated SQL LIKE clause actually matches the percent-encoded URI in SQLite
+        // and rejects unrelated substrings where `%` would otherwise act as a wildcard.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE conversation_summaries (workspace_uris TEXT)",
+            [],
+        )
+        .unwrap();
+        let decoy_uri = format!(
+            r#"["file://{}"]"#,
+            real.to_str().unwrap().replace(' ', "XYZ")
+        );
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1), (?2)",
+            rusqlite::params![encoded_uri, decoy_uri],
+        )
+        .unwrap();
+        let q = workdir_filter_sql(
+            "SELECT workspace_uris FROM conversation_summaries WHERE 1=1",
+            &pats,
+            "",
+        );
+        let mut stmt = conn.prepare(&q).unwrap();
+        let matched: Vec<String> = stmt
+            .query_map(rusqlite::params_from_iter(pats.iter()), |r| r.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(matched, vec![encoded_uri]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

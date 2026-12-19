@@ -3,7 +3,7 @@
 use super::*;
 use crate::lock_order::{self, Ranked};
 use crate::registry::LoopKey;
-use protoagent_core::stats::LoopScan;
+use protoagent_core::stats::{IncrementalLoopScan, LoopScan};
 use std::sync::atomic::AtomicU64;
 
 impl Manager {
@@ -246,12 +246,8 @@ impl Manager {
                         let modified = md.as_ref().and_then(|m| m.modified().ok());
                         let idle = modified.and_then(|m| m.elapsed().ok()).unwrap_or_default();
                         let key = (modified, md.map_or(0, |m| m.len()));
-                        let on = cached_loop_scan(&s.loop_scan, key, || {
-                            std::fs::read_to_string(&t)
-                                .map(|x| LoopScan::of(&x))
-                                .unwrap_or_default()
-                        })
-                        .active(idle);
+                        let on = cached_loop_scan(&s.loop_scan, key, |inc| inc.update_file(&t))
+                            .active(idle);
                         let mut info = s.info.lock().unwrap();
                         if info.loop_active != on {
                             info.loop_active = on;
@@ -391,20 +387,24 @@ fn cached_scope(
     found
 }
 
-/// The loop scan of a transcript, read again only when its `(mtime, len)` changed: a `/loop`
-/// session's transcript runs to tens of MB and the badge is checked every 10 s.
+/// The loop scan of a transcript, updated incrementally only when its `(mtime, len)` changed:
+/// a `/loop` session's transcript runs to tens of MB and the badge is checked every 10 s.
 fn cached_loop_scan(
-    cache: &Ranked<Option<(LoopKey, LoopScan)>, { lock_order::LEAF }>,
+    cache: &Ranked<Option<(LoopKey, LoopScan, IncrementalLoopScan)>, { lock_order::LEAF }>,
     key: LoopKey,
-    read: impl FnOnce() -> LoopScan,
+    read: impl FnOnce(&mut IncrementalLoopScan) -> LoopScan,
 ) -> LoopScan {
-    if let Some((k, scan)) = cache.lock().unwrap().as_ref() {
-        if *k == key {
-            return *scan;
+    let mut guard = cache.lock().unwrap();
+    if let Some((cached_key, last, _)) = guard.as_ref() {
+        if *cached_key == key {
+            return *last;
         }
     }
-    let scan = read();
-    *cache.lock().unwrap() = Some((key, scan));
+    let mut inc = guard
+        .take()
+        .map_or_else(IncrementalLoopScan::default, |(_, _, inc)| inc);
+    let scan = read(&mut inc);
+    *guard = Some((key, scan, inc));
     scan
 }
 
@@ -488,11 +488,11 @@ mod tests {
         let cache = Ranked::new(None);
         let t0 = Some(std::time::UNIX_EPOCH);
         let looping = LoopScan::of(r#"{"name":"CronCreate","input":{"recurring":true}}"#);
-        assert_eq!(cached_loop_scan(&cache, (t0, 10), || looping), looping);
-        let cached = cached_loop_scan(&cache, (t0, 10), || panic!("cached"));
+        assert_eq!(cached_loop_scan(&cache, (t0, 10), |_| looping), looping);
+        let cached = cached_loop_scan(&cache, (t0, 10), |_| panic!("cached"));
         assert_eq!(cached, looping);
         assert_eq!(
-            cached_loop_scan(&cache, (t0, 11), LoopScan::default),
+            cached_loop_scan(&cache, (t0, 11), |_| LoopScan::default()),
             LoopScan::default(),
             "grown: read again"
         );

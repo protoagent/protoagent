@@ -323,6 +323,21 @@ pub struct McpServer {
     pub status: String,
 }
 
+/// O(1) lookup indices into [`Feed::items`], rebuilt lazily after deserialization.
+#[derive(Debug, Default, Clone)]
+struct FeedIndex {
+    tool_idx: std::collections::HashMap<String, usize>,
+    perm_req_idx: std::collections::HashMap<String, usize>,
+    perm_tool_idx: std::collections::HashMap<String, usize>,
+    indexed_len: usize,
+}
+
+impl PartialEq for FeedIndex {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Feed {
     pub items: Vec<Item>,
@@ -350,6 +365,8 @@ pub struct Feed {
     /// ghost next-turn prompt suggestion from `--prompt-suggestions`, cleared on next user turn
     #[serde(default)]
     pub prompt_suggestion: Option<String>,
+    #[serde(skip)]
+    index: FeedIndex,
 }
 
 impl Feed {
@@ -478,7 +495,7 @@ impl Feed {
                         }
                         _ => continue,
                     };
-                    self.items.push(item);
+                    self.push_item(item);
                 }
             }
             "control_request" | "control_cancel_request" => match control(ev) {
@@ -488,7 +505,7 @@ impl Feed {
                 }) => {
                     let r = &ev["request"];
                     let kind = ToolKind::from_claude_name(&tool_name);
-                    self.items.push(Item::Permission {
+                    self.push_item(Item::Permission {
                         request_id,
                         tool_use_id: s(&r["tool_use_id"]),
                         tool_name,
@@ -499,7 +516,7 @@ impl Feed {
                     });
                 }
                 Some(Control::Cancel { request_id }) => {
-                    if let Some(state) = self.permission(|rid, _| rid == request_id) {
+                    if let Some(state) = self.permission_by_request(&request_id) {
                         *state = PermissionState::Cancelled;
                     }
                 }
@@ -678,13 +695,72 @@ impl Feed {
         }
     }
 
+    fn index_item(index: &mut FeedIndex, idx: usize, item: &Item) {
+        match item {
+            Item::Tool { id, .. } if !id.is_empty() => {
+                index.tool_idx.insert(id.clone(), idx);
+            }
+            Item::Permission {
+                request_id,
+                tool_use_id,
+                ..
+            } => {
+                if !request_id.is_empty() {
+                    index.perm_req_idx.insert(request_id.clone(), idx);
+                }
+                if !tool_use_id.is_empty() {
+                    index.perm_tool_idx.insert(tool_use_id.clone(), idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn ensure_index(&mut self) {
+        if self.index.indexed_len == self.items.len() {
+            return;
+        }
+        if self.index.indexed_len > self.items.len() {
+            self.index.tool_idx.clear();
+            self.index.perm_req_idx.clear();
+            self.index.perm_tool_idx.clear();
+            self.index.indexed_len = 0;
+        }
+        for i in self.index.indexed_len..self.items.len() {
+            Self::index_item(&mut self.index, i, &self.items[i]);
+        }
+        self.index.indexed_len = self.items.len();
+    }
+
+    pub(crate) fn push_item(&mut self, item: Item) {
+        self.ensure_index();
+        let idx = self.items.len();
+        Self::index_item(&mut self.index, idx, &item);
+        self.items.push(item);
+        self.index.indexed_len = self.items.len();
+    }
+
+    /// Replaces the latest `Item::Tool` with `id` in O(1) if present, else appends `call`.
+    pub(crate) fn upsert_tool(&mut self, id: &str, call: Item) {
+        self.ensure_index();
+        if let Some(&idx) = self.index.tool_idx.get(id) {
+            if let Some(existing @ Item::Tool { .. }) = self.items.get_mut(idx) {
+                if matches!(existing, Item::Tool { id: tid, .. } if tid == id) {
+                    *existing = call;
+                    return;
+                }
+            }
+        }
+        self.push_item(call);
+    }
+
     /// Append a subagent tool call onto its parent `Item::Tool`.
     fn push_substep(&mut self, parent_id: &str, step: SubStep) {
-        for item in self.items.iter_mut().rev() {
-            if let Item::Tool { id, substeps, .. } = item {
+        self.ensure_index();
+        if let Some(&idx) = self.index.tool_idx.get(parent_id) {
+            if let Some(Item::Tool { id, substeps, .. }) = self.items.get_mut(idx) {
                 if id == parent_id {
                     substeps.push(step);
-                    return;
                 }
             }
         }
@@ -698,19 +774,20 @@ impl Feed {
         error: bool,
         patch_hunks: Vec<PatchHunk>,
     ) {
-        if let Some(state) = self.permission(|_, tid| tid == tool_use_id) {
+        if let Some(state) = self.permission_by_tool(tool_use_id) {
             if *state == PermissionState::Pending {
                 *state = PermissionState::Resolved;
             }
         }
-        for item in self.items.iter_mut().rev() {
-            if let Item::Tool {
+        self.ensure_index();
+        if let Some(&idx) = self.index.tool_idx.get(tool_use_id) {
+            if let Some(Item::Tool {
                 id,
                 result,
                 is_error,
                 patch,
                 ..
-            } = item
+            }) = self.items.get_mut(idx)
             {
                 if id == tool_use_id {
                     *result = Some(text);
@@ -718,7 +795,6 @@ impl Feed {
                     if !patch_hunks.is_empty() {
                         *patch = patch_hunks;
                     }
-                    return;
                 }
             }
         }
@@ -727,37 +803,58 @@ impl Feed {
     /// Attach a synthetic `[Image: ...]` note from a tool_result message onto its tool item
     /// instead of emitting a fake `Item::User`.
     fn attach_image_note(&mut self, tool_use_id: Option<&str>, note: String) {
-        for item in self.items.iter_mut().rev() {
-            if let Item::Tool { id, result, .. } = item {
-                if tool_use_id.is_none_or(|tid| id == tid) {
-                    match result {
-                        Some(existing) if !existing.is_empty() => {
-                            if existing.starts_with("[image") && existing.ends_with(']') {
-                                *existing = note;
-                            } else {
-                                existing.push('\n');
-                                existing.push_str(&note);
-                            }
+        let target = match tool_use_id {
+            Some(tid) => {
+                self.ensure_index();
+                self.index.tool_idx.get(tid).copied().and_then(|idx| {
+                    matches!(self.items.get(idx), Some(Item::Tool { id, .. }) if id == tid)
+                        .then_some(idx)
+                })
+            }
+            None => self
+                .items
+                .iter()
+                .rposition(|item| matches!(item, Item::Tool { .. })),
+        };
+        if let Some(idx) = target {
+            if let Some(Item::Tool { result, .. }) = self.items.get_mut(idx) {
+                match result {
+                    Some(existing) if !existing.is_empty() => {
+                        if existing.starts_with("[image") && existing.ends_with(']') {
+                            *existing = note;
+                        } else {
+                            existing.push('\n');
+                            existing.push_str(&note);
                         }
-                        _ => *result = Some(note),
                     }
-                    return;
+                    _ => *result = Some(note),
                 }
             }
         }
     }
 
-    /// The state of the latest question matching `(request_id, tool_use_id)`.
-    fn permission(&mut self, hit: impl Fn(&str, &str) -> bool) -> Option<&mut PermissionState> {
-        self.items.iter_mut().rev().find_map(|item| match item {
-            Item::Permission {
-                request_id,
-                tool_use_id,
-                state,
-                ..
-            } if hit(request_id, tool_use_id) => Some(state),
+    /// The state of the latest question matching `request_id`.
+    fn permission_by_request(&mut self, req_id: &str) -> Option<&mut PermissionState> {
+        self.ensure_index();
+        let &idx = self.index.perm_req_idx.get(req_id)?;
+        match self.items.get_mut(idx) {
+            Some(Item::Permission {
+                request_id, state, ..
+            }) if request_id == req_id => Some(state),
             _ => None,
-        })
+        }
+    }
+
+    /// The state of the latest question matching `tool_use_id`.
+    fn permission_by_tool(&mut self, tid: &str) -> Option<&mut PermissionState> {
+        self.ensure_index();
+        let &idx = self.index.perm_tool_idx.get(tid)?;
+        match self.items.get_mut(idx) {
+            Some(Item::Permission {
+                tool_use_id, state, ..
+            }) if tool_use_id == tid => Some(state),
+            _ => None,
+        }
     }
 }
 
@@ -931,7 +1028,31 @@ impl Feed {
     /// Drops all but the last `n` items: what a long session's newest screens show.
     pub fn keep_last(&mut self, n: usize) {
         let extra = self.items.len().saturating_sub(n);
+        if extra == 0 {
+            return;
+        }
         self.items.drain(..extra);
+        let shift = |map: &mut std::collections::HashMap<String, usize>| {
+            map.retain(|_, idx| {
+                if *idx >= extra {
+                    *idx -= extra;
+                    true
+                } else {
+                    false
+                }
+            });
+        };
+        if self.index.indexed_len >= extra {
+            shift(&mut self.index.tool_idx);
+            shift(&mut self.index.perm_req_idx);
+            shift(&mut self.index.perm_tool_idx);
+            self.index.indexed_len -= extra;
+        } else {
+            self.index.tool_idx.clear();
+            self.index.perm_req_idx.clear();
+            self.index.perm_tool_idx.clear();
+            self.index.indexed_len = 0;
+        }
     }
 }
 
@@ -1311,5 +1432,49 @@ mod tests {
         };
         assert_eq!(kind, ToolKind::Other);
         assert_eq!(kind.resolve(&name), ToolKind::Shell);
+    }
+
+    #[test]
+    fn feed_index_stays_accurate_across_keep_last_and_serde_roundtrip() {
+        let mut feed = Feed::from_lines([
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"old","name":"Bash","input":{"command":"echo 1"}}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"keep","name":"Bash","input":{"command":"echo 2"}}]}}"#,
+            r#"{"type":"control_request","request_id":"req-keep","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"keep","input":{}}}"#,
+        ]);
+        // Trim drops "old" and shifts "keep" & "req-keep" indices down by 1.
+        feed.keep_last(2);
+        assert_eq!(feed.items.len(), 2);
+
+        // Round-trip through serde drops the skipped index; next apply rebuilds it.
+        let wire = serde_json::to_string(&feed).unwrap();
+        let mut roundtripped: Feed = serde_json::from_str(&wire).unwrap();
+        roundtripped.apply(
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"keep","content":"done"}]}}"#,
+        );
+        roundtripped.apply(
+            r#"{"type":"assistant","parent_tool_use_id":"keep","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"a.rs"}}]}}"#,
+        );
+        let Item::Tool {
+            result, substeps, ..
+        } = &roundtripped.items[0]
+        else {
+            panic!("expected Tool at index 0");
+        };
+        assert_eq!(result.as_deref(), Some("done"));
+        assert_eq!(substeps.len(), 1);
+        let Item::Permission { state, .. } = &roundtripped.items[1] else {
+            panic!("expected Permission at index 1");
+        };
+        assert_eq!(*state, PermissionState::Resolved);
+
+        // Control::Cancel resolves by request_id via index.
+        roundtripped.apply(
+            r#"{"type":"control_request","request_id":"req-cancel","request":{"subtype":"can_use_tool","tool_name":"Edit","tool_use_id":"e1","input":{}}}"#,
+        );
+        roundtripped.apply(r#"{"type":"control_cancel_request","request_id":"req-cancel"}"#);
+        let Item::Permission { state, .. } = roundtripped.items.last().unwrap() else {
+            panic!("expected cancelled Permission");
+        };
+        assert_eq!(*state, PermissionState::Cancelled);
     }
 }
