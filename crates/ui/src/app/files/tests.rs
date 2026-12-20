@@ -1260,14 +1260,14 @@ fn toggle_vim_restores_focus_after_canvas_focus_lost() {
 fn go_back_returns_to_origin() {
     use crate::app::ConfigMsg;
 
-    // 1. Project Config -> OpenFile -> GoBack restores Project(Config) and keeps file tab open.
+    // 1. Project Config tab -> OpenFile -> GoBack restores :config:<path> and keeps file tab open.
     let mut app = App::default();
     let p = ProjectKey {
         node: NodeId::local(),
         path: "/proj".into(),
     };
-    app.screen = Screen::Project(p.clone());
-    app.project_tab = ProjectTab::Config;
+    let cfg_tab = SessionKey::config(&p);
+    let _ = app.handle_config(ConfigMsg::Open(p.clone()));
     let skill = "/proj/.claude/skills/rust-engineer/SKILL.md".to_string();
 
     let _ = app.handle_config(ConfigMsg::OpenFile(NodeId::local(), skill.clone()));
@@ -1284,8 +1284,8 @@ fn go_back_returns_to_origin() {
     );
 
     let _ = app.handle_files(FilesMsg::Editor(EditorMsg::GoBack));
-    assert_eq!(app.screen, Screen::Project(p.clone()));
-    assert_eq!(app.project_tab, ProjectTab::Config);
+    assert_eq!(app.screen, Screen::Terminal);
+    assert_eq!(app.ws.focused_key(), Some(&cfg_tab));
     assert!(app.files.editor.return_to.is_none());
     assert_eq!(
         app.files.editor.active_tab().map(|t| t.key.path.as_str()),
@@ -1364,9 +1364,9 @@ fn return_to_handles_os_window_and_stale_targets() {
     let mut app = App::default();
     let p = ProjectKey::local("/proj");
     app.screen = Screen::Project(p.clone());
-    app.project_tab = ProjectTab::Config;
+    app.project_tab = ProjectTab::Roles;
 
-    // Direct open sets return_to to Project(Config).
+    // Direct open sets return_to to Project(Roles).
     let _ = app.open_file_on(NodeId::local(), "/proj/a.rs".into(), false);
     assert!(app.valid_return_target().is_some());
 

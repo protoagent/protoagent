@@ -168,6 +168,7 @@ pub(in crate::views) fn instruction_row<'a>(
 pub(in crate::views) struct SkillRowOpts<'a> {
     pub show_client: bool,
     pub show_folder: bool,
+    pub toggle_msg: Msg,
     pub run_msg: Option<Msg>,
     pub used_by: Option<El<'a>>,
 }
@@ -195,7 +196,7 @@ pub(in crate::views) fn skill_bundle_row<'a>(
                 components::ICON_CHEV_RIGHT
             },
             Kind::Quiet,
-            Msg::Config(ConfigMsg::ToggleSkillBundle(s.entry_path.clone())),
+            opts.toggle_msg,
         )
         .into()
     } else {

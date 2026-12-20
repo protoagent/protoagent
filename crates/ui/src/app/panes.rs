@@ -388,8 +388,11 @@ impl App {
             }
             PaneMsg::Close(session) => {
                 let session = session.or_else(|| self.ws.focused_key().cloned());
-                // non-terminal workspace tabs (file browser, PR viewer) have no agent to detach
+                // non-terminal workspace tabs (file browser, PR viewer, settings, config) have no agent to detach
                 if let Some(tool) = session.as_ref().filter(|s| s.is_tool_tab()) {
+                    if tool.is_settings() {
+                        return self.close_settings_tab();
+                    }
                     if let Some(pr_key) = tool.pr_key() {
                         self.pr_viewer.open.remove(&pr_key);
                     }
@@ -546,6 +549,16 @@ impl App {
             self.ws.terms.contains_key(s) || self.selected.as_ref().is_some_and(|(_, cur)| cur == s)
         });
         self.activity_lru.retain(|s| self.activity.contains_key(s));
+        if self.ws.locate(&SessionKey::settings()).is_none() {
+            self.keys.rebinding = None;
+            self.keys.note = None;
+            if let Some(back) = self.settings_return.take() {
+                if self.ws.is_empty() && self.screen == Screen::Terminal {
+                    self.screen = back;
+                    return Task::none();
+                }
+            }
+        }
         if self.ws.is_empty() && self.screen == Screen::Terminal {
             self.screen = match self.selected.as_ref() {
                 Some((p, _)) => Screen::Project(p.clone()),

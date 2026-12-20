@@ -548,30 +548,19 @@ Linear: https://linear.app/cancore/issue/BUG-1972
 
 #[test]
 fn settings_screens() {
-    check(
-        "settings-general",
-        &live(Screen::Settings(SettingsPage::General)),
-    );
-    check(
-        "settings-appearance",
-        &live(Screen::Settings(SettingsPage::Appearance)),
-    );
-    check(
-        "settings-terminal",
-        &live(Screen::Settings(SettingsPage::Terminal)),
-    );
-    check(
-        "settings-editor",
-        &live(Screen::Settings(SettingsPage::Editor)),
-    );
-    check(
-        "settings-shortcuts",
-        &live(Screen::Settings(SettingsPage::Shortcuts)),
-    );
-    check(
-        "settings-about",
-        &live(Screen::Settings(SettingsPage::About)),
-    );
+    for (name, page) in [
+        ("settings-general", SettingsPage::General),
+        ("settings-appearance", SettingsPage::Appearance),
+        ("settings-terminal", SettingsPage::Terminal),
+        ("settings-editor", SettingsPage::Editor),
+        ("settings-shortcuts", SettingsPage::Shortcuts),
+        ("settings-about", SettingsPage::About),
+    ] {
+        let mut app = live(Screen::Home);
+        let _ = app.handle(Msg::Modal(ModalMsg::OpenSettings));
+        let _ = app.handle(Msg::Modal(ModalMsg::SettingsGo(page)));
+        check(name, &app);
+    }
 }
 
 #[test]
@@ -759,9 +748,8 @@ fn project_config() {
         st.config = cfg;
     }
     app.launch.agent = "claude".into();
-    app.config.expanded_skills.insert(skill_entry);
-    app.project_tab = ProjectTab::Config;
-    app.screen = Screen::Project(p);
+    app.config_of_mut(&p).expanded_skills.insert(skill_entry);
+    let _ = app.handle(Msg::Config(app::ConfigMsg::Open(p)));
     check("project-config", &app);
 }
 
@@ -1002,7 +990,9 @@ fn node_agents() {
         NodeId::local(),
         crate::app::NodeConfigStatus::Loaded(Box::new(cfg)),
     );
-    app.config.expanded_skills.insert(skill_entry);
+    app.config_of_mut(&ProjectKey::local(""))
+        .expanded_skills
+        .insert(skill_entry);
     check("node-agents", &app);
 }
 

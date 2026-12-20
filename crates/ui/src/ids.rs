@@ -149,9 +149,41 @@ impl SessionKey {
         self.id.starts_with(PR_TAB_PREFIX)
     }
 
-    /// Any non-terminal workspace tool tab (`Files` or a PR viewer).
+    /// Any non-terminal workspace tool tab (`Files`, PR viewer, `Settings`, or project `Config`).
     pub fn is_tool_tab(&self) -> bool {
-        self.is_files() || self.is_pr()
+        self.is_files() || self.is_pr() || self.is_settings() || self.is_config()
+    }
+
+    /// The app settings workspace tab (`:settings`).
+    pub fn settings() -> Self {
+        Self::local(SETTINGS_TAB)
+    }
+
+    /// This key is the app settings tab (`:settings`).
+    pub fn is_settings(&self) -> bool {
+        self.id == SETTINGS_TAB && self.node.is_local()
+    }
+
+    /// A project's `Config` workspace tab (`:config:<path>`).
+    pub fn config(project: &ProjectKey) -> Self {
+        SessionKey {
+            node: project.node.clone(),
+            id: format!("{CONFIG_TAB_PREFIX}{}", project.path),
+        }
+    }
+
+    /// This key is a project `Config` tab (`:config:<path>`).
+    pub fn is_config(&self) -> bool {
+        self.id.starts_with(CONFIG_TAB_PREFIX)
+    }
+
+    /// Extracts the [`ProjectKey`] if this is a project `Config` tab.
+    pub fn config_project(&self) -> Option<ProjectKey> {
+        let path = self.id.strip_prefix(CONFIG_TAB_PREFIX)?;
+        Some(ProjectKey {
+            node: self.node.clone(),
+            path: path.to_string(),
+        })
     }
 
     /// Extracts the [`PrKey`] if this is a PR viewer tab.
@@ -174,3 +206,9 @@ pub const FILES_TAB: &str = ":files";
 
 /// Prefix for PR viewer workspace tabs (`:pr:<owner>/<repo>#<number>`).
 pub const PR_TAB_PREFIX: &str = ":pr:";
+
+/// The id of the app settings workspace tab.
+pub const SETTINGS_TAB: &str = ":settings";
+
+/// Prefix for project Config workspace tabs (`:config:<project-path>`).
+pub const CONFIG_TAB_PREFIX: &str = ":config:";

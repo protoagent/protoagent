@@ -22,7 +22,7 @@ impl Workspace {
             return SavedNode::Pane {
                 path: String::new(),
                 id: key.id.clone(),
-                node: if key.is_files() {
+                node: if key.is_files() || key.is_settings() {
                     String::new()
                 } else {
                     saved_node(&key.node)
@@ -200,12 +200,15 @@ impl Workspace {
         else {
             return None;
         };
-        // the file browser's tab comes back without a terminal; PR tabs are ephemeral
+        // the file browser's tab comes back without a terminal; PR, Settings and Config tabs are ephemeral
         if id == crate::ids::FILES_TAB {
             let files = SessionKey::files();
             return self.locate(&files).is_none().then_some(files);
         }
-        if id.starts_with(crate::ids::PR_TAB_PREFIX) {
+        if id.starts_with(crate::ids::PR_TAB_PREFIX)
+            || id == crate::ids::SETTINGS_TAB
+            || id.starts_with(crate::ids::CONFIG_TAB_PREFIX)
+        {
             return None;
         }
         let node = if node.is_empty() {

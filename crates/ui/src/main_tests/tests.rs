@@ -491,11 +491,13 @@ fn settings_is_a_screen_over_the_last_one() {
     let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(state("/p", vec![]), true)));
     let _ = app.update(Msg::Modal(ModalMsg::OpenSettings));
     let _ = app.update(Msg::Modal(ModalMsg::SettingsGo(SettingsPage::About)));
-    assert_eq!(app.screen, Screen::Settings(SettingsPage::About));
+    assert_eq!(app.screen, Screen::Terminal);
+    assert_eq!(app.ws.focused_key(), Some(&SessionKey::settings()));
+    assert_eq!(app.settings_page, SettingsPage::About);
     let _ = app.update(Msg::Modal(ModalMsg::SettingsGo(SettingsPage::Shortcuts)));
     // opening again keeps the section and the screen to return to
     let _ = app.update(Msg::Modal(ModalMsg::OpenSettings));
-    assert_eq!(app.screen, Screen::Settings(SettingsPage::Shortcuts));
+    assert_eq!(app.settings_page, SettingsPage::Shortcuts);
     assert_eq!(
         app.ui_state().screen,
         SavedScreen::Project { path: "/p".into() },
@@ -503,6 +505,31 @@ fn settings_is_a_screen_over_the_last_one() {
     );
     let _ = app.update(Msg::Modal(ModalMsg::CloseSettings));
     assert_eq!(app.screen, Screen::Project(ProjectKey::local("/p")));
+}
+
+#[test]
+fn inspector_hidden_for_settings_config_only() {
+    let mut app = App {
+        restore: None,
+        ..App::default()
+    };
+    app.layout.inspector_open = true;
+    let p = ProjectKey::local("/p");
+
+    // Sole :settings pane -> inspector hidden.
+    let _ = app.update(Msg::Modal(ModalMsg::OpenSettings));
+    assert!(!views::show_inspector(&app));
+
+    // Sole :config:<p> pane -> inspector hidden.
+    let _ = app.update(Msg::Modal(ModalMsg::CloseSettings));
+    let _ = app.handle_config(app::ConfigMsg::Open(p.clone()));
+    assert!(!views::show_inspector(&app));
+
+    // Split :config:<p> beside a session pane -> inspector stays visible.
+    let sess = p.session("s1");
+    let (pane, _) = app.ws.locate(&SessionKey::config(&p)).expect("config open");
+    app.ws.place(&p, &sess, pane, crate::workspace::Zone::Right);
+    assert!(views::show_inspector(&app));
 }
 
 #[test]
@@ -818,17 +845,42 @@ fn forget_removes_project_state_and_activity() {
     let mut app = App::default();
     let pk = ProjectKey::local("/forget-me");
     let sk = pk.session("a1");
+    let cfg_key = SessionKey::config(&pk);
     app.states
         .insert(pk.clone(), state("/forget-me", vec![adhoc("a1")]));
     app.states_lru.push_back(pk.clone());
+    app.config_of_mut(&pk).section = app::ConfigSection::Hooks;
+    app.ws.open(&pk, &cfg_key, None);
     app.activity.insert(sk.clone(), ActivityFeed::OldDaemon);
     app.activity_lru.push_back(sk.clone());
 
     let _ = app.handle_nav(NavMsg::Forget(pk.clone()));
     assert!(!app.states.contains_key(&pk));
     assert!(!app.states_lru.contains(&pk));
+    assert!(!app.configs.contains_key(&pk));
+    assert!(app.ws.locate(&cfg_key).is_none());
     assert!(!app.activity.contains_key(&sk));
     assert!(!app.activity_lru.contains(&sk));
+}
+
+#[test]
+fn config_tab_pins_project_state_against_lru_eviction() {
+    let mut app = App::default();
+    let p0 = ProjectKey::local("/pinned-config");
+    app.states
+        .insert(p0.clone(), state("/pinned-config", vec![]));
+    app.states_lru.push_back(p0.clone());
+    app.ws.open(&p0, &SessionKey::config(&p0), None);
+    app.screen = Screen::Home;
+
+    for i in 0..(app::STATES_MAX + 3) {
+        let path = format!("/other-{i}");
+        let _ = app.handle_nav(NavMsg::ProjectLoaded(state(&path, vec![]), false));
+    }
+    assert!(
+        app.states.contains_key(&p0),
+        "open :config: tab must pin its ProjectState against states_lru eviction"
+    );
 }
 
 #[test]
@@ -840,12 +892,19 @@ fn node_removal_cleans_activity_and_pr_viewer() {
         node: node.clone(),
         id: "s1".into(),
     };
+    let remote_proj = ProjectKey {
+        node: node.clone(),
+        path: "/remote/app".into(),
+    };
+    let remote_cfg = SessionKey::config(&remote_proj);
     let pr_key = crate::PrKey {
         node: node.clone(),
         owner: "o".into(),
         repo: "r".into(),
         number: 9,
     };
+    app.config_of_mut(&remote_proj).section = app::ConfigSection::Hooks;
+    app.ws.open(&remote_proj, &remote_cfg, None);
     app.activity.insert(sk.clone(), ActivityFeed::OldDaemon);
     app.activity_lru.push_back(sk.clone());
     app.pr_viewer.open.insert(
@@ -865,6 +924,8 @@ fn node_removal_cleans_activity_and_pr_viewer() {
     assert!(!app.activity.contains_key(&sk));
     assert!(app.activity_lru.is_empty());
     assert!(!app.pr_viewer.open.contains_key(&pr_key));
+    assert!(!app.configs.contains_key(&remote_proj));
+    assert!(app.ws.locate(&remote_cfg).is_none());
 }
 
 #[test]

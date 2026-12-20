@@ -276,8 +276,7 @@ fn files_open_skill_viewer() {
 
     let mut app = live(Screen::Home);
     let (proj_key, _) = busiest(&app);
-    app.screen = Screen::Project(proj_key);
-    app.project_tab = ProjectTab::Config;
+    let _ = app.handle(Msg::Config(ConfigMsg::Open(proj_key)));
     app.layout.inspector_open = false;
 
     let path = "/work/protoagent/.claude/skills/rust-engineer/SKILL.md".to_string();

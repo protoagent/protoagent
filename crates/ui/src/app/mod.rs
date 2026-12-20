@@ -54,6 +54,8 @@ pub(crate) use launch::LaunchUi;
 pub(crate) use layout::{Layout, LayoutMsg};
 pub(crate) use modal::ModalMsg;
 pub(crate) use nav::NavMsg;
+#[cfg(test)]
+pub(crate) use nav::STATES_MAX;
 pub(crate) use palette::PaletteMsg;
 pub(crate) use panes::PaneMsg;
 pub(crate) use panes::TabDrag;

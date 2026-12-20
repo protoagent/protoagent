@@ -47,7 +47,38 @@ pub(super) fn tab_count(p: &ProjectState) -> usize {
         + cfg.integrations.iter().filter(|i| i.configured).count()
 }
 
-pub(super) fn view<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
+/// Workspace panel wrapping project `Config` inside a `:config:<path>` tool tab.
+pub(in crate::views) fn panel<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
+    let key = p.key();
+    let general = (app.node(&key.node).home.cards.iter()).any(|c| c.general && c.key() == key);
+    let path_shown = if general {
+        "~".to_string()
+    } else {
+        tilde(&p.path)
+    };
+    let head = row![
+        semi(p.info.name.clone(), theme::T_PAGE, FG),
+        iced::widget::mouse_area(id(path_shown, FG_3))
+            .on_press(Msg::Window(WindowMsg::CopyText(
+                p.path.clone(),
+                "path copied"
+            )))
+            .interaction(iced::mouse::Interaction::Pointer),
+        space::horizontal(),
+    ]
+    .spacing(SP3)
+    .align_y(Alignment::Center);
+    components::scroll(
+        column![head, hline(), view(app, p)]
+            .spacing(SP4)
+            .padding(theme::SP5)
+            .width(Length::Fill),
+    )
+}
+
+fn view<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
+    let pk = p.key();
+    let ui = app.config_of(&pk);
     let cfg = &p.config;
     let n_instr = cfg
         .instructions
@@ -63,9 +94,10 @@ pub(super) fn view<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         .count();
     let n_integ = cfg.integrations.len();
 
-    let cur = app.config.section;
+    let cur = ui.section;
     let sidebar = column![
         nav_item(
+            &pk,
             components::ICON_BOOK,
             "Instructions",
             n_instr,
@@ -73,6 +105,7 @@ pub(super) fn view<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
             ConfigSection::Instructions,
         ),
         nav_item(
+            &pk,
             components::ICON_SPARK,
             "Skills & Commands",
             n_skills,
@@ -80,6 +113,7 @@ pub(super) fn view<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
             ConfigSection::Skills,
         ),
         nav_item(
+            &pk,
             components::ICON_HOOK,
             "Hooks",
             n_hooks,
@@ -87,6 +121,7 @@ pub(super) fn view<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
             ConfigSection::Hooks,
         ),
         nav_item(
+            &pk,
             components::ICON_SLIDERS,
             "Settings & MCP",
             n_client,
@@ -95,6 +130,7 @@ pub(super) fn view<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         ),
         container(hline()).padding([SP1, SP2]),
         nav_item(
+            &pk,
             components::ICON_PLUG,
             "Integrations",
             n_integ,
@@ -131,6 +167,7 @@ pub(super) fn view<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
 }
 
 fn nav_item<'a>(
+    project: &ProjectKey,
     svg_icon: &'static str,
     name: &'static str,
     count: usize,
@@ -162,7 +199,7 @@ fn nav_item<'a>(
         .padding([SP2, SP3])
         .width(Length::Fill),
         active,
-        Msg::Config(ConfigMsg::SelectSection(section)),
+        Msg::Config(ConfigMsg::SelectSection(project.clone(), section)),
     )
     .width(Length::Fill);
     iced::widget::stack![entry, bar].into()
@@ -231,10 +268,12 @@ fn new_template_card<'a>(
     p: &'a ProjectState,
     kinds: &[NewTemplateKind],
 ) -> Option<El<'a>> {
-    let form = app.config.new_form.as_ref()?;
-    if form.project != p.key() || !kinds.contains(&form.kind) {
+    let pk = p.key();
+    let form = app.config_of(&pk).new_form.as_ref()?;
+    if !kinds.contains(&form.kind) {
         return None;
     }
+    let pk_in = pk.clone();
     let ph = match form.kind {
         NewTemplateKind::Skill => "e.g. deploy-check",
         NewTemplateKind::Command => "e.g. release-notes",
@@ -244,8 +283,8 @@ fn new_template_card<'a>(
         semi(format!("New {}", form.kind.label()), T_BODY, FG),
         row![
             text_input(ph, &form.name)
-                .on_input(|s| Msg::Config(ConfigMsg::NewName(s)))
-                .on_submit(Msg::Config(ConfigMsg::SubmitNew))
+                .on_input(move |s| Msg::Config(ConfigMsg::NewName(pk_in.clone(), s)))
+                .on_submit(Msg::Config(ConfigMsg::SubmitNew(pk.clone())))
                 .size(T_BODY)
                 .font(theme::MONO)
                 .padding([SP1, SP3])
@@ -260,14 +299,14 @@ fn new_template_card<'a>(
                 Kind::Primary,
                 true,
                 None,
-                Msg::Config(ConfigMsg::SubmitNew),
+                Msg::Config(ConfigMsg::SubmitNew(pk.clone())),
             ),
             btn(
                 "Cancel",
                 Kind::Quiet,
                 true,
                 None,
-                Msg::Config(ConfigMsg::CancelNew)
+                Msg::Config(ConfigMsg::CancelNew(pk))
             ),
         ]
         .spacing(SP2)
@@ -372,15 +411,20 @@ fn skills_section<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
                         .find(|r| r.name == *owner)
                         .map(|r| r.id.clone())
                 });
+                let pk = p.key();
                 skill_bundle_row(
                     &p.node,
                     s,
-                    app.config.expanded_skills.contains(&s.entry_path),
+                    app.config_of(&pk).expanded_skills.contains(&s.entry_path),
                     SkillRowOpts {
                         show_client: true,
                         show_folder: true,
+                        toggle_msg: Msg::Config(ConfigMsg::ToggleSkillBundle(
+                            pk.clone(),
+                            s.entry_path.clone(),
+                        )),
                         run_msg: Some(Msg::Session(SessionMsg::RunEntity {
-                            project: p.key(),
+                            project: pk,
                             name: s.name.clone(),
                             token,
                             role_id: linked_role_id,
@@ -485,69 +529,70 @@ fn integrations_section<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     );
     let mut c = column![head].spacing(SP3);
 
-    if let Some(form) = &app.config.secret_form {
-        if form.project == p.key() {
-            let mut fc = column![semi(
-                if form.is_custom {
-                    "Set custom .env.proto key".into()
-                } else {
-                    format!("Set {} ({})", form.key, form.label)
-                },
-                T_BODY,
-                FG
-            )]
-            .spacing(SP2);
-            let mut inputs = row![].spacing(SP2).align_y(Alignment::Center);
+    let pk = p.key();
+    if let Some(form) = &app.config_of(&pk).secret_form {
+        let pk_k = pk.clone();
+        let pk_v = pk.clone();
+        let mut fc = column![semi(
             if form.is_custom {
-                inputs = inputs.push(
-                    text_input("KEY_NAME", &form.key)
-                        .on_input(|s| Msg::Config(ConfigMsg::SecretKeyInput(s)))
-                        .size(T_BODY)
-                        .font(theme::MONO)
-                        .padding([SP1, SP3])
-                        .width(200)
-                        .style(|_, s| components::input_style(s)),
-                );
-            }
-            inputs = inputs
-                .push(
-                    text_input("Paste secret value", &form.value)
-                        .on_input(|s| Msg::Config(ConfigMsg::SecretValueInput(s)))
-                        .on_submit(Msg::Config(ConfigMsg::SubmitSecret))
-                        .secure(true)
-                        .size(T_BODY)
-                        .font(theme::MONO)
-                        .padding([SP1, SP3])
-                        .width(Length::Fill)
-                        .style(|_, s| components::input_style(s)),
-                )
-                .push(btn(
-                    if form.saving { "Saving…" } else { "Save" },
-                    Kind::Primary,
-                    true,
-                    None,
-                    Msg::Config(ConfigMsg::SubmitSecret),
-                ))
-                .push(btn(
-                    "Cancel",
-                    Kind::Quiet,
-                    true,
-                    None,
-                    Msg::Config(ConfigMsg::CancelSecretForm),
-                ));
-            fc = fc.push(inputs);
-            if let Some(err) = &form.error {
-                fc = fc.push(components::broken_pill(
-                    Some(components::ICON_WARN),
-                    err.clone(),
-                ));
-            }
-            c = c.push(
-                boxed(fc, RAISED, LINE_2, R_L)
-                    .padding(SP3)
-                    .width(Length::Fill),
+                "Set custom .env.proto key".into()
+            } else {
+                format!("Set {} ({})", form.key, form.label)
+            },
+            T_BODY,
+            FG
+        )]
+        .spacing(SP2);
+        let mut inputs = row![].spacing(SP2).align_y(Alignment::Center);
+        if form.is_custom {
+            inputs = inputs.push(
+                text_input("KEY_NAME", &form.key)
+                    .on_input(move |s| Msg::Config(ConfigMsg::SecretKeyInput(pk_k.clone(), s)))
+                    .size(T_BODY)
+                    .font(theme::MONO)
+                    .padding([SP1, SP3])
+                    .width(200)
+                    .style(|_, s| components::input_style(s)),
             );
         }
+        inputs = inputs
+            .push(
+                text_input("Paste secret value", &form.value)
+                    .on_input(move |s| Msg::Config(ConfigMsg::SecretValueInput(pk_v.clone(), s)))
+                    .on_submit(Msg::Config(ConfigMsg::SubmitSecret(pk.clone())))
+                    .secure(true)
+                    .size(T_BODY)
+                    .font(theme::MONO)
+                    .padding([SP1, SP3])
+                    .width(Length::Fill)
+                    .style(|_, s| components::input_style(s)),
+            )
+            .push(btn(
+                if form.saving { "Saving…" } else { "Save" },
+                Kind::Primary,
+                true,
+                None,
+                Msg::Config(ConfigMsg::SubmitSecret(pk.clone())),
+            ))
+            .push(btn(
+                "Cancel",
+                Kind::Quiet,
+                true,
+                None,
+                Msg::Config(ConfigMsg::CancelSecretForm(pk)),
+            ));
+        fc = fc.push(inputs);
+        if let Some(err) = &form.error {
+            fc = fc.push(components::broken_pill(
+                Some(components::ICON_WARN),
+                err.clone(),
+            ));
+        }
+        c = c.push(
+            boxed(fc, RAISED, LINE_2, R_L)
+                .padding(SP3)
+                .width(Length::Fill),
+        );
     }
 
     if p.config.integrations.is_empty() {
@@ -591,7 +636,7 @@ fn integration_card<'a>(app: &'a App, p: &'a ProjectState, integ: &'a Integratio
         .width(Length::Fill),
     );
     for k in &integ.keys {
-        let busy = app.config.secret_busy.contains(&k.key);
+        let busy = app.config_of(&p.key()).secret_busy.contains(&k.key);
         let mut acts = row![].spacing(SP1).align_y(Alignment::Center);
         acts = acts.push(btn(
             if busy {
@@ -763,7 +808,7 @@ pub(crate) fn project_entities_card<'a>(p: &'a ProjectState) -> Option<El<'a>> {
             Kind::Quiet,
             true,
             None,
-            Msg::View(ViewMsg::ProjectTab(ProjectTab::Config)),
+            Msg::Config(ConfigMsg::Open(p.key())),
         ),
     ]
     .align_y(Alignment::Center);

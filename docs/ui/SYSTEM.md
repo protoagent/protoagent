@@ -144,7 +144,8 @@ Code: `model::needs_me` (`crates/ui/src/model.rs`), per-node aggregation — `vi
 | Inspector | artifacts of the selected session | — ; visible only on Sessions tab, in terminal via Ctrl I |
 | PR screen | working with the session's PRs | inspector |
 | Pipelines tab | project pipelines, launch, run list, entity cross-links | — |
-| Config tab | project/user agent instructions, skill bundles, hooks, settings/MCP/profiles, write-only `.env.proto` integrations | inspector |
+| Config tab (`:config:<path>`) | workspace tool tab (per-project state; opened from Project's `Config` tab): project-scoped agent instructions, skill bundles, hooks, settings/MCP/profiles, write-only `.env.proto` integrations, `Node config (~) →` link | inspector (hidden when main window shows only Settings/Config) |
+| Settings tab (`:settings`) | workspace tool tab (ephemeral, no rail pseudo-tab, closed via tab `×` or `Esc`): General, Appearance, Terminal & Feed, Editor, Keyboard shortcuts, About | inspector (hidden when main window shows only Settings/Config) |
 | Run screen | graph, current step and its actions, step history | inspector |
 | Node screen | machine: status, compact telemetry and facts, its projects (with active/history counts and disk usage), recent sessions | — |
 | Queue | attention | — |

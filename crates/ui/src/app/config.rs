@@ -38,7 +38,6 @@ impl NewTemplateKind {
 /// Write-only form for setting or rotating a secret key in `<project>/.env.proto`.
 #[derive(Debug, Clone)]
 pub struct SecretForm {
-    pub project: ProjectKey,
     pub key: String,
     pub label: String,
     pub value: String,
@@ -50,7 +49,6 @@ pub struct SecretForm {
 /// Inline form for creating a new skill, command, or hook from a starter template.
 #[derive(Debug, Clone)]
 pub struct NewTemplateForm {
-    pub project: ProjectKey,
     pub kind: NewTemplateKind,
     pub name: String,
     pub creating: bool,
@@ -72,14 +70,16 @@ pub struct ConfigUi {
 /// Messages routed to [`App::handle_config`].
 #[derive(Debug, Clone)]
 pub enum ConfigMsg {
-    SelectSection(ConfigSection),
-    ToggleSkillBundle(String),
+    /// Opens a project's `Config` tab (`:config:<path>`) in the workspace.
+    Open(ProjectKey),
+    SelectSection(ProjectKey, ConfigSection),
+    ToggleSkillBundle(ProjectKey, String),
     OpenFile(NodeId, String),
     OpenFolder(NodeId, String),
     OpenNew(ProjectKey, NewTemplateKind),
-    NewName(String),
-    CancelNew,
-    SubmitNew,
+    NewName(ProjectKey, String),
+    CancelNew(ProjectKey),
+    SubmitNew(ProjectKey),
     Created {
         project: ProjectKey,
         path: String,
@@ -91,10 +91,10 @@ pub enum ConfigMsg {
         label: String,
         is_custom: bool,
     },
-    SecretKeyInput(String),
-    SecretValueInput(String),
-    CancelSecretForm,
-    SubmitSecret,
+    SecretKeyInput(ProjectKey, String),
+    SecretValueInput(ProjectKey, String),
+    CancelSecretForm(ProjectKey),
+    SubmitSecret(ProjectKey),
     ClearSecret {
         project: ProjectKey,
         key: String,
@@ -148,13 +148,41 @@ fn template_target(
 impl App {
     pub(crate) fn handle_config(&mut self, msg: ConfigMsg) -> Task<Msg> {
         match msg {
-            ConfigMsg::SelectSection(section) => {
-                self.config.section = section;
+            ConfigMsg::Open(project) => {
+                let key = SessionKey::config(&project);
+                if let Some((at, idx)) = self.ws.locate(&key) {
+                    if matches!(at.win, crate::workspace::Win::Os(_)) {
+                        self.ws.activate(at, idx);
+                    } else {
+                        self.ws.open(&project, &key, None);
+                        self.screen = Screen::Terminal;
+                    }
+                } else {
+                    self.ws.open(&project, &key, None);
+                    self.screen = Screen::Terminal;
+                }
+                if self.states.contains_key(&project) {
+                    return Task::none();
+                }
+                let d = Daemon::for_node(&project.node);
+                let wd = project.path.clone();
+                let summarize = self.prefs.summaries;
+                perform(
+                    move || data::open_project(&d, &wd, summarize),
+                    |r| match r {
+                        Ok(s) => Msg::Nav(NavMsg::ProjectLoaded(s, false)),
+                        Err(e) => Msg::Done(Err(format!("{e:#}")), None),
+                    },
+                )
+            }
+            ConfigMsg::SelectSection(project, section) => {
+                self.config_of_mut(&project).section = section;
                 Task::none()
             }
-            ConfigMsg::ToggleSkillBundle(entry_path) => {
-                if !self.config.expanded_skills.remove(&entry_path) {
-                    self.config.expanded_skills.insert(entry_path);
+            ConfigMsg::ToggleSkillBundle(project, entry_path) => {
+                let ui = self.config_of_mut(&project);
+                if !ui.expanded_skills.remove(&entry_path) {
+                    ui.expanded_skills.insert(entry_path);
                 }
                 Task::none()
             }
@@ -168,8 +196,7 @@ impl App {
                 self.handle(Msg::Files(FilesMsg::OpenAt(node, path)))
             }
             ConfigMsg::OpenNew(project, kind) => {
-                self.config.new_form = Some(NewTemplateForm {
-                    project,
+                self.config_of_mut(&project).new_form = Some(NewTemplateForm {
                     kind,
                     name: String::new(),
                     creating: false,
@@ -177,19 +204,19 @@ impl App {
                 });
                 Task::none()
             }
-            ConfigMsg::NewName(name) => {
-                if let Some(form) = &mut self.config.new_form {
+            ConfigMsg::NewName(project, name) => {
+                if let Some(form) = &mut self.config_of_mut(&project).new_form {
                     form.name = name;
                     form.error = None;
                 }
                 Task::none()
             }
-            ConfigMsg::CancelNew => {
-                self.config.new_form = None;
+            ConfigMsg::CancelNew(project) => {
+                self.config_of_mut(&project).new_form = None;
                 Task::none()
             }
-            ConfigMsg::SubmitNew => {
-                let Some(form) = self.config.new_form.as_mut() else {
+            ConfigMsg::SubmitNew(project) => {
+                let Some(form) = self.config_of_mut(&project).new_form.as_mut() else {
                     return Task::none();
                 };
                 if form.creating {
@@ -202,7 +229,6 @@ impl App {
                 }
                 form.creating = true;
                 form.error = None;
-                let project = form.project.clone();
                 let (dir, file_path, content) = template_target(&project.path, form.kind, &slug);
                 let d = Daemon::for_node(&project.node);
                 let path_for_msg = file_path.clone();
@@ -226,7 +252,7 @@ impl App {
             }
             ConfigMsg::Created { project, path, res } => match res {
                 Ok(()) => {
-                    self.config.new_form = None;
+                    self.config_of_mut(&project).new_form = None;
                     let open = self.open_file_on(project.node.clone(), path, true);
                     let d = Daemon::for_node(&project.node);
                     let wd = project.path.clone();
@@ -241,7 +267,7 @@ impl App {
                     Task::batch([open, refresh])
                 }
                 Err(err) => {
-                    if let Some(form) = &mut self.config.new_form {
+                    if let Some(form) = &mut self.config_of_mut(&project).new_form {
                         form.creating = false;
                         form.error = Some(err);
                     }
@@ -254,8 +280,7 @@ impl App {
                 label,
                 is_custom,
             } => {
-                self.config.secret_form = Some(SecretForm {
-                    project,
+                self.config_of_mut(&project).secret_form = Some(SecretForm {
                     key,
                     label,
                     value: String::new(),
@@ -265,26 +290,27 @@ impl App {
                 });
                 Task::none()
             }
-            ConfigMsg::SecretKeyInput(key) => {
-                if let Some(form) = &mut self.config.secret_form {
+            ConfigMsg::SecretKeyInput(project, key) => {
+                if let Some(form) = &mut self.config_of_mut(&project).secret_form {
                     form.key = key.to_ascii_uppercase();
                     form.error = None;
                 }
                 Task::none()
             }
-            ConfigMsg::SecretValueInput(value) => {
-                if let Some(form) = &mut self.config.secret_form {
+            ConfigMsg::SecretValueInput(project, value) => {
+                if let Some(form) = &mut self.config_of_mut(&project).secret_form {
                     form.value = value;
                     form.error = None;
                 }
                 Task::none()
             }
-            ConfigMsg::CancelSecretForm => {
-                self.config.secret_form = None;
+            ConfigMsg::CancelSecretForm(project) => {
+                self.config_of_mut(&project).secret_form = None;
                 Task::none()
             }
-            ConfigMsg::SubmitSecret => {
-                let Some(form) = self.config.secret_form.as_mut() else {
+            ConfigMsg::SubmitSecret(project) => {
+                let ui = self.config_of_mut(&project);
+                let Some(form) = ui.secret_form.as_mut() else {
                     return Task::none();
                 };
                 if form.saving {
@@ -301,9 +327,8 @@ impl App {
                 }
                 form.saving = true;
                 form.error = None;
-                let project = form.project.clone();
                 let value = form.value.clone();
-                self.config.secret_busy.insert(key.clone());
+                ui.secret_busy.insert(key.clone());
                 let d = Daemon::for_node(&project.node);
                 let wd = project.path.clone();
                 let key_for_msg = key.clone();
@@ -329,7 +354,7 @@ impl App {
                 )
             }
             ConfigMsg::ClearSecret { project, key } => {
-                self.config.secret_busy.insert(key.clone());
+                self.config_of_mut(&project).secret_busy.insert(key.clone());
                 let d = Daemon::for_node(&project.node);
                 let wd = project.path.clone();
                 let key_for_msg = key.clone();
@@ -355,26 +380,20 @@ impl App {
                 cleared,
                 res,
             } => {
-                self.config.secret_busy.remove(&key);
+                let ui = self.config_of_mut(&project);
+                ui.secret_busy.remove(&key);
                 match res {
                     Ok(integrations) => {
+                        ui.secret_form = None;
                         if let Some(st) = self.states.get_mut(&project) {
                             st.config.integrations = integrations;
-                        }
-                        if self
-                            .config
-                            .secret_form
-                            .as_ref()
-                            .is_some_and(|f| f.project == project)
-                        {
-                            self.config.secret_form = None;
                         }
                         let verb = if cleared { "cleared" } else { "updated" };
                         self.push_event(&format!("{verb} {key}"), None);
                     }
                     Err(err) => {
-                        if let Some(form) = &mut self.config.secret_form {
-                            if form.project == project && form.key == key {
+                        if let Some(form) = &mut ui.secret_form {
+                            if form.key == key {
                                 form.saving = false;
                                 form.error = Some(err.clone());
                             }
@@ -413,20 +432,20 @@ mod tests {
             path: "/tmp/demo".into(),
         };
 
-        let _ = app.handle_config(ConfigMsg::SelectSection(ConfigSection::Hooks));
-        assert_eq!(app.config.section, ConfigSection::Hooks);
+        let _ = app.handle_config(ConfigMsg::SelectSection(p.clone(), ConfigSection::Hooks));
+        assert_eq!(app.config_of(&p).section, ConfigSection::Hooks);
 
         let ep = "/tmp/demo/.claude/skills/rust-engineer/SKILL.md".to_string();
-        let _ = app.handle_config(ConfigMsg::ToggleSkillBundle(ep.clone()));
-        assert!(app.config.expanded_skills.contains(&ep));
-        let _ = app.handle_config(ConfigMsg::ToggleSkillBundle(ep.clone()));
-        assert!(!app.config.expanded_skills.contains(&ep));
+        let _ = app.handle_config(ConfigMsg::ToggleSkillBundle(p.clone(), ep.clone()));
+        assert!(app.config_of(&p).expanded_skills.contains(&ep));
+        let _ = app.handle_config(ConfigMsg::ToggleSkillBundle(p.clone(), ep.clone()));
+        assert!(!app.config_of(&p).expanded_skills.contains(&ep));
 
         let _ = app.handle_config(ConfigMsg::OpenNew(p.clone(), NewTemplateKind::Skill));
-        let _ = app.handle_config(ConfigMsg::NewName("Bad Name!".into()));
-        let _ = app.handle_config(ConfigMsg::SubmitNew);
+        let _ = app.handle_config(ConfigMsg::NewName(p.clone(), "Bad Name!".into()));
+        let _ = app.handle_config(ConfigMsg::SubmitNew(p.clone()));
         assert!(
-            app.config
+            app.config_of(&p)
                 .new_form
                 .as_ref()
                 .and_then(|f| f.error.as_ref())
@@ -492,9 +511,12 @@ mod tests {
             label: "API key".into(),
             is_custom: false,
         });
-        let _ = app.handle_config(ConfigMsg::SecretValueInput("lin_secret_123".into()));
+        let _ = app.handle_config(ConfigMsg::SecretValueInput(
+            p.clone(),
+            "lin_secret_123".into(),
+        ));
         assert_eq!(
-            app.config.secret_form.as_ref().unwrap().value,
+            app.config_of(&p).secret_form.as_ref().unwrap().value,
             "lin_secret_123"
         );
 
@@ -518,10 +540,71 @@ mod tests {
             res: Ok(updated),
         });
         assert!(
-            app.config.secret_form.is_none(),
+            app.config_of(&p).secret_form.is_none(),
             "secret form is cleared after save so no value lingers in UI state"
         );
         assert!(app.states[&p].config.integrations[0].configured);
+    }
+
+    #[test]
+    fn config_tabs_isolate_projects_and_return() {
+        let mut app = App::default();
+        let a = ProjectKey::local("/proj-a");
+        let b = ProjectKey::local("/proj-b");
+        app.states.insert(
+            a.clone(),
+            ProjectState {
+                node: a.node.clone(),
+                path: a.path.clone(),
+                ..Default::default()
+            },
+        );
+        app.states.insert(
+            b.clone(),
+            ProjectState {
+                node: b.node.clone(),
+                path: b.path.clone(),
+                ..Default::default()
+            },
+        );
+
+        let _ = app.handle_config(ConfigMsg::Open(a.clone()));
+        let _ = app.handle_config(ConfigMsg::SelectSection(a.clone(), ConfigSection::Hooks));
+
+        let _ = app.handle_config(ConfigMsg::Open(b.clone()));
+        assert_eq!(app.config_of(&b).section, ConfigSection::default());
+        assert_eq!(app.config_of(&a).section, ConfigSection::Hooks);
+
+        // Open(a) while :config:a lives in Win::Os(_) leaves Win::Main's screen untouched.
+        let win_id = iced::window::Id::unique();
+        let _ = app.open_tab_window_for_test(win_id, SessionKey::config(&a));
+        app.screen = Screen::Home;
+        let _ = app.handle_config(ConfigMsg::Open(a.clone()));
+        assert_eq!(app.screen, Screen::Home);
+        app.ws.merge_into_main(workspace::Win::Os(win_id));
+
+        // Focus :config:/proj-a and open a skill: GoBack returns to :config:/proj-a.
+        let cfg_a = SessionKey::config(&a);
+        app.ws.open(&a, &cfg_a, None);
+        app.screen = Screen::Terminal;
+        let _ = app.handle_config(ConfigMsg::OpenFile(
+            a.node.clone(),
+            "/proj-a/.claude/skills/s/SKILL.md".into(),
+        ));
+        assert_eq!(app.ws.focused_key(), Some(&SessionKey::files()));
+        assert!(!app.files.editor.sidebar_open);
+        assert_eq!(
+            app.files
+                .editor
+                .return_to
+                .as_ref()
+                .map(|r| r.label.as_str()),
+            Some("Config")
+        );
+
+        let _ = app.handle_files(FilesMsg::Editor(app::EditorMsg::GoBack));
+        assert_eq!(app.screen, Screen::Terminal);
+        assert_eq!(app.ws.focused_key(), Some(&cfg_a));
     }
 
     #[test]

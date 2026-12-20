@@ -56,8 +56,6 @@ pub enum Screen {
     Terminal,
     /// pull requests of a session
     Prs(ProjectKey, SessionKey),
-    /// settings with its open section; `App::settings_back` is the screen under it
-    Settings(SettingsPage),
     /// a machine of the fleet: its gauges, facts and sessions
     Node(NodeId),
     /// a pipeline run of a project, by run id
@@ -100,7 +98,6 @@ pub enum ProjectTab {
     Sessions,
     Roles,
     Pipelines,
-    Config,
     History,
 }
 
@@ -273,8 +270,8 @@ pub struct App {
     pub fields: modal::Fields,
     /// Roles tab search, role editor prompt, roles being started
     pub roles: app::RolesUi,
-    /// Config tab section, scope toggle, expanded skill bundles, template & secret forms
-    pub config: app::ConfigUi,
+    /// Per-project Config tab state (section, scope toggle, expanded skills, forms)
+    pub configs: HashMap<ProjectKey, app::ConfigUi>,
     /// the run screen's picked step and tail, the Pipelines tab's pipeline and task
     pub runs: app::RunsUi,
     /// the agent and options the next session starts with
@@ -283,8 +280,10 @@ pub struct App {
     /// the header's halt popover is open
     pub halt_menu: bool,
     pub project_tab: ProjectTab,
-    /// the screen under Settings: closing returns to it, ui.json saves it
-    pub settings_back: Screen,
+    /// active section of the `:settings` workspace tab
+    pub settings_page: SettingsPage,
+    /// screen to return to when closing `:settings` (if opened from outside `Terminal`)
+    pub settings_return: Option<Screen>,
     /// the session in the inspector outside the terminal screen
     pub selected: Option<(ProjectKey, SessionKey)>,
     /// screen from ui.json, opened once the daemon is ready
@@ -329,13 +328,14 @@ impl Default for App {
             modal: None,
             fields: modal::Fields::default(),
             roles: app::RolesUi::default(),
-            config: app::ConfigUi::default(),
+            configs: HashMap::new(),
             runs: app::RunsUi::default(),
             launch: app::LaunchUi::default(),
             rail: app::RailUi::default(),
             halt_menu: false,
             project_tab: ProjectTab::default(),
-            settings_back: Screen::Home,
+            settings_page: SettingsPage::default(),
+            settings_return: None,
             selected: None,
             restore: None,
             saved: UiState::default(),
@@ -426,9 +426,36 @@ impl App {
     pub fn current_project(&self) -> Option<ProjectKey> {
         match &self.screen {
             Screen::Project(p) | Screen::Prs(p, _) | Screen::Run(p, _) => Some(p.clone()),
-            Screen::Terminal => self.ws.focused().map(|t| t.project.clone()),
-            Screen::Home | Screen::Settings(_) | Screen::Node(_) => None,
+            Screen::Terminal => self
+                .ws
+                .focused()
+                .map(|t| t.project.clone())
+                .or_else(|| self.ws.focused_key().and_then(SessionKey::config_project)),
+            Screen::Home | Screen::Node(_) => None,
         }
+    }
+
+    /// Read-only Config tab state for `project` (never allocates when untouched).
+    pub(crate) fn config_of(&self, project: &ProjectKey) -> &app::ConfigUi {
+        static DEFAULT: std::sync::OnceLock<app::ConfigUi> = std::sync::OnceLock::new();
+        self.configs
+            .get(project)
+            .unwrap_or_else(|| DEFAULT.get_or_init(app::ConfigUi::default))
+    }
+
+    /// Mutable Config tab state for `project`.
+    pub(crate) fn config_of_mut(&mut self, project: &ProjectKey) -> &mut app::ConfigUi {
+        self.configs.entry(project.clone()).or_default()
+    }
+
+    /// True when the `:settings` workspace tab is currently shown and focused.
+    pub(crate) fn settings_focused(&self) -> bool {
+        self.terminal_focused() && self.ws.focused_key().is_some_and(SessionKey::is_settings)
+    }
+
+    /// True when `:settings` is focused on the Keyboard shortcuts section.
+    pub(crate) fn settings_shortcuts_active(&self) -> bool {
+        self.settings_focused() && self.settings_page == SettingsPage::Shortcuts
     }
 
     /// Target for "New terminal": current project or General.
