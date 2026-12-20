@@ -243,17 +243,205 @@ Unix socket only. `Connection::connect_to(path)` opens any daemon socket: local
 (`~/.protoagent/nodes/<id>.sock`, `core::client::tunnel`). Wire is identical; each connection is its own
 SSH channel. Node version is checked before the tunnel: `protoagent node-info` prints `proto`.
 
-## Planned (M6), not in code
+## Protocol v3 Specification (Option 1 — Approved Design)
 
-```rust
-// target, not fact:
-enum Event { Stats{..}, Artifact{..}, TopicEvent{topic, payload} }
-Request::Subscribe{ topics }, Request::Ping, Cursor = (file_gen, byte_off)
-// error codes beyond not_found/untrusted: already_exists, not_running, budget_exceeded, daemon_busy
-// denied: constant ERR_DENIED exists, daemon does not send it yet
+Status: approved design (#774); implemented incrementally in Phases 1–4. Protocol v2 remains
+supported for backwards compatibility with older clients and remote daemons.
+
+### 1. Design Goals & Non-Goals
+
+- **Goals:**
+  - Single persistent multiplexed connection per node (1 SSH channel or 1 TCP+TLS connection
+    carrying concurrent RPCs, `WatchDelta`, and multiple `Attach` streams), retiring
+    `POOL_MAX_PER_NODE = 4` on v3 nodes and eliminating OpenSSH `MaxSessions = 10` exhaustion.
+  - Transparent `zstd` frame compression above a size threshold with a strict decompressed cap.
+  - Pluggable client `Transport` trait and daemon `mio` static-dispatch `PeerStream`, adding
+    TCP+TLS (`rustls` + SHA-256 cert fingerprint pinning / TOFU) for non-SSH nodes.
+  - Mandatory Bearer token authentication and centralized ACL enforcement (`ERR_DENIED`) on every
+    non-Unix transport.
+  - Typed response DTOs in `protoagent-protocol::types` with an optional `schema` feature
+    (`schemars`) for external SDKs.
+- **Architectural constraints:**
+  - Preserves the `std` + `mio` + `crossbeam-channel` stack; **no `tokio`** is added to
+    `protoagent-protocol` or `protoagent-daemon`.
+  - Preserves existing `snake_case` `Request` action names (zero dual-parser churn between v2 and
+    v3).
+- **Deferred (Phase 5):**
+  - WebSocket transport (`ws://127.0.0.1` / `wss://`, binary WS messages carrying v3 frames 1:1)
+    and Web UI clients are explicitly out of scope for #774 Phases 1–4 and deferred to a follow-up.
+
+### 2. Handshake & Zero-Reconnect v2 ↔ v3 Negotiation
+
+The **first frame on every connection is always a v2 5-byte framed `Hello` JSON message**
+(`[u32 LE len][u8 flags=0][JSON]`), so older daemons never see an unknown header layout:
+
+- **v3 client → daemon:** sends
+  ```json
+  {
+    "proto": 2,
+    "max_proto": 3,
+    "client": "ui",
+    "auth": "<optional on unix, required on non-unix>",
+    "compress": ["zstd"],
+    "initial_window": 524288
+  }
+  ```
+  *(External v3-only SDKs may send `"proto": 3` directly; v3 daemons accept both.)*
+- **v3 client → v3 daemon:** daemon sees `max_proto >= 3` (or `proto == 3`), validates auth (on
+  non-Unix transports), and replies with a v2-framed `HelloAck`:
+  ```json
+  {
+    "proto": 3,
+    "server": "protoagentd/0.8.20",
+    "caps": ["..."],
+    "compress": "zstd",
+    "max_frame": 4194304,
+    "max_uncompressed_frame": 16777216,
+    "initial_window": 524288,
+    "max_streams": 128
+  }
+  ```
+  **Both peers switch immediately to v3 9-byte framing on the next frame.**
+- **v3 client → v2 daemon:** the older daemon ignores unknown fields (`max_proto`, `compress`,
+  `initial_window`), sees `proto == 2`, and replies with `HelloAck { proto: 2, ... }`. The client
+  stays in v2 mode on the same open socket — zero reconnects, zero errors in old daemon logs.
+- **v2 client → v3 daemon:** daemon sees `proto == 2` without `max_proto`, replies with
+  `HelloAck { proto: 2, ... }`, and serves the connection with the existing v2 state machine.
+
+### 3. Wire Framing v3 (9-byte Header)
+
+```text
+ 0               3   4   5               8
++-----------------+---+-----------------+------------------+
+|   len (u32 LE)  |flg| stream_id(u32LE)| payload[len]     |
++-----------------+---+-----------------+------------------+
 ```
 
-- flags bit1: zstd payload compression; batching ≤16KB/≤30ms; heartbeat on attach.
+- **`len` (`u32 LE`):** byte length of `payload` on the wire (after compression). Hard limit
+  `<= MAX_FRAME` (4 MiB).
+- **`flags` (`u8`):**
+  - `bit 0` (`0x01`) — `FLAG_BINARY`: raw bytes payload (PTY I/O, binary chunks); otherwise UTF-8
+    JSON.
+  - `bit 1` (`0x02`) — `FLAG_COMPRESSED`: payload is compressed with `zstd`. Applied only when the
+    uncompressed payload is `>= 4 KiB` (`COMPRESS_THRESHOLD`) **and** the compressed output is
+    strictly smaller than the input. Receivers MUST enforce a streaming decompression cap of
+    `MAX_UNCOMPRESSED_FRAME = 16 MiB` to prevent decompression-bomb DoS.
+  - `bit 2` (`0x04`) — `FLAG_FIN`: half-closes / closes `stream_id` cleanly without closing the
+    underlying connection.
+  - `bit 3` (`0x08`) — `FLAG_CONTROL`: connection-level control frame. MUST use `stream_id == 0`
+    and MUST NOT set `FLAG_BINARY`.
+  - `bits 4..7`: reserved, MUST be `0`. Any non-zero reserved bit is a protocol error.
+- **`stream_id` (`u32 LE`):**
+  - `0`: connection-level control channel.
+  - Odd (`1, 3, 5, ...`): client-initiated streams (monotonic `u32`; daemon emits `go_away` with
+    `code: "stream_exhausted"` before `u32::MAX` wraps).
+  - Even (`2, 4, 6, ...`): reserved for future server-initiated streams.
+
+### 4. Connection Control Frames (`stream_id == 0`, `FLAG_CONTROL`, JSON)
+
+- `{"type":"ping","seq":N}` / `{"type":"pong","seq":N}` — connection-level keepalive and liveness
+  (replaces per-`WatchDelta` heartbeat timers on v3 connections).
+- `{"type":"window_update","stream_id":S,"increment":N}` — replenishes per-stream flow-control
+  send credit for stream `S`.
+- `{"type":"rst_stream","stream_id":S,"code":"cancelled"|"slow_consumer"|"protocol_error"|"denied","message"?: "..."}`
+  — cancels or aborts a single stream without affecting sibling streams or the connection.
+- `{"type":"go_away","last_stream_id":S,"code":"shutdown"|"protocol_error"|"stream_exhausted","message"?: "..."}`
+  — graceful connection drain; client stops opening new streams `> S` and reconnects.
+
+### 5. Stream Lifecycles & Anti-HoL Scheduling (Daemon `mio` Event Loop)
+
+In `crates/daemon/src/server/event_loop.rs`, v3 connections use `ConnState::MuxV3` with a table of
+`stream_id -> MuxStream`:
+
+- **Unary RPC (`stream_id = S`):**
+  - Client sends a `Request` JSON frame with `FLAG_FIN` on odd `S` (the JSON `id` field is optional
+    on v3 since `stream_id` correlates requests and responses).
+  - Daemon replies with `Response` JSON + `FLAG_FIN` on `S`.
+  - If the client cancels (timeout, UI tab switch), it sends `rst_stream(S, "cancelled")`, and the
+    daemon flips the corresponding `WorkerPool` job's `cancel: Arc<AtomicBool>`.
+- **`WatchDelta` (`stream_id = S`):**
+  - Client sends `Request::WatchDelta` with `FLAG_FIN`.
+  - Daemon replies with `Response { ok: true }` on `S`, then streams `WatchDeltaFrame` updates on
+    `S` until `rst_stream(S)` or disconnect.
+- **`Attach` (`stream_id = S`, full-duplex):**
+  - Client sends `Request::Attach { name, after_off, feed, mode }` without `FLAG_FIN`.
+  - Daemon replies with `Response { ok: true }`, optional `Gap`, tail binary frames, optional
+    `Size`, `TailEnd`, then live binary / `Size` / `Status` (carrying `FLAG_FIN` when the session
+    exits).
+  - Client sends binary PTY input and JSON `{"type":"resize","cols","rows"}` on `S`.
+  - Clean detach uses `FLAG_FIN` or `rst_stream(S)` while the connection and all other streams
+    continue uninterrupted.
+
+To prevent head-of-line (HoL) blocking when a noisy PTY floods output:
+
+1. **2-lane outbound scheduler on `ConnState::MuxV3`:**
+   - **High-priority lane:** `stream_id == 0` control frames, RPC `Response` frames, `WatchDelta`
+     frames, and `Attach` JSON control events (`Gap`, `Size`, `TailEnd`, `Status`).
+   - **Normal-priority lane (round-robin across active `Attach` streams):** binary PTY data frames
+     sliced to at most `32 KiB` per scheduling turn.
+2. **Per-stream flow control & isolated lag drop:**
+   - Each `Attach` stream starts with `initial_window` (`512 KiB`) send credit.
+   - The client emits `window_update` whenever it consumes `>= 50%` (`256 KiB`) of the window.
+   - If stream `S`'s credit hits `0` and its `HubRx` overflows, the daemon **never closes the
+     socket** — it sends `rst_stream(S, "slow_consumer")` only for stream `S`. The client re-attaches
+     on a new `stream_id` with its cursor (`Gap` + snapshot) while RPCs and sibling terminals are
+     unaffected.
+3. **Per-connection bounds:**
+   - `MAX_CONCURRENT_STREAMS = 128` active streams per connection.
+   - `MAX_IN_FLIGHT_RPCS = 32` concurrent `WorkerPool` RPCs per connection.
+
+### 6. `MuxClient` & Single-Connection-Per-Node UI
+
+- New cloneable `MuxClient` (`crates/protocol/src/mux.rs`) backed by 1 reader thread and 1 writer
+  thread connected via `crossbeam-channel` (no `tokio`).
+- Multiplexes concurrent `call()`, `watch_delta()`, and any number of `attach()` handles over a
+  single socket / single SSH channel per node.
+- Transparently falls back to legacy v2 mode when `HelloAck.proto == 2`.
+- Retires `POOL_MAX_PER_NODE = 4` in `crates/ui/src/daemon.rs` for v3 nodes.
+
+### 7. `Transport` Abstraction, TCP+TLS (`rustls`), and Auth/ACL (`ERR_DENIED`)
+
+- **Client (`crates/protocol`):** `Transport` trait abstracting byte-stream I/O, reader/writer
+  splitting, timeouts, and `is_local_unix() -> bool`:
+  - `UnixTransport(UnixStream)` (default, zero extra deps).
+  - `TcpTlsTransport` using `rustls` with SHA-256 certificate fingerprint pinning / TOFU (no
+    system CA requirement for self-signed fleet nodes).
+  - Loopback / in-memory test transport for unit/integration tests without SSH or socket files.
+- **Daemon (`mio`):** static-dispatch `ListenerKind` / `PeerStream` enum (`Unix`, `TcpTls`) to keep
+  zero-overhead `mio::event::Source` registration, plus optional `--listen-tls <addr>` with cert and
+  fingerprint reported by `protoagent node-info`.
+- **Security invariants:**
+  - **Unix socket (`0700` dir / `0600` sock):** local OS UID trust, `Hello.auth` optional.
+  - **Non-Unix transports:** TLS is **mandatory** off-loopback (plaintext TCP is allowed only on
+    `127.0.0.1` / `::1`, e.g. for local testing). `Hello.auth` Bearer token is **mandatory** and
+    compared in constant time (`subtle`) against `~/.protoagent/auth.token` (mode `0600`, never
+    logged). Missing or invalid auth returns `ERR_DENIED` (`"denied"`) and closes the connection.
+  - **Centralized ACL / token scopes (`full`, `read_only`, `project:<path>`):** enforced in
+    `crates/daemon/src/server/dispatch.rs` before mutating requests (`write_file`, `delete_path`,
+    `create_dir`, `rename_path`, `replace_in_files`, `git_revert_file`, `create`, `ensure`,
+    `stop`, `delete`, `halt`, `restart`, `signal`, `input`, `github_merge`, `github_pr_action`,
+    `run_start`, `run_action`, `run_delete`, etc.). Denied requests return
+    `Response { ok: false, code: Some(ERR_DENIED), error: ... }` without dropping the connection.
+
+### 8. Typed Response DTOs & Optional JSON Schema Export
+
+- Move remaining wire response types (`ProjectSummary`, `ProjectSnapshot`, `Assignment`,
+  `github::View`, `PrDetail`, `CiLog`, `pipeline::Run`, `activity::Turn`, `MovePlan`,
+  `MovePackage`) into `protoagent-protocol::types` without adding any dependency from
+  `protoagent-protocol` to `protoagent-core`.
+- Add optional Cargo feature `schema` (`schemars`) on `protoagent-protocol` so external clients and
+  SDK generators can emit JSON Schema for `Request`, `Response`, `WatchDeltaFrame`, `AttachEvent`,
+  and response DTOs.
+
+### 9. Phased Implementation Roadmap
+
+| Phase | Scope | Primary Crates |
+|---|---|---|
+| **1** | v3 9-byte codec, `zstd` + decompression cap, control frames, `Hello`/`HelloAck` negotiation, `Transport` trait + `UnixTransport` | `crates/protocol` |
+| **2** | `ConnState::MuxV3` in `mio` event loop, 2-lane priority scheduler, per-stream flow control & `slow_consumer`, `RstStream` RPC cancellation, v2↔v3 compat tests | `crates/daemon` |
+| **3** | `MuxClient` (1 reader + 1 writer thread, v2 fallback) and UI fleet migration to 1 multiplexed connection per node | `crates/protocol`, `crates/ui` |
+| **4** | `TcpTlsTransport` (`rustls` + cert pinning), `--listen-tls`, Auth/ACL (`ERR_DENIED`, `subtle`), typed Response DTOs + optional `schema` feature | `crates/protocol`, `crates/daemon`, `crates/core` |
+| **5** *(deferred)* | WebSocket transport (`ws://127.0.0.1` / `wss://`, binary WS frames carrying v3 frames 1:1) for Web UI / IDE extensions | future follow-up |
 
 ## Framing v2
 
