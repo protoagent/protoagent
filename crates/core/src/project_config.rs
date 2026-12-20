@@ -1945,8 +1945,8 @@ mod tests {
 
         // Command & Agent & user skill
         write_file(
-            &proj.join(".claude/commands/design-review.md"),
-            "---\ndescription: UI review\n---\nReview.\n",
+            &proj.join(".claude/commands/review.md"),
+            "---\ndescription: Code review\n---\nReview.\n",
         );
         write_file(
             &proj.join(".claude/agents/reviewer.md"),

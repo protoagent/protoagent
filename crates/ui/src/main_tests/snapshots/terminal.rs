@@ -17,7 +17,7 @@ fn pane_head() {
 
 fn rich_feed_screen() -> workspace::TermScreen {
     let mut t = workspace::TermScreen::new(ProjectKey::local("/p"), SessionKey::local("s1"));
-    let edit = r###"{"type":"system","subtype":"init","model":"claude-sonnet-5-5","permissionMode":"default","slash_commands":["compact","clear","review","plan","cost","help"],"skills":["ui-design","rust-engineer"]}
+    let edit = r###"{"type":"system","subtype":"init","model":"claude-sonnet-5-5","permissionMode":"default","slash_commands":["compact","clear","review","plan","cost","help"],"skills":["design","rust-engineer"]}
 {"type":"user","uuid":"u1","message":{"role":"user","content":"/review @crates/ui/src/views/feed.rs — show the last commit and check the diff"}}
 {"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Inspecting Cargo.toml diff and checking the Rust render path in crates/ui/src/views/feed.rs."}]}}
 {"type":"assistant","message":{"content":[{"type":"tool_use","id":"t8","name":"Bash","input":{"command":"git show --stat HEAD | head -n 20"}}]}}
