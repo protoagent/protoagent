@@ -579,16 +579,7 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool)
             Kind::Quiet,
             Msg::View(ViewMsg::RowMenu(if menu_open { None } else { at })),
         ),
-        menu_open.then(|| {
-            row_menu(
-                p,
-                a,
-                &a.effective_status(&p.daemon_status),
-                app.tab_color(&session),
-                true,
-                app.node_ids().len() > 1,
-            )
-        }),
+        menu_open.then(|| row_menu(app, p, a, &a.effective_status(&p.daemon_status), true)),
         Msg::View(ViewMsg::RowMenu(None)),
     );
     let line = row![container(row_el).width(Length::Fill), more].align_y(Alignment::Center);
@@ -609,16 +600,17 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool)
 
 /// The `⋯` popover: lifecycle, pin, limits, delete.
 pub(super) fn row_menu<'a>(
+    app: &App,
     p: &ProjectState,
     a: &Assignment,
     status: &str,
-    color: Option<u8>,
     // false on the pane header: Close and Delete are its own buttons there
     full: bool,
-    // another node is known: Move to… has somewhere to go
-    has_other_node: bool,
 ) -> El<'a> {
     let (project, session) = (p.key(), p.key().session(&a.id));
+    let color = app.tab_color(&session);
+    // another node is known: Move to… has somewhere to go
+    let has_other_node = !app.fl.fleet.nodes.is_empty();
     let item = |l: &str, ic: Option<&'static str>, danger: bool, m: Msg| -> El<'a> {
         let tc = if danger { theme::ERR_T } else { FG };
         let ic_el: El<'a> = match ic {
@@ -737,7 +729,11 @@ pub(super) fn row_menu<'a>(
         c = c
             .push(container(components::hline()).padding([SP1, 0.0]))
             .push(item(
-                "Delete…",
+                if app.prefs.confirm_delete {
+                    "Delete…"
+                } else {
+                    "Delete"
+                },
                 Some(components::ICON_TRASH),
                 true,
                 Msg::Modal(ModalMsg::Delete {

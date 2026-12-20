@@ -253,14 +253,16 @@ impl App {
                         }
                         Task::none()
                     }
-                    Ok("delete") => match self.inspected() {
-                        Some((p, a)) => Task::done(Msg::Modal(ModalMsg::Delete {
-                            project: p.key(),
-                            session: p.key().session(&a.id),
-                            name: a.name.clone(),
-                        })),
-                        None => Task::none(),
-                    },
+                    Ok("delete") => {
+                        if let Some((p, a)) = self.inspected() {
+                            self.modal = Some(modal::Kind::Delete {
+                                project: p.key(),
+                                session: p.key().session(&a.id),
+                                name: a.name.clone(),
+                            });
+                        }
+                        Task::none()
+                    }
                     // `term:<path>#<id>[,<id>…]`: open those sessions' terminals, one tab each
                     Ok(d) if d.starts_with("term:") => {
                         let (path, ids) = d["term:".len()..].split_once('#').unwrap_or(("", ""));

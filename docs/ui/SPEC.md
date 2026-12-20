@@ -252,7 +252,7 @@ launch options, session move.
   After Move, the dialog shows steps Stop and pack → Copy (MB) → Start here; Hide closes it,
   the move continues in the background. Done — new session opens here, original moves to History;
   error — inline line in dialog (if closed — in event log). Settings (`⚙`, `Ctrl+,`) — General pages (UI scale, terminal
-  font, density, desktop notifications, session summaries, headless pipeline steps
+  font, density, confirm before deleting a session, desktop notifications, session summaries, headless pipeline steps
   (experimental, off by default, `components/pipeline.md` §3.5), etc.) and Keyboard shortcuts.
 
 ### 4.11 Keys

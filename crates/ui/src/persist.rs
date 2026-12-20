@@ -174,6 +174,9 @@ pub struct Prefs {
         skip_serializing_if = "is_default_pr_viewer_mod"
     )]
     pub pr_viewer_mod: String,
+    /// ask for confirmation before deleting a session
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub confirm_delete: bool,
     /// the rail leaves out projects without sessions (the open and pinned ones stay)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hide_empty: bool,
@@ -324,6 +327,7 @@ impl Default for Prefs {
             notify: false,
             option_as_meta: true,
             pr_viewer_mod: default_pr_viewer_mod(),
+            confirm_delete: true,
             hide_empty: false,
             summaries: true,
             headless_steps: true,
@@ -390,6 +394,7 @@ impl Prefs {
                     "alt".to_string()
                 };
             }
+            PrefMsg::ToggleConfirmDelete => self.confirm_delete = !self.confirm_delete,
             PrefMsg::ToggleHideEmpty => self.hide_empty = !self.hide_empty,
             PrefMsg::ToggleSummaries => self.summaries = !self.summaries,
             PrefMsg::ToggleHeadlessSteps => self.headless_steps = !self.headless_steps,
@@ -435,6 +440,7 @@ pub enum PrefMsg {
     ToggleNotify,
     ToggleOptionMeta,
     SetPrViewerMod(String),
+    ToggleConfirmDelete,
     ToggleHideEmpty,
     ToggleSummaries,
     ToggleHeadlessSteps,

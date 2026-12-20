@@ -9,6 +9,7 @@ pub enum ModalMsg {
         project: ProjectKey,
         session: SessionKey,
     },
+    /// Delete… on a session; deletes directly without a modal when `prefs.confirm_delete` is off
     Delete {
         project: ProjectKey,
         session: SessionKey,
@@ -198,6 +199,10 @@ impl App {
                 session,
                 name,
             } => {
+                self.rail.row_menu = None;
+                if !self.prefs.confirm_delete {
+                    return self.handle_sessions(SessionMsg::Delete { project, session });
+                }
                 self.modal = Some(modal::Kind::Delete {
                     project,
                     session,

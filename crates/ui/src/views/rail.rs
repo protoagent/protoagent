@@ -453,14 +453,7 @@ fn rail_row<'a>(
         .then(|| app.find(&session))
         .flatten()
         .map(|(p, a)| {
-            super::project::row_menu(
-                p,
-                a,
-                &a.effective_status(&p.daemon_status),
-                app.tab_color(&session),
-                true,
-                app.node_ids().len() > 1,
-            )
+            super::project::row_menu(app, p, a, &a.effective_status(&p.daemon_status), true)
         });
     // a colour tag keeps its tint when selected; the selection is a frame around the row
     let tint = app.tab_color(&session).and_then(theme::tag_tint);
