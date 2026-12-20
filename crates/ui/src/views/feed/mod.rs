@@ -27,8 +27,8 @@ mod markdown;
 use super::*;
 use crate::data::SessionState;
 use components::{
-    btn, chevron, icon, icon_btn_s, semi, state_mark, state_word_at, surface, t, wait_ring, Kind,
-    ICON_COPY, ICON_EXTERNAL, ICON_SPARK, ICON_STOP, ICON_TERM,
+    btn, chevron, edge, icon, icon_btn_s, semi, state_mark, state_word_at, surface, t, wait_ring,
+    Kind, ICON_COPY, ICON_EXTERNAL, ICON_FILE, ICON_IMAGE, ICON_SPARK, ICON_STOP, ICON_TERM,
 };
 pub(crate) use diff::tool_diff_copy_text;
 use diff::{
@@ -614,8 +614,14 @@ fn assistant_text<'a>(pane: &'a TermScreen, _idx: usize, cached: &CachedMd, raw:
 
 /// Whether the agent took a message sent when the feed had `at` items: its echo came since.
 pub(crate) fn echoed(items: &[Item], text: &str, at: usize) -> bool {
-    (items.get(at..).into_iter().flatten())
-        .any(|i| matches!(i, Item::User { text: t, .. } if t == text))
+    (items.get(at..).into_iter().flatten()).any(|i| match i {
+        Item::User {
+            text: t,
+            attachments,
+            ..
+        } => t == text || (t.is_empty() && !attachments.is_empty() && text.starts_with('[')),
+        _ => false,
+    })
 }
 
 /// A token count as people say it: 950, 17.8k, 1M.
@@ -663,6 +669,7 @@ mod tests {
         let user = |s: &str| Item::User {
             text: s.into(),
             uuid: String::new(),
+            attachments: Vec::new(),
         };
         let items = [user("hi"), user("go")];
         assert!(echoed(&items, "go", 1));
