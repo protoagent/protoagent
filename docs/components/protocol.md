@@ -25,7 +25,7 @@ replies `HelloAck{proto, server}`. `proto != PROTO_VERSION` (2) → ack with
 
 `HelloAck.caps` (optional, since #614): which of the requests named in
 `protoagent_protocol::cap` this daemon knows — including `assignments`, `linear`, `hook`,
-`read_file`, `write_file`, `move_read_packed`, `watch_delta`, etc. (see `cap::ALL`). Absent (an older daemon) means "unknown": the client sends the request and falls
+`read_file`, `write_file`, `move_read_packed`, `watch_delta`, `project_secrets`, etc. (see `cap::ALL`). Absent (an older daemon) means "unknown": the client sends the request and falls
 back on `is_unknown_request`. Present, a missing `cap` name means the daemon lacks that request:
 `Connection::lacks(cap)` lets the client take its fallback without sending it. The list covers
 only names defined in `cap`; it says nothing about other requests. Other `is_unknown_request`
@@ -66,7 +66,8 @@ assignment_order  {workdir, ids}    // manual session order (`assignments/.order
 projects                             // General + recent projects with assignments
 project_forget {workdir}             // remove project from recents; folder and data stay
 assignments {workdir}                // assignments of a single project as stored (what CLI needs)
-project {workdir, open?, summarize?} // project: assignments, artifacts, stats, profiles, roles, session branches, summaries; open → into recents; summarize → node summarizes quiet sessions
+project {workdir, open?, summarize?} // project: assignments, artifacts, stats, profiles, roles, session branches, summaries, config (`core::project_config::ProjectConfig`); open → into recents; summarize → node summarizes quiet sessions
+set_project_secret {workdir, key, value?} // cap `project_secrets`: write-only atomic `0600` update or clear (`value: null`) in `<workdir>/.env.proto`; returns `Vec<IntegrationStatus>` without secret values
 github {urls?, heads?: [{cwd, branch}], focused?}  // PR/issue status, computed by node with its token
 github_pr {url}                      // mergeability, method, failed Actions job — fresh
 github_merge {url, head_oid}         // merge with node token, only at this head (irreversible)

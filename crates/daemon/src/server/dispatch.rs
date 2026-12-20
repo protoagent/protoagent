@@ -357,6 +357,26 @@ fn projects(
             })();
             wrap_ok(r)
         }
+        Request::SetProjectSecret {
+            workdir,
+            key,
+            value,
+        } => {
+            // Never log `value`: secret updates are strictly write-only.
+            let r =
+                (|| -> anyhow::Result<Vec<protoagent_core::project_config::IntegrationStatus>> {
+                    let wd = protoagent_core::store::Store::open_in(&manager.reg.home, &workdir)?
+                        .workdir;
+                    let status = protoagent_core::project_config::set_project_secret(
+                        &wd,
+                        &key,
+                        value.as_deref(),
+                    )?;
+                    manager.reg.projects_changed();
+                    Ok(status)
+                })();
+            answer(r)
+        }
         Request::AgentCatalog { workdir, refresh } => {
             json_ok(manager.agent_catalog(workdir.as_deref(), refresh))
         }

@@ -103,7 +103,7 @@ Replaced Launchpad (`docs/ui/REDESIGN.md`, decision 3), `views/home.rs`.
 - Empty states: "No sessions yet" / "All clear".
 
 ### 4.2 Project
-Header: breadcrumb, name, path. Tabs (`ProjectTab`): **Sessions · Roles · Pipelines · History**.
+Header: breadcrumb, name, path. Tabs (`ProjectTab`): **Sessions · Roles · Pipelines · Config · History**.
 - **Sessions**: launch bar (agent + launch options: model, effort, claude permissions,
   per-session git worktree, RAM limit, extra args — `LaunchOpts`, `persist.rs`) → `Start` →
   session created and opened, prompt typed in TUI. Table is SessionRow standard
@@ -111,9 +111,20 @@ Header: breadcrumb, name, path. Tabs (`ProjectTab`): **Sessions · Roles · Pipe
   Restart, delete with confirmation). A pipeline run is a run row with the current step's session
   indented below it. Below the table — Recent (agent conversations without an assignment →
   `Open` / `Fork`), `All history` goes to the History tab.
-- **Roles**: project roles, `+ New role`, role editor (launch options).
-- **Pipelines** (`views/run.rs`): project pipelines (`Edit TOML`), task input and `Run`,
-  steps, list of runs. Empty — "No pipelines yet".
+- **Roles**: project roles, `+ New role`, role editor (launch options, skill/command/agent token
+  pills, and project hook `--settings` toggles). Role rows display clickable R2 category-tinted
+  entity pills (skills, hooks, model, effort, worktree) and red missing-reference diagnostics.
+- **Pipelines** (`views/run.rs`): project pipelines (`Edit TOML`), clickable entity cross-links
+  for resolved roles/skills/hooks, task input and `Run`, steps, list of runs, and a `Project entities`
+  card linking to `Config` and individual files. Empty — "No pipelines yet".
+- **Config** (`views/project/config.rs`, `app/config.rs`): 2-column layout with a `204px` category
+  sidebar (`Instructions`, `Skills & Commands`, `Hooks`, `Settings & MCP`, `Integrations`) and
+  `Show user (~)` toggle. Skills expand inline as multi-file bundles (`SKILL.md`, `scripts/*`,
+  `references/*`, assets) with per-file `Open` (`EditorMsg::OpenOn`), `Open folder`
+  (`FilesMsg::OpenAt`), template creation (`Request::WriteFile`), and a `Run` button launching a
+  session on the default agent in the current project with the linked role/skill attached.
+  `Integrations` lists Linear, Jira slot, and custom `.env.proto` keys with write-only masked
+  `Set` / `Rotate` / `Clear` via `Request::SetProjectSecret`.
 - **History**: closed sessions and agent conversations in the folder → `Open` (resume) / `Fork`; trash icon (`ICON_TRASH`) with confirmation (for a closed session — same as Delete session; for a conversation — deletes it from agent storage: Claude transcript, opencode archive; live conversations have no button).
 - Live: statuses pushed by daemon; files (assignments, artifacts) — polled.
 - Budget: `Set limits` → inspector Resources → proposal modal → project profile
@@ -146,14 +157,21 @@ Mockup `docs/ui/mockup/pipeline.html`, code `views/run.rs`, `components/pipeline
   row menu → Open). Right-click on tab: Keep open, Close others, Close all, and colour tag picker
   for session tabs.
 - An open session is marked in the rail with its group number (ordered left-to-right, top-to-bottom);
-  the number is bright while its tab is visible on screen.
-- A tab can be dragged onto another tab (inserts before it, left bar shows target slot) or onto the
-  empty end of a strip (appends last), in its own group or another; rail rows work the same way.
+  currently shown sessions are highlighted regardless of colour tag (focused pane with a `--fg` left pill,
+  `--fg-3` border, semibold title, and filled group number; other shown panes with a `--fg-3` left pill,
+  `--decor` border, and lifted group number; hidden background tabs with a muted outlined group number).
+- Dragging a tab inside its strip reorders tabs in real time as the cursor crosses neighbor
+  midpoints (variable-width hysteresis prevents oscillation; the dragged tab lifts visually).
+  Dragging a tab over another group's strip (or dragging a rail row onto a strip) splices a live
+  preview tab so neighbors shift aside before drop, without prematurely closing a single-tab source
+  group. Dragging near the edges of an overflowing strip auto-scrolls it smoothly. Pressing `Escape`
+  cancels a tab drag and restores its original position and preview state.
 - Groups have square corners, tab strip starts at the group edge. Tab names shrink so the strip
   fits; when even narrow tabs don't fit, the strip scrolls smoothly per pixel (wheel tick — 40 px,
   touchpad — native delta), keeping the active tab visible; edge overlays show hidden counts
   `‹N` / `N›` (click → adjacent hidden tab).
-- While dragging a session, a pill under the cursor shows its state and name.
+- While dragging a session outside a tab strip (e.g. over pane drop zones), a pill under the cursor
+  shows its state and name.
 - Layout (palette, Layout section): presets "single group", "2 / 3 columns", "2 rows", "grid
   2×2" rearrange groups without touching terminals (excess groups merge into the last one, missing ones
   pull tabs from the fullest group); "even group sizes"; "Focus group N"; "Move tab to group N / a
@@ -246,7 +264,7 @@ launch options, session move.
   After Move, the dialog shows steps Stop and pack → Copy (MB) → Start here; Hide closes it,
   the move continues in the background. Done — new session opens here, original moves to History;
   error — inline line in dialog (if closed — in event log). Settings (`⚙`, `Ctrl+,`) — General pages (UI scale, terminal
-  font, density, desktop notifications, session summaries, headless pipeline steps
+  font, density, confirm before deleting a session, desktop notifications, session summaries, headless pipeline steps
   (experimental, off by default, `components/pipeline.md` §3.5), etc.) and Keyboard shortcuts.
 
 ### 4.11 Keys

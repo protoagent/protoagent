@@ -6,8 +6,9 @@ use super::{
 };
 use crate::activity::{self, Activity, Subagent};
 use crate::agent::{AgentCaps, AgentKind};
+use crate::command_tracker::CommandTracker;
 use crate::detect::{self, AgentSession, Marker, TitlesAndTurns};
-use crate::extract::TranscriptFormat;
+use crate::extract::{ArtifactSink, TranscriptParser};
 use crate::profiles::Profile;
 use crate::storage::{ClientStorage, CodexStorage};
 use crate::store::Assignment;
@@ -109,19 +110,174 @@ impl ConversationStore for CodexStore {
     }
 }
 
+#[derive(Clone)]
+enum CodexCall {
+    Shell(String),
+    SessionStdin(String),
+}
+
+#[derive(Clone, Default)]
+struct CodexArtifactParser {
+    cwd: String,
+    cmds: CommandTracker<CodexCall>,
+}
+
+impl TranscriptParser for CodexArtifactParser {
+    fn feed(&mut self, data: &str, sink: &mut ArtifactSink) {
+        use crate::activity::codex::{
+            codex_message_text, codex_output_failed, codex_running_session_id, codex_session_id,
+            codex_shell_cmd,
+        };
+        for line in data.lines() {
+            // Fast pre-filter: skip lines that cannot carry session_meta, response_item or
+            // event_msg, and skip high-volume token_count events without JSON parsing.
+            if (!line.contains("\"session_meta\"")
+                && !line.contains("\"response_item\"")
+                && !line.contains("\"event_msg\""))
+                || (line.contains("\"event_msg\"")
+                    && (line.contains("\"type\":\"token_count\"")
+                        || line.contains("\"type\": \"token_count\"")))
+            {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let ts = v["timestamp"].as_str().unwrap_or_default();
+            let p = &v["payload"];
+            match v["type"].as_str() {
+                Some("session_meta") => {
+                    if let Some(cwd) = p["cwd"].as_str().filter(|s| !s.is_empty()) {
+                        self.cwd = cwd.to_string();
+                    }
+                }
+                Some("response_item") => match p["type"].as_str() {
+                    Some("function_call" | "custom_tool_call") => {
+                        sink.record_tool_use(None);
+                        let name = p["name"].as_str().unwrap_or_default();
+                        let call_id = p["call_id"].as_str().unwrap_or_default();
+                        let raw_args = p["arguments"]
+                            .as_str()
+                            .or_else(|| p["input"].as_str())
+                            .unwrap_or_default();
+                        if name == "apply_patch" {
+                            let patch = serde_json::from_str::<serde_json::Value>(raw_args)
+                                .ok()
+                                .and_then(|j| {
+                                    j["patch"]
+                                        .as_str()
+                                        .or_else(|| j["input"].as_str())
+                                        .map(String::from)
+                                })
+                                .unwrap_or_else(|| raw_args.to_string());
+                            for pl in patch.lines() {
+                                let (is_add, rel) =
+                                    if let Some(r) = pl.strip_prefix("*** Add File: ") {
+                                        (true, r.trim())
+                                    } else if let Some(r) = pl.strip_prefix("*** Update File: ") {
+                                        (false, r.trim())
+                                    } else {
+                                        continue;
+                                    };
+                                if rel.is_empty() {
+                                    continue;
+                                }
+                                let rel = rel.trim_start_matches("./");
+                                let full = if rel.starts_with('/') || self.cwd.is_empty() {
+                                    rel.to_string()
+                                } else {
+                                    format!("{}/{}", self.cwd.trim_end_matches('/'), rel)
+                                };
+                                sink.record_file(&full, ts, is_add);
+                            }
+                        } else if matches!(name, "shell" | "exec_command" | "shell_command")
+                            && !call_id.is_empty()
+                        {
+                            if let Some(cmd) = codex_shell_cmd(raw_args, &p["arguments"]) {
+                                self.cmds.insert(call_id, CodexCall::Shell(cmd));
+                            }
+                        } else if name == "write_stdin" && !call_id.is_empty() {
+                            if let Some(sid) = codex_session_id(raw_args, &p["arguments"]) {
+                                self.cmds.insert(call_id, CodexCall::SessionStdin(sid));
+                            }
+                        }
+                    }
+                    Some("function_call_output" | "custom_tool_call_output") => {
+                        let call_id = p["call_id"].as_str().unwrap_or_default();
+                        let output = p["output"].as_str().unwrap_or_default();
+                        if let Some(sid) = codex_running_session_id(output) {
+                            self.cmds.defer(call_id, sid);
+                            sink.record_command_output(output, ts);
+                        } else if let Some(call) = self.cmds.complete(call_id) {
+                            match call {
+                                CodexCall::Shell(cmd) => {
+                                    let is_err = codex_output_failed(output);
+                                    sink.record_shell_result(&cmd, &self.cwd, output, is_err, ts);
+                                }
+                                CodexCall::SessionStdin(sid) => {
+                                    let finished = output.contains("Process exited with code ");
+                                    let bg = if finished {
+                                        self.cmds.complete_deferred(&sid)
+                                    } else {
+                                        self.cmds.peek_deferred(&sid).cloned()
+                                    };
+                                    if let Some(CodexCall::Shell(cmd)) = bg {
+                                        let is_err = codex_output_failed(output);
+                                        sink.record_shell_result(
+                                            &cmd, &self.cwd, output, is_err, ts,
+                                        );
+                                    } else {
+                                        sink.record_command_output(output, ts);
+                                    }
+                                }
+                            }
+                        } else {
+                            sink.record_command_output(output, ts);
+                        }
+                    }
+                    Some("message") => match p["role"].as_str() {
+                        Some("assistant") => {
+                            if let Some(text) = codex_message_text(&p["content"]) {
+                                sink.record_assistant_text(&text, ts);
+                            }
+                        }
+                        Some("user") => sink.end_turn(),
+                        _ => {}
+                    },
+                    _ => {}
+                },
+                Some("event_msg") => match p["type"].as_str() {
+                    Some("user_message") => sink.end_turn(),
+                    Some("agent_message") => {
+                        if let Some(msg) = p["message"].as_str().filter(|s| !s.trim().is_empty()) {
+                            sink.record_assistant_text(msg, ts);
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+
+    fn box_clone(&self) -> Box<dyn TranscriptParser> {
+        Box::new(self.clone())
+    }
+}
+
 struct CodexTranscript;
 
 impl TranscriptAdapter for CodexTranscript {
-    fn format(&self) -> TranscriptFormat {
-        TranscriptFormat::Codex
-    }
-
     fn read_activity(&self, data: &str) -> Activity {
         activity::codex::read(data)
     }
 
     fn subagents(&self, _path: &Path) -> Vec<Subagent> {
         Vec::new()
+    }
+
+    fn new_artifact_parser(&self) -> Box<dyn TranscriptParser> {
+        Box::new(CodexArtifactParser::default())
     }
 
     fn storage(&self) -> &'static dyn ClientStorage {

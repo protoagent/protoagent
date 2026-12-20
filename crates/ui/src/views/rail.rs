@@ -1,7 +1,7 @@
 use super::*;
 use crate::data::SessionState;
 use crate::{DragMsg, NodeId};
-use components::{area, fit, label, semi, session_row, state_mark, t, Kind, RowCtx, Var};
+use components::{area, fit, label, semi, state_mark, t, Kind, RowCtx};
 use iced::widget::{column, mouse_area, Stack};
 use iced::{Background, Color};
 use protoagent_ui_lib::model::{needs_me as attention, state_since, Need};
@@ -83,6 +83,7 @@ pub(super) fn tally<K>(nm: &[(K, SessionState)]) -> Vec<(SessionState, usize)> {
 pub(super) fn rail<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
     let cards = &frame.cards;
     let open_map = open_groups(&app.ws);
+    let shown_set: std::collections::HashSet<&SessionKey> = app.shown_sessions().collect();
     let current = app
         .current_project()
         .or_else(|| app.selected.as_ref().map(|(p, _)| p.clone()));
@@ -91,6 +92,9 @@ pub(super) fn rail<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
         Screen::Terminal => app.ws.focused_key(),
         _ => app.selected.as_ref().map(|(_, s)| s),
     };
+    let focused_term = (app.screen == Screen::Terminal)
+        .then(|| app.ws.focused_key())
+        .flatten();
 
     let mut tree = Column::new().spacing(SP2);
     // open Settings is a tab of the rail, like in Warp
@@ -138,12 +142,14 @@ pub(super) fn rail<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
                 current.as_ref() == Some(&key),
                 &frame.attention.by_project,
                 &open_map,
+                focused_term,
             ));
             for a in sessions {
                 if open {
                     let s = key.session(&a.id);
-                    let on = active == Some(&s) || app.rail.drag.sess.as_ref() == Some(&s);
-                    group = group.push(rail_row(app, c, a, n, on, &open_map));
+                    let presence =
+                        row_presence(&s, active, app.rail.drag.sess.as_ref(), &shown_set);
+                    group = group.push(rail_row(app, c, a, n, presence, &open_map, focused_term));
                 }
                 n += 1;
             }
@@ -164,7 +170,13 @@ pub(super) fn rail<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
         let Some(id) = node else {
             // no fleet: the B4 rail as it was, projects straight in the tree, Files above them
             tree = tree
-                .push(files_row(app, &NodeId::local(), &open_map))
+                .push(files_row(
+                    app,
+                    &NodeId::local(),
+                    &open_map,
+                    &shown_set,
+                    focused_term,
+                ))
                 .extend(projects);
             continue;
         };
@@ -187,7 +199,7 @@ pub(super) fn rail<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
         } else {
             let body = Column::new()
                 .spacing(SP2)
-                .push(files_row(app, &id, &open_map))
+                .push(files_row(app, &id, &open_map, &shown_set, focused_term))
                 .extend(projects);
             tree = tree.push(column![head, super::fleet::dim(body.into(), !lk.live)]);
         }
@@ -241,31 +253,56 @@ pub(super) fn rail<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
 
 /// The node's file browser under its name: opens the browser's workspace tab on that node.
 /// Selected while that tab is focused on this node; open, it shows its group's number.
-fn files_row<'a>(app: &'a App, id: &NodeId, groups: &OpenGroups<'_>) -> El<'a> {
+fn files_row<'a>(
+    app: &'a App,
+    id: &NodeId,
+    groups: &OpenGroups<'_>,
+    shown_set: &std::collections::HashSet<&SessionKey>,
+    focused_term: Option<&SessionKey>,
+) -> El<'a> {
     let files = SessionKey::files();
     let here = app.files.node == *id;
     let on = here && app.screen == Screen::Terminal && app.ws.focused_key() == Some(&files);
-    let fg = if on { FG } else { FG_2 };
+    let presence = if on {
+        RowPresence::Focused
+    } else if here && shown_set.contains(&files) {
+        RowPresence::Shown
+    } else {
+        RowPresence::Idle
+    };
+    let st = row_style(presence);
+    let fg = if presence == RowPresence::Idle {
+        FG_2
+    } else {
+        FG
+    };
+    let title = if st.title_bold {
+        semi("Files", T_BODY, fg)
+    } else {
+        t("Files", T_BODY, fg)
+    };
     let r = row![
         components::icon(components::ICON_FOLDER, theme::ICON_BTN_S, fg),
-        t("Files", T_BODY, fg),
+        title,
         space::horizontal(),
     ]
-    .push(here.then(|| open_mark(groups, &files)).flatten())
+    .push(
+        here.then(|| open_mark(groups, &files, focused_term))
+            .flatten(),
+    )
     .spacing(SP2)
     .align_y(Alignment::Center);
-    let r = container(r)
+    let r: El<'a> = container(r)
         .height(H_ROW_C)
         .width(Length::Fill)
         .padding(Padding::from([0.0, SP3]))
         .align_y(Alignment::Center)
-        .style(move |_| {
-            let (bg, line) = match on {
-                true => (theme::OVERLAY, SEL_LINE),
-                false => (Color::TRANSPARENT, Color::TRANSPARENT),
-            };
-            components::surface(bg, line, theme::R_M)
-        });
+        .style(move |_| components::surface(st.untagged_bg, st.border, theme::R_M))
+        .into();
+    let r: El<'a> = match st.bar {
+        Some(bar_color) => Stack::with_children([r, left_pill(bar_color)]).into(),
+        None => r,
+    };
     area(r, false, Msg::Files(crate::FilesMsg::OpenNode(id.clone())))
         .width(Length::Fill)
         .into()
@@ -288,6 +325,7 @@ fn project_header<'a>(
     current: bool,
     by_project: &std::collections::HashMap<ProjectKey, (SessionState, usize)>,
     groups: &OpenGroups<'_>,
+    focused_term: Option<&SessionKey>,
 ) -> El<'a> {
     let key = c.key();
     let hover = app.rail.drag.proj_hover.as_ref() == Some(&key);
@@ -321,7 +359,7 @@ fn project_header<'a>(
         if open {
             space::horizontal().width(0).into()
         } else {
-            folded_marks(groups, c)
+            folded_marks(groups, c, focused_term)
         },
         glyph(
             if pinned {
@@ -381,8 +419,80 @@ fn project_header<'a>(
 
 /// Space between rail rows: a tinted row never touches its neighbour.
 const ROW_GAP: f32 = 4.0;
-/// Frame of the selected rail row.
-const SEL_LINE: Color = theme::LINE_2;
+/// Left presence pill inside a highlighted rail row (focused or shown in another pane).
+const BAR_W: f32 = 3.0;
+const BAR_INSET_X: f32 = 3.0;
+const BAR_INSET_Y: f32 = theme::SP_S;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowPresence {
+    Idle,
+    Shown,
+    Focused,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RailRowStyle {
+    bar: Option<Color>,
+    border: Color,
+    untagged_bg: Color,
+    title_bold: bool,
+}
+
+fn row_presence(
+    session: &SessionKey,
+    active: Option<&SessionKey>,
+    dragging: Option<&SessionKey>,
+    shown: &std::collections::HashSet<&SessionKey>,
+) -> RowPresence {
+    if active == Some(session) || dragging == Some(session) {
+        RowPresence::Focused
+    } else if shown.contains(session) {
+        RowPresence::Shown
+    } else {
+        RowPresence::Idle
+    }
+}
+
+fn row_style(p: RowPresence) -> RailRowStyle {
+    match p {
+        RowPresence::Focused => RailRowStyle {
+            bar: Some(FG),
+            border: FG_3,
+            untagged_bg: theme::OVERLAY,
+            title_bold: true,
+        },
+        RowPresence::Shown => RailRowStyle {
+            bar: Some(FG_3),
+            border: theme::DECOR,
+            untagged_bg: theme::RAISED,
+            title_bold: false,
+        },
+        RowPresence::Idle => RailRowStyle {
+            bar: None,
+            border: Color::TRANSPARENT,
+            untagged_bg: Color::TRANSPARENT,
+            title_bold: false,
+        },
+    }
+}
+
+fn left_pill<'a>(color: Color) -> El<'a> {
+    container(
+        container(space::vertical())
+            .width(BAR_W)
+            .height(Length::Fill)
+            .style(move |_| components::surface(color, color, theme::R_PILL)),
+    )
+    .height(Length::Fill)
+    .padding(Padding {
+        top: BAR_INSET_Y,
+        bottom: BAR_INSET_Y,
+        left: BAR_INSET_X,
+        right: 0.0,
+    })
+    .into()
+}
 
 /// Compact session row; a press-drag reorders, a click opens its terminal.
 fn rail_row<'a>(
@@ -390,8 +500,9 @@ fn rail_row<'a>(
     c: &'a HomeCard,
     a: &'a Assignment,
     n: usize,
-    on: bool,
+    presence: RowPresence,
     groups: &OpenGroups<'_>,
+    focused_term: Option<&SessionKey>,
 ) -> El<'a> {
     let (key, live) = (c.key(), &app.node(&c.node).live);
     let info = live.info_of(&a.id);
@@ -402,17 +513,17 @@ fn rail_row<'a>(
         app.states.get(&key),
         None,
     );
+    let st = row_style(presence);
     let (project, session) = (key.clone(), key.session(&a.id));
-    let row = session_row(
+    let row = components::compact_session_row(
         &v,
-        Var::Compact,
         RowCtx {
             // the selection is drawn below, on top of a colour tag
             on: false,
             num: (n < 10).then_some(n),
             show_num: app.keys.digit_mods_held,
             // an open session shows its group's number at the right, inside the hover tint
-            end: open_mark(groups, &session),
+            end: open_mark(groups, &session, focused_term),
             right: app
                 .prefs
                 .rail_details
@@ -424,6 +535,7 @@ fn rail_row<'a>(
             action: Msg::Noop,
             terminal: Msg::Noop,
         },
+        st.title_bold,
     );
     // no `interaction` unless dragging, so the row below keeps its hover tint and pointer
     let mut drag = mouse_area(space().width(Length::Fill).height(Length::Fill))
@@ -453,29 +565,21 @@ fn rail_row<'a>(
         .then(|| app.find(&session))
         .flatten()
         .map(|(p, a)| {
-            super::project::row_menu(
-                p,
-                a,
-                &a.effective_status(&p.daemon_status),
-                app.tab_color(&session),
-                true,
-                app.node_ids().len() > 1,
-            )
+            super::project::row_menu(app, p, a, &a.effective_status(&p.daemon_status), true)
         });
-    // a colour tag keeps its tint when selected; the selection is a frame around the row
+    // a colour tag keeps its tint; the presence pill and border read above any tint
     let tint = app.tab_color(&session).and_then(theme::tag_tint);
-    let bg = match (tint, on) {
-        (Some(c), _) => c,
-        // the selected row steps above the project card
-        (None, true) => theme::OVERLAY,
-        (None, false) => Color::TRANSPARENT,
-    };
-    let line = if on { SEL_LINE } else { Color::TRANSPARENT };
+    let bg = tint.unwrap_or(st.untagged_bg);
     let row: El<'a> = container(row)
-        .style(move |_| components::surface(bg, line, theme::R_M))
+        .style(move |_| components::surface(bg, st.border, theme::R_M))
         .into();
+    let mut layers: Vec<El<'a>> = vec![row];
+    if let Some(bar_color) = st.bar {
+        layers.push(left_pill(bar_color));
+    }
+    layers.push(drag.into());
     crate::w::popover(
-        Stack::with_children([row, drag.into()]),
+        Stack::with_children(layers),
         menu,
         Msg::View(ViewMsg::RowMenu(None)),
     )
@@ -533,10 +637,15 @@ fn open_groups(ws: &crate::workspace::Workspace) -> OpenGroups<'_> {
     map
 }
 
-/// An open session's group number: bright while its tab is on screen.
-fn open_mark<'a>(groups: &OpenGroups<'_>, session: &SessionKey) -> Option<El<'a>> {
+/// An open session's group number: filled when focused, lifted while its tab is shown.
+fn open_mark<'a>(
+    groups: &OpenGroups<'_>,
+    session: &SessionKey,
+    focused_term: Option<&SessionKey>,
+) -> Option<El<'a>> {
     let &(n, shown) = groups.get(session)?;
-    Some(group_mark(n, shown))
+    let focused = shown && focused_term == Some(session);
+    Some(group_mark(n, shown, focused))
 }
 
 /// Where a session is open: its group's number (`Workspace::all_panes` order, from 1) and
@@ -546,33 +655,48 @@ fn open_group(app: &App, session: &SessionKey) -> Option<(usize, bool)> {
     open_groups(&app.ws).get(session).copied()
 }
 
-/// The marks of a folded project's open sessions: one per group, bright when it shows one.
-fn folded_marks<'a>(groups: &OpenGroups<'_>, c: &HomeCard) -> El<'a> {
+/// The marks of a folded project's open sessions: one per group, reflecting shown/focused state.
+fn folded_marks<'a>(
+    groups: &OpenGroups<'_>,
+    c: &HomeCard,
+    focused_term: Option<&SessionKey>,
+) -> El<'a> {
     if groups.is_empty() {
         return row![].into();
     }
-    let mut found = std::collections::BTreeMap::<usize, bool>::new();
+    let mut found = std::collections::BTreeMap::<usize, (bool, bool)>::new();
     for a in &c.assignments {
-        if let Some(&(n, shown)) = groups.get(&c.key().session(&a.id)) {
-            *found.entry(n).or_default() |= shown;
+        let sk = c.key().session(&a.id);
+        if let Some(&(n, shown)) = groups.get(&sk) {
+            let entry = found.entry(n).or_default();
+            entry.0 |= shown;
+            entry.1 |= shown && focused_term == Some(&sk);
         }
     }
     // each mark carries its own right gap
-    row(found.into_iter().map(|(n, shown)| group_mark(n, shown))).into()
+    row(found
+        .into_iter()
+        .map(|(n, (shown, focused))| group_mark(n, shown, focused)))
+    .into()
 }
 
-/// A group number in a box (`open_mark`): bright while that group shows the session.
-fn group_mark<'a>(n: usize, shown: bool) -> El<'a> {
-    let (fg, line) = if shown {
-        (FG, theme::FG_3)
+/// A group number in a box (`open_mark`): filled when focused, lifted while shown, muted otherwise.
+fn group_mark<'a>(n: usize, shown: bool, focused: bool) -> El<'a> {
+    let (bg, fg, line, bold) = match (focused, shown) {
+        (true, true) => (FG, theme::CANVAS, FG, true),
+        (false, true) => (theme::OVERLAY, FG, theme::FG_3, false),
+        (_, false) => (Color::TRANSPARENT, FG_3, theme::LINE_2, false),
+    };
+    let label = if bold {
+        semi(n.to_string(), T_META, fg)
     } else {
-        (FG_3, theme::LINE_2)
+        t(n.to_string(), T_META, fg)
     };
     container(
-        container(t(n.to_string(), T_META, fg))
+        container(label)
             .center_x(18)
             .center_y(18)
-            .style(move |_| components::surface(Color::TRANSPARENT, line, theme::R_S)),
+            .style(move |_| components::surface(bg, line, theme::R_S)),
     )
     .padding(Padding::ZERO.right(SP2))
     .into()
@@ -601,5 +725,44 @@ mod tests {
             .open(&p, &b, Some(iced::widget::pane_grid::Axis::Vertical));
         assert_eq!(open_group(&app, &a), Some((1, true)));
         assert_eq!(open_group(&app, &b), Some((2, true)));
+    }
+
+    #[test]
+    fn row_presence_distinguishes_focused_shown_and_hidden() {
+        let mut app = App::default();
+        let p = ProjectKey::local("/p");
+        let (a, hidden, b, aux) = (
+            SessionKey::local("a"),
+            SessionKey::local("hidden"),
+            SessionKey::local("b"),
+            SessionKey::local("aux"),
+        );
+        app.ws.open(&p, &hidden, None);
+        app.ws.open(&p, &a, None);
+        app.ws
+            .open(&p, &b, Some(iced::widget::pane_grid::Axis::Vertical));
+        app.screen = Screen::Terminal;
+
+        let shown: std::collections::HashSet<&SessionKey> = app.shown_sessions().collect();
+        let active = app.ws.focused_key();
+        assert_eq!(row_presence(&b, active, None, &shown), RowPresence::Focused);
+        assert_eq!(row_presence(&a, active, None, &shown), RowPresence::Shown);
+        assert_eq!(
+            row_presence(&hidden, active, None, &shown),
+            RowPresence::Idle
+        );
+
+        // An auxiliary OS window stays Shown while main is on Screen::Project.
+        let os_win = crate::workspace::Win::Os(iced::window::Id::unique());
+        app.ws
+            .adopt(os_win, crate::workspace::Group::new(aux.clone()));
+        app.screen = Screen::Project(p.clone());
+        app.selected = Some((p, a.clone()));
+
+        let shown: std::collections::HashSet<&SessionKey> = app.shown_sessions().collect();
+        let active = app.selected.as_ref().map(|(_, s)| s);
+        assert_eq!(row_presence(&a, active, None, &shown), RowPresence::Focused);
+        assert_eq!(row_presence(&aux, active, None, &shown), RowPresence::Shown);
+        assert_eq!(row_presence(&b, active, None, &shown), RowPresence::Idle);
     }
 }

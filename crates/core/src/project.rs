@@ -120,6 +120,9 @@ pub struct ProjectSnapshot {
     /// slash commands, skills, and custom agents discovered from `.claude/` (project + user)
     #[serde(default)]
     pub commands: Vec<ProjectCommand>,
+    /// structured project/user agent config, multi-file skill bundles, hooks, MCP, integrations, and cross-refs
+    #[serde(default)]
+    pub config: crate::project_config::ProjectConfig,
 }
 
 /// Canonical path of General (the same project key as `validate_workdir` gives).
@@ -327,6 +330,12 @@ pub fn snapshot_with_jobs(
     };
     let (titles, turns) = titles_and_turns(&profiles, &assignments);
     let runs = shown_runs(crate::pipeline::run::list(Path::new(&abs)), &assignments);
+    let pipelines: Vec<(String, Result<crate::pipeline::Pipeline, String>)> =
+        crate::pipeline::list(Path::new(&abs), &roles)
+            .into_iter()
+            .map(|(name, p)| (name, p.map_err(|e| e.to_string())))
+            .collect();
+    let config = crate::project_config::scan(Path::new(&abs), &roles, &pipelines);
     let snap = ProjectSnapshot {
         titles,
         turns,
@@ -334,11 +343,9 @@ pub fn snapshot_with_jobs(
         profiles,
         step_results: crate::pipeline::step_results(home, &runs),
         commands: scan_claude_context(Path::new(&abs)),
+        config,
         runs,
-        pipelines: crate::pipeline::list(Path::new(&abs), &roles)
-            .into_iter()
-            .map(|(name, p)| (name, p.map_err(|e| e.to_string())))
-            .collect(),
+        pipelines,
         roles,
         branches: live_branches(&assignments),
         git: in_git_tree(Path::new(&abs)),
@@ -700,7 +707,7 @@ fn transcript_artifacts(
         || crate::agent::AgentKind::from_name(&a.agent),
         crate::agent::for_profile,
     );
-    cached_artifacts_for(&path, kind.into())
+    cached_artifacts_for_kind(&path, kind)
 }
 
 /// A transcript `cached_artifacts` has not been asked for in this long is dropped when another
@@ -711,18 +718,28 @@ const TRANSCRIPT_IDLE: std::time::Duration = std::time::Duration::from_secs(3600
 
 /// `transcript_artifacts` of the Claude transcript at `path`, cached per path.
 pub fn cached_artifacts(path: &std::path::Path) -> Option<Vec<crate::extract::Artifact>> {
-    cached_artifacts_for(path, crate::extract::TranscriptFormat::Claude)
+    cached_artifacts_for_kind(path, crate::agent::AgentKind::Claude)
 }
 
-/// `transcript_artifacts` of the transcript at `path` in `format`, cached per path. The daemon's
-/// watchdog reads it too, to tell clients when a live session's artifacts change.
+/// `transcript_artifacts` of the transcript at `path` in `format`, cached per path.
 pub fn cached_artifacts_for(
     path: &std::path::Path,
     format: crate::extract::TranscriptFormat,
 ) -> Option<Vec<crate::extract::Artifact>> {
-    use crate::extract::{Artifact, Transcript, TranscriptFormat};
+    cached_artifacts_for_kind(path, format.into())
+}
+
+/// `transcript_artifacts` of the transcript at `path` dispatched through the backend
+/// [`crate::backend::TranscriptAdapter`] for `kind`, cached per path. The daemon's watchdog
+/// reads it too, to tell clients when a live session's artifacts change.
+pub fn cached_artifacts_for_kind(
+    path: &std::path::Path,
+    kind: crate::agent::AgentKind,
+) -> Option<Vec<crate::extract::Artifact>> {
+    use crate::extract::{Artifact, Transcript};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
+    let adapter = crate::backend::backend(kind).transcript()?;
     // (mtime, size) per file: an append in the same mtime tick still changes the size
     type Stamps = Vec<Option<(std::time::SystemTime, u64)>>;
     struct Entry {
@@ -731,17 +748,9 @@ pub fn cached_artifacts_for(
         arts: Vec<Artifact>,
         used: Instant,
     }
-    type Cache = HashMap<(std::path::PathBuf, TranscriptFormat), Arc<Mutex<Entry>>>;
+    type Cache = HashMap<(std::path::PathBuf, crate::agent::AgentKind), Arc<Mutex<Entry>>>;
     static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
-    let files = match format {
-        TranscriptFormat::Claude => crate::extract::transcript_files(path),
-        TranscriptFormat::Agy => {
-            let mut v = vec![path.to_path_buf()];
-            v.extend(crate::extract::agy_artifact_files(path));
-            v
-        }
-        TranscriptFormat::Codex => vec![path.to_path_buf()],
-    };
+    let files = adapter.artifact_watch_files(path);
     let stamps: Stamps = files
         .iter()
         .map(|p| {
@@ -749,8 +758,8 @@ pub fn cached_artifacts_for(
             Some((m.modified().ok()?, m.len()))
         })
         .collect();
-    stamps[0]?; // the main transcript comes first and is always there
-    let key = (path.to_path_buf(), format);
+    stamps.first().copied().flatten()?; // the main transcript comes first and is always there
+    let key = (path.to_path_buf(), kind);
     let entry = {
         // hold the global map lock only for lookup/insert/eviction; disk IO and parsing run under
         // the per-path mutex so different sessions never block each other
@@ -765,7 +774,7 @@ pub fn cached_artifacts_for(
         Arc::clone(cache.entry(key).or_insert_with(|| {
             Arc::new(Mutex::new(Entry {
                 seen: Stamps::new(),
-                transcript: Transcript::for_format(format),
+                transcript: Transcript::for_adapter(adapter),
                 arts: Vec::new(),
                 used: Instant::now(),
             }))

@@ -35,6 +35,14 @@ pub enum SessionMsg {
         project: ProjectKey,
         agent: String,
     },
+    /// launch a project entity (skill/command/agent) on the user's default agent
+    RunEntity {
+        project: ProjectKey,
+        name: String,
+        token: String,
+        role_id: Option<String>,
+        scoped: bool,
+    },
     /// a session just made in `project`: placed in the rail after `after`, then opened
     Created {
         project: ProjectKey,
@@ -326,6 +334,40 @@ impl App {
                 let path = project.path.clone();
                 perform(
                     move || new_adhoc_session(&d, &path, &agent, opts),
+                    move |r| open_new(&project, after, r),
+                )
+            }
+            SessionMsg::RunEntity {
+                project,
+                name,
+                token,
+                role_id,
+                scoped,
+            } => {
+                let after = self.current_in(&project);
+                let agent = self.launch.agent.clone();
+                self.push_event(&format!("running {name} on {agent}…"), None);
+                let spec = entity_run_assignment(
+                    &name,
+                    &agent,
+                    self.launch.opts.clone(),
+                    token,
+                    role_id,
+                    scoped,
+                );
+                let d = Daemon::for_node(&project.node);
+                let path = project.path.clone();
+                perform(
+                    move || {
+                        let a = protoagent_core::client::daemon::new_assignment(
+                            &mut d.connect_or_start()?,
+                            &path,
+                            spec,
+                            false,
+                            None,
+                        )?;
+                        Ok((a.id, a.workdir))
+                    },
                     move |r| open_new(&project, after, r),
                 )
             }

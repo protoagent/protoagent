@@ -17,6 +17,7 @@ use theme::{
     SP4, SP5, T_BODY, T_META, T_PAGE,
 };
 
+pub(super) mod config;
 mod runs;
 use runs::*;
 pub(super) use runs::{run_line, run_row, run_state, run_title};
@@ -81,6 +82,12 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
                 Msg::View(ViewMsg::ProjectTab(ProjectTab::Pipelines))
             ),
             tab(
+                "Config",
+                Some(config::tab_count(p, app.config.show_user)),
+                cur == ProjectTab::Config,
+                Msg::View(ViewMsg::ProjectTab(ProjectTab::Config))
+            ),
+            tab(
                 "History",
                 Some(p.history.len() + p.closed.len()),
                 cur == ProjectTab::History,
@@ -95,6 +102,7 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         ProjectTab::Sessions => sessions(app, p),
         ProjectTab::Roles => roles(app, p),
         ProjectTab::Pipelines => super::run::pipelines(app, p),
+        ProjectTab::Config => config::view(app, p),
         ProjectTab::History if p.history.is_empty() && p.closed.is_empty() => {
             state_block(Block::Empty {
                 title: "No agent sessions here".into(),
@@ -251,6 +259,41 @@ fn role_row<'a>(app: &'a App, p: &'a ProjectState, r: &'a protoagent_core::roles
         Msg::Role(RoleMsg::Star { project, role }),
     );
     let edit_el = icon_btn_s(components::ICON_EDIT, Kind::Quiet, edit.clone());
+    let refs = p
+        .config
+        .role_refs
+        .get(&r.id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if failed.is_none() {
+        if let Some(pills) = config::entity_ref_pills(&p.key(), refs) {
+            let left = row![star, components::ag(&r.agent)]
+                .spacing(SP2)
+                .align_y(Alignment::Center);
+            let mid = column![
+                components::fit(r.name.clone(), T_BODY, FG, theme::SANS),
+                components::fit(r.prompt.clone(), T_META, FG_3, theme::SANS),
+                pills,
+            ]
+            .spacing(theme::SP_XS)
+            .width(Length::Fill);
+            let right = row![container(state).width(120), go, edit_el]
+                .spacing(SP1)
+                .align_y(Alignment::Center);
+            return components::area(
+                container(
+                    row![left, mid, right]
+                        .spacing(SP3)
+                        .align_y(Alignment::Center),
+                )
+                .padding([SP2, SP3])
+                .width(Length::Fill),
+                false,
+                edit,
+            )
+            .into();
+        }
+    }
     components::list_row_w(
         48.0,
         row![star, components::ag(&r.agent)]
@@ -536,16 +579,7 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool)
             Kind::Quiet,
             Msg::View(ViewMsg::RowMenu(if menu_open { None } else { at })),
         ),
-        menu_open.then(|| {
-            row_menu(
-                p,
-                a,
-                &a.effective_status(&p.daemon_status),
-                app.tab_color(&session),
-                true,
-                app.node_ids().len() > 1,
-            )
-        }),
+        menu_open.then(|| row_menu(app, p, a, &a.effective_status(&p.daemon_status), true)),
         Msg::View(ViewMsg::RowMenu(None)),
     );
     let line = row![container(row_el).width(Length::Fill), more].align_y(Alignment::Center);
@@ -566,16 +600,17 @@ fn table_row<'a>(app: &'a App, p: &'a ProjectState, a: &'a Assignment, on: bool)
 
 /// The `⋯` popover: lifecycle, pin, limits, delete.
 pub(super) fn row_menu<'a>(
+    app: &App,
     p: &ProjectState,
     a: &Assignment,
     status: &str,
-    color: Option<u8>,
     // false on the pane header: Close and Delete are its own buttons there
     full: bool,
-    // another node is known: Move to… has somewhere to go
-    has_other_node: bool,
 ) -> El<'a> {
     let (project, session) = (p.key(), p.key().session(&a.id));
+    let color = app.tab_color(&session);
+    // another node is known: Move to… has somewhere to go
+    let has_other_node = !app.fl.fleet.nodes.is_empty();
     let item = |l: &str, ic: Option<&'static str>, danger: bool, m: Msg| -> El<'a> {
         let tc = if danger { theme::ERR_T } else { FG };
         let ic_el: El<'a> = match ic {
@@ -694,7 +729,11 @@ pub(super) fn row_menu<'a>(
         c = c
             .push(container(components::hline()).padding([SP1, 0.0]))
             .push(item(
-                "Delete…",
+                if app.prefs.confirm_delete {
+                    "Delete…"
+                } else {
+                    "Delete"
+                },
                 Some(components::ICON_TRASH),
                 true,
                 Msg::Modal(ModalMsg::Delete {

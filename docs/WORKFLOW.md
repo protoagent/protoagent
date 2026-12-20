@@ -63,12 +63,14 @@ Lifecycle:
 - **`Issue Loop`** — autonomous GitHub issue solver (`/loop 15m /issue-loop`, reflection Stop hook).
 - **`PR Merger`** — autonomous local PR verifier and merger (`/loop 15m /pr-merger`, reflection Stop hook).
 - **`Designer`** — interactive UI design workflow (`/ui-design`).
+- **`Release`** — automated end-to-end release preparation and publication workflow (`/release`; `--draft` pauses before merge/tag).
 
 ### Skills & Commands (`.claude/skills/`, `.claude/commands/`)
 - **`/epic-spec`** — local change-pack planning and wave execution for multi-PR / cross-crate epics.
 - **`/issue-loop`** — single pass of the autonomous issue solver.
 - **`/pr-merger`** — single pass of the local PR verifier and merger (two-pass review).
 - **`/doc-gardener`** — periodic doc-drift audit verifying `docs/INDEX.md` and `docs/components/*.md` against the codebase and opening one small sync PR when needed.
+- **`/release`** — prepare, verify, merge, tag, and publish a release end-to-end: collect `CHANGELOG.md` since the last tag, bump version (patch by default or as specified), open and merge the release PR, tag the exact merge commit, monitor `release.yml`, publish GitHub Release notes, and verify/update the website. Pass `--draft` to pause for manual review before merging and tagging.
 - **`/rust-engineer`** — default role for writing and reviewing Rust code across `issue-loop`, `pr-merger`, `ui-design`, `epic-spec`, and `CLAUDE.md`. Where generic guidance differs from project rules (no `tokio` outside `crates/ui`, `lock().unwrap()` stays), `ARCHITECTURE.md` and `CLAUDE.md` win.
 - **`/ui-design`** (`/design`) — snapshot-driven UI design iteration.
 - **`/interface-design`**, **`/ux-audit`**, **`/design-review`**, **`/design-deslop`** — UI craft, heuristic audits, review, and visual cleanup.

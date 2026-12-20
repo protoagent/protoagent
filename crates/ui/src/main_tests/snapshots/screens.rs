@@ -631,3 +631,286 @@ fn palette_overlay() {
     app.palette.open(&items);
     check("palette", &app);
 }
+
+/// Project Config tab (Variant B): expanded multi-file skill bundle, collapsed script skill,
+/// hooks, and write-only Linear / Jira integrations.
+#[test]
+fn project_config() {
+    use protoagent_core::project_config::*;
+    let mut app = live(Screen::Home);
+    let (p, _) = busiest(&app);
+    let skill_entry = format!("{}/.claude/skills/rust-engineer/SKILL.md", p.path);
+    let cfg = ProjectConfig {
+        instructions: vec![InstructionEntry {
+            name: "CLAUDE.md".into(),
+            path: format!("{}/CLAUDE.md", p.path),
+            rel_path: "CLAUDE.md".into(),
+            scope: ConfigScope::Project,
+            client: "claude".into(),
+            lines: 72,
+            size: 5212,
+            summary: "Project rules and engineering lessons".into(),
+        }],
+        skills: vec![
+            SkillEntry {
+                name: "rust-engineer".into(),
+                kind: SkillKind::Skill,
+                scope: ConfigScope::Project,
+                client: "claude".into(),
+                dir_path: format!("{}/.claude/skills/rust-engineer", p.path),
+                entry_path: skill_entry.clone(),
+                rel_path: ".claude/skills/rust-engineer/SKILL.md".into(),
+                description: "Idiomatic Rust, ownership, error handling, clippy discipline".into(),
+                allowed_tools: vec![],
+                files: vec![
+                    SkillFile {
+                        rel_path: "SKILL.md".into(),
+                        abs_path: skill_entry.clone(),
+                        size: 6187,
+                        kind: SkillFileKind::Entry,
+                    },
+                    SkillFile {
+                        rel_path: "references/async.md".into(),
+                        abs_path: format!(
+                            "{}/.claude/skills/rust-engineer/references/async.md",
+                            p.path
+                        ),
+                        size: 3120,
+                        kind: SkillFileKind::Reference,
+                    },
+                    SkillFile {
+                        rel_path: "references/ownership.md".into(),
+                        abs_path: format!(
+                            "{}/.claude/skills/rust-engineer/references/ownership.md",
+                            p.path
+                        ),
+                        size: 3480,
+                        kind: SkillFileKind::Reference,
+                    },
+                ],
+                used_by: vec![],
+            },
+            SkillEntry {
+                name: "ui-design".into(),
+                kind: SkillKind::Skill,
+                scope: ConfigScope::Project,
+                client: "claude".into(),
+                dir_path: format!("{}/.claude/skills/ui-design", p.path),
+                entry_path: format!("{}/.claude/skills/ui-design/SKILL.md", p.path),
+                rel_path: ".claude/skills/ui-design/SKILL.md".into(),
+                description: "Snapshot fixture, variants side by side, owner pick, baselines"
+                    .into(),
+                allowed_tools: vec![],
+                files: vec![
+                    SkillFile {
+                        rel_path: "SKILL.md".into(),
+                        abs_path: format!("{}/.claude/skills/ui-design/SKILL.md", p.path),
+                        size: 5309,
+                        kind: SkillFileKind::Entry,
+                    },
+                    SkillFile {
+                        rel_path: "scripts/sheet.py".into(),
+                        abs_path: format!("{}/.claude/skills/ui-design/scripts/sheet.py", p.path),
+                        size: 2450,
+                        kind: SkillFileKind::Script,
+                    },
+                ],
+                used_by: vec!["Designer".into()],
+            },
+        ],
+        hooks: vec![HookEntry {
+            id: ".protoagent/hooks/reflect.json#Stop:1".into(),
+            event: "Stop".into(),
+            matcher: String::new(),
+            command: "python3 \"$CLAUDE_PROJECT_DIR/.protoagent/hooks/reflect.py\"".into(),
+            source_path: format!("{}/.protoagent/hooks/reflect.json", p.path),
+            rel_path: ".protoagent/hooks/reflect.json".into(),
+            script_path: Some(format!("{}/.protoagent/hooks/reflect.py", p.path)),
+            scope: ConfigScope::Project,
+            client: "protoagent".into(),
+            used_by: vec!["Issue Loop".into()],
+        }],
+        client_configs: vec![ClientConfigEntry {
+            name: ".mcp.json".into(),
+            kind: ClientConfigKind::Mcp,
+            path: format!("{}/.mcp.json", p.path),
+            rel_path: ".mcp.json".into(),
+            scope: ConfigScope::Project,
+            client: "claude".into(),
+            summary: "2 MCP: github, linear".into(),
+            servers: vec!["github".into(), "linear".into()],
+        }],
+        integrations: vec![
+            IntegrationStatus {
+                id: "linear".into(),
+                name: "Linear".into(),
+                description: "Issue status cards and links in the session inspector".into(),
+                configured: true,
+                keys: vec![SecretKeyStatus {
+                    key: "LINEAR_API_KEY".into(),
+                    label: "API key".into(),
+                    configured: true,
+                    required: true,
+                }],
+                builtin: true,
+            },
+            IntegrationStatus {
+                id: "jira".into(),
+                name: "Jira".into(),
+                description: "Issue tracking plugin slot".into(),
+                configured: false,
+                keys: vec![SecretKeyStatus {
+                    key: "JIRA_API_TOKEN".into(),
+                    label: "API token".into(),
+                    configured: false,
+                    required: true,
+                }],
+                builtin: true,
+            },
+        ],
+        ..Default::default()
+    };
+    if let Some(st) = app.states.get_mut(&p) {
+        st.config = cfg;
+    }
+    app.launch.agent = "claude".into();
+    app.config.show_user = true;
+    app.config.expanded_skills.insert(skill_entry);
+    app.project_tab = ProjectTab::Config;
+    app.screen = Screen::Project(p);
+    check("project-config", &app);
+}
+
+/// Project Roles tab with R2 category-tinted entity pills and broken-ref warnings.
+#[test]
+fn project_roles_entity_refs() {
+    use protoagent_core::project_config::*;
+    use protoagent_core::roles::Role;
+    use std::collections::BTreeMap;
+
+    let mut app = live(Screen::Home);
+    let (p, _) = busiest(&app);
+    let roles = vec![
+        Role {
+            id: "aee721b4".into(),
+            name: "Issue Loop".into(),
+            agent: "claude".into(),
+            prompt: "/loop 15m /issue-loop".into(),
+            args: vec![
+                "--model".into(),
+                "opus".into(),
+                "--effort".into(),
+                "medium".into(),
+                "--settings".into(),
+                ".protoagent/hooks/reflect.json".into(),
+            ],
+            worktree: true,
+            star: true,
+            ..Default::default()
+        },
+        Role {
+            id: "d7f0b92a".into(),
+            name: "Designer".into(),
+            agent: "claude".into(),
+            prompt: "/ui-design".into(),
+            args: vec![
+                "--model".into(),
+                "opus".into(),
+                "--effort".into(),
+                "high".into(),
+            ],
+            ..Default::default()
+        },
+        Role {
+            id: "bad00001".into(),
+            name: "Release Check".into(),
+            agent: "agy".into(),
+            prompt: "/release-check".into(),
+            args: vec!["--settings".into(), ".protoagent/hooks/missing.json".into()],
+            ..Default::default()
+        },
+    ];
+    let mut role_refs = BTreeMap::new();
+    role_refs.insert(
+        "aee721b4".into(),
+        vec![
+            EntityRef {
+                kind: EntityRefKind::Skill,
+                label: "/issue-loop".into(),
+                target_path: Some(format!("{}/.claude/skills/issue-loop/SKILL.md", p.path)),
+                broken: false,
+            },
+            EntityRef {
+                kind: EntityRefKind::Hook,
+                label: "hook: reflect.json".into(),
+                target_path: Some(format!("{}/.protoagent/hooks/reflect.json", p.path)),
+                broken: false,
+            },
+            EntityRef {
+                kind: EntityRefKind::Model,
+                label: "opus".into(),
+                target_path: None,
+                broken: false,
+            },
+            EntityRef {
+                kind: EntityRefKind::Effort,
+                label: "medium".into(),
+                target_path: None,
+                broken: false,
+            },
+            EntityRef {
+                kind: EntityRefKind::Worktree,
+                label: "worktree".into(),
+                target_path: None,
+                broken: false,
+            },
+        ],
+    );
+    role_refs.insert(
+        "d7f0b92a".into(),
+        vec![
+            EntityRef {
+                kind: EntityRefKind::Skill,
+                label: "/ui-design".into(),
+                target_path: Some(format!("{}/.claude/skills/ui-design/SKILL.md", p.path)),
+                broken: false,
+            },
+            EntityRef {
+                kind: EntityRefKind::Model,
+                label: "opus".into(),
+                target_path: None,
+                broken: false,
+            },
+            EntityRef {
+                kind: EntityRefKind::Effort,
+                label: "high".into(),
+                target_path: None,
+                broken: false,
+            },
+        ],
+    );
+    role_refs.insert(
+        "bad00001".into(),
+        vec![
+            EntityRef {
+                kind: EntityRefKind::Broken,
+                label: "/release-check · missing".into(),
+                target_path: None,
+                broken: true,
+            },
+            EntityRef {
+                kind: EntityRefKind::Broken,
+                label: "hook: missing.json · missing".into(),
+                target_path: None,
+                broken: true,
+            },
+        ],
+    );
+    if let Some(st) = app.states.get_mut(&p) {
+        st.roles = roles;
+        st.config.role_refs = role_refs;
+    }
+    app.project_tab = ProjectTab::Roles;
+    app.screen = Screen::Project(p);
+    check("project-roles-entity-refs", &app);
+}

@@ -16,7 +16,7 @@ Origin: two UX audits on 2026-10-28 (B2 → B3 → B4). Systemic items S-1…S-9
 | `--ok` | system healthy (daemon) | StateMark in header |
 | `--pos` / `--neg` | diff lines | `+N` / `−N` only; muted so they do not read as state |
 
-Everything else is neutral: selection (`--raised` + 2px `--fg` bar; in the rail — `--line-2` border around the row, see § 3), focus (`--fg`), "unread", links, star, subagents, CPU (bar brighter than `--fg` only above 50% of machine capacity), launch settings risk (⚠ + `--decor` border). Branded-color exceptions are site icons in link rows (see Row in § 4) and agent emblems (`AGENT_CLAUDE` `#e08463`, `AGENT_AGY` `#9b8cfa`, `AGENT_OPENCODE` `#5ec4b6`, with a soft `11%` background; `shell` and `generic` use neutral `--fg-2`).
+Everything else is neutral: selection (`--raised` + 2px `--fg` bar; in the rail — 3px left pill, border, and group badge, see § 3), focus (`--fg`), "unread", links, star, subagents, CPU (bar brighter than `--fg` only above 50% of machine capacity), launch settings risk (⚠ + `--decor` border). Branded-color exceptions are site icons in link rows (see Row in § 4) and agent emblems (`AGENT_CLAUDE` `#e08463`, `AGENT_AGY` `#9b8cfa`, `AGENT_OPENCODE` `#5ec4b6`, with a soft `11%` background; `shell` and `generic` use neutral `--fg-2`).
 
 ### 1a. Exception: PRs Look Like GitHub
 
@@ -38,6 +38,10 @@ PR row (like a GitHub list item): state icon · title 600 and CI icon · `#97 op
 ### 1b. Exception: Headless Feed (diff, code and command highlighting)
 
 Inside the headless feed (`views/feed/*`), code, Bash commands, `/slash` commands, `@file` mentions, and diff lines use a restrained syntax palette `SYN_*` (`SYN_KW`, `SYN_FN`, `SYN_STR`, `SYN_NUM`, `SYN_TYPE`, `SYN_COMMENT`, `SYN_OP`, `SYN_CMD_BG`, `SYN_FILE_BG`) and diff background tints `DIFF_*` (`DIFF_POS_BG`, `DIFF_POS_GUTTER`, `DIFF_POS_WORD`, `DIFF_NEG_BG`, `DIFF_NEG_GUTTER`, `DIFF_NEG_WORD`, `DIFF_HUNK_BG`). The send button and user-turn marker in the feed use the warm `AGENT_CLAUDE` accent. Outside `views/feed/*`, `DIFF_*` and `SYN_*` tokens are forbidden.
+
+### 1c. Exception: Agent Config Entity Pills (`Config`, `Roles`, `Pipelines`, Role Drawer)
+
+Inside project agent-configuration views (`views/project/config.rs`, `views/project.rs` role rows, `views/run.rs` pipeline entity rows, `modal/launch.rs` role drawer pickers), entity pills (`components::entity_pill` / `entity_pill_btn`) reuse soft `13%` fills from the existing `EXT_*` palette (`EXT_DOC` skills and instructions, `EXT_SHELL` hooks and scripts, `EXT_CODE` commands, subagents, and roles, `EXT_DATA` model, MCP servers, and scoped badges), `POS` for configured `.env.proto` integration status badges, and `ERR_B` / `ERR_T` (via `components::broken_pill`) solely for missing/broken entity references.
 
 ## 2. Typography
 
@@ -64,7 +68,7 @@ Inside the headless feed (`views/feed/*`), code, Bash commands, `/slash` command
 - Default widths: rail 300, inspector 310 (draggable, width persisted).
 - Radii: `--r-s` 4 (kbd, agent glyph) · `--r-m` 6 (buttons, inputs, rows) · `--r-l` 10 (cards, overlays) · `--r-pill` (filters).
 - Surfaces: `--depth` (`#0c0c0e`; window frame: header and rail), `--canvas` (`#131315`; work slab — center and inspector on the same plane, `--r-l`, `--line-2` border, `--s2` margin on right and bottom; divided inside by translucent `--line` `rgba(255,255,255,0.06)`), `--raised` (`#1b1b1e`; cards, selected row), `--overlay` (`#252529`; popovers, overlays, with shadow), `--line-2` (`rgba(255,255,255,0.105)`), `--decor` (`rgba(255,255,255,0.22)`), secondary button background `BTN_BG` (`rgba(255,255,255,0.035)`). Hover is translucent `--hover`, not a new elevation level. Dragged tab drop zone — `DROP` (`rgba(255,255,255,0.10)`, `--fg-3` border). Selected segmented-control item — `PICKED` (`rgba(255,255,255,0.10)`, `--decor` border).
-- Rail: sits on `--depth`; each project is a `--canvas` card with `--line` border (`--r-l`), project title `--t-title`, `needs_me` badge right-aligned. Session rows have 4px spacing. Selected row — `--line-2` border; background is its tag color, or `--overlay` when untagged (one step above the card). Session colour tags tint both rail rows (`theme::tag_tint`, 16% over `CANVAS`) and terminal tabs (`theme::tab_tag_bg`, opaque 16% over `CANVAS` inactive / 24% over `TERM_BG` active).
+- Rail: sits on `--depth`; each project is a `--canvas` card with `--line` border (`--r-l`), project title `--t-title`, `needs_me` badge right-aligned. Session rows have 4px spacing. Focused/selected row — 3px `--fg` left pill (6px vertical inset), `--fg-3` border, `600` title, filled `--fg` group badge (`--canvas` numeral) when 2+ groups exist, and its tag color or `--overlay` background when untagged. Other currently shown panes (splits and auxiliary OS windows) — 3px `--fg-3` left pill, `--decor` border, lifted `--overlay` / `--fg-3` group badge, and tag color or `--raised` background when untagged. Hidden background tabs show no pill or border and a transparent `--line-2` group badge. Session colour tags tint both rail rows (`theme::tag_tint`, 16% over `CANVAS`) and terminal tabs (`theme::tab_tag_bg`, opaque 16% over `CANVAS` inactive / 24% over `TERM_BG` active).
 
 ## 4. Components
 
@@ -139,7 +143,8 @@ Code: `model::needs_me` (`crates/ui/src/model.rs`), per-node aggregation — `vi
 | Sessions table | project overview, "why", resources | PR details |
 | Inspector | artifacts of the selected session | — ; visible only on Sessions tab, in terminal via Ctrl I |
 | PR screen | working with the session's PRs | inspector |
-| Pipelines tab | project pipelines, launch, run list | — |
+| Pipelines tab | project pipelines, launch, run list, entity cross-links | — |
+| Config tab | project/user agent instructions, skill bundles, hooks, settings/MCP/profiles, write-only `.env.proto` integrations | inspector |
 | Run screen | graph, current step and its actions, step history | inspector |
 | Node screen | machine: status, compact telemetry and facts, its projects (with active/history counts and disk usage), recent sessions | — |
 | Queue | attention | — |

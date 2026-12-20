@@ -204,6 +204,7 @@ pub fn view<'a>(
         >,
     >,
     project_commands: &[protoagent_core::project::ProjectCommand],
+    project_config: Option<&protoagent_core::project_config::ProjectConfig>,
 ) -> Element<'a, Msg> {
     let body: Element<'a, Msg> = match kind {
         Kind::Role { role, agents, .. } => {
@@ -214,6 +215,7 @@ pub fn view<'a>(
                 prompt,
                 catalogs,
                 project_commands,
+                project_config,
             )
         }
         Kind::Launch { agent } => launch_body(launch, agent, catalogs),

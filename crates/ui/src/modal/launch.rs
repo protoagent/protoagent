@@ -17,10 +17,12 @@ pub(super) fn role_drawer<'a>(
         >,
     >,
     project_commands: &[protoagent_core::project::ProjectCommand],
+    project_config: Option<&protoagent_core::project_config::ProjectConfig>,
 ) -> Element<'a, Msg> {
-    use components::{chip, Kind as K};
+    use components::{chip, entity_pill_btn, Kind as K};
     use iced::widget::text_editor;
-    use theme::SP4;
+    use protoagent_core::project_config::{ConfigScope, SkillKind};
+    use theme::{EXT_CODE, EXT_DOC, EXT_SHELL, SP4};
     let field = |name: &str, body: Element<'a, Msg>| -> Element<'a, Msg> {
         column![t(name, T_META, FG_2), body].spacing(SP1).into()
     };
@@ -104,36 +106,76 @@ pub(super) fn role_drawer<'a>(
                             T_META,
                             FG_3
                         ),
-                        if !project_commands.is_empty()
-                            && crate::persist::agent_caps(&f.agent).user_prompt
-                        {
-                            let mut chips = iced::widget::Row::new().spacing(SP1);
-                            for cmd in project_commands.iter().take(12) {
-                                let token = if cmd.kind == "agent" {
-                                    format!("@{}", cmd.name)
-                                } else {
-                                    format!("/{}", cmd.name)
-                                };
-                                let scoped = !cmd.allowed_tools.is_empty();
-                                let label = if scoped {
-                                    format!("{token} · scoped")
-                                } else {
-                                    token.clone()
-                                };
-                                chips = chips.push(chip(
-                                    &label,
-                                    None,
-                                    false,
-                                    Msg::Role(RoleMsg::InsertToken { token, scoped }),
-                                ));
+                        if crate::persist::agent_caps(&f.agent).user_prompt {
+                            let mut pills = iced::widget::Row::new().spacing(SP1);
+                            let mut shown = 0usize;
+                            if let Some(cfg) = project_config {
+                                for s in cfg.skills.iter().take(16) {
+                                    let (svg, accent, prefix) = match s.kind {
+                                        SkillKind::Skill => {
+                                            (components::ICON_SPARK, EXT_DOC, "/")
+                                        }
+                                        SkillKind::Command => {
+                                            (components::ICON_SLASH, EXT_CODE, "/")
+                                        }
+                                        SkillKind::Agent => {
+                                            (components::ICON_AT, EXT_CODE, "@")
+                                        }
+                                    };
+                                    let token = format!("{prefix}{}", s.name);
+                                    let scoped = !s.allowed_tools.is_empty();
+                                    let label = if scoped {
+                                        format!("{token} · scoped")
+                                    } else {
+                                        token.clone()
+                                    };
+                                    pills = pills.push(entity_pill_btn(
+                                        Some(svg),
+                                        label,
+                                        Some(accent),
+                                        true,
+                                        Msg::Role(RoleMsg::InsertToken { token, scoped }),
+                                    ));
+                                    shown += 1;
+                                }
                             }
-                            Element::from(
-                                column![
-                                    t("Project commands, skills & agents (scoped sets dontAsk):", theme::T_CAP, FG_3),
-                                    chips.wrap(),
-                                ]
-                                .spacing(SP1),
-                            )
+                            if shown == 0 {
+                                for cmd in project_commands.iter().take(12) {
+                                    let (svg, accent, prefix) = if cmd.kind == "agent" {
+                                        (components::ICON_AT, EXT_CODE, "@")
+                                    } else if cmd.kind == "command" {
+                                        (components::ICON_SLASH, EXT_CODE, "/")
+                                    } else {
+                                        (components::ICON_SPARK, EXT_DOC, "/")
+                                    };
+                                    let token = format!("{prefix}{}", cmd.name);
+                                    let scoped = !cmd.allowed_tools.is_empty();
+                                    let label = if scoped {
+                                        format!("{token} · scoped")
+                                    } else {
+                                        token.clone()
+                                    };
+                                    pills = pills.push(entity_pill_btn(
+                                        Some(svg),
+                                        label,
+                                        Some(accent),
+                                        true,
+                                        Msg::Role(RoleMsg::InsertToken { token, scoped }),
+                                    ));
+                                    shown += 1;
+                                }
+                            }
+                            if shown > 0 {
+                                Element::from(
+                                    column![
+                                        t("Project skills, commands & agents (scoped sets dontAsk):", theme::T_CAP, FG_3),
+                                        pills.wrap().vertical_spacing(SP1),
+                                    ]
+                                    .spacing(SP1),
+                                )
+                            } else {
+                                Element::from(space::horizontal().width(0))
+                            }
                         } else {
                             Element::from(space::horizontal().width(0))
                         }
@@ -158,6 +200,49 @@ pub(super) fn role_drawer<'a>(
                     |x| Msg::Role(RoleMsg::Launch(x)),
                     field,
                 ),
+                if let Some(cfg) = project_config {
+                    let mut seen_hooks = std::collections::BTreeSet::new();
+                    let mut hook_pills = iced::widget::Row::new().spacing(SP1);
+                    let mut any_hooks = false;
+                    for h in cfg.hooks.iter().filter(|h| h.scope == ConfigScope::Project) {
+                        if !seen_hooks.insert(h.rel_path.as_str()) {
+                            continue;
+                        }
+                        let active = crate::app::has_settings_arg(&f.launch.extra_args, &h.rel_path);
+                        let fname = std::path::Path::new(&h.rel_path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&h.rel_path);
+                        let text = if active {
+                            format!("{fname} · on")
+                        } else {
+                            fname.to_string()
+                        };
+                        hook_pills = hook_pills.push(entity_pill_btn(
+                            Some(components::ICON_HOOK),
+                            text,
+                            active.then_some(EXT_SHELL),
+                            true,
+                            Msg::Role(RoleMsg::ToggleHook {
+                                rel_path: h.rel_path.clone(),
+                            }),
+                        ));
+                        any_hooks = true;
+                    }
+                    if any_hooks {
+                        Element::from(
+                            column![
+                                t("Project hooks (--settings)", T_META, FG_2),
+                                hook_pills.wrap().vertical_spacing(SP1),
+                            ]
+                            .spacing(SP1),
+                        )
+                    } else {
+                        Element::from(space::horizontal().width(0))
+                    }
+                } else {
+                    Element::from(space::horizontal().width(0))
+                },
                 field(
                     "Extra arguments",
                     line("--add-dir ../shared", &f.launch.extra_args, |x| Msg::Role(RoleMsg::Extra(x)))

@@ -47,6 +47,47 @@ pub(crate) fn step<'a, K: PartialEq>(
     list.get(usize::try_from(i).ok()?)
 }
 
+/// Builds the [`protoagent_protocol::NewAssignment`] used when pressing `Run` on a skill or
+/// command in the Config tab: uses the user's default agent and launch options, attaches a linked
+/// role if present, and switches `Default` permissions to `DontAsk` for scoped entities.
+pub(crate) fn entity_run_assignment(
+    name: &str,
+    agent: &str,
+    mut opts: persist::LaunchOpts,
+    token: String,
+    role_id: Option<String>,
+    scoped: bool,
+) -> protoagent_protocol::NewAssignment {
+    opts.sanitize_for_agent(agent);
+    if scoped
+        && persist::agent_caps(agent)
+            .permissions
+            .is_some_and(|p| p.dont_ask_mode.is_some())
+    {
+        opts.perm = persist::Perm::DontAsk;
+    }
+    let caps = persist::agent_caps(agent);
+    let args = opts.args(agent);
+    let adhoc = role_id.is_none();
+    protoagent_protocol::NewAssignment {
+        name: name.to_string(),
+        unique_name: true,
+        agent: agent.to_string(),
+        adhoc,
+        args,
+        prompt: if caps.user_prompt {
+            token
+        } else {
+            String::new()
+        },
+        worktree: opts.worktree,
+        mem_max: opts.mem_max,
+        headless: opts.headless && caps.headless,
+        role: role_id.unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
 pub(crate) fn new_adhoc_session(
     d: &Daemon,
     path: &str,

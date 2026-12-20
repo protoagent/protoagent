@@ -711,6 +711,125 @@ fn scroll_in<'a, M: 'a>(content: impl Into<Element<'a, M>>, x: bool) -> Element<
         .into()
 }
 
+/// book / instructions file glyph
+pub const ICON_BOOK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>"##;
+
+/// hook / trigger glyph
+pub const ICON_HOOK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h8l-1 8 10-12h-8l1-8z"/></svg>"##;
+
+/// key / secret glyph
+pub const ICON_KEY: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>"##;
+
+/// plug / integration glyph
+pub const ICON_PLUG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>"##;
+
+/// disclosure chevron down
+pub const ICON_CHEV_DOWN: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"##;
+
+/// disclosure chevron right
+pub const ICON_CHEV_RIGHT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>"##;
+
+/// Compact neutral or soft category-tinted entity pill with an optional leading SVG icon.
+pub fn entity_pill<'a, M: 'a>(
+    svg_icon: Option<&'static str>,
+    text: impl Into<String>,
+    accent: Option<Color>,
+    mono: bool,
+) -> Element<'a, M> {
+    let (bg, border_c, fg, icon_c) = match accent {
+        Some(c) => (Color { a: 0.13, ..c }, Color { a: 0.30, ..c }, c, c),
+        None => (OVERLAY, LINE_2, FG_2, FG_3),
+    };
+    let mut r = row![].spacing(4).align_y(Alignment::Center);
+    if let Some(s) = svg_icon {
+        r = r.push(icon(s, 11.0, icon_c));
+    }
+    let label_el = t(text.into(), crate::theme::T_CAP, fg);
+    r = r.push(if mono { label_el.font(MONO) } else { label_el });
+    container(r)
+        .padding([2.0, 6.0])
+        .style(move |_| surface(bg, border_c, R_S))
+        .into()
+}
+
+/// Clickable variant of [`entity_pill`] with subtle hover feedback.
+pub fn entity_pill_btn<'a, M: Clone + 'a>(
+    svg_icon: Option<&'static str>,
+    text: impl Into<String>,
+    accent: Option<Color>,
+    mono: bool,
+    msg: M,
+) -> Element<'a, M> {
+    let (fg, icon_c) = match accent {
+        Some(c) => (c, c),
+        None => (FG_2, FG_3),
+    };
+    let mut r = row![].spacing(4).align_y(Alignment::Center);
+    if let Some(s) = svg_icon {
+        r = r.push(icon(s, 11.0, icon_c));
+    }
+    let label_el = t(text.into(), crate::theme::T_CAP, fg);
+    r = r.push(if mono { label_el.font(MONO) } else { label_el });
+    button(r)
+        .padding([2.0, 6.0])
+        .style(move |_, status| {
+            let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            let (bg, border_c) = match accent {
+                Some(c) => (
+                    Color {
+                        a: if hot { 0.22 } else { 0.13 },
+                        ..c
+                    },
+                    Color {
+                        a: if hot { 0.50 } else { 0.30 },
+                        ..c
+                    },
+                ),
+                None => (
+                    if hot { PICKED } else { OVERLAY },
+                    if hot { DECOR } else { LINE_2 },
+                ),
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: fg,
+                border: edge(border_c, R_S),
+                ..Default::default()
+            }
+        })
+        .on_press(msg)
+        .into()
+}
+
+/// Broken reference pill using the allowed error surface tokens.
+pub fn broken_pill<'a, M: 'a>(
+    svg_icon: Option<&'static str>,
+    text: impl Into<String>,
+) -> Element<'a, M> {
+    let mut r = row![].spacing(4).align_y(Alignment::Center);
+    if let Some(s) = svg_icon {
+        r = r.push(icon(s, 11.0, ERR_T));
+    }
+    r = r.push(t(text.into(), crate::theme::T_CAP, ERR_T).font(MONO));
+    container(r)
+        .padding([2.0, 6.0])
+        .style(|_| surface(ERR_B, Color { a: 0.45, ..ERR_T }, R_S))
+        .into()
+}
+
+/// Small scope pill (`project` / `user ~`).
+pub fn scope_pill<'a, M: 'a>(label: &'static str, is_user: bool) -> Element<'a, M> {
+    let (bg, line, fg) = if is_user {
+        (PICKED, DECOR, FG_2)
+    } else {
+        (CANVAS, LINE, FG_3)
+    };
+    container(t(label, crate::theme::T_CAP, fg))
+        .padding([1.0, 5.0])
+        .style(move |_| surface(bg, line, R_S))
+        .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::initials;

@@ -154,6 +154,7 @@ impl Manager {
         // queued before the reader starts: the first message comes before any output
         if let Some(line) = &first_input {
             session.queue_echo(line.as_bytes());
+            session.user_input(line.as_bytes());
         }
         // the child is cloned out: `spawn_reader` reads `info`, and the lock order is
         // info, then child (`Registry` doc comment)
@@ -182,7 +183,9 @@ impl Manager {
     }
 
     /// Background session id discovery (for all clients and for resume-on-start).
-    /// An agent may create the session only after the first request — wait up to 10 min.
+    /// An agent may create its conversation only after the first prompt — keep polling with
+    /// backoff for as long as the session runs (for `agy`, prefer exact open-FD ownership so
+    /// idle unlinked tabs cannot claim another tab's conversation).
     /// Found id → written to the session (sessions.json) and to the assignment file.
     pub(super) fn spawn_discovery(
         &self,
@@ -192,6 +195,9 @@ impl Manager {
         cwd: String,
     ) {
         let name = session.name.clone();
+        let session_pid = session.child.lock().unwrap().as_ref().map(|c| c.pid);
+        let agy_data_dir = (session.kind == protoagent_core::agent::AgentKind::Agy)
+            .then(|| protoagent_core::detect::agy_data_dir_from_db(&profile.detect.db));
         let session = Arc::clone(session);
         let reg = self.reg.clone();
         let mgr_assign_lock = self.assign_lock.clone();
@@ -199,53 +205,79 @@ impl Manager {
             .name(format!("discover-{}", session.name))
             .spawn(move || {
                 let workdir = session.workdir.to_string_lossy().to_string();
-                let deadline = std::time::Instant::now() + Duration::from_secs(600);
+                let started = std::time::Instant::now();
                 let store = protoagent_core::store::Store::open_in(&reg.home, &workdir).ok();
                 let mut marker = marker;
-                // a new file might belong to a concurrent launch's conversation —
-                // skip that id and keep looking
-                let sid = loop {
-                    let left = deadline.saturating_duration_since(std::time::Instant::now());
-                    let Ok(sid) = protoagent_core::detect::discover_until(
-                        &profile,
-                        &cwd,
-                        &marker,
-                        left,
-                        || {
-                            reg.shutdown.load(Ordering::Relaxed)
-                                || session.status() != Status::Running
-                                || !session.info.lock().unwrap().agent_session_id.is_empty()
-                                || !reg
-                                    .get(&session.name)
-                                    .is_ok_and(|cur| Arc::ptr_eq(&cur, &session))
-                        },
-                    ) else {
-                        return;
-                    };
-                    let taken = reg.sid_taken(&sid, &session.name)
+                let mut stopped = || {
+                    reg.shutdown.load(Ordering::Relaxed)
+                        || session.status() != Status::Running
+                        || !session.info.lock().unwrap().agent_session_id.is_empty()
+                        || !reg
+                            .get(&session.name)
+                            .is_ok_and(|cur| Arc::ptr_eq(&cur, &session))
+                };
+                let taken_in_registry_or_store = |sid: &str| {
+                    reg.sid_taken(sid, &session.name)
                         || store.as_ref().is_some_and(|st| {
                             st.list().unwrap_or_default().iter().any(|o| {
                                 o.agent_session_id == sid
                                     && o.id != session.name
                                     && o.name != session.name
                             })
-                        });
-                    if !taken {
-                        break sid;
+                        })
+                };
+                // a new file might belong to a concurrent launch's conversation —
+                // skip that id and keep looking
+                let sid = loop {
+                    if stopped() {
+                        return;
                     }
-                    marker.push_known(sid);
+                    if let (Some(pid), Some(data_dir)) = (session_pid, agy_data_dir.as_deref()) {
+                        if let Some(sid) =
+                            protoagent_core::detect::agy_session_id_for_pid(pid, data_dir)
+                        {
+                            if !taken_in_registry_or_store(&sid) {
+                                break sid;
+                            }
+                        }
+                    }
+                    match protoagent_core::detect::probe(&profile, &cwd, &marker) {
+                        Ok(Some(sid)) => {
+                            let taken = taken_in_registry_or_store(&sid)
+                                || agy_data_dir.as_deref().is_some_and(|d| {
+                                    other_agy_session_owns(&reg, &session.name, d, &sid)
+                                });
+                            if !taken {
+                                break sid;
+                            }
+                            marker.push_known(sid);
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            if agy_data_dir.is_none() {
+                                return;
+                            }
+                        }
+                    }
+                    let wait = discovery_poll_interval(started.elapsed());
+                    if sleep_unless_stopped(wait, &mut stopped) {
+                        return;
+                    }
                 };
                 // the session might have been recreated in the meantime (ensure) — write to the current one
+                let mut set_live = false;
                 if let Ok(cur) = reg.get(&session.name) {
                     let mut info = cur.info.lock().unwrap();
                     if info.agent_session_id.is_empty() {
                         info.agent_session_id = sid.clone();
+                        set_live = true;
                     }
                 }
                 reg.persist();
+                let mut changed = false;
                 if let Some(store) = store {
                     let proj_lock = mgr_assign_lock.for_project(&store.workdir);
-                    let mut changed = false;
                     {
                         let _guard = proj_lock.lock().unwrap();
                         if let Ok(mut a) = store.get(&session.name) {
@@ -256,15 +288,68 @@ impl Manager {
                             }
                         }
                     }
-                    if changed {
-                        reg.projects_changed();
-                    }
+                }
+                if changed {
+                    reg.projects_changed();
+                } else if set_live {
+                    reg.notify();
                 }
             });
         if let Err(e) = spawned {
             dwarn!("daemon", "{name}: discovery thread did not start: {e}");
         }
     }
+}
+
+/// Polling interval for background session id discovery, backing off as the session stays idle.
+fn discovery_poll_interval(elapsed: Duration) -> Duration {
+    if elapsed < Duration::from_secs(60) {
+        Duration::from_millis(500)
+    } else if elapsed < Duration::from_secs(600) {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_secs(5)
+    }
+}
+
+/// Sleeps for `wait` in 100 ms steps; returns `true` immediately if `stop` triggers.
+fn sleep_unless_stopped(wait: Duration, stop: &mut impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        if stop() {
+            return true;
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(100)));
+    }
+}
+
+/// True if another running `agy` session owns `sid` via open conversation/presence files.
+/// Lock order: `SESSIONS` -> `CHILD`, released before `/proc` reads.
+fn other_agy_session_owns(
+    reg: &Registry,
+    self_name: &str,
+    data_dir: &std::path::Path,
+    sid: &str,
+) -> bool {
+    let pids: Vec<i32> = {
+        let sessions = reg.sessions.read().unwrap();
+        sessions
+            .values()
+            .filter(|s| {
+                s.name != self_name
+                    && s.status() == Status::Running
+                    && s.kind == protoagent_core::agent::AgentKind::Agy
+            })
+            .filter_map(|s| s.child.lock().unwrap().as_ref().map(|c| c.pid))
+            .collect()
+    };
+    pids.into_iter().any(|pid| {
+        protoagent_core::detect::agy_session_id_for_pid(pid, data_dir).as_deref() == Some(sid)
+    })
 }
 
 /// The command line of a session start, the agent session id it runs under (empty: not
@@ -565,5 +650,52 @@ mod tests {
                 )
             )
         );
+    }
+
+    #[test]
+    fn discovery_poll_interval_backs_off() {
+        assert_eq!(
+            discovery_poll_interval(Duration::from_secs(0)),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            discovery_poll_interval(Duration::from_secs(59)),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            discovery_poll_interval(Duration::from_secs(60)),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            discovery_poll_interval(Duration::from_secs(599)),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            discovery_poll_interval(Duration::from_secs(600)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            discovery_poll_interval(Duration::from_secs(3600)),
+            Duration::from_secs(5)
+        );
+    }
+
+    #[test]
+    fn sleep_unless_stopped_exits_promptly() {
+        let t0 = std::time::Instant::now();
+        let mut checks = 0u32;
+        let stopped = sleep_unless_stopped(Duration::from_secs(30), &mut || {
+            checks += 1;
+            checks >= 2
+        });
+        assert!(stopped);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "should exit promptly, elapsed {:?}",
+            t0.elapsed()
+        );
+
+        let mut never = || false;
+        assert!(!sleep_unless_stopped(Duration::from_millis(10), &mut never));
     }
 }

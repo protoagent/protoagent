@@ -4,11 +4,83 @@
 use super::{Activity, LinkedPr, ModelUsage, Origin, Step, Turn, Usage};
 use crate::command_tracker::CommandTracker;
 use crate::detect::clean_prompt;
-use crate::extract::{
-    codex_message_text, codex_output_failed, codex_running_session_id, codex_session_id,
-    codex_shell_cmd, gh_target,
-};
 use serde_json::Value;
+
+pub(crate) fn codex_shell_cmd(raw_args: &str, args_val: &Value) -> Option<String> {
+    let parsed;
+    let obj = if args_val.is_object() {
+        args_val
+    } else {
+        parsed = serde_json::from_str::<Value>(raw_args).ok()?;
+        &parsed
+    };
+    if let Some(s) = obj["command"].as_str().or_else(|| obj["cmd"].as_str()) {
+        return (!s.is_empty()).then(|| s.to_string());
+    }
+    if let Some(arr) = obj["command"].as_array() {
+        let parts: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+        if !parts.is_empty() {
+            return Some(parts.join(" "));
+        }
+    }
+    None
+}
+
+pub(crate) fn codex_session_id(raw_args: &str, args_val: &Value) -> Option<String> {
+    let parsed;
+    let obj = if args_val.is_object() {
+        args_val
+    } else {
+        parsed = serde_json::from_str::<Value>(raw_args).ok()?;
+        &parsed
+    };
+    let val = &obj["session_id"];
+    if let Some(n) = val.as_u64() {
+        return Some(n.to_string());
+    }
+    val.as_str().filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+pub(crate) fn codex_running_session_id(output: &str) -> Option<&str> {
+    const MARKER: &str = "running with session ID ";
+    output.lines().find_map(|line| {
+        let (_, rest) = line.split_once(MARKER)?;
+        rest.split_whitespace()
+            .next()
+            .map(|s| s.trim_end_matches(['.', ',', ')']))
+            .filter(|s| !s.is_empty())
+    })
+}
+
+pub(crate) fn codex_output_failed(output: &str) -> bool {
+    if let Ok(v) = serde_json::from_str::<Value>(output) {
+        if let Some(code) = v["metadata"]["exit_code"]
+            .as_i64()
+            .or_else(|| v["exit_code"].as_i64())
+        {
+            return code != 0;
+        }
+    }
+    output
+        .lines()
+        .find_map(|l| l.strip_prefix("Process exited with code "))
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .is_some_and(|code| code != 0)
+}
+
+pub(crate) fn codex_message_text(content: &Value) -> Option<String> {
+    if let Some(s) = content.as_str() {
+        return (!s.trim().is_empty()).then(|| s.to_string());
+    }
+    let arr = content.as_array()?;
+    let joined: String = arr
+        .iter()
+        .filter(|item| matches!(item["type"].as_str(), Some("output_text" | "text")))
+        .filter_map(|item| item["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!joined.trim().is_empty()).then_some(joined)
+}
 
 #[derive(Debug, Clone)]
 struct PendingShell {
@@ -140,26 +212,6 @@ fn parse_patch_edits(
     out
 }
 
-fn pr_from_cmd(cmd: &str, output: &str) -> Option<(u64, String, String)> {
-    let action = if cmd.contains("gh pr create") {
-        "created"
-    } else if cmd.contains("gh pr merge") {
-        "merged"
-    } else {
-        return None;
-    };
-    let (number, url) = output.split_whitespace().find_map(|w| {
-        let w = w.trim_end_matches(['.', ',', ';', ')', '"', '\'']);
-        let (kind, base) = gh_target(w)?;
-        if kind != "pr" {
-            return None;
-        }
-        let number: u64 = base.rsplit('/').next()?.parse().ok()?;
-        Some((number, base))
-    })?;
-    Some((number, url, action.to_string()))
-}
-
 fn push_turn(turns: &mut Vec<Turn>, last_at: &mut Vec<String>, msg: &str, at: String) {
     let from = if msg.starts_with('/') {
         Origin::Command
@@ -234,7 +286,8 @@ fn complete_shell(
         *st_failed = failed;
     }
     if !failed {
-        if let Some((number, url, action)) = pr_from_cmd(&shell.cmd, output) {
+        if let Some((number, url, action)) = crate::extract::pr_step_from_shell(&shell.cmd, output)
+        {
             turn.steps.push(Step::Pr {
                 number,
                 url: url.clone(),

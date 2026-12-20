@@ -3,22 +3,95 @@
 use crate::workspace::{At, Win, Zone};
 use crate::*;
 
+use std::sync::Arc;
+
+/// Width in pixels of each auto-scroll trigger zone at the edges of an overflowing tab strip.
+const STRIP_EDGE_ZONE: f32 = 36.0;
+/// Scroll step in pixels per auto-scroll tick while dragging inside [`STRIP_EDGE_ZONE`].
+const STRIP_EDGE_STEP_PX: f32 = 18.0;
+
+/// Original position and preview state of the tab being dragged, for `Escape`-to-cancel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabDragOrigin {
+    pub pane: At,
+    pub index: usize,
+    pub was_preview: bool,
+}
+
+/// Active tab currently armed/dragged from a strip together with its original position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DraggedTab {
+    pub key: SessionKey,
+    pub origin: TabDragOrigin,
+}
+
+/// Active edge auto-scroll state while dragging over an overflowing tab strip.
+#[derive(Debug, Clone)]
+pub struct StripEdgeScroll {
+    pub layout: Arc<crate::strip::Layout>,
+    pub local_x: f32,
+    pub delta_px: f32,
+}
+
+/// Active pointer drag inside a specific tab strip (and its optional edge auto-scroll).
+#[derive(Debug, Clone)]
+pub struct StripDragState {
+    pub pane: At,
+    pub edge_scroll: Option<StripEdgeScroll>,
+}
+
 /// The tab strips' pointer state: a tab being dragged (armed by a press on it), the zone under
-/// the cursor, a tab's open menu.
+/// the cursor, a tab's open menu, and live strip-reorder tracking.
 #[derive(Debug, Default)]
 pub struct TabDrag {
-    pub tab: Option<SessionKey>,
+    pub(crate) tab: Option<DraggedTab>,
     pub over: Option<(At, Zone)>,
     /// the tab whose right-click menu is open
     pub menu: Option<(At, usize)>,
     /// the cursor in the window while a session is dragged: its ghost follows it
     pub at: Option<(iced::window::Id, iced::Point)>,
+    /// active drag inside a strip; `Some` hides the floating drag ghost and holds edge auto-scroll
+    pub(crate) strip: Option<StripDragState>,
+    /// bumped on every live reorder or external preview slot change to reject stale layouts
+    pub(crate) layout_gen: u64,
+}
+
+impl TabDrag {
+    /// The tab strip the cursor is currently dragging inside, if any.
+    pub(crate) fn in_strip(&self) -> Option<At> {
+        self.strip.as_ref().map(|s| s.pane)
+    }
+
+    /// Whether edge auto-scroll is currently active on an overflowing tab strip.
+    pub(crate) fn has_edge_scroll(&self) -> bool {
+        self.strip.as_ref().is_some_and(|s| s.edge_scroll.is_some())
+    }
+
+    /// Stops any active edge auto-scroll without clearing the rest of the drag state.
+    pub(crate) fn stop_edge_scroll(&mut self) {
+        if let Some(strip) = self.strip.as_mut() {
+            strip.edge_scroll = None;
+        }
+    }
+
+    /// Clears all active drag state (leaving `menu` untouched) and bumps `layout_gen`.
+    pub fn clear_drag(&mut self) {
+        self.tab = None;
+        self.over = None;
+        self.at = None;
+        self.strip = None;
+        self.layout_gen = self.layout_gen.wrapping_add(1);
+    }
 }
 
 impl App {
     /// The session being dragged onto the groups: a tab, or a rail row.
     pub(crate) fn dragged(&self) -> Option<&SessionKey> {
-        self.tab_drag.tab.as_ref().or(self.rail.drag.sess.as_ref())
+        self.tab_drag
+            .tab
+            .as_ref()
+            .map(|t| &t.key)
+            .or(self.rail.drag.sess.as_ref())
     }
 
     /// Whether any pointer drag is on: a session (tab or rail row), a project, a panel edge,
@@ -38,11 +111,29 @@ pub enum PaneMsg {
     ShowTerminals,
     /// a press on a tab: bring it forward and arm its drag
     TabPress(At, usize),
+    /// bring a tab forward without arming a drag (e.g. hidden-tab overflow counters)
+    ActivateTab(At, usize),
     /// the cursor entered / left a group's drop zone while a session is dragged
     DropHover(At, Zone),
     DropLeave(At, Zone),
     /// released over a drop zone
     Drop(At, Zone),
+    /// pointer moved inside a tab strip while dragging a session
+    StripDrag {
+        pane: At,
+        layout: Arc<crate::strip::Layout>,
+        offset: f32,
+        local_x: f32,
+        layout_gen: u64,
+    },
+    /// pointer left a tab strip while dragging a session
+    StripLeave(At),
+    /// pointer released over a tab strip while dragging a session
+    StripRelease(At),
+    /// periodic tick driving edge auto-scroll on an overflowing tab strip
+    StripAutoScroll,
+    /// Escape pressed while dragging a tab: restore origin and preview state
+    CancelDrag,
     /// a double click on a tab: it stops being the preview
     PinTab(At, usize),
     /// a tab's right-click menu: open on it, or closed
@@ -81,10 +172,27 @@ impl App {
             PaneMsg::TabPress(pane, i) => {
                 let prev = self.ws.focused_key().cloned();
                 self.ws.activate(pane, i);
-                self.tab_drag.tab = self.ws.focused_key().cloned();
+                self.tab_drag.clear_drag();
+                if let Some(key) = self.ws.focused_key().cloned() {
+                    let origin = TabDragOrigin {
+                        pane,
+                        index: self.ws.get(pane).map_or(i, |g| g.active),
+                        was_preview: self.ws.is_preview(&key),
+                    };
+                    self.tab_drag.tab = Some(DraggedTab { key, origin });
+                }
+                self.unfocus_for_pane(prev.as_ref())
+            }
+            PaneMsg::ActivateTab(pane, i) => {
+                let prev = self.ws.focused_key().cloned();
+                self.ws.activate(pane, i);
+                self.tab_drag.clear_drag();
                 self.unfocus_for_pane(prev.as_ref())
             }
             PaneMsg::DropHover(pane, zone) => {
+                if !matches!(zone, Zone::Tab(_)) {
+                    self.tab_drag.strip = None;
+                }
                 self.tab_drag.over = Some((pane, zone));
                 Task::none()
             }
@@ -95,23 +203,102 @@ impl App {
                 }
                 Task::none()
             }
-            PaneMsg::Drop(pane, zone) => {
-                let dragged = self.tab_drag.tab.take().or(self.rail.drag.sess.take());
-                self.tab_drag.over = None;
+            PaneMsg::Drop(pane, zone) => self.commit_tab_drop(pane, zone),
+            PaneMsg::StripDrag {
+                pane,
+                mut layout,
+                offset,
+                local_x,
+                layout_gen,
+            } => {
+                if layout_gen != self.tab_drag.layout_gen {
+                    // Still keep `edge_scroll` synced with the latest pointer X so a concurrent
+                    // `StripAutoScroll` bump cannot leave auto-scrolling stuck after the cursor
+                    // returns to the interior of the strip.
+                    if let Some(strip) = self.tab_drag.strip.as_mut().filter(|s| s.pane == pane) {
+                        if let Some(es) = strip.edge_scroll.as_mut() {
+                            let active = self.ws.get(pane).map_or(0, |g| g.active);
+                            let cur_offset = self.strips.offset(&pane, &es.layout, active);
+                            match es.layout.edge_scroll_delta(
+                                cur_offset,
+                                local_x,
+                                STRIP_EDGE_ZONE,
+                                STRIP_EDGE_STEP_PX,
+                            ) {
+                                Some(delta_px) => {
+                                    es.local_x = local_x;
+                                    es.delta_px = delta_px;
+                                }
+                                None => strip.edge_scroll = None,
+                            }
+                        }
+                    }
+                    return Task::none();
+                }
+                self.apply_strip_drag(pane, &mut layout, offset, local_x);
+                Task::none()
+            }
+            PaneMsg::StripLeave(pane) => {
+                if self.tab_drag.strip.as_ref().is_some_and(|s| s.pane == pane) {
+                    self.tab_drag.strip = None;
+                }
+                if matches!(self.tab_drag.over, Some((p, Zone::Tab(_))) if p == pane) {
+                    self.tab_drag.over = None;
+                    self.tab_drag.layout_gen = self.tab_drag.layout_gen.wrapping_add(1);
+                }
+                Task::none()
+            }
+            PaneMsg::StripRelease(pane) => {
+                if let Some((p, z @ Zone::Tab(_))) = self.tab_drag.over {
+                    if p == pane {
+                        return self.commit_tab_drop(pane, z);
+                    }
+                }
+                self.tab_drag.clear_drag();
+                self.rail.drag.sess = None;
                 self.layout.panel_drag = None;
-                let Some(session) = dragged else {
+                Task::none()
+            }
+            PaneMsg::StripAutoScroll => {
+                let Some((pane, mut es)) = self
+                    .tab_drag
+                    .strip
+                    .as_mut()
+                    .and_then(|s| s.edge_scroll.take().map(|es| (s.pane, es)))
+                else {
                     return Task::none();
                 };
-                let project = match self.ws.project_of(&session) {
-                    Some(p) => p,
-                    None => match self.find(&session) {
-                        Some((p, _)) => p.key(),
-                        None => return Task::none(),
-                    },
-                };
-                if self.ws.place(&project, &session, pane, zone) {
-                    return self.attached(project, session);
+                if self.dragged().is_none() {
+                    return Task::none();
                 }
+                let Some(active) = self.ws.get(pane).map(|g| g.active) else {
+                    return Task::none();
+                };
+                let alive = self.ws.all_panes();
+                self.strips
+                    .scroll(pane, &es.layout, active, es.delta_px, |p| alive.contains(p));
+                let new_offset = self.strips.offset(&pane, &es.layout, active);
+                self.apply_strip_drag(pane, &mut es.layout, new_offset, es.local_x);
+                Task::none()
+            }
+            PaneMsg::CancelDrag => {
+                if let Some(DraggedTab {
+                    key: session,
+                    origin,
+                }) = self.tab_drag.tab.take()
+                {
+                    if let Some((cur_pane, cur_idx)) = self.ws.locate(&session) {
+                        if cur_pane == origin.pane && cur_idx != origin.index {
+                            self.ws.reorder_tab(origin.pane, cur_idx, origin.index);
+                        }
+                        if origin.was_preview {
+                            self.ws.restore_preview(origin.pane, &session);
+                        }
+                    }
+                }
+                self.tab_drag.clear_drag();
+                self.rail.drag.sess = None;
+                self.layout.panel_drag = None;
                 Task::none()
             }
             PaneMsg::PinTab(pane, i) => {
@@ -222,6 +409,133 @@ impl App {
         }
     }
 
+    fn commit_tab_drop(&mut self, pane: At, zone: Zone) -> Task<Msg> {
+        let dragged = self
+            .tab_drag
+            .tab
+            .take()
+            .map(|t| t.key)
+            .or_else(|| self.rail.drag.sess.take());
+        self.tab_drag.clear_drag();
+        self.layout.panel_drag = None;
+        let Some(session) = dragged else {
+            return Task::none();
+        };
+        let project = match self.ws.project_of(&session) {
+            Some(p) => p,
+            None => match self.find(&session).map(|(p, _)| p.key()).or_else(|| {
+                self.node(&session.node)
+                    .home
+                    .cards
+                    .iter()
+                    .find(|c| c.assignments.iter().any(|a| a.id == session.id))
+                    .map(data::HomeCard::key)
+            }) {
+                Some(p) => p,
+                None => return Task::none(),
+            },
+        };
+        if self.ws.place(&project, &session, pane, zone) {
+            return self.attached(project, session);
+        }
+        Task::none()
+    }
+
+    fn apply_strip_drag(
+        &mut self,
+        pane: At,
+        layout: &mut Arc<crate::strip::Layout>,
+        offset: f32,
+        local_x: f32,
+    ) {
+        let Some(dragged) = self.tab_drag.tab.as_ref().map(|t| &t.key).or(self
+            .rail
+            .drag
+            .sess
+            .as_ref())
+        else {
+            self.tab_drag.strip = None;
+            return;
+        };
+        let Some(tab_len) = self.ws.get(pane).map(|g| g.tabs.len()) else {
+            self.tab_drag.clear_drag();
+            return;
+        };
+        let content_x = local_x + offset;
+        let mut layout_matches_next_view = true;
+
+        match self.ws.locate(dragged) {
+            Some((from_pane, cur)) if from_pane == pane => {
+                if self.tab_drag.over.is_some() {
+                    self.tab_drag.over = None;
+                }
+                if layout.tab_count() != tab_len {
+                    self.tab_drag.strip = Some(StripDragState {
+                        pane,
+                        edge_scroll: None,
+                    });
+                    return;
+                }
+                let target = layout.reorder_target(cur, content_x);
+                if target != cur && self.ws.reorder_tab(pane, cur, target) {
+                    self.ws.pin(dragged);
+                    Arc::make_mut(layout).move_tab(cur, target);
+                    self.strips.sync_active(pane, layout, target);
+                    self.tab_drag.layout_gen = self.tab_drag.layout_gen.wrapping_add(1);
+                }
+            }
+            _ => {
+                let previewing_here =
+                    matches!(self.tab_drag.over, Some((p, Zone::Tab(_))) if p == pane);
+                if previewing_here {
+                    if let Some((_, Zone::Tab(cur_slot))) = self.tab_drag.over {
+                        if layout.tab_count() != tab_len + 1 {
+                            self.tab_drag.strip = Some(StripDragState {
+                                pane,
+                                edge_scroll: None,
+                            });
+                            return;
+                        }
+                        let next_slot = layout.reorder_target(cur_slot, content_x);
+                        if next_slot != cur_slot {
+                            self.tab_drag.over = Some((pane, Zone::Tab(next_slot)));
+                            Arc::make_mut(layout).move_tab(cur_slot, next_slot);
+                            self.tab_drag.layout_gen = self.tab_drag.layout_gen.wrapping_add(1);
+                        }
+                    }
+                } else {
+                    if layout.tab_count() != tab_len {
+                        self.tab_drag.strip = Some(StripDragState {
+                            pane,
+                            edge_scroll: None,
+                        });
+                        return;
+                    }
+                    let slot = layout.insert_slot(content_x);
+                    self.tab_drag.over = Some((pane, Zone::Tab(slot)));
+                    self.tab_drag.layout_gen = self.tab_drag.layout_gen.wrapping_add(1);
+                    // Wait for the next view with the spliced preview tab before auto-scrolling.
+                    layout_matches_next_view = false;
+                }
+            }
+        }
+
+        let edge_scroll = if layout_matches_next_view {
+            let active = self.ws.get(pane).map_or(0, |g| g.active);
+            let cur_offset = self.strips.offset(&pane, layout, active);
+            layout
+                .edge_scroll_delta(cur_offset, local_x, STRIP_EDGE_ZONE, STRIP_EDGE_STEP_PX)
+                .map(|delta_px| StripEdgeScroll {
+                    layout: Arc::clone(layout),
+                    local_x,
+                    delta_px,
+                })
+        } else {
+            None
+        };
+        self.tab_drag.strip = Some(StripDragState { pane, edge_scroll });
+    }
+
     /// After closing a pane/tab: prune orphaned PR viewer and activity entries, and if no
     /// terminals remain, return to the project screen.
     pub(crate) fn after_close(&mut self) -> Task<Msg> {
@@ -239,5 +553,357 @@ impl App {
             };
         }
         Task::none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::strip::Layout;
+
+    fn app_with_card(path: &str, ids: &[&str]) -> App {
+        let mut app = App::default();
+        app.local_node().home.cards.push(data::HomeCard {
+            path: path.into(),
+            assignments: ids
+                .iter()
+                .map(|id| Assignment {
+                    id: (*id).into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        app
+    }
+
+    fn equal_layout(width: f32, tab_w: f32, count: usize) -> Arc<Layout> {
+        let edges = (0..=count).map(|i| i as f32 * tab_w).collect();
+        Arc::new(Layout {
+            name: tab_w,
+            edges,
+            width,
+        })
+    }
+
+    fn tab_ids(app: &App, pane: At) -> Vec<&str> {
+        app.ws
+            .get(pane)
+            .expect("pane exists")
+            .tabs
+            .iter()
+            .map(|k| k.id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn intra_group_drag_reorders_live_pins_on_move_and_rejects_stale_gen() {
+        let mut app = app_with_card("/p", &["a", "b", "c"]);
+        let p = ProjectKey::local("/p");
+        let [a, b, c] = ["a", "b", "c"].map(SessionKey::local);
+        app.ws.open(&p, &a, None);
+        app.ws.open(&p, &b, None);
+        app.ws.preview(&p, &c);
+        let (pane, _) = app.ws.locate(&a).expect("pane");
+
+        // Press preview tab `c` (index 2); moving without crossing a midpoint leaves it preview.
+        let _ = app.handle(Msg::Pane(PaneMsg::TabPress(pane, 2)));
+        let gen0 = app.tab_drag.layout_gen;
+        let lay = equal_layout(300.0, 100.0, 3);
+        let _ = app.handle(Msg::Pane(PaneMsg::StripDrag {
+            pane,
+            layout: Arc::clone(&lay),
+            offset: 0.0,
+            local_x: 220.0,
+            layout_gen: gen0,
+        }));
+        assert_eq!(tab_ids(&app, pane), ["a", "b", "c"]);
+        assert!(app.ws.is_preview(&c));
+
+        // Drag left past midpoint of `a` (50.0) -> `c` moves to index 0 and is pinned.
+        let _ = app.handle(Msg::Pane(PaneMsg::StripDrag {
+            pane,
+            layout: Arc::clone(&lay),
+            offset: 0.0,
+            local_x: 40.0,
+            layout_gen: gen0,
+        }));
+        assert_eq!(tab_ids(&app, pane), ["c", "a", "b"]);
+        assert_eq!(app.ws.focused_key(), Some(&c));
+        assert!(!app.ws.is_preview(&c));
+        let gen1 = app.tab_drag.layout_gen;
+        assert_ne!(gen1, gen0);
+
+        // Stale gen event with the old layout is ignored.
+        let _ = app.handle(Msg::Pane(PaneMsg::StripDrag {
+            pane,
+            layout: lay,
+            offset: 0.0,
+            local_x: 260.0,
+            layout_gen: gen0,
+        }));
+        assert_eq!(tab_ids(&app, pane), ["c", "a", "b"]);
+
+        // Fresh gen moves right past midpoint of `b` (250.0) -> back to index 2.
+        let updated = equal_layout(300.0, 100.0, 3);
+        let _ = app.handle(Msg::Pane(PaneMsg::StripDrag {
+            pane,
+            layout: updated,
+            offset: 0.0,
+            local_x: 260.0,
+            layout_gen: gen1,
+        }));
+        assert_eq!(tab_ids(&app, pane), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn cancel_drag_restores_origin_and_preview_state() {
+        let mut app = app_with_card("/p", &["a", "b", "c"]);
+        let p = ProjectKey::local("/p");
+        let [a, b, c] = ["a", "b", "c"].map(SessionKey::local);
+        app.ws.open(&p, &a, None);
+        app.ws.open(&p, &b, None);
+        app.ws.preview(&p, &c);
+        let (pane, _) = app.ws.locate(&a).expect("pane");
+
+        let _ = app.handle(Msg::Pane(PaneMsg::TabPress(pane, 2)));
+        let layout_gen = app.tab_drag.layout_gen;
+        let _ = app.handle(Msg::Pane(PaneMsg::StripDrag {
+            pane,
+            layout: equal_layout(300.0, 100.0, 3),
+            offset: 0.0,
+            local_x: 40.0,
+            layout_gen,
+        }));
+        assert_eq!(tab_ids(&app, pane), ["c", "a", "b"]);
+        assert!(!app.ws.is_preview(&c));
+
+        let _ = app.handle(Msg::Pane(PaneMsg::CancelDrag));
+        assert_eq!(tab_ids(&app, pane), ["a", "b", "c"]);
+        assert!(app.ws.is_preview(&c), "preview restored on Escape");
+        assert!(app.dragged().is_none());
+        assert!(app.tab_drag.in_strip().is_none());
+    }
+
+    #[test]
+    fn cross_group_drag_previews_slot_keeps_source_alive_and_commits_on_release() {
+        let mut app = app_with_card("/p", &["a", "b", "c"]);
+        let p = ProjectKey::local("/p");
+        let [a, b, c] = ["a", "b", "c"].map(SessionKey::local);
+        app.ws.open(&p, &a, None);
+        app.ws.open(&p, &b, None);
+        app.ws.open(&p, &c, Some(pane_grid::Axis::Vertical));
+        let (left, _) = app.ws.locate(&a).expect("left");
+        let (right, _) = app.ws.locate(&c).expect("right");
+
+        // Drag lone tab `c` from right onto left's strip at x=120 (slot 1 between a and b).
+        let _ = app.handle(Msg::Pane(PaneMsg::TabPress(right, 0)));
+        let gen0 = app.tab_drag.layout_gen;
+        let _ = app.handle(Msg::Pane(PaneMsg::StripDrag {
+            pane: left,
+            layout: equal_layout(300.0, 100.0, 2),
+            offset: 0.0,
+            local_x: 120.0,
+            layout_gen: gen0,
+        }));
+        assert_eq!(app.tab_drag.over, Some((left, Zone::Tab(1))));
+        assert_eq!(app.tab_drag.in_strip(), Some(left));
+        // Source single-tab pane stays alive until drop commits.
+        assert_eq!(app.ws.locate(&c), Some((right, 0)));
+        assert_eq!(app.ws.panes().len(), 2);
+
+        // Next frame has spliced preview (len + 1 = 3). Sweep left past midpoint of slot 0 (50.0).
+        let gen1 = app.tab_drag.layout_gen;
+        assert_ne!(gen1, gen0);
+        let _ = app.handle(Msg::Pane(PaneMsg::StripDrag {
+            pane: left,
+            layout: equal_layout(300.0, 100.0, 3),
+            offset: 0.0,
+            local_x: 30.0,
+            layout_gen: gen1,
+        }));
+        assert_eq!(app.tab_drag.over, Some((left, Zone::Tab(0))));
+        assert_eq!(app.ws.locate(&c), Some((right, 0)));
+
+        // Release commits `c` at slot 0 and closes the empty right pane.
+        let _ = app.handle(Msg::Pane(PaneMsg::StripRelease(left)));
+        assert_eq!(tab_ids(&app, left), ["c", "a", "b"]);
+        assert_eq!(app.ws.panes().len(), 1);
+        assert!(app.dragged().is_none());
+    }
+
+    #[test]
+    fn rail_session_drops_at_previewed_strip_slot() {
+        let mut app = app_with_card("/p", &["a", "b", "c"]);
+        let p = ProjectKey::local("/p");
+        let [a, b, c] = ["a", "b", "c"].map(SessionKey::local);
+        app.ws.open(&p, &a, None);
+        app.ws.open(&p, &b, None);
+        let (pane, _) = app.ws.locate(&a).expect("pane");
+
+        let _ = app.handle(Msg::Drag(DragMsg::SessPress(c.clone())));
+        let layout_gen = app.tab_drag.layout_gen;
+        let _ = app.handle(Msg::Pane(PaneMsg::StripDrag {
+            pane,
+            layout: equal_layout(300.0, 100.0, 2),
+            offset: 0.0,
+            local_x: 120.0,
+            layout_gen,
+        }));
+        assert_eq!(app.tab_drag.over, Some((pane, Zone::Tab(1))));
+        let _ = app.handle(Msg::Pane(PaneMsg::StripRelease(pane)));
+        assert_eq!(tab_ids(&app, pane), ["a", "c", "b"]);
+        assert!(app.ws.terms.contains_key(&c));
+        assert!(app.dragged().is_none());
+    }
+
+    #[test]
+    fn overflowing_strip_auto_scrolls_and_stops_at_max_offset() {
+        let mut app = app_with_card("/p", &["a", "b", "c", "d", "e", "f"]);
+        let p = ProjectKey::local("/p");
+        for id in ["a", "b", "c", "d", "e", "f"] {
+            app.ws.open(&p, &SessionKey::local(id), None);
+        }
+        let (pane, _) = app.ws.locate(&SessionKey::local("a")).expect("pane");
+        let lay = equal_layout(300.0, 100.0, 6); // content 600, max_offset 300
+
+        let _ = app.handle(Msg::Pane(PaneMsg::TabPress(pane, 0)));
+        let layout_gen = app.tab_drag.layout_gen;
+        // Drag near right edge (local_x=290 in 300px viewport)
+        let _ = app.handle(Msg::Pane(PaneMsg::StripDrag {
+            pane,
+            layout: Arc::clone(&lay),
+            offset: 0.0,
+            local_x: 290.0,
+            layout_gen,
+        }));
+        assert!(app.tab_drag.has_edge_scroll());
+        assert_eq!(app.ws.get(pane).expect("pane").active, 2);
+
+        // Pump auto-scroll until max_offset is reached
+        for _ in 0..30 {
+            let _ = app.handle(Msg::Pane(PaneMsg::StripAutoScroll));
+        }
+        let active = app.ws.get(pane).expect("pane").active;
+        assert_eq!(app.strips.offset(&pane, &lay, active), 300.0);
+        assert_eq!(active, 5);
+        assert_eq!(tab_ids(&app, pane), ["b", "c", "d", "e", "f", "a"]);
+        assert!(
+            !app.tab_drag.has_edge_scroll(),
+            "stops scrolling at max_offset"
+        );
+    }
+
+    #[test]
+    fn stale_strip_drag_updates_and_stops_edge_scroll() {
+        let mut app = app_with_card("/p", &["a", "b", "c", "d", "e", "f"]);
+        let p = ProjectKey::local("/p");
+        for id in ["a", "b", "c", "d", "e", "f"] {
+            app.ws.open(&p, &SessionKey::local(id), None);
+        }
+        let (pane, _) = app.ws.locate(&SessionKey::local("a")).expect("pane");
+        let lay = equal_layout(300.0, 100.0, 6);
+
+        let _ = app.handle(Msg::Pane(PaneMsg::TabPress(pane, 0)));
+        let gen0 = app.tab_drag.layout_gen;
+        // Move to right edge -> triggers reorder (bumps layout_gen) and starts edge_scroll.
+        let _ = app.handle(Msg::Pane(PaneMsg::StripDrag {
+            pane,
+            layout: Arc::clone(&lay),
+            offset: 0.0,
+            local_x: 290.0,
+            layout_gen: gen0,
+        }));
+        assert!(app.tab_drag.has_edge_scroll());
+        assert_ne!(app.tab_drag.layout_gen, gen0);
+
+        // Scroll one tick so left edge also becomes scrollable.
+        let _ = app.handle(Msg::Pane(PaneMsg::StripAutoScroll));
+        let active = app.ws.get(pane).expect("pane").active;
+        let offset_after_tick = app.strips.offset(&pane, &lay, active);
+        assert!(offset_after_tick > 0.0);
+
+        // Stale event moving to the opposite (left) edge updates delta_px direction.
+        let _ = app.handle(Msg::Pane(PaneMsg::StripDrag {
+            pane,
+            layout: Arc::clone(&lay),
+            offset: 0.0,
+            local_x: 10.0,
+            layout_gen: gen0,
+        }));
+        let delta = app
+            .tab_drag
+            .strip
+            .as_ref()
+            .and_then(|s| s.edge_scroll.as_ref())
+            .expect("edge scroll stays active on left edge")
+            .delta_px;
+        assert!(delta < 0.0, "expected leftward scroll delta, got {delta}");
+
+        // Stale event returning to the center clears edge_scroll immediately.
+        let _ = app.handle(Msg::Pane(PaneMsg::StripDrag {
+            pane,
+            layout: Arc::clone(&lay),
+            offset: 0.0,
+            local_x: 150.0,
+            layout_gen: gen0,
+        }));
+        assert!(!app.tab_drag.has_edge_scroll());
+        let active_before = app.ws.get(pane).expect("pane").active;
+        let offset_before = app.strips.offset(&pane, &lay, active_before);
+        let _ = app.handle(Msg::Pane(PaneMsg::StripAutoScroll));
+        assert_eq!(app.strips.offset(&pane, &lay, active_before), offset_before);
+    }
+
+    #[test]
+    fn activate_tab_switches_without_arming_drag() {
+        let mut app = app_with_card("/p", &["a", "b"]);
+        let p = ProjectKey::local("/p");
+        let [a, b] = ["a", "b"].map(SessionKey::local);
+        app.ws.open(&p, &a, None);
+        app.ws.open(&p, &b, None);
+        let (pane, _) = app.ws.locate(&a).expect("pane");
+
+        let _ = app.handle(Msg::Pane(PaneMsg::ActivateTab(pane, 0)));
+        assert_eq!(app.ws.focused_key(), Some(&a));
+        assert!(app.dragged().is_none());
+        assert!(app.tab_drag.in_strip().is_none());
+    }
+
+    #[test]
+    fn escape_cancels_rail_session_drag_over_strip() {
+        let mut app = app_with_card("/p", &["a", "b", "c"]);
+        let p = ProjectKey::local("/p");
+        let [a, b, c] = ["a", "b", "c"].map(SessionKey::local);
+        app.ws.open(&p, &a, None);
+        app.ws.open(&p, &b, None);
+        let (pane, _) = app.ws.locate(&a).expect("pane");
+
+        let _ = app.handle(Msg::Drag(DragMsg::SessPress(c.clone())));
+        let layout_gen = app.tab_drag.layout_gen;
+        let _ = app.handle(Msg::Pane(PaneMsg::StripDrag {
+            pane,
+            layout: equal_layout(300.0, 100.0, 2),
+            offset: 0.0,
+            local_x: 120.0,
+            layout_gen,
+        }));
+        assert_eq!(app.dragged(), Some(&c));
+        assert_eq!(app.tab_drag.over, Some((pane, Zone::Tab(1))));
+        assert_eq!(app.tab_drag.in_strip(), Some(pane));
+
+        let esc = keyboard::Key::Named(keyboard::key::Named::Escape);
+        let task = app.handle(Msg::KeyInput(
+            esc.clone(),
+            esc,
+            keyboard::Modifiers::empty(),
+            None,
+        ));
+        assert_eq!(task.units(), 1, "Escape emits CancelDrag");
+        let _ = app.handle(Msg::Pane(PaneMsg::CancelDrag));
+        assert!(app.rail.drag.sess.is_none());
+        assert!(app.dragged().is_none());
+        assert!(app.tab_drag.over.is_none());
+        assert!(app.tab_drag.in_strip().is_none());
     }
 }

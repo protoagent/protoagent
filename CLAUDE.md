@@ -16,8 +16,11 @@ Start with `docs/INDEX.md` (map of crates, modules and docs) and `docs/ARCHITECT
 ## Releases
 
 - A release bumps the **patch** number (`0.2.0` → `0.2.1`) in the root `Cargo.toml`; minor and
-  major only when the owner says so. Commit, `git tag -a vX.Y.Z`, push the tag (CI checks it
-  against `Cargo.toml`). Builds between tags report `X.Y.Z+<commits>.g<hash>`.
+  major only when the owner says so. Use `/release` (`.claude/skills/release/SKILL.md`): update
+  `Cargo.toml`, `Cargo.lock`, and `CHANGELOG.md` in a release PR, then after merge push an
+  annotated `git tag -a vX.Y.Z` on `main` (`.github/workflows/release.yml` checks it against
+  `Cargo.toml`, builds artifacts, publishes release notes, and updates Homebrew and the website).
+  Builds between tags report `X.Y.Z+<commits>.g<hash>`.
 
 ## Panics
 

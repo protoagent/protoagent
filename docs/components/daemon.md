@@ -54,7 +54,7 @@ in create/ensure/fork is under `Manager::spawn_lock`.
 | Thread | Responsibility | Budget |
 |---|---|---|
 | `out-<name>` (per session) | read(pty) → log + screen + hub (under log lock) → extractor | 8KB buffer; one `Arc<[u8]>` per read, shared across subscribers |
-| `discover-<name>` (per session without id) | discover agent session id → sessions.json + assignment file | up to 10 min |
+| `discover-<name>` (per session without id) | discover agent session id → sessions.json + assignment file | while running (500ms/2s/5s backoff) |
 | `reaper` (single) | blocking `waitpid(-1)`; ECHILD → sleep 500ms | exit code → `exits`; leader exited → SIGTERM to group, after 1s SIGKILL; ZOMBIES=0 |
 | `watchdog` (single) | RSS/pids/CPU/disk/shmem by session's own cgroup or by sid (`sys::processes`); agent tmp dir every 10s; prune `exits`; notify watchers | 1 sec tick |
 | `mio-server` (single) | non-blocking `mio` event loop for all client sockets (handshake, control, `Watch`, `Attach` live output & input) with zero per-connection or per-attach threads (Option 1 chosen over `tokio` to preserve `ARCHITECTURE.md` §1.5 and isolate `waitpid(-1)`) | up to `MAX_CONNS = 512` sockets |
@@ -70,7 +70,9 @@ sequentially to domain handlers (`sessions`, `fs`, `assignments`, `projects`, `i
 `pipelines`, `moves`); a handler consumes (`ControlFlow::Break`) its own variants and returns
 others (`Continue`), and an unclaimed request yields a "misplaced action" error. File requests
 (`ReadFile`, `WriteFile`, `ListFiles`, `StatFile`, `CreateDir`, `RenamePath`, `DeletePath`,
-`ListDirs`, `ProjectCreate`) are executed by `fs.rs` helpers.
+`ListDirs`, `ProjectCreate`) are executed by `fs.rs` helpers. `SetProjectSecret` is handled in
+the `projects` domain handler via `core::project_config::set_project_secret` (atomic `0600` write
+to `<workdir>/.env.proto`, keys validated as `[A-Z_][A-Z0-9_]*`, values never logged or returned).
 
 Log rotation happens in `append` when a segment overflows; there is no separate tick.
 

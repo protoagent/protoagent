@@ -116,6 +116,7 @@ impl App {
                 if !on {
                     self.keys.rebinding = None;
                     self.files.drag = super::files::FileDrag::Idle;
+                    self.tab_drag.stop_edge_scroll();
                 }
                 // another window on the same daemon may have resized these PTYs to its panes;
                 // the focused window sends its sizes again, or its grid and the PTY disagree

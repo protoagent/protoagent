@@ -135,6 +135,9 @@ impl App {
         if !self.files.drag.is_idle() && key == Key::Named(Named::Escape) {
             return Task::done(Msg::Files(FilesMsg::CancelDrag));
         }
+        if self.dragged().is_some() && key == Key::Named(Named::Escape) {
+            return Task::done(Msg::Pane(PaneMsg::CancelDrag));
+        }
         // Global project text search (Ctrl+Shift+F / Cmd+Shift+F) when no modal/palette is open
         if self.modal.is_none()
             && !self.palette.open

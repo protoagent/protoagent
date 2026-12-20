@@ -141,6 +141,30 @@ pub fn linear(
     }
 }
 
+/// Atomically sets (`Some`) or clears (`None`) a single key in `<workdir>/.env.proto` on the node.
+/// Secret values are write-only and never returned or logged.
+pub fn set_project_secret(
+    conn: &mut Connection,
+    workdir: &str,
+    key: &str,
+    value: Option<&str>,
+) -> Result<Vec<crate::project_config::IntegrationStatus>> {
+    if conn.lacks(protoagent_protocol::cap::PROJECT_SECRETS) {
+        anyhow::bail!("daemon on this node needs an update to edit .env.proto secrets");
+    }
+    let req = Request::SetProjectSecret {
+        workdir: workdir.into(),
+        key: key.into(),
+        value: value.map(str::to_string),
+    };
+    match call_as(conn, &req) {
+        Err(e) if protoagent_protocol::is_unknown_request(&e) => {
+            anyhow::bail!("daemon on this node does not support set_project_secret yet")
+        }
+        r => r,
+    }
+}
+
 /// The PR's merge / CI details, read fresh by the node.
 pub fn github_pr(conn: &mut Connection, url: &str) -> Result<crate::github::PrDetail> {
     call_as(conn, &Request::GithubPr { url: url.into() })

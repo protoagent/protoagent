@@ -369,6 +369,11 @@ pub fn uptime_s() -> u64 {
         .map_or(0, |d| d.as_secs().saturating_sub(boot.tv_sec as u64))
 }
 
+/// Paths currently opened by `pid`. Not implemented on macOS (callers fall back to store polling).
+pub fn open_files(_pid: i32) -> Vec<std::path::PathBuf> {
+    Vec::new()
+}
+
 /// `renamex_np(RENAME_EXCL)`; EEXIST when `to` exists. See `crate::rename_noreplace`.
 pub(crate) fn rename_excl_raw(from: &std::ffi::CStr, to: &std::ffi::CStr) -> std::io::Result<()> {
     // SAFETY: both pointers are NUL-terminated C strings borrowed for the duration of the call.

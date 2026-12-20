@@ -411,7 +411,7 @@ fn toggles_and_tabs() {
 fn pref_msgs_touch_only_their_field() {
     type Change = fn(&mut persist::Prefs);
     let font = persist::default_term_font() + 2.0;
-    let cases: [(PrefMsg, Change); 13] = [
+    let cases: [(PrefMsg, Change); 14] = [
         (PrefMsg::SetScale(1.3), |p| p.scale = 1.3),
         (PrefMsg::SetTermFont(font), |p| {
             p.term_font = persist::default_term_font() + 2.0
@@ -421,6 +421,9 @@ fn pref_msgs_touch_only_their_field() {
         (PrefMsg::ToggleNotify, |p| p.notify = !p.notify),
         (PrefMsg::ToggleOptionMeta, |p| {
             p.option_as_meta = !p.option_as_meta
+        }),
+        (PrefMsg::ToggleConfirmDelete, |p| {
+            p.confirm_delete = !p.confirm_delete
         }),
         (PrefMsg::ToggleSummaries, |p| p.summaries = !p.summaries),
         (PrefMsg::ToggleHeadlessSteps, |p| {
@@ -609,6 +612,51 @@ fn modals_open_and_close() {
     ))));
     assert!(matches!(app.modal, Some(modal::Kind::Init { .. })));
     assert!(app.fields.name.starts_with("pa-ui-init-"));
+}
+
+#[test]
+fn delete_without_confirmation_skips_modal() {
+    let project = ProjectKey::local("/p");
+    let session = project.session("s1");
+
+    // default (confirm_delete = true) opens the confirmation modal and closes row_menu
+    let mut app = App::default();
+    app.rail.row_menu = Some((session.clone(), app::MenuAt::Row));
+    let _ = app.update(Msg::Modal(ModalMsg::Delete {
+        project: project.clone(),
+        session: session.clone(),
+        name: "s1".into(),
+    }));
+    assert!(matches!(app.modal, Some(modal::Kind::Delete { .. })));
+    assert!(app.rail.row_menu.is_none());
+
+    // with confirm_delete = false, ModalMsg::Delete deletes directly without a modal
+    let mut app = App::default();
+    app.prefs.confirm_delete = false;
+    app.rail.row_menu = Some((session.clone(), app::MenuAt::Row));
+    app.selected = Some((project.clone(), session.clone()));
+    app.ws.open(&project, &session, None);
+    let _ = app.update(Msg::Modal(ModalMsg::Delete {
+        project: project.clone(),
+        session,
+        name: "s1".into(),
+    }));
+    assert!(app.modal.is_none());
+    assert!(app.rail.row_menu.is_none());
+    assert!(app.selected.is_none());
+    assert!(app.ws.is_empty());
+
+    // DeleteConversation is unaffected by confirm_delete and still opens its confirmation modal
+    let _ = app.update(Msg::Modal(ModalMsg::DeleteConversation {
+        project,
+        agent: "claude".into(),
+        conversation: "c1".into(),
+        title: "chat".into(),
+    }));
+    assert!(matches!(
+        app.modal,
+        Some(modal::Kind::DeleteConversation { .. })
+    ));
 }
 
 #[test]

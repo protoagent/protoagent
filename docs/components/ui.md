@@ -36,7 +36,7 @@ and show "daemon unreachable".
 
 - Screens: `Screen { Home, Project(ProjectKey), Terminal, Prs(ProjectKey, SessionKey),
   Settings(SettingsPage), Node(NodeId), Run(ProjectKey, run_id) }`; project tabs —
-  `ProjectTab { Sessions, Roles, Pipelines, History }`;
+  `ProjectTab { Sessions, Roles, Pipelines, Config, History }`;
   terminal tabs and panes — in
   `Workspace` (`workspace.rs`, `pane_grid`): one session in at most one pane;
   closing a pane = detach, agent keeps running in the daemon.
@@ -56,8 +56,7 @@ from `keys_table`, the rest goes to terminal), `nav` (Home/project/folder), `ses
 (creation, conversation adopt/fork, stop/restart/pin/delete, budget), `term`
 (output/input/copy), `panes` (tabs, splits, focus), `palette`, `modal`, `window`
 (clipboard, URL, UI restart, screenshots), `gh` (GitHub status from node, `Gh`), `prs` (PR
-screen, `PrsUi`), `roles` (roles tab and editor), `runs` (Pipelines tab and run screen,
-`RunsUi`), `fleet` (nodes: polling, node screen, add — with Name field — and remove dialogs,
+screen, `PrsUi`), `roles` (roles tab, editor, R2 entity pills, and hook `--settings` toggles), `config` (`ConfigUi`/`ConfigMsg` in `app/config.rs`, Variant B view in `views/project/config.rs`: 5-category sidebar, `Show user (~)` toggle, expandable multi-file skill bundles, `Open folder`, template creation, write-only `.env.proto` integrations, and `SessionMsg::RunEntity` launch on the default agent), `runs` (Pipelines tab, entity pills/card, and run screen, `RunsUi`), `fleet` (nodes: polling, node screen, add — with Name field — and remove dialogs,
 `FleetUi`), `layout`, `drag` (rail drag-and-drop), `subscription`, `ui_state` (`ui.json`).
 Queue and peek — `handle_queue` in `views/queue.rs`.
 

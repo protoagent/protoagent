@@ -15,7 +15,6 @@ mod opencode;
 use crate::activity::{Activity, Subagent};
 use crate::agent::{AgentCaps, AgentKind, PromptArg};
 use crate::detect::{AgentSession, Marker, TitlesAndTurns};
-use crate::extract::TranscriptFormat;
 use crate::feed::Feed;
 use crate::pipeline::StepResult;
 use crate::profiles::{DetectKind, Profile};
@@ -147,9 +146,26 @@ pub trait MoveBundle: Sync {
 
 /// Transcript parsing, activity feed, subagent listing, and disk-storage measurement.
 pub trait TranscriptAdapter: Sync {
-    fn format(&self) -> TranscriptFormat;
     fn read_activity(&self, data: &str) -> Activity;
     fn subagents(&self, path: &Path) -> Vec<Subagent>;
+
+    /// Creates a fresh incremental artifact parser for this agent's transcript format.
+    fn new_artifact_parser(&self) -> Box<dyn crate::extract::TranscriptParser>;
+
+    /// Files whose `(mtime, size)` changes invalidate cached extracted artifacts for `path`.
+    fn artifact_watch_files(&self, path: &Path) -> Vec<PathBuf> {
+        vec![path.to_path_buf()]
+    }
+
+    /// Subagent transcript files scanned incrementally alongside the main transcript at `path`.
+    fn subagent_artifact_files(&self, _path: &Path) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    /// Sidecar files (e.g. brain Markdown/images) surfaced directly as file artifacts for `path`.
+    fn extra_artifact_files(&self, _path: &Path) -> Vec<PathBuf> {
+        Vec::new()
+    }
 
     /// Files whose `(mtime, size)` changes invalidate the cached [`Activity`] for `path`.
     fn activity_files(&self, path: &Path) -> Vec<PathBuf> {
@@ -457,6 +473,29 @@ mod tests {
 
         let generic = Profile::builtin("shell").unwrap();
         assert_eq!(generic.launch_cmd("abc"), generic.launch);
+    }
+
+    #[test]
+    fn agy_headless_parses_step_update_and_result_events() {
+        let agy_hp = backend(AgentKind::Agy).headless().unwrap();
+
+        for line in [
+            r#"{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input"}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"parameters":{"Path":"/w/lib.rs"}}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Working"}}"#,
+        ] {
+            assert_eq!(
+                agy_hp.parse_event(line, false),
+                Some(HeadlessEvent::TurnStart),
+                "expected TurnStart for {line}"
+            );
+        }
+
+        let res = r#"{"event":"result","result":{"status":"SUCCESS","response":"Done."}}"#;
+        assert_eq!(
+            agy_hp.parse_event(res, false),
+            Some(HeadlessEvent::TurnEnd("Done.".into()))
+        );
     }
 
     #[test]

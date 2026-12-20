@@ -272,6 +272,7 @@ fn ui_state_prefs_keep_flat_keys() {
         notify: true,
         option_as_meta: false,
         pr_viewer_mod: "alt".to_string(),
+        confirm_delete: true,
         hide_empty: false,
         // a ui.json from before the setting has summaries on
         summaries: true,
@@ -353,5 +354,13 @@ fn ui_state_prefs_keep_flat_keys() {
             notify: true,
             ..Prefs::default()
         }
+    );
+    // confirm_delete defaults to true (omitted above) and persists when turned off
+    let no_confirm: UiState = serde_json::from_str(r#"{"confirm_delete":false}"#).unwrap();
+    assert!(!no_confirm.prefs.confirm_delete);
+    let no_confirm_json = serde_json::to_value(&no_confirm).unwrap();
+    assert_eq!(
+        no_confirm_json.get("confirm_delete"),
+        Some(&serde_json::Value::Bool(false))
     );
 }

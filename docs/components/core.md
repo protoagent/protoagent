@@ -18,7 +18,7 @@ A library with no tokio dependencies (runs in CLI, daemon, and UI, tested synchr
 stores (assignments/index/recents/project), agent profiles, session id detectors,
 artifact extraction, resource accounting, budgets, daemon client helpers.
 
-Node modules (alongside the daemon): `paths`, `store`, `project` (what the daemon serves to clients via `projects` / `project`), `backend` (static `&'static dyn AgentBackend` sub-trait facade per `AgentKind`: `CliAdapter`, `ConversationStore`, `MoveBundle`, `TranscriptAdapter`, `HeadlessProtocol`, `HookAdapter`), `profiles`, `detect`, `extract`, `stats`, `budgets`, `roles`, `menu`, `github`, `pipeline` (pipelines contract: spec, `run.json`, pure state machine `next`, trust, metrics — pipeline.md), `time`.
+Node modules (alongside the daemon): `paths`, `store`, `project` (what the daemon serves to clients via `projects` / `project`), `project_config` (5-category agent configuration scanner with bounded recursive multi-file skill bundles, pure `resolve_role_refs` / `resolve_pipeline_refs` cross-reference resolver, `IntegrationStatus` registry, and atomic `0600` `.env.proto` updater `set_project_secret`), `backend` (static `&'static dyn AgentBackend` sub-trait facade per `AgentKind`: `CliAdapter`, `ConversationStore`, `MoveBundle`, `TranscriptAdapter`, `HeadlessProtocol`, `HookAdapter`), `profiles`, `detect`, `extract`, `stats`, `budgets`, `roles`, `menu`, `github`, `pipeline` (pipelines contract: spec, `run.json`, pure state machine `next`, trust, metrics — pipeline.md), `time`.
 Client modules (`client::`, talk to the daemon over a socket): `daemon`, `nodes`, `tunnel`. Node modules do not depend on `client::` (see `lib.rs`).
 
 ## Stores
@@ -101,7 +101,10 @@ discovery is not needed. Budget "Apply" from UI — `write_project_budget` →
 | Sqlite (opencode) | `MAX(time_created)` by directory | id with `time_created > snapshot` (read-only, busy_timeout 5s) |
 | Agy (agy) | list of `conversation_id` in `conversation_summaries.db` by `workspace_uris` | new `conversation_id` absent from snapshot and not held by another host (read-only, busy_timeout 2s) |
 
-Discovery: poll 500ms; total timeout 10 min — daemon thread (`Manager::spawn_discovery`).
+Discovery: daemon thread (`Manager::spawn_discovery`) polls while the session runs with backoff
+(`500ms` < 60s, `2s` < 600s, `5s` thereafter). For `agy`, it prefers exact open-FD ownership
+(`presence/<id>.lock` / `conversations/<id>.db`) via `agy_session_id_for_pid` before falling back
+to SQLite polling (skipping IDs owned by another live `agy` session).
 Runs only if id is unknown and the profile does not assign it (opencode, forks);
 resume reuses a known id. A discovered id already used by another session is skipped.
 Claude enc rule: `path.replace('/', "-")`.
@@ -127,13 +130,18 @@ Links are taken only from terminal hyperlinks (OSC 8); bare URLs from text are n
 discarded (and cleaned from old files on load). PR/issue kind is determined by URL.
 Compilation: single `RegexSet`; line length is capped → ReDoS-safe.
 
-`transcript_artifacts` collects the whole conversation of a Claude or `agy` session from its
-transcript (`~/.claude/projects/<dir>/<session>.jsonl` or
-`~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`), live or not:
-URLs from user/assistant text and WebFetch targets, PR/issue URLs from tool results (`gh` output
-via `Bash` or `agy`'s `run_command`), files changed by Write/Edit/MultiEdit/NotebookEdit /
-`write_file`/`edit_file` (`file`), and top-level `brain/<id>/*.md` artifacts for `agy`. The UI
-merges them with `extracted.json` and re-parses a transcript only when its mtime changes.
+`transcript_artifacts` and `Transcript::for_adapter` collect artifacts incrementally through a
+client-agnostic `ArtifactSink` driven by each backend's `TranscriptAdapter::new_artifact_parser`
+(`TranscriptParser` in `backend/{claude,agy,codex}.rs`), with `artifact_watch_files`,
+`subagent_artifact_files`, and `extra_artifact_files` hooks so adding a new client requires no
+changes to `extract.rs`, `project.rs`, or the daemon watchdog. `ArtifactSink` owns deduplication,
+`git remote` caching, final-answer links/files (`file://`, `/...`, `~/...`), shown images, shell
+`gh` / MCP proof extraction (including `-R`/`--repo` before the subcommand or verb), and
+command-output PR banner recognition (`remote:`, `gh pr create`'s `Creating pull request for ...`
+and `already exists:` banners with ANSI/spinner stripping) so PRs surface even when a command line
+is truncated or wrapped in a script. `pr_step_from_shell` shares PR `"created"`/`"merged"` step
+detection across client activity parsers. The daemon and UI re-parse a transcript only when its
+watched file stamps `(mtime, size)` change.
 
 ## Session summary (`summary.rs`)
 
