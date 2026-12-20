@@ -634,14 +634,7 @@ pub(crate) fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
     let open = app.rail.row_menu == at;
     let menu = open.then(|| app.find(key)).flatten().map(|(p, a)| {
         let status = a.effective_status(&p.daemon_status);
-        super::project::row_menu(
-            p,
-            a,
-            &status,
-            app.tab_color(key),
-            false,
-            app.node_ids().len() > 1,
-        )
+        super::project::row_menu(app, p, a, &status, false)
     });
     let more = crate::w::popover(
         icon_btn_s(

@@ -187,6 +187,13 @@ fn general(app: &App) -> El<'_> {
             |m| Msg::Pref(PrefMsg::SetPrViewerMod(m.to_string())),
         ),
     )];
+    let session_rows = vec![line(
+        "Confirm before deleting a session",
+        toggle(
+            app.prefs.confirm_delete,
+            Msg::Pref(PrefMsg::ToggleConfirmDelete),
+        ),
+    )];
     let alert_rows = vec![
         line(
             "CPU warning above",
@@ -249,6 +256,7 @@ fn general(app: &App) -> El<'_> {
     ];
     let groups = [
         section("Navigation", navigation_rows),
+        section("Sessions", session_rows),
         section("Resource warnings", alert_rows),
         section("Files from nodes", cache_rows),
         section("Features & experimental", feature_rows),
