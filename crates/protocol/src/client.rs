@@ -296,8 +296,10 @@ impl Connection {
     fn handshake(sock: &std::path::Path, timeout: Option<Duration>, client: &str) -> Result<Self> {
         let stream = UnixStream::connect(sock).context("daemon connect")?;
         let reader_stream = stream.try_clone().context("clone daemon stream")?;
-        stream.set_read_timeout(timeout)?;
-        stream.set_write_timeout(timeout)?;
+        if timeout.is_some() {
+            stream.set_read_timeout(timeout)?;
+            stream.set_write_timeout(timeout)?;
+        }
         let mut conn = Connection {
             stream,
             reader: BufReader::new(reader_stream),
@@ -317,8 +319,12 @@ impl Connection {
             bail!("daemon proto {} != our {}", ack.proto, PROTO_VERSION);
         }
         conn.caps = ack.caps;
-        conn.stream.set_read_timeout(None)?;
-        conn.stream.set_write_timeout(None)?;
+        if timeout.is_some() {
+            // Best-effort clear: on macOS, SO_RCVTIMEO/SO_SNDTIMEO returns EINVAL if the peer
+            // closed the socket right after sending HelloAck.
+            let _ = conn.stream.set_read_timeout(None);
+            let _ = conn.stream.set_write_timeout(None);
+        }
         Ok(conn)
     }
 

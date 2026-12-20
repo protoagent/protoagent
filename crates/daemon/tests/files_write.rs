@@ -104,12 +104,14 @@ fn git_status_revert_regex_search_and_replace_over_socket() {
 
     // Initialize git repo and commit baseline
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&work)
-            .args(args)
-            .output()
-            .expect("run git");
+        // via `output()`: the Manager's reaper runs in this process and would steal the child
+        let out = protoagent_sys::output(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&work)
+                .args(args),
+        )
+        .expect("run git");
         assert!(
             out.status.success(),
             "git {args:?} failed: {}",

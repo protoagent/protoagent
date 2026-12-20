@@ -84,11 +84,8 @@ fn fake_github() -> (String, Log) {
 }
 
 fn git(dir: &std::path::Path, args: &[&str]) {
-    let ok = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
+    // via `output()`: the Manager's reaper runs in this process and would steal the child
+    let ok = protoagent_sys::output(Command::new("git").arg("-C").arg(dir).args(args))
         .expect("git runs")
         .status
         .success();
