@@ -464,7 +464,9 @@ pub(crate) fn feed_pane<'a>(
             }
             if tool_count >= 2 {
                 if rel == visible.len()
-                    && matches!(visible.last(), Some(Item::Tool { result: None, .. }))
+                    && visible[start..rel]
+                        .iter()
+                        .any(|it| matches!(it, Item::Tool { result: None, .. }))
                 {
                     last_grouped_active = true;
                 }
@@ -735,6 +737,34 @@ mod tests {
         let fs = ActivityStats::from_slice(&failed);
         assert_eq!(fs.state(), SessionState::Error);
         assert_eq!(fs.errors, 1);
+
+        // Parallel tool calls: an earlier active call with a later completed call preserves both.
+        let parallel = [mk(None, false), mk(Some("done"), false)];
+        let ps = ActivityStats::from_slice(&parallel);
+        assert_eq!(ps.state(), SessionState::Running);
+        assert_eq!(ps.active_idx, Some(0));
+        assert_eq!(ps.last_done_idx, Some(1));
+
+        // Errored Edit/Write calls must not inflate +added/-removed diff stats.
+        let failed_edit = [Item::Tool {
+            id: "e1".into(),
+            name: "Edit".into(),
+            kind: ToolKind::Edit,
+            input: serde_json::json!({
+                "file_path": "/work/a.rs",
+                "old_string": "a",
+                "new_string": "b\nc",
+            }),
+            result: Some("rejected".into()),
+            is_error: true,
+            patch: Vec::new(),
+            substeps: Vec::new(),
+        }];
+        let es = ActivityStats::from_slice(&failed_edit);
+        assert_eq!(es.edits, 1);
+        assert_eq!(es.added, 0);
+        assert_eq!(es.removed, 0);
+        assert_eq!(es.errors, 1);
     }
 
     #[test]
@@ -753,6 +783,34 @@ mod tests {
         assert!(ic.is_some());
         assert_eq!(name, "read_file");
         assert_eq!(arg, "crates/ui/src/theme.rs");
+
+        // Sibling worktree sharing the project prefix must not be clipped.
+        let sibling_it = Item::Tool {
+            id: "r2".into(),
+            name: "read_file".into(),
+            kind: ToolKind::Read,
+            input: serde_json::json!({"file_path": "/work-other/src/main.rs"}),
+            result: Some("ok".into()),
+            is_error: false,
+            patch: Vec::new(),
+            substeps: Vec::new(),
+        };
+        let (_, _, sibling_arg) = compact_step_target(&sibling_it, "/work");
+        assert_eq!(sibling_arg, "/work-other/src/main.rs");
+
+        // Exact project root must not be blanked out.
+        let root_it = Item::Tool {
+            id: "r3".into(),
+            name: "read_file".into(),
+            kind: ToolKind::Read,
+            input: serde_json::json!({"file_path": "/work"}),
+            result: Some("ok".into()),
+            is_error: false,
+            patch: Vec::new(),
+            substeps: Vec::new(),
+        };
+        let (_, _, root_arg) = compact_step_target(&root_it, "/work");
+        assert_eq!(root_arg, "/work");
 
         let long = "ф".repeat(90);
         let cmd_it = Item::Tool {

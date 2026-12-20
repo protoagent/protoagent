@@ -67,10 +67,13 @@ impl ActivityStats {
                         ToolKind::Shell => s.commands += 1,
                         ToolKind::Edit | ToolKind::Write => {
                             s.edits += 1;
-                            if let Some((a, r)) = tool_diff_header_stats(*kind, name, input, patch)
-                            {
-                                s.added += a;
-                                s.removed += r;
+                            if !*is_error {
+                                if let Some((a, r)) =
+                                    tool_diff_header_stats(*kind, name, input, patch)
+                                {
+                                    s.added += a;
+                                    s.removed += r;
+                                }
                             }
                         }
                         ToolKind::Subagent => s.subagents += 1,
@@ -78,20 +81,6 @@ impl ActivityStats {
                     }
                 }
                 _ => {}
-            }
-        }
-        // Guard against out-of-order streams where a completed step appears after an active step.
-        if let (Some(active), Some(last_done)) = (s.active_idx, s.last_done_idx) {
-            if last_done > active {
-                s.last_done_idx = items[..active].iter().rposition(|it| {
-                    matches!(
-                        it,
-                        Item::Tool {
-                            result: Some(_),
-                            ..
-                        }
-                    )
-                });
             }
         }
         s.total_steps = if tool_count > 0 {
@@ -115,36 +104,38 @@ impl ActivityStats {
 
 /// Concise breakdown of step kinds (e.g. `5 reads, 3 cmds, 1 action`), summing to `total_steps`.
 pub(super) fn activity_breakdown(s: &ActivityStats) -> String {
-    let mut parts = Vec::new();
-    let push = |parts: &mut Vec<String>, n: usize, one: &str, many: &str| {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let push = |out: &mut String, n: usize, one: &str, many: &str| {
         if n > 0 {
-            parts.push(if n == 1 {
-                format!("1 {one}")
-            } else {
-                format!("{n} {many}")
-            });
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            let unit = if n == 1 { one } else { many };
+            let _ = write!(out, "{n} {unit}");
         }
     };
-    push(&mut parts, s.reads, "read", "reads");
-    push(&mut parts, s.searches, "search", "searches");
-    push(&mut parts, s.fetches, "fetch", "fetches");
-    push(&mut parts, s.commands, "cmd", "cmds");
-    push(&mut parts, s.edits, "edit", "edits");
-    push(&mut parts, s.subagents, "agent", "agents");
-    push(&mut parts, s.other, "action", "actions");
-    if parts.is_empty() && s.thoughts > 0 {
-        push(&mut parts, s.thoughts, "thought", "thoughts");
+    push(&mut out, s.reads, "read", "reads");
+    push(&mut out, s.searches, "search", "searches");
+    push(&mut out, s.fetches, "fetch", "fetches");
+    push(&mut out, s.commands, "cmd", "cmds");
+    push(&mut out, s.edits, "edit", "edits");
+    push(&mut out, s.subagents, "agent", "agents");
+    push(&mut out, s.other, "action", "actions");
+    if out.is_empty() && s.thoughts > 0 {
+        push(&mut out, s.thoughts, "thought", "thoughts");
     }
-    parts.join(", ")
+    out
 }
 
 /// Short single-line `(icon, name, target)` for the live activity ticker.
-pub(super) fn compact_step_target(
-    it: &Item,
+pub(super) fn compact_step_target<'a>(
+    it: &'a Item,
     project_path: &str,
-) -> (Option<&'static str>, String, String) {
+) -> (Option<&'static str>, &'a str, String) {
     match it {
-        Item::Thinking { .. } => (Some(ICON_SPARK), "Thought".to_string(), String::new()),
+        Item::Thinking { .. } => (Some(ICON_SPARK), "Thought", String::new()),
         Item::Tool {
             name, kind, input, ..
         } => {
@@ -161,17 +152,21 @@ pub(super) fn compact_step_target(
             let mut arg = summary(input);
             let prefix = project_path.trim_end_matches('/');
             if !prefix.is_empty() {
-                if let Some(rest) = arg.strip_prefix(prefix) {
-                    arg = rest.trim_start_matches('/').to_string();
+                if let Some(rest) = arg
+                    .strip_prefix(prefix)
+                    .and_then(|r| r.strip_prefix('/'))
+                    .filter(|r| !r.is_empty())
+                {
+                    arg = rest.to_string();
                 }
             }
             let max_chars = 64;
             if arg.chars().count() > max_chars {
                 arg = arg.chars().take(max_chars - 1).collect::<String>() + "…";
             }
-            (ic, name.clone(), arg)
+            (ic, name.as_str(), arg)
         }
-        _ => (None, String::new(), String::new()),
+        _ => (None, "", String::new()),
     }
 }
 
@@ -227,7 +222,7 @@ pub(super) fn activity_group<'a>(
     let state = stats.state();
     let is_running = state == SessionState::Running;
     let first_id = group.iter().find_map(|i| match i {
-        Item::Tool { id, .. } => Some(id.as_str()),
+        Item::Tool { id, .. } if !id.is_empty() => Some(id.as_str()),
         _ => None,
     });
     let fold_id = match first_id {
@@ -321,6 +316,9 @@ pub(super) fn activity_group<'a>(
     } else {
         head_row = head_row.push(space::horizontal());
     }
+    if let Some(err) = error_badge(stats.errors) {
+        head_row = head_row.push(err);
+    }
     head_row = head_row.push(
         t(
             format!("{}/{}", stats.done_steps, stats.total_steps),
@@ -353,10 +351,11 @@ pub(super) fn activity_group<'a>(
     let mut bar = row![];
     let rem = stats.total_steps.saturating_sub(stats.done_steps);
     if stats.done_steps > 0 {
+        let done_portion = u16::try_from(stats.done_steps).unwrap_or(u16::MAX);
         bar = bar.push(
             container(space::horizontal())
                 .height(2)
-                .width(Length::FillPortion(stats.done_steps as u16))
+                .width(Length::FillPortion(done_portion))
                 .style(|_| container::Style {
                     background: Some(Background::Color(FG_3)),
                     ..Default::default()
@@ -364,10 +363,11 @@ pub(super) fn activity_group<'a>(
         );
     }
     if rem > 0 {
+        let rem_portion = u16::try_from(rem).unwrap_or(u16::MAX);
         bar = bar.push(
             container(space::horizontal())
                 .height(2)
-                .width(Length::FillPortion(rem as u16))
+                .width(Length::FillPortion(rem_portion))
                 .style(|_| container::Style {
                     background: Some(Background::Color(LINE_2)),
                     ..Default::default()
@@ -387,10 +387,15 @@ pub(super) fn activity_group<'a>(
 
     let mut ticker: Vec<El<'a>> = Vec::new();
     if let Some(prev) = stats.last_done_idx.and_then(|i| group.get(i)) {
+        let prev_state = if matches!(prev, Item::Tool { is_error: true, .. }) {
+            SessionState::Error
+        } else {
+            SessionState::Done
+        };
         let (_, name, arg) = compact_step_target(prev, &pane.project.path);
         let mut r = row![
-            state_mark(SessionState::Done),
-            t(name, fs(T_CAP), FG_3).font(MONO),
+            state_mark(prev_state),
+            t(name.to_string(), fs(T_CAP), FG_3).font(MONO),
         ]
         .spacing(SP1 + SP_XS)
         .align_y(Alignment::Center)
@@ -413,7 +418,7 @@ pub(super) fn activity_group<'a>(
         if let Some(ic) = ic {
             r = r.push(icon(ic, 12.0, FG_2));
         }
-        r = r.push(t(name, fs(T_META), FG).font(MONO_SEMI));
+        r = r.push(t(name.to_string(), fs(T_META), FG).font(MONO_SEMI));
         if !arg.is_empty() {
             r = r.push(
                 container(t(arg, fs(T_META), FG_2).font(MONO).wrapping(Wrapping::None))
