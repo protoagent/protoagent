@@ -130,15 +130,18 @@ Links are taken only from terminal hyperlinks (OSC 8); bare URLs from text are n
 discarded (and cleaned from old files on load). PR/issue kind is determined by URL.
 Compilation: single `RegexSet`; line length is capped → ReDoS-safe.
 
-`transcript_artifacts` collects the whole conversation of a Claude or `agy` session from its
-transcript (`~/.claude/projects/<dir>/<session>.jsonl` or
-`~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`), live or not:
-URLs from user/assistant text and WebFetch targets, PR/issue URLs from tool results (`gh` output
-via `Bash` or `agy`'s `run_command`), files changed by Write/Edit/MultiEdit/NotebookEdit /
-`write_file`/`edit_file` (`file`), `file://`, `/...`, and `~/...` paths in answers, and top-level
-Markdown and image artifacts (`brain/<id>/*.md`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`) for
-`agy`. The UI merges them with `extracted.json` and re-parses a transcript only when its mtime
-changes.
+`transcript_artifacts` and `Transcript::for_adapter` collect artifacts incrementally through a
+client-agnostic `ArtifactSink` driven by each backend's `TranscriptAdapter::new_artifact_parser`
+(`TranscriptParser` in `backend/{claude,agy,codex}.rs`), with `artifact_watch_files`,
+`subagent_artifact_files`, and `extra_artifact_files` hooks so adding a new client requires no
+changes to `extract.rs`, `project.rs`, or the daemon watchdog. `ArtifactSink` owns deduplication,
+`git remote` caching, final-answer links/files (`file://`, `/...`, `~/...`), shown images, shell
+`gh` / MCP proof extraction (including `-R`/`--repo` before the subcommand or verb), and
+command-output PR banner recognition (`remote:`, `gh pr create`'s `Creating pull request for ...`
+and `already exists:` banners with ANSI/spinner stripping) so PRs surface even when a command line
+is truncated or wrapped in a script. `pr_step_from_shell` shares PR `"created"`/`"merged"` step
+detection across client activity parsers. The daemon and UI re-parse a transcript only when its
+watched file stamps `(mtime, size)` change.
 
 ## Session summary (`summary.rs`)
 
