@@ -411,6 +411,7 @@ mod tests {
         "views/header.rs",
         "views/fleet.rs",
         "views/fleet/node.rs",
+        "views/fleet/agents.rs",
         "views/fleet/dialogs.rs",
     ];
     const REMOVED: &[&str] = &[

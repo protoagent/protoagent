@@ -83,7 +83,7 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
             ),
             tab(
                 "Config",
-                Some(config::tab_count(p, app.config.show_user)),
+                Some(config::tab_count(p)),
                 cur == ProjectTab::Config,
                 Msg::View(ViewMsg::ProjectTab(ProjectTab::Config))
             ),

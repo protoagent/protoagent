@@ -106,9 +106,15 @@ All five closed as recommended:
    waiting sessions — an event and one notification (`node_changed`, `app/fleet.rs`).
 4. **Dedicated hotkey "to node" / "open shell"** — none, palette only (Nodes section,
    `app/palette.rs`).
-5. **Machine metrics** — node screen always shows the compact 2-line bare telemetry strip
-   (`telemetry_strip`, `views/fleet/node.rs`): CPU/RAM/Disk (with 40 px inline fill bars) and
-   Load when the node reports them, node facts (`latency`, `up`, `daemon`, `gh` with green check
-   when authenticated) below, followed by the responsive `Projects` card grid (`Add project` in
-   its header; cards show a settings gear when project config or `.env.proto` plugin tokens are
-   present) and `Recent sessions` with a `Project` column.
+5. **Machine metrics** — node screen has `Overview` · `Agents` tabs (`views/fleet/node.rs`).
+   `Overview` always shows the compact 2-line bare telemetry strip (`telemetry_strip`): CPU/RAM/Disk
+   (with 40 px inline fill bars) and Load when the node reports them, node facts (`latency`, `up`,
+   `daemon`, `gh` with green check when authenticated) below, followed by the responsive `Projects`
+   card grid (`Add project` in its header; cards show a settings gear when project config or
+   `.env.proto` plugin tokens are present) and `Recent sessions` with a `Project` column.
+   `Agents` (`views/fleet/agents.rs`, Variant C2 — client-first, added to `OK_MARK_OWNERS`) shows a
+   `216px` left sidebar of CLI clients (`claude`, `agy`, `codex`, `opencode`, `shell`) with live
+   installed dots and item counts, a `Refresh` button, and a right detail pane featuring the
+   selected client's header card (`Open config`), a `components::seg` filter (`All · N` plus
+   non-empty categories), and that client's user-level (`~`) instructions, multi-file skill bundles,
+   hooks, settings, MCP servers, and `~/.protoagent/agents.d/*.toml` profiles.

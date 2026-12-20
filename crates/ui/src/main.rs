@@ -104,6 +104,14 @@ pub enum ProjectTab {
     History,
 }
 
+/// Node screen tabs: live overview or client-first agent configs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NodeTab {
+    #[default]
+    Overview,
+    Agents,
+}
+
 #[derive(Debug, Clone)]
 pub struct Event {
     pub time: String,

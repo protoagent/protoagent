@@ -21,6 +21,7 @@ use theme::{
     SP2, SP3, SP4, SP5, SP_S, T_BODY, T_META, T_PAGE, T_TITLE,
 };
 
+mod agents;
 mod node;
 pub(super) use node::*;
 mod dialogs;

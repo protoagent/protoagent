@@ -1,4 +1,4 @@
-//! Config tab state and handlers: category selection, `Show user (~)` toggle, multi-file skill
+//! Config tab state and handlers: category selection, multi-file skill
 //! bundle expansion, template creation (`Request::WriteFile`), and write-only `.env.proto`
 //! integration secret updates (`Request::SetProjectSecret`).
 
@@ -61,7 +61,6 @@ pub struct NewTemplateForm {
 #[derive(Debug, Default)]
 pub struct ConfigUi {
     pub section: ConfigSection,
-    pub show_user: bool,
     /// Absolute `entry_path` values of currently expanded multi-file skill bundles.
     pub expanded_skills: BTreeSet<String>,
     pub secret_form: Option<SecretForm>,
@@ -74,7 +73,6 @@ pub struct ConfigUi {
 #[derive(Debug, Clone)]
 pub enum ConfigMsg {
     SelectSection(ConfigSection),
-    ToggleShowUser,
     ToggleSkillBundle(String),
     OpenFile(NodeId, String),
     OpenFolder(NodeId, String),
@@ -152,10 +150,6 @@ impl App {
         match msg {
             ConfigMsg::SelectSection(section) => {
                 self.config.section = section;
-                Task::none()
-            }
-            ConfigMsg::ToggleShowUser => {
-                self.config.show_user = !self.config.show_user;
                 Task::none()
             }
             ConfigMsg::ToggleSkillBundle(entry_path) => {
@@ -424,10 +418,6 @@ mod tests {
 
         let _ = app.handle_config(ConfigMsg::SelectSection(ConfigSection::Hooks));
         assert_eq!(app.config.section, ConfigSection::Hooks);
-
-        assert!(!app.config.show_user);
-        let _ = app.handle_config(ConfigMsg::ToggleShowUser);
-        assert!(app.config.show_user);
 
         let ep = "/tmp/demo/.claude/skills/rust-engineer/SKILL.md".to_string();
         let _ = app.handle_config(ConfigMsg::ToggleSkillBundle(ep.clone()));

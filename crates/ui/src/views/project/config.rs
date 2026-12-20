@@ -1,78 +1,65 @@
 //! Project `Config` tab (Variant B): 2-column layout with a `204px` category sidebar,
-//! `Show user (~)` scope toggle, expandable multi-file skill bundles with `Open folder` and
-//! `Run` actions, hooks, client settings/MCP/profiles, and write-only `.env.proto` integrations.
+//! project-scoped expandable multi-file skill bundles with `Open folder` and `Run` actions,
+//! hooks, client settings/MCP/profiles, write-only `.env.proto` integrations, and a footer
+//! link to the Node `Agents` tab for installed CLI binaries and user (`~`) configs.
 
 use super::*;
-use crate::app::{ConfigMsg, ConfigSection, NewTemplateKind};
+use crate::app::{ConfigMsg, ConfigSection, FleetMsg, NewTemplateKind};
+use crate::views::config_rows::{
+    card_group, client_config_row, hook_row, icon_tile, instruction_row, section_header,
+    skill_bundle_row, SkillRowOpts,
+};
 use components::{
-    area, boxed, btn, entity_pill, entity_pill_btn, hline, icon, icon_btn_s, id, label, scope_pill,
-    semi, state_block, surface, t, vline, Block, Kind,
+    area, boxed, btn, entity_pill, entity_pill_btn, hline, icon, label, semi, state_block, surface,
+    t, vline, Block, Kind,
 };
 use iced::widget::{button, column, text_input};
 use iced::{Background, Color};
 use protoagent_core::project_config::{
-    ClientConfigEntry, ClientConfigKind, ConfigScope, HookEntry, InstructionEntry,
-    IntegrationStatus, SkillEntry, SkillFile, SkillFileKind, SkillKind,
+    ClientConfigEntry, ConfigScope, HookEntry, InstructionEntry, IntegrationStatus, SkillEntry,
+    SkillKind,
 };
 use theme::{
-    CANVAS, DECOR, EXT_CODE, EXT_DATA, EXT_DOC, EXT_SHELL, FG, FG_2, FG_3, HOVER, LINE, LINE_2,
-    OVERLAY, PICKED, POS, RAISED, R_L, R_M, R_S, SP1, SP2, SP3, SP4, SP_S, SP_XS, T_BODY, T_CAP,
-    T_META, T_TITLE,
+    DECOR, EXT_CODE, EXT_DATA, EXT_DOC, EXT_SHELL, FG, FG_2, FG_3, HOVER, LINE_2, POS, RAISED, R_L,
+    R_M, SP1, SP2, SP3, SP4, SP_S, SP_XS, T_BODY, T_CAP, T_META,
 };
 
 const SIDEBAR_W: f32 = 204.0;
 
-fn visible_scope(scope: ConfigScope, show_user: bool) -> bool {
-    show_user || scope == ConfigScope::Project
+fn is_project(scope: ConfigScope) -> bool {
+    scope == ConfigScope::Project
 }
 
 /// Count shown on the `Config` project tab.
-pub(super) fn tab_count(p: &ProjectState, show_user: bool) -> usize {
+pub(super) fn tab_count(p: &ProjectState) -> usize {
     let cfg = &p.config;
     cfg.instructions
         .iter()
-        .filter(|e| visible_scope(e.scope, show_user))
+        .filter(|e| is_project(e.scope))
         .count()
-        + cfg
-            .skills
-            .iter()
-            .filter(|e| visible_scope(e.scope, show_user))
-            .count()
-        + cfg
-            .hooks
-            .iter()
-            .filter(|e| visible_scope(e.scope, show_user))
-            .count()
+        + cfg.skills.iter().filter(|e| is_project(e.scope)).count()
+        + cfg.hooks.iter().filter(|e| is_project(e.scope)).count()
         + cfg
             .client_configs
             .iter()
-            .filter(|e| visible_scope(e.scope, show_user))
+            .filter(|e| is_project(e.scope))
             .count()
         + cfg.integrations.iter().filter(|i| i.configured).count()
 }
 
 pub(super) fn view<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
-    let show_user = app.config.show_user;
     let cfg = &p.config;
     let n_instr = cfg
         .instructions
         .iter()
-        .filter(|e| visible_scope(e.scope, show_user))
+        .filter(|e| is_project(e.scope))
         .count();
-    let n_skills = cfg
-        .skills
-        .iter()
-        .filter(|e| visible_scope(e.scope, show_user))
-        .count();
-    let n_hooks = cfg
-        .hooks
-        .iter()
-        .filter(|e| visible_scope(e.scope, show_user))
-        .count();
+    let n_skills = cfg.skills.iter().filter(|e| is_project(e.scope)).count();
+    let n_hooks = cfg.hooks.iter().filter(|e| is_project(e.scope)).count();
     let n_client = cfg
         .client_configs
         .iter()
-        .filter(|e| visible_scope(e.scope, show_user))
+        .filter(|e| is_project(e.scope))
         .count();
     let n_integ = cfg.integrations.len();
 
@@ -115,8 +102,8 @@ pub(super) fn view<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
             ConfigSection::Integrations,
         ),
         space::vertical().height(SP3),
-        scope_toggle(show_user),
-        iced::widget::text("User configs from ~/.claude, ~/.codex, ~/.gemini appear with a badge.")
+        node_config_link(p.node.clone()),
+        iced::widget::text("Global client binaries and user (~) configs live on the node screen.")
             .size(T_CAP)
             .color(FG_3)
             .width(Length::Fill),
@@ -125,10 +112,10 @@ pub(super) fn view<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     .width(SIDEBAR_W);
 
     let detail = match cur {
-        ConfigSection::Instructions => instructions_section(p, show_user),
-        ConfigSection::Skills => skills_section(app, p, show_user),
-        ConfigSection::Hooks => hooks_section(app, p, show_user),
-        ConfigSection::SettingsMcp => client_section(p, show_user),
+        ConfigSection::Instructions => instructions_section(p),
+        ConfigSection::Skills => skills_section(app, p),
+        ConfigSection::Hooks => hooks_section(app, p),
+        ConfigSection::SettingsMcp => client_section(p),
         ConfigSection::Integrations => integrations_section(app, p),
     };
 
@@ -181,19 +168,12 @@ fn nav_item<'a>(
     iced::widget::stack![entry, bar].into()
 }
 
-fn scope_toggle<'a>(on: bool) -> El<'a> {
+fn node_config_link<'a>(node: crate::NodeId) -> El<'a> {
     button(
         row![
-            icon(components::ICON_EYE, 13.0, if on { FG } else { FG_3 }),
-            t("Show user (~)", T_META, if on { FG } else { FG_2 }),
-            space::horizontal(),
-            container(t(
-                if on { "on" } else { "off" },
-                T_CAP,
-                if on { CANVAS } else { FG_3 }
-            ))
-            .padding([1.0, 5.0])
-            .style(move |_| surface(if on { FG } else { CANVAS }, LINE_2, R_S)),
+            icon(components::ICON_SLIDERS, 13.0, FG_2),
+            components::fit("Node config (~)", T_META, FG_2, theme::SANS),
+            icon(components::ICON_ARROW_RIGHT, 12.0, FG_3),
         ]
         .spacing(SP_S)
         .align_y(Alignment::Center)
@@ -210,57 +190,8 @@ fn scope_toggle<'a>(on: bool) -> El<'a> {
             ..Default::default()
         }
     })
-    .on_press(Msg::Config(ConfigMsg::ToggleShowUser))
+    .on_press(Msg::Fleet(FleetMsg::OpenTab(node, crate::NodeTab::Agents)))
     .into()
-}
-
-fn section_header<'a>(
-    title: &'static str,
-    subtitle: String,
-    cta: Option<(&'static str, Kind, Msg)>,
-) -> El<'a> {
-    let right: El<'a> = match cta {
-        Some((label_txt, kind, msg)) => btn(label_txt, kind, true, None, msg).into(),
-        None => space::horizontal().width(0).into(),
-    };
-    row![
-        column![semi(title, T_TITLE, FG), t(subtitle, T_META, FG_3)]
-            .spacing(SP_XS)
-            .width(Length::Fill),
-        right,
-    ]
-    .spacing(SP3)
-    .align_y(Alignment::Center)
-    .into()
-}
-
-fn card_group<'a>(title: &'static str, count: usize, rows: Vec<El<'a>>) -> El<'a> {
-    let mut col = Column::new();
-    for (i, r) in rows.into_iter().enumerate() {
-        if i > 0 {
-            col = col.push(hline());
-        }
-        col = col.push(r);
-    }
-    let head = row![label(title), t(count.to_string(), T_CAP, FG_3)]
-        .spacing(SP2)
-        .align_y(Alignment::Center);
-    column![
-        head,
-        boxed(col, RAISED, Color::TRANSPARENT, R_L).width(Length::Fill)
-    ]
-    .spacing(SP2)
-    .into()
-}
-
-fn icon_tile<'a>(svg_icon: &'static str, fg: Color) -> El<'a> {
-    container(icon(svg_icon, 14.0, fg))
-        .width(28)
-        .height(28)
-        .center_x(28)
-        .center_y(28)
-        .style(|_| surface(OVERLAY, LINE, R_M))
-        .into()
 }
 
 fn used_by_row<'a>(p: &ProjectState, used_by: &'a [String]) -> Option<El<'a>> {
@@ -357,24 +288,14 @@ fn new_template_card<'a>(
     )
 }
 
-fn fmt_bytes(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-    }
-}
-
 // ── Instructions & Rules ──
 
-fn instructions_section<'a>(p: &'a ProjectState, show_user: bool) -> El<'a> {
+fn instructions_section<'a>(p: &'a ProjectState) -> El<'a> {
     let items: Vec<&InstructionEntry> = p
         .config
         .instructions
         .iter()
-        .filter(|e| visible_scope(e.scope, show_user))
+        .filter(|e| is_project(e.scope))
         .collect();
     let head = section_header(
         "Instructions & Rules",
@@ -389,72 +310,24 @@ fn instructions_section<'a>(p: &'a ProjectState, show_user: bool) -> El<'a> {
             action: None,
         })
     } else {
+        let count = items.len();
         let rows = items
             .into_iter()
-            .map(|e| {
-                let is_user = e.scope == ConfigScope::User;
-                container(
-                    row![
-                        icon_tile(components::ICON_BOOK, EXT_DOC),
-                        column![
-                            row![
-                                semi(e.name.clone(), T_BODY, FG),
-                                scope_pill(if is_user { "user ~" } else { "project" }, is_user),
-                                entity_pill(None, e.client.clone(), None, true),
-                                t(
-                                    format!("{} lines · {}", e.lines, fmt_bytes(e.size)),
-                                    T_CAP,
-                                    FG_3
-                                ),
-                            ]
-                            .spacing(SP_S)
-                            .align_y(Alignment::Center),
-                            components::fit(e.summary.clone(), T_META, FG_2, theme::SANS),
-                        ]
-                        .spacing(SP_XS)
-                        .width(Length::Fill),
-                        row![
-                            id(e.rel_path.clone(), FG_3),
-                            btn(
-                                "Open",
-                                Kind::Quiet,
-                                true,
-                                None,
-                                Msg::Config(ConfigMsg::OpenFile(p.node.clone(), e.path.clone())),
-                            ),
-                        ]
-                        .spacing(SP2)
-                        .align_y(Alignment::Center),
-                    ]
-                    .spacing(SP3)
-                    .align_y(Alignment::Center),
-                )
-                .padding([SP2, SP3])
-                .width(Length::Fill)
-                .into()
-            })
+            .map(|e| instruction_row(&p.node, e, true))
             .collect();
-        card_group(
-            "Instruction files",
-            p.config
-                .instructions
-                .iter()
-                .filter(|e| visible_scope(e.scope, show_user))
-                .count(),
-            rows,
-        )
+        card_group("Instruction files", count, rows)
     };
     column![head, body].spacing(SP3).into()
 }
 
 // ── Skills, Commands & Subagents ──
 
-fn skills_section<'a>(app: &'a App, p: &'a ProjectState, show_user: bool) -> El<'a> {
+fn skills_section<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     let items: Vec<&SkillEntry> = p
         .config
         .skills
         .iter()
-        .filter(|e| visible_scope(e.scope, show_user))
+        .filter(|e| is_project(e.scope))
         .collect();
     let default_agent = if app.launch.agent.is_empty() {
         "default agent"
@@ -479,7 +352,7 @@ fn skills_section<'a>(app: &'a App, p: &'a ProjectState, show_user: bool) -> El<
     let body: El = if items.is_empty() {
         state_block(Block::Empty {
             title: "No skills or commands found".into(),
-            why: "Create a skill under .claude/skills/<name>/SKILL.md or turn on Show user (~)."
+            why: "Create a skill under .claude/skills/<name>/SKILL.md or open Node config (~) for user skills."
                 .into(),
             action: None,
         })
@@ -487,229 +360,50 @@ fn skills_section<'a>(app: &'a App, p: &'a ProjectState, show_user: bool) -> El<
         let count = items.len();
         let rows = items
             .into_iter()
-            .map(|s| skill_bundle_row(app, p, s))
+            .map(|s| {
+                let token = if s.kind == SkillKind::Agent {
+                    format!("@{}", s.name)
+                } else {
+                    format!("/{}", s.name)
+                };
+                let linked_role_id = s.used_by.iter().find_map(|owner| {
+                    p.roles
+                        .iter()
+                        .find(|r| r.name == *owner)
+                        .map(|r| r.id.clone())
+                });
+                skill_bundle_row(
+                    &p.node,
+                    s,
+                    app.config.expanded_skills.contains(&s.entry_path),
+                    SkillRowOpts {
+                        show_client: true,
+                        show_folder: true,
+                        run_msg: Some(Msg::Session(SessionMsg::RunEntity {
+                            project: p.key(),
+                            name: s.name.clone(),
+                            token,
+                            role_id: linked_role_id,
+                            scoped: !s.allowed_tools.is_empty(),
+                        })),
+                        used_by: used_by_row(p, &s.used_by),
+                    },
+                )
+            })
             .collect();
         card_group("Skills, commands & subagents", count, rows)
     };
     c.push(body).into()
 }
 
-fn bundle_summary(files: &[SkillFile]) -> String {
-    let n = files.len();
-    if n <= 1 {
-        return "1 file".into();
-    }
-    let scripts = files
-        .iter()
-        .filter(|f| f.kind == SkillFileKind::Script)
-        .count();
-    let refs = files
-        .iter()
-        .filter(|f| f.kind == SkillFileKind::Reference)
-        .count();
-    let mut parts = vec![format!("{n} files")];
-    if scripts > 0 {
-        parts.push(if scripts == 1 {
-            "1 script".into()
-        } else {
-            format!("{scripts} scripts")
-        });
-    }
-    if refs > 0 {
-        parts.push(if refs == 1 {
-            "1 ref".into()
-        } else {
-            format!("{refs} refs")
-        });
-    }
-    parts.join(" · ")
-}
-
-fn skill_bundle_row<'a>(app: &'a App, p: &'a ProjectState, s: &'a SkillEntry) -> El<'a> {
-    let is_user = s.scope == ConfigScope::User;
-    let is_bundle = s.files.len() > 1;
-    let expanded = is_bundle && app.config.expanded_skills.contains(&s.entry_path);
-    let (kind_icon, kind_accent) = match s.kind {
-        SkillKind::Skill => (components::ICON_SPARK, EXT_DOC),
-        SkillKind::Command => (components::ICON_SLASH, EXT_CODE),
-        SkillKind::Agent => (components::ICON_AT, EXT_CODE),
-    };
-    let token = if s.kind == SkillKind::Agent {
-        format!("@{}", s.name)
-    } else {
-        format!("/{}", s.name)
-    };
-    let linked_role_id = s.used_by.iter().find_map(|owner| {
-        p.roles
-            .iter()
-            .find(|r| r.name == *owner)
-            .map(|r| r.id.clone())
-    });
-
-    let chev: El<'a> = if is_bundle {
-        icon_btn_s(
-            if expanded {
-                components::ICON_CHEV_DOWN
-            } else {
-                components::ICON_CHEV_RIGHT
-            },
-            Kind::Quiet,
-            Msg::Config(ConfigMsg::ToggleSkillBundle(s.entry_path.clone())),
-        )
-        .into()
-    } else {
-        space::horizontal().width(theme::H_CTL_S).into()
-    };
-
-    let mut meta_row = row![
-        semi(s.name.clone(), T_BODY, FG),
-        scope_pill(if is_user { "user ~" } else { "project" }, is_user),
-        entity_pill(Some(kind_icon), s.client.clone(), Some(kind_accent), true),
-        entity_pill(None, bundle_summary(&s.files), None, false),
-    ]
-    .spacing(SP_S)
-    .align_y(Alignment::Center);
-
-    if !expanded {
-        if let Some(script) = s.files.iter().find(|f| f.kind == SkillFileKind::Script) {
-            meta_row = meta_row.push(entity_pill_btn(
-                None,
-                script.rel_path.clone(),
-                Some(EXT_SHELL),
-                true,
-                Msg::Config(ConfigMsg::OpenFile(p.node.clone(), script.abs_path.clone())),
-            ));
-        }
-    }
-    if !s.allowed_tools.is_empty() {
-        meta_row = meta_row.push(entity_pill(None, "scoped", Some(EXT_DATA), false));
-    }
-
-    let mut mid = column![
-        meta_row.wrap().vertical_spacing(SP1),
-        components::fit(
-            if s.description.is_empty() {
-                s.rel_path.clone()
-            } else {
-                s.description.clone()
-            },
-            T_META,
-            FG_2,
-            theme::SANS,
-        ),
-    ]
-    .spacing(SP_XS)
-    .width(Length::Fill);
-    if let Some(ub) = used_by_row(p, &s.used_by) {
-        mid = mid.push(ub);
-    }
-
-    let mut acts = row![].spacing(SP1).align_y(Alignment::Center);
-    if s.kind == SkillKind::Skill {
-        acts = acts.push(icon_btn_s(
-            components::ICON_FOLDER,
-            Kind::Quiet,
-            Msg::Config(ConfigMsg::OpenFolder(p.node.clone(), s.dir_path.clone())),
-        ));
-    }
-    acts = acts.push(btn(
-        "Open",
-        Kind::Quiet,
-        true,
-        None,
-        Msg::Config(ConfigMsg::OpenFile(p.node.clone(), s.entry_path.clone())),
-    ));
-    acts = acts.push(run_entity_btn(Msg::Session(SessionMsg::RunEntity {
-        project: p.key(),
-        name: s.name.clone(),
-        token,
-        role_id: linked_role_id,
-        scoped: !s.allowed_tools.is_empty(),
-    })));
-
-    let header = container(
-        row![chev, icon_tile(kind_icon, kind_accent), mid, acts]
-            .spacing(SP2)
-            .align_y(Alignment::Center),
-    )
-    .padding([SP2, SP3])
-    .width(Length::Fill);
-
-    if !expanded {
-        return header.into();
-    }
-
-    let mut files_col = Column::new().spacing(SP_XS);
-    for f in &s.files {
-        let (f_icon, f_accent, f_label) = match f.kind {
-            SkillFileKind::Entry => (components::ICON_FILE, EXT_DOC, "entry"),
-            SkillFileKind::Script => (components::ICON_FILE_CODE, EXT_SHELL, "script"),
-            SkillFileKind::Reference => (components::ICON_FILE, EXT_DOC, "ref"),
-            SkillFileKind::Asset => (components::ICON_FILE, FG_3, "asset"),
-        };
-        files_col = files_col.push(
-            container(
-                row![
-                    space::horizontal().width(32),
-                    icon(f_icon, 12.0, f_accent),
-                    t(f.rel_path.clone(), T_CAP, FG_2).font(theme::MONO),
-                    entity_pill(None, f_label, Some(f_accent), false),
-                    space::horizontal(),
-                    t(fmt_bytes(f.size), T_CAP, FG_3),
-                    btn(
-                        "Open",
-                        Kind::Quiet,
-                        true,
-                        None,
-                        Msg::Config(ConfigMsg::OpenFile(p.node.clone(), f.abs_path.clone())),
-                    ),
-                ]
-                .spacing(SP2)
-                .align_y(Alignment::Center),
-            )
-            .padding([SP1, SP3])
-            .width(Length::Fill),
-        );
-    }
-
-    let tray = container(files_col.padding([SP1, 0.0]))
-        .style(|_| surface(CANVAS, Color::TRANSPARENT, 0.0))
-        .width(Length::Fill);
-
-    column![header, hline(), tray].spacing(0).into()
-}
-
-fn run_entity_btn<'a>(msg: Msg) -> El<'a> {
-    button(
-        row![
-            icon(components::ICON_PLAY, 11.0, FG),
-            semi("Run", T_CAP, FG)
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center),
-    )
-    .padding([4.0, 10.0])
-    .style(|_, s| {
-        let hot = matches!(s, button::Status::Hovered | button::Status::Pressed);
-        button::Style {
-            background: Some(Background::Color(if hot { PICKED } else { OVERLAY })),
-            text_color: FG,
-            border: components::edge(if hot { DECOR } else { LINE_2 }, R_M),
-            ..Default::default()
-        }
-    })
-    .on_press(msg)
-    .into()
-}
-
 // ── Hooks ──
 
-fn hooks_section<'a>(app: &'a App, p: &'a ProjectState, show_user: bool) -> El<'a> {
+fn hooks_section<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     let items: Vec<&HookEntry> = p
         .config
         .hooks
         .iter()
-        .filter(|e| visible_scope(e.scope, show_user))
+        .filter(|e| is_project(e.scope))
         .collect();
     let head = section_header(
         "Hooks",
@@ -734,77 +428,7 @@ fn hooks_section<'a>(app: &'a App, p: &'a ProjectState, show_user: bool) -> El<'
         let count = items.len();
         let rows = items
             .into_iter()
-            .map(|h| {
-                let is_user = h.scope == ConfigScope::User;
-                let file_name = std::path::Path::new(&h.source_path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&h.rel_path);
-                let mut meta = row![
-                    semi(format!("{} -> {file_name}", h.event), T_BODY, FG),
-                    scope_pill(if is_user { "user ~" } else { "project" }, is_user),
-                    entity_pill(
-                        Some(components::ICON_HOOK),
-                        h.event.clone(),
-                        Some(EXT_SHELL),
-                        true
-                    ),
-                ]
-                .spacing(SP_S)
-                .align_y(Alignment::Center);
-                if !h.matcher.is_empty() {
-                    meta = meta.push(entity_pill(None, h.matcher.clone(), None, true));
-                }
-                if let Some(script) = &h.script_path {
-                    let sname = std::path::Path::new(script)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(script.as_str())
-                        .to_string();
-                    meta = meta.push(entity_pill_btn(
-                        Some(components::ICON_FILE_CODE),
-                        sname,
-                        Some(EXT_SHELL),
-                        true,
-                        Msg::Config(ConfigMsg::OpenFile(p.node.clone(), script.clone())),
-                    ));
-                }
-                let mut mid = column![
-                    meta.wrap().vertical_spacing(SP1),
-                    components::fit(h.command.clone(), T_META, FG_2, theme::MONO),
-                ]
-                .spacing(SP_XS)
-                .width(Length::Fill);
-                if let Some(ub) = used_by_row(p, &h.used_by) {
-                    mid = mid.push(ub);
-                }
-                container(
-                    row![
-                        icon_tile(components::ICON_HOOK, EXT_SHELL),
-                        mid,
-                        row![
-                            id(h.rel_path.clone(), FG_3),
-                            btn(
-                                "Open",
-                                Kind::Quiet,
-                                true,
-                                None,
-                                Msg::Config(ConfigMsg::OpenFile(
-                                    p.node.clone(),
-                                    h.source_path.clone()
-                                )),
-                            ),
-                        ]
-                        .spacing(SP2)
-                        .align_y(Alignment::Center),
-                    ]
-                    .spacing(SP3)
-                    .align_y(Alignment::Center),
-                )
-                .padding([SP2, SP3])
-                .width(Length::Fill)
-                .into()
-            })
+            .map(|h| hook_row(&p.node, h, used_by_row(p, &h.used_by)))
             .collect();
         card_group("Hooks bound to this project", count, rows)
     };
@@ -813,12 +437,12 @@ fn hooks_section<'a>(app: &'a App, p: &'a ProjectState, show_user: bool) -> El<'
 
 // ── Client Settings, MCP & Profiles ──
 
-fn client_section<'a>(p: &'a ProjectState, show_user: bool) -> El<'a> {
+fn client_section<'a>(p: &'a ProjectState) -> El<'a> {
     let items: Vec<&ClientConfigEntry> = p
         .config
         .client_configs
         .iter()
-        .filter(|e| visible_scope(e.scope, show_user))
+        .filter(|e| is_project(e.scope))
         .collect();
     let head = section_header(
         "Settings & MCP",
@@ -835,52 +459,7 @@ fn client_section<'a>(p: &'a ProjectState, show_user: bool) -> El<'a> {
         let count = items.len();
         let rows = items
             .into_iter()
-            .map(|e| {
-                let is_user = e.scope == ConfigScope::User;
-                let svg = match e.kind {
-                    ClientConfigKind::Settings => components::ICON_SLIDERS,
-                    ClientConfigKind::Mcp => components::ICON_PLUG,
-                    ClientConfigKind::Profile => components::ICON_GEAR,
-                };
-                let mut meta = row![
-                    semi(e.name.clone(), T_BODY, FG),
-                    scope_pill(if is_user { "user ~" } else { "project" }, is_user),
-                    entity_pill(None, e.client.clone(), None, true),
-                ]
-                .spacing(SP_S)
-                .align_y(Alignment::Center);
-                for srv in e.servers.iter().take(4) {
-                    meta = meta.push(entity_pill(None, srv.clone(), Some(EXT_DATA), true));
-                }
-                container(
-                    row![
-                        icon_tile(svg, EXT_DATA),
-                        column![
-                            meta.wrap().vertical_spacing(SP1),
-                            components::fit(e.summary.clone(), T_META, FG_2, theme::SANS),
-                        ]
-                        .spacing(SP_XS)
-                        .width(Length::Fill),
-                        row![
-                            id(e.rel_path.clone(), FG_3),
-                            btn(
-                                "Open",
-                                Kind::Quiet,
-                                true,
-                                None,
-                                Msg::Config(ConfigMsg::OpenFile(p.node.clone(), e.path.clone())),
-                            ),
-                        ]
-                        .spacing(SP2)
-                        .align_y(Alignment::Center),
-                    ]
-                    .spacing(SP3)
-                    .align_y(Alignment::Center),
-                )
-                .padding([SP2, SP3])
-                .width(Length::Fill)
-                .into()
-            })
+            .map(|e| client_config_row(&p.node, e, true))
             .collect();
         card_group("Client settings, MCP & profiles", count, rows)
     };

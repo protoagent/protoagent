@@ -41,6 +41,21 @@ pub enum FleetMsg {
     Polled(NodeId, Result<(u64, Option<Machine>), String>),
     /// the node screen
     Open(NodeId),
+    /// open the node screen directly on a specific tab
+    OpenTab(NodeId, crate::NodeTab),
+    /// switch tab on the current node screen
+    NodeTab(crate::NodeTab),
+    /// select which CLI client is shown on the Node `Agents` tab
+    SelectAgentClient(String),
+    /// filter sections shown for the selected CLI client on the Node `Agents` tab
+    SelectAgentFilter(NodeClientFilter),
+    /// re-probe PATH binaries and re-scan user (~) configs on a node
+    RefreshNodeConfig(NodeId),
+    /// result of `Request::NodeConfig` (`Ok(None)` = older daemon without `cap::NODE_CONFIG`)
+    NodeConfigLoaded(
+        NodeId,
+        Result<Option<protoagent_core::project_config::NodeAgentConfig>, String>,
+    ),
     /// fold or unfold a node's projects in the rail
     Fold(NodeId),
     /// Retry now / Test again / Reconnect tunnel
@@ -202,6 +217,27 @@ pub struct Where {
     pub live: bool,
 }
 
+/// Section filter shown inside the selected client on the Node `Agents` tab (Variant C2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NodeClientFilter {
+    #[default]
+    All,
+    Instructions,
+    Skills,
+    Hooks,
+    SettingsMcp,
+}
+
+/// Per-node fetch status of `Request::NodeConfig`.
+#[derive(Debug, Clone)]
+pub enum NodeConfigStatus {
+    Loading,
+    Loaded(Box<protoagent_core::project_config::NodeAgentConfig>),
+    /// Daemon on this node predates `cap::NODE_CONFIG`.
+    OldDaemon,
+    Error(String),
+}
+
 /// The fleet's part of the window.
 #[derive(Default)]
 pub struct FleetUi {
@@ -209,6 +245,16 @@ pub struct FleetUi {
     pub dialog: Option<Dialog>,
     /// the node screen's `⋯` menu is open
     pub menu: bool,
+    /// active tab on `Screen::Node`
+    pub node_tab: crate::NodeTab,
+    /// selected client id on the Node `Agents` tab (empty = default first client)
+    pub node_client: String,
+    /// section filter on the Node `Agents` tab
+    pub node_filter: NodeClientFilter,
+    /// cached `Request::NodeConfig` results per node
+    pub node_configs: std::collections::HashMap<NodeId, NodeConfigStatus>,
+    /// nodes with an in-flight `Request::NodeConfig` RPC
+    pub node_config_busy: std::collections::HashSet<NodeId>,
     /// bottom-right note and the ticks it has left
     pub toast: Option<(String, u8)>,
     /// a background `nodes.json` probe is in flight

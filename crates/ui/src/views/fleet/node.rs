@@ -236,7 +236,40 @@ pub(in super::super) fn node_screen<'a>(app: &'a App, id: &'a NodeId) -> El<'a> 
     .spacing(SP3)
     .align_y(Alignment::Center);
 
-    let mut page = column![title].spacing(SP4);
+    let agents_count = match app.fl.node_configs.get(id) {
+        Some(crate::app::NodeConfigStatus::Loaded(cfg)) => {
+            let n = cfg.total_config_items();
+            (n > 0).then_some(n)
+        }
+        _ => None,
+    };
+    let tabs = column![
+        row![
+            components::tab(
+                "Overview",
+                None,
+                app.fl.node_tab == crate::NodeTab::Overview,
+                Msg::Fleet(FleetMsg::NodeTab(crate::NodeTab::Overview)),
+            ),
+            components::tab(
+                "Agents",
+                agents_count,
+                app.fl.node_tab == crate::NodeTab::Agents,
+                Msg::Fleet(FleetMsg::NodeTab(crate::NodeTab::Agents)),
+            ),
+        ]
+        .spacing(SP1),
+        hline(),
+    ];
+
+    let mut page = column![title, tabs].spacing(SP4);
+    if app.fl.node_tab == crate::NodeTab::Agents {
+        page = page.push(agents::agents_view(app, id, lk.live));
+        return container(components::scroll(page.padding(SP5)))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+    }
     // the problem first: it says why the numbers below are old
     let gh = node.gh.problem.as_ref();
     let st = remote.map(|v| v.state.clone());
