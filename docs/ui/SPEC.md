@@ -119,7 +119,9 @@ Header: breadcrumb, name, path. Tabs (`ProjectTab`): **Sessions · Roles · Pipe
   card linking to `Config` and individual files. Empty — "No pipelines yet".
 - **Config** (`views/project/config.rs`, `app/config.rs`): 2-column layout with a `204px` category
   sidebar (`Instructions`, `Skills & Commands`, `Hooks`, `Settings & MCP`, `Integrations`) and
-  `Show user (~)` toggle. Skills expand inline as multi-file bundles (`SKILL.md`, `scripts/*`,
+  project-scoped entries only, with a `Node config (~) →` footer link jumping to the node screen's
+  `Agents` tab (where installed CLI clients and user-level `~` configs live). Skills expand inline
+  as multi-file bundles (`SKILL.md`, `scripts/*`,
   `references/*`, assets) with per-file `Open` (`EditorMsg::OpenOn`), `Open folder`
   (`FilesMsg::OpenAt`), template creation (`Request::WriteFile`), and a `Run` button launching a
   session on the default agent in the current project with the linked role/skill attached.

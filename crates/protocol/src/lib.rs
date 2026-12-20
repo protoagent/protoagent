@@ -149,6 +149,8 @@ pub mod cap {
     pub const WATCH_DELTA: &str = "watch_delta";
     /// `Request::SetProjectSecret`; write-only `.env.proto` integration key updates.
     pub const PROJECT_SECRETS: &str = "project_secrets";
+    /// `Request::NodeConfig`; node-level installed CLI clients and user (`~`) agent configs.
+    pub const NODE_CONFIG: &str = "node_config";
 
     /// Everything this build's daemon reports.
     pub const ALL: &[&str] = &[
@@ -175,6 +177,7 @@ pub mod cap {
         SCREEN,
         WATCH_DELTA,
         PROJECT_SECRETS,
+        NODE_CONFIG,
     ];
 }
 
@@ -454,6 +457,11 @@ pub enum Request {
     SetColor {
         name: String,
         color: Option<u8>,
+    },
+    /// Returns installed CLI agent binaries and user-level (`~`) agent configs on this node.
+    NodeConfig {
+        #[serde(default)]
+        refresh: bool,
     },
     /// Atomically sets (`Some`) or clears (`None`) a single key in `<workdir>/.env.proto` with
     /// mode `0600`. Secret values are write-only and never returned or logged.
@@ -2234,7 +2242,8 @@ mod frame_tests {
                     "github",
                     "screen",
                     "watch_delta",
-                    "project_secrets"
+                    "project_secrets",
+                    "node_config"
                 ]
             })
         );
@@ -2285,6 +2294,29 @@ mod frame_tests {
         ] {
             assert_eq!(req.unwrap()["action"], c);
         }
+    }
+
+    #[test]
+    fn node_config_wire_shape() {
+        assert!(cap::ALL.contains(&cap::NODE_CONFIG));
+        let req = Request::NodeConfig { refresh: true };
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "action": "node_config",
+                "refresh": true
+            })
+        );
+        let back: Request = serde_json::from_value(v).unwrap();
+        assert!(matches!(back, Request::NodeConfig { refresh: true }));
+
+        let default_req: Request =
+            serde_json::from_value(serde_json::json!({ "action": "node_config" })).unwrap();
+        assert!(matches!(
+            default_req,
+            Request::NodeConfig { refresh: false }
+        ));
     }
 
     #[test]

@@ -139,6 +139,16 @@ a single-flight mutex with a 60 s failure cooldown when `!refresh`.
 on `is_unknown_request` so the UI falls back to local discovery only for the local node (never
 showing local catalogs for remote fleet nodes).
 
+### Node Agent Config (`cap::NODE_CONFIG`)
+
+`Request::NodeConfig { refresh }` returns `NodeAgentConfig` (`core::project_config::NodeAgentConfig`):
+`home`, `clients: Vec<InstalledClient>` (binary presence in `PATH`, resolved path, cached `--version`,
+config file presence, and per-client counts), and all user-level (`~`) `instructions`, `skills`,
+`hooks`, and `client_configs` (including `~/.protoagent/agents.d/*.toml` profiles attributed to
+their parent client family). `core::client::daemon::node_config` returns `Ok(None)` when
+`HelloAck::caps` omits `cap::NODE_CONFIG` or on `is_unknown_request`, allowing the UI to display an
+upgrade notice without falling back to local files for remote nodes.
+
 Session move (fleet.md, "Session move") goes through the client: daemons do not talk to each other.
 The package lives in `<home>/moves/<token>/`: `repo.bundle` (worktree branch `--not --remotes=origin`;
 if absent — everything is already on origin, `head` suffices) and `convo/` (transcript and `<sid>/` directory from the

@@ -9,7 +9,7 @@ pub mod favicon;
 pub use favicon::host as favicon_host;
 mod files;
 mod fleet;
-pub use fleet::NodeLoad;
+pub use fleet::{NodeClientFilter, NodeConfigStatus, NodeLoad};
 mod gh;
 pub use gh::gh_problem_title;
 mod keys;

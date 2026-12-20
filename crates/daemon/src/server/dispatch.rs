@@ -380,6 +380,7 @@ fn projects(
         Request::AgentCatalog { workdir, refresh } => {
             json_ok(manager.agent_catalog(workdir.as_deref(), refresh))
         }
+        Request::NodeConfig { refresh } => json_ok(manager.node_config(refresh)),
         other => return ControlFlow::Continue(other),
     };
     ControlFlow::Break(resp)

@@ -158,6 +158,13 @@ pub struct Manager {
     pub summarizer: crate::summarizer::Summarizer,
     /// serializes CLI model-catalog refreshes and tracks recent failures for cooldown
     catalog_refresh: Mutex<HashMap<protoagent_protocol::AgentKind, Instant>>,
+    /// cached CLI binary probes for `Request::NodeConfig`
+    node_clients_cache: Mutex<
+        Option<(
+            Instant,
+            Vec<protoagent_core::project_config::ClientBinaryProbe>,
+        )>,
+    >,
     /// registration id in the process-wide reaper registry (0 = not registered)
     reaper_id: AtomicU64,
 }
@@ -189,6 +196,7 @@ impl Manager {
             watch_snapshot_cache: Mutex::default(),
             summarizer: Default::default(),
             catalog_refresh: Mutex::default(),
+            node_clients_cache: Mutex::default(),
             reaper_id: AtomicU64::new(0),
         }
     }
@@ -232,6 +240,47 @@ impl Manager {
             }
         }
         protoagent_core::backend::agent_catalogs(home, wd)
+    }
+
+    /// Returns installed CLI agent binaries and user-level (`~`) agent configs on this node.
+    /// Binary probes are cached for 60 s unless `refresh` is true.
+    pub fn node_config(&self, refresh: bool) -> protoagent_core::project_config::NodeAgentConfig {
+        const PROBE_TTL: Duration = Duration::from_secs(60);
+        let probes = {
+            let guard = self.node_clients_cache.lock().unwrap();
+            if !refresh {
+                if let Some((at, cached)) = guard.as_ref() {
+                    if at.elapsed() < PROBE_TTL {
+                        Some(cached.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        let probes = match probes {
+            Some(p) => p,
+            None => {
+                let fresh = protoagent_core::project_config::probe_installed_clients();
+                *self.node_clients_cache.lock().unwrap() = Some((Instant::now(), fresh.clone()));
+                fresh
+            }
+        };
+        let user_home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                self.reg
+                    .home
+                    .parent()
+                    .unwrap_or(&self.reg.home)
+                    .to_path_buf()
+            });
+        protoagent_core::project_config::scan_node_config(&user_home, &probes)
     }
 
     pub fn start_background_tasks(&self) {

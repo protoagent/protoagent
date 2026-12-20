@@ -119,6 +119,102 @@ pub fn output(cmd: &mut std::process::Command) -> std::io::Result<std::process::
     spawn_own(cmd, |child| child.wait_with_output())
 }
 
+/// Searches `PATH` (or accepts an explicit path containing `/`) for an executable file named `bin`.
+pub fn find_in_path(bin: &str) -> Option<std::path::PathBuf> {
+    find_in_path_in(bin, std::env::var_os("PATH").as_deref())
+}
+
+/// Deterministic variant of [`find_in_path`] searching an explicit `PATH` value.
+pub fn find_in_path_in(
+    bin: &str,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    if bin.is_empty() {
+        return None;
+    }
+    if bin.contains('/') {
+        let p = std::path::PathBuf::from(bin);
+        return is_executable_file(&p).then_some(p);
+    }
+    let path_env = path_env?;
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(bin);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+}
+
+/// Runs `cmd` through `spawn_own` with stdin closed and kills it if it exceeds `timeout`.
+/// Output streams are drained on short helper threads (capped at `16 KiB` each) so noisy CLIs
+/// never block on a full pipe or allocate unbounded memory.
+/// Returns `Ok(None)` on timeout.
+pub fn output_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<Option<std::process::Output>> {
+    use std::io::Read;
+    use std::process::Stdio;
+    const MAX_CAPTURE: usize = 16 * 1024;
+
+    fn drain(mut r: impl Read) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 2048];
+        while let Ok(n) = r.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            let room = MAX_CAPTURE.saturating_sub(out.len());
+            if room > 0 {
+                out.extend_from_slice(&buf[..n.min(room)]);
+            }
+        }
+        out
+    }
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    spawn_own(cmd, |mut child| {
+        let out_pipe = child.stdout.take();
+        let err_pipe = child.stderr.take();
+        let out_t = std::thread::spawn(move || out_pipe.map(drain).unwrap_or_default());
+        let err_t = std::thread::spawn(move || err_pipe.map(drain).unwrap_or_default());
+
+        let deadline = std::time::Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait()? {
+                Some(s) => break Some(s),
+                None if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                None => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        };
+        let stdout = out_t.join().unwrap_or_default();
+        let stderr = err_t.join().unwrap_or_default();
+        Ok(status.map(|status| std::process::Output {
+            status,
+            stdout,
+            stderr,
+        }))
+    })
+}
+
 /// For a reaper: if `pid` belongs to a `spawn_own` caller, waits until that caller has
 /// reaped it and returns true; false means the reaper may reap it itself.
 pub fn wait_if_own(pid: i32) -> bool {
@@ -468,5 +564,58 @@ mod tests {
         assert!(!super::is_fd_limit_error(
             &std::io::Error::from_raw_os_error(libc::EACCES)
         ));
+    }
+
+    #[test]
+    fn find_in_path_in_checks_executables_and_explicit_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("protoagent-sys-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let non_exec = dir.join("plain");
+        std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+        let mut p = std::fs::metadata(&non_exec).unwrap().permissions();
+        p.set_mode(0o644);
+        std::fs::set_permissions(&non_exec, p).unwrap();
+
+        let exec = dir.join("tool");
+        std::fs::write(&exec, "#!/bin/sh\necho ok\n").unwrap();
+        let mut p = std::fs::metadata(&exec).unwrap().permissions();
+        p.set_mode(0o755);
+        std::fs::set_permissions(&exec, p).unwrap();
+
+        assert_eq!(super::find_in_path_in("", Some(dir.as_os_str())), None);
+        assert_eq!(super::find_in_path_in("plain", Some(dir.as_os_str())), None);
+        assert_eq!(
+            super::find_in_path_in("tool", Some(dir.as_os_str())),
+            Some(exec.clone())
+        );
+        assert_eq!(
+            super::find_in_path_in(exec.to_str().unwrap(), None),
+            Some(exec)
+        );
+        assert_eq!(
+            super::find_in_path_in(non_exec.to_str().unwrap(), None),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_timeout_returns_output_and_kills_slow_commands() {
+        let mut fast = std::process::Command::new("sh");
+        fast.args(["-c", "echo hi"]);
+        let out = super::output_timeout(&mut fast, std::time::Duration::from_secs(2))
+            .unwrap()
+            .expect("fast command completes");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi");
+
+        let mut slow = std::process::Command::new("sh");
+        slow.args(["-c", "sleep 5"]);
+        let timed_out =
+            super::output_timeout(&mut slow, std::time::Duration::from_millis(80)).unwrap();
+        assert!(timed_out.is_none(), "slow command should time out");
     }
 }

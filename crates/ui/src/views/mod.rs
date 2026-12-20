@@ -16,6 +16,7 @@ use protoagent_ui_lib::{components, theme};
 use std::sync::Arc;
 
 pub(crate) mod adapt;
+mod config_rows;
 pub(crate) mod feed;
 pub(crate) mod files;
 mod files_editor;
