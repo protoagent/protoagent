@@ -463,6 +463,61 @@ pub fn agy_data_dir_from_db(db: &str) -> PathBuf {
     crate::paths::agy_data_dir()
 }
 
+/// Checks if an open file path is an `agy` conversation presence lock (`presence/<id>.lock`,
+/// preferred: `true`) or conversation SQLite database (`conversations/<id>.db`, fallback: `false`).
+fn agy_id_from_open_file(
+    path: &Path,
+    presence_dir: &Path,
+    conversations_dir: &Path,
+) -> Option<(bool, String)> {
+    let extract = |dir: &Path, suffix: &str| -> Option<String> {
+        let rel = path.strip_prefix(dir).ok()?;
+        if rel.components().count() != 1 {
+            return None;
+        }
+        let name = rel.to_str()?;
+        let stem = name.strip_suffix(suffix)?;
+        (!stem.is_empty() && !stem.contains(['/', '\\', '.'])).then(|| stem.to_string())
+    };
+    if let Some(id) = extract(presence_dir, ".lock") {
+        return Some((true, id));
+    }
+    extract(conversations_dir, ".db").map(|id| (false, id))
+}
+
+/// Finds the exact `agy` conversation id owned by a live session process tree (`session_pid`)
+/// by inspecting open file descriptors for `presence/<id>.lock` (preferred) or
+/// `conversations/<id>.db` (fallback) under `data_dir`.
+pub fn agy_session_id_for_pid(session_pid: i32, data_dir: &Path) -> Option<String> {
+    if session_pid <= 0 {
+        return None;
+    }
+    let mut dirs = vec![(data_dir.join("presence"), data_dir.join("conversations"))];
+    if let Ok(canon) = std::fs::canonicalize(data_dir) {
+        if canon != data_dir {
+            dirs.push((canon.join("presence"), canon.join("conversations")));
+        }
+    }
+    let mut db_fallback: Option<String> = None;
+    for pid in protoagent_sys::session_members(session_pid) {
+        for path in protoagent_sys::open_files(pid) {
+            for (presence_dir, conversations_dir) in &dirs {
+                if let Some((is_presence, id)) =
+                    agy_id_from_open_file(&path, presence_dir, conversations_dir)
+                {
+                    if is_presence {
+                        return Some(id);
+                    }
+                    if db_fallback.is_none() {
+                        db_fallback = Some(id);
+                    }
+                }
+            }
+        }
+    }
+    db_fallback
+}
+
 #[cfg(feature = "sqlite")]
 /// Copies an `agy` conversation SQLite DB to `dst` as a single self-contained file via
 /// `VACUUM INTO` (folding any `-wal` journal), falling back to a plain file copy.
@@ -1689,5 +1744,58 @@ claude-opus-5-5-high\tClaude Opus 5.5 (High)
             .collect();
         assert_eq!(matched, vec![encoded_uri]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_id_from_open_file_matches_presence_and_db_only() {
+        let presence = Path::new("/data/presence");
+        let convs = Path::new("/data/conversations");
+        let id = "f725ffbe-6242-4859-9558-28d5e8747a38";
+        assert_eq!(
+            agy_id_from_open_file(&presence.join(format!("{id}.lock")), presence, convs),
+            Some((true, id.to_string()))
+        );
+        assert_eq!(
+            agy_id_from_open_file(&convs.join(format!("{id}.db")), presence, convs),
+            Some((false, id.to_string()))
+        );
+        for rejected in [
+            convs.join(format!("{id}.db-wal")),
+            convs.join(format!("{id}.db-shm")),
+            presence.join(".hidden.lock"),
+            presence.join("sub/nested.lock"),
+            convs.join("a.b.db"),
+            PathBuf::from("/other/presence/abc.lock"),
+            presence.join(".lock"),
+        ] {
+            assert_eq!(
+                agy_id_from_open_file(&rejected, presence, convs),
+                None,
+                "should reject {}",
+                rejected.display()
+            );
+        }
+    }
+
+    #[test]
+    fn agy_session_id_for_pid_reads_presence_lock() {
+        if !protoagent_sys::HAS_PROCFS {
+            return;
+        }
+        let Some(sid) = protoagent_sys::live_sid(std::process::id() as i32) else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("pa-agy-pid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let presence = dir.join("presence");
+        std::fs::create_dir_all(&presence).unwrap();
+        let id = "f725ffbe-6242-4859-9558-28d5e8747a38";
+        let lock_path = presence.join(format!("{id}.lock"));
+        std::fs::write(&lock_path, b"").unwrap();
+        let file = std::fs::File::open(&lock_path).unwrap();
+        let got = agy_session_id_for_pid(sid, &dir);
+        drop(file);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.as_deref(), Some(id));
     }
 }

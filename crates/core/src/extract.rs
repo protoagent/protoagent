@@ -979,6 +979,11 @@ impl Scan {
     /// there proves nothing (prose quotes PRs); plain links and existing files are what it handed
     /// over.
     fn answer(&mut self, text: &str, ts: &str) {
+        let home = std::env::var("HOME").ok();
+        self.answer_with_home(text, ts, home.as_deref());
+    }
+
+    fn answer_with_home(&mut self, text: &str, ts: &str, home: Option<&str>) {
         static URL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
         let url = URL.get_or_init(|| {
             regex::Regex::new(r#"https?://[^\s"'<>()\[\]{}`|\\]+"#).expect("static regex")
@@ -993,20 +998,14 @@ impl Scan {
                 self.add("link", u.into(), u, ts, false);
             }
         }
-        // files it handed over by path or `file://` link (made by a shell command, not Write)
+        // files it handed over by path (`/...` or `~/...`) or `file://` link (made by a shell command, not Write)
         for w in text.split(|c: char| c.is_whitespace() || "`\"'()<>[]".contains(c)) {
             let f = w.trim_end_matches(['.', ',', ';', ':', '!', '?', '*']);
-            let decoded;
-            let path = if let Some(p) = file_url_path(f) {
-                decoded = p;
-                decoded.as_str()
-            } else if f.starts_with('/') {
-                f
-            } else {
+            let Some(path) = expand_answer_path(f, home) else {
                 continue;
             };
-            if std::path::Path::new(path).is_file() {
-                self.add("file", format!("file://{path}"), path, ts, false);
+            if std::path::Path::new(&path).is_file() {
+                self.add("file", format!("file://{path}"), &path, ts, false);
             }
         }
     }
@@ -1207,6 +1206,24 @@ const IMAGE_EXT: [&str; 5] = [".png", ".jpg", ".jpeg", ".gif", ".webp"];
 fn is_image_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     IMAGE_EXT.iter().any(|e| lower.ends_with(e))
+}
+
+/// Expands a file token from an agent's final answer (`file://...`, `/...`, or `~/...`)
+/// into an absolute path string.
+fn expand_answer_path(token: &str, home: Option<&str>) -> Option<String> {
+    if let Some(p) = file_url_path(token) {
+        Some(p)
+    } else if token.starts_with('/') {
+        Some(token.to_string())
+    } else if let Some(rest) = token.strip_prefix("~/") {
+        let h = home?.trim_end_matches('/');
+        if h.is_empty() {
+            return None;
+        }
+        Some(format!("{h}/{rest}"))
+    } else {
+        None
+    }
 }
 
 /// Extracts an absolute path from a `file://` URL (`file:///path/to/file#L10-L20` or
@@ -1957,7 +1974,7 @@ impl Transcript {
     }
 }
 
-/// Top-level `*.md` artifacts stored beside an `agy` transcript in `brain/<id>/`.
+/// Top-level `*.md` and image artifacts stored beside an `agy` transcript in `brain/<id>/`.
 pub(crate) fn agy_artifact_files(transcript: &std::path::Path) -> Vec<PathBuf> {
     let Some(logs) = transcript.parent() else {
         return Vec::new();
@@ -1979,10 +1996,11 @@ pub(crate) fn agy_artifact_files(transcript: &std::path::Path) -> Vec<PathBuf> {
         .unwrap_or_default();
     files.retain(|p| {
         p.is_file()
-            && p.extension().is_some_and(|e| e == "md")
             && p.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| !n.starts_with('.'))
+            && (p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"))
+                || p.to_str().is_some_and(is_image_path))
     });
     files.sort();
     files
@@ -2661,5 +2679,74 @@ mod transcript_tests {
         assert_eq!(ex.artifacts().len(), MAX_ARTIFACTS);
         assert_eq!(Extractor::load_artifacts(p).len(), MAX_ARTIFACTS);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn answer_extracts_tilde_home_file_paths() {
+        let dir = std::env::temp_dir().join(format!("pa-answer-tilde-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("sheet-1.png");
+        std::fs::write(&png, b"png").unwrap();
+        let dir_str = dir.to_str().unwrap();
+
+        assert_eq!(
+            expand_answer_path("~/sheet-1.png", Some(&format!("{dir_str}/"))),
+            Some(format!("{dir_str}/sheet-1.png"))
+        );
+        assert_eq!(expand_answer_path("~/sheet-1.png", None), None);
+        assert_eq!(expand_answer_path("~/sheet-1.png", Some("")), None);
+        assert_eq!(expand_answer_path("relative/a.png", Some(dir_str)), None);
+
+        let mut t = Transcript::default();
+        t.scan.answer_with_home(
+            "Sheets:\n- ~/sheet-1.png\n- ~/missing.png\n",
+            "t",
+            Some(dir_str),
+        );
+        let urls: Vec<_> = t.scan.out.iter().map(|a| a.url.as_str()).collect();
+        assert_eq!(urls, [format!("file://{}", png.display())]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_transcript_extracts_brain_image_artifacts() {
+        let root = std::env::temp_dir().join(format!("pa-agy-brain-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let logs = root.join(".system_generated/logs");
+        let scratch = root.join("scratch");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        let plan_md = root.join("plan.md");
+        let sheet_png = root.join("sheet.png");
+        let hidden_png = root.join(".hidden.png");
+        let scratch_png = scratch.join("tmp.png");
+        std::fs::write(&plan_md, "# Plan\n").unwrap();
+        std::fs::write(&sheet_png, b"png").unwrap();
+        std::fs::write(&hidden_png, b"png").unwrap();
+        std::fs::write(&scratch_png, b"png").unwrap();
+        let transcript = logs.join("transcript.jsonl");
+        std::fs::write(&transcript, "").unwrap();
+
+        let mut tr = Transcript::for_format(TranscriptFormat::Agy);
+        let urls: Vec<_> = tr.update(&transcript).into_iter().map(|a| a.url).collect();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(
+            urls.contains(&format!("file://{}", plan_md.display())),
+            "{urls:?}"
+        );
+        assert!(
+            urls.contains(&format!("file://{}", sheet_png.display())),
+            "{urls:?}"
+        );
+        assert!(
+            !urls.contains(&format!("file://{}", hidden_png.display())),
+            "{urls:?}"
+        );
+        assert!(
+            !urls.contains(&format!("file://{}", scratch_png.display())),
+            "{urls:?}"
+        );
     }
 }
