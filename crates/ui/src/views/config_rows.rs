@@ -298,7 +298,7 @@ pub(in crate::views) fn skill_bundle_row<'a>(
         files_col = files_col.push(
             container(
                 row![
-                    space::horizontal().width(32),
+                    space::horizontal().width(12),
                     icon(f_icon, 12.0, f_accent),
                     t(f.rel_path.clone(), T_CAP, FG_2).font(theme::MONO),
                     entity_pill(None, f_label, Some(f_accent), false),
@@ -315,16 +315,22 @@ pub(in crate::views) fn skill_bundle_row<'a>(
                 .spacing(SP2)
                 .align_y(Alignment::Center),
             )
-            .padding([SP1, SP3])
+            .padding([SP1, SP2])
             .width(Length::Fill),
         );
     }
 
-    let tray = container(files_col.padding([SP1, 0.0]))
-        .style(|_| surface(CANVAS, Color::TRANSPARENT, 0.0))
+    let well = container(files_col.padding([SP1, 0.0]))
+        .style(|_| surface(CANVAS, LINE, R_M))
         .width(Length::Fill);
+    let tray = container(well).padding(iced::Padding {
+        top: 0.0,
+        right: SP3,
+        bottom: SP3,
+        left: SP3,
+    });
 
-    column![header, hline(), tray].spacing(0).into()
+    column![header, tray].spacing(0).into()
 }
 
 fn run_entity_btn<'a>(msg: Msg) -> El<'a> {
