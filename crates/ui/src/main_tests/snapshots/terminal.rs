@@ -105,11 +105,14 @@ fn feed_composer() {
         argument_hint: String::new(),
     });
     t.set_draft("Inspect @crates/ui/src/theme.rs then /r");
-    t.attachments.push(workspace::AttachedImage {
+    t.attachments.push(workspace::AttachedFile {
         label: "1280×720 PNG".into(),
-        media_type: "image/png".into(),
-        base64: String::new(),
-        size_kb: 42,
+        payload: workspace::AttachmentPayload::Inline {
+            media_type: "image/png".into(),
+            base64: String::new(),
+        },
+        size_bytes: 42 * 1024,
+        is_image: true,
     });
     check_el(
         "feed-composer",

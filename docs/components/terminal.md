@@ -51,6 +51,16 @@ Synchronized output (DEC 2026): BSU…ESU applied atomically; without ESU — di
 - Keyboard: iced key event → xterm sequence (`termw/input.rs`: Ctrl-letters,
   arrows, F-keys, Shift+Tab; DECCKM — `app_cursor_keys`) → `TermCmd::Input` → PTY.
   Paste — with bracketed paste if enabled by the TUI.
+- Files and images (clipboard pixels, copied files, and dragged images or files outside the
+  local project / on remote nodes) are copied immediately off the UI thread so the source can be
+  deleted right away, and reported in status/event notices with filename and byte size: in
+  headless feeds they show an in-flight `Uploading …` chip, settle into a removable attachment
+  chip (inline base64 for agents with `headless_images` and supported image formats, or an owned
+  copy in the session node's private paste directory), and render as attachment chips in sent
+  user bubbles across live stream and log replay; in PTY panes they are saved/uploaded to the
+  session node's private paste directory and the copied path is pasted (both local and remote).
+  Only local non-image files already inside the session's project keep in-place `@rel/path` /
+  path references.
 - Mouse: if TUI enabled mouse mode — events in SGR/X10 (`mouse_report`); Shift — bypass
   and select locally. Wheel: TUI with mouse → forwarded to it; alternate screen without mouse (less/man) →
   arrow keys; otherwise — local scrollback. Ctrl+wheel — step from settings.

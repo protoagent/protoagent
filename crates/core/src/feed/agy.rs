@@ -63,9 +63,12 @@ pub(crate) fn apply(feed: &mut Feed, ev: &Value, line: &str) {
         }
         "user" => {
             feed.prompt_suggestion = None;
+            let raw = ev["message"]["content"].as_str().unwrap_or_default();
+            let (text, attachments) = super::extract_attached_lines(raw);
             feed.items.push(Item::User {
-                text: s(&ev["message"]["content"]),
+                text: text.to_string(),
                 uuid: String::new(),
+                attachments,
             });
         }
         "step_update" => step(feed, &ev["step_update"]),

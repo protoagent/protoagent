@@ -46,8 +46,10 @@ pub struct TermScreen {
     pub history: Vec<String>,
     /// current cursor into `history` (`None` = typing a fresh draft)
     pub history_idx: Option<usize>,
-    /// clipboard images attached to the next headless message
-    pub attachments: Vec<AttachedImage>,
+    /// files and images attached to the next headless message
+    pub attachments: Vec<AttachedFile>,
+    /// in-flight copy/upload operations shown as pending chips in the composer
+    pub uploading: Vec<PendingUpload>,
     /// diff cards toggled to side-by-side Split view, by tool use id
     pub split_diffs: std::collections::HashSet<String>,
     /// active mouse text selection range in a headless feed (content coordinates inside `scrollable`)
@@ -133,13 +135,33 @@ pub struct SlashCmd {
     pub argument_hint: String,
 }
 
-/// An image pasted into the headless composer, ready to send as an Anthropic image block.
+/// Payload of a file or image attached to the headless composer.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AttachedImage {
+pub enum AttachmentPayload {
+    /// Base64-encoded image bytes sent inline as a multimodal content block (e.g. Claude).
+    Inline { media_type: String, base64: String },
+    /// Path to an owned copy saved/uploaded in the session node's private paste directory
+    /// (for agents whose `stream-json` stdin only accepts text blocks, e.g. `agy`, or image
+    /// formats outside Anthropic's inline media types).
+    NodePath(String),
+}
+
+/// A file or image attached to the headless composer, copied immediately so the source can be
+/// deleted right away.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachedFile {
     pub label: String,
-    pub media_type: String,
-    pub base64: String,
-    pub size_kb: usize,
+    pub payload: AttachmentPayload,
+    pub size_bytes: u64,
+    pub is_image: bool,
+}
+
+/// An in-flight copy/upload shown in the composer until [`AttachedFile`] is ready.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingUpload {
+    pub id: u64,
+    pub label: String,
+    pub is_image: bool,
 }
 
 impl TermScreen {
@@ -172,6 +194,7 @@ impl TermScreen {
             history: Vec::new(),
             history_idx: None,
             attachments: Vec::new(),
+            uploading: Vec::new(),
             split_diffs: Default::default(),
             feed_selection: None,
             model: None,

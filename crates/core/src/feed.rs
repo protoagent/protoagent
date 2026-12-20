@@ -127,6 +127,147 @@ pub fn tool_file_path(input: &Value) -> Option<&str> {
         .filter(|p| !p.is_empty())
 }
 
+/// Metadata for a file or image attached to a user message in the feed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserAttachment {
+    pub label: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub is_image: bool,
+}
+
+/// Formats a byte count compactly for attachment chips, notices, and message headers.
+///
+/// ```
+/// use protoagent_core::feed::format_byte_size;
+/// assert_eq!(format_byte_size(512), "512 B");
+/// assert_eq!(format_byte_size(42 * 1024), "42 KB");
+/// assert_eq!(format_byte_size(1024 * 1024 - 1), "1.0 MB");
+/// assert_eq!(format_byte_size(1_572_864), "1.5 MB");
+/// ```
+pub fn format_byte_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes < KIB {
+        format!("{bytes} B")
+    } else if bytes.div_ceil(KIB) < 1024 {
+        format!("{} KB", bytes.div_ceil(KIB))
+    } else {
+        format!("{:.1} MB", bytes as f64 / MIB as f64)
+    }
+}
+
+/// Parses a byte size string produced by [`format_byte_size`] (`"N B"`, `"N KB"`, `"N.M MB"`).
+pub fn parse_byte_size(s: &str) -> Option<u64> {
+    let trimmed = s.trim();
+    if let Some(n) = trimmed.strip_suffix(" B") {
+        n.trim().parse::<u64>().ok()
+    } else if let Some(n) = trimmed.strip_suffix(" KB") {
+        n.trim().parse::<u64>().ok()?.checked_mul(1024)
+    } else if let Some(n) = trimmed.strip_suffix(" MB") {
+        let mb = n.trim().parse::<f64>().ok()?;
+        let bytes = (mb * (1024.0 * 1024.0)).round();
+        if !bytes.is_finite() || bytes < 0.0 || bytes > u64::MAX as f64 {
+            return None;
+        }
+        Some(bytes as u64)
+    } else {
+        None
+    }
+}
+
+/// Formats one leading attachment descriptor line written into text-only agent prompts
+/// (e.g. `agy`) so both the agent and log replay know the copied path, filename, and size.
+pub fn format_attached_line(path: &str, label: &str, size_bytes: u64, is_image: bool) -> String {
+    let kind = if is_image { "image" } else { "file" };
+    let clean_label: String = label
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
+        .collect();
+    format!(
+        "[Attached {kind}: {path} ({clean_label}, {})]",
+        format_byte_size(size_bytes)
+    )
+}
+
+/// Extracts leading `[Attached image: ...]` / `[Attached file: ...]` descriptor lines from a
+/// user prompt, borrowing the remaining message text and returning parsed [`UserAttachment`]s.
+///
+/// ```
+/// use protoagent_core::feed::{extract_attached_lines, format_attached_line};
+/// let line = format_attached_line("/tmp/p/a.png", "a.png", 2048, true);
+/// let raw = format!("{line}\ncheck this");
+/// let (text, atts) = extract_attached_lines(&raw);
+/// assert_eq!(text, "check this");
+/// assert_eq!(atts.len(), 1);
+/// assert_eq!(atts[0].label, "a.png");
+/// assert_eq!(atts[0].size_bytes, 2048);
+/// assert!(atts[0].is_image);
+/// ```
+pub fn extract_attached_lines(raw: &str) -> (&str, Vec<UserAttachment>) {
+    let mut attachments = Vec::new();
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let (line, tail) = match rest.find('\n') {
+            Some(i) => (&rest[..i], &rest[i + 1..]),
+            None => (rest, ""),
+        };
+        let Some(att) = parse_attached_line(line) else {
+            break;
+        };
+        attachments.push(att);
+        rest = tail;
+    }
+    if attachments.is_empty() {
+        (raw, attachments)
+    } else {
+        (rest, attachments)
+    }
+}
+
+fn parse_attached_line(line: &str) -> Option<UserAttachment> {
+    let (body, is_image) = if let Some(b) = line.strip_prefix("[Attached image: ") {
+        (b, true)
+    } else {
+        (line.strip_prefix("[Attached file: ")?, false)
+    };
+    let inner = body.strip_suffix(']')?.strip_suffix(')')?;
+    let (_, meta) = inner.split_once(" (")?;
+    let (label, size_str) = meta.rsplit_once(", ")?;
+    let size_bytes = parse_byte_size(size_str)?;
+    Some(UserAttachment {
+        label: label.to_string(),
+        size_bytes,
+        is_image,
+    })
+}
+
+fn decoded_base64_len(b64: &str) -> u64 {
+    let clean: usize = b64.bytes().filter(|b| !b.is_ascii_whitespace()).count();
+    if clean == 0 {
+        return 0;
+    }
+    let padding = b64
+        .bytes()
+        .rev()
+        .filter(|b| !b.is_ascii_whitespace())
+        .take(2)
+        .filter(|&b| b == b'=')
+        .count();
+    ((clean / 4) * 3).saturating_sub(padding) as u64
+}
+
+fn media_type_label(media_type: &str) -> &'static str {
+    match media_type {
+        "image/png" => "PNG image",
+        "image/jpeg" => "JPEG image",
+        "image/gif" => "GIF image",
+        "image/webp" => "WebP image",
+        _ => "Image",
+    }
+}
+
 /// One entry of the feed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Item {
@@ -137,6 +278,8 @@ pub enum Item {
         text: String,
         #[serde(default)]
         uuid: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<UserAttachment>,
     },
     /// Assistant text; consecutive text blocks of one message stay separate items.
     Text { text: String },
@@ -412,15 +555,21 @@ impl Feed {
                     Value::String(text) if synthetic && text.starts_with("[Image:") => {
                         self.attach_image_note(None, text.clone());
                     }
-                    Value::String(text) => self.items.push(Item::User {
-                        text: text.clone(),
-                        uuid: s(&ev["uuid"]),
-                    }),
+                    Value::String(text) => {
+                        let (clean, attachments) = extract_attached_lines(text);
+                        self.items.push(Item::User {
+                            text: clean.to_string(),
+                            uuid: s(&ev["uuid"]),
+                            attachments,
+                        });
+                    }
                     Value::Array(blocks) => {
                         let patch = parse_structured_patch(&ev["tool_use_result"])
                             .or_else(|| parse_structured_patch(&ev["toolUseResult"]))
                             .unwrap_or_default();
                         let mut last_tool_use_id: Option<&str> = None;
+                        let mut user_texts: Vec<&str> = Vec::new();
+                        let mut user_attachments: Vec<UserAttachment> = Vec::new();
                         for b in blocks {
                             match b["type"].as_str() {
                                 Some("tool_result") => {
@@ -435,21 +584,39 @@ impl Feed {
                                         last_tool_use_id = Some(tid);
                                     }
                                 }
+                                Some("image") => {
+                                    let media =
+                                        b["source"]["media_type"].as_str().unwrap_or_default();
+                                    let data = b["source"]["data"].as_str().unwrap_or_default();
+                                    user_attachments.push(UserAttachment {
+                                        label: media_type_label(media).to_string(),
+                                        size_bytes: decoded_base64_len(data),
+                                        is_image: true,
+                                    });
+                                }
                                 Some("text") => {
-                                    let text = s(&b["text"]);
+                                    let text = b["text"].as_str().unwrap_or_default();
                                     if text.starts_with("[Image:")
                                         && (last_tool_use_id.is_some() || synthetic)
                                     {
-                                        self.attach_image_note(last_tool_use_id, text);
+                                        self.attach_image_note(last_tool_use_id, text.to_string());
                                     } else {
-                                        self.items.push(Item::User {
-                                            text,
-                                            uuid: s(&ev["uuid"]),
-                                        });
+                                        let (clean, atts) = extract_attached_lines(text);
+                                        user_attachments.extend(atts);
+                                        if !clean.is_empty() {
+                                            user_texts.push(clean);
+                                        }
                                     }
                                 }
                                 _ => {}
                             }
+                        }
+                        if !user_texts.is_empty() || !user_attachments.is_empty() {
+                            self.items.push(Item::User {
+                                text: user_texts.join("\n"),
+                                uuid: s(&ev["uuid"]),
+                                attachments: user_attachments,
+                            });
                         }
                     }
                     _ => {}
@@ -1531,6 +1698,119 @@ mod tests {
             stream.line.capacity() <= 256 << 10,
             "stream line stayed large: {}",
             stream.line.capacity()
+        );
+    }
+
+    #[test]
+    fn format_and_extract_attached_lines_roundtrip() {
+        let img_line = format_attached_line(
+            "/tmp/protoagent-paste/paste-1-0-shot.png",
+            "shot (final, v2).png",
+            42 * 1024,
+            true,
+        );
+        let file_line = format_attached_line(
+            "/tmp/protoagent-paste/paste-1-1-report.pdf",
+            "report.pdf",
+            1_572_864,
+            false,
+        );
+        let raw = format!("{img_line}\n{file_line}\nplease inspect");
+        let (clean, atts) = extract_attached_lines(&raw);
+        assert_eq!(clean, "please inspect");
+        assert_eq!(
+            atts,
+            vec![
+                UserAttachment {
+                    label: "shot (final, v2).png".into(),
+                    size_bytes: 42 * 1024,
+                    is_image: true,
+                },
+                UserAttachment {
+                    label: "report.pdf".into(),
+                    size_bytes: 1_572_864,
+                    is_image: false,
+                },
+            ]
+        );
+
+        let bytes_only = format_attached_line("/tmp/a.txt", "a.txt", 512, false);
+        let (c2, a2) = extract_attached_lines(&bytes_only);
+        assert_eq!(c2, "");
+        assert_eq!(a2[0].size_bytes, 512);
+        assert_eq!(format_byte_size(512), "512 B");
+        assert_eq!(format_byte_size(42 * 1024), "42 KB");
+        assert_eq!(format_byte_size(1024 * 1024 - 1), "1.0 MB");
+        assert_eq!(format_byte_size(1_572_864), "1.5 MB");
+        assert_eq!(parse_byte_size("1e30 MB"), None);
+    }
+
+    #[test]
+    fn claude_user_message_with_inline_image_emits_user_attachment() {
+        let mut feed = Feed::default();
+        feed.apply(
+            r#"{"type":"user","uuid":"u1","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGVsbG8="}},{"type":"text","text":"check this"}]}}"#,
+        );
+        feed.apply(
+            r#"{"type":"user","uuid":"u2","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/webp","data":"AQID"}}]}}"#,
+        );
+        assert_eq!(
+            feed.items,
+            vec![
+                Item::User {
+                    text: "check this".into(),
+                    uuid: "u1".into(),
+                    attachments: vec![UserAttachment {
+                        label: "PNG image".into(),
+                        size_bytes: 5,
+                        is_image: true,
+                    }],
+                },
+                Item::User {
+                    text: String::new(),
+                    uuid: "u2".into(),
+                    attachments: vec![UserAttachment {
+                        label: "WebP image".into(),
+                        size_bytes: 3,
+                        is_image: true,
+                    }],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn agy_user_message_extracts_attached_files_into_item_attachments() {
+        let mut feed = Feed::default();
+        let line = serde_json::json!({
+            "event": "user",
+            "message": {
+                "content": format!(
+                    "{}\n{}\nexplain both",
+                    format_attached_line("/tmp/p/paste-1.png", "paste-1.png", 1024, true),
+                    format_attached_line("/tmp/p/paste-2-notes.md", "notes.md", 256, false),
+                )
+            }
+        });
+        feed.apply(&line.to_string());
+        assert_eq!(
+            feed.items,
+            vec![Item::User {
+                text: "explain both".into(),
+                uuid: String::new(),
+                attachments: vec![
+                    UserAttachment {
+                        label: "paste-1.png".into(),
+                        size_bytes: 1024,
+                        is_image: true,
+                    },
+                    UserAttachment {
+                        label: "notes.md".into(),
+                        size_bytes: 256,
+                        is_image: false,
+                    },
+                ],
+            }]
         );
     }
 }
