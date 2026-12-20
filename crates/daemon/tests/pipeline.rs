@@ -912,3 +912,202 @@ prompt = "Base={base} Handoff={handoff}"
     conn(&s).handoff(&code2_a, None).unwrap();
     wait_run(&s, &id2, "hoffrun done", |r| r["state"] == "done");
 }
+
+/// A2: on `idle && !waiting`, an existing `handoff-<step>.md` auto-closes the step; if missing,
+/// the engine sends at most one reminder per turn.
+#[test]
+fn auto_handoff_on_idle_and_single_reminder_per_turn() {
+    // Case 1: auto-handoff when handoff-<step>.md exists on Stop (idle && !waiting).
+    let toml_auto = "name = \"autohoff\"\n\n[[step]]\nid = \"plan\"\nagent = \"fake\"\n";
+    let s1 = setup("pa-pipe-autoh", "autohoff", toml_auto);
+    let _d1 = start(&s1);
+    let r = conn(&s1)
+        .run_start(&s1.wd, "autohoff", "t", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let r = wait_run(&s1, &id, "plan running", |r| step_state(r, 0) == "running");
+    let a = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+    std::fs::write(
+        s1.proj
+            .join(format!(".protoagent/runs/{id}/handoff-plan.md")),
+        "done without calling cli\n",
+    )
+    .unwrap();
+    conn(&s1)
+        .call(&protoagent_protocol::Request::Notify {
+            name: a,
+            kind: protoagent_protocol::NotifyKind::Stop,
+            message: String::new(),
+            worker: false,
+        })
+        .unwrap();
+    wait_run(&s1, &id, "auto-handoff closes run", |r| {
+        r["state"] == "done"
+    });
+
+    // Case 2: missing handoff file -> at most one reminder per turn; new turn gets a new one.
+    let toml_rem = "name = \"remtest\"\n\n[[step]]\nid = \"work\"\nagent = \"reader\"\n";
+    let s2 = setup("pa-pipe-rem", "remtest", toml_rem);
+    std::fs::write(
+        s2.proj.join(".protoagent/agents.d/reader.toml"),
+        "name = \"reader\"\nlaunch = \"while read l; do echo \\\"$l\\\" >> \\\"$PROTOAGENT_RUN_DIR/in.log\\\"; done\"\n\n[detect]\nkind = \"none\"\n",
+    )
+    .unwrap();
+    let _d2 = start(&s2);
+    let r = conn(&s2)
+        .run_start(&s2.wd, "remtest", "t", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let r = wait_run(&s2, &id, "work running", |r| step_state(r, 0) == "running");
+    let a = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+    let in_log = s2.proj.join(format!(".protoagent/runs/{id}/in.log"));
+    let stop = || {
+        conn(&s2)
+            .call(&protoagent_protocol::Request::Notify {
+                name: a.clone(),
+                kind: protoagent_protocol::NotifyKind::Stop,
+                message: String::new(),
+                worker: false,
+            })
+            .unwrap();
+    };
+    let line_count = || {
+        std::fs::read_to_string(&in_log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("Reminder:"))
+            .count()
+    };
+
+    stop();
+    wait_for("first reminder", T, || line_count() == 1);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(line_count(), 1, "must send at most one reminder per turn");
+
+    stop();
+    wait_for("second reminder on new turn", T, || line_count() == 2);
+
+    std::fs::write(
+        s2.proj
+            .join(format!(".protoagent/runs/{id}/handoff-work.md")),
+        "finished\n",
+    )
+    .unwrap();
+    wait_run(&s2, &id, "auto-handoff after reminder", |r| {
+        r["state"] == "done"
+    });
+}
+
+/// A3: all step sessions of a run are stopped when it reaches `Done` or `Aborted`.
+#[test]
+fn run_terminal_states_stop_all_step_sessions() {
+    let toml = r#"
+name = "cleanup"
+
+[[step]]
+id = "s0"
+agent = "fake"
+
+[[step]]
+id = "s1"
+agent = "fake"
+"#;
+    let s = setup("pa-pipe-cleanup", "cleanup", toml);
+    let _d = start(&s);
+
+    // Run 1 -> Done
+    let r1 = conn(&s)
+        .run_start(&s.wd, "cleanup", "t1", true, false)
+        .unwrap();
+    let id1 = r1["id"].as_str().unwrap().to_string();
+    let r1 = wait_run(&s, &id1, "s0 running", |r| step_state(r, 0) == "running");
+    let a0 = r1["steps"][0]["assignment"].as_str().unwrap().to_string();
+    conn(&s).handoff(&a0, None).unwrap();
+    let r1 = wait_run(&s, &id1, "s1 running", |r| step_state(r, 1) == "running");
+    let a1 = r1["steps"][1]["assignment"].as_str().unwrap().to_string();
+    assert!(session_running(&s, &a0), "s0 stays alive during s1");
+    conn(&s).handoff(&a1, None).unwrap();
+    wait_run(&s, &id1, "r1 done", |r| r["state"] == "done");
+    wait_for("r1 s0 stopped", T, || !session_running(&s, &a0));
+    wait_for("r1 s1 stopped", T, || !session_running(&s, &a1));
+
+    // Run 2 -> Aborted
+    let r2 = conn(&s)
+        .run_start(&s.wd, "cleanup", "t2", false, false)
+        .unwrap();
+    let id2 = r2["id"].as_str().unwrap().to_string();
+    let r2 = wait_run(&s, &id2, "r2 s0 running", |r| step_state(r, 0) == "running");
+    let b0 = r2["steps"][0]["assignment"].as_str().unwrap().to_string();
+    conn(&s).handoff(&b0, None).unwrap();
+    let r2 = wait_run(&s, &id2, "r2 s1 running", |r| step_state(r, 1) == "running");
+    let b1 = r2["steps"][1]["assignment"].as_str().unwrap().to_string();
+    assert!(session_running(&s, &b0));
+    conn(&s)
+        .run_action(&s.wd, &id2, RunVerb::Abort, "")
+        .unwrap();
+    wait_run(&s, &id2, "r2 aborted", |r| r["state"] == "aborted");
+    wait_for("r2 s0 stopped", T, || !session_running(&s, &b0));
+    wait_for("r2 s1 stopped", T, || !session_running(&s, &b1));
+}
+
+/// A7: crashing between writing the step assignment file and recording `Starting` reuses the
+/// orphan assignment on recovery instead of creating a duplicate.
+#[test]
+fn create_step_reuses_orphan_assignment_after_crash() {
+    let toml = "name = \"orphan\"\n\n[[step]]\nid = \"plan\"\nagent = \"fake\"\n";
+    let s = setup("pa-pipe-orphan", "orphan", toml);
+    let mut d = start(&s);
+    let r = conn(&s)
+        .run_start(&s.wd, "orphan", "t", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let r = wait_run(&s, &id, "plan running", |r| step_state(r, 0) == "running");
+    let plan_a = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+
+    d.kill9();
+    let path = run_json(&s, &id);
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    v["steps"][0] = serde_json::json!({ "attempt": 0, "state": "pending" });
+    std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+
+    let _d = start(&s);
+    let r = wait_run(&s, &id, "plan running again", |r| {
+        step_state(r, 0) == "running"
+    });
+    assert_eq!(r["steps"][0]["assignment"].as_str(), Some(plan_a.as_str()));
+    let prefix = format!("orphan·{}: plan", &id[..4]);
+    assert_eq!(sessions_named(&s, &id, &prefix).0, 1);
+}
+
+/// A10: starting a second concurrent run without `worktree = true` records a warning.
+#[test]
+fn concurrent_non_worktree_run_emits_warning() {
+    let toml = "name = \"nowt\"\nworktree = false\n\n[[step]]\nid = \"a\"\nagent = \"fake\"\n";
+    let s = setup("pa-pipe-nowt", "nowt", toml);
+    let _d = start(&s);
+    let r1 = conn(&s)
+        .run_start(&s.wd, "nowt", "t1", true, false)
+        .unwrap();
+    let id1 = r1["id"].as_str().unwrap().to_string();
+    assert!(
+        !r1["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["event"] == "warning"),
+        "first run must not warn: {r1}"
+    );
+    let r2 = conn(&s)
+        .run_start(&s.wd, "nowt", "t2", false, false)
+        .unwrap();
+    let has_warn =
+        |v: &Value| {
+            v["history"].as_array().unwrap().iter().any(|h| {
+                h["event"] == "warning" && h["detail"].as_str().unwrap_or("").contains(&id1)
+            })
+        };
+    assert!(has_warn(&r2), "expected warning in response: {r2}");
+    let id2 = r2["id"].as_str().unwrap().to_string();
+    let disk: Value = serde_json::from_slice(&std::fs::read(run_json(&s, &id2)).unwrap()).unwrap();
+    assert!(has_warn(&disk), "expected warning in run.json: {disk}");
+}

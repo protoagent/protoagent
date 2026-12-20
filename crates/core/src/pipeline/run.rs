@@ -95,6 +95,9 @@ pub struct StepRun {
     /// whether `<run_dir>/handoff-<step>.md` existed on disk; `None` when unchecked (pure tests / legacy runs)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_handoff: Option<bool>,
+    /// RFC 3339 start of the current `waiting` hold on this step's session; empty while not waiting
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub waiting_since: String,
 }
 
 /// Times are RFC 3339.

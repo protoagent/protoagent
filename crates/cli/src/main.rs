@@ -194,10 +194,6 @@ fn main() {
             let payload = payload.clone();
             Some(("hook", Box::new(move || hook_cmd(payload))))
         }
-        Cmd::Handoff { blocked } => {
-            let blocked = blocked.clone();
-            Some(("handoff", Box::new(move || handoff(blocked))))
-        }
         _ => None,
     };
     if let Some((what, f)) = hook {
@@ -296,11 +292,23 @@ fn notify_request(
     })
 }
 
+const HANDOFF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn handoff(blocked: Option<String>) -> Result<()> {
-    let Ok(name) = std::env::var("PROTOAGENT_SESSION") else {
-        return Ok(()); // not started by protoagent
-    };
-    Connection::connect()?.handoff(&name, blocked)
+    let name = std::env::var("PROTOAGENT_SESSION")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("PROTOAGENT_SESSION is not set (not running in a protoagent session)")
+        })?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(Connection::connect().and_then(|mut c| c.handoff(&name, blocked)));
+    });
+    match rx.recv_timeout(HANDOFF_TIMEOUT) {
+        Ok(res) => res,
+        Err(_) => anyhow::bail!("handoff timed out waiting for daemon ack (5s)"),
+    }
 }
 
 /// An old daemon cannot parse pipeline requests: say what to do instead of serde's text.
@@ -349,6 +357,15 @@ fn run_cmd(
     let r = conn
         .run_start(wd, verb, &task, trust, headless)
         .map_err(pipeline_err)?;
+    if let Some(items) = r["history"].as_array() {
+        for item in items {
+            if item["event"] == "warning" {
+                if let Some(detail) = item["detail"].as_str() {
+                    eprintln!("warning: {detail}");
+                }
+            }
+        }
+    }
     print_json(&r)
 }
 
@@ -768,7 +785,8 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Log { name } => log(connect()?, &wd, &name),
         Cmd::Signal { name, sig } => signal(&mut connect()?, &wd, &name, sig),
         Cmd::Halt { to } => halt(&mut connect()?, to.as_deref()),
-        Cmd::Notify { .. } | Cmd::Hook { .. } | Cmd::Handoff { .. } => Ok(()), // handled in main: always exit 0
+        Cmd::Notify { .. } | Cmd::Hook { .. } => Ok(()), // handled in main: always exit 0
+        Cmd::Handoff { blocked } => handoff(blocked),
         Cmd::Pipelines => print_json(&connect()?.pipelines(&wd).map_err(pipeline_err)?),
         Cmd::Runs => print_json(&connect()?.runs(&wd).map_err(pipeline_err)?),
         Cmd::Run {

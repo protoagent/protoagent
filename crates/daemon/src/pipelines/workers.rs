@@ -200,6 +200,20 @@ fn run_step_job(m: &Manager, job: StepJob) -> Done {
                 Ok(())
             }
             .and_then(|()| {
+                let store = protoagent_core::store::Store::open_in(&m.reg.home, &workdir)?;
+                if let Some(existing) = store.list()?.into_iter().find(|a| {
+                    a.run == run_id
+                        && (a.step == step_id || (a.step.is_empty() && a.name == spec.name))
+                }) {
+                    dinfo!(
+                        "engine",
+                        "reusing unrecorded assignment {} for run {} step {}",
+                        existing.id,
+                        run_id,
+                        step_id
+                    );
+                    return Ok(existing.id);
+                }
                 m.assignment_new_step(&workdir, spec, &run_id, &step_id, &worktree, &branch)
                     .map(|a| a.id)
             });

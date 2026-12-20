@@ -171,6 +171,40 @@ impl Step {
         }
     }
 
+    fn stop_all(&mut self) {
+        let mut seen = std::collections::BTreeSet::new();
+        for s in &self.r.steps {
+            if let Some(a) = s.state.assignment() {
+                if seen.insert(a.to_string()) {
+                    self.acts.push(Action::Stop {
+                        assignment: a.to_string(),
+                    });
+                }
+            }
+            if let Some(a) = s.prev_assignment.as_deref() {
+                if seen.insert(a.to_string()) {
+                    self.acts.push(Action::Stop {
+                        assignment: a.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn release_step_wait(&mut self, i: usize) {
+        let since = std::mem::take(&mut self.r.steps[i].waiting_since);
+        let (Some(from), Some(to)) = (secs(&since), secs(&self.now())) else {
+            return;
+        };
+        let d = (to - from).max(0);
+        self.r.held_secs += d;
+        if let StepState::Running { since, .. } = &mut self.r.steps[i].state {
+            if let Some(s) = secs(since) {
+                *since = rfc3339(s + d);
+            }
+        }
+    }
+
     fn apply(&mut self, ev: &Event) {
         use RunState::{Aborted, Done, Failed, Paused, Running};
         if matches!(self.r.state, Done | Failed | Aborted) || self.r.cursor >= self.r.steps.len() {
@@ -209,6 +243,13 @@ impl Step {
                     return;
                 }
                 if *alive {
+                    if *waiting {
+                        if running && self.r.steps[i].waiting_since.is_empty() {
+                            self.r.steps[i].waiting_since = self.now();
+                        }
+                    } else if !self.r.steps[i].waiting_since.is_empty() {
+                        self.release_step_wait(i);
+                    }
                     // feedback goes in only now, so it cannot land in a permission dialog
                     if running && *idle && !*waiting {
                         if let Some(text) = self.r.steps[i].pending_input.take() {
@@ -218,6 +259,7 @@ impl Step {
                     }
                     return;
                 }
+                self.release_step_wait(i);
                 let is_run = matches!(self.r.pipeline.steps[i].kind, StepKind::Run { .. });
                 match (is_run, exit_code) {
                     (true, Some(0)) => self.finish(Some(assignment.clone()), "exited"),
@@ -249,6 +291,7 @@ impl Step {
             }
             Event::Skip => {
                 if self.r.state == Paused {
+                    self.release_step_wait(i);
                     self.stop_live();
                     let assignment = match self.cur() {
                         StepState::Starting { assignment }
@@ -269,6 +312,7 @@ impl Step {
             }
             Event::Pause => {
                 if running {
+                    self.release_step_wait(i);
                     self.r.state = Paused;
                     self.hold();
                     self.log(None, "paused", "");
@@ -287,7 +331,7 @@ impl Step {
                 }
             }
             Event::Abort => {
-                self.stop_live();
+                self.stop_all();
                 self.r.state = Aborted;
                 self.log(None, "aborted", "");
             }
@@ -317,6 +361,7 @@ impl Step {
     /// The current step succeeded. While paused the run holds; Resume advances it.
     fn finish(&mut self, assignment: Option<String>, event: &str) {
         let i = self.r.cursor;
+        self.release_step_wait(i);
         self.r.steps[i].state = StepState::Done {
             assignment,
             ended_at: self.now(),
@@ -334,6 +379,7 @@ impl Step {
         } else {
             self.r.state = RunState::Done;
             self.log(None, "done", "");
+            self.stop_all();
             self.notify("done".into());
         }
     }
@@ -472,6 +518,7 @@ impl Step {
     /// The current step failed: return via `on_fail` while attempts last, else pause.
     fn fail(&mut self, reason: &str) {
         let i = self.r.cursor;
+        self.release_step_wait(i);
         let assignment = match self.cur() {
             StepState::Starting { assignment } | StepState::Running { assignment, .. } => {
                 Some(assignment.clone())
@@ -530,6 +577,7 @@ impl Step {
             }
             s.state = StepState::Pending;
             s.has_handoff = None;
+            s.waiting_since.clear();
         }
         self.log(Some(t), "returned", &from);
         self.restart(t);
@@ -554,12 +602,14 @@ impl Step {
         let Some(now) = secs(&self.now()) else {
             return;
         };
+        let waiting_held =
+            secs(&self.r.steps[self.r.cursor].waiting_since).map_or(0, |w| (now - w).max(0));
         if let Some(created) = secs(&self.r.created_at) {
             // an open gate holds the clock too
             let holding = secs(&self.r.held_since).map_or(0, |h| (now - h).max(0));
-            let held = self.r.held_secs + holding;
+            let held = self.r.held_secs + holding + waiting_held;
             if now >= created + i64::from(self.r.pipeline.max_minutes) * 60 + held {
-                self.stop_live();
+                self.stop_all();
                 self.r.state = RunState::Failed;
                 let reason = format!("run exceeded {} min", self.r.pipeline.max_minutes);
                 self.log(None, "failed", &reason);
@@ -576,7 +626,8 @@ impl Step {
             (None, StepKind::Run { .. }) => RUN_TIMEOUT.as_secs() as i64,
             (None, _) => AGENT_TIMEOUT.as_secs() as i64,
         };
-        if secs(&since).is_some_and(|s| now >= s.saturating_add(limit)) {
+        if secs(&since).is_some_and(|s| now >= s.saturating_add(limit).saturating_add(waiting_held))
+        {
             self.acts.push(Action::Stop { assignment });
             self.fail(&format!("timeout after {} min", limit / 60));
         }

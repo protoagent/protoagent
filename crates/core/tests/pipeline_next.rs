@@ -79,6 +79,7 @@ fn new_run(steps: Vec<Step>) -> Run {
                 pending_input: None,
                 prev_assignment: None,
                 has_handoff: None,
+                waiting_since: String::new(),
             };
             n
         ],
@@ -253,7 +254,15 @@ fn linear_agent_gate_run_to_done() {
     seen.push((r.clone(), exited(2, 0)));
     let (r, acts) = drive(&r, exited(2, 0));
     assert_eq!(r.state, RunState::Done);
-    assert_eq!(kinds(&acts), ["notify"]);
+    assert_eq!(kinds(&acts), ["stop", "stop", "notify"]);
+    assert_eq!(
+        acts,
+        [
+            Action::Stop { assignment: a(0) },
+            Action::Stop { assignment: a(2) },
+            Action::Notify("p: done".into())
+        ]
+    );
     assert_eq!(
         events(&r),
         [
@@ -435,7 +444,11 @@ fn waiting_session_leaves_run_alone() {
         waiting: true,
         exit_code: None,
     };
-    assert_eq!(next(&r, &ev), (r.clone(), vec![]));
+    let (r2, acts) = next(&r, &ev);
+    assert!(acts.is_empty());
+    assert_eq!(r2.state, RunState::Running);
+    assert_eq!(r2.steps[0].waiting_since, T0);
+    replay_check(&[(r, ev)]);
 }
 
 #[test]
@@ -829,9 +842,13 @@ fn feedback_input_waits_for_an_idle_session() {
         waiting,
         exit_code: None,
     };
-    for ev in [session(false, false), session(true, true)] {
-        assert_eq!(next(&r, &ev), (r.clone(), vec![]), "{ev:?}");
-    }
+    let (busy_r, acts) = next(&r, &session(false, false));
+    assert!(acts.is_empty());
+    assert_eq!(busy_r, r);
+    let (wait_r, acts) = next(&r, &session(true, true));
+    assert!(acts.is_empty());
+    assert_eq!(wait_r.steps[0].pending_input, r.steps[0].pending_input);
+    assert_eq!(wait_r.steps[0].waiting_since, T0);
     let (r2, acts) = next(&r, &idle(0));
     assert_eq!(kinds(&acts), ["input"]);
     assert_eq!(r2.steps[0].pending_input, None);
@@ -1010,4 +1027,116 @@ fn render_prompt_substitutes_base_and_respects_has_handoff() {
     assert_eq!(back.cursor, 0);
     assert_eq!(back.steps[1].has_handoff, None);
     assert_eq!(back.steps[2].has_handoff, None);
+}
+
+#[test]
+fn terminal_states_stop_all_step_assignments() {
+    let base = new_run(vec![agent("plan"), agent("code"), agent("review")]);
+    let (r, _) = drive(&base, Event::Recover);
+    let (r, _) = drive(&r, handoff(0));
+    let (r, _) = drive(&r, handoff(1));
+
+    // Done stops all 3 step assignments.
+    let (done, acts) = next(&r, &handoff(2));
+    assert_eq!(done.state, RunState::Done);
+    assert_eq!(
+        acts,
+        [
+            Action::Stop { assignment: a(0) },
+            Action::Stop { assignment: a(1) },
+            Action::Stop { assignment: a(2) },
+            Action::Notify("p: done".into()),
+        ]
+    );
+
+    // Abort stops all 3 step assignments.
+    let (aborted, acts) = next(&r, &Event::Abort);
+    assert_eq!(aborted.state, RunState::Aborted);
+    assert_eq!(
+        acts,
+        [
+            Action::Stop { assignment: a(0) },
+            Action::Stop { assignment: a(1) },
+            Action::Stop { assignment: a(2) },
+        ]
+    );
+
+    // Run deadline Failed stops all 3 step assignments.
+    let mut short = r.clone();
+    short.pipeline.max_minutes = 60;
+    let (failed, acts) = next(&short, &at(60));
+    assert_eq!(failed.state, RunState::Failed);
+    assert_eq!(kinds(&acts), ["stop", "stop", "stop", "notify"]);
+    assert_eq!(
+        &acts[..3],
+        &[
+            Action::Stop { assignment: a(0) },
+            Action::Stop { assignment: a(1) },
+            Action::Stop { assignment: a(2) },
+        ]
+    );
+
+    // Duplicate assignment across state and prev_assignment is emitted only once.
+    let mut dup = r;
+    dup.steps[0].prev_assignment = Some(a(0));
+    let (_, acts) = next(&dup, &Event::Abort);
+    assert_eq!(acts.len(), 3, "{acts:?}");
+}
+
+#[test]
+fn waiting_pauses_step_timeout_and_run_deadline() {
+    let mut r = new_run(vec![agent("a")]);
+    r.pipeline.max_minutes = 240;
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, _) = next(&r, &at(10));
+    let wait_ev = Event::Session {
+        assignment: a(0),
+        alive: true,
+        idle: true,
+        waiting: true,
+        exit_code: None,
+    };
+    let (r, acts) = next(&r, &wait_ev);
+    assert!(acts.is_empty());
+    assert_eq!(r.steps[0].waiting_since, "2026-11-05T10:10:00Z");
+
+    // 5 hours in a permission prompt: neither step timeout (120m) nor run deadline (240m) fires.
+    let (r, acts) = next(&r, &at(310));
+    assert_eq!(r.state, RunState::Running);
+    assert!(acts.is_empty(), "{acts:?}");
+
+    // Leaving waiting shifts step `since` and adds held_secs once.
+    let (r, acts) = next(&r, &idle(0));
+    assert!(acts.is_empty());
+    assert!(r.steps[0].waiting_since.is_empty());
+    assert_eq!(r.held_secs, 300 * 60);
+    assert_eq!(
+        r.steps[0].state,
+        StepState::Running {
+            assignment: a(0),
+            since: "2026-11-05T15:00:00Z".into(),
+        }
+    );
+
+    // 119m after shifted since: still running; at 120m: times out.
+    let (r, acts) = next(&r, &at(419));
+    assert_eq!(r.state, RunState::Running);
+    assert!(acts.is_empty());
+    let (r, acts) = next(&r, &at(420));
+    assert_eq!(r.state, RunState::Paused);
+    assert_eq!(kinds(&acts), ["stop", "notify"]);
+
+    // Pausing while waiting does not double-count held time.
+    let mut pw = new_run(vec![agent("b")]);
+    pw.pipeline.max_minutes = 240;
+    let (pw, _) = drive(&pw, Event::Recover);
+    let (pw, _) = next(&pw, &at(10));
+    let (pw, _) = next(&pw, &wait_ev);
+    let (pw, _) = next(&pw, &at(40)); // 30m waiting
+    let (pw, _) = next(&pw, &Event::Pause);
+    assert!(pw.steps[0].waiting_since.is_empty());
+    assert_eq!(pw.held_secs, 30 * 60);
+    let (pw, _) = next(&pw, &at(60)); // 20m paused
+    let (pw, _) = next(&pw, &Event::Resume);
+    assert_eq!(pw.held_secs, 50 * 60);
 }

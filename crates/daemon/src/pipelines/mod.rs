@@ -124,6 +124,36 @@ impl Manager {
         } else if !trust::trusted(&self.reg.home, &snap) {
             return Err(Untrusted(untrusted_text(name, &spec, &snap)).into());
         }
+        let created_at = now_rfc3339();
+        let mut history = Vec::new();
+        if !spec.worktree {
+            let active_other = std::fs::read_dir(runs_dir(&wd))
+                .into_iter()
+                .flatten()
+                .filter_map(|e| read_run(&e.ok()?.path().join("run.json")))
+                .find(|other| {
+                    !other.pipeline.worktree
+                        && other.worktree.is_empty()
+                        && !matches!(
+                            other.state,
+                            RunState::Done | RunState::Failed | RunState::Aborted
+                        )
+                });
+            if let Some(other) = active_other {
+                let msg = format!(
+                    "concurrent run without worktree: run \"{}\" is already active in {}; both runs share the same checkout",
+                    other.id, wds
+                );
+                dwarn!("engine", "{msg}");
+                history.push(protoagent_core::pipeline::HistoryItem {
+                    at: created_at.clone(),
+                    step: String::new(),
+                    attempt: 0,
+                    event: "warning".into(),
+                    detail: msg,
+                });
+            }
+        }
         let id = new_id();
         let dir = runs_dir(&wd).join(&id);
         std::fs::create_dir_all(&dir)?;
@@ -140,6 +170,7 @@ impl Manager {
                     pending_input: None,
                     prev_assignment: None,
                     has_handoff: None,
+                    waiting_since: String::new(),
                 };
                 spec.steps.len()
             ],
@@ -150,8 +181,8 @@ impl Manager {
             base,
             state: RunState::Running,
             cursor: 0,
-            history: Vec::new(),
-            created_at: now_rfc3339(),
+            history,
+            created_at,
             now: String::new(),
             held_secs: 0,
             held_since: String::new(),
