@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.21] - 2026-12-20
+
+### Highlights
+- **Agent Config Hub (`Config` tab & entity cross-links):** browse and manage project and user (`~`) instructions, expandable multi-file skill bundles, hooks, MCP/client settings, and write-only `.env.proto` integrations from one place, with clickable entity pills in Roles and Pipelines and one-click `Run` launch.
+- **Immediate file & image attachments:** pasted and dropped screenshots/files are now copied off the UI thread immediately so temporary files can be deleted right away, with upload progress and filename/size chips across the composer, notices, and sent message bubbles.
+- **Antigravity (`agy`) reliability & delete setting:** fixed headless `agy` sessions staying `Done` while actively running, kept `agy` session discovery alive via open file descriptors with `~/...` and `brain/` image artifact extraction, and added a Settings toggle to disable session delete confirmation.
+
+### Upgrade Notes
+- Restart your local daemon (`protoagent daemon --restart`) and update remote SSH nodes (`curl -fsSL https://protoagent.app/install.sh | sh -s -- --node`) to enable write-only `.env.proto` integration secret editing (`cap::PROJECT_SECRETS`) and the `agy` headless status/discovery fixes. Older remote daemons remain backwards-compatible and report a clear upgrade prompt if secret editing is invoked.
+
+### Added
+- Add **Agent Config Hub** across `core`, `protocol`, `daemon`, and `ui`: project/user (`~`) scanner for instructions, multi-file skill bundles (`SKILL.md`, `scripts/*`, `references/*`, `assets`), hooks, settings/MCP, and `.env.proto` integrations; `Request::SetProjectSecret` (`cap::PROJECT_SECRETS`, atomic `0600`, write-only); `ProjectTab::Config` with template creation and `Run`; and clickable entity pills, cross-links, and Role pickers ([#819](https://github.com/protoagent/protoagent/pull/819)).
+- Copy pasted and dropped images/files off the UI thread immediately (inline base64 or owned node paste directory) and show upload progress and attachment chips with filename and byte sizes in the composer, status/event notices, and sent user bubbles across live streams and log replay ([#818](https://github.com/protoagent/protoagent/pull/818)).
+- Add **Confirm before deleting a session** toggle in **Settings → General → Sessions** (`Prefs::confirm_delete`, default `true`), allowing one-click assignment deletion while keeping confirmation for irreversible agent conversation deletion ([#821](https://github.com/protoagent/protoagent/pull/821)).
+
+### Stability & Bug Fixes
+- Fix headless `agy` sessions staying in `Done` (`idle = true`) while a turn is running by mapping `step_update` to `HeadlessEvent::TurnStart`, firing `Event::Submit` before PTY/stdin writes in `Session::user_input`, and marking sessions launched with an initial prompt busy immediately ([#820](https://github.com/protoagent/protoagent/pull/820)).
+- Keep `agy` session discovery alive past 10 minutes with progressive backoff, resolve exact `agy` conversation ownership via open file descriptors (`presence/<id>.lock` / `conversations/<id>.db`), and extract `~/...` paths and top-level `brain/<id>/` image artifacts ([#822](https://github.com/protoagent/protoagent/pull/822)).
+
 ## [0.8.20] - 2026-12-20
 
 ### Highlights
@@ -46,4 +65,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Address remaining post-audit follow-ups across core, daemon, and UI ([#806](https://github.com/protoagent/protoagent/pull/806)).
 - Resolve macOS CI failures: scope GitHub poller `Condvar` per `Poller`, avoid `setsockopt(SO_RCVTIMEO/SO_SNDTIMEO)` after peer close in `attach_lag` and `Connection::handshake`, and route remaining daemon test `git` helpers through `protoagent_sys::output` ([#807](https://github.com/protoagent/protoagent/pull/807)).
 
+[0.8.21]: https://github.com/protoagent/protoagent/compare/v0.8.20...v0.8.21
 [0.8.20]: https://github.com/protoagent/protoagent/compare/v0.8.19...v0.8.20
