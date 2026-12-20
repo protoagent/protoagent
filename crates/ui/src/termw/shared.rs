@@ -250,6 +250,14 @@ impl FeedBuf {
         &self.stream.feed
     }
 
+    pub fn set_kind(&mut self, kind: protoagent_core::agent::AgentKind) {
+        self.stream.set_kind(kind);
+    }
+
+    pub fn kind(&self) -> Option<protoagent_core::agent::AgentKind> {
+        self.stream.kind()
+    }
+
     pub fn gen(&self) -> u64 {
         self.gen
     }

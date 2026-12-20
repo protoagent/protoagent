@@ -721,8 +721,7 @@ impl Manager {
         if on {
             self.stop_all_running();
         }
-        // `projects_changed()` calls `notify()`, which also bumps `health_rev` and `machine_rev`
-        // and wakes all watch clients once atomically.
+        self.reg.health_changed();
         self.reg.projects_changed();
         Ok(())
     }

@@ -309,19 +309,138 @@ pub fn agy_subagents(db: &str, parent_id: &str) -> Vec<AgySubagent> {
 }
 
 /// `(total, active)` subagent count for `parent_id` in `conversation_summaries.db`.
+#[cfg(feature = "sqlite")]
 pub fn agy_subagent_counts(
     db: &str,
     parent_id: &str,
     active_within: std::time::Duration,
 ) -> (u64, u64) {
-    let subs = agy_subagents(db, parent_id);
+    if parent_id.is_empty() {
+        return (0, 0);
+    }
     let now = crate::time::unix_now() as i64;
     let window = active_within.as_secs() as i64;
-    let active = subs
-        .iter()
-        .filter(|s| s.status == "CASCADE_RUN_STATUS_RUNNING" || now - s.updated <= window)
-        .count() as u64;
-    (subs.len() as u64, active)
+    with_cached_subagent_conn(db, |conn| {
+        query_subagent_counts(conn, parent_id, now, window)
+    })
+    .unwrap_or((0, 0))
+}
+
+/// Without the `sqlite` feature there is no `conversation_summaries.db` reader: no subagents.
+#[cfg(not(feature = "sqlite"))]
+pub fn agy_subagent_counts(
+    _db: &str,
+    _parent_id: &str,
+    _active_within: std::time::Duration,
+) -> (u64, u64) {
+    (0, 0)
+}
+
+#[cfg(feature = "sqlite")]
+fn db_inode(db: &str) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(db).ok().map(|m| m.ino())
+}
+
+#[cfg(feature = "sqlite")]
+fn with_cached_subagent_conn<T>(
+    db: &str,
+    f: impl Fn(&rusqlite::Connection) -> Result<T, rusqlite::Error>,
+) -> Option<T> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    const MAX_CONNS: usize = 16;
+    type ConnMap = HashMap<String, (u64, rusqlite::Connection)>;
+    static SUBAGENT_CONNS: OnceLock<Mutex<ConnMap>> = OnceLock::new();
+
+    let ino = db_inode(db)?;
+    let mutex = SUBAGENT_CONNS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = mutex.lock().unwrap();
+    let stale = map
+        .get(db)
+        .is_some_and(|(cached_ino, _)| *cached_ino != ino);
+    if stale {
+        map.remove(db);
+    }
+    if !map.contains_key(db) {
+        if map.len() >= MAX_CONNS {
+            map.clear();
+        }
+        let conn = open_ro(db)?;
+        map.insert(db.to_string(), (ino, conn));
+    }
+    let res = map.get(db).and_then(|(_, conn)| f(conn).ok());
+    if res.is_none() {
+        // Reopen once on error (e.g. rotated/replaced DB or transient schema change).
+        map.remove(db);
+        let conn = open_ro(db)?;
+        let retry = f(&conn).ok()?;
+        map.insert(db.to_string(), (ino, conn));
+        return Some(retry);
+    }
+    res
+}
+
+#[cfg(feature = "sqlite")]
+fn query_subagent_counts(
+    conn: &rusqlite::Connection,
+    parent_id: &str,
+    now: i64,
+    window: i64,
+) -> Result<(u64, u64), rusqlite::Error> {
+    let count_rows = |rows: rusqlite::Result<
+        rusqlite::MappedRows<'_, _>,
+    >|
+     -> Result<(u64, u64), rusqlite::Error> {
+        let mut total = 0u64;
+        let mut active = 0u64;
+        for row in rows? {
+            let (status, ts): (String, String) = row?;
+            total += 1;
+            let updated = crate::time::secs(&ts).unwrap_or(0);
+            if status == "CASCADE_RUN_STATUS_RUNNING" || now - updated <= window {
+                active += 1;
+            }
+        }
+        Ok((total, active))
+    };
+
+    let parent_group: String = conn
+        .query_row(
+            "SELECT group_id FROM conversation_summaries WHERE conversation_id = ?1",
+            [parent_id],
+            |r| r.get(0),
+        )
+        .unwrap_or_default();
+
+    let map_row = |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?));
+
+    if let Ok(mut stmt) = conn.prepare_cached(if parent_group.is_empty() {
+        "SELECT status, last_modified_time \
+         FROM conversation_summaries \
+         WHERE parent_conversation_id = ?1 AND killed = 0"
+    } else {
+        "SELECT status, last_modified_time \
+         FROM conversation_summaries \
+         WHERE killed = 0 AND conversation_id != ?1 \
+           AND (parent_conversation_id = ?1 OR group_id = ?2)"
+    }) {
+        let rows = if parent_group.is_empty() {
+            stmt.query_map([parent_id], map_row)
+        } else {
+            stmt.query_map([parent_id, parent_group.as_str()], map_row)
+        };
+        return count_rows(rows);
+    }
+
+    let mut stmt = conn.prepare_cached(
+        "SELECT status, last_modified_time \
+         FROM conversation_summaries \
+         WHERE parent_conversation_id = ?1 AND killed = 0",
+    )?;
+    let rows = stmt.query_map([parent_id], map_row);
+    count_rows(rows)
 }
 
 /// Resolves the `agy` data directory from a profile's `detect.db` path (or default).
@@ -1201,9 +1320,64 @@ mod tests {
         );
         assert_eq!(total, 2);
         assert_eq!(active, 1);
+        // Repeated call hits the cached connection.
+        assert_eq!(
+            agy_subagent_counts(
+                &profile.detect.db,
+                "new-2",
+                std::time::Duration::from_secs(60),
+            ),
+            (2, 1)
+        );
         assert_eq!(
             agy_summary_text(&profile.detect.db, "old-1").as_deref(),
             Some("Old chat")
+        );
+        // Replacing the DB file invalidates the cached connection by inode (and tests legacy schema).
+        let replacement = dir.join("replacement.db");
+        {
+            let rconn = rusqlite::Connection::open(&replacement).unwrap();
+            rconn
+                .execute_batch(
+                    "CREATE TABLE conversation_summaries (
+                        conversation_id TEXT PRIMARY KEY,
+                        title TEXT,
+                        preview TEXT,
+                        last_modified_time TEXT,
+                        workspace_uris TEXT,
+                        parent_conversation_id TEXT,
+                        nesting_depth INTEGER,
+                        killed INTEGER,
+                        status TEXT
+                    );",
+                )
+                .unwrap();
+            rconn
+                .execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    rusqlite::params![
+                        "sub-legacy",
+                        "Legacy",
+                        "",
+                        "2026-12-01T00:00:00Z",
+                        r#"["file:///tmp"]"#,
+                        "new-2",
+                        1,
+                        0,
+                        "CASCADE_RUN_STATUS_RUNNING",
+                    ],
+                )
+                .unwrap();
+        }
+        std::fs::rename(&replacement, &profile.detect.db).unwrap();
+        assert_eq!(
+            agy_subagent_counts(
+                &profile.detect.db,
+                "new-2",
+                std::time::Duration::from_secs(60),
+            ),
+            (1, 1),
+            "replaced DB file (new inode) and legacy schema without group_id"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

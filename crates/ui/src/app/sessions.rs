@@ -172,9 +172,10 @@ impl App {
 
     /// Id of the session the rail highlights, if it belongs to `project`.
     fn current_in(&self, project: &ProjectKey) -> Option<String> {
-        let s = match self.screen {
-            Screen::Terminal => self.ws.focused_key(),
-            _ => self.selected.as_ref().map(|(_, s)| s),
+        let s = if self.terminal_focused() {
+            self.ws.focused_key()
+        } else {
+            self.selected.as_ref().map(|(_, s)| s)
         }?;
         let card = self
             .node(&project.node)
@@ -611,7 +612,7 @@ impl App {
                 Task::none()
             }
             SessionMsg::Step(d) => {
-                let term = self.screen == Screen::Terminal;
+                let term = self.terminal_focused();
                 // in the terminal only sessions with an open pane: stepping must not start agents
                 let list: Vec<(ProjectKey, SessionKey)> = self
                     .flat_sessions()

@@ -487,7 +487,7 @@ impl Session {
             // a new run or an exit: whatever the agent waited for is gone
             let ev = if s == Status::Running {
                 Event::Start {
-                    idle: reports_turns(&self.profile_name, &self.cmd),
+                    idle: reports_turns_for(self.kind, &self.cmd),
                 }
             } else {
                 Event::Exit
@@ -1445,5 +1445,28 @@ mod tests {
             reg.wait_lifecycle_change(l0, std::time::Duration::from_millis(10)),
             l0 + 1
         );
+    }
+
+    #[test]
+    fn set_status_uses_resolved_kind_for_osc7501_turns() {
+        let dir = std::env::temp_dir().join(format!("pa-kind-turns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let info = SessionInfo {
+            name: "custom-agy".into(),
+            workdir: dir.display().to_string(),
+            status: Status::Stopped,
+            ..Default::default()
+        };
+        let s = Session {
+            kind: protoagent_core::agent::AgentKind::Agy,
+            ..Session::new("custom-agy", "work", "agy", info, None, &dir)
+        };
+        s.set_status(Status::Running, 0);
+        assert!(
+            s.snapshot().idle,
+            "custom profile name with AgentKind::Agy should start idle via osc7501_turns"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

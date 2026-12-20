@@ -450,10 +450,12 @@ impl App {
             .is_some_and(|(p, a)| a.headless && p.resolved_kind(a).caps().headless)
     }
 
-    /// Best-effort feed mode for a session from loaded project state or home cards.
-    fn known_feed_view(&self, s: &SessionKey) -> Option<bool> {
+    /// Best-effort feed mode and resolved [`AgentKind`] for a session from loaded project state,
+    /// live daemon session info, or home cards.
+    fn known_feed_spec(&self, s: &SessionKey) -> Option<(bool, protoagent_core::agent::AgentKind)> {
         if let Some((p, a)) = self.find(s) {
-            return Some(a.headless && p.resolved_kind(a).caps().headless);
+            let kind = p.resolved_kind(a);
+            return Some((a.headless && kind.caps().headless, kind));
         }
         let a = self
             .node(&s.node)
@@ -462,24 +464,33 @@ impl App {
             .iter()
             .flat_map(|c| &c.assignments)
             .find(|a| a.id == s.id)?;
+        let kind = self
+            .node(&s.node)
+            .live
+            .info_of(&s.id)
+            .and_then(|i| i.agent_kind)
+            .unwrap_or_else(|| protoagent_core::agent::AgentKind::from_name(&a.agent));
         if !a.headless {
-            return Some(false);
+            return Some((false, kind));
         }
-        // Custom profile names require `ProjectLoaded` to resolve their underlying `AgentKind`.
-        protoagent_core::agent::AgentKind::from_name(&a.agent)
-            .caps()
-            .headless
-            .then_some(true)
+        kind.caps().headless.then_some((true, kind))
     }
 
-    /// Sets `TermShared::feed_view` for every open pane whose assignment is known so background
-    /// tabs only parse their actual stream format (VT100 vs headless feed) before first render.
+    /// Sets `TermShared::feed_view` and the feed parser's [`AgentKind`] for every open pane
+    /// whose assignment is known so background tabs only parse their actual stream format
+    /// (VT100 vs headless feed) with explicit dialect dispatch before first render.
     pub(crate) fn sync_feed_views(&self) {
         for (key, t) in &self.ws.terms {
-            if let Some(feed) = self.known_feed_view(key) {
-                let mut s = t.shared.lock().unwrap();
-                if s.feed_view != Some(feed) {
-                    s.feed_view = Some(feed);
+            if let Some((feed_on, kind)) = self.known_feed_spec(key) {
+                let feed_buf = {
+                    let mut s = t.shared.lock().unwrap();
+                    if s.feed_view != Some(feed_on) {
+                        s.feed_view = Some(feed_on);
+                    }
+                    feed_on.then(|| std::sync::Arc::clone(&s.feed))
+                };
+                if let Some(feed_buf) = feed_buf {
+                    feed_buf.lock().unwrap().set_kind(kind);
                 }
             }
         }

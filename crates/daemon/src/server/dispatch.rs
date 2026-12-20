@@ -376,15 +376,26 @@ fn integrations(
             urls,
             heads,
             focused,
-        } => json_ok(github::poll(
-            &manager.github,
-            &manager.reg.home,
-            &urls,
-            &heads,
-            focused,
-        )),
+        } => {
+            let (view, changed) = github::poll_with_changed(
+                &manager.github,
+                &manager.reg.home,
+                &urls,
+                &heads,
+                focused,
+            );
+            if changed {
+                manager.reg.github_changed();
+            }
+            json_ok(view)
+        }
         Request::Linear { items } => {
-            json_ok(protoagent_core::linear::poll(&manager.linear, &items))
+            let (view, changed) =
+                protoagent_core::linear::poll_with_changed(&manager.linear, &items);
+            if changed {
+                manager.reg.linear_changed();
+            }
+            json_ok(view)
         }
         Request::GithubPr { url } => {
             gh_answer(with_github(manager, |c| github::pr_detail(c, &url)))

@@ -126,17 +126,21 @@ impl Screen {
                 .find(|&c| !is_blank(&row[Column(c)]))
                 .map_or(0, |c| c + 1)
         };
-        let Some(last) = (0..grid.screen_lines() as i32)
-            .rev()
-            .find(|&l| trailing(l) > 0)
-        else {
+        let Some((last, last_end)) = (0..grid.screen_lines() as i32).rev().find_map(|l| {
+            let end = trailing(l);
+            (end > 0).then_some((l, end))
+        }) else {
             return Vec::new();
         };
         let first = (last + 1 - n as i32).max(-(grid.history_size() as i32));
         (first..=last)
             .map(|line| {
                 let row = &grid[Line(line)];
-                let end = trailing(line);
+                let end = if line == last {
+                    last_end
+                } else {
+                    trailing(line)
+                };
                 let mut segs: Vec<Segment> = Vec::new();
                 for c in 0..end {
                     let cell = &row[Column(c)];

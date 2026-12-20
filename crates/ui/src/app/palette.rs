@@ -307,7 +307,7 @@ impl App {
             }
         }
         // the focused pane: its header has no buttons
-        if self.screen == Screen::Terminal {
+        if self.terminal_focused() {
             if let Some((p, a)) = self.ws.focused_key().and_then(|k| self.find(k)) {
                 items.push(Item {
                     section: "Actions",

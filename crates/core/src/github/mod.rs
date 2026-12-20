@@ -18,7 +18,7 @@ pub use actions::{
     pr_detail, CiLog, PrDetail,
 };
 pub use auth::{connect, fetch, token_from, Client, Fetched, Problem, SOURCES};
-pub use poller::{client, invalidate, poll, Poller, View, Viewer};
+pub use poller::{client, invalidate, poll, poll_with_changed, Poller, View, Viewer};
 pub use pr_full::{
     cap_patch, job_log_tail, overview_query, parse_overview, pr_overview, rest_file_diff,
     PrCheckRun, PrComment, PrCommit, PrFileDiff, PrFileEntry, PrImageDiff, PrLabel, PrOverview,
