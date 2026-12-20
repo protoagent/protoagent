@@ -1111,3 +1111,69 @@ fn concurrent_non_worktree_run_emits_warning() {
     let disk: Value = serde_json::from_slice(&std::fs::read(run_json(&s, &id2)).unwrap()).unwrap();
     assert!(has_warn(&disk), "expected warning in run.json: {disk}");
 }
+
+/// V2/V3: `PROTOAGENT_TREE` is populated from `Run.tree`, and `requires` pauses the next step
+/// with `stale:` when an intervening step changes the worktree content fingerprint.
+#[test]
+fn requires_detects_stale_tree_and_sets_protoagent_tree() {
+    let toml = r#"
+name = "stale"
+worktree = true
+
+[[step]]
+id = "gate"
+run = "printf '%s' \"$PROTOAGENT_TREE\" > \"$PROTOAGENT_RUN_DIR/gate.tree\""
+
+[[step]]
+id = "toucher"
+run = "echo changed > dirty.txt"
+
+[[step]]
+id = "merge"
+run = "touch MERGED"
+requires = ["gate"]
+"#;
+    let s = setup("pa-pipe-stale", "stale", toml);
+    let _head = init_git_repo(&s.proj);
+    let _d = start(&s);
+
+    let r = conn(&s)
+        .run_start(&s.wd, "stale", "check stale", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let r = wait_run(&s, &id, "paused on stale merge", |r| {
+        r["state"] == "paused" && step_state(r, 2) == "failed"
+    });
+
+    let gate_tree =
+        std::fs::read_to_string(s.proj.join(format!(".protoagent/runs/{id}/gate.tree"))).unwrap();
+    assert_eq!(
+        gate_tree.len(),
+        40,
+        "expected 40-char tree SHA: {gate_tree}"
+    );
+    assert!(
+        gate_tree.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{gate_tree}"
+    );
+    assert_eq!(r["steps"][0]["tree"].as_str(), Some(gate_tree.as_str()));
+
+    let wt = PathBuf::from(r["worktree"].as_str().unwrap());
+    let actual_after = protoagent_core::pipeline::tree::fingerprint(&wt).unwrap();
+    assert_ne!(actual_after, gate_tree);
+    assert_eq!(r["tree"].as_str(), Some(actual_after.as_str()));
+
+    let reason = r["steps"][2]["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.starts_with(&format!(
+            "stale: gate was checked on {}, the tree is now {}",
+            &gate_tree[..7],
+            &actual_after[..7]
+        )),
+        "unexpected reason: {reason}"
+    );
+    assert!(
+        !wt.join("MERGED").exists(),
+        "merge step must not run when gate is stale"
+    );
+}

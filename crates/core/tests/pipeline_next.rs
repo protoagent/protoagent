@@ -19,6 +19,8 @@ fn step(id: &str, kind: StepKind) -> Step {
         on_fail: None,
         max_attempts: None,
         headless: false,
+        requires: Vec::new(),
+        verdict: false,
     }
 }
 
@@ -70,6 +72,7 @@ fn new_run(steps: Vec<Step>) -> Run {
         worktree: String::new(),
         branch: String::new(),
         base: String::new(),
+        tree: String::new(),
         state: RunState::Running,
         cursor: 0,
         steps: vec![
@@ -80,6 +83,8 @@ fn new_run(steps: Vec<Step>) -> Run {
                 prev_assignment: None,
                 has_handoff: None,
                 waiting_since: String::new(),
+                tree: String::new(),
+                skipped: false,
             };
             n
         ],
@@ -1139,4 +1144,130 @@ fn waiting_pauses_step_timeout_and_run_deadline() {
     let (pw, _) = next(&pw, &at(60)); // 20m paused
     let (pw, _) = next(&pw, &Event::Resume);
     assert_eq!(pw.held_secs, 50 * 60);
+}
+
+#[test]
+fn requires_blocks_stale_and_missing_and_accepts_fresh_or_skipped() {
+    let mut merge = on_fail(cmd("merge", "m"), "code", 2);
+    merge.requires = vec!["gate".into()];
+    let r = new_run(vec![agent("code"), cmd("gate", "g"), merge]);
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, _) = drive(&r, handoff(0));
+    let (r, _) = next(&r, &Event::Tree("aaaaaaa111".into()));
+    let (r, _) = next(&r, &exited(1, 0));
+    // Wait — exited(1,0) already advanced into merge (step 2) on the same tree; verify fresh start.
+    assert_eq!(r.cursor, 2);
+    assert_eq!(r.steps[1].tree, "aaaaaaa111");
+    assert!(!r.steps[1].skipped);
+    assert_eq!(r.state, RunState::Running);
+
+    // Stale with on_fail routes back to code and resets gate.
+    let mut merge_s = on_fail(cmd("merge", "m"), "code", 2);
+    merge_s.requires = vec!["gate".into()];
+    let mut rs = new_run(vec![agent("code"), cmd("gate", "g"), merge_s]);
+    let (rs2, _) = drive(&rs, Event::Recover);
+    let (rs2, _) = drive(&rs2, handoff(0));
+    let (mut rs2, _) = next(&rs2, &Event::Tree("aaaaaaa111".into()));
+    rs2.steps[1].state = StepState::Done {
+        assignment: Some(a(1)),
+        ended_at: T0.into(),
+    };
+    rs2.steps[1].tree = "aaaaaaa111".into();
+    rs2.cursor = 2;
+    rs2.steps[2].state = StepState::Pending;
+    let ev_tree = Event::Tree("bbbbbbb222".into());
+    let (rs2, _) = next(&rs2, &ev_tree);
+    let (rs_back, acts) = drive(&rs2, Event::Recover);
+    assert_eq!(rs_back.cursor, 0);
+    assert_eq!(rs_back.steps[0].attempt, 1);
+    assert_eq!(rs_back.steps[1].state, StepState::Pending);
+    assert!(rs_back.steps[1].tree.is_empty());
+    assert!(
+        matches!(
+            &acts[0],
+            Action::WriteFeedback { reason, .. }
+            if reason == "stale: gate was checked on aaaaaaa, the tree is now bbbbbbb"
+        ),
+        "{acts:?}"
+    );
+    // Same fresh tree succeeds.
+    rs.steps[0].state = StepState::Done {
+        assignment: Some(a(0)),
+        ended_at: T0.into(),
+    };
+    rs.steps[1].state = StepState::Done {
+        assignment: Some(a(1)),
+        ended_at: T0.into(),
+    };
+    rs.steps[1].tree = "bbbbbbb222".into();
+    rs.tree = "bbbbbbb222".into();
+    rs.cursor = 2;
+    let (ok, acts) = drive(&rs, Event::Recover);
+    assert_eq!(ok.state, RunState::Running);
+    assert_eq!(kinds(&acts), ["create"]);
+
+    // Stale without on_fail pauses the run.
+    let mut merge_p = cmd("merge", "m");
+    merge_p.requires = vec!["gate".into()];
+    let mut rp = new_run(vec![cmd("gate", "g"), merge_p]);
+    rp.steps[0].state = StepState::Done {
+        assignment: Some(a(0)),
+        ended_at: T0.into(),
+    };
+    rp.steps[0].tree = "aaaaaaa111".into();
+    rp.tree = "bbbbbbb222".into();
+    rp.cursor = 1;
+    let (paused, _) = next(&rp, &Event::Recover);
+    assert_eq!(paused.state, RunState::Paused);
+    assert!(matches!(
+        &paused.steps[1].state,
+        StepState::Failed { reason, .. }
+        if reason == "stale: gate was checked on aaaaaaa, the tree is now bbbbbbb"
+    ));
+
+    // Retry cannot bypass stale requires even when the step had an assignment.
+    let mut rp_retry = paused.clone();
+    rp_retry.steps[1].state = StepState::Failed {
+        assignment: Some(a(1)),
+        reason: "old".into(),
+    };
+    let (still_paused, _) = next(&rp_retry, &Event::Retry);
+    assert_eq!(still_paused.state, RunState::Paused);
+    assert!(matches!(
+        &still_paused.steps[1].state,
+        StepState::Failed { reason, .. }
+        if reason.starts_with("stale: gate was checked on ")
+    ));
+    replay_check(&[(rs2, ev_tree), (paused, Event::Recover)]);
+
+    // Missing: required step is not done.
+    let mut rm = new_run(vec![cmd("gate", "g"), {
+        let mut m = cmd("merge", "m");
+        m.requires = vec!["gate".into()];
+        m
+    }]);
+    rm.cursor = 1;
+    let (missing, _) = next(&rm, &Event::Recover);
+    assert_eq!(missing.state, RunState::Paused);
+    assert!(matches!(
+        &missing.steps[1].state,
+        StepState::Failed { reason, .. } if reason == "missing: gate is not done"
+    ));
+
+    // Human Skip counts as satisfied for requires.
+    let mut rsk = new_run(vec![cmd("gate", "g"), {
+        let mut m = cmd("merge", "m");
+        m.requires = vec!["gate".into()];
+        m
+    }]);
+    rsk.tree = "ccccccc333".into();
+    let (rsk, _) = drive(&rsk, Event::Recover);
+    let (rsk, _) = drive(&rsk, exited(0, 1));
+    assert_eq!(rsk.state, RunState::Paused);
+    let (rsk, acts) = drive(&rsk, Event::Skip);
+    assert_eq!(rsk.state, RunState::Running);
+    assert!(rsk.steps[0].skipped);
+    assert_eq!(rsk.steps[0].tree, "ccccccc333");
+    assert_eq!(rsk.cursor, 1);
+    assert_eq!(kinds(&acts), ["create"]);
 }

@@ -219,6 +219,9 @@ impl Step {
                     self.check_deadlines();
                 }
             }
+            Event::Tree(hash) => {
+                self.r.tree = hash.clone();
+            }
             Event::Handoff { assignment } => {
                 if self.is_running(assignment) {
                     self.finish(Some(assignment.clone()), "handoff");
@@ -304,6 +307,8 @@ impl Step {
                         assignment,
                         ended_at: self.now(),
                     };
+                    self.r.steps[i].tree = self.r.tree.clone();
+                    self.r.steps[i].skipped = true;
                     self.r.state = Running;
                     self.release();
                     self.log(Some(i), "skipped", "");
@@ -366,6 +371,8 @@ impl Step {
             assignment,
             ended_at: self.now(),
         };
+        self.r.steps[i].tree = self.r.tree.clone();
+        self.r.steps[i].skipped = false;
         self.log(Some(i), event, "");
         if self.r.state == RunState::Running {
             self.advance();
@@ -391,9 +398,38 @@ impl Step {
         }
     }
 
+    fn check_requires(&self, i: usize) -> Option<String> {
+        fn short(h: &str) -> &str {
+            if h.is_empty() {
+                "none"
+            } else {
+                &h[..h.len().min(7)]
+            }
+        }
+        for req in &self.r.pipeline.steps[i].requires {
+            let Some(j) = self.r.pipeline.steps[..i].iter().position(|s| &s.id == req) else {
+                return Some(format!("missing: {req} is not done"));
+            };
+            if !matches!(self.r.steps[j].state, StepState::Done { .. }) {
+                return Some(format!("missing: {req} is not done"));
+            }
+            if self.r.steps[j].tree != self.r.tree {
+                return Some(format!(
+                    "stale: {req} was checked on {}, the tree is now {}",
+                    short(&self.r.steps[j].tree),
+                    short(&self.r.tree),
+                ));
+            }
+        }
+        None
+    }
+
     /// Start step `i` from scratch.
     fn start(&mut self, i: usize) {
         self.r.cursor = i;
+        if let Some(reason) = self.check_requires(i) {
+            return self.fail(&reason);
+        }
         if matches!(self.r.pipeline.steps[i].kind, StepKind::Gate { .. }) {
             self.r.steps[i].state = StepState::Gate { since: self.now() };
             self.hold();
@@ -435,6 +471,9 @@ impl Step {
     /// Make `assignment` the session of step `i` again.
     fn reopen(&mut self, i: usize, assignment: String) {
         self.r.cursor = i;
+        if let Some(reason) = self.check_requires(i) {
+            return self.fail(&reason);
+        }
         self.r.steps[i].state = StepState::Starting {
             assignment: assignment.clone(),
         };
@@ -578,6 +617,8 @@ impl Step {
             s.state = StepState::Pending;
             s.has_handoff = None;
             s.waiting_since.clear();
+            s.tree.clear();
+            s.skipped = false;
         }
         self.log(Some(t), "returned", &from);
         self.restart(t);

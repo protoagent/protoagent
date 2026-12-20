@@ -159,6 +159,7 @@ impl Manager {
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("task.md"), task)?;
         let base = crate::assignments::git(&wd, &["rev-parse", "HEAD"]).unwrap_or_default();
+        let tree = pipeline::tree::fingerprint(&wd).unwrap_or_default();
         let run = Run {
             v: 1,
             id,
@@ -171,6 +172,8 @@ impl Manager {
                     prev_assignment: None,
                     has_handoff: None,
                     waiting_since: String::new(),
+                    tree: String::new(),
+                    skipped: false,
                 };
                 spec.steps.len()
             ],
@@ -179,6 +182,7 @@ impl Manager {
             worktree: String::new(),
             branch: String::new(),
             base,
+            tree,
             state: RunState::Running,
             cursor: 0,
             history,

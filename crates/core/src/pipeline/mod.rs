@@ -8,6 +8,7 @@ pub mod metrics;
 mod next;
 pub mod run;
 pub mod spec;
+pub mod tree;
 pub mod trust;
 
 pub use next::{headless, next, render_prompt, run_dir, HEADLESS_CONTRACT, STEP_CONTRACT};
@@ -51,6 +52,8 @@ pub enum Event {
     Abort,
     /// the current time, RFC 3339; timeouts are decided against it
     Now(String),
+    /// latest worktree content fingerprint captured by the engine
+    Tree(String),
     /// the daemon restarted; re-issue what a crash may have lost
     Recover,
 }

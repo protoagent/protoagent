@@ -101,6 +101,7 @@ impl Manager {
                 run.as_ref().map(|r| r.branch.clone()).unwrap_or_default()
             };
             let base = run.as_ref().map(|r| r.base.clone()).unwrap_or_default();
+            let tree = run.as_ref().map(|r| r.tree.clone()).unwrap_or_default();
             merged_env.insert(
                 "PROTOAGENT_RUN_DIR".into(),
                 run_dir.to_string_lossy().into_owned(),
@@ -113,6 +114,7 @@ impl Manager {
             );
             merged_env.insert("PROTOAGENT_BRANCH".into(), branch);
             merged_env.insert("PROTOAGENT_BASE".into(), base);
+            merged_env.insert("PROTOAGENT_TREE".into(), tree);
         }
 
         // id is unknown and the profile does not assign it (opencode) — snapshot before launch

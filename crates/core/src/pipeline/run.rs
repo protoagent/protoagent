@@ -41,6 +41,9 @@ pub struct Run {
     /// git commit SHA the run started from (HEAD at run start / worktree creation); empty if not a git repo
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub base: String,
+    /// latest worktree content fingerprint fed via `Event::Tree`; empty when unavailable
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tree: String,
     pub state: RunState,
     /// index into `pipeline.steps`
     pub cursor: usize,
@@ -98,6 +101,12 @@ pub struct StepRun {
     /// RFC 3339 start of the current `waiting` hold on this step's session; empty while not waiting
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub waiting_since: String,
+    /// worktree content fingerprint recorded when this step closed (`finish` / `Skip`)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tree: String,
+    /// step was closed by human `Skip` (counts as satisfied for `requires`)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
 }
 
 /// Times are RFC 3339.

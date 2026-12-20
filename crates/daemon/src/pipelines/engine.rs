@@ -136,8 +136,16 @@ impl Engine {
                     Err(_) => return,
                 },
                 recv(rx) -> msg => match msg {
-                    Ok(Msg::Event(path, ev)) => self.feed(&path, ev),
+                    Ok(Msg::Event(path, ev)) => {
+                        if needs_tree_capture(&ev) {
+                            self.capture_tree(&path);
+                        }
+                        self.feed(&path, ev);
+                    }
                     Ok(Msg::Durable(path, ev, ack)) => {
+                        if needs_tree_capture(&ev) {
+                            self.capture_tree(&path);
+                        }
                         self.feed_ack(&path, ev, Some(&ack));
                         // an event for a run that is over changes nothing: still answered
                         let _ = ack.try_send(());
@@ -263,6 +271,9 @@ impl Engine {
                     0,
                 ),
             };
+            if !alive {
+                self.capture_tree(&path);
+            }
             self.feed(&path, ev);
             self.check_idle_handoff(
                 &path,
@@ -358,6 +369,7 @@ impl Engine {
             None => return,
         };
         if is_fresh {
+            self.capture_tree(path);
             self.feed(
                 path,
                 Event::Handoff {
@@ -374,6 +386,29 @@ impl Engine {
                     track.handled_turn = Some(turn_seq);
                 }
             }
+        }
+    }
+
+    fn capture_tree(&mut self, path: &Path) {
+        if !self.load(path) {
+            return;
+        }
+        let Some(run) = self.active.get(path) else {
+            return;
+        };
+        if over(run) {
+            return;
+        }
+        let exec_dir = if run.worktree.is_empty() {
+            PathBuf::from(&run.workdir)
+        } else {
+            PathBuf::from(&run.worktree)
+        };
+        let Ok(hash) = pipeline::tree::fingerprint(&exec_dir) else {
+            return;
+        };
+        if !hash.is_empty() && hash != run.tree {
+            self.feed(path, Event::Tree(hash));
         }
     }
 
@@ -780,6 +815,7 @@ impl Engine {
                                 r.base = base;
                             }
                         });
+                        self.capture_tree(&path);
                         self.continue_flight(&path, flight.queued);
                     }
                     Err(e) => {
@@ -979,6 +1015,18 @@ impl Engine {
             }
         }
     }
+}
+
+fn needs_tree_capture(ev: &Event) -> bool {
+    matches!(
+        ev,
+        Event::Handoff { .. }
+            | Event::Approve
+            | Event::Skip
+            | Event::Resume
+            | Event::Retry
+            | Event::Recover
+    )
 }
 
 fn over(r: &Run) -> bool {
