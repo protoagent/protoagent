@@ -147,6 +147,8 @@ pub mod cap {
     pub const SCREEN: &str = "screen";
     /// `Request::WatchDelta`; without it a client falls back to legacy full-list `Request::Watch`.
     pub const WATCH_DELTA: &str = "watch_delta";
+    /// `Request::SetProjectSecret`; write-only `.env.proto` integration key updates.
+    pub const PROJECT_SECRETS: &str = "project_secrets";
 
     /// Everything this build's daemon reports.
     pub const ALL: &[&str] = &[
@@ -172,6 +174,7 @@ pub mod cap {
         GITHUB,
         SCREEN,
         WATCH_DELTA,
+        PROJECT_SECRETS,
     ];
 }
 
@@ -451,6 +454,14 @@ pub enum Request {
     SetColor {
         name: String,
         color: Option<u8>,
+    },
+    /// Atomically sets (`Some`) or clears (`None`) a single key in `<workdir>/.env.proto` with
+    /// mode `0600`. Secret values are write-only and never returned or logged.
+    SetProjectSecret {
+        workdir: String,
+        key: String,
+        #[serde(default)]
+        value: Option<String>,
     },
     Artifacts {
         name: String,
@@ -2222,7 +2233,8 @@ mod frame_tests {
                     "machine",
                     "github",
                     "screen",
-                    "watch_delta"
+                    "watch_delta",
+                    "project_secrets"
                 ]
             })
         );
@@ -2273,6 +2285,44 @@ mod frame_tests {
         ] {
             assert_eq!(req.unwrap()["action"], c);
         }
+    }
+
+    #[test]
+    fn project_secret_wire_shape() {
+        assert!(cap::ALL.contains(&cap::PROJECT_SECRETS));
+        let set = Request::SetProjectSecret {
+            workdir: "/proj".into(),
+            key: "LINEAR_API_KEY".into(),
+            value: Some("lin_secret".into()),
+        };
+        let v = serde_json::to_value(&set).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "action": "set_project_secret",
+                "workdir": "/proj",
+                "key": "LINEAR_API_KEY",
+                "value": "lin_secret"
+            })
+        );
+        let back: Request = serde_json::from_value(v).unwrap();
+        assert!(matches!(
+            back,
+            Request::SetProjectSecret { key, value: Some(val), .. }
+            if key == "LINEAR_API_KEY" && val == "lin_secret"
+        ));
+
+        let clear: Request = serde_json::from_value(serde_json::json!({
+            "action": "set_project_secret",
+            "workdir": "/proj",
+            "key": "LINEAR_API_KEY"
+        }))
+        .unwrap();
+        assert!(matches!(
+            clear,
+            Request::SetProjectSecret { key, value: None, .. }
+            if key == "LINEAR_API_KEY"
+        ));
     }
 
     #[test]
