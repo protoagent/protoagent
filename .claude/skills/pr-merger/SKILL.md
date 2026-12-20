@@ -14,9 +14,11 @@ it does not stop after the first merge. Work in a separate worktree from a fresh
 A red GitHub CI does not count while Actions does not run (billing): local checks are the gate.
 
 1. Merge the PR into a fresh `origin/main`. A conflict: comment in the PR and skip it.
-2. Run what CI runs: `cargo fmt --all --check`,
+2. Run what CI runs: `./scripts/arch-check.sh`, `cargo fmt --all --check`,
    `cargo clippy --workspace --all-targets -- -D warnings`,
-   `env -u CLAUDE_CODE_SESSION_ID cargo test --workspace`.
+   `cargo clippy -p protoagent-core --no-default-features --all-targets -- -D warnings`,
+   `env -u CLAUDE_CODE_SESSION_ID cargo test --workspace`, and
+   `env -u CLAUDE_CODE_SESSION_ID cargo test -p protoagent-cli`.
 3. Read the whole diff and the code around it; check it against the issue and CLAUDE.md:
    does it solve the task, edge cases, `unwrap`, `// SAFETY:` comments, tests for new logic,
    code nobody needs.
