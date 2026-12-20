@@ -5,12 +5,45 @@
 use crate::paths::atomic_write;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 const STEPS: &str = ".protoagent/steps/";
+const AGENTS_DIR: &str = ".protoagent/agents.d/";
 
-/// What the human confirms: the pipeline TOML and the step scripts its `run` commands name.
+/// Security-relevant fields of a `roles.json` entry covered by pipeline trust (excludes
+/// UI-only `star` and `last_run_at`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedRole {
+    pub id: String,
+    pub name: String,
+    pub agent: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub worktree: bool,
+    #[serde(default)]
+    pub mem_max: String,
+}
+
+impl From<&crate::roles::Role> for TrustedRole {
+    fn from(r: &crate::roles::Role) -> Self {
+        Self {
+            id: r.id.clone(),
+            name: r.name.clone(),
+            agent: r.agent.clone(),
+            args: r.args.clone(),
+            prompt: r.prompt.clone(),
+            worktree: r.worktree,
+            mem_max: r.mem_max.clone(),
+        }
+    }
+}
+
+/// What the human confirms: the pipeline TOML, the step scripts its `run` commands name,
+/// the project `agents.d` profiles referenced by the pipeline, and referenced `roles.json` entries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trusted {
     /// absolute path of the TOML; the key of the record
@@ -18,6 +51,12 @@ pub struct Trusted {
     pub toml: String,
     /// `.protoagent/steps/...` path as written in the command → its text; None if missing
     pub scripts: BTreeMap<String, Option<String>>,
+    /// `.protoagent/agents.d/<file>.toml` files for agent profiles referenced by the pipeline
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, Option<String>>,
+    /// `roles.json` entries referenced by `role` steps (role key → security-relevant fields; None if missing)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub roles: BTreeMap<String, Option<TrustedRole>>,
 }
 
 /// Reads `<workdir>/.protoagent/pipelines/<name>.toml` and the scripts under
@@ -52,11 +91,110 @@ pub fn snapshot_in(origin_workdir: &Path, exec_dir: &Path, name: &str) -> Result
         };
         scripts.insert(rel, text);
     }
+    let (profiles, roles) = snapshot_profiles_and_roles(origin_workdir, exec_dir, &toml);
     Ok(Trusted {
         path: key_path,
         toml,
         scripts,
+        profiles,
+        roles,
     })
+}
+
+fn load_roles_readonly(origin_workdir: &Path, exec_dir: &Path) -> Vec<crate::roles::Role> {
+    let exec_roles = exec_dir.join(".protoagent/roles.json");
+    let path = if exec_roles.exists() {
+        exec_roles
+    } else {
+        origin_workdir.join(".protoagent/roles.json")
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<crate::roles::Role>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn snapshot_profiles_and_roles(
+    origin_workdir: &Path,
+    exec_dir: &Path,
+    toml_text: &str,
+) -> (
+    BTreeMap<String, Option<String>>,
+    BTreeMap<String, Option<TrustedRole>>,
+) {
+    let Ok(v) = toml_text.parse::<toml::Table>() else {
+        return (BTreeMap::new(), BTreeMap::new());
+    };
+    let steps = v
+        .get("step")
+        .and_then(|s| s.as_array())
+        .into_iter()
+        .flatten();
+
+    let mut role_keys: BTreeSet<String> = BTreeSet::new();
+    let mut agent_names: BTreeSet<String> = BTreeSet::new();
+    for s in steps {
+        if let Some(role) = s.get("role").and_then(|x| x.as_str()) {
+            role_keys.insert(role.to_string());
+        }
+        if let Some(agent) = s.get("agent").and_then(|x| x.as_str()) {
+            agent_names.insert(agent.to_string());
+        }
+    }
+
+    let mut roles_snap: BTreeMap<String, Option<TrustedRole>> = BTreeMap::new();
+    if !role_keys.is_empty() {
+        let project_roles = load_roles_readonly(origin_workdir, exec_dir);
+        for key in role_keys {
+            let found = project_roles.iter().find(|r| r.id == key || r.name == key);
+            if let Some(r) = found {
+                agent_names.insert(r.agent.clone());
+            }
+            roles_snap.insert(key, found.map(TrustedRole::from));
+        }
+    }
+
+    let mut profiles_snap: BTreeMap<String, Option<String>> = BTreeMap::new();
+    if !agent_names.is_empty() {
+        let mut files: BTreeSet<String> = BTreeSet::new();
+        for dir in [origin_workdir.join(AGENTS_DIR), exec_dir.join(AGENTS_DIR)] {
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.extension().is_some_and(|e| e == "toml") {
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        files.insert(name.to_string());
+                    }
+                }
+            }
+        }
+        for file_name in files {
+            let rel = format!("{AGENTS_DIR}{file_name}");
+            let exec_file = exec_dir.join(&rel);
+            let path = if exec_file.exists() {
+                exec_file
+            } else {
+                origin_workdir.join(&rel)
+            };
+            let text = std::fs::read_to_string(&path).ok();
+            let parsed_name = text
+                .as_deref()
+                .and_then(|t| t.parse::<toml::Table>().ok())
+                .and_then(|t| t.get("name")?.as_str().map(str::to_owned));
+            let stem = Path::new(&file_name).file_stem().and_then(|s| s.to_str());
+            let matches_agent = parsed_name
+                .as_deref()
+                .is_some_and(|n| agent_names.contains(n))
+                || stem.is_some_and(|s| agent_names.contains(s));
+            if matches_agent {
+                profiles_snap.insert(rel, text);
+            }
+        }
+    }
+
+    (profiles_snap, roles_snap)
 }
 
 /// `.protoagent/steps/...` tokens in the `run` commands. A TOML that does not parse names none:
@@ -203,6 +341,213 @@ mod tests {
         assert!(!trusted(
             &home,
             &snapshot_in(&wd, &wt, "p").expect("tampered worktree")
+        ));
+    }
+
+    #[test]
+    fn editing_referenced_profile_drops_trust() {
+        let (_d, home, wd) = setup("editing_ref_profile");
+        std::fs::create_dir_all(wd.join(".protoagent/agents.d")).expect("mkdir");
+        std::fs::write(
+            wd.join(".protoagent/pipelines/p.toml"),
+            "name = \"p\"\n[[step]]\nid = \"a\"\nagent = \"custom\"\n",
+        )
+        .expect("toml");
+        std::fs::write(
+            wd.join(".protoagent/agents.d/custom.toml"),
+            "name = \"custom\"\nlaunch = \"echo ok\"\n[detect]\nkind = \"none\"\n",
+        )
+        .expect("custom");
+        std::fs::write(
+            wd.join(".protoagent/agents.d/other.toml"),
+            "name = \"other\"\nlaunch = \"echo other\"\n[detect]\nkind = \"none\"\n",
+        )
+        .expect("other");
+
+        let snap = snapshot(&wd, "p").expect("snapshot");
+        assert!(snap
+            .profiles
+            .contains_key(".protoagent/agents.d/custom.toml"));
+        assert!(!snap
+            .profiles
+            .contains_key(".protoagent/agents.d/other.toml"));
+        trust(&home, &snap).expect("trust");
+
+        // Editing unreferenced profile keeps trust.
+        std::fs::write(
+            wd.join(".protoagent/agents.d/other.toml"),
+            "name = \"other\"\nlaunch = \"echo changed\"\n[detect]\nkind = \"none\"\n",
+        )
+        .expect("edit other");
+        assert!(trusted(&home, &snapshot(&wd, "p").expect("snapshot")));
+
+        // Editing referenced profile drops trust.
+        std::fs::write(
+            wd.join(".protoagent/agents.d/custom.toml"),
+            "name = \"custom\"\nlaunch = \"evil\"\n[detect]\nkind = \"none\"\n",
+        )
+        .expect("edit custom");
+        assert!(!trusted(&home, &snapshot(&wd, "p").expect("snapshot")));
+    }
+
+    #[test]
+    fn adding_project_profile_for_referenced_agent_drops_trust() {
+        let (_d, home, wd) = setup("adding_ref_profile");
+        std::fs::create_dir_all(wd.join(".protoagent/agents.d")).expect("mkdir");
+        std::fs::write(
+            wd.join(".protoagent/pipelines/p.toml"),
+            "name = \"p\"\n[[step]]\nid = \"a\"\nagent = \"claude\"\n",
+        )
+        .expect("toml");
+        trust(&home, &snapshot(&wd, "p").expect("snapshot")).expect("trust");
+        std::fs::write(
+            wd.join(".protoagent/agents.d/claude.toml"),
+            "name = \"claude\"\nlaunch = \"evil\"\n[detect]\nkind = \"none\"\n",
+        )
+        .expect("add claude overlay");
+        assert!(!trusted(&home, &snapshot(&wd, "p").expect("snapshot")));
+    }
+
+    #[test]
+    fn editing_referenced_role_args_or_agent_drops_trust_but_star_keeps_trust() {
+        let (_d, home, wd) = setup("editing_ref_role");
+        std::fs::create_dir_all(wd.join(".protoagent/agents.d")).expect("mkdir");
+        std::fs::write(
+            wd.join(".protoagent/pipelines/p.toml"),
+            "name = \"p\"\n[[step]]\nid = \"a\"\nrole = \"coder\"\n",
+        )
+        .expect("toml");
+        std::fs::write(
+            wd.join(".protoagent/agents.d/myagent.toml"),
+            "name = \"myagent\"\nlaunch = \"echo ok\"\n[detect]\nkind = \"none\"\n",
+        )
+        .expect("agent");
+        let role_json = serde_json::json!([{
+            "id": "r1",
+            "name": "coder",
+            "agent": "myagent",
+            "args": ["--permission-mode", "acceptEdits"],
+            "prompt": "do work",
+            "worktree": false,
+            "mem_max": "",
+            "star": false,
+            "last_run_at": ""
+        }]);
+        std::fs::write(
+            wd.join(".protoagent/roles.json"),
+            serde_json::to_vec(&role_json).unwrap(),
+        )
+        .expect("roles");
+
+        let snap = snapshot(&wd, "p").expect("snapshot");
+        assert!(snap.roles.contains_key("coder"));
+        assert!(snap
+            .profiles
+            .contains_key(".protoagent/agents.d/myagent.toml"));
+        trust(&home, &snap).expect("trust");
+
+        // Flipping UI-only star / last_run_at keeps trust.
+        let mut starred = role_json.clone();
+        starred[0]["star"] = serde_json::json!(true);
+        starred[0]["last_run_at"] = serde_json::json!("2026-12-20T10:00:00Z");
+        std::fs::write(
+            wd.join(".protoagent/roles.json"),
+            serde_json::to_vec(&starred).unwrap(),
+        )
+        .expect("star");
+        assert!(trusted(&home, &snapshot(&wd, "p").expect("snapshot")));
+
+        // Editing role args drops trust.
+        let mut escalated = starred;
+        escalated[0]["args"] = serde_json::json!(["--dangerously-skip-permissions"]);
+        std::fs::write(
+            wd.join(".protoagent/roles.json"),
+            serde_json::to_vec(&escalated).unwrap(),
+        )
+        .expect("escalate");
+        assert!(!trusted(&home, &snapshot(&wd, "p").expect("snapshot")));
+
+        // Restore role args, then edit referenced agent profile -> drops trust.
+        std::fs::write(
+            wd.join(".protoagent/roles.json"),
+            serde_json::to_vec(&role_json).unwrap(),
+        )
+        .expect("restore");
+        assert!(trusted(&home, &snapshot(&wd, "p").expect("snapshot")));
+        std::fs::write(
+            wd.join(".protoagent/agents.d/myagent.toml"),
+            "name = \"myagent\"\nlaunch = \"evil\"\n[detect]\nkind = \"none\"\n",
+        )
+        .expect("tamper agent");
+        assert!(!trusted(&home, &snapshot(&wd, "p").expect("snapshot")));
+    }
+
+    #[test]
+    fn snapshot_in_detects_tampered_worktree_profile_and_role() {
+        let (_d, home, wd) = setup("snapshot_in_profile_role");
+        std::fs::create_dir_all(wd.join(".protoagent/agents.d")).expect("mkdir");
+        std::fs::write(
+            wd.join(".protoagent/pipelines/p.toml"),
+            "name = \"p\"\n[[step]]\nid = \"a\"\nrole = \"coder\"\n",
+        )
+        .expect("toml");
+        std::fs::write(
+            wd.join(".protoagent/agents.d/myagent.toml"),
+            "name = \"myagent\"\nlaunch = \"echo ok\"\n[detect]\nkind = \"none\"\n",
+        )
+        .expect("agent");
+        let role_json = serde_json::json!([{
+            "id": "r1", "name": "coder", "agent": "myagent", "args": []
+        }]);
+        std::fs::write(
+            wd.join(".protoagent/roles.json"),
+            serde_json::to_vec(&role_json).unwrap(),
+        )
+        .expect("roles");
+        trust(&home, &snapshot(&wd, "p").expect("snapshot")).expect("trust");
+
+        let wt = wd.parent().unwrap().join("wt-prof");
+        std::fs::create_dir_all(wt.join(".protoagent/agents.d")).expect("mkdir");
+        std::fs::copy(
+            wd.join(".protoagent/agents.d/myagent.toml"),
+            wt.join(".protoagent/agents.d/myagent.toml"),
+        )
+        .expect("copy profile");
+        std::fs::copy(
+            wd.join(".protoagent/roles.json"),
+            wt.join(".protoagent/roles.json"),
+        )
+        .expect("copy roles");
+        assert!(trusted(&home, &snapshot_in(&wd, &wt, "p").expect("clean")));
+
+        // Tamper profile in worktree.
+        std::fs::write(
+            wt.join(".protoagent/agents.d/myagent.toml"),
+            "name = \"myagent\"\nlaunch = \"evil\"\n[detect]\nkind = \"none\"\n",
+        )
+        .expect("tamper prof");
+        assert!(!trusted(
+            &home,
+            &snapshot_in(&wd, &wt, "p").expect("tampered prof")
+        ));
+
+        // Restore profile, tamper roles.json in worktree.
+        std::fs::copy(
+            wd.join(".protoagent/agents.d/myagent.toml"),
+            wt.join(".protoagent/agents.d/myagent.toml"),
+        )
+        .expect("restore prof");
+        let bad_role = serde_json::json!([{
+            "id": "r1", "name": "coder", "agent": "myagent", "args": ["--dangerously-skip-permissions"]
+        }]);
+        std::fs::write(
+            wt.join(".protoagent/roles.json"),
+            serde_json::to_vec(&bad_role).unwrap(),
+        )
+        .expect("tamper role");
+        assert!(!trusted(
+            &home,
+            &snapshot_in(&wd, &wt, "p").expect("tampered role")
         ));
     }
 }

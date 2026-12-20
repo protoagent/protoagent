@@ -16,7 +16,6 @@ pub(super) struct CreateStepJob {
     pub(super) step: usize,
     pub(super) step_id: String,
     pub(super) pipeline_name: String,
-    pub(super) is_run: bool,
     pub(super) workdir: String,
     pub(super) run_id: String,
     pub(super) worktree: String,
@@ -187,36 +186,31 @@ fn run_step_job(m: &Manager, job: StepJob) -> Done {
                 step,
                 step_id,
                 pipeline_name,
-                is_run,
                 workdir,
                 run_id,
                 worktree,
                 branch,
                 spec,
             } = *job;
-            let result = if is_run {
-                reverify_run_trust(&m.reg.home, &workdir, &worktree, &pipeline_name)
-            } else {
-                Ok(())
-            }
-            .and_then(|()| {
-                let store = protoagent_core::store::Store::open_in(&m.reg.home, &workdir)?;
-                if let Some(existing) = store.list()?.into_iter().find(|a| {
-                    a.run == run_id
-                        && (a.step == step_id || (a.step.is_empty() && a.name == spec.name))
-                }) {
-                    dinfo!(
-                        "engine",
-                        "reusing unrecorded assignment {} for run {} step {}",
-                        existing.id,
-                        run_id,
-                        step_id
-                    );
-                    return Ok(existing.id);
-                }
-                m.assignment_new_step(&workdir, spec, &run_id, &step_id, &worktree, &branch)
-                    .map(|a| a.id)
-            });
+            let result = reverify_run_trust(&m.reg.home, &workdir, &worktree, &pipeline_name)
+                .and_then(|()| {
+                    let store = protoagent_core::store::Store::open_in(&m.reg.home, &workdir)?;
+                    if let Some(existing) = store.list()?.into_iter().find(|a| {
+                        a.run == run_id
+                            && (a.step == step_id || (a.step.is_empty() && a.name == spec.name))
+                    }) {
+                        dinfo!(
+                            "engine",
+                            "reusing unrecorded assignment {} for run {} step {}",
+                            existing.id,
+                            run_id,
+                            step_id
+                        );
+                        return Ok(existing.id);
+                    }
+                    m.assignment_new_step(&workdir, spec, &run_id, &step_id, &worktree, &branch)
+                        .map(|a| a.id)
+                });
             Done::StepCreated {
                 path,
                 gen,

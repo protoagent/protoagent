@@ -310,5 +310,22 @@ fn untrusted_text(name: &str, p: &pipeline::Pipeline, t: &trust::Trusted) -> Str
         let state = if text.is_some() { "" } else { " (missing)" };
         s += &format!("\n  script {path}{state}");
     }
+    for (path, text) in &t.profiles {
+        let state = if text.is_some() { "" } else { " (missing)" };
+        s += &format!("\n  profile {path}{state}");
+    }
+    for (key, role) in &t.roles {
+        match role {
+            Some(r) => {
+                let args = if r.args.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", r.args.join(" "))
+                };
+                s += &format!("\n  role {key}: {}{args}", r.agent);
+            }
+            None => s += &format!("\n  role {key} (missing)"),
+        }
+    }
     s
 }

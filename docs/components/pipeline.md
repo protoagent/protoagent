@@ -486,6 +486,20 @@ in `Action::Input` (text, then separate `\r`), events captured via `Stop` / `Not
 | 5 | `Stop` after interrupting with Esc | **Does not fire** (for 12 s after Esc only `UserPromptSubmit`). Session stays non-`idle` until the next turn, and `pending_input` waits. That fails safe: a human at the terminal presses Esc, and their next turn ends with `Stop`. |
 | 6 | `--add-dir` before positional prompt | **Bug confirmed**: `claude -p --add-dir /r 'prompt'` → "Input must be provided…", prompt was parsed as directories. Putting the prompt before args fixes it. Fixed in `Assignment::cmd_suffix`: prompt goes before args in all sessions. |
 
-Not tested: the trust dialog for a new directory defaults to "No, exit", and `\r` closes
-Claude. Whether a run's worktree inherits repository trust is unknown; if not, an agent step will stall
-on that dialog (G13 → A8).
+### A8 Worktree Folder Trust (2026-12-20, Claude Code 2.1.353, Linux)
+
+Tested with an isolated `CLAUDE_CONFIG_DIR` (`hasCompletedOnboarding: true`, `theme: "dark"`) against a
+temporary git repo `<base>/repo` and sibling worktree `<base>/repo-wt/step1` (matching
+`assignments::add_worktree`'s `<repo>/../<repo>-wt/<slug>` layout), without modifying `~/.claude.json`.
+
+| # | Check | Result |
+|---|---|---|
+| 1 | Interactive PTY, **neither** `<repo>` nor `<wt>` trusted (control) | **Prompts:** `Trust this repository? <repo> Opened from <wt>` with default selection `No, exit` (plain non-worktree folder asks `Trust this folder? <plain>`). |
+| 2 | Interactive PTY, `<repo>` has `hasTrustDialogAccepted: true`, `<wt>` absent | **No prompt** — worktree inherits trust from the main repository root (same for default mode, `--permission-mode acceptEdits`, and `--dangerously-skip-permissions`, which shows its own bypass warning instead). |
+| 3 | Interactive PTY, both `<repo>` and `<wt>` have `hasTrustDialogAccepted: true` | **No prompt.** |
+| 4 | Headless `claude -p --output-format stream-json --verbose`, untrusted `<wt>` | **No trust prompt** — immediately emits `{"type":"system","subtype":"init",...}` (isolated config exited `rc=1` only for missing login). |
+
+**Takeaway for unattended runs:** no per-worktree pre-trust entry is needed. Trusting the main
+repository path once in `~/.claude.json` (`projects[<repo>].hasTrustDialogAccepted = true`) covers
+every fresh sibling worktree created by `add_worktree`; an untrusted repository will stall interactive
+agent steps on the `No, exit` dialog.

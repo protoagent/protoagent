@@ -1177,3 +1177,90 @@ requires = ["gate"]
         "merge step must not run when gate is stale"
     );
 }
+
+/// A4: editing a referenced project `agents.d` profile or `roles.json` entry invalidates trust.
+#[test]
+fn editing_agent_profile_or_role_invalidates_trust() {
+    let toml = r#"
+name = "trustroles"
+
+[[step]]
+id = "rstep"
+role = "worker"
+
+[[step]]
+id = "astep"
+agent = "custom"
+"#;
+    let s = setup("pa-pipe-tr", "trustroles", toml);
+    std::fs::write(
+        s.proj.join(".protoagent/agents.d/custom.toml"),
+        "name = \"custom\"\nlaunch = \"sleep 100\"\n\n[detect]\nkind = \"none\"\n",
+    )
+    .unwrap();
+    let roles = serde_json::json!([{
+        "id": "w1",
+        "name": "worker",
+        "agent": "custom",
+        "args": ["--safe"],
+    }]);
+    std::fs::write(
+        s.proj.join(".protoagent/roles.json"),
+        serde_json::to_vec(&roles).unwrap(),
+    )
+    .unwrap();
+    let _d = start(&s);
+
+    // Trust once: succeeds.
+    let r = conn(&s)
+        .run_start(&s.wd, "trustroles", "t1", true, false)
+        .unwrap();
+    let id1 = r["id"].as_str().unwrap().to_string();
+    conn(&s)
+        .run_action(&s.wd, &id1, RunVerb::Abort, "")
+        .unwrap();
+
+    // Edit referenced agents.d profile -> ERR_UNTRUSTED.
+    std::fs::write(
+        s.proj.join(".protoagent/agents.d/custom.toml"),
+        "name = \"custom\"\nlaunch = \"sleep 200\"\n\n[detect]\nkind = \"none\"\n",
+    )
+    .unwrap();
+    let err = conn(&s)
+        .run_start(&s.wd, "trustroles", "t2", false, false)
+        .unwrap_err();
+    let de = err.downcast_ref::<DaemonError>().expect("DaemonError");
+    assert_eq!(de.code.as_deref(), Some(ERR_UNTRUSTED));
+    assert!(
+        de.message.contains("agents.d/custom.toml"),
+        "{}",
+        de.message
+    );
+
+    // Re-trust -> succeeds; then edit role args -> ERR_UNTRUSTED.
+    let r2 = conn(&s)
+        .run_start(&s.wd, "trustroles", "t3", true, false)
+        .unwrap();
+    let id2 = r2["id"].as_str().unwrap().to_string();
+    conn(&s)
+        .run_action(&s.wd, &id2, RunVerb::Abort, "")
+        .unwrap();
+
+    let escalated = serde_json::json!([{
+        "id": "w1",
+        "name": "worker",
+        "agent": "custom",
+        "args": ["--dangerously-skip-permissions"],
+    }]);
+    std::fs::write(
+        s.proj.join(".protoagent/roles.json"),
+        serde_json::to_vec(&escalated).unwrap(),
+    )
+    .unwrap();
+    let err = conn(&s)
+        .run_start(&s.wd, "trustroles", "t4", false, false)
+        .unwrap_err();
+    let de = err.downcast_ref::<DaemonError>().expect("DaemonError");
+    assert_eq!(de.code.as_deref(), Some(ERR_UNTRUSTED));
+    assert!(de.message.contains("role worker"), "{}", de.message);
+}

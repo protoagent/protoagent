@@ -686,7 +686,6 @@ impl Engine {
                         step,
                         step_id: run.pipeline.steps[step].id.clone(),
                         pipeline_name: run.pipeline.name.clone(),
-                        is_run: matches!(run.pipeline.steps[step].kind, StepKind::Run { .. }),
                         workdir: run.workdir.clone(),
                         run_id: run.id.clone(),
                         worktree: run.worktree.clone(),
