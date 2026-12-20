@@ -1,5 +1,6 @@
 //! `App::handle` split by domain: each module handles its group of `Msg` variants.
 
+mod config;
 mod daemon;
 #[cfg(test)]
 pub(crate) use daemon::SAFETY_TICKS;
@@ -32,6 +33,7 @@ mod window;
 pub(crate) mod windows;
 pub(crate) use windows::OsWindows;
 
+pub(crate) use config::{ConfigMsg, ConfigSection, ConfigUi, NewTemplateKind};
 pub(crate) use daemon::{DaemonMsg, NodeView, BG_TICKS};
 pub(crate) use drag::{DragMsg, RailUi};
 #[cfg(test)]

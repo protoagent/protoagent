@@ -631,3 +631,152 @@ fn palette_overlay() {
     app.palette.open(&items);
     check("palette", &app);
 }
+
+/// Project Config tab (Variant B): expanded multi-file skill bundle, collapsed script skill,
+/// hooks, and write-only Linear / Jira integrations.
+#[test]
+fn project_config() {
+    use protoagent_core::project_config::*;
+    let mut app = live(Screen::Home);
+    let (p, _) = busiest(&app);
+    let skill_entry = format!("{}/.claude/skills/rust-engineer/SKILL.md", p.path);
+    let cfg = ProjectConfig {
+        instructions: vec![InstructionEntry {
+            name: "CLAUDE.md".into(),
+            path: format!("{}/CLAUDE.md", p.path),
+            rel_path: "CLAUDE.md".into(),
+            scope: ConfigScope::Project,
+            client: "claude".into(),
+            lines: 72,
+            size: 5212,
+            summary: "Project rules and engineering lessons".into(),
+        }],
+        skills: vec![
+            SkillEntry {
+                name: "rust-engineer".into(),
+                kind: SkillKind::Skill,
+                scope: ConfigScope::Project,
+                client: "claude".into(),
+                dir_path: format!("{}/.claude/skills/rust-engineer", p.path),
+                entry_path: skill_entry.clone(),
+                rel_path: ".claude/skills/rust-engineer/SKILL.md".into(),
+                description: "Idiomatic Rust, ownership, error handling, clippy discipline".into(),
+                allowed_tools: vec![],
+                files: vec![
+                    SkillFile {
+                        rel_path: "SKILL.md".into(),
+                        abs_path: skill_entry.clone(),
+                        size: 6187,
+                        kind: SkillFileKind::Entry,
+                    },
+                    SkillFile {
+                        rel_path: "references/async.md".into(),
+                        abs_path: format!(
+                            "{}/.claude/skills/rust-engineer/references/async.md",
+                            p.path
+                        ),
+                        size: 3120,
+                        kind: SkillFileKind::Reference,
+                    },
+                    SkillFile {
+                        rel_path: "references/ownership.md".into(),
+                        abs_path: format!(
+                            "{}/.claude/skills/rust-engineer/references/ownership.md",
+                            p.path
+                        ),
+                        size: 3480,
+                        kind: SkillFileKind::Reference,
+                    },
+                ],
+                used_by: vec![],
+            },
+            SkillEntry {
+                name: "ui-design".into(),
+                kind: SkillKind::Skill,
+                scope: ConfigScope::Project,
+                client: "claude".into(),
+                dir_path: format!("{}/.claude/skills/ui-design", p.path),
+                entry_path: format!("{}/.claude/skills/ui-design/SKILL.md", p.path),
+                rel_path: ".claude/skills/ui-design/SKILL.md".into(),
+                description: "Snapshot fixture, variants side by side, owner pick, baselines"
+                    .into(),
+                allowed_tools: vec![],
+                files: vec![
+                    SkillFile {
+                        rel_path: "SKILL.md".into(),
+                        abs_path: format!("{}/.claude/skills/ui-design/SKILL.md", p.path),
+                        size: 5309,
+                        kind: SkillFileKind::Entry,
+                    },
+                    SkillFile {
+                        rel_path: "scripts/sheet.py".into(),
+                        abs_path: format!("{}/.claude/skills/ui-design/scripts/sheet.py", p.path),
+                        size: 2450,
+                        kind: SkillFileKind::Script,
+                    },
+                ],
+                used_by: vec!["Designer".into()],
+            },
+        ],
+        hooks: vec![HookEntry {
+            id: ".protoagent/hooks/reflect.json#Stop:1".into(),
+            event: "Stop".into(),
+            matcher: String::new(),
+            command: "python3 \"$CLAUDE_PROJECT_DIR/.protoagent/hooks/reflect.py\"".into(),
+            source_path: format!("{}/.protoagent/hooks/reflect.json", p.path),
+            rel_path: ".protoagent/hooks/reflect.json".into(),
+            script_path: Some(format!("{}/.protoagent/hooks/reflect.py", p.path)),
+            scope: ConfigScope::Project,
+            client: "protoagent".into(),
+            used_by: vec!["Issue Loop".into()],
+        }],
+        client_configs: vec![ClientConfigEntry {
+            name: ".mcp.json".into(),
+            kind: ClientConfigKind::Mcp,
+            path: format!("{}/.mcp.json", p.path),
+            rel_path: ".mcp.json".into(),
+            scope: ConfigScope::Project,
+            client: "claude".into(),
+            summary: "2 MCP: github, linear".into(),
+            servers: vec!["github".into(), "linear".into()],
+        }],
+        integrations: vec![
+            IntegrationStatus {
+                id: "linear".into(),
+                name: "Linear".into(),
+                description: "Issue status cards and links in the session inspector".into(),
+                configured: true,
+                keys: vec![SecretKeyStatus {
+                    key: "LINEAR_API_KEY".into(),
+                    label: "API key".into(),
+                    configured: true,
+                    required: true,
+                }],
+                builtin: true,
+            },
+            IntegrationStatus {
+                id: "jira".into(),
+                name: "Jira".into(),
+                description: "Issue tracking plugin slot".into(),
+                configured: false,
+                keys: vec![SecretKeyStatus {
+                    key: "JIRA_API_TOKEN".into(),
+                    label: "API token".into(),
+                    configured: false,
+                    required: true,
+                }],
+                builtin: true,
+            },
+        ],
+        ..Default::default()
+    };
+    if let Some(st) = app.states.get_mut(&p) {
+        st.config = cfg;
+    }
+    app.launch.agent = "claude".into();
+    app.config.show_user = true;
+    app.config.expanded_skills.insert(skill_entry);
+    app.project_tab = ProjectTab::Config;
+    app.screen = Screen::Project(p);
+    check("project-config", &app);
+}

@@ -17,6 +17,7 @@ use theme::{
     SP4, SP5, T_BODY, T_META, T_PAGE,
 };
 
+mod config;
 mod runs;
 use runs::*;
 pub(super) use runs::{run_line, run_row, run_state, run_title};
@@ -81,6 +82,12 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
                 Msg::View(ViewMsg::ProjectTab(ProjectTab::Pipelines))
             ),
             tab(
+                "Config",
+                Some(config::tab_count(p, app.config.show_user)),
+                cur == ProjectTab::Config,
+                Msg::View(ViewMsg::ProjectTab(ProjectTab::Config))
+            ),
+            tab(
                 "History",
                 Some(p.history.len() + p.closed.len()),
                 cur == ProjectTab::History,
@@ -95,6 +102,7 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         ProjectTab::Sessions => sessions(app, p),
         ProjectTab::Roles => roles(app, p),
         ProjectTab::Pipelines => super::run::pipelines(app, p),
+        ProjectTab::Config => config::view(app, p),
         ProjectTab::History if p.history.is_empty() && p.closed.is_empty() => {
             state_block(Block::Empty {
                 title: "No agent sessions here".into(),
