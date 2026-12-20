@@ -6,8 +6,9 @@ use super::{
 };
 use crate::activity::{self, Activity, Subagent};
 use crate::agent::{AgentCaps, AgentKind};
+use crate::command_tracker::CommandTracker;
 use crate::detect::{self, AgentSession, Marker};
-use crate::extract::{transcript_files, TranscriptFormat};
+use crate::extract::{is_image_path, transcript_files, ArtifactSink, TranscriptParser};
 use crate::feed::{self, Feed};
 use crate::pipeline::StepResult;
 use crate::profiles::{DetectKind, Profile};
@@ -171,19 +172,288 @@ impl MoveBundle for ClaudeMoveBundle {
     }
 }
 
+/// Tools whose input names files the agent made or handed to the user, and the keys that
+/// hold them: a string path or an array of them. A new tool is one row.
+const FILE_ARGS: &[(&str, &str)] = &[
+    ("Write", "file_path"),
+    ("Edit", "file_path"),
+    ("MultiEdit", "file_path"),
+    ("NotebookEdit", "notebook_path"),
+    ("SendUserFile", "files"),
+];
+
+/// The file paths `input` of a call to `tool` names, per [`FILE_ARGS`].
+fn file_args<'a>(tool: &'a str, input: &'a serde_json::Value) -> impl Iterator<Item = &'a str> {
+    FILE_ARGS
+        .iter()
+        .filter(move |(t, _)| *t == tool)
+        .flat_map(move |(_, k)| match &input[*k] {
+            serde_json::Value::Array(a) => a.iter().filter_map(|f| f.as_str()).collect(),
+            f => f.as_str().into_iter().collect::<Vec<_>>(),
+        })
+}
+
+/// The tool result as plain text.
+fn result_text(b: &serde_json::Value) -> String {
+    match &b["content"] {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(a) => a
+            .iter()
+            .filter_map(|x| x["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn claude_bg_task_id(res: &str) -> Option<&str> {
+    for marker in [
+        "Command was moved to the background (ID: ",
+        "Command running in background with ID: ",
+    ] {
+        if let Some((_, rest)) = res.split_once(marker) {
+            if let Some(id) = rest
+                .split([' ', ')', '\n', '\r', '.', ','])
+                .next()
+                .filter(|s| !s.is_empty())
+            {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn xml_tag<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let (_, after) = s.split_once(&open)?;
+    let (inner, _) = after.split_once(&close)?;
+    Some(inner.trim())
+}
+
+fn read_tail_256k(path: &str) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_READ: u64 = 256 * 1024;
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len > MAX_READ {
+        file.seek(SeekFrom::Start(len - MAX_READ)).ok()?;
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[derive(Clone)]
+enum ClaudeCallKind {
+    Shell {
+        command: String,
+    },
+    McpPr {
+        name: String,
+        owner: Option<String>,
+        repo: Option<String>,
+        number: Option<u64>,
+    },
+    TaskRead {
+        task_id: String,
+    },
+}
+
+#[derive(Clone)]
+struct ClaudeCall {
+    cwd: String,
+    kind: ClaudeCallKind,
+}
+
+#[derive(Clone, Default)]
+struct ClaudeArtifactParser {
+    cmds: CommandTracker<ClaudeCall>,
+}
+
+impl TranscriptParser for ClaudeArtifactParser {
+    fn feed(&mut self, data: &str, sink: &mut ArtifactSink) {
+        for line in data.lines() {
+            if !line.contains("\"user\"") && !line.contains("\"assistant\"") {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let role = v["type"].as_str().unwrap_or_default();
+            if !matches!(role, "user" | "assistant") {
+                continue;
+            }
+            let ts = v["timestamp"].as_str().unwrap_or_default();
+            let single;
+            let blocks = match &v["message"]["content"] {
+                serde_json::Value::String(s) => {
+                    single = [serde_json::json!({"type": "text", "text": s})];
+                    &single[..]
+                }
+                serde_json::Value::Array(a) => &a[..],
+                _ => continue,
+            };
+            for b in blocks {
+                match b["type"].as_str() {
+                    Some("text") if role == "assistant" => {
+                        let text = b["text"].as_str().unwrap_or_default();
+                        sink.record_assistant_text(text, ts);
+                    }
+                    // a person spoke (or a background task-notification arrived)
+                    Some("text") => {
+                        let text = b["text"].as_str().unwrap_or_default();
+                        if text.trim_start().starts_with("<task-notification>") {
+                            let task_id = xml_tag(text, "task-id");
+                            let tool_use_id = xml_tag(text, "tool-use-id");
+                            let call = task_id
+                                .and_then(|id| self.cmds.complete_deferred(id))
+                                .or_else(|| {
+                                    tool_use_id.and_then(|id| self.cmds.complete_deferred(id))
+                                });
+                            if let Some(call) = call {
+                                if let ClaudeCallKind::Shell { command } = call.kind {
+                                    let output = xml_tag(text, "result")
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                        .or_else(|| {
+                                            xml_tag(text, "output-file").and_then(read_tail_256k)
+                                        })
+                                        .unwrap_or_default();
+                                    let failed =
+                                        xml_tag(text, "status").is_some_and(|s| s != "completed");
+                                    sink.record_shell_result(
+                                        &command, &call.cwd, &output, failed, ts,
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        sink.end_turn();
+                    }
+                    Some("tool_use") => {
+                        let name = b["name"].as_str().unwrap_or_default();
+                        let input = &b["input"];
+                        let image = input["file_path"]
+                            .as_str()
+                            .filter(|f| name == "Read" && is_image_path(f));
+                        sink.record_tool_use(image);
+                        // a relative path is the session's cwd (`Path::join` keeps an absolute one)
+                        let cwd = Path::new(v["cwd"].as_str().unwrap_or_default());
+                        for f in file_args(name, input) {
+                            let p = cwd.join(f);
+                            let p = p.to_string_lossy();
+                            sink.record_file(&p, ts, false);
+                        }
+                        if let Some(id) = b["id"].as_str() {
+                            let cwd = v["cwd"].as_str().unwrap_or_default().to_string();
+                            let kind = if let Some(command) = input["command"].as_str() {
+                                Some(ClaudeCallKind::Shell {
+                                    command: command.to_string(),
+                                })
+                            } else if name.contains("pull_request") {
+                                Some(ClaudeCallKind::McpPr {
+                                    name: name.to_string(),
+                                    owner: input["owner"].as_str().map(str::to_string),
+                                    repo: input["repo"].as_str().map(str::to_string),
+                                    number: ["pull_number", "pullNumber", "number"]
+                                        .iter()
+                                        .find_map(|k| input[*k].as_u64()),
+                                })
+                            } else if matches!(name, "TaskOutput" | "BashOutput") {
+                                input["task_id"]
+                                    .as_str()
+                                    .or_else(|| input["bash_id"].as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(|tid| ClaudeCallKind::TaskRead {
+                                        task_id: tid.to_string(),
+                                    })
+                            } else {
+                                None
+                            };
+                            if let Some(kind) = kind {
+                                self.cmds.insert(id, ClaudeCall { cwd, kind });
+                            }
+                        }
+                    }
+                    Some("tool_result") => {
+                        let id = b["tool_use_id"].as_str().unwrap_or_default();
+                        let res = result_text(b);
+                        let failed = b["is_error"].as_bool().unwrap_or(false);
+                        if !failed {
+                            if let Some(task_id) = claude_bg_task_id(&res) {
+                                if self.cmds.defer(id, task_id) {
+                                    continue;
+                                }
+                            }
+                        }
+                        let Some(call) = self.cmds.complete(id) else {
+                            continue;
+                        };
+                        match call.kind {
+                            ClaudeCallKind::Shell { command } => {
+                                sink.record_shell_result(&command, &call.cwd, &res, failed, ts);
+                            }
+                            ClaudeCallKind::McpPr {
+                                name,
+                                owner,
+                                repo,
+                                number,
+                            } => {
+                                sink.record_mcp_pr(
+                                    &name,
+                                    owner.as_deref(),
+                                    repo.as_deref(),
+                                    number,
+                                    &res,
+                                    failed,
+                                    ts,
+                                );
+                            }
+                            ClaudeCallKind::TaskRead { task_id } => {
+                                if let Some(bg) = self.cmds.peek_deferred(&task_id) {
+                                    if let ClaudeCallKind::Shell { command } = &bg.kind {
+                                        sink.record_shell_result(
+                                            command, &bg.cwd, &res, failed, ts,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn box_clone(&self) -> Box<dyn TranscriptParser> {
+        Box::new(self.clone())
+    }
+}
+
 struct ClaudeTranscript;
 
 impl TranscriptAdapter for ClaudeTranscript {
-    fn format(&self) -> TranscriptFormat {
-        TranscriptFormat::Claude
-    }
-
     fn read_activity(&self, data: &str) -> Activity {
         activity::read(data)
     }
 
     fn subagents(&self, path: &Path) -> Vec<Subagent> {
         activity::subagents(path)
+    }
+
+    fn new_artifact_parser(&self) -> Box<dyn TranscriptParser> {
+        Box::new(ClaudeArtifactParser::default())
+    }
+
+    fn artifact_watch_files(&self, path: &Path) -> Vec<PathBuf> {
+        transcript_files(path)
+    }
+
+    fn subagent_artifact_files(&self, path: &Path) -> Vec<PathBuf> {
+        transcript_files(path).into_iter().skip(1).collect()
     }
 
     fn activity_files(&self, path: &Path) -> Vec<PathBuf> {

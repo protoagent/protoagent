@@ -6,8 +6,9 @@ use super::{
 };
 use crate::activity::{self, Activity, Subagent};
 use crate::agent::{AgentCaps, AgentKind};
+use crate::command_tracker::CommandTracker;
 use crate::detect::{self, AgentSession, Marker};
-use crate::extract::TranscriptFormat;
+use crate::extract::{agy_artifact_files, is_image_path, ArtifactSink, TranscriptParser};
 use crate::feed::{self, Feed};
 use crate::pipeline::StepResult;
 use crate::profiles::{DetectKind, Profile};
@@ -284,19 +285,127 @@ impl MoveBundle for AgyMoveBundle {
     }
 }
 
+#[derive(Clone, Default)]
+struct AgyArtifactParser {
+    cmds: CommandTracker<String>,
+}
+
+impl TranscriptParser for AgyArtifactParser {
+    fn feed(&mut self, data: &str, sink: &mut ArtifactSink) {
+        use crate::activity::agy::{
+            parse_bg_task_id, parse_bg_task_results, parse_exit_code, unquote_arg,
+        };
+        for line in data.lines() {
+            if !line.contains("PLANNER_RESPONSE")
+                && !line.contains("GENERIC")
+                && !line.contains("SYSTEM_MESSAGE")
+                && !line.contains("USER_INPUT")
+            {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let ts = v["created_at"].as_str().unwrap_or_default();
+            match v["type"].as_str() {
+                Some("PLANNER_RESPONSE") => {
+                    let calls = v["tool_calls"].as_array();
+                    if let Some(calls) = calls.filter(|c| !c.is_empty()) {
+                        for tc in calls {
+                            let name = tc["name"].as_str().unwrap_or_default();
+                            let args = &tc["args"];
+                            let image = if matches!(name, "read_file" | "view_file") {
+                                let p = unquote_arg(&args["Path"]);
+                                (!p.is_empty() && is_image_path(&p)).then_some(p)
+                            } else {
+                                None
+                            };
+                            sink.record_tool_use(image.as_deref());
+                            if matches!(name, "edit_file" | "write_file") {
+                                let p = unquote_arg(&args["Path"]);
+                                sink.record_file(&p, ts, name == "write_file");
+                            } else if name == "run_command" {
+                                let cmd = unquote_arg(&args["CommandLine"]);
+                                if !cmd.is_empty() {
+                                    self.cmds.push_fifo(cmd);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(content) = v["content"].as_str() {
+                        if !content.trim().is_empty() && calls.is_none_or(Vec::is_empty) {
+                            sink.record_assistant_text(content, ts);
+                        }
+                    }
+                }
+                Some("GENERIC") => {
+                    if let Some(content) = v["content"].as_str() {
+                        if let Some(code) = parse_exit_code(content) {
+                            if let Some(cmd) = self.cmds.complete_fifo() {
+                                sink.record_shell_result(&cmd, "", content, code != 0, ts);
+                                continue;
+                            }
+                        } else if content.contains("Tool is running as a background task") {
+                            if let Some(id) = parse_bg_task_id(content) {
+                                self.cmds.defer_fifo(id);
+                            } else {
+                                self.cmds.drop_fifo();
+                            }
+                        } else if content.contains("Encountered error in tool execution") {
+                            self.cmds.drop_fifo();
+                        }
+                        sink.record_command_output(content, ts);
+                    }
+                }
+                Some("SYSTEM_MESSAGE") => {
+                    if let Some(content) = v["content"].as_str() {
+                        for (task_id, body) in parse_bg_task_results(content) {
+                            if let (Some(cmd), Some(code)) =
+                                (self.cmds.complete_deferred(task_id), parse_exit_code(body))
+                            {
+                                sink.record_shell_result(&cmd, "", body, code != 0, ts);
+                                continue;
+                            }
+                            sink.record_command_output(body, ts);
+                        }
+                    }
+                }
+                Some("USER_INPUT") => {
+                    sink.end_turn();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn box_clone(&self) -> Box<dyn TranscriptParser> {
+        Box::new(self.clone())
+    }
+}
+
 struct AgyTranscript;
 
 impl TranscriptAdapter for AgyTranscript {
-    fn format(&self) -> TranscriptFormat {
-        TranscriptFormat::Agy
-    }
-
     fn read_activity(&self, data: &str) -> Activity {
         activity::agy::read(data)
     }
 
     fn subagents(&self, path: &Path) -> Vec<Subagent> {
         activity::agy::subagents(path)
+    }
+
+    fn new_artifact_parser(&self) -> Box<dyn TranscriptParser> {
+        Box::new(AgyArtifactParser::default())
+    }
+
+    fn artifact_watch_files(&self, path: &Path) -> Vec<PathBuf> {
+        let mut v = vec![path.to_path_buf()];
+        v.extend(agy_artifact_files(path));
+        v
+    }
+
+    fn extra_artifact_files(&self, path: &Path) -> Vec<PathBuf> {
+        agy_artifact_files(path)
     }
 
     fn activity_files(&self, path: &Path) -> Vec<PathBuf> {

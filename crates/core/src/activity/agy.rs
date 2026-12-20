@@ -24,11 +24,66 @@ fn clip(s: &str) -> String {
     }
 }
 
+/// Counts trailing ASCII backslash bytes in `s`.
+fn trailing_backslashes(s: &str) -> usize {
+    s.bytes().rev().take_while(|&b| b == b'\\').count()
+}
+
+/// Decodes a JSON string argument that `agy` truncated in compact `transcript.jsonl`
+/// by cutting the encoded string and appending `\n<truncated N bytes>` without a closing `"`.
+fn decode_truncated_json_string(s: &str) -> Option<String> {
+    let without_tail = s.strip_suffix(" bytes>")?;
+    let (prefix, count) = without_tail.rsplit_once("\n<truncated ")?;
+    if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut body = prefix.strip_prefix('"')?;
+    // Drop a lone trailing backslash so it cannot escape the closing quote we add.
+    if trailing_backslashes(body) % 2 == 1 {
+        body = &body[..body.len() - 1];
+    }
+    // Drop an incomplete `\u` escape (`\u`, `\uH`, `\uHH`, `\uHHH`) at the cut boundary.
+    let mut search_start = body.len().saturating_sub(5);
+    while !body.is_char_boundary(search_start) {
+        search_start += 1;
+    }
+    if let Some(rel) = body[search_start..].rfind("\\u") {
+        let idx = search_start + rel;
+        let hex = &body[idx + 2..];
+        if hex.len() < 4
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            && trailing_backslashes(&body[..idx]).is_multiple_of(2)
+        {
+            body = &body[..idx];
+        }
+    }
+    // Drop a lone UTF-16 high surrogate `\uXXXX` whose matching low surrogate was cut off.
+    if body.len() >= 6 {
+        let idx = body.len() - 6;
+        if body.is_char_boundary(idx)
+            && body[idx..].starts_with("\\u")
+            && trailing_backslashes(&body[..idx]).is_multiple_of(2)
+        {
+            if let Ok(code) = u16::from_str_radix(&body[idx + 2..], 16) {
+                if (0xD800..=0xDBFF).contains(&code) {
+                    body = &body[..idx];
+                }
+            }
+        }
+    }
+    let closed = format!("\"{body}\"");
+    serde_json::from_str::<String>(&closed).ok()
+}
+
 /// Agy serializes tool call argument values as JSON strings inside the `args` object
-/// (e.g. `"Path": "\"/Users/mike/foo.rs\""`). Strip that inner JSON string layer.
+/// (e.g. `"Path": "\"/Users/mike/foo.rs\""`). Strip that inner JSON string layer,
+/// recovering values truncated in compact transcripts.
 pub(crate) fn unquote_arg(v: &Value) -> String {
     match v.as_str() {
-        Some(s) => serde_json::from_str::<String>(s).unwrap_or_else(|_| s.to_string()),
+        Some(s) => serde_json::from_str::<String>(s)
+            .ok()
+            .or_else(|| decode_truncated_json_string(s))
+            .unwrap_or_else(|| s.to_string()),
         None => String::new(),
     }
 }
@@ -42,26 +97,6 @@ pub(crate) fn extract_user_request(content: &str) -> &str {
         return after.trim();
     }
     content.trim()
-}
-
-fn pr_from_cmd(cmd: &str, content: &str) -> Option<(u64, String, String)> {
-    let action = if cmd.contains("gh pr create") {
-        "created"
-    } else if cmd.contains("gh pr merge") {
-        "merged"
-    } else {
-        return None;
-    };
-    let (number, url) = content.split_whitespace().find_map(|w| {
-        let w = w.trim_end_matches(['.', ',', ';', ')', '"', '\'']);
-        let (kind, base) = crate::extract::gh_target(w)?;
-        if kind != "pr" {
-            return None;
-        }
-        let number: u64 = base.rsplit('/').next()?.parse().ok()?;
-        Some((number, base))
-    })?;
-    Some((number, url, action.to_string()))
 }
 
 pub(crate) fn parse_bg_task_id(content: &str) -> Option<&str> {
@@ -391,7 +426,9 @@ impl AgyActivityScanner {
                                     };
                             }
                             if code == 0 {
-                                if let Some((number, url, action)) = pr_from_cmd(&p.cmd, content) {
+                                if let Some((number, url, action)) =
+                                    crate::extract::pr_step_from_shell(&p.cmd, content)
+                                {
                                     if let Some(turn) = turns.get_mut(p.turn_idx) {
                                         turn.steps.push(Step::Pr {
                                             number,
@@ -452,7 +489,9 @@ impl AgyActivityScanner {
                             };
                         }
                         if code == 0 {
-                            if let Some((number, url, action)) = pr_from_cmd(&p.cmd, body) {
+                            if let Some((number, url, action)) =
+                                crate::extract::pr_step_from_shell(&p.cmd, body)
+                            {
                                 if let Some(turn) = turns.get_mut(p.turn_idx) {
                                     turn.steps.push(Step::Pr {
                                         number,
@@ -873,5 +912,125 @@ mod tests {
             assert_eq!(got, expected, "mismatch at cut {cut}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unquote_arg_decodes_truncated_json_strings() {
+        // Normal JSON-encoded string
+        assert_eq!(
+            unquote_arg(&serde_json::json!("\"hello\\nworld\"")),
+            "hello\nworld"
+        );
+
+        // Truncated multiline CommandLine ending in `\n<truncated 1261 bytes>`
+        let trunc_cmd = "\"cd /repo\\nset -e\\ngit push -u origin feat\\ngh pr create \\\\\\n  --title \\\"t\\\" \\\\\\n  --body \\\"$(cat <<'EOF'\\nbody\n<truncated 1261 bytes>";
+        assert_eq!(
+            unquote_arg(&serde_json::json!(trunc_cmd)),
+            "cd /repo\nset -e\ngit push -u origin feat\ngh pr create \\\n  --title \"t\" \\\n  --body \"$(cat <<'EOF'\nbody"
+        );
+
+        // Odd trailing backslash is stripped so it does not escape the added quote
+        assert_eq!(
+            unquote_arg(&serde_json::json!("\"\\\"foo\\\",\\\n<truncated 10 bytes>")),
+            "\"foo\","
+        );
+
+        // Even trailing backslashes represent a literal backslash and are preserved
+        assert_eq!(
+            unquote_arg(&serde_json::json!("\"path\\\\\n<truncated 10 bytes>")),
+            "path\\"
+        );
+
+        // Incomplete \u escape is stripped
+        assert_eq!(
+            unquote_arg(&serde_json::json!("\"abc\\u20\n<truncated 10 bytes>")),
+            "abc"
+        );
+
+        // Escaped \\u20 is literal text and is preserved
+        assert_eq!(
+            unquote_arg(&serde_json::json!("\"abc\\\\u20\n<truncated 10 bytes>")),
+            "abc\\u20"
+        );
+
+        // Lone UTF-16 high surrogate is stripped
+        assert_eq!(
+            unquote_arg(&serde_json::json!("\"ok\\uD83D\n<truncated 10 bytes>")),
+            "ok"
+        );
+
+        // Cut surrogate pair (\uD83D\uDE) strips both incomplete low and orphaned high surrogate
+        assert_eq!(
+            unquote_arg(&serde_json::json!("\"ok\\uD83D\\uDE\n<truncated 10 bytes>")),
+            "ok"
+        );
+
+        // Multibyte UTF-8 right before the cut boundary does not panic
+        assert_eq!(
+            unquote_arg(&serde_json::json!("\"привет\\u2\n<truncated 5 bytes>")),
+            "привет"
+        );
+
+        // Non-truncated plain string starting with `"` is left untouched
+        let plain = "\"not-json-string";
+        assert_eq!(unquote_arg(&serde_json::json!(plain)), plain);
+    }
+
+    #[test]
+    fn truncated_background_gh_pr_create_emits_clean_command_and_pr_step() {
+        let cmd = "\"cd /repo\\ngit push -u origin design/rail-active\\ngh pr create --title \\\"feat\\\" --body \\\"$(cat <<'EOF'\\nbody\n<truncated 900 bytes>";
+        let call_line = serde_json::json!({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-20T16:29:19Z",
+            "tool_calls": [{
+                "name": "run_command",
+                "args": { "CommandLine": cmd }
+            }]
+        })
+        .to_string();
+        let sys_content = concat!(
+            "<SYSTEM_MESSAGE>\n",
+            "[Message] timestamp=2026-12-20T16:29:32Z sender=conv/task-175 priority=MESSAGE_PRIORITY_HIGH content=Task id \"conv/task-175\" finished with result:\n",
+            "Duration: 13s\n",
+            "Command exited with code 0.\n\n",
+            "Command output:\n",
+            "https://github.com/acme/app/pull/826\r\n",
+            "\nLog: file:///tmp/task-175.log\n",
+            "</SYSTEM_MESSAGE>",
+        );
+        let sys_line = serde_json::json!({
+            "step_index": 3,
+            "type": "SYSTEM_MESSAGE",
+            "created_at": "2026-12-20T16:29:32Z",
+            "content": sys_content,
+        })
+        .to_string();
+        let data = [
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-20T16:29:00Z","content":"<USER_REQUEST>\nopen pr\n</USER_REQUEST>"}"#,
+            &call_line,
+            r#"{"step_index":2,"type":"GENERIC","created_at":"2026-12-20T16:29:20Z","content":"Tool is running as a background task with task id: conv/task-175"}"#,
+            &sys_line,
+        ]
+        .join("\n");
+
+        let feed = read(&data);
+        let steps = &feed.turns[0].steps;
+        assert_eq!(
+            steps[0],
+            Step::Command {
+                text: "cd /repo".into(),
+                secs: Some(13),
+                failed: false,
+            }
+        );
+        assert_eq!(
+            steps[1],
+            Step::Pr {
+                number: 826,
+                url: "https://github.com/acme/app/pull/826".into(),
+                action: "created".into(),
+            }
+        );
     }
 }

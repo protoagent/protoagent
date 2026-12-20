@@ -730,11 +730,185 @@ pub(crate) fn shell_commands(cmd: &str) -> Vec<String> {
 #[derive(Debug, PartialEq, Eq)]
 struct GhAct {
     create: bool,
+    merge: bool,
     kind: &'static str,
     /// `owner/repo` from `--repo` or the argument
     repo: Option<String>,
     number: Option<u64>,
     url: Option<String>,
+}
+
+/// PR or issue proof recognized directly from command output banners.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OutputPrProof {
+    pub(crate) kind: &'static str,
+    pub(crate) url: String,
+    /// True when the proof comes from `gh pr create` (or "already exists") rather than `remote:`.
+    pub(crate) created_by_gh: bool,
+}
+
+fn is_spinner_only(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| ('\u{2800}'..='\u{28ff}').contains(&c))
+}
+
+fn is_valid_gh_repo(repo: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    if owner.is_empty() || name.is_empty() || name.contains('/') {
+        return false;
+    }
+    let valid_part = |p: &str| {
+        !p.starts_with(['.', '-'])
+            && !p.ends_with(['.', '-'])
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    };
+    valid_part(owner) && valid_part(name)
+}
+
+fn strip_ansi_if_present(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\x1b') {
+        std::borrow::Cow::Owned(strip_ansi(text.as_bytes()))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// Extracts PR/issue proofs emitted directly by `git push` or `gh pr create` banners,
+/// regardless of which coding-agent client ran the command or whether the command line was
+/// truncated or wrapped in a helper script.
+pub(crate) fn extract_output_pr_proofs(output: &str) -> Vec<OutputPrProof> {
+    let clean = strip_ansi_if_present(output);
+    let mut out: Vec<OutputPrProof> = Vec::new();
+    let mut expect_created_repo: Option<(String, usize)> = None;
+    let mut expect_existing: Option<usize> = None;
+
+    for line in clean.lines() {
+        for raw_seg in line.split('\r') {
+            let seg = raw_seg.trim();
+            if seg.is_empty() || is_spinner_only(seg) {
+                continue;
+            }
+            if let Some(rest) = seg.strip_prefix("remote:") {
+                if let Some((kind, url)) = rest.split_whitespace().next().and_then(gh_target) {
+                    out.push(OutputPrProof {
+                        kind,
+                        url,
+                        created_by_gh: false,
+                    });
+                }
+            }
+            if let Some(rest) = seg.strip_prefix("Creating pull request for ") {
+                if let Some((_, repo_tail)) = rest.rsplit_once(" in ") {
+                    if let Some(repo) = repo_tail.split_whitespace().next() {
+                        if is_valid_gh_repo(repo) {
+                            expect_created_repo = Some((repo.to_string(), 6));
+                            continue;
+                        }
+                    }
+                }
+            }
+            if seg.starts_with("a pull request for branch \"") && seg.ends_with("already exists:") {
+                expect_existing = Some(3);
+                continue;
+            }
+            if let Some((repo, left)) = expect_created_repo.as_mut() {
+                let candidate = seg.split_whitespace().last().and_then(gh_target);
+                let expected_prefix = format!("https://github.com/{repo}/pull/");
+                if let Some((kind, url)) = candidate {
+                    if kind == "pr" {
+                        if url.starts_with(&expected_prefix) {
+                            out.push(OutputPrProof {
+                                kind,
+                                url,
+                                created_by_gh: true,
+                            });
+                        }
+                        expect_created_repo = None;
+                        continue;
+                    }
+                }
+                if seg.starts_with(['+', '-', '>']) || *left <= 1 {
+                    expect_created_repo = None;
+                } else {
+                    *left -= 1;
+                }
+            }
+            if let Some(left) = expect_existing.as_mut() {
+                if let Some((kind, url)) = seg.split_whitespace().last().and_then(gh_target) {
+                    if kind == "pr" {
+                        out.push(OutputPrProof {
+                            kind,
+                            url,
+                            created_by_gh: true,
+                        });
+                        expect_existing = None;
+                        continue;
+                    }
+                }
+                if *left <= 1 {
+                    expect_existing = None;
+                } else {
+                    *left -= 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extracts a `(number, url, action)` PR activity step from a completed shell command and its
+/// output, shared across all client activity parsers.
+///
+/// Recognizes `"created"` (`gh ... pr create`) and `"merged"` (`gh ... pr merge`). When `cmd`
+/// lacks an explicit `gh` subcommand (for example when truncated or wrapped in a script), falls
+/// back to `gh pr create` banners in `output` (`created_by_gh == true`), never emitting a false
+/// `"created"` step from plain `git push` `remote:` lines.
+pub(crate) fn pr_step_from_shell(cmd: &str, output: &str) -> Option<(u64, String, String)> {
+    let clean = strip_ansi_if_present(output);
+    let first_pr_url = || {
+        clean.lines().flat_map(|l| l.split('\r')).find_map(|seg| {
+            seg.split_whitespace().find_map(|w| {
+                let w = w.trim_end_matches(['.', ',', ';', ')', '"', '\'']);
+                let (kind, base) = gh_target(w)?;
+                (kind == "pr").then_some(base)
+            })
+        })
+    };
+    let to_step = |url: String, action: &str| {
+        let number: u64 = url.rsplit('/').next()?.parse().ok()?;
+        Some((number, url, action.to_string()))
+    };
+    for c in shell_commands(cmd) {
+        let words: Vec<&str> = c
+            .split_whitespace()
+            .map(|w| w.trim_matches(['"', '\'']))
+            .collect();
+        let Some(act) = gh_act(&words) else { continue };
+        if act.kind != "pr" {
+            continue;
+        }
+        if act.create {
+            if let Some(url) = first_pr_url() {
+                return to_step(url, "created");
+            }
+        } else if act.merge {
+            let url = first_pr_url().or(act.url).or_else(|| {
+                Some(format!(
+                    "https://github.com/{}/pull/{}",
+                    act.repo?, act.number?
+                ))
+            });
+            if let Some(url) = url {
+                return to_step(url, "merged");
+            }
+        }
+    }
+    extract_output_pr_proofs(&clean)
+        .into_iter()
+        .find(|p| p.kind == "pr" && p.created_by_gh)
+        .and_then(|p| to_step(p.url, "created"))
 }
 
 /// Words before the program: `FOO=1`, `then`, `do`, `!`, `time`.
@@ -743,6 +917,90 @@ fn is_prefix_word(w: &str) -> bool {
         || w.split_once('=').is_some_and(|(k, _)| {
             !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         })
+}
+
+/// Returns true when every command in `cmd` is a pure read/inspection command (so PR banners
+/// quoted in logs, diffs, or search output are never mistaken for live `git push`/`gh pr create`
+/// evidence).
+fn is_read_only_shell(cmd: &str) -> bool {
+    const READ_CMDS: &[&str] = &[
+        "cat", "head", "tail", "sed", "awk", "grep", "rg", "ag", "ack", "less", "more", "bat",
+        "nl", "wc", "sort", "uniq", "cut", "tr", "ls", "find", "fd", "echo", "printf",
+    ];
+    const READ_GIT: &[&str] = &[
+        "log",
+        "show",
+        "diff",
+        "grep",
+        "status",
+        "branch",
+        "rev-parse",
+    ];
+    let cmds = shell_commands(cmd);
+    if cmds.is_empty() {
+        return false;
+    }
+    cmds.iter().all(|c| {
+        let words: Vec<&str> = c
+            .split_whitespace()
+            .map(|w| w.trim_matches(['"', '\'']))
+            .collect();
+        let Some(at) = words.iter().position(|w| !is_prefix_word(w)) else {
+            return false;
+        };
+        let words = &words[at..];
+        let prog = *words.first().unwrap_or(&"");
+        if READ_CMDS.contains(&prog) {
+            return true;
+        }
+        if prog != "git" {
+            return false;
+        }
+        let mut i = 1;
+        while let Some(&w) = words.get(i) {
+            if matches!(w, "-C" | "-c" | "--git-dir" | "--work-tree") {
+                i += 2;
+                continue;
+            }
+            if w == "--no-pager"
+                || w.starts_with("--git-dir=")
+                || w.starts_with("--work-tree=")
+                || w.starts_with('-')
+            {
+                i += 1;
+                continue;
+            }
+            return READ_GIT.contains(&w);
+        }
+        false
+    })
+}
+
+/// Consumes repeated `-R <val>`, `-R<val>`, `--repo <val>`, and `--repo=<val>` flags.
+fn consume_repo_flags(words: &[&str], i: &mut usize, repo: &mut Option<String>) {
+    while let Some(&w) = words.get(*i) {
+        if w == "-R" || w == "--repo" {
+            if let Some(&val) = words.get(*i + 1) {
+                if !val.is_empty() {
+                    *repo = Some(val.to_string());
+                }
+                *i += 2;
+                continue;
+            }
+            break;
+        }
+        if let Some(val) = w
+            .strip_prefix("--repo=")
+            .or_else(|| w.strip_prefix("-R").filter(|v| !v.is_empty()))
+        {
+            if !val.is_empty() {
+                *repo = Some(val.to_string());
+            }
+            *i += 1;
+            continue;
+        }
+        break;
+    }
 }
 
 /// `gh pr|issue <verb> …` and `gh api repos/o/r/pulls/7…`; anything else (`gh pr list`, a
@@ -764,40 +1022,54 @@ fn gh_act(words: &[&str]) -> Option<GhAct> {
     if words.first() != Some(&"gh") {
         return None;
     }
-    let rest = words.get(2..)?;
-    if words[1] == "api" {
-        let c = rest.iter().find_map(|w| api.captures(w))?;
-        return Some(GhAct {
-            create: false,
-            kind: if &c[2] == "pulls" { "pr" } else { "issue" },
-            repo: Some(c[1].to_string()),
-            number: c[3].parse().ok(),
-            url: None,
-        });
-    }
-    let kind = match words[1] {
+    let mut i = 1;
+    let mut repo: Option<String> = None;
+    consume_repo_flags(words, &mut i, &mut repo);
+    let kind = match *words.get(i)? {
+        "api" => {
+            let rest = words.get(i + 1..)?;
+            let c = rest.iter().find_map(|w| api.captures(w))?;
+            return Some(GhAct {
+                create: false,
+                merge: false,
+                kind: if &c[2] == "pulls" { "pr" } else { "issue" },
+                repo: Some(c[1].to_string()),
+                number: c[3].parse().ok(),
+                url: None,
+            });
+        }
         "pr" => "pr",
         "issue" => "issue",
         _ => return None,
     };
-    let verb = *rest.first()?;
+    i += 1;
+    consume_repo_flags(words, &mut i, &mut repo);
+    let verb = *words.get(i)?;
     let create = verb == "create";
+    let merge = verb == "merge";
     if !create && !VERBS.contains(&verb) {
         return None;
     }
+    let rest = &words[i + 1..];
     let mut act = GhAct {
         create,
+        merge,
         kind,
-        repo: None,
+        repo,
         number: None,
         url: None,
     };
     let mut flag = "";
-    for w in &rest[1..] {
+    for w in rest {
         if w.starts_with('-') {
             flag = w;
-            if let Some(r) = w.strip_prefix("--repo=") {
-                act.repo = Some(r.to_string());
+            if let Some(r) = w
+                .strip_prefix("--repo=")
+                .or_else(|| w.strip_prefix("-R").filter(|v| !v.is_empty()))
+            {
+                if !r.is_empty() {
+                    act.repo = Some(r.to_string());
+                }
                 flag = "";
             }
             continue;
@@ -813,7 +1085,7 @@ fn gh_act(words: &[&str]) -> Option<GhAct> {
         }
         flag = "";
     }
-    (create || act.number.is_some() || act.url.is_some()).then_some(act)
+    (create || merge || act.number.is_some() || act.url.is_some()).then_some(act)
 }
 
 /// A `gh` answer that names no PR even if the exit code got lost in a pipe.
@@ -827,30 +1099,48 @@ fn gh_failed(text: &str) -> bool {
     .any(|m| text.contains(m))
 }
 
-/// The tool result as plain text.
-fn result_text(b: &serde_json::Value) -> String {
-    match &b["content"] {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Array(a) => a
-            .iter()
-            .filter_map(|x| x["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
+/// Client-agnostic artifact accumulator and proof engine fed by a [`TranscriptParser`].
+///
+/// Owns deduplication, per-directory `git remote` caching, final-answer link/file extraction,
+/// shown-image tracking, shell `gh` / `git push` proof extraction, and command-output banner
+/// recognition so new agent clients only translate their transcript format into semantic calls.
+#[derive(Clone)]
+pub struct ArtifactSink {
+    out: Vec<Artifact>,
+    /// `owner/repo` by directory: `git remote` once per checkout
+    repos: HashMap<String, Option<String>>,
+    /// the repo of the last action, for a `gh pr view 7` in a worktree that is gone
+    last_repo: Option<String>,
+    /// the agent's last text so far, ts: the answer if no tool call follows
+    last_text: Option<(String, String)>,
+    /// images of the turn's last run of image reads: shown to the user with the answer
+    shown: Vec<String>,
+    /// whether the last tool call was an image read
+    shown_last: bool,
+    /// whether final turn answers and shown images are recorded (false for subagents)
+    collect_answers: bool,
+}
+
+impl Default for ArtifactSink {
+    fn default() -> Self {
+        Self::new(true)
     }
 }
 
-/// What the transcripts of one session tell.
-#[derive(Clone, Default)]
-struct Scan {
-    out: Vec<Artifact>,
-    /// `owner/repo` by directory: `git remote` once per checkout
-    repos: std::collections::HashMap<String, Option<String>>,
-    /// the repo of the last action, for a `gh pr view 7` in a worktree that is gone
-    last_repo: Option<String>,
-}
+impl ArtifactSink {
+    /// Creates a new sink; pass `collect_answers = false` for subagent transcripts.
+    pub fn new(collect_answers: bool) -> Self {
+        Self {
+            out: Vec::new(),
+            repos: HashMap::new(),
+            last_repo: None,
+            last_text: None,
+            shown: Vec::new(),
+            shown_last: false,
+            collect_answers,
+        }
+    }
 
-impl Scan {
     fn add(&mut self, kind: &str, url: String, text: &str, ts: &str, created: bool) {
         if let Some(a) = self.out.iter_mut().find(|a| a.url == url) {
             a.count += 1;
@@ -888,14 +1178,44 @@ impl Scan {
             .clone()
     }
 
-    /// Evidence from one shell call; `dir` = where it started.
-    fn shell(&mut self, cmd: &str, dir: &str, res: &str, failed: bool, ts: &str) {
-        let mut dir = dir.to_string();
+    /// Records a file created or modified by an agent tool call.
+    pub fn record_file(&mut self, path: &str, ts: &str, created: bool) {
+        if !path.is_empty() {
+            self.add("file", format!("file://{path}"), path, ts, created);
+        }
+    }
+
+    /// Records that the agent invoked a tool, clearing pending answer text and tracking
+    /// consecutive image reads shown to the user before the final answer.
+    pub fn record_tool_use(&mut self, image_path: Option<&str>) {
+        self.last_text = None;
+        if let Some(f) = image_path {
+            if !self.shown_last {
+                self.shown.clear(); // a new run replaces the earlier one
+            }
+            self.shown.push(f.to_string());
+        }
+        self.shown_last = image_path.is_some();
+    }
+
+    /// Records evidence from a completed shell command and its output.
+    pub fn record_shell_result(
+        &mut self,
+        cmd: &str,
+        cwd: &str,
+        output: &str,
+        failed: bool,
+        ts: &str,
+    ) {
+        let mut dir = cwd.to_string();
+        let cleaned = strip_ansi_if_present(output);
+        let res_text = cleaned.as_ref();
         // a failed `gh pr create` still names the PR it hit: "already exists:\n<url>"
-        let printed = res
+        let printed = res_text
             .lines()
             .rev()
             .find_map(|l| l.split_whitespace().last().and_then(gh_target));
+        let mut emitted: Vec<String> = Vec::new();
         for c in shell_commands(cmd) {
             let words: Vec<&str> = c
                 .split_whitespace()
@@ -905,18 +1225,15 @@ impl Scan {
                 dir = words[1].to_string();
                 continue;
             }
-            if words.first() == Some(&"git") && words.contains(&"push") {
-                self.pushed(res, ts);
-                continue;
-            }
             let Some(act) = gh_act(&words) else { continue };
             if act.create {
                 if let Some((kind, url)) = printed.clone().filter(|(k, _)| *k == act.kind) {
+                    emitted.push(url.clone());
                     self.proof(kind, url, ts, true);
                 }
                 continue;
             }
-            if failed || gh_failed(res) {
+            if failed || gh_failed(res_text) {
                 continue;
             }
             let repo = match act.repo {
@@ -925,41 +1242,62 @@ impl Scan {
                 None => self.repo_at(&dir).or_else(|| self.last_repo.clone()),
             };
             let page = if act.kind == "pr" { "pull" } else { "issues" };
-            let url = act.url.or_else(|| {
-                let (r, n) = (repo?, act.number?);
-                Some(format!("https://github.com/{r}/{page}/{n}"))
-            });
+            let url = act
+                .url
+                .or_else(|| {
+                    let (r, n) = (repo?, act.number?);
+                    Some(format!("https://github.com/{r}/{page}/{n}"))
+                })
+                .or_else(|| {
+                    (act.merge && act.number.is_none())
+                        .then(|| {
+                            printed
+                                .clone()
+                                .filter(|(k, _)| *k == act.kind)
+                                .map(|(_, u)| u)
+                        })
+                        .flatten()
+                });
             // `{owner}/{repo}` and the like fail the shape
             if let Some((k, u)) = url.as_deref().and_then(gh_target) {
+                emitted.push(u.clone());
                 self.proof(k, u, ts, false);
             }
         }
-    }
-
-    /// `remote: https://github.com/o/r/pull/7`: GitHub's answer to a push to a PR's branch.
-    fn pushed(&mut self, res: &str, ts: &str) {
-        for l in res.lines() {
-            let url = l
-                .strip_prefix("remote:")
-                .and_then(|r| r.split_whitespace().next())
-                .and_then(gh_target);
-            if let Some((k, u)) = url {
-                self.proof(k, u, ts, true);
+        if !is_read_only_shell(cmd) {
+            for p in extract_output_pr_proofs(res_text) {
+                if !emitted.iter().any(|u| u == &p.url) {
+                    self.proof(p.kind, p.url, ts, true);
+                }
             }
         }
     }
 
-    fn mcp(
+    /// Records PR/issue proofs recognized directly in raw command output (e.g. `git push`
+    /// `remote:` lines or `gh pr create` banners from truncated or wrapped commands).
+    pub fn record_command_output(&mut self, output: &str, ts: &str) {
+        for p in extract_output_pr_proofs(output) {
+            self.proof(p.kind, p.url, ts, true);
+        }
+    }
+
+    /// Records evidence from a completed MCP pull-request tool call.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_mcp_pr(
         &mut self,
         name: &str,
         owner: Option<&str>,
         repo: Option<&str>,
         number: Option<u64>,
-        res: &str,
+        output: &str,
+        failed: bool,
         ts: &str,
     ) {
+        if failed {
+            return;
+        }
         if name.ends_with("create_pull_request") {
-            let url = res
+            let url = output
                 .split(['"', ' ', '\n'])
                 .filter_map(gh_target)
                 .find(|(k, _)| *k == "pr");
@@ -973,6 +1311,41 @@ impl Scan {
                 self.proof(k, u, ts, false);
             }
         }
+    }
+
+    /// Records assistant text that may become the turn's final answer if no tool call follows.
+    pub fn record_assistant_text(&mut self, text: &str, ts: &str) {
+        self.last_text = Some((text.to_string(), ts.to_string()));
+    }
+
+    /// Ends the current turn, flushing the pending answer and shown images when enabled.
+    pub fn end_turn(&mut self) {
+        if let Some((text, at)) = self.last_text.take().filter(|_| self.collect_answers) {
+            self.answer(&text, &at);
+            self.shown(&at);
+        }
+        self.shown.clear();
+        self.shown_last = false;
+    }
+
+    /// Flushes the pending answer and shown images at end-of-file.
+    pub fn finish(&mut self) {
+        if let Some((text, at)) = self.last_text.take().filter(|_| self.collect_answers) {
+            self.answer(&text, &at);
+            self.shown(&at);
+        }
+    }
+
+    pub(crate) fn has_pending_answer(&self) -> bool {
+        self.last_text.is_some()
+    }
+
+    pub(crate) fn artifacts(&self) -> &[Artifact] {
+        &self.out
+    }
+
+    pub(crate) fn into_artifacts(self) -> Vec<Artifact> {
+        self.out
     }
 
     /// The agent's answer of a turn: its last text with no tool call after it. A PR named
@@ -1010,200 +1383,29 @@ impl Scan {
         }
     }
 
-    /// The file ended: its last text is the answer of the turn.
-    fn end(&mut self, st: FileScan, answers: bool) {
-        if let Some((text, at)) = st.last_text.filter(|_| answers) {
-            self.answer(&text, &at);
-            self.shown(&st.shown, &at);
-        }
-    }
-
     /// Images the agent looked at right before its answer: it showed them to the user.
-    fn shown(&mut self, files: &[String], ts: &str) {
+    fn shown(&mut self, ts: &str) {
+        let files = std::mem::take(&mut self.shown);
         for f in files {
-            self.add("file", format!("file://{f}"), f, ts, false);
+            self.add("file", format!("file://{f}"), &f, ts, false);
         }
     }
+}
 
-    /// Lines of one file, in order; `st` carries over to the lines appended after them.
-    fn lines(&mut self, data: &str, st: &mut FileScan, answers: bool) {
-        let FileScan {
-            state,
-            last_text,
-            shown,
-            shown_last,
-        } = st;
-        let FormatScanState::Claude(claude_cmds) = state else {
-            return;
-        };
-        for line in data.lines() {
-            if !line.contains("\"user\"") && !line.contains("\"assistant\"") {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            let role = v["type"].as_str().unwrap_or_default();
-            if !matches!(role, "user" | "assistant") {
-                continue;
-            }
-            let ts = v["timestamp"].as_str().unwrap_or_default();
-            let single;
-            let blocks = match &v["message"]["content"] {
-                serde_json::Value::String(s) => {
-                    single = [serde_json::json!({"type": "text", "text": s})];
-                    &single[..]
-                }
-                serde_json::Value::Array(a) => &a[..],
-                _ => continue,
-            };
-            for b in blocks {
-                match b["type"].as_str() {
-                    Some("text") if role == "assistant" => {
-                        let text = b["text"].as_str().unwrap_or_default();
-                        *last_text = Some((text.to_string(), ts.to_string()));
-                    }
-                    // a person spoke (or a background task-notification arrived)
-                    Some("text") => {
-                        let text = b["text"].as_str().unwrap_or_default();
-                        if text.trim_start().starts_with("<task-notification>") {
-                            let task_id = xml_tag(text, "task-id");
-                            let tool_use_id = xml_tag(text, "tool-use-id");
-                            let call = task_id
-                                .and_then(|id| claude_cmds.complete_deferred(id))
-                                .or_else(|| {
-                                    tool_use_id.and_then(|id| claude_cmds.complete_deferred(id))
-                                });
-                            if let Some(call) = call {
-                                if let ClaudeCallKind::Shell { command } = call.kind {
-                                    let output = xml_tag(text, "result")
-                                        .filter(|s| !s.is_empty())
-                                        .map(str::to_string)
-                                        .or_else(|| {
-                                            xml_tag(text, "output-file").and_then(read_tail_256k)
-                                        })
-                                        .unwrap_or_default();
-                                    let failed =
-                                        xml_tag(text, "status").is_some_and(|s| s != "completed");
-                                    self.shell(&command, &call.cwd, &output, failed, ts);
-                                }
-                            }
-                            continue;
-                        }
-                        if let Some((text, at)) = last_text.take().filter(|_| answers) {
-                            self.answer(&text, &at);
-                            self.shown(shown, &at);
-                        }
-                        shown.clear();
-                        *shown_last = false;
-                    }
-                    Some("tool_use") => {
-                        *last_text = None;
-                        let name = b["name"].as_str().unwrap_or_default();
-                        let input = &b["input"];
-                        let image = input["file_path"]
-                            .as_str()
-                            .filter(|f| name == "Read" && is_image_path(f));
-                        if let Some(f) = image {
-                            if !*shown_last {
-                                shown.clear(); // a new run replaces the earlier one
-                            }
-                            shown.push(f.to_string());
-                        }
-                        *shown_last = image.is_some();
-                        // a relative path is the session's cwd (`Path::join` keeps an absolute one)
-                        let cwd = std::path::Path::new(v["cwd"].as_str().unwrap_or_default());
-                        for f in file_args(name, input) {
-                            let p = cwd.join(f);
-                            let p = p.to_string_lossy();
-                            self.add("file", format!("file://{p}"), &p, ts, false);
-                        }
-                        if let Some(id) = b["id"].as_str() {
-                            let cwd = v["cwd"].as_str().unwrap_or_default().to_string();
-                            let kind = if let Some(command) = input["command"].as_str() {
-                                Some(ClaudeCallKind::Shell {
-                                    command: command.to_string(),
-                                })
-                            } else if name.contains("pull_request") {
-                                Some(ClaudeCallKind::McpPr {
-                                    name: name.to_string(),
-                                    owner: input["owner"].as_str().map(str::to_string),
-                                    repo: input["repo"].as_str().map(str::to_string),
-                                    number: ["pull_number", "pullNumber", "number"]
-                                        .iter()
-                                        .find_map(|k| input[*k].as_u64()),
-                                })
-                            } else if matches!(name, "TaskOutput" | "BashOutput") {
-                                input["task_id"]
-                                    .as_str()
-                                    .or_else(|| input["bash_id"].as_str())
-                                    .filter(|s| !s.is_empty())
-                                    .map(|tid| ClaudeCallKind::TaskRead {
-                                        task_id: tid.to_string(),
-                                    })
-                            } else {
-                                None
-                            };
-                            if let Some(kind) = kind {
-                                claude_cmds.insert(id, ClaudeCall { cwd, kind });
-                            }
-                        }
-                    }
-                    Some("tool_result") => {
-                        let id = b["tool_use_id"].as_str().unwrap_or_default();
-                        let res = result_text(b);
-                        let failed = b["is_error"].as_bool().unwrap_or(false);
-                        if !failed {
-                            if let Some(task_id) = claude_bg_task_id(&res) {
-                                if claude_cmds.defer(id, task_id) {
-                                    continue;
-                                }
-                            }
-                        }
-                        let Some(call) = claude_cmds.complete(id) else {
-                            continue;
-                        };
-                        match call.kind {
-                            ClaudeCallKind::Shell { command } => {
-                                self.shell(&command, &call.cwd, &res, failed, ts);
-                            }
-                            ClaudeCallKind::McpPr {
-                                name,
-                                owner,
-                                repo,
-                                number,
-                            } => {
-                                if !failed {
-                                    self.mcp(
-                                        &name,
-                                        owner.as_deref(),
-                                        repo.as_deref(),
-                                        number,
-                                        &res,
-                                        ts,
-                                    );
-                                }
-                            }
-                            ClaudeCallKind::TaskRead { task_id } => {
-                                if let Some(bg) = claude_cmds.peek_deferred(&task_id) {
-                                    if let ClaudeCallKind::Shell { command } = &bg.kind {
-                                        self.shell(command, &bg.cwd, &res, failed, ts);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
+/// Per-client incremental transcript parser feeding semantic events into an [`ArtifactSink`].
+pub trait TranscriptParser: Send {
+    /// Parses complete or trailing transcript lines, pushing extracted events into `sink`.
+    fn feed(&mut self, data: &str, sink: &mut ArtifactSink);
+
+    /// Clones parser state for speculative trailing-line finalization without mutating the
+    /// committed checkpoint.
+    fn box_clone(&self) -> Box<dyn TranscriptParser>;
 }
 
 /// File endings `Read` / `read_file` shows as an image.
 const IMAGE_EXT: [&str; 5] = [".png", ".jpg", ".jpeg", ".gif", ".webp"];
 
-fn is_image_path(path: &str) -> bool {
+pub(crate) fn is_image_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     IMAGE_EXT.iter().any(|e| lower.ends_with(e))
 }
@@ -1265,109 +1467,6 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// Tools whose input names files the agent made or handed to the user, and the keys that
-/// hold them: a string path or an array of them. A new tool is one row.
-const FILE_ARGS: &[(&str, &str)] = &[
-    ("Write", "file_path"),
-    ("Edit", "file_path"),
-    ("MultiEdit", "file_path"),
-    ("NotebookEdit", "notebook_path"),
-    ("SendUserFile", "files"),
-];
-
-/// The file paths `input` of a call to `tool` names, per [`FILE_ARGS`].
-fn file_args<'a>(tool: &'a str, input: &'a serde_json::Value) -> impl Iterator<Item = &'a str> {
-    FILE_ARGS
-        .iter()
-        .filter(move |(t, _)| *t == tool)
-        .flat_map(move |(_, k)| match &input[*k] {
-            serde_json::Value::Array(a) => a.iter().filter_map(|f| f.as_str()).collect(),
-            f => f.as_str().into_iter().collect::<Vec<_>>(),
-        })
-}
-
-#[derive(Clone)]
-enum ClaudeCallKind {
-    Shell {
-        command: String,
-    },
-    McpPr {
-        name: String,
-        owner: Option<String>,
-        repo: Option<String>,
-        number: Option<u64>,
-    },
-    TaskRead {
-        task_id: String,
-    },
-}
-
-#[derive(Clone)]
-struct ClaudeCall {
-    cwd: String,
-    kind: ClaudeCallKind,
-}
-
-#[derive(Clone)]
-enum CodexCall {
-    Shell(String),
-    SessionStdin(String),
-}
-
-/// Format-specific pending command tracker state so each transcript allocates only its own.
-#[derive(Clone)]
-enum FormatScanState {
-    /// `claude` tool calls waiting for `tool_result` or `<task-notification>`
-    Claude(crate::command_tracker::CommandTracker<ClaudeCall>),
-    /// `agy` `run_command` lines awaiting `GENERIC` exit-code or `SYSTEM_MESSAGE`
-    Agy(crate::command_tracker::CommandTracker<String>),
-    /// `codex` session working directory and shell tool calls awaiting `*_output` or `write_stdin`
-    Codex {
-        cwd: String,
-        cmds: crate::command_tracker::CommandTracker<CodexCall>,
-    },
-}
-
-impl FormatScanState {
-    fn for_format(format: TranscriptFormat) -> Self {
-        match format {
-            TranscriptFormat::Claude => Self::Claude(Default::default()),
-            TranscriptFormat::Agy => Self::Agy(Default::default()),
-            TranscriptFormat::Codex => Self::Codex {
-                cwd: String::new(),
-                cmds: Default::default(),
-            },
-        }
-    }
-}
-
-impl Default for FormatScanState {
-    fn default() -> Self {
-        Self::for_format(TranscriptFormat::Claude)
-    }
-}
-
-/// Where a file's scan stopped: what its next lines still need.
-#[derive(Clone, Default)]
-struct FileScan {
-    state: FormatScanState,
-    /// the agent's last text so far, ts: the answer if no tool call follows
-    last_text: Option<(String, String)>,
-    /// images of the turn's last run of image `Read`s: shown to the user with the answer
-    shown: Vec<String>,
-    /// the last tool call was an image `Read`
-    shown_last: bool,
-}
-
-impl FileScan {
-    fn for_format(format: TranscriptFormat) -> Self {
-        Self {
-            state: FormatScanState::for_format(format),
-            ..Self::default()
-        }
-    }
-}
-
 /// Transcript format parsed by [`Transcript`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum TranscriptFormat {
@@ -1389,23 +1488,63 @@ impl From<crate::agent::AgentKind> for TranscriptFormat {
     }
 }
 
-/// Incremental checkpoint state for one Claude subagent transcript.
-#[derive(Clone, Default)]
+impl From<TranscriptFormat> for crate::agent::AgentKind {
+    fn from(format: TranscriptFormat) -> Self {
+        match format {
+            TranscriptFormat::Claude => Self::Claude,
+            TranscriptFormat::Agy => Self::Agy,
+            TranscriptFormat::Codex => Self::Codex,
+        }
+    }
+}
+
+impl TranscriptFormat {
+    pub(crate) fn adapter(self) -> &'static dyn crate::backend::TranscriptAdapter {
+        crate::backend::backend(self.into())
+            .transcript()
+            .expect("TranscriptFormat maps to a backend with a TranscriptAdapter")
+    }
+}
+
+/// Incremental checkpoint state for one subagent transcript.
 struct SubagentScanState {
-    scan: Scan,
-    file: FileScan,
+    parser: Box<dyn TranscriptParser>,
+    sink: ArtifactSink,
     offset: u64,
     ino: u64,
     head: Vec<u8>,
 }
 
+impl SubagentScanState {
+    fn for_adapter(adapter: &'static dyn crate::backend::TranscriptAdapter) -> Self {
+        Self {
+            parser: adapter.new_artifact_parser(),
+            sink: ArtifactSink::new(false),
+            offset: 0,
+            ino: 0,
+            head: Vec::new(),
+        }
+    }
+}
+
+impl Clone for SubagentScanState {
+    fn clone(&self) -> Self {
+        Self {
+            parser: self.parser.box_clone(),
+            sink: self.sink.clone(),
+            offset: self.offset,
+            ino: self.ino,
+            head: self.head.clone(),
+        }
+    }
+}
+
 /// A session's transcript scanned up to `offset`: a live one grows by a line per message
 /// and tens of MB are not re-read for each.
-#[derive(Clone, Default)]
 pub struct Transcript {
-    format: TranscriptFormat,
-    scan: Scan,
-    file: FileScan,
+    adapter: &'static dyn crate::backend::TranscriptAdapter,
+    parser: Box<dyn TranscriptParser>,
+    sink: ArtifactSink,
     /// bytes of the main file consumed, up to its last complete line
     offset: u64,
     /// inode of the main file: a new one is a rewrite (write + rename), read from the start
@@ -1413,10 +1552,31 @@ pub struct Transcript {
     /// the first bytes of the main file consumed (up to `HEAD_LEN`): an in-place rewrite that
     /// keeps the inode and does not shrink the file, but changes them, is read from the start
     head: Vec<u8>,
-    /// when `scan.repos` (`git remote` per folder) was last emptied: a changed remote shows
+    /// when `sink.repos` (`git remote` per folder) was last emptied: a changed remote shows
     repos_at: Option<std::time::Instant>,
-    /// Incremental per-subagent scanners (Claude `<session>/subagents/*.jsonl`).
+    /// Incremental per-subagent scanners (e.g. Claude `<session>/subagents/*.jsonl`).
     subagents: HashMap<PathBuf, SubagentScanState>,
+}
+
+impl Clone for Transcript {
+    fn clone(&self) -> Self {
+        Self {
+            adapter: self.adapter,
+            parser: self.parser.box_clone(),
+            sink: self.sink.clone(),
+            offset: self.offset,
+            ino: self.ino,
+            head: self.head.clone(),
+            repos_at: self.repos_at,
+            subagents: self.subagents.clone(),
+        }
+    }
+}
+
+impl Default for Transcript {
+    fn default() -> Self {
+        Self::for_format(TranscriptFormat::Claude)
+    }
 }
 
 fn merge_artifacts(dst: &mut Vec<Artifact>, src: &[Artifact]) {
@@ -1438,387 +1598,24 @@ const HEAD_LEN: usize = 1024;
 /// How long a folder's `owner/repo` is trusted before `git remote` is asked again.
 const REPOS_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
-impl Scan {
-    fn agy_lines(&mut self, data: &str, st: &mut FileScan) {
-        use crate::activity::agy::{
-            parse_bg_task_id, parse_bg_task_results, parse_exit_code, unquote_arg,
-        };
-        let FormatScanState::Agy(agy_cmds) = &mut st.state else {
-            return;
-        };
-        for line in data.lines() {
-            if !line.contains("PLANNER_RESPONSE")
-                && !line.contains("GENERIC")
-                && !line.contains("SYSTEM_MESSAGE")
-                && !line.contains("USER_INPUT")
-            {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            let ts = v["created_at"].as_str().unwrap_or_default().to_string();
-            match v["type"].as_str() {
-                Some("PLANNER_RESPONSE") => {
-                    let calls = v["tool_calls"].as_array();
-                    if let Some(calls) = calls.filter(|c| !c.is_empty()) {
-                        st.last_text = None;
-                        for tc in calls {
-                            let name = tc["name"].as_str().unwrap_or_default();
-                            let args = &tc["args"];
-                            let image = if matches!(name, "read_file" | "view_file") {
-                                let p = unquote_arg(&args["Path"]);
-                                (!p.is_empty() && is_image_path(&p)).then_some(p)
-                            } else {
-                                None
-                            };
-                            if let Some(f) = &image {
-                                if !st.shown_last {
-                                    st.shown.clear(); // a new run replaces the earlier one
-                                }
-                                st.shown.push(f.clone());
-                            }
-                            st.shown_last = image.is_some();
-                            if matches!(name, "edit_file" | "write_file") {
-                                let p = unquote_arg(&args["Path"]);
-                                if !p.is_empty() {
-                                    self.add(
-                                        "file",
-                                        format!("file://{p}"),
-                                        &p,
-                                        &ts,
-                                        name == "write_file",
-                                    );
-                                }
-                            } else if name == "run_command" {
-                                let cmd = unquote_arg(&args["CommandLine"]);
-                                if !cmd.is_empty() {
-                                    agy_cmds.push_fifo(cmd);
-                                }
-                            }
-                        }
-                    }
-                    if let Some(content) = v["content"].as_str() {
-                        if !content.trim().is_empty() && calls.is_none_or(Vec::is_empty) {
-                            st.last_text = Some((content.to_string(), ts));
-                        }
-                    }
-                }
-                Some("GENERIC") => {
-                    if let Some(content) = v["content"].as_str() {
-                        if let Some(code) = parse_exit_code(content) {
-                            if let Some(cmd) = agy_cmds.complete_fifo() {
-                                self.shell(&cmd, "", content, code != 0, &ts);
-                                continue;
-                            }
-                        } else if content.contains("Tool is running as a background task") {
-                            if let Some(id) = parse_bg_task_id(content) {
-                                agy_cmds.defer_fifo(id);
-                            } else {
-                                agy_cmds.drop_fifo();
-                            }
-                        } else if content.contains("Encountered error in tool execution") {
-                            agy_cmds.drop_fifo();
-                        }
-                        self.pushed(content, &ts);
-                    }
-                }
-                Some("SYSTEM_MESSAGE") => {
-                    if let Some(content) = v["content"].as_str() {
-                        for (task_id, body) in parse_bg_task_results(content) {
-                            if let (Some(cmd), Some(code)) =
-                                (agy_cmds.complete_deferred(task_id), parse_exit_code(body))
-                            {
-                                self.shell(&cmd, "", body, code != 0, &ts);
-                                continue;
-                            }
-                            self.pushed(body, &ts);
-                        }
-                    }
-                }
-                Some("USER_INPUT") => {
-                    if let Some((text, t)) = st.last_text.take() {
-                        self.answer(&text, &t);
-                        self.shown(&st.shown, &t);
-                    }
-                    st.shown.clear();
-                    st.shown_last = false;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn codex_lines(&mut self, data: &str, st: &mut FileScan) {
-        let FormatScanState::Codex {
-            cwd: codex_cwd,
-            cmds: codex_cmds,
-        } = &mut st.state
-        else {
-            return;
-        };
-        for line in data.lines() {
-            // Fast pre-filter: skip lines that cannot carry session_meta, response_item or
-            // event_msg, and skip high-volume token_count events without JSON parsing.
-            if (!line.contains("\"session_meta\"")
-                && !line.contains("\"response_item\"")
-                && !line.contains("\"event_msg\""))
-                || (line.contains("\"event_msg\"")
-                    && (line.contains("\"type\":\"token_count\"")
-                        || line.contains("\"type\": \"token_count\"")))
-            {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            let ts = v["timestamp"].as_str().unwrap_or_default().to_string();
-            let p = &v["payload"];
-            match v["type"].as_str() {
-                Some("session_meta") => {
-                    if let Some(cwd) = p["cwd"].as_str().filter(|s| !s.is_empty()) {
-                        *codex_cwd = cwd.to_string();
-                    }
-                }
-                Some("response_item") => match p["type"].as_str() {
-                    Some("function_call" | "custom_tool_call") => {
-                        st.last_text = None;
-                        let name = p["name"].as_str().unwrap_or_default();
-                        let call_id = p["call_id"].as_str().unwrap_or_default();
-                        let raw_args = p["arguments"]
-                            .as_str()
-                            .or_else(|| p["input"].as_str())
-                            .unwrap_or_default();
-                        if name == "apply_patch" {
-                            let patch = serde_json::from_str::<serde_json::Value>(raw_args)
-                                .ok()
-                                .and_then(|j| {
-                                    j["patch"]
-                                        .as_str()
-                                        .or_else(|| j["input"].as_str())
-                                        .map(String::from)
-                                })
-                                .unwrap_or_else(|| raw_args.to_string());
-                            for pl in patch.lines() {
-                                let (is_add, rel) =
-                                    if let Some(r) = pl.strip_prefix("*** Add File: ") {
-                                        (true, r.trim())
-                                    } else if let Some(r) = pl.strip_prefix("*** Update File: ") {
-                                        (false, r.trim())
-                                    } else {
-                                        continue;
-                                    };
-                                if rel.is_empty() {
-                                    continue;
-                                }
-                                let rel = rel.trim_start_matches("./");
-                                let full = if rel.starts_with('/') || codex_cwd.is_empty() {
-                                    rel.to_string()
-                                } else {
-                                    format!("{}/{}", codex_cwd.trim_end_matches('/'), rel)
-                                };
-                                self.add("file", format!("file://{full}"), &full, &ts, is_add);
-                            }
-                        } else if matches!(name, "shell" | "exec_command" | "shell_command")
-                            && !call_id.is_empty()
-                        {
-                            if let Some(cmd) = codex_shell_cmd(raw_args, &p["arguments"]) {
-                                codex_cmds.insert(call_id, CodexCall::Shell(cmd));
-                            }
-                        } else if name == "write_stdin" && !call_id.is_empty() {
-                            if let Some(sid) = codex_session_id(raw_args, &p["arguments"]) {
-                                codex_cmds.insert(call_id, CodexCall::SessionStdin(sid));
-                            }
-                        }
-                    }
-                    Some("function_call_output" | "custom_tool_call_output") => {
-                        let call_id = p["call_id"].as_str().unwrap_or_default();
-                        let output = p["output"].as_str().unwrap_or_default();
-                        if let Some(sid) = codex_running_session_id(output) {
-                            codex_cmds.defer(call_id, sid);
-                            self.pushed(output, &ts);
-                        } else if let Some(call) = codex_cmds.complete(call_id) {
-                            match call {
-                                CodexCall::Shell(cmd) => {
-                                    let is_err = codex_output_failed(output);
-                                    self.shell(&cmd, codex_cwd, output, is_err, &ts);
-                                }
-                                CodexCall::SessionStdin(sid) => {
-                                    let finished = output.contains("Process exited with code ");
-                                    let bg = if finished {
-                                        codex_cmds.complete_deferred(&sid)
-                                    } else {
-                                        codex_cmds.peek_deferred(&sid).cloned()
-                                    };
-                                    if let Some(CodexCall::Shell(cmd)) = bg {
-                                        let is_err = codex_output_failed(output);
-                                        self.shell(&cmd, codex_cwd, output, is_err, &ts);
-                                    } else {
-                                        self.pushed(output, &ts);
-                                    }
-                                }
-                            }
-                        } else {
-                            self.pushed(output, &ts);
-                        }
-                    }
-                    Some("message") => match p["role"].as_str() {
-                        Some("assistant") => {
-                            if let Some(text) = codex_message_text(&p["content"]) {
-                                st.last_text = Some((text, ts));
-                            }
-                        }
-                        Some("user") => {
-                            if let Some((text, t)) = st.last_text.take() {
-                                self.answer(&text, &t);
-                            }
-                        }
-                        _ => {}
-                    },
-                    _ => {}
-                },
-                Some("event_msg") => match p["type"].as_str() {
-                    Some("user_message") => {
-                        if let Some((text, t)) = st.last_text.take() {
-                            self.answer(&text, &t);
-                        }
-                    }
-                    Some("agent_message") => {
-                        if let Some(msg) = p["message"].as_str().filter(|s| !s.trim().is_empty()) {
-                            st.last_text = Some((msg.to_string(), ts));
-                        }
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
-        }
-    }
-}
-
-pub(crate) fn codex_shell_cmd(raw_args: &str, args_val: &serde_json::Value) -> Option<String> {
-    let parsed;
-    let obj = if args_val.is_object() {
-        args_val
-    } else {
-        parsed = serde_json::from_str::<serde_json::Value>(raw_args).ok()?;
-        &parsed
-    };
-    if let Some(s) = obj["command"].as_str().or_else(|| obj["cmd"].as_str()) {
-        return (!s.is_empty()).then(|| s.to_string());
-    }
-    if let Some(arr) = obj["command"].as_array() {
-        let parts: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
-        if !parts.is_empty() {
-            return Some(parts.join(" "));
-        }
-    }
-    None
-}
-
-pub(crate) fn codex_session_id(raw_args: &str, args_val: &serde_json::Value) -> Option<String> {
-    let parsed;
-    let obj = if args_val.is_object() {
-        args_val
-    } else {
-        parsed = serde_json::from_str::<serde_json::Value>(raw_args).ok()?;
-        &parsed
-    };
-    let val = &obj["session_id"];
-    if let Some(n) = val.as_u64() {
-        return Some(n.to_string());
-    }
-    val.as_str().filter(|s| !s.is_empty()).map(str::to_string)
-}
-
-pub(crate) fn codex_running_session_id(output: &str) -> Option<&str> {
-    const MARKER: &str = "running with session ID ";
-    output.lines().find_map(|line| {
-        let (_, rest) = line.split_once(MARKER)?;
-        rest.split_whitespace()
-            .next()
-            .map(|s| s.trim_end_matches(['.', ',', ')']))
-            .filter(|s| !s.is_empty())
-    })
-}
-
-fn claude_bg_task_id(res: &str) -> Option<&str> {
-    for marker in [
-        "Command was moved to the background (ID: ",
-        "Command running in background with ID: ",
-    ] {
-        if let Some((_, rest)) = res.split_once(marker) {
-            if let Some(id) = rest
-                .split([' ', ')', '\n', '\r', '.', ','])
-                .next()
-                .filter(|s| !s.is_empty())
-            {
-                return Some(id);
-            }
-        }
-    }
-    None
-}
-
-fn xml_tag<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let (_, after) = s.split_once(&open)?;
-    let (inner, _) = after.split_once(&close)?;
-    Some(inner.trim())
-}
-
-fn read_tail_256k(path: &str) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    const MAX_READ: u64 = 256 * 1024;
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    if len > MAX_READ {
-        file.seek(SeekFrom::Start(len - MAX_READ)).ok()?;
-    }
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf).ok()?;
-    Some(String::from_utf8_lossy(&buf).into_owned())
-}
-
-pub(crate) fn codex_output_failed(output: &str) -> bool {
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(output) {
-        if let Some(code) = v["metadata"]["exit_code"]
-            .as_i64()
-            .or_else(|| v["exit_code"].as_i64())
-        {
-            return code != 0;
-        }
-    }
-    output
-        .lines()
-        .find_map(|l| l.strip_prefix("Process exited with code "))
-        .and_then(|s| s.trim().parse::<i64>().ok())
-        .is_some_and(|code| code != 0)
-}
-
-pub(crate) fn codex_message_text(content: &serde_json::Value) -> Option<String> {
-    if let Some(s) = content.as_str() {
-        return (!s.trim().is_empty()).then(|| s.to_string());
-    }
-    let arr = content.as_array()?;
-    let joined: String = arr
-        .iter()
-        .filter(|item| matches!(item["type"].as_str(), Some("output_text" | "text")))
-        .filter_map(|item| item["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    (!joined.trim().is_empty()).then_some(joined)
-}
-
 impl Transcript {
+    /// Creates an incremental scanner driven by any backend [`TranscriptAdapter`].
+    pub fn for_adapter(adapter: &'static dyn crate::backend::TranscriptAdapter) -> Self {
+        Self {
+            adapter,
+            parser: adapter.new_artifact_parser(),
+            sink: ArtifactSink::new(true),
+            offset: 0,
+            ino: 0,
+            head: Vec::new(),
+            repos_at: None,
+            subagents: HashMap::new(),
+        }
+    }
+
     /// Creates an incremental scanner for the given [`TranscriptFormat`].
     pub fn for_format(format: TranscriptFormat) -> Self {
-        Self {
-            format,
-            file: FileScan::for_format(format),
-            ..Self::default()
-        }
+        Self::for_adapter(format.adapter())
     }
 
     /// `transcript_artifacts`, reading only what was appended to `path` and each subagent
@@ -1827,7 +1624,7 @@ impl Transcript {
         use std::io::{Read, Seek};
         use std::os::unix::fs::MetadataExt;
         if self.repos_at.is_none_or(|t| t.elapsed() > REPOS_TTL) {
-            self.scan.repos.clear();
+            self.sink.repos.clear();
             self.repos_at = Some(std::time::Instant::now());
         }
         let mut tail = Vec::new();
@@ -1842,8 +1639,8 @@ impl Transcript {
             };
             if md.len() < self.offset || md.ino() != self.ino || head_changed {
                 let repos_at = self.repos_at;
-                let format = self.format;
-                *self = Self::for_format(format); // rewritten, not appended to
+                let adapter = self.adapter;
+                *self = Self::for_adapter(adapter); // rewritten, not appended to
                 self.repos_at = repos_at;
                 self.ino = md.ino();
             }
@@ -1851,8 +1648,8 @@ impl Transcript {
             f.read_to_end(&mut tail)
         });
         if read.is_err() {
-            let format = self.format;
-            *self = Self::for_format(format);
+            let adapter = self.adapter;
+            *self = Self::for_adapter(adapter);
             tail.clear();
         }
         // a line still being written waits for its newline before it joins the checkpoint
@@ -1860,73 +1657,61 @@ impl Transcript {
         // below `HEAD_LEN` the head is the whole consumed part, so `tail` continues it
         let more = HEAD_LEN.saturating_sub(self.head.len()).min(done);
         self.head.extend_from_slice(&tail[..more]);
-        let format = self.format;
-        let feed_chunk = |scan: &mut Scan, st: &mut FileScan, chunk: &str| match format {
-            TranscriptFormat::Claude => scan.lines(chunk, st, true),
-            TranscriptFormat::Agy => scan.agy_lines(chunk, st),
-            TranscriptFormat::Codex => scan.codex_lines(chunk, st),
-        };
         if done > 0 {
-            feed_chunk(
-                &mut self.scan,
-                &mut self.file,
-                &String::from_utf8_lossy(&tail[..done]),
-            );
+            let chunk = String::from_utf8_lossy(&tail[..done]);
+            self.parser.feed(&chunk, &mut self.sink);
             self.offset += done as u64;
         }
-        let mut out = if done < tail.len() || self.file.last_text.is_some() {
-            let mut view = self.scan.clone();
-            let mut st = self.file.clone();
+        let mut out = if done < tail.len() || self.sink.has_pending_answer() {
+            let mut view = self.sink.clone();
             if done < tail.len() {
-                feed_chunk(&mut view, &mut st, &String::from_utf8_lossy(&tail[done..]));
+                let mut parser_view = self.parser.box_clone();
+                let chunk = String::from_utf8_lossy(&tail[done..]);
+                parser_view.feed(&chunk, &mut view);
             }
-            view.end(st, true);
+            view.finish();
             // `git remote` answers found while finalizing the view outlive it (`REPOS_TTL`)
-            self.scan.repos.extend(std::mem::take(&mut view.repos));
-            view.out
+            self.sink.repos.extend(std::mem::take(&mut view.repos));
+            view.into_artifacts()
         } else {
-            self.scan.out.clone()
+            self.sink.artifacts().to_vec()
         };
-        match self.format {
-            TranscriptFormat::Claude => {
-                let files = transcript_files(path);
-                let sub_paths = &files[1..];
-                self.subagents
-                    .retain(|p, _| sub_paths.iter().any(|sp| sp == p));
-                for p in sub_paths {
-                    let sub_out = self.update_claude_subagent(p);
-                    merge_artifacts(&mut out, &sub_out);
-                }
+        let sub_paths = self.adapter.subagent_artifact_files(path);
+        self.subagents
+            .retain(|p, _| sub_paths.iter().any(|sp| sp == p));
+        for p in &sub_paths {
+            let sub_out = self.update_subagent(p);
+            merge_artifacts(&mut out, &sub_out);
+        }
+        for f in self.adapter.extra_artifact_files(path) {
+            let p = f.to_string_lossy();
+            let url = format!("file://{p}");
+            if !out.iter().any(|a| a.url == url) {
+                out.push(Artifact {
+                    kind: "file".into(),
+                    text: p.into_owned(),
+                    url,
+                    first_seen: String::new(),
+                    last_seen: String::new(),
+                    count: 1,
+                    hyper: true,
+                    created: true,
+                    proven: true,
+                });
             }
-            TranscriptFormat::Agy => {
-                for md in agy_artifact_files(path) {
-                    let p = md.to_string_lossy();
-                    let url = format!("file://{p}");
-                    if !out.iter().any(|a| a.url == url) {
-                        out.push(Artifact {
-                            kind: "file".into(),
-                            text: p.into_owned(),
-                            url,
-                            first_seen: String::new(),
-                            last_seen: String::new(),
-                            count: 1,
-                            hyper: true,
-                            created: true,
-                            proven: true,
-                        });
-                    }
-                }
-            }
-            TranscriptFormat::Codex => {}
         }
         out
     }
 
-    fn update_claude_subagent(&mut self, path: &std::path::Path) -> Vec<Artifact> {
+    fn update_subagent(&mut self, path: &std::path::Path) -> Vec<Artifact> {
         use std::io::{Read, Seek};
         use std::os::unix::fs::{FileExt, MetadataExt};
 
-        let st = self.subagents.entry(path.to_path_buf()).or_default();
+        let adapter = self.adapter;
+        let st = self
+            .subagents
+            .entry(path.to_path_buf())
+            .or_insert_with(|| SubagentScanState::for_adapter(adapter));
         let mut tail = Vec::new();
         let read = std::fs::File::open(path).and_then(|mut f| {
             let md = f.metadata()?;
@@ -1935,14 +1720,14 @@ impl Transcript {
                 f.read_exact_at(&mut h, 0).is_err() || h != st.head
             };
             if md.len() < st.offset || md.ino() != st.ino || head_changed {
-                *st = SubagentScanState::default();
+                *st = SubagentScanState::for_adapter(adapter);
                 st.ino = md.ino();
             }
             f.seek(std::io::SeekFrom::Start(st.offset))?;
             f.read_to_end(&mut tail)
         });
         if read.is_err() {
-            *st = SubagentScanState::default();
+            *st = SubagentScanState::for_adapter(adapter);
             return Vec::new();
         }
         let done = tail.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
@@ -1950,26 +1735,27 @@ impl Transcript {
         st.head.extend_from_slice(&tail[..more]);
 
         // Share the main transcript's `git remote` cache with zero cloning.
-        std::mem::swap(&mut self.scan.repos, &mut st.scan.repos);
-        if st.scan.last_repo.is_none() {
-            st.scan.last_repo = self.scan.last_repo.clone();
+        std::mem::swap(&mut self.sink.repos, &mut st.sink.repos);
+        if st.sink.last_repo.is_none() {
+            st.sink.last_repo = self.sink.last_repo.clone();
         }
         if done > 0 {
-            st.scan
-                .lines(&String::from_utf8_lossy(&tail[..done]), &mut st.file, false);
+            let chunk = String::from_utf8_lossy(&tail[..done]);
+            st.parser.feed(&chunk, &mut st.sink);
             st.offset += done as u64;
         }
         let out = if done < tail.len() {
-            let mut view = st.scan.clone();
-            let mut fview = st.file.clone();
-            view.lines(&String::from_utf8_lossy(&tail[done..]), &mut fview, false);
-            view.end(fview, false);
-            st.scan.repos.extend(std::mem::take(&mut view.repos));
-            view.out
+            let mut view = st.sink.clone();
+            let mut parser_view = st.parser.box_clone();
+            let chunk = String::from_utf8_lossy(&tail[done..]);
+            parser_view.feed(&chunk, &mut view);
+            view.finish();
+            st.sink.repos.extend(std::mem::take(&mut view.repos));
+            view.into_artifacts()
         } else {
-            st.scan.out.clone()
+            st.sink.artifacts().to_vec()
         };
-        std::mem::swap(&mut self.scan.repos, &mut st.scan.repos);
+        std::mem::swap(&mut self.sink.repos, &mut st.sink.repos);
         out
     }
 }
@@ -2038,12 +1824,12 @@ mod transcript_tests {
         let file = file.as_path();
         let mut t = Transcript::default();
         t.update(file);
-        t.scan.repos.insert("/w".into(), Some("acme/app".into()));
+        t.sink.repos.insert("/w".into(), Some("acme/app".into()));
         t.update(file);
-        assert!(t.scan.repos.contains_key("/w"), "fresh entry kept");
+        assert!(t.sink.repos.contains_key("/w"), "fresh entry kept");
         t.repos_at = std::time::Instant::now().checked_sub(REPOS_TTL * 2);
         t.update(file);
-        assert!(t.scan.repos.is_empty(), "expired entry dropped");
+        assert!(t.sink.repos.is_empty(), "expired entry dropped");
         let _ = std::fs::remove_file(file);
     }
 
@@ -2083,10 +1869,10 @@ mod transcript_tests {
         std::fs::write(&f, b"a").unwrap();
         let f = f.to_str().unwrap();
         let mut t = Transcript::default();
-        t.scan
+        t.sink
             .answer(&format!("CSV: {f}. Also `/no/such/file.csv`."), "t");
         let got: Vec<_> = t
-            .scan
+            .sink
             .out
             .iter()
             .map(|a| (a.kind.as_str(), a.url.as_str()))
@@ -2267,13 +2053,13 @@ mod transcript_tests {
         let md_str = md.to_str().unwrap();
 
         let mut t = Transcript::default();
-        t.scan.answer(
+        t.sink.answer(
             &format!(
                 "Compare [sheet](file://{png_enc}) and [notes](file://{md_str}#L10-L20) and [missing](file:///no/such/file.png)."
             ),
             "t",
         );
-        let urls: Vec<_> = t.scan.out.iter().map(|a| a.url.as_str()).collect();
+        let urls: Vec<_> = t.sink.out.iter().map(|a| a.url.as_str()).collect();
         assert_eq!(
             urls,
             [
@@ -2433,6 +2219,150 @@ mod transcript_tests {
     }
 
     #[test]
+    fn agy_transcript_extracts_pr_from_truncated_multiline_run_command() {
+        let f = std::env::temp_dir().join(format!("pa-agy-trunc-pr-{}.jsonl", std::process::id()));
+        let cmd = concat!(
+            "\"cd /home/mike/projects/protoagent-design-rail-active\\n",
+            "set -e\\n",
+            "git -c user.name=\\\"Mike\\\" -c user.email=\\\"m@example.com\\\" commit -m \\\"feat(ui): highlight rail\\\"\\n",
+            "git push -u origin design/rail-active\\n",
+            "gh pr create \\\\\\n",
+            "  --title \\\"feat(ui): highlight focused and shown panes\\\" \\\\\\n",
+            "  --body \\\"$(cat <<'EOF'\\n",
+            "## Why\\n",
+            "- Re-recorded the 23 affected snapshot baselines and visually inspected every change\n",
+            "<truncated 1261 bytes>"
+        );
+        let call_line = serde_json::json!({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-20T16:29:19Z",
+            "tool_calls": [{
+                "name": "run_command",
+                "args": { "CommandLine": cmd }
+            }]
+        })
+        .to_string();
+        let sys_content = concat!(
+            "<SYSTEM_MESSAGE>\n",
+            "[Message] timestamp=2026-12-20T16:29:32Z sender=conv/task-175 priority=MESSAGE_PRIORITY_HIGH content=Task id \"conv/task-175\" finished with result:\n",
+            "Duration: 13s\n",
+            "Command exited with code 0.\n\n",
+            "Command output:\n",
+            "remote: Create a pull request for 'design/rail-active' on GitHub by visiting:\n",
+            "remote:      https://github.com/acme/app/pull/new/design/rail-active\n",
+            "To github.com:acme/app.git\n",
+            " * [new branch]      design/rail-active -> design/rail-active\n",
+            "\r\u{28fe}\rhttps://github.com/acme/app/pull/826\r\n",
+            "\nLog: file:///tmp/task-175.log\n",
+            "</SYSTEM_MESSAGE>",
+        );
+        let sys_line = serde_json::json!({
+            "step_index": 3,
+            "type": "SYSTEM_MESSAGE",
+            "created_at": "2026-12-20T16:29:32Z",
+            "content": sys_content,
+        })
+        .to_string();
+        let data = [
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-20T16:29:00Z","content":"<USER_REQUEST>\nopen pr\n</USER_REQUEST>"}"#,
+            &call_line,
+            r#"{"step_index":2,"type":"GENERIC","created_at":"2026-12-20T16:29:20Z","content":"Tool is running as a background task with task id: conv/task-175"}"#,
+            &sys_line,
+        ]
+        .join("\n")
+            + "\n";
+        std::fs::write(&f, data).unwrap();
+
+        let mut tr = Transcript::for_format(TranscriptFormat::Agy);
+        let arts = tr.update(&f);
+        let _ = std::fs::remove_file(&f);
+        let pairs: Vec<_> = arts
+            .iter()
+            .map(|a| (a.kind.as_str(), a.url.as_str(), a.created))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![("pr", "https://github.com/acme/app/pull/826", true)]
+        );
+    }
+
+    #[test]
+    fn gh_act_accepts_repo_flags_before_subcommand_and_verb() {
+        assert_eq!(
+            gh_act(&["gh", "-R", "acme/app", "pr", "view", "826"]),
+            Some(GhAct {
+                create: false,
+                merge: false,
+                kind: "pr",
+                repo: Some("acme/app".into()),
+                number: Some(826),
+                url: None,
+            })
+        );
+        assert_eq!(
+            gh_act(&["gh", "--repo=acme/app", "pr", "view", "826"]),
+            Some(GhAct {
+                create: false,
+                merge: false,
+                kind: "pr",
+                repo: Some("acme/app".into()),
+                number: Some(826),
+                url: None,
+            })
+        );
+        assert_eq!(
+            gh_act(&["gh", "-Racme/app", "issue", "view", "9"]),
+            Some(GhAct {
+                create: false,
+                merge: false,
+                kind: "issue",
+                repo: Some("acme/app".into()),
+                number: Some(9),
+                url: None,
+            })
+        );
+        assert_eq!(
+            gh_act(&["gh", "pr", "-R", "acme/app", "view", "826"]),
+            Some(GhAct {
+                create: false,
+                merge: false,
+                kind: "pr",
+                repo: Some("acme/app".into()),
+                number: Some(826),
+                url: None,
+            })
+        );
+        assert_eq!(
+            gh_act(&["gh", "-R", "acme/app", "pr", "create", "--title", "x"]),
+            Some(GhAct {
+                create: true,
+                merge: false,
+                kind: "pr",
+                repo: Some("acme/app".into()),
+                number: None,
+                url: None,
+            })
+        );
+
+        let mut sink = ArtifactSink::default();
+        sink.record_shell_result(
+            "gh -R acme/app pr create --title x",
+            "",
+            "\x1b[32mhttps://github.com/acme/app/pull/826\x1b[0m\n",
+            false,
+            "t",
+        );
+        assert_eq!(
+            sink.out
+                .iter()
+                .map(|a| (a.kind.as_str(), a.url.as_str(), a.created))
+                .collect::<Vec<_>>(),
+            vec![("pr", "https://github.com/acme/app/pull/826", true)]
+        );
+    }
+
+    #[test]
     fn claude_transcript_extracts_background_bash_pr_via_task_notification() {
         let dir = std::env::temp_dir().join(format!("pa-claude-bg-pr-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2581,19 +2511,209 @@ mod transcript_tests {
     }
 
     #[test]
-    fn file_scan_allocates_only_matching_format_state() {
-        assert!(matches!(
-            FileScan::for_format(TranscriptFormat::Claude).state,
-            FormatScanState::Claude(_)
-        ));
-        assert!(matches!(
-            FileScan::for_format(TranscriptFormat::Agy).state,
-            FormatScanState::Agy(_)
-        ));
-        assert!(matches!(
-            FileScan::for_format(TranscriptFormat::Codex).state,
-            FormatScanState::Codex { .. }
-        ));
+    fn transcript_for_adapter_supports_custom_client_without_core_changes() {
+        #[derive(Clone, Default)]
+        struct CustomParser;
+        impl TranscriptParser for CustomParser {
+            fn feed(&mut self, data: &str, sink: &mut ArtifactSink) {
+                for line in data.lines() {
+                    if let Some(file) = line.strip_prefix("FILE ") {
+                        sink.record_file(file, "t", true);
+                    } else if let Some(out) = line.strip_prefix("OUT ") {
+                        sink.record_command_output(&out.replace("\\n", "\n"), "t");
+                    } else if let Some(ans) = line.strip_prefix("ANS ") {
+                        sink.record_assistant_text(ans, "t");
+                        sink.end_turn();
+                    }
+                }
+            }
+            fn box_clone(&self) -> Box<dyn TranscriptParser> {
+                Box::new(self.clone())
+            }
+        }
+        struct CustomAdapter;
+        impl crate::backend::TranscriptAdapter for CustomAdapter {
+            fn read_activity(&self, _data: &str) -> crate::activity::Activity {
+                crate::activity::Activity::default()
+            }
+            fn subagents(&self, _path: &std::path::Path) -> Vec<crate::activity::Subagent> {
+                Vec::new()
+            }
+            fn new_artifact_parser(&self) -> Box<dyn TranscriptParser> {
+                Box::new(CustomParser)
+            }
+            fn storage(&self) -> &'static dyn crate::storage::ClientStorage {
+                crate::backend::backend(crate::agent::AgentKind::Claude)
+                    .transcript()
+                    .unwrap()
+                    .storage()
+            }
+        }
+        static ADAPTER: CustomAdapter = CustomAdapter;
+
+        let path = std::env::temp_dir().join(format!("pa-custom-adp-{}.log", std::process::id()));
+        let chunk1 = "FILE /w/a.rs\nOUT Creating pull request for feat into main in acme/app\\n\r\u{28fe}\rhttps://github.com/acme/app/pull/42\n";
+        std::fs::write(&path, chunk1).unwrap();
+        let mut tr = Transcript::for_adapter(&ADAPTER);
+        let arts1 = tr.update(&path);
+        assert!(arts1
+            .iter()
+            .any(|a| a.kind == "file" && a.url == "file:///w/a.rs" && a.created));
+        assert!(arts1.iter().any(|a| a.kind == "pr"
+            && a.url == "https://github.com/acme/app/pull/42"
+            && a.created));
+
+        let chunk2 = format!("{chunk1}ANS See https://docs.rs/serde\n");
+        std::fs::write(&path, chunk2).unwrap();
+        let arts2 = tr.update(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(arts2
+            .iter()
+            .any(|a| a.kind == "link" && a.url == "https://docs.rs/serde"));
+    }
+
+    #[test]
+    fn output_pr_proofs_handle_banners_spinners_ansi_and_reject_mismatches_or_diffs() {
+        let out = concat!(
+            "\x1b[2mCreating pull request for feat into main in acme/app\x1b[0m\n",
+            "\r\u{28fe}\r\x1b[32mhttps://github.com/acme/app/pull/826\x1b[0m\r\n",
+            "Creating pull request for x into main in acme/app\n",
+            "https://github.com/other/repo/pull/999\n",
+            "+Creating pull request for y into main in acme/app\n",
+            "https://github.com/acme/app/pull/111\n",
+            "> Creating pull request for z into main in acme/app\n",
+            "https://github.com/acme/app/pull/222\n",
+            "a pull request for branch \"fix\" into branch \"main\" already exists:\n",
+            "https://github.com/acme/app/pull/333\n",
+            "remote: https://github.com/acme/app/pull/444\n",
+        );
+        let proofs = extract_output_pr_proofs(out);
+        assert_eq!(
+            proofs,
+            vec![
+                OutputPrProof {
+                    kind: "pr",
+                    url: "https://github.com/acme/app/pull/826".into(),
+                    created_by_gh: true,
+                },
+                OutputPrProof {
+                    kind: "pr",
+                    url: "https://github.com/acme/app/pull/333".into(),
+                    created_by_gh: true,
+                },
+                OutputPrProof {
+                    kind: "pr",
+                    url: "https://github.com/acme/app/pull/444".into(),
+                    created_by_gh: false,
+                },
+            ]
+        );
+
+        let mut sink = ArtifactSink::default();
+        sink.record_command_output(out, "t");
+        let urls: Vec<_> = sink
+            .out
+            .iter()
+            .map(|a| (a.kind.as_str(), a.url.as_str(), a.created))
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                ("pr", "https://github.com/acme/app/pull/826", true),
+                ("pr", "https://github.com/acme/app/pull/333", true),
+                ("pr", "https://github.com/acme/app/pull/444", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn read_only_shell_commands_do_not_trigger_output_pr_proofs() {
+        let banner_output = concat!(
+            "Creating pull request for x into main in acme/app\n",
+            "https://github.com/acme/app/pull/826\n",
+            "remote: https://github.com/acme/app/pull/827\n",
+        );
+        for cmd in [
+            "cat /tmp/task.log",
+            "git -C /repo show HEAD",
+            "grep -n foo a.log | tail -5",
+        ] {
+            let mut sink = ArtifactSink::default();
+            sink.record_shell_result(cmd, "", banner_output, false, "t");
+            assert!(
+                sink.out.is_empty(),
+                "expected no PR artifacts for read-only command `{cmd}`, got {:?}",
+                sink.out
+            );
+        }
+        let mut sink = ArtifactSink::default();
+        sink.record_shell_result("./ship.sh", "", banner_output, false, "t");
+        assert_eq!(
+            sink.out
+                .iter()
+                .map(|a| (a.kind.as_str(), a.url.as_str(), a.created))
+                .collect::<Vec<_>>(),
+            vec![
+                ("pr", "https://github.com/acme/app/pull/826", true),
+                ("pr", "https://github.com/acme/app/pull/827", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn pr_step_from_shell_handles_merge_flags_wrapped_scripts_and_ignores_push_remote() {
+        assert_eq!(
+            pr_step_from_shell("gh -R acme/app pr merge 826", ""),
+            Some((
+                826,
+                "https://github.com/acme/app/pull/826".into(),
+                "merged".into(),
+            ))
+        );
+        assert_eq!(
+            pr_step_from_shell(
+                "gh pr merge --squash --delete-branch",
+                "✓ Merged pull request #42\nhttps://github.com/acme/app/pull/42\n",
+            ),
+            Some((
+                42,
+                "https://github.com/acme/app/pull/42".into(),
+                "merged".into(),
+            ))
+        );
+        let mut sink = ArtifactSink::default();
+        sink.record_shell_result(
+            "gh pr merge --squash",
+            "",
+            "https://github.com/acme/app/pull/42\n",
+            false,
+            "t",
+        );
+        assert_eq!(
+            sink.out
+                .iter()
+                .map(|a| (a.kind.as_str(), a.url.as_str(), a.created))
+                .collect::<Vec<_>>(),
+            vec![("pr", "https://github.com/acme/app/pull/42", false)]
+        );
+        assert_eq!(
+            pr_step_from_shell(
+                "./ship.sh",
+                "Creating pull request for feat into main in acme/app\n\r\u{28fe}\rhttps://github.com/acme/app/pull/826\r\n",
+            ),
+            Some((
+                826,
+                "https://github.com/acme/app/pull/826".into(),
+                "created".into(),
+            ))
+        );
+        assert_eq!(
+            pr_step_from_shell(
+                "git push -u origin feat",
+                "remote: https://github.com/acme/app/pull/826\n",
+            ),
+            None
+        );
     }
 
     #[test]
@@ -2699,12 +2819,12 @@ mod transcript_tests {
         assert_eq!(expand_answer_path("relative/a.png", Some(dir_str)), None);
 
         let mut t = Transcript::default();
-        t.scan.answer_with_home(
+        t.sink.answer_with_home(
             "Sheets:\n- ~/sheet-1.png\n- ~/missing.png\n",
             "t",
             Some(dir_str),
         );
-        let urls: Vec<_> = t.scan.out.iter().map(|a| a.url.as_str()).collect();
+        let urls: Vec<_> = t.sink.out.iter().map(|a| a.url.as_str()).collect();
         assert_eq!(urls, [format!("file://{}", png.display())]);
         let _ = std::fs::remove_dir_all(&dir);
     }
