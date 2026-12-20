@@ -283,6 +283,12 @@ impl App {
                 for st in states.map(|(_, st)| st).chain([&mut n.live]) {
                     st.set_sessions_with_index(&n.sessions, &index);
                 }
+                if !self.rail.tab_colors_cleared.is_empty() {
+                    let live = &n.live;
+                    self.rail.tab_colors_cleared.retain(|k| {
+                        k.node != node || live.info_of(&k.id).is_some_and(|i| i.color.is_some())
+                    });
+                }
                 self.push_local_colors(&node)
             }
             DaemonMsg::HomeLoaded(node, h) => {

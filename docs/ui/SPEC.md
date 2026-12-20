@@ -133,14 +133,18 @@ Mockup `docs/ui/mockup/pipeline.html`, code `views/run.rs`, `components/pipeline
 
 ### 4.4 Terminal (embedded; tab groups, like VS Code editor groups)
 - The window is split into groups (`pane_grid`), each with its own tab strip; one session is in one
-  tab. Shown tab — terminal background and top line (bright in the active group); ✕ on each
+  tab. Shown tab — terminal background and top line (bright in the active group); a session's colour
+  tag tints its tab across main, split, and detached group windows (16% over `CANVAS` when inactive,
+  matching the rail; 24% over `TERM_BG` when active, keeping the 2px top accent line and bright text;
+  `pane_head` stays neutral; tool tabs stay untinted). ✕ on each
   tab (and middle mouse button) — close tab = detach, agent keeps running; last tab closes the group.
   Layout is restored on startup, including remote node tabs (node is stored in `ui.json`);
   legacy `ui.json` (one tab per session) merges into the first tab's group.
 - Clicking a session (rail, table) — preview, like in VS Code: temporary tab in the active group with
   muted italic name, replaced by the next click. The tab stays open when typed into, on
   double-click (on tab or rail row), on drag, and on explicit open (palette,
-  row menu → Open). Right-click on tab: Keep open, Close others, Close all.
+  row menu → Open). Right-click on tab: Keep open, Close others, Close all, and colour tag picker
+  for session tabs.
 - An open session is marked in the rail with its group number (ordered left-to-right, top-to-bottom);
   the number is bright while its tab is visible on screen.
 - A tab can be dragged onto another tab (inserts before it, left bar shows target slot) or onto the
@@ -162,8 +166,9 @@ Mockup `docs/ui/mockup/pipeline.html`, code `views/run.rs`, `components/pipeline
   (agents keep running). Group numbers in the rail span across all windows. Dragging tabs between
   windows is not supported (iced). On restart, group windows reopen with their groups.
 - A collapsed project in the rail shows in its header the group numbers where its sessions are open.
-- An inactive tab whose session is waiting for the user has a top line in the waiting color; the hidden
-  tab counter uses the same color if any hidden tab is waiting.
+- An inactive tab whose session is waiting for the user has a top line in the waiting color (taking
+  priority over the session's colour tag); the hidden tab counter uses the same color if any hidden
+  tab is waiting.
 - Explicit session open — tab in the active group; side-by-side — drag-and-drop onto a group edge, or ⇧+click: new group on the right (a session from another group moves there with its
   terminal). Group tabs cycle with `Ctrl+Tab`; a single group can hold sessions from different nodes.
 - A tab (or session from the rail) can be dropped onto a group: center — as a tab in it, edge —

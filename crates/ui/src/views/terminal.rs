@@ -209,7 +209,7 @@ const STRIP: crate::strip::Metrics = crate::strip::Metrics {
 /// A group's tabs in `width` (`strip::Layout`): the names shrink to fit (VS Code's "shrink");
 /// past the minimum the strip scrolls by the pixel (wheel, touchpad), the active tab kept in
 /// view; counters over the ends say how many are hidden (a click brings the next one forward).
-fn tab_strip<'a>(
+pub(crate) fn tab_strip<'a>(
     app: &'a App,
     pane: At,
     grp: &'a crate::workspace::Group,
@@ -397,8 +397,12 @@ fn group_tab<'a>(
     let select = Msg::Pane(PaneMsg::TabPress(pane, i));
     let accent = if focused { FG } else { FG_3 };
     // VS Code's tabs: the shown one takes the terminal's ground and a top line, bright in the
-    // focused group
-    let bg = if on { TERM_BG } else { CANVAS };
+    // focused group; a colour tag tints the tab opaquely so split-pane focus (`OVERLAY`) does
+    // not wash it out and adjacent same-coloured tabs stay distinct
+    let bg = app
+        .tab_color(key)
+        .and_then(|c| theme::tab_tag_bg(c, on))
+        .unwrap_or(if on { TERM_BG } else { CANVAS });
     // a hidden tab whose session waits for the user: its top line in the wait colour
     let waiting = v.as_ref().and_then(|v| components::wait_ring(v.state));
     let line = match (on, waiting) {
@@ -406,20 +410,27 @@ fn group_tab<'a>(
         (false, Some(w)) => w,
         (false, None) => bg,
     };
-    let top = container(space::horizontal())
-        .width(Length::Fill)
-        .height(2)
-        .style(move |_| surface(line, iced::Color::TRANSPARENT, 0.0));
-    let body = container(iced::widget::stack![face, top])
-        .style(move |_| surface(bg, iced::Color::TRANSPARENT, 0.0));
-    // a dragged session over this tab lands before it: a bar on its left edge
+    // a dragged session over this tab lands before it: a bar on its left edge; keep its 2px
+    // inset in the row (`STRIP.chrome` counts it) while letting the top line span the full width
     let over = app.dragged().is_some()
         && app.tab_drag.over == Some((pane, crate::workspace::Zone::Tab(i)));
     let bar = container(space::horizontal())
         .width(2)
         .height(TAB_H)
-        .style(move |_| surface(if over { FG } else { bg }, iced::Color::TRANSPARENT, 0.0));
-    let body = row![bar, body];
+        .style(move |_| {
+            surface(
+                if over { FG } else { iced::Color::TRANSPARENT },
+                iced::Color::TRANSPARENT,
+                0.0,
+            )
+        });
+    let content = row![space::horizontal().width(2), face];
+    let top = container(space::horizontal())
+        .width(Length::Fill)
+        .height(2)
+        .style(move |_| surface(line, iced::Color::TRANSPARENT, 0.0));
+    let body = container(iced::widget::stack![content, top, bar])
+        .style(move |_| surface(bg, iced::Color::TRANSPARENT, 0.0));
     let mut tab = iced::widget::mouse_area(body)
         .on_press(select)
         .on_middle_press(Msg::Pane(PaneMsg::Close(Some(key.clone()))))
@@ -432,12 +443,12 @@ fn group_tab<'a>(
             .on_exit(Msg::Pane(PaneMsg::DropLeave(pane, z)))
             .on_release(Msg::Pane(PaneMsg::Drop(pane, z)));
     }
-    let menu = (app.tab_drag.menu == Some((pane, i))).then(|| tab_menu(app, pane, i, preview));
+    let menu = (app.tab_drag.menu == Some((pane, i))).then(|| tab_menu(app, pane, i, key, preview));
     crate::w::popover(tab, menu, Msg::Pane(PaneMsg::TabMenu(None)))
 }
 
 /// A tab's right-click menu: keep a preview, close it, the others, or the whole group.
-fn tab_menu<'a>(app: &App, pane: At, i: usize, preview: bool) -> El<'a> {
+fn tab_menu<'a>(app: &App, pane: At, i: usize, key: &SessionKey, preview: bool) -> El<'a> {
     let item = |l: &str, m: Msg| -> El<'a> {
         components::area(
             container(t(l.to_string(), T_BODY, FG)).padding([SP1, SP2]),
@@ -470,6 +481,11 @@ fn tab_menu<'a>(app: &App, pane: At, i: usize, preview: bool) -> El<'a> {
     for cmd in moves {
         let m = Msg::Pane(PaneMsg::Layout(Some((pane, i)), cmd));
         c = c.push(item(&cmd.label(panes.len()), m));
+    }
+    if !key.is_tool_tab() {
+        c = c
+            .push(container(components::hline()).padding([SP1, 0.0]))
+            .push(super::project::color_dots(key, app.tab_color(key)));
     }
     components::boxed(c, OVERLAY, LINE, R_L).padding(SP1).into()
 }
