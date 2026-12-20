@@ -326,7 +326,7 @@ impl Engine {
         if !(alive && idle && !waiting && turn_seq > 0) {
             return;
         }
-        let (step, attempt, handoff_path) = {
+        let (step, attempt, requires_verdict, handoff_path) = {
             let Some(run) = self.active.get(path) else {
                 return;
             };
@@ -344,7 +344,12 @@ impl Engine {
             if !running_same || run.steps[i].pending_input.is_some() {
                 return;
             }
-            (i, run.steps[i].attempt, handoff_file_path(run, i))
+            (
+                i,
+                run.steps[i].attempt,
+                run.pipeline.steps[i].verdict,
+                handoff_file_path(run, i),
+            )
         };
         let needs_init = self
             .idle_track
@@ -363,7 +368,7 @@ impl Engine {
         let cur_stamp = file_stamp(&handoff_path);
         let (is_fresh, already_handled) = match self.idle_track.get(path) {
             Some(track) => (
-                cur_stamp.is_some() && cur_stamp != track.initial_stamp,
+                !requires_verdict && cur_stamp.is_some() && cur_stamp != track.initial_stamp,
                 track.handled_turn == Some(turn_seq),
             ),
             None => return,
@@ -377,10 +382,14 @@ impl Engine {
                 },
             );
         } else if !already_handled {
-            let reminder = format!(
-                "Reminder: write your handoff summary to {} and run `protoagent handoff` (or `protoagent handoff --blocked \"<reason>\"`).",
-                handoff_path.display()
-            );
+            let reminder = if requires_verdict {
+                "Reminder: submit a verdict with `protoagent handoff --verdict ok` or `protoagent handoff --verdict reject --finding \"<issue>\"` (or `--findings-file` inside run_dir).".to_string()
+            } else {
+                format!(
+                    "Reminder: write your handoff summary to {} and run `protoagent handoff` (or `protoagent handoff --blocked \"<reason>\"`).",
+                    handoff_path.display()
+                )
+            };
             if self.try_send_input(assignment, &reminder) {
                 if let Some(track) = self.idle_track.get_mut(path) {
                     track.handled_turn = Some(turn_seq);

@@ -174,6 +174,7 @@ impl Manager {
                     waiting_since: String::new(),
                     tree: String::new(),
                     skipped: false,
+                    verdict: None,
                 };
                 spec.steps.len()
             ],
@@ -246,7 +247,27 @@ impl Manager {
 
     /// `protoagent handoff` of step session `name`: answered once the engine has written it (§4),
     /// before the next step starts: an acknowledged handoff survives `kill -9`.
-    pub fn handoff(&self, name: &str, blocked: Option<String>) -> anyhow::Result<()> {
+    pub fn handoff(
+        &self,
+        name: &str,
+        blocked: Option<String>,
+        verdict: Option<protoagent_protocol::HandoffVerdict>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !(blocked.is_some() && verdict.is_some()),
+            "cannot combine --blocked with --verdict"
+        );
+        let validated_verdict = match verdict {
+            Some(hv) => {
+                let v = protoagent_core::pipeline::verdict::Verdict {
+                    ok: hv.ok,
+                    findings: hv.findings,
+                };
+                protoagent_core::pipeline::verdict::validate(&v)?;
+                Some(v)
+            }
+            None => None,
+        };
         let s = self.reg.get(name)?;
         let a = Store::open_in(&self.reg.home, &s.workdir.to_string_lossy())?.get(name)?;
         anyhow::ensure!(
@@ -257,6 +278,15 @@ impl Manager {
             .join(&a.run)
             .join("run.json");
         let assignment = a.id;
+        if let Some(v) = validated_verdict {
+            self.engine.send(Msg::Event(
+                path.clone(),
+                Event::Verdict {
+                    assignment: assignment.clone(),
+                    verdict: v,
+                },
+            ))?;
+        }
         let ev = match blocked {
             Some(reason) => Event::Blocked { assignment, reason },
             None => Event::Handoff { assignment },

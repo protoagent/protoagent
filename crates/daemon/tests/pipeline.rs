@@ -1425,3 +1425,94 @@ run = "set -e; test -f \"$PROTOAGENT_HOME/gh-token\"; cat \"$PROTOAGENT_HOME/gh-
         "ghp_separate_token\n"
     );
 }
+
+/// V4: `verdict = true` steps reject missing verdicts (`no verdict`), record `ok`/`reject`
+/// verdicts over `ctl.sock`, feed findings into back-edge feedback, and satisfy `requires`.
+#[test]
+fn verdict_handoff_and_feedback_loop_over_ctl_sock() {
+    let toml = r#"
+name = "verdictflow"
+
+[[step]]
+id = "code"
+agent = "fake"
+
+[[step]]
+id = "review"
+agent = "fake"
+verdict = true
+on_fail = "code"
+max_attempts = 2
+
+[[step]]
+id = "merge"
+run = "touch MERGED"
+requires = ["review"]
+"#;
+    let s = setup("pa-pipe-verdict", "verdictflow", toml);
+    let _d = start(&s);
+    let r = conn(&s)
+        .run_start(&s.wd, "verdictflow", "vtask", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let rd = s.proj.join(".protoagent/runs").join(&id);
+
+    // Attempt 0: code -> review; plain handoff without verdict fails with `no verdict`.
+    let r = wait_run(&s, &id, "code running", |r| step_state(r, 0) == "running");
+    let code_a = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+    ctl_conn(&s, &code_a).handoff(&code_a, None).unwrap();
+
+    let r = wait_run(&s, &id, "review running", |r| step_state(r, 1) == "running");
+    let rev_a = r["steps"][1]["assignment"].as_str().unwrap().to_string();
+    ctl_conn(&s, &rev_a).handoff(&rev_a, None).unwrap();
+
+    wait_run(&s, &id, "back to code attempt 1", |r| {
+        r["steps"][0]["attempt"] == 1 && step_state(r, 0) == "running"
+    });
+    let fb1 = std::fs::read_to_string(rd.join("feedback-code-1.md")).unwrap();
+    assert!(fb1.contains("no verdict"), "{fb1}");
+
+    // Attempt 1: code -> review; reject verdict writes findings into feedback-code-2.md.
+    ctl_conn(&s, &code_a).handoff(&code_a, None).unwrap();
+    wait_run(&s, &id, "review running again", |r| {
+        step_state(r, 1) == "running"
+    });
+    ctl_conn(&s, &rev_a)
+        .handoff_with_verdict(
+            &rev_a,
+            None,
+            Some(protoagent_protocol::HandoffVerdict {
+                ok: false,
+                findings: vec!["bug at line 10".into(), "missing test".into()],
+            }),
+        )
+        .unwrap();
+
+    wait_run(&s, &id, "back to code attempt 2", |r| {
+        r["steps"][0]["attempt"] == 2 && step_state(r, 0) == "running"
+    });
+    let fb2 = std::fs::read_to_string(rd.join("feedback-code-2.md")).unwrap();
+    assert!(fb2.contains("verdict: rejected"), "{fb2}");
+    assert!(fb2.contains("bug at line 10"), "{fb2}");
+    assert!(fb2.contains("missing test"), "{fb2}");
+
+    // Attempt 2: code -> review; ok verdict closes review and lets merge run.
+    ctl_conn(&s, &code_a).handoff(&code_a, None).unwrap();
+    wait_run(&s, &id, "review running third time", |r| {
+        step_state(r, 1) == "running"
+    });
+    ctl_conn(&s, &rev_a)
+        .handoff_with_verdict(
+            &rev_a,
+            None,
+            Some(protoagent_protocol::HandoffVerdict {
+                ok: true,
+                findings: vec![],
+            }),
+        )
+        .unwrap();
+
+    let r = wait_run(&s, &id, "verdictflow done", |r| r["state"] == "done");
+    assert_eq!(r["steps"][1]["verdict"]["ok"], true);
+    assert!(s.proj.join("MERGED").exists());
+}

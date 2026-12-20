@@ -114,13 +114,15 @@ Exactly one of `role` / `agent` / `run` / `gate` specifies the step kind.
 | `on_fail` | agent, run, gate | id of an **earlier** step to loop back to |
 | `max_attempts` | with `on_fail` | how many times execution can loop back to the `on_fail` target (target's `attempt` counter), default 3 |
 
-**Planned (verification.md P2, P3; tasks V1, V3, V4), not in code:**
-- `requires = ["gate", "review"]` — the step starts only if the listed earlier steps
-  are done and their output is not stale; a forward reference is a `BadRequires` error; human `Skip`
-  counts;
-- `verdict = true` — agent steps only: the step closes with `protoagent handoff --verdict ok|reject
-  --finding "…"`, `handoff` without a verdict fails with `no verdict`. The verdict arrives over the step's
-  `ctl.sock` (orchestration.md §6.1), so V4 waits on A2 and A5.
+- `requires = ["gate", "review"]` — **implemented** (V1, V3): the step starts only if the listed
+  earlier steps are done, fresh on the current worktree tree fingerprint, and (for `verdict = true`
+  steps unless human-skipped) passed review with `ok`; a forward/unknown reference is a `BadRequires`
+  error;
+- `verdict = true` — **implemented** (V1, V4): agent/role steps only; the step closes with
+  `protoagent handoff --verdict ok|reject --finding "…"` or `--findings-file <run_dir>/findings.json`
+  (strictly validated), `handoff` without a verdict fails with `no verdict`, and findings go into
+  back-edge feedback;
+- `sandbox = true|false` — **implemented** (O1b/A5): overrides the profile's `sandbox: Option<bool>`.
 
 **What counts as a step failure:**
 - agent: `protoagent handoff --blocked`, session exit without handoff, `timeout`;
@@ -157,10 +159,11 @@ needs `--mode auto` or `--dangerously-skip-permissions` to run `protoagent hando
 Both flags are variadic, so `cmd_suffix` places the prompt **before** args (for `agy`, `-i` or `-p`
 in a headless step). For other agents (opencode), the prompt and contract are not rendered (§11, question 1).
 
-**Run-step environment — planned (G2 → A1, V5), not in code:** `PROTOAGENT_RUN_DIR`, `PROTOAGENT_STEP`,
-`PROTOAGENT_ATTEMPT`, `PROTOAGENT_TASK`, `PROTOAGENT_BRANCH`, set in `manager/spawn.rs` from
-`Assignment.step` (decision #175). Until these exist, a script does not know the run directory: it cannot read
-`task.md` and feedback (G4) or write its own handoff.
+**Step environment (implemented: A1, V5, V2, O1):** `PROTOAGENT_CTL`, `PROTOAGENT_RUN_DIR`,
+`PROTOAGENT_STEP`, `PROTOAGENT_ATTEMPT`, `PROTOAGENT_TASK`, `PROTOAGENT_BRANCH`, `PROTOAGENT_BASE`,
+and `PROTOAGENT_TREE`, set in `manager/spawn.rs` from `Assignment.step` and `run.json`. `{base}` also
+renders in agent prompts, and `{handoff}` skips earlier `Done` steps whose `handoff-<id>.md` does
+not exist on disk (`StepRun::has_handoff`, populated by the engine before `CreateStep`).
 
 ### 3.3. Run on Disk
 
@@ -412,18 +415,20 @@ Code gaps (details — FACTORY §4, tasks — FACTORY §7):
 
 | G | What | Task |
 |---|---|---|
-| G2, G3, G4 | no run-step environment; `{handoff}` may point to a missing file; run step receives no feedback | A1 (verification.md V5) |
-| G5, G6 | no handoff-file check; CLI stays silent on handoff failure | A2 |
-| G9 | sessions of completed steps and finished runs are not stopped | A3 |
-| G11 | trust does not cover `agents.d` and role args | A4 |
-| G10, G18 | socket does not distinguish human from agent; agent inherits env secrets | A5 = orchestration.md §6.1 (O1, O1b, O2) |
-| G7 | `waiting` consumes the step `timeout` | A6 |
-| G17 | orphan assignment after crash in `CreateStep` | A7 |
-| G13 | Claude trust dialog for the worktree directory | A8 |
-| G12 | two runs in the same checkout without worktree | A10 |
+| G2, G3, G4 | no run-step environment; `{handoff}` may point to a missing file; run step receives no feedback | **done** (A1 / V5, `pipeline-hardening` Wave 1) |
+| G5, G6 | no handoff-file check; CLI stays silent on handoff failure | **done** (A2, `pipeline-hardening` Wave 2: auto-handoff + 1 reminder/turn, 5s ack + non-zero exit) |
+| G9 | sessions of completed steps and finished runs are not stopped | **done** (A3, `pipeline-hardening` Wave 2: `stop_all()` on `Done`/`Failed`/`Aborted`) |
+| G11 | trust does not cover `agents.d` and role args | **done** (A4, `pipeline-hardening` Wave 4: `Trusted.profiles` & `Trusted.roles`, reverified on every step) |
+| G10, G18 | socket does not distinguish human from agent; agent inherits env secrets | **done** (A5 = O0/O1/O1b/O2, `pipeline-hardening` Wave 5: `ctl.sock` + `crates/sys/src/sandbox.rs`) |
+| G7 | `waiting` consumes the step `timeout` | **done** (A6, `pipeline-hardening` Wave 2: `StepRun::waiting_since`) |
+| G17 | orphan assignment after crash in `CreateStep` | **done** (A7, `pipeline-hardening` Wave 2: orphan reuse in `CreateStep`) |
+| G13 | Claude trust dialog for the worktree directory | **done** (A8, `pipeline-hardening` Wave 4: documented in §12) |
+| G12 | two runs in the same checkout without worktree | **done** (A10, `pipeline-hardening` Wave 2: `warning` log & history item) |
 | G8 | re-running a run step after a crash | rule §3.4, not enforced in code |
 
-New step fields `requires`, `verdict`, and verdict metrics — verification.md V1–V6.
+Verification primitives `requires`, tree fingerprint (`core::pipeline::tree`), `verdict` (`core::pipeline::verdict`),
+and verification metrics (`verdicts`, `stale`, `skips`, prefix-grouped `failures`) are implemented
+(V1–V6, `pipeline-hardening` Waves 1, 3, 6).
 
 **Retro** is an agent step in the user's pipeline; there is no dedicated feature. `aggregate(runs)`
 reads only `run.json`, without touching the clock: `states` by state; `steps[id].attempts` /

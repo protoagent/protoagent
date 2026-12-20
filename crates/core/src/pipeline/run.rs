@@ -107,6 +107,9 @@ pub struct StepRun {
     /// step was closed by human `Skip` (counts as satisfied for `requires`)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skipped: bool,
+    /// structured verdict recorded for a `verdict = true` step
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<super::verdict::Verdict>,
 }
 
 /// Times are RFC 3339.

@@ -86,6 +86,7 @@ fn new_run(steps: Vec<Step>) -> Run {
                 waiting_since: String::new(),
                 tree: String::new(),
                 skipped: false,
+                verdict: None,
             };
             n
         ],
@@ -1270,5 +1271,97 @@ fn requires_blocks_stale_and_missing_and_accepts_fresh_or_skipped() {
     assert!(rsk.steps[0].skipped);
     assert_eq!(rsk.steps[0].tree, "ccccccc333");
     assert_eq!(rsk.cursor, 1);
+    assert_eq!(kinds(&acts), ["create"]);
+}
+
+#[test]
+fn verdict_step_enforces_verdict_and_routes_findings_to_feedback() {
+    use protoagent_core::pipeline::verdict::Verdict;
+
+    let mut review = on_fail(agent("review"), "code", 3);
+    review.verdict = true;
+    let mut merge = cmd("merge", "m");
+    merge.requires = vec!["review".into()];
+    let r = new_run(vec![agent("code"), review, merge]);
+    let (r, _) = drive(&r, Event::Recover);
+    assert!(render_prompt(&r, 1).contains("--verdict ok"));
+    let (r, _) = drive(&r, handoff(0));
+
+    // Handoff without verdict fails with `no verdict` and returns to code.
+    let (no_v, acts) = drive(&r, handoff(1));
+    assert_eq!(no_v.cursor, 0);
+    assert_eq!(no_v.steps[0].attempt, 1);
+    assert!(
+        matches!(&acts[0], Action::WriteFeedback { reason, .. } if reason == "no verdict"),
+        "{acts:?}"
+    );
+
+    // Reject verdict carries findings into WriteFeedback and clears verdict on loop-back.
+    let (r2, _) = drive(&no_v, handoff(0));
+    let rej_ev = Event::Verdict {
+        assignment: a(1),
+        verdict: Verdict {
+            ok: false,
+            findings: vec!["x.rs:10 unwrap".into(), "missing test".into()],
+        },
+    };
+    let (r2, _) = next(&r2, &rej_ev);
+    let (back, acts) = drive(&r2, handoff(1));
+    assert_eq!(back.cursor, 0);
+    assert_eq!(back.steps[1].verdict, None);
+    assert!(
+        matches!(
+            &acts[0],
+            Action::WriteFeedback { reason, .. }
+            if reason == "verdict: rejected\n- x.rs:10 unwrap\n- missing test"
+        ),
+        "{acts:?}"
+    );
+
+    // Ok verdict closes review and lets merge (`requires = ["review"]`) start.
+    let (r3, _) = drive(&back, handoff(0));
+    let ok_ev = Event::Verdict {
+        assignment: a(1),
+        verdict: Verdict {
+            ok: true,
+            findings: vec![],
+        },
+    };
+    let (r3, _) = next(&r3, &ok_ev);
+    let (r3, acts) = drive(&r3, handoff(1));
+    assert_eq!(r3.cursor, 2);
+    assert_eq!(kinds(&acts), ["create"]);
+    replay_check(&[(r3, ok_ev)]);
+
+    // `requires` rejects a Done verdict step whose verdict is not ok unless skipped.
+    let mut bad_req = new_run(vec![
+        {
+            let mut rv = agent("review");
+            rv.verdict = true;
+            rv
+        },
+        {
+            let mut m = cmd("merge", "m");
+            m.requires = vec!["review".into()];
+            m
+        },
+    ]);
+    bad_req.steps[0].state = StepState::Done {
+        assignment: Some(a(0)),
+        ended_at: T0.into(),
+    };
+    bad_req.steps[0].verdict = None;
+    bad_req.cursor = 1;
+    let (paused, _) = next(&bad_req, &Event::Recover);
+    assert_eq!(paused.state, RunState::Paused);
+    assert!(matches!(
+        &paused.steps[1].state,
+        StepState::Failed { reason, .. } if reason == "verdict: review did not pass review"
+    ));
+
+    // Human Skip bypasses verdict check on `requires`.
+    bad_req.steps[0].skipped = true;
+    let (ok_skip, acts) = next(&bad_req, &Event::Recover);
+    assert_eq!(ok_skip.state, RunState::Running);
     assert_eq!(kinds(&acts), ["create"]);
 }

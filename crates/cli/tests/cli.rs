@@ -373,6 +373,81 @@ fn handoff_waits_for_ack_and_exits_nonzero_on_failure() {
 }
 
 #[test]
+fn handoff_verdict_validation_and_old_daemon_cap_check() {
+    let t = Cleanup::new("handoff-verdict");
+    let rd = t.proj().join(".protoagent/runs/r1");
+    std::fs::create_dir_all(&rd).unwrap();
+    let run_cli = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_protoagent"));
+        cmd.args(args)
+            .current_dir(t.proj())
+            .env("PROTOAGENT_HOME", t.home())
+            .env("HOME", &t.root)
+            .env("PROTOAGENT_SESSION", "s1")
+            .env("PROTOAGENT_RUN_DIR", &rd)
+            .stdin(Stdio::null());
+        let out = cmd.output().unwrap();
+        (out.status.code(), text(&out.stderr))
+    };
+
+    // Invalid verdict string
+    let (code, err) = run_cli(&["handoff", "--verdict", "maybe"]);
+    assert_ne!(code, Some(0));
+    assert!(err.contains("invalid verdict"), "{err}");
+
+    // Empty reject without findings
+    let (code, err) = run_cli(&["handoff", "--verdict", "reject"]);
+    assert_ne!(code, Some(0));
+    assert!(err.contains("at least one finding"), "{err}");
+
+    // Unknown schema field in findings file
+    let bad_file = rd.join("bad.json");
+    std::fs::write(&bad_file, r#"{"verdict":"ok","unexpected":1}"#).unwrap();
+    let (code, err) = run_cli(&["handoff", "--findings-file", bad_file.to_str().unwrap()]);
+    assert_ne!(code, Some(0));
+    assert!(err.contains("invalid findings file schema"), "{err}");
+
+    // Findings file outside run_dir
+    let outside = t.root.join("outside.json");
+    std::fs::write(&outside, r#"{"verdict":"ok","findings":[]}"#).unwrap();
+    let (code, err) = run_cli(&["handoff", "--findings-file", outside.to_str().unwrap()]);
+    assert_ne!(code, Some(0));
+    assert!(err.contains("outside run_dir"), "{err}");
+
+    // Old daemon lacking `handoff_verdict` cap -> CLI refuses to send verdict.
+    std::fs::create_dir_all(t.home()).unwrap();
+    let sock = t.home().join("daemon.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut r = std::io::BufReader::new(stream.try_clone().unwrap());
+        let _hello: protoagent_protocol::Hello = protoagent_protocol::read_json(&mut r).unwrap();
+        protoagent_protocol::write_json(
+            &mut stream,
+            &protoagent_protocol::HelloAck {
+                proto: protoagent_protocol::PROTO_VERSION,
+                server: "protoagentd/old".into(),
+                caps: Some(vec![protoagent_protocol::cap::PIPELINES.into()]),
+            },
+        )
+        .unwrap();
+    });
+    let valid_file = rd.join("findings.json");
+    std::fs::write(
+        &valid_file,
+        r#"{"verdict":"reject","findings":["real issue"]}"#,
+    )
+    .unwrap();
+    let (code, err) = run_cli(&["handoff", "--findings-file", valid_file.to_str().unwrap()]);
+    assert_ne!(code, Some(0));
+    assert!(err.contains("does not support handoff verdicts"), "{err}");
+    let _ = std::fs::remove_file(&sock);
+    let _ = server.join();
+}
+
+#[test]
 fn log_streams_live_output_after_tail_end_until_status() {
     use std::io::{BufRead, BufReader};
 

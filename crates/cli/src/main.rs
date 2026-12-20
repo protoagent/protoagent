@@ -117,11 +117,18 @@ enum Cmd {
     },
     /// runs of the project
     Runs,
-    /// from a pipeline step: the step is done (its handoff file is written), or blocked.
-    /// The session comes from PROTOAGENT_SESSION. Always exits 0 within ~1 s.
+    /// from a pipeline step: the step is done (its handoff file is written), blocked, or
+    /// carries a structured review verdict (`--verdict ok|reject`). Waits up to 5 s for daemon
+    /// ack and exits non-zero on failure.
     Handoff {
         #[arg(long)]
         blocked: Option<String>,
+        #[arg(long)]
+        verdict: Option<String>,
+        #[arg(long = "finding")]
+        findings: Vec<String>,
+        #[arg(long)]
+        findings_file: Option<std::path::PathBuf>,
     },
     /// move a session from node `--from` to this machine: its conversation, and the branch of
     /// its worktree (a dirty one is committed as WIP); the source stays stopped, marked moved
@@ -294,7 +301,33 @@ fn notify_request(
 
 const HANDOFF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-fn handoff(blocked: Option<String>) -> Result<()> {
+fn handoff(
+    blocked: Option<String>,
+    verdict: Option<String>,
+    findings: Vec<String>,
+    findings_file: Option<std::path::PathBuf>,
+) -> Result<()> {
+    let has_verdict_input = verdict.is_some() || !findings.is_empty() || findings_file.is_some();
+    if blocked.is_some() && has_verdict_input {
+        bail!("cannot combine --blocked with --verdict, --finding, or --findings-file");
+    }
+    let wire_verdict = if has_verdict_input {
+        let run_dir = std::env::var_os("PROTOAGENT_RUN_DIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from);
+        let file_arg = findings_file.as_deref().map(|p| (p, run_dir.as_deref()));
+        let v = protoagent_core::pipeline::verdict::from_inputs(
+            verdict.as_deref(),
+            &findings,
+            file_arg,
+        )?;
+        Some(protoagent_protocol::HandoffVerdict {
+            ok: v.ok,
+            findings: v.findings,
+        })
+    } else {
+        None
+    };
     let name = std::env::var("PROTOAGENT_SESSION")
         .ok()
         .filter(|s| !s.is_empty())
@@ -303,7 +336,10 @@ fn handoff(blocked: Option<String>) -> Result<()> {
         })?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(Connection::connect().and_then(|mut c| c.handoff(&name, blocked)));
+        let _ = tx.send(
+            Connection::connect()
+                .and_then(|mut c| c.handoff_with_verdict(&name, blocked, wire_verdict)),
+        );
     });
     match rx.recv_timeout(HANDOFF_TIMEOUT) {
         Ok(res) => res,
@@ -792,7 +828,12 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Signal { name, sig } => signal(&mut connect()?, &wd, &name, sig),
         Cmd::Halt { to } => halt(&mut connect()?, to.as_deref()),
         Cmd::Notify { .. } | Cmd::Hook { .. } => Ok(()), // handled in main: always exit 0
-        Cmd::Handoff { blocked } => handoff(blocked),
+        Cmd::Handoff {
+            blocked,
+            verdict,
+            findings,
+            findings_file,
+        } => handoff(blocked, verdict, findings, findings_file),
         Cmd::Pipelines => print_json(&connect()?.pipelines(&wd).map_err(pipeline_err)?),
         Cmd::Runs => print_json(&connect()?.runs(&wd).map_err(pipeline_err)?),
         Cmd::Run {

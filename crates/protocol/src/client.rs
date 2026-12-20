@@ -947,9 +947,26 @@ impl Connection {
 
     /// The step session `name` is done (or `blocked`).
     pub fn handoff(&mut self, name: &str, blocked: Option<String>) -> Result<()> {
+        self.handoff_with_verdict(name, blocked, None)
+    }
+
+    /// The step session `name` is done (or `blocked`), optionally with a structured review verdict.
+    /// Refuses to send a verdict to a daemon that does not advertise [`crate::cap::HANDOFF_VERDICT`].
+    pub fn handoff_with_verdict(
+        &mut self,
+        name: &str,
+        blocked: Option<String>,
+        verdict: Option<crate::HandoffVerdict>,
+    ) -> Result<()> {
+        if verdict.is_some() && (self.caps.is_none() || self.lacks(crate::cap::HANDOFF_VERDICT)) {
+            bail!(
+                "this daemon does not support handoff verdicts; update it with `protoagent daemon --restart`"
+            );
+        }
         self.call_ok(&Request::Handoff {
             name: name.into(),
             blocked,
+            verdict,
         })
     }
 

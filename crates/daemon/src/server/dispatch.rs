@@ -30,12 +30,15 @@ pub(super) fn check_role(
 ) -> Result<Request, ServerResponse> {
     match role {
         ClientRole::Step { session } => match req {
-            Request::Handoff { name, blocked } if name.is_empty() || name == *session => {
-                Ok(Request::Handoff {
-                    name: session.clone(),
-                    blocked,
-                })
-            }
+            Request::Handoff {
+                name,
+                blocked,
+                verdict,
+            } if name.is_empty() || name == *session => Ok(Request::Handoff {
+                name: session.clone(),
+                blocked,
+                verdict,
+            }),
             Request::Notify {
                 name,
                 kind,
@@ -180,7 +183,11 @@ fn sessions(
         }
         Request::Delete { name } => wrap_ok(manager.delete(&name)),
         Request::Machine => json_ok(machine(manager)),
-        Request::Handoff { name, blocked } => wrap_ok(manager.handoff(&name, blocked)),
+        Request::Handoff {
+            name,
+            blocked,
+            verdict,
+        } => wrap_ok(manager.handoff(&name, blocked, verdict)),
         other => return ControlFlow::Continue(other),
     };
     ControlFlow::Break(resp)

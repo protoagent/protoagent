@@ -40,7 +40,7 @@ fn aggregate_fixtures() {
     // run-paused.json: test returned 3 times → 4 executions
     assert_eq!(m.steps["test"].max_attempts, 4);
     assert_eq!(m.steps["lint"].failures, 1);
-    assert_eq!(m.failures["exit code 1"], 1);
+    assert_eq!(m.failures["exit code"], 1);
     assert_eq!(m.pauses, 1);
     // still paused and no `now`: the open pause has no end to measure against
     assert_eq!(m.paused_secs, 0);
@@ -81,7 +81,70 @@ fn pauses_failures_and_spans() {
     assert_eq!(m.steps["plan"].failures, 1);
     assert_eq!(m.steps["approve-plan"].secs, 5 * 60);
     assert_eq!(m.steps["approve-plan"].failures, 1);
-    assert_eq!(m.failures["exit code 1"], 1);
+    assert_eq!(m.failures["exit code"], 1);
     assert_eq!(m.failures["too vague"], 1);
     assert_eq!(aggregate(&[]), Default::default());
+}
+
+#[test]
+fn verdicts_stale_skips_and_prefix_grouped_failures() {
+    use protoagent_core::pipeline::metrics::VerdictMetrics;
+
+    let mut run = fixtures().into_iter().next().expect("a fixture");
+    run.history = vec![
+        item("2026-11-05T10:00:00Z", "review", "started", ""),
+        item(
+            "2026-11-05T10:01:00Z",
+            "review",
+            "verdict_reject",
+            "verdict: rejected\n- bug 1",
+        ),
+        item(
+            "2026-11-05T10:01:00Z",
+            "review",
+            "failed",
+            "verdict: rejected\n- bug 1",
+        ),
+        item("2026-11-05T10:02:00Z", "review", "verdict_ok", ""),
+        item("2026-11-05T10:02:00Z", "review", "handoff", ""),
+        item(
+            "2026-11-05T10:03:00Z",
+            "merge",
+            "failed",
+            "stale: gate was checked on aaaaaaa, the tree is now bbbbbbb",
+        ),
+        item(
+            "2026-11-05T10:04:00Z",
+            "merge",
+            "failed",
+            "stale: review was checked on 1111111, the tree is now 2222222",
+        ),
+        item(
+            "2026-11-05T10:05:00Z",
+            "merge",
+            "failed",
+            "missing: gate is not done",
+        ),
+        item("2026-11-05T10:06:00Z", "test", "failed", "exit code 1"),
+        item("2026-11-05T10:07:00Z", "test", "failed", "exit code 127"),
+        item(
+            "2026-11-05T10:08:00Z",
+            "test",
+            "failed",
+            "timeout after 30 min",
+        ),
+        item("2026-11-05T10:09:00Z", "review", "failed", "no verdict"),
+        item("2026-11-05T10:10:00Z", "critical", "skipped", ""),
+        item("2026-11-05T10:11:00Z", "critical", "skipped", ""),
+    ];
+    let m = aggregate(&[run]);
+    assert_eq!(m.verdicts["review"], VerdictMetrics { ok: 1, rejected: 1 });
+    assert_eq!(m.stale, 2);
+    assert_eq!(m.skips["critical"], 2);
+    assert_eq!(m.failures["verdict"], 1);
+    assert_eq!(m.failures["stale"], 2);
+    assert_eq!(m.failures["missing"], 1);
+    assert_eq!(m.failures["exit code"], 2);
+    assert_eq!(m.failures["timeout"], 1);
+    assert_eq!(m.failures["no verdict"], 1);
 }

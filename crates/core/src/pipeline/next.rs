@@ -81,6 +81,13 @@ pub fn render_prompt(run: &Run, step: usize) -> String {
     let mut contract = STEP_CONTRACT
         .replace("{run_dir}", &dir)
         .replace("{step}", id);
+    if run.pipeline.steps[step].verdict {
+        contract = format!(
+            "{contract} This step requires a verdict: run `protoagent handoff --verdict ok` or \
+             `protoagent handoff --verdict reject --finding \"<issue>\"` \
+             (or `--findings-file {dir}/findings.json`)."
+        );
+    }
     if headless(run, step) {
         contract = format!("{contract} {HEADLESS_CONTRACT}");
     }
@@ -222,9 +229,31 @@ impl Step {
             Event::Tree(hash) => {
                 self.r.tree = hash.clone();
             }
+            Event::Verdict {
+                assignment,
+                verdict,
+            } => {
+                if self.is_running(assignment) {
+                    self.r.steps[i].verdict = Some(verdict.clone());
+                    if verdict.ok {
+                        self.log(Some(i), "verdict_ok", "");
+                    } else {
+                        let detail = verdict.format_reason();
+                        self.log(Some(i), "verdict_reject", &detail);
+                    }
+                }
+            }
             Event::Handoff { assignment } => {
                 if self.is_running(assignment) {
-                    self.finish(Some(assignment.clone()), "handoff");
+                    let requires_verdict = self.r.pipeline.steps[i].verdict;
+                    match (requires_verdict, self.r.steps[i].verdict.clone()) {
+                        (true, None) => self.fail("no verdict"),
+                        (_, Some(v)) if !v.ok => {
+                            let reason = v.format_reason();
+                            self.fail(&reason);
+                        }
+                        _ => self.finish(Some(assignment.clone()), "handoff"),
+                    }
                 }
             }
             Event::Blocked { assignment, reason } => {
@@ -419,6 +448,12 @@ impl Step {
                     short(&self.r.steps[j].tree),
                     short(&self.r.tree),
                 ));
+            }
+            if self.r.pipeline.steps[j].verdict
+                && !self.r.steps[j].skipped
+                && !self.r.steps[j].verdict.as_ref().is_some_and(|v| v.ok)
+            {
+                return Some(format!("verdict: {req} did not pass review"));
             }
         }
         None
@@ -619,7 +654,9 @@ impl Step {
             s.waiting_since.clear();
             s.tree.clear();
             s.skipped = false;
+            s.verdict = None;
         }
+        self.r.steps[t].verdict = None;
         self.log(Some(t), "returned", &from);
         self.restart(t);
         let is_agent = matches!(
