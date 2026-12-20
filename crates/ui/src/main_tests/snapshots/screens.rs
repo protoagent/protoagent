@@ -780,3 +780,137 @@ fn project_config() {
     app.screen = Screen::Project(p);
     check("project-config", &app);
 }
+
+/// Project Roles tab with R2 category-tinted entity pills and broken-ref warnings.
+#[test]
+fn project_roles_entity_refs() {
+    use protoagent_core::project_config::*;
+    use protoagent_core::roles::Role;
+    use std::collections::BTreeMap;
+
+    let mut app = live(Screen::Home);
+    let (p, _) = busiest(&app);
+    let roles = vec![
+        Role {
+            id: "aee721b4".into(),
+            name: "Issue Loop".into(),
+            agent: "claude".into(),
+            prompt: "/loop 15m /issue-loop".into(),
+            args: vec![
+                "--model".into(),
+                "opus".into(),
+                "--effort".into(),
+                "medium".into(),
+                "--settings".into(),
+                ".protoagent/hooks/reflect.json".into(),
+            ],
+            worktree: true,
+            star: true,
+            ..Default::default()
+        },
+        Role {
+            id: "d7f0b92a".into(),
+            name: "Designer".into(),
+            agent: "claude".into(),
+            prompt: "/ui-design".into(),
+            args: vec![
+                "--model".into(),
+                "opus".into(),
+                "--effort".into(),
+                "high".into(),
+            ],
+            ..Default::default()
+        },
+        Role {
+            id: "bad00001".into(),
+            name: "Release Check".into(),
+            agent: "agy".into(),
+            prompt: "/release-check".into(),
+            args: vec!["--settings".into(), ".protoagent/hooks/missing.json".into()],
+            ..Default::default()
+        },
+    ];
+    let mut role_refs = BTreeMap::new();
+    role_refs.insert(
+        "aee721b4".into(),
+        vec![
+            EntityRef {
+                kind: EntityRefKind::Skill,
+                label: "/issue-loop".into(),
+                target_path: Some(format!("{}/.claude/skills/issue-loop/SKILL.md", p.path)),
+                broken: false,
+            },
+            EntityRef {
+                kind: EntityRefKind::Hook,
+                label: "hook: reflect.json".into(),
+                target_path: Some(format!("{}/.protoagent/hooks/reflect.json", p.path)),
+                broken: false,
+            },
+            EntityRef {
+                kind: EntityRefKind::Model,
+                label: "opus".into(),
+                target_path: None,
+                broken: false,
+            },
+            EntityRef {
+                kind: EntityRefKind::Effort,
+                label: "medium".into(),
+                target_path: None,
+                broken: false,
+            },
+            EntityRef {
+                kind: EntityRefKind::Worktree,
+                label: "worktree".into(),
+                target_path: None,
+                broken: false,
+            },
+        ],
+    );
+    role_refs.insert(
+        "d7f0b92a".into(),
+        vec![
+            EntityRef {
+                kind: EntityRefKind::Skill,
+                label: "/ui-design".into(),
+                target_path: Some(format!("{}/.claude/skills/ui-design/SKILL.md", p.path)),
+                broken: false,
+            },
+            EntityRef {
+                kind: EntityRefKind::Model,
+                label: "opus".into(),
+                target_path: None,
+                broken: false,
+            },
+            EntityRef {
+                kind: EntityRefKind::Effort,
+                label: "high".into(),
+                target_path: None,
+                broken: false,
+            },
+        ],
+    );
+    role_refs.insert(
+        "bad00001".into(),
+        vec![
+            EntityRef {
+                kind: EntityRefKind::Broken,
+                label: "/release-check · missing".into(),
+                target_path: None,
+                broken: true,
+            },
+            EntityRef {
+                kind: EntityRefKind::Broken,
+                label: "hook: missing.json · missing".into(),
+                target_path: None,
+                broken: true,
+            },
+        ],
+    );
+    if let Some(st) = app.states.get_mut(&p) {
+        st.roles = roles;
+        st.config.role_refs = role_refs;
+    }
+    app.project_tab = ProjectTab::Roles;
+    app.screen = Screen::Project(p);
+    check("project-roles-entity-refs", &app);
+}

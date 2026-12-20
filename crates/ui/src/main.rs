@@ -815,13 +815,13 @@ impl App {
             layers.push(palette::view(&self.palette));
         }
         if let Some(kind) = &self.modal {
-            let project_commands = match kind {
+            let (project_commands, project_config) = match kind {
                 modal::Kind::Role { project, .. } => self
                     .states
                     .get(project)
-                    .map(|s| s.commands.as_slice())
-                    .unwrap_or(&[]),
-                _ => &[],
+                    .map(|s| (s.commands.as_slice(), Some(&s.config)))
+                    .unwrap_or((&[], None)),
+                _ => (&[][..], None),
             };
             let modal_node = match kind {
                 modal::Kind::Role { project, .. } => project.node.clone(),
@@ -838,6 +838,7 @@ impl App {
                 &self.keys.map,
                 self.launch.node_catalogs(&modal_node),
                 project_commands,
+                project_config,
             ));
         }
         let el = iced::widget::Stack::with_children(layers).into();

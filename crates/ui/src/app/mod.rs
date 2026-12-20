@@ -61,7 +61,7 @@ pub(crate) use pr_viewer::{
     FileDiffLoad, ImageDiffMode, JobLogLoad, PrTabState, PrViewerMsg, PrViewerTab, PrViewerUi,
 };
 pub(crate) use prs::{PrMenuAt, PrMsg, PrsUi};
-pub(crate) use roles::{RoleMsg, RolesUi};
+pub(crate) use roles::{has_settings_arg, RoleMsg, RolesUi};
 pub(crate) use runs::{RunMsg, RunsUi};
 pub(crate) use sessions::{ensure_listed, ensure_unless_failed, step, SessionMsg};
 pub(crate) use term::TermMsg;

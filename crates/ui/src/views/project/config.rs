@@ -1069,3 +1069,138 @@ fn integration_card<'a>(app: &'a App, p: &'a ProjectState, integ: &'a Integratio
         .width(Length::Fill)
         .into()
 }
+
+/// Renders R2 category-tinted clickable entity pills for resolved `Role` or `Pipeline` refs.
+pub(crate) fn entity_ref_pills<'a>(
+    project: &ProjectKey,
+    refs: &'a [protoagent_core::project_config::EntityRef],
+) -> Option<El<'a>> {
+    use protoagent_core::project_config::EntityRefKind;
+    if refs.is_empty() {
+        return None;
+    }
+    let mut row_el = Row::new().spacing(SP1).align_y(Alignment::Center);
+    for r in refs {
+        if r.broken || r.kind == EntityRefKind::Broken {
+            let ic = if r.label.starts_with("hook:") {
+                components::ICON_HOOK
+            } else {
+                components::ICON_WARN
+            };
+            row_el = row_el.push(components::broken_pill(Some(ic), r.label.clone()));
+            continue;
+        }
+        let (svg, accent, mono) = match r.kind {
+            EntityRefKind::Skill => (Some(components::ICON_SPARK), Some(EXT_DOC), true),
+            EntityRefKind::Command => (Some(components::ICON_SLASH), Some(EXT_CODE), true),
+            EntityRefKind::Agent => (Some(components::ICON_AT), Some(EXT_CODE), true),
+            EntityRefKind::Hook => (Some(components::ICON_HOOK), Some(EXT_SHELL), true),
+            EntityRefKind::Role => (Some(components::ICON_SYMLINK), Some(EXT_CODE), false),
+            EntityRefKind::Model => (None, Some(EXT_DATA), true),
+            EntityRefKind::Effort => (None, None, false),
+            EntityRefKind::Worktree => (Some(components::ICON_SYMLINK), None, false),
+            EntityRefKind::Broken => (Some(components::ICON_WARN), None, true),
+        };
+        let pill = if r.kind == EntityRefKind::Role {
+            entity_pill_btn(
+                svg,
+                r.label.clone(),
+                accent,
+                mono,
+                Msg::View(ViewMsg::ProjectTab(ProjectTab::Roles)),
+            )
+        } else if let Some(path) = &r.target_path {
+            entity_pill_btn(
+                svg,
+                r.label.clone(),
+                accent,
+                mono,
+                Msg::Config(ConfigMsg::OpenFile(project.node.clone(), path.clone())),
+            )
+        } else {
+            entity_pill(svg, r.label.clone(), accent, mono)
+        };
+        row_el = row_el.push(pill);
+    }
+    Some(row_el.wrap().vertical_spacing(SP1).into())
+}
+
+/// Compact card listing available project skills, commands, agents, and hooks for Pipelines.
+pub(crate) fn project_entities_card<'a>(p: &'a ProjectState) -> Option<El<'a>> {
+    let mut pills = Row::new().spacing(SP1).align_y(Alignment::Center);
+    let mut count = 0usize;
+    for s in p
+        .config
+        .skills
+        .iter()
+        .filter(|s| s.scope == ConfigScope::Project)
+        .take(12)
+    {
+        let (svg, accent, prefix) = match s.kind {
+            SkillKind::Skill => (components::ICON_SPARK, EXT_DOC, "/"),
+            SkillKind::Command => (components::ICON_SLASH, EXT_CODE, "/"),
+            SkillKind::Agent => (components::ICON_AT, EXT_CODE, "@"),
+        };
+        pills = pills.push(entity_pill_btn(
+            Some(svg),
+            format!("{prefix}{}", s.name),
+            Some(accent),
+            true,
+            Msg::Config(ConfigMsg::OpenFile(p.node.clone(), s.entry_path.clone())),
+        ));
+        count += 1;
+    }
+    let mut seen_hooks = std::collections::BTreeSet::new();
+    for h in p
+        .config
+        .hooks
+        .iter()
+        .filter(|h| h.scope == ConfigScope::Project)
+    {
+        if !seen_hooks.insert(h.source_path.as_str()) {
+            continue;
+        }
+        let fname = std::path::Path::new(&h.source_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&h.rel_path);
+        pills = pills.push(entity_pill_btn(
+            Some(components::ICON_HOOK),
+            format!("hook: {fname}"),
+            Some(EXT_SHELL),
+            true,
+            Msg::Config(ConfigMsg::OpenFile(p.node.clone(), h.source_path.clone())),
+        ));
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    let head = row![
+        label("Project entities"),
+        space::horizontal(),
+        btn(
+            "Open Config",
+            Kind::Quiet,
+            true,
+            None,
+            Msg::View(ViewMsg::ProjectTab(ProjectTab::Config)),
+        ),
+    ]
+    .align_y(Alignment::Center);
+    Some(
+        column![
+            head,
+            boxed(
+                pills.wrap().vertical_spacing(SP1),
+                RAISED,
+                Color::TRANSPARENT,
+                R_L
+            )
+            .padding([SP2, SP3])
+            .width(Length::Fill),
+        ]
+        .spacing(SP2)
+        .into(),
+    )
+}
