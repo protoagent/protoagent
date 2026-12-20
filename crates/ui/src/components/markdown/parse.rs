@@ -35,6 +35,7 @@ pub(super) fn estimate_block_height(block: &MdBlock) -> f32 {
         MdBlock::Table { rows, .. } => 32.0 + (rows.len() as f32) * 28.0,
         MdBlock::Rule => 16.0,
         MdBlock::Image { .. } => 220.0,
+        MdBlock::Frontmatter { lines } => 32.0 + (lines.len().max(1) as f32) * 18.0,
     }
 }
 
@@ -84,6 +85,7 @@ pub(super) enum Frame {
         lang: String,
         raw: String,
     },
+    Frontmatter(String),
     List {
         start: Option<u64>,
         items: Vec<MdListItem>,
@@ -231,6 +233,7 @@ impl Builder {
                         raw: String::new(),
                     });
                 }
+                Tag::MetadataBlock(_) => self.stack.push(Frame::Frontmatter(String::new())),
                 Tag::List(start) => self.stack.push(Frame::List {
                     start,
                     items: Vec::new(),
@@ -309,6 +312,15 @@ impl Builder {
                     if let Some(Frame::CodeBlock { lang, raw }) = self.stack.pop() {
                         let lines = highlight_code(&raw, &lang);
                         self.emit_block(MdBlock::CodeBlock { lang, raw, lines });
+                    }
+                }
+                TagEnd::MetadataBlock(_) => {
+                    if let Some(Frame::Frontmatter(raw)) = self.stack.pop() {
+                        let trimmed = raw.trim_end();
+                        if !trimmed.is_empty() {
+                            let lines = highlight_code(trimmed, "yaml");
+                            self.emit_block(MdBlock::Frontmatter { lines });
+                        }
                     }
                 }
                 TagEnd::List(_) => {
@@ -415,7 +427,9 @@ impl Builder {
                 _ => {}
             },
             Event::Text(s) => {
-                if self.link.is_some() {
+                if let Some(Frame::Frontmatter(raw)) = self.stack.last_mut() {
+                    raw.push_str(&s);
+                } else if self.link.is_some() {
                     let run = self.make_inline(s.to_string(), false);
                     self.emit_inline(run);
                 } else {

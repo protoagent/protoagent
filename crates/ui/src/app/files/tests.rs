@@ -93,7 +93,13 @@ fn step_moves_selection_across_visible_entries() {
     assert!(app.files.model.selection.contains("/proj/a.rs"));
 }
 
-fn load_text_tab(app: &mut App, path: &str, text: &str, edit: bool) {
+fn load_text_tab(
+    _focus: &std::sync::MutexGuard<'static, ()>,
+    app: &mut App,
+    path: &str,
+    text: &str,
+    edit: bool,
+) {
     let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Open {
         path: path.into(),
         edit,
@@ -153,8 +159,9 @@ fn editor_divider_clamps_sidebar_and_split_ratio() {
 
 #[test]
 fn editor_syncs_rename_delete_external_conflict_and_dirty_workspace_close() {
+    let _focus = lock_editor_focus();
     let mut app = App::default();
-    load_text_tab(&mut app, "/proj/cfg.json", "{\"a\": }", false);
+    load_text_tab(&_focus, &mut app, "/proj/cfg.json", "{\"a\": }", false);
 
     // Live JSON validation attaches a diagnostic immediately
     let doc = app.files.editor.tabs[0].text_doc().expect("text doc");
@@ -230,10 +237,12 @@ fn editor_syncs_rename_delete_external_conflict_and_dirty_workspace_close() {
 #[test]
 fn markdown_task_checkbox_toggle_and_tab_cycling_and_quick_open() {
     use protoagent_ui_lib::components::markdown::MdBlock;
+    let _focus = lock_editor_focus();
 
     let mut app = App::default();
-    load_text_tab(&mut app, "/proj/a.rs", "fn main() {}\n", false);
+    load_text_tab(&_focus, &mut app, "/proj/a.rs", "fn main() {}\n", false);
     load_text_tab(
+        &_focus,
         &mut app,
         "/proj/TODO.md",
         "# Plan\n\n- [ ] Ship editor\n- [x] Done\n",
@@ -278,9 +287,16 @@ fn markdown_task_checkbox_toggle_and_tab_cycling_and_quick_open() {
 #[test]
 fn git_diff_markers_conflict_diff_and_readonly_daemon_guard() {
     use protoagent_protocol::{GitFileDiffResult, GitLineChange, GitLineKind};
+    let _focus = lock_editor_focus();
 
     let mut app = App::default();
-    load_text_tab(&mut app, "/proj/lib.rs", "fn a() {}\nfn b() {}\n", false);
+    load_text_tab(
+        &_focus,
+        &mut app,
+        "/proj/lib.rs",
+        "fn a() {}\nfn b() {}\n",
+        false,
+    );
     let key = app.files.editor.tabs[0].key.clone();
 
     // 1. GitDiffLoaded installs virtual text markers and toggles Git diff overlay
@@ -462,7 +478,8 @@ fn preview_tab_replaces_and_pins_and_tab_ergonomics_and_prefs_persist() {
     assert_eq!(app.files.editor.tabs[0].key.path, "/p/c.rs");
 
     // EditorPrefs round-trip through ui_state and apply live to open CodeEditor
-    load_text_tab(&mut app, "/p/d.rs", "fn d() {}\n", false);
+    let _focus = lock_editor_focus();
+    load_text_tab(&_focus, &mut app, "/p/d.rs", "fn d() {}\n", false);
     let _ = app.update(Msg::Pref(crate::persist::PrefMsg::SetEditorFont(15.5)));
     let _ = app.update(Msg::Pref(crate::persist::PrefMsg::SetEditorIndent(
         "spaces_2".into(),
@@ -632,8 +649,9 @@ fn quick_open_keeps_the_index_of_the_current_root() {
 /// answer, and a save-and-close keeps it open.
 #[test]
 fn typing_during_a_save_keeps_the_tab_dirty() {
+    let _focus = lock_editor_focus();
     let mut app = App::default();
-    load_text_tab(&mut app, "/proj/a.rs", "fn a() {}\n", false);
+    load_text_tab(&_focus, &mut app, "/proj/a.rs", "fn a() {}\n", false);
     let key = app.files.editor.tabs[0].key.clone();
     let saved = |close_after| {
         FilesMsg::Editor(EditorMsg::Saved {
@@ -773,8 +791,10 @@ fn open_file_in_window_falls_back_to_home_when_main_loses_last_tab() {
 #[test]
 fn open_file_tab_with_line_switches_markdown_preview_to_split() {
     use protoagent_ui_lib::files_model::MdMode;
+    let _focus = lock_editor_focus();
     let mut app = App::default();
     load_text_tab(
+        &_focus,
         &mut app,
         "/proj/README.md",
         "# Title\n\nline 3\nline 4\n",
@@ -801,9 +821,16 @@ fn open_file_tab_with_line_switches_markdown_preview_to_split() {
 fn cursor_move_code_msg_skips_diagnostics_and_md_parse() {
     use iced_code_editor::{ArrowDirection, Message as CodeMsg};
     use protoagent_ui_lib::files_model::MdMode;
+    let _focus_guard = lock_editor_focus();
 
     let mut app = App::default();
-    load_text_tab(&mut app, "/proj/README.md", "# Initial\n\nhello\n", true);
+    load_text_tab(
+        &_focus_guard,
+        &mut app,
+        "/proj/README.md",
+        "# Initial\n\nhello\n",
+        true,
+    );
     let doc = app.files.editor.tabs[0].text_doc().unwrap();
     assert_eq!(doc.md_mode, MdMode::Split);
     let gen0 = doc.md_parse_gen();
@@ -852,9 +879,10 @@ fn cursor_move_code_msg_skips_diagnostics_and_md_parse() {
 fn stale_debounced_md_preview_parse_is_ignored() {
     use iced_code_editor::Message as CodeMsg;
     use protoagent_ui_lib::components::MdDoc;
+    let _focus = lock_editor_focus();
 
     let mut app = App::default();
-    load_text_tab(&mut app, "/proj/notes.md", "# First\n", true);
+    load_text_tab(&_focus, &mut app, "/proj/notes.md", "# First\n", true);
     let key = app.files.editor.tabs[0].key.clone();
 
     let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Event(CodeMsg::Paste(
@@ -904,8 +932,9 @@ fn stale_debounced_md_preview_parse_is_ignored() {
 
 #[test]
 fn diff_overlay_precomputes_once_and_resets_scroll_on_mode_switch() {
+    let _focus = lock_editor_focus();
     let mut app = App::default();
-    load_text_tab(&mut app, "/proj/lib.rs", "fn a() {}\n", true);
+    load_text_tab(&_focus, &mut app, "/proj/lib.rs", "fn a() {}\n", true);
     let key = app.files.editor.tabs[0].key.clone();
 
     let _ = app.handle_files(FilesMsg::Editor(EditorMsg::ConflictDiffLoaded {
@@ -948,11 +977,12 @@ fn diff_overlay_precomputes_once_and_resets_scroll_on_mode_switch() {
 #[test]
 fn closing_last_tab_shuts_down_workspace_lsp_and_keeps_other_workspaces() {
     use std::sync::atomic::Ordering;
+    let _focus = lock_editor_focus();
 
     let mut app = App::default();
-    load_text_tab(&mut app, "/ws-a/src/a1.rs", "fn a1() {}\n", false);
-    load_text_tab(&mut app, "/ws-a/src/a2.rs", "fn a2() {}\n", false);
-    load_text_tab(&mut app, "/ws-b/src/b1.rs", "fn b1() {}\n", false);
+    load_text_tab(&_focus, &mut app, "/ws-a/src/a1.rs", "fn a1() {}\n", false);
+    load_text_tab(&_focus, &mut app, "/ws-a/src/a2.rs", "fn a2() {}\n", false);
+    load_text_tab(&_focus, &mut app, "/ws-b/src/b1.rs", "fn b1() {}\n", false);
 
     let (dropped_a, _tx_a) = app
         .files
@@ -992,10 +1022,11 @@ fn closing_last_tab_shuts_down_workspace_lsp_and_keeps_other_workspaces() {
 #[test]
 fn close_other_and_close_saved_tabs_prune_unused_lsp_servers() {
     use std::sync::atomic::Ordering;
+    let _focus = lock_editor_focus();
 
     let mut app = App::default();
-    load_text_tab(&mut app, "/ws-a/a.rs", "fn a() {}\n", false);
-    load_text_tab(&mut app, "/ws-b/b.rs", "fn b() {}\n", false);
+    load_text_tab(&_focus, &mut app, "/ws-a/a.rs", "fn a() {}\n", false);
+    load_text_tab(&_focus, &mut app, "/ws-b/b.rs", "fn b() {}\n", false);
     let (dropped_a, _tx_a) = app
         .files
         .editor
@@ -1024,9 +1055,10 @@ fn close_other_and_close_saved_tabs_prune_unused_lsp_servers() {
 #[test]
 fn window_close_and_restart_shutdown_all_lsp_servers() {
     use std::sync::atomic::Ordering;
+    let _focus = lock_editor_focus();
 
     let mut app = App::default();
-    load_text_tab(&mut app, "/ws-a/main.rs", "fn main() {}\n", false);
+    load_text_tab(&_focus, &mut app, "/ws-a/main.rs", "fn main() {}\n", false);
     let (dropped, _tx) = app
         .files
         .editor
@@ -1066,9 +1098,10 @@ fn window_close_and_restart_shutdown_all_lsp_servers() {
 #[test]
 fn lsp_events_deliver_asynchronously_without_tick() {
     use iced_code_editor::LspEvent;
+    let _focus = lock_editor_focus();
 
     let mut app = App::default();
-    load_text_tab(&mut app, "/ws-a/main.rs", "fn main() {}\n", false);
+    load_text_tab(&_focus, &mut app, "/ws-a/main.rs", "fn main() {}\n", false);
     let (_dropped, tx) = app
         .files
         .editor
@@ -1111,4 +1144,261 @@ fn lsp_events_deliver_asynchronously_without_tick() {
         .hover_text
         .as_deref()
         .is_some_and(|s| s.contains("fn main()")));
+}
+
+#[test]
+fn open_on_sidebar_visibility_depends_on_origin() {
+    let mut app = App::default();
+    let p = ProjectKey {
+        node: NodeId::local(),
+        path: "/proj".into(),
+    };
+    app.screen = Screen::Project(p);
+    assert!(app.files.editor.sidebar_open);
+    app.files.search.open = true;
+
+    // Opening a file from outside Files hides the browser sidebar and search.
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::OpenOn {
+        node: NodeId::local(),
+        path: "/proj/a.rs".into(),
+    }));
+    assert!(!app.files.editor.sidebar_open);
+    assert!(!app.files.search.open);
+
+    // Explicitly opening the file browser reveals the sidebar again.
+    let _ = app.handle_files(FilesMsg::OpenAt(NodeId::local(), "/proj".into()));
+    assert!(app.files.editor.sidebar_open);
+
+    // Opening another file while already focused in Files preserves sidebar_open.
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::OpenOn {
+        node: NodeId::local(),
+        path: "/proj/b.rs".into(),
+    }));
+    assert!(app.files.editor.sidebar_open);
+
+    // OpenInWindow hides the sidebar so auxiliary editor windows focus on the file.
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::OpenInWindow {
+        node: NodeId::local(),
+        path: "/proj/c.rs".into(),
+        line: None,
+    }));
+    assert!(!app.files.editor.sidebar_open);
+}
+
+#[test]
+fn md_mode_switch_to_source_gives_immediate_typing_focus() {
+    use iced_code_editor::Message as CodeMsg;
+    use protoagent_ui_lib::files_model::MdMode;
+    let _focus_guard = lock_editor_focus();
+
+    let mut app = App::default();
+    load_text_tab(
+        &_focus_guard,
+        &mut app,
+        "/proj/SKILL.md",
+        "# Skill\n",
+        false,
+    );
+    assert_eq!(
+        app.files.editor.tabs[0].text_doc().unwrap().md_mode,
+        MdMode::Preview
+    );
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::SetMdMode(MdMode::Source)));
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Event(CodeMsg::CharacterInput(
+        'a',
+    ))));
+    let content = app.files.editor.tabs[0]
+        .text_doc()
+        .unwrap()
+        .editor
+        .content();
+    assert!(
+        content.starts_with('a'),
+        "typing after switching Preview -> Source must mutate buffer immediately, got {content:?}"
+    );
+}
+
+#[test]
+fn toggle_vim_restores_focus_after_canvas_focus_lost() {
+    use iced_code_editor::Message as CodeMsg;
+    let _focus_guard = lock_editor_focus();
+
+    let mut app = App::default();
+    app.prefs.editor.vim_default = true;
+    load_text_tab(&_focus_guard, &mut app, "/proj/SKILL.md", "# Skill\n", true);
+    assert!(app.files.editor.tabs[0]
+        .text_doc()
+        .unwrap()
+        .editor
+        .vim_enabled());
+
+    // Simulate clicking the Vim pill outside the canvas.
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Event(CodeMsg::CanvasFocusLost)));
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::ToggleVim));
+    assert!(!app.files.editor.tabs[0]
+        .text_doc()
+        .unwrap()
+        .editor
+        .vim_enabled());
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Event(CodeMsg::CharacterInput(
+        'a',
+    ))));
+    let content = app.files.editor.tabs[0]
+        .text_doc()
+        .unwrap()
+        .editor
+        .content();
+    assert!(
+        content.starts_with('a'),
+        "typing after toggling Vim off must mutate buffer immediately, got {content:?}"
+    );
+}
+
+#[test]
+fn go_back_returns_to_origin() {
+    use crate::app::ConfigMsg;
+
+    // 1. Project Config tab -> OpenFile -> GoBack restores :config:<path> and keeps file tab open.
+    let mut app = App::default();
+    let p = ProjectKey {
+        node: NodeId::local(),
+        path: "/proj".into(),
+    };
+    let cfg_tab = SessionKey::config(&p);
+    let _ = app.handle_config(ConfigMsg::Open(p.clone()));
+    let skill = "/proj/.claude/skills/rust-engineer/SKILL.md".to_string();
+
+    let _ = app.handle_config(ConfigMsg::OpenFile(NodeId::local(), skill.clone()));
+    assert_eq!(app.screen, Screen::Terminal);
+    assert_eq!(app.ws.focused_key(), Some(&SessionKey::files()));
+    assert!(!app.files.editor.sidebar_open);
+    assert_eq!(
+        app.files
+            .editor
+            .return_to
+            .as_ref()
+            .map(|r| r.label.as_str()),
+        Some("Config")
+    );
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::GoBack));
+    assert_eq!(app.screen, Screen::Terminal);
+    assert_eq!(app.ws.focused_key(), Some(&cfg_tab));
+    assert!(app.files.editor.return_to.is_none());
+    assert_eq!(
+        app.files.editor.active_tab().map(|t| t.key.path.as_str()),
+        Some(skill.as_str()),
+        "GoBack must keep the file tab open so edits are never lost"
+    );
+
+    // 2. Session workspace tab -> OpenOn -> GoBack reactivates the session tab.
+    let sess = p.session("s1");
+    app.ws.open(&p, &sess, None);
+    app.screen = Screen::Terminal;
+    assert_eq!(app.ws.focused_key(), Some(&sess));
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::OpenOn {
+        node: NodeId::local(),
+        path: "/proj/Cargo.toml".into(),
+    }));
+    assert_eq!(app.ws.focused_key(), Some(&SessionKey::files()));
+    assert_eq!(
+        app.files
+            .editor
+            .return_to
+            .as_ref()
+            .map(|r| r.label.as_str()),
+        Some("Session")
+    );
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::GoBack));
+    assert_eq!(app.screen, Screen::Terminal);
+    assert_eq!(app.ws.focused_key(), Some(&sess));
+    assert_eq!(app.files.editor.tabs.len(), 2);
+}
+
+#[test]
+fn preview_edit_button_focuses_editor() {
+    use iced_code_editor::Message as CodeMsg;
+    use protoagent_ui_lib::files_model::MdMode;
+    let _focus_guard = lock_editor_focus();
+
+    let mut app = App::default();
+    load_text_tab(
+        &_focus_guard,
+        &mut app,
+        "/proj/SKILL.md",
+        "---\nname: demo\n---\n\n# Demo\n",
+        false,
+    );
+    assert_eq!(
+        app.files.editor.tabs[0].text_doc().unwrap().md_mode,
+        MdMode::Preview
+    );
+
+    // Exact message emitted by the toolbar `Edit` button in clean Preview mode.
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::SetMdMode(MdMode::Source)));
+    assert_eq!(
+        app.files.editor.tabs[0].text_doc().unwrap().md_mode,
+        MdMode::Source
+    );
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Event(CodeMsg::CharacterInput(
+        'x',
+    ))));
+    let content = app.files.editor.tabs[0]
+        .text_doc()
+        .unwrap()
+        .editor
+        .content();
+    assert!(
+        content.starts_with('x'),
+        "typing right after clicking Edit in Preview must mutate buffer immediately, got {content:?}"
+    );
+}
+
+#[test]
+fn return_to_handles_os_window_and_stale_targets() {
+    let mut app = App::default();
+    let p = ProjectKey::local("/proj");
+    app.screen = Screen::Project(p.clone());
+    app.project_tab = ProjectTab::Roles;
+
+    // Direct open sets return_to to Project(Roles).
+    let _ = app.open_file_on(NodeId::local(), "/proj/a.rs".into(), false);
+    assert!(app.valid_return_target().is_some());
+
+    // open_file_in_window clears return_to so an auxiliary OS window never hijacks Win::Main.
+    let _ = app.open_file_in_window(NodeId::local(), "/proj/b.rs".into(), None);
+    assert!(app.files.editor.return_to.is_none());
+
+    // While Files lives in Win::Os(_), open_file_on must not record a stale return_to.
+    let win_id = iced::window::Id::unique();
+    let _ = app.open_tab_window_for_test(win_id, SessionKey::files());
+    app.screen = Screen::Home;
+    let _ = app.open_file_on(NodeId::local(), "/proj/c.rs".into(), false);
+    assert!(app.files.editor.return_to.is_none());
+
+    // Move Files back to Win::Main; origin workspace tab closed -> valid_return_target() is None.
+    app.ws.merge_into_main(workspace::Win::Os(win_id));
+    let sess = p.session("s1");
+    app.ws.open(&p, &sess, None);
+    app.screen = Screen::Terminal;
+    let _ = app.open_file_on(NodeId::local(), "/proj/d.rs".into(), false);
+    assert_eq!(
+        app.valid_return_target().map(|r| r.label.as_str()),
+        Some("Session")
+    );
+    app.ws.close_session(&sess);
+    assert!(app.valid_return_target().is_none());
+
+    // Forgetting the originating project clears return_to.
+    app.screen = Screen::Project(p.clone());
+    app.project_tab = ProjectTab::Roles;
+    let _ = app.open_file_on(NodeId::local(), "/proj/e.rs".into(), false);
+    assert!(app.valid_return_target().is_some());
+    let _ = app.handle_nav(NavMsg::Forget(p));
+    assert!(app.files.editor.return_to.is_none());
 }

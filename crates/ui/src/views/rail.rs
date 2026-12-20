@@ -97,23 +97,6 @@ pub(super) fn rail<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
         .flatten();
 
     let mut tree = Column::new().spacing(SP2);
-    // open Settings is a tab of the rail, like in Warp
-    if matches!(app.screen, Screen::Settings(_)) {
-        let head = row![
-            components::icon(components::ICON_GEAR, theme::ICON_BTN_S, FG_2),
-            semi("Settings", T_BODY, FG),
-            space::horizontal(),
-            components::icon_btn_s(
-                components::ICON_CLOSE,
-                Kind::Quiet,
-                Msg::Modal(ModalMsg::CloseSettings)
-            ),
-        ]
-        .spacing(SP2)
-        .align_y(Alignment::Center)
-        .padding(Padding::from([SP1, SP3]));
-        tree = tree.push(area(head, true, Msg::Noop).width(Length::Fill));
-    }
     // numbers run through collapsed projects too: same as `data::flat_sessions`
     let mut n = 0usize;
     // with a fleet: node → project → session, this machine first (FLEET-DESIGN decision 1)

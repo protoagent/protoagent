@@ -1452,10 +1452,10 @@ mod tests {
     #[test]
     fn init_captures_slash_commands_skills_and_cwd() {
         let f = Feed::from_lines([
-            r#"{"type":"system","subtype":"init","cwd":"/work/app","model":"claude-sonnet-5-5","permissionMode":"default","slash_commands":["/compact","review"],"skills":["review","ui-design"]}"#,
+            r#"{"type":"system","subtype":"init","cwd":"/work/app","model":"claude-sonnet-5-5","permissionMode":"default","slash_commands":["/compact","review"],"skills":["review","design"]}"#,
         ]);
         assert_eq!(f.cwd, "/work/app");
-        assert_eq!(f.slash_commands, ["compact", "review", "ui-design"]);
+        assert_eq!(f.slash_commands, ["compact", "review", "design"]);
     }
 
     #[test]

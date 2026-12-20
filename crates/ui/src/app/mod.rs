@@ -9,7 +9,7 @@ pub mod favicon;
 pub use favicon::host as favicon_host;
 mod files;
 mod fleet;
-pub use fleet::NodeLoad;
+pub use fleet::{NodeClientFilter, NodeConfigStatus, NodeLoad};
 mod gh;
 pub use gh::gh_problem_title;
 mod keys;
@@ -36,12 +36,12 @@ pub(crate) use windows::OsWindows;
 pub(crate) use config::{ConfigMsg, ConfigSection, ConfigUi, NewTemplateKind};
 pub(crate) use daemon::{DaemonMsg, NodeView, BG_TICKS};
 pub(crate) use drag::{DragMsg, RailUi};
-#[cfg(test)]
-pub(crate) use files::LoadedFile;
 pub(crate) use files::{
     can_format_config, DiffOverlay, DiffViewMode, EditorDivider, EditorMsg, FileDrag, FilesMsg,
-    FilesUi, InlineAction, OpenFileTab, TabBody, TextDoc, ThumbKey,
+    FilesUi, InlineAction, OpenFileTab, ReturnDest, TabBody, TextDoc, ThumbKey,
 };
+#[cfg(test)]
+pub(crate) use files::{lock_editor_focus, LoadedFile};
 #[cfg(test)]
 pub(crate) use fleet::FolderBrowser;
 pub(crate) use fleet::{
@@ -54,6 +54,8 @@ pub(crate) use launch::LaunchUi;
 pub(crate) use layout::{Layout, LayoutMsg};
 pub(crate) use modal::ModalMsg;
 pub(crate) use nav::NavMsg;
+#[cfg(test)]
+pub(crate) use nav::STATES_MAX;
 pub(crate) use palette::PaletteMsg;
 pub(crate) use panes::PaneMsg;
 pub(crate) use panes::TabDrag;

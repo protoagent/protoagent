@@ -27,7 +27,71 @@ impl App {
             FleetMsg::Open(id) => {
                 self.fl.menu = false;
                 self.queue.overlay = Overlay::Closed;
-                self.screen = Screen::Node(id);
+                self.screen = Screen::Node(id.clone());
+                if self.fl.node_tab == crate::NodeTab::Agents {
+                    return self.ensure_node_config(id, false);
+                }
+            }
+            FleetMsg::OpenTab(id, tab) => {
+                self.fl.menu = false;
+                self.queue.overlay = Overlay::Closed;
+                self.fl.node_tab = tab;
+                self.screen = Screen::Node(id.clone());
+                if tab == crate::NodeTab::Agents {
+                    return self.ensure_node_config(id, false);
+                }
+            }
+            FleetMsg::NodeTab(tab) => {
+                self.fl.node_tab = tab;
+                if tab == crate::NodeTab::Agents {
+                    if let Screen::Node(id) = self.screen.clone() {
+                        return self.ensure_node_config(id, false);
+                    }
+                }
+            }
+            FleetMsg::SelectAgentClient(client) => {
+                self.fl.node_client = client;
+                self.fl.node_filter = NodeClientFilter::All;
+            }
+            FleetMsg::SelectAgentFilter(filter) => {
+                self.fl.node_filter = filter;
+            }
+            FleetMsg::RefreshNodeConfig(id) => {
+                return self.ensure_node_config(id, true);
+            }
+            FleetMsg::NodeConfigLoaded(id, res) => {
+                self.fl.node_config_busy.remove(&id);
+                match res {
+                    Ok(Some(cfg)) => {
+                        if self.fl.node_client.is_empty()
+                            || !cfg.clients.iter().any(|c| c.id == self.fl.node_client)
+                        {
+                            self.fl.node_client = cfg
+                                .clients
+                                .first()
+                                .map(|c| c.id.clone())
+                                .unwrap_or_default();
+                        }
+                        self.fl
+                            .node_configs
+                            .insert(id, NodeConfigStatus::Loaded(Box::new(cfg)));
+                    }
+                    Ok(None) => {
+                        self.fl.node_configs.insert(id, NodeConfigStatus::OldDaemon);
+                    }
+                    Err(err) => {
+                        if matches!(
+                            self.fl.node_configs.get(&id),
+                            Some(NodeConfigStatus::Loaded(_))
+                        ) {
+                            self.push_event(&format!("{id}: refresh agent config: {err}"), None);
+                        } else {
+                            self.fl
+                                .node_configs
+                                .insert(id, NodeConfigStatus::Error(err));
+                        }
+                    }
+                }
             }
             FleetMsg::Retry(id) => {
                 self.fl.menu = false;
@@ -78,6 +142,42 @@ impl App {
             _ => unreachable!("handle_fleet routes only this group here"),
         }
         Task::none()
+    }
+
+    /// Fetches `Request::NodeConfig` from `id`'s daemon in the background (never falls back to
+    /// local files for remote nodes).
+    pub(in crate::app::fleet) fn ensure_node_config(
+        &mut self,
+        id: NodeId,
+        refresh: bool,
+    ) -> Task<Msg> {
+        if !refresh
+            && matches!(
+                self.fl.node_configs.get(&id),
+                Some(NodeConfigStatus::Loaded(_) | NodeConfigStatus::OldDaemon)
+            )
+        {
+            return Task::none();
+        }
+        if !self.fl.node_config_busy.insert(id.clone()) {
+            return Task::none();
+        }
+        if !matches!(
+            self.fl.node_configs.get(&id),
+            Some(NodeConfigStatus::Loaded(_))
+        ) {
+            self.fl
+                .node_configs
+                .insert(id.clone(), NodeConfigStatus::Loading);
+        }
+        let d = Daemon::for_node(&id);
+        perform(
+            move || {
+                d.with_conn(|c| protoagent_core::client::daemon::node_config(c, refresh))
+                    .map_err(|e| format!("{e:#}"))
+            },
+            move |res| Msg::Fleet(FleetMsg::NodeConfigLoaded(id.clone(), res)),
+        )
     }
 
     /// The remove dialog and the name-and-icon dialog of a remote node.

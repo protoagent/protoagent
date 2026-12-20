@@ -25,6 +25,9 @@ pub enum NavMsg {
     Forget(ProjectKey),
 }
 
+#[cfg(test)]
+pub(crate) const STATES_MAX: usize = 32;
+#[cfg(not(test))]
 const STATES_MAX: usize = 32;
 
 impl App {
@@ -44,6 +47,27 @@ impl App {
                 // the inspector would keep showing a session of a project no longer listed
                 if self.selected.as_ref().is_some_and(|(p, _)| *p == project) {
                     self.selected = None;
+                }
+                let cfg_key = SessionKey::config(&project);
+                if self
+                    .files
+                    .editor
+                    .return_to
+                    .as_ref()
+                    .is_some_and(|r| match &r.dest {
+                        app::ReturnDest::Screen(
+                            Screen::Project(p) | Screen::Prs(p, _) | Screen::Run(p, _),
+                        ) => *p == project,
+                        app::ReturnDest::WorkspaceTab(k) => *k == cfg_key,
+                        app::ReturnDest::Screen(_) => false,
+                    })
+                {
+                    self.files.editor.return_to = None;
+                }
+                self.configs.remove(&project);
+                if self.ws.locate(&cfg_key).is_some() {
+                    self.ws.close_session(&cfg_key);
+                    let _ = self.after_close();
                 }
                 self.states_lru.retain(|k| *k != project);
                 if let Some(removed) = self.states.remove(&project) {
@@ -118,7 +142,8 @@ impl App {
                     while self.states.len() > STATES_MAX && i < self.states_lru.len() {
                         let candidate = &self.states_lru[i];
                         let pinned = open.contains(candidate)
-                            || self.ws.terms.values().any(|t| t.project == *candidate);
+                            || self.ws.terms.values().any(|t| t.project == *candidate)
+                            || self.ws.locate(&SessionKey::config(candidate)).is_some();
                         if pinned {
                             i += 1;
                             continue;

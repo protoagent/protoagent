@@ -176,6 +176,7 @@ fn files_listing(app: &mut App) {
 fn files_editor_tabs_dirty_guard_and_markdown_split() {
     use crate::app::{EditorMsg, TabBody};
     use protoagent_ui_lib::files_model::MdMode;
+    let _focus = crate::app::lock_editor_focus();
 
     let mut app = live(Screen::Home);
     let _ = app.handle(Msg::Files(FilesMsg::OpenNode(NodeId::local())));
@@ -264,4 +265,56 @@ fn files_editor_tabs_dirty_guard_and_markdown_split() {
     let _ = app.handle(Msg::Files(FilesMsg::Editor(EditorMsg::ConfirmDiscard(1))));
     let _ = app.handle(Msg::Files(FilesMsg::Editor(EditorMsg::ConfirmDiscard(0))));
     assert!(!app.files.editor.has_tabs());
+}
+
+/// Opening a skill from Config shows the file viewer in Preview with `<- Config`, `Edit`,
+/// a YAML frontmatter metadata card, and no file browser sidebar.
+#[test]
+fn files_open_skill_viewer() {
+    use crate::app::{ConfigMsg, EditorMsg};
+    use protoagent_ui_lib::files_model::MdMode;
+
+    let mut app = live(Screen::Home);
+    let (proj_key, _) = busiest(&app);
+    let _ = app.handle(Msg::Config(ConfigMsg::Open(proj_key)));
+    app.layout.inspector_open = false;
+
+    let path = "/work/protoagent/.claude/skills/rust-engineer/SKILL.md".to_string();
+    let _ = app.handle(Msg::Config(ConfigMsg::OpenFile(
+        NodeId::local(),
+        path.clone(),
+    )));
+    assert!(!app.files.editor.sidebar_open);
+    assert_eq!(
+        app.files
+            .editor
+            .return_to
+            .as_ref()
+            .map(|r| r.label.as_str()),
+        Some("Config")
+    );
+    let tab = app.files.editor.active_tab().expect("skill tab open");
+    let key = tab.key.clone();
+    let gen = tab.gen;
+    let src = "---\nname: rust-engineer\ndescription: Writes, reviews, and debugs idiomatic Rust code for protoagent.\nlicense: MIT\n---\n\n# Rust Engineer\n\nSenior Rust engineer writing, reviewing, and debugging idiomatic Rust.\n\n## protoagent Rules\n\n- **Crate boundaries (`ARCH-01`):** `sys <- protocol <- core <- {daemon, cli, ui}`.\n- **Concurrency (`ARCH-02`):** `core` is synchronous (no `tokio`).\n";
+    let _ = app.handle(Msg::Files(FilesMsg::Editor(EditorMsg::Loaded {
+        key,
+        gen,
+        edit: false,
+        res: Ok(crate::app::LoadedFile::Text {
+            text: src.into(),
+            mtime_ms: Some(1_765_400_000_000),
+            size: src.len() as u64,
+            can_write: true,
+        }),
+    })));
+    assert_eq!(
+        app.files
+            .editor
+            .active_tab()
+            .and_then(|t| t.text_doc())
+            .map(|d| d.md_mode),
+        Some(MdMode::Preview)
+    );
+    check("files-open-skill-viewer", &app);
 }

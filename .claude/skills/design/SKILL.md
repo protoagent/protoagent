@@ -1,5 +1,5 @@
 ---
-name: ui-design
+name: design
 description: Interactive UI design work on protoagent - take a complaint or an idea about the interface, reproduce it on the snapshot fixture, render variants side by side, let the owner pick, check the pick live, then land it in code, tokens and the design system with re-recorded baselines. Run it from the Designer role.
 ---
 
@@ -20,7 +20,7 @@ Russian. The owner decides how it looks: you propose, render and recommend. You 
   app's own handlers, with "now" pinned. Re-record from the live daemon:
   `cargo test -p protoagent-ui --bin protoagent-ui record_live -- --ignored`. UI-only state
   (colour tags `tab_colors`, selection, open overlays, prefs) is set in the test itself.
-- **Sheets**: `python3 -I .claude/skills/ui-design/scripts/sheet.py OUT.png A=a.png B=b.png
+- **Sheets**: `python3 -I .claude/skills/design/scripts/sheet.py OUT.png A=a.png B=b.png
   --crop x0,y0,x1,y1 [--cols N]`. Renders are 2x, so crop in physical pixels. Open a sheet for the owner
   with `xdg-open` in the background, and Read it yourself too.
 - **Whole-UI scale** (Settings → Interface size) is a smaller logical viewport: `(1440.0 / s, 900.0 / s)`
@@ -30,7 +30,8 @@ Russian. The owner decides how it looks: you propose, render and recommend. You 
 
 1. **Intake.** Restate the problem in one line and find the code that draws it (views, components,
    tokens). Read the matching `SYSTEM.md` section. A request against a SYSTEM.md rule: say which rule,
-   and that the doc changes too.
+   and that the doc changes too. If no task is given, ask in Russian what to improve; offer to start
+   from fresh snapshots of every screen in `target/ui-snapshots/`.
 2. **Worktree** from a fresh `origin/main` (other sessions edit the main checkout). One branch per
    design topic.
 3. **Reproduce.** Make a snapshot show the problem on real data. Add a test when no screen shows it

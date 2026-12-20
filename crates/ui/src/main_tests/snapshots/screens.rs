@@ -548,30 +548,19 @@ Linear: https://linear.app/cancore/issue/BUG-1972
 
 #[test]
 fn settings_screens() {
-    check(
-        "settings-general",
-        &live(Screen::Settings(SettingsPage::General)),
-    );
-    check(
-        "settings-appearance",
-        &live(Screen::Settings(SettingsPage::Appearance)),
-    );
-    check(
-        "settings-terminal",
-        &live(Screen::Settings(SettingsPage::Terminal)),
-    );
-    check(
-        "settings-editor",
-        &live(Screen::Settings(SettingsPage::Editor)),
-    );
-    check(
-        "settings-shortcuts",
-        &live(Screen::Settings(SettingsPage::Shortcuts)),
-    );
-    check(
-        "settings-about",
-        &live(Screen::Settings(SettingsPage::About)),
-    );
+    for (name, page) in [
+        ("settings-general", SettingsPage::General),
+        ("settings-appearance", SettingsPage::Appearance),
+        ("settings-terminal", SettingsPage::Terminal),
+        ("settings-editor", SettingsPage::Editor),
+        ("settings-shortcuts", SettingsPage::Shortcuts),
+        ("settings-about", SettingsPage::About),
+    ] {
+        let mut app = live(Screen::Home);
+        let _ = app.handle(Msg::Modal(ModalMsg::OpenSettings));
+        let _ = app.handle(Msg::Modal(ModalMsg::SettingsGo(page)));
+        check(name, &app);
+    }
 }
 
 #[test]
@@ -633,7 +622,7 @@ fn palette_overlay() {
 }
 
 /// Project Config tab (Variant B): expanded multi-file skill bundle, collapsed script skill,
-/// hooks, and write-only Linear / Jira integrations.
+/// hooks, and write-only Linear integration.
 #[test]
 fn project_config() {
     use protoagent_core::project_config::*;
@@ -691,26 +680,26 @@ fn project_config() {
                 used_by: vec![],
             },
             SkillEntry {
-                name: "ui-design".into(),
+                name: "design".into(),
                 kind: SkillKind::Skill,
                 scope: ConfigScope::Project,
                 client: "claude".into(),
-                dir_path: format!("{}/.claude/skills/ui-design", p.path),
-                entry_path: format!("{}/.claude/skills/ui-design/SKILL.md", p.path),
-                rel_path: ".claude/skills/ui-design/SKILL.md".into(),
+                dir_path: format!("{}/.claude/skills/design", p.path),
+                entry_path: format!("{}/.claude/skills/design/SKILL.md", p.path),
+                rel_path: ".claude/skills/design/SKILL.md".into(),
                 description: "Snapshot fixture, variants side by side, owner pick, baselines"
                     .into(),
                 allowed_tools: vec![],
                 files: vec![
                     SkillFile {
                         rel_path: "SKILL.md".into(),
-                        abs_path: format!("{}/.claude/skills/ui-design/SKILL.md", p.path),
+                        abs_path: format!("{}/.claude/skills/design/SKILL.md", p.path),
                         size: 5309,
                         kind: SkillFileKind::Entry,
                     },
                     SkillFile {
                         rel_path: "scripts/sheet.py".into(),
-                        abs_path: format!("{}/.claude/skills/ui-design/scripts/sheet.py", p.path),
+                        abs_path: format!("{}/.claude/skills/design/scripts/sheet.py", p.path),
                         size: 2450,
                         kind: SkillFileKind::Script,
                     },
@@ -740,45 +729,271 @@ fn project_config() {
             summary: "2 MCP: github, linear".into(),
             servers: vec!["github".into(), "linear".into()],
         }],
-        integrations: vec![
-            IntegrationStatus {
-                id: "linear".into(),
-                name: "Linear".into(),
-                description: "Issue status cards and links in the session inspector".into(),
+        integrations: vec![IntegrationStatus {
+            id: "linear".into(),
+            name: "Linear".into(),
+            description: "Issue status cards and links in the session inspector".into(),
+            configured: true,
+            keys: vec![SecretKeyStatus {
+                key: "LINEAR_API_KEY".into(),
+                label: "API key".into(),
                 configured: true,
-                keys: vec![SecretKeyStatus {
-                    key: "LINEAR_API_KEY".into(),
-                    label: "API key".into(),
-                    configured: true,
-                    required: true,
-                }],
-                builtin: true,
-            },
-            IntegrationStatus {
-                id: "jira".into(),
-                name: "Jira".into(),
-                description: "Issue tracking plugin slot".into(),
-                configured: false,
-                keys: vec![SecretKeyStatus {
-                    key: "JIRA_API_TOKEN".into(),
-                    label: "API token".into(),
-                    configured: false,
-                    required: true,
-                }],
-                builtin: true,
-            },
-        ],
+                required: true,
+            }],
+            builtin: true,
+        }],
         ..Default::default()
     };
     if let Some(st) = app.states.get_mut(&p) {
         st.config = cfg;
     }
     app.launch.agent = "claude".into();
-    app.config.show_user = true;
-    app.config.expanded_skills.insert(skill_entry);
-    app.project_tab = ProjectTab::Config;
-    app.screen = Screen::Project(p);
+    app.config_of_mut(&p).expanded_skills.insert(skill_entry);
+    let _ = app.handle(Msg::Config(app::ConfigMsg::Open(p)));
     check("project-config", &app);
+}
+
+/// Node `Agents` tab (Variant C2 — client-first sidebar + segmented filter + expanded bundle).
+#[test]
+fn node_agents() {
+    use protoagent_core::project_config::*;
+    let mut app = live(Screen::Node(NodeId::local()));
+    let home = "/home/mike";
+    let skill_entry = format!("{home}/.claude/skills/rust-engineer/SKILL.md");
+    let cfg = NodeAgentConfig {
+        home: home.into(),
+        clients: vec![
+            InstalledClient {
+                id: "claude".into(),
+                label: "Claude Code".into(),
+                short_label: "Claude Code".into(),
+                installed: true,
+                binary_path: Some(format!("{home}/.local/bin/claude")),
+                version: Some("2.1.311".into()),
+                config_path: Some(format!("{home}/.claude/settings.json")),
+                config_rel_path: "~/.claude/settings.json".into(),
+                config_exists: true,
+                instruction_count: 2,
+                skill_count: 3,
+                hook_count: 2,
+                settings_count: 2,
+            },
+            InstalledClient {
+                id: "agy".into(),
+                label: "Antigravity CLI".into(),
+                short_label: "Antigravity".into(),
+                installed: true,
+                binary_path: Some(format!("{home}/.local/bin/agy")),
+                version: Some("0.14.2".into()),
+                config_path: Some(format!("{home}/.gemini/antigravity-cli/settings.json")),
+                config_rel_path: "~/.gemini/antigravity-cli/settings.json".into(),
+                config_exists: true,
+                instruction_count: 1,
+                skill_count: 1,
+                hook_count: 0,
+                settings_count: 1,
+            },
+            InstalledClient {
+                id: "codex".into(),
+                label: "OpenAI Codex CLI".into(),
+                short_label: "Codex".into(),
+                installed: true,
+                binary_path: Some("/usr/local/bin/codex".into()),
+                version: Some("0.1.25".into()),
+                config_path: Some(format!("{home}/.codex/config.toml")),
+                config_rel_path: "~/.codex/config.toml".into(),
+                config_exists: true,
+                instruction_count: 1,
+                skill_count: 0,
+                hook_count: 1,
+                settings_count: 1,
+            },
+            InstalledClient {
+                id: "opencode".into(),
+                label: "OpenCode TUI".into(),
+                short_label: "OpenCode".into(),
+                installed: false,
+                binary_path: None,
+                version: None,
+                config_path: None,
+                config_rel_path: "~/.config/opencode/opencode.json".into(),
+                config_exists: false,
+                instruction_count: 0,
+                skill_count: 0,
+                hook_count: 0,
+                settings_count: 0,
+            },
+            InstalledClient {
+                id: "shell".into(),
+                label: "Login shell".into(),
+                short_label: "Shell".into(),
+                installed: true,
+                binary_path: Some("/bin/bash".into()),
+                version: Some("bash 5.2".into()),
+                config_path: Some("/bin/bash".into()),
+                config_rel_path: "$SHELL".into(),
+                config_exists: true,
+                instruction_count: 0,
+                skill_count: 0,
+                hook_count: 0,
+                settings_count: 0,
+            },
+        ],
+        instructions: vec![
+            InstructionEntry {
+                name: "CLAUDE.md".into(),
+                path: format!("{home}/.claude/CLAUDE.md"),
+                rel_path: "~/.claude/CLAUDE.md".into(),
+                scope: ConfigScope::User,
+                client: "claude".into(),
+                lines: 72,
+                size: 5212,
+                summary: "Global coding conventions, safety rules, and communication preferences"
+                    .into(),
+            },
+            InstructionEntry {
+                name: "rust.md".into(),
+                path: format!("{home}/.claude/rules/rust.md"),
+                rel_path: "~/.claude/rules/rust.md".into(),
+                scope: ConfigScope::User,
+                client: "claude".into(),
+                lines: 38,
+                size: 2450,
+                summary: "Always run clippy with -D warnings; avoid unnecessary clones".into(),
+            },
+        ],
+        skills: vec![
+            SkillEntry {
+                name: "rust-engineer".into(),
+                kind: SkillKind::Skill,
+                scope: ConfigScope::User,
+                client: "claude".into(),
+                dir_path: format!("{home}/.claude/skills/rust-engineer"),
+                entry_path: skill_entry.clone(),
+                rel_path: "~/.claude/skills/rust-engineer/SKILL.md".into(),
+                description: "Idiomatic Rust, ownership, error handling, and clippy discipline"
+                    .into(),
+                allowed_tools: vec![],
+                files: vec![
+                    SkillFile {
+                        rel_path: "SKILL.md".into(),
+                        abs_path: skill_entry.clone(),
+                        size: 6187,
+                        kind: SkillFileKind::Entry,
+                    },
+                    SkillFile {
+                        rel_path: "scripts/check.py".into(),
+                        abs_path: format!("{home}/.claude/skills/rust-engineer/scripts/check.py"),
+                        size: 2450,
+                        kind: SkillFileKind::Script,
+                    },
+                    SkillFile {
+                        rel_path: "references/ownership.md".into(),
+                        abs_path: format!(
+                            "{home}/.claude/skills/rust-engineer/references/ownership.md"
+                        ),
+                        size: 3480,
+                        kind: SkillFileKind::Reference,
+                    },
+                ],
+                used_by: vec![],
+            },
+            SkillEntry {
+                name: "review".into(),
+                kind: SkillKind::Command,
+                scope: ConfigScope::User,
+                client: "claude".into(),
+                dir_path: format!("{home}/.claude/commands"),
+                entry_path: format!("{home}/.claude/commands/review.md"),
+                rel_path: "~/.claude/commands/review.md".into(),
+                description: "Structured code review against repo boundaries and tests".into(),
+                allowed_tools: vec![],
+                files: vec![SkillFile {
+                    rel_path: "review.md".into(),
+                    abs_path: format!("{home}/.claude/commands/review.md"),
+                    size: 1840,
+                    kind: SkillFileKind::Entry,
+                }],
+                used_by: vec![],
+            },
+            SkillEntry {
+                name: "planner".into(),
+                kind: SkillKind::Agent,
+                scope: ConfigScope::User,
+                client: "claude".into(),
+                dir_path: format!("{home}/.claude/agents"),
+                entry_path: format!("{home}/.claude/agents/planner.md"),
+                rel_path: "~/.claude/agents/planner.md".into(),
+                description: "Read-only architecture explorer and plan drafter".into(),
+                allowed_tools: vec![],
+                files: vec![SkillFile {
+                    rel_path: "planner.md".into(),
+                    abs_path: format!("{home}/.claude/agents/planner.md"),
+                    size: 2110,
+                    kind: SkillFileKind::Entry,
+                }],
+                used_by: vec![],
+            },
+        ],
+        hooks: vec![
+            HookEntry {
+                id: "~/.claude/settings.json#Stop:1".into(),
+                event: "Stop".into(),
+                matcher: String::new(),
+                command: "python3 ~/.claude/hooks/notify.py".into(),
+                source_path: format!("{home}/.claude/settings.json"),
+                rel_path: "~/.claude/settings.json".into(),
+                script_path: None,
+                scope: ConfigScope::User,
+                client: "claude".into(),
+                used_by: vec![],
+            },
+            HookEntry {
+                id: "~/.claude/settings.json#Notification:1".into(),
+                event: "Notification".into(),
+                matcher: String::new(),
+                command: "protoagent hook".into(),
+                source_path: format!("{home}/.claude/settings.json"),
+                rel_path: "~/.claude/settings.json".into(),
+                script_path: None,
+                scope: ConfigScope::User,
+                client: "claude".into(),
+                used_by: vec![],
+            },
+        ],
+        client_configs: vec![
+            ClientConfigEntry {
+                name: "settings.json".into(),
+                kind: ClientConfigKind::Settings,
+                path: format!("{home}/.claude/settings.json"),
+                rel_path: "~/.claude/settings.json".into(),
+                scope: ConfigScope::User,
+                client: "claude".into(),
+                summary: "Permissions, model defaults, and user hooks".into(),
+                servers: vec![],
+            },
+            ClientConfigEntry {
+                name: ".claude.json".into(),
+                kind: ClientConfigKind::Mcp,
+                path: format!("{home}/.claude.json"),
+                rel_path: "~/.claude.json".into(),
+                scope: ConfigScope::User,
+                client: "claude".into(),
+                summary: "2 user MCP servers (env secrets hidden)".into(),
+                servers: vec!["github".into(), "linear".into()],
+            },
+        ],
+    };
+    app.fl.node_tab = crate::NodeTab::Agents;
+    app.fl.node_client = "claude".into();
+    app.fl.node_configs.insert(
+        NodeId::local(),
+        crate::app::NodeConfigStatus::Loaded(Box::new(cfg)),
+    );
+    app.config_of_mut(&ProjectKey::local(""))
+        .expanded_skills
+        .insert(skill_entry);
+    check("node-agents", &app);
 }
 
 /// Project Roles tab with R2 category-tinted entity pills and broken-ref warnings.
@@ -812,7 +1027,7 @@ fn project_roles_entity_refs() {
             id: "d7f0b92a".into(),
             name: "Designer".into(),
             agent: "claude".into(),
-            prompt: "/ui-design".into(),
+            prompt: "/design".into(),
             args: vec![
                 "--model".into(),
                 "opus".into(),
@@ -871,8 +1086,8 @@ fn project_roles_entity_refs() {
         vec![
             EntityRef {
                 kind: EntityRefKind::Skill,
-                label: "/ui-design".into(),
-                target_path: Some(format!("{}/.claude/skills/ui-design/SKILL.md", p.path)),
+                label: "/design".into(),
+                target_path: Some(format!("{}/.claude/skills/design/SKILL.md", p.path)),
                 broken: false,
             },
             EntityRef {

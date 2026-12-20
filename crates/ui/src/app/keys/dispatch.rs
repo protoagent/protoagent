@@ -124,8 +124,8 @@ impl App {
         });
         let ctrl = m.control();
 
-        // the rail can leave Settings mid-capture: the capture ends with the page
-        if self.screen != Screen::Settings(SettingsPage::Shortcuts) {
+        // leaving the Settings Shortcuts tab mid-capture ends the capture
+        if !self.settings_shortcuts_active() {
             self.keys.rebinding = None;
         }
         // Settings is capturing a chord: the press is the chord, no app key fires
@@ -265,8 +265,12 @@ impl App {
             return Task::none();
         }
         let ctx = self.key_ctx();
-        if let (Ctx::Screen, Screen::Settings(_), Key::Named(Named::Escape)) =
-            (ctx, &self.screen, &key)
+        if self.settings_focused()
+            && self.modal.is_none()
+            && !self.palette.open
+            && self.fl.dialog.is_none()
+            && self.queue.overlay == Overlay::Closed
+            && key == Key::Named(Named::Escape)
         {
             return Task::done(Msg::Modal(ModalMsg::CloseSettings));
         }
@@ -347,6 +351,10 @@ impl App {
                     }
                 }
             }
+        }
+        // non-terminal tool tabs (Settings, Config, Files, PR viewer) never forward keys to PTY
+        if ctx == Ctx::Terminal && self.ws.focused_key().is_some_and(SessionKey::is_tool_tab) {
+            return Task::none();
         }
         if ctx == Ctx::Terminal && !feed {
             // the app's modifiers (Ctrl Shift on Linux, Cmd): unbound chords are not typed either

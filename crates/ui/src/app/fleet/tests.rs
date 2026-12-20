@@ -147,3 +147,89 @@ fn restored_toast_only_for_a_node() {
         Some("Back on gpu · screen restored, 1.5 MB of output skipped")
     );
 }
+
+#[test]
+fn node_agents_tabs_client_selection_and_status_transitions() {
+    use protoagent_core::project_config::{InstalledClient, NodeAgentConfig};
+
+    let mut app = App::default();
+    let local = NodeId::local();
+
+    let _ = app.handle_fleet(FleetMsg::OpenTab(local.clone(), crate::NodeTab::Agents));
+    assert_eq!(app.screen, Screen::Node(local.clone()));
+    assert_eq!(app.fl.node_tab, crate::NodeTab::Agents);
+    assert!(matches!(
+        app.fl.node_configs.get(&local),
+        Some(NodeConfigStatus::Loading)
+    ));
+
+    let cfg = NodeAgentConfig {
+        home: "/home/mike".into(),
+        clients: vec![
+            InstalledClient {
+                id: "claude".into(),
+                label: "Claude Code".into(),
+                short_label: "Claude Code".into(),
+                installed: true,
+                binary_path: Some("/usr/local/bin/claude".into()),
+                version: Some("2.1.311".into()),
+                config_path: Some("/home/mike/.claude/settings.json".into()),
+                config_rel_path: "~/.claude/settings.json".into(),
+                config_exists: true,
+                instruction_count: 1,
+                skill_count: 2,
+                hook_count: 1,
+                settings_count: 1,
+            },
+            InstalledClient {
+                id: "codex".into(),
+                label: "OpenAI Codex CLI".into(),
+                short_label: "Codex".into(),
+                installed: true,
+                binary_path: Some("/usr/local/bin/codex".into()),
+                version: Some("0.1.25".into()),
+                config_path: None,
+                config_rel_path: "~/.codex/config.toml".into(),
+                config_exists: false,
+                instruction_count: 0,
+                skill_count: 0,
+                hook_count: 0,
+                settings_count: 0,
+            },
+        ],
+        ..Default::default()
+    };
+
+    let _ = app.handle_fleet(FleetMsg::NodeConfigLoaded(local.clone(), Ok(Some(cfg))));
+    assert_eq!(app.fl.node_client, "claude");
+    assert!(!app.fl.node_config_busy.contains(&local));
+    assert!(matches!(
+        app.fl.node_configs.get(&local),
+        Some(NodeConfigStatus::Loaded(_))
+    ));
+
+    let _ = app.handle_fleet(FleetMsg::SelectAgentFilter(NodeClientFilter::Hooks));
+    assert_eq!(app.fl.node_filter, NodeClientFilter::Hooks);
+
+    // Switching client resets the section filter to All so the new client shows all its configs.
+    let _ = app.handle_fleet(FleetMsg::SelectAgentClient("codex".into()));
+    assert_eq!(app.fl.node_client, "codex");
+    assert_eq!(app.fl.node_filter, NodeClientFilter::All);
+
+    let remote = NodeId::new("gpu");
+    let _ = app.handle_fleet(FleetMsg::NodeConfigLoaded(remote.clone(), Ok(None)));
+    assert!(matches!(
+        app.fl.node_configs.get(&remote),
+        Some(NodeConfigStatus::OldDaemon)
+    ));
+
+    let err_node = NodeId::new("broken");
+    let _ = app.handle_fleet(FleetMsg::NodeConfigLoaded(
+        err_node.clone(),
+        Err("connection refused".into()),
+    ));
+    assert!(matches!(
+        app.fl.node_configs.get(&err_node),
+        Some(NodeConfigStatus::Error(msg)) if msg == "connection refused"
+    ));
+}

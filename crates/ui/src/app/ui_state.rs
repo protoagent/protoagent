@@ -69,12 +69,15 @@ impl App {
     }
 
     pub(crate) fn ui_state(&self) -> UiState {
-        let screen = match &self.screen {
-            Screen::Settings(_) => &self.settings_back,
-            s => s,
+        let screen = if self.screen == Screen::Terminal
+            && self.ws.focused_key().is_some_and(SessionKey::is_settings)
+        {
+            self.settings_return.as_ref().unwrap_or(&self.screen)
+        } else {
+            &self.screen
         };
         let screen = match screen {
-            Screen::Home | Screen::Settings(_) | Screen::Node(_) => SavedScreen::Home,
+            Screen::Home | Screen::Node(_) => SavedScreen::Home,
             // shortcut: ui.json holds local paths only, so a node's screens reopen as Home;
             // give its entries a node field when reopening them matters
             Screen::Project(p) | Screen::Prs(p, _) | Screen::Run(p, _) if !p.node.is_local() => {

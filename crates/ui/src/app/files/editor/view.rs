@@ -17,7 +17,7 @@ impl App {
                     if mode == MdMode::Preview {
                         doc.editor.lose_focus();
                     } else {
-                        doc.editor.request_focus();
+                        doc.focus_editor();
                     }
                     if doc.sync_markdown_preview() {
                         return self.request_md_images(idx);
@@ -78,7 +78,7 @@ impl App {
                         doc.md_scroll_id.clone(),
                         iced::widget::scrollable::RelativeOffset { x: 0.0, y: frac },
                     );
-                    doc.editor.request_focus();
+                    doc.focus_editor();
                     return Task::batch([t1, t2]);
                 }
                 Task::none()
@@ -119,6 +119,9 @@ impl App {
                 {
                     let next = !doc.editor.wrap_enabled();
                     doc.editor.set_wrap_enabled(next);
+                    if !doc.is_markdown || doc.md_mode != MdMode::Preview {
+                        doc.focus_editor();
+                    }
                 }
                 Task::none()
             }
@@ -131,6 +134,9 @@ impl App {
                 {
                     let next = !doc.editor.vim_enabled();
                     doc.editor.set_vim_enabled(next);
+                    if !doc.is_markdown || doc.md_mode != MdMode::Preview {
+                        doc.focus_editor();
+                    }
                 }
                 Task::none()
             }
@@ -186,7 +192,7 @@ impl App {
                     if doc.is_markdown && doc.md_mode == MdMode::Preview {
                         doc.md_mode = MdMode::Split;
                     }
-                    doc.editor.request_focus();
+                    doc.focus_editor();
                     return doc
                         .editor
                         .update(&CodeMsg::OpenSearch)

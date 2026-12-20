@@ -74,3 +74,6 @@ its lessons wait for a human merge but already apply.
 - Builds: the scratchpad is shared with other agents; keep scripts and logs in your own
   subdirectory. A cold workspace test run exceeds the 10-minute tool limit: start it with
   `setsid nohup ... &`, poll a result file, and put `CARGO_TARGET_DIR` outside tmpfs /tmp (quota).
+- Stacked PRs: retarget child PRs to `main` (`gh pr edit <child> --base main`) before
+  `gh pr merge --delete-branch` on the base PR; deleting the base branch auto-closes child PRs
+  and GraphQL refuses to retarget a closed PR.

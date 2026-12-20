@@ -296,13 +296,11 @@ fn settings_reference_rows_are_not_actions() {
     assert!(list.contains(&("Ctrl click".to_string(), "open link in terminal")));
 }
 
-/// The editor on the Settings screen with the Linux preset.
+/// The editor on the Settings Shortcuts workspace tab with the Linux preset.
 fn editor() -> App {
-    let mut a = App {
-        screen: Screen::Settings(SettingsPage::Shortcuts),
-        ..app()
-    };
+    let mut a = app();
     a.prefs.keys.preset = "linux".into();
+    let _ = a.update(Msg::Modal(ModalMsg::SettingsGo(SettingsPage::Shortcuts)));
     a
 }
 
@@ -460,7 +458,7 @@ fn capture_takes_the_keys() {
     // Esc ends the capture, not Settings
     let _ = press(&mut app, "Esc");
     assert_eq!(app.keys.rebinding, None);
-    assert_eq!(app.screen, Screen::Settings(SettingsPage::Shortcuts));
+    assert!(app.settings_shortcuts_active());
     // an app chord is captured, not run (Ctrl T is taken: refused, still capturing)
     let _ = app.handle_keys(KeysMsg::Capture(Action::Search, None));
     assert_eq!(press(&mut app, "Ctrl+T").units(), 0);
@@ -486,6 +484,134 @@ fn capture_takes_the_keys() {
     let _ = press(&mut app, "Ctrl+Shift+Y");
     assert_eq!(app.keys.rebinding, None);
     assert!(!app.prefs.keys.bind.contains_key("search"));
+}
+
+#[test]
+fn tool_tab_keys_do_not_leak_to_pty() {
+    let mut a = app();
+    let p = ProjectKey::local("/proj");
+    let settings = SessionKey::settings();
+    let cfg = SessionKey::config(&p);
+    assert!(settings.is_tool_tab());
+    assert!(cfg.is_tool_tab());
+    assert!(settings.is_settings());
+    assert!(cfg.is_config());
+    assert_eq!(cfg.config_project(), Some(p.clone()));
+
+    // Both :settings and :config: are ephemeral on ui.json restore (same as :pr:).
+    a.ws.open(&ProjectKey::local(""), &settings, None);
+    a.ws.open(&p, &cfg, None);
+    let saved = a.ws.save();
+    let mut restored = crate::Workspace::default();
+    restored.restore(&saved, 0, |_, _, _| false, || workspace::Win::Main);
+    assert!(restored.locate(&settings).is_none());
+    assert!(restored.locate(&cfg).is_none());
+
+    // Plain keys and Esc on focused :config: never produce PTY input or close Settings.
+    a.screen = Screen::Terminal;
+    a.ws.open(&ProjectKey::local(""), &settings, None);
+    assert_eq!(press(&mut a, "a").units(), 0);
+    a.ws.open(&p, &cfg, None);
+    assert_eq!(press(&mut a, "a").units(), 0);
+    assert_eq!(press(&mut a, "Esc").units(), 0);
+}
+
+#[test]
+fn settings_tab_shortcuts_and_close() {
+    let mut a = app();
+    let p = ProjectKey::local("/proj");
+    a.screen = Screen::Project(p.clone());
+
+    let _ = a.update(Msg::Modal(ModalMsg::OpenSettings));
+    assert_eq!(a.screen, Screen::Terminal);
+    assert_eq!(a.ws.focused_key(), Some(&SessionKey::settings()));
+    assert_eq!(a.settings_page, SettingsPage::General);
+
+    let _ = a.update(Msg::Modal(ModalMsg::SettingsGo(SettingsPage::Shortcuts)));
+    assert!(a.settings_shortcuts_active());
+
+    // Start capture, then switch to another tab: capture must be cleared.
+    let _ = a.handle_keys(KeysMsg::Capture(Action::Search, None));
+    assert!(a.keys.rebinding.is_some());
+    let files = SessionKey::files();
+    a.ws.open(&ProjectKey::local(""), &files, None);
+    let _ = press(&mut a, "a");
+    assert_eq!(a.keys.rebinding, None);
+
+    // Re-open Settings from another workspace tab and close with Esc: Esc must emit CloseSettings
+    // and stay in Terminal rather than jumping back to the stale Project origin.
+    let _ = a.update(Msg::Modal(ModalMsg::SettingsGo(SettingsPage::Shortcuts)));
+    assert_eq!(press(&mut a, "Esc").units(), 1);
+    let _ = a.update(Msg::Modal(ModalMsg::CloseSettings));
+    assert!(a.ws.locate(&SessionKey::settings()).is_none());
+    assert_eq!(a.screen, Screen::Terminal);
+
+    // Opened from Project and closed immediately via Esc: returns to Project.
+    let mut b = app();
+    b.screen = Screen::Project(p.clone());
+    let _ = b.update(Msg::Modal(ModalMsg::OpenSettings));
+    let _ = b.update(Msg::Modal(ModalMsg::SettingsGo(SettingsPage::Shortcuts)));
+    assert_eq!(press(&mut b, "Esc").units(), 1);
+    let _ = b.update(Msg::Modal(ModalMsg::CloseSettings));
+    assert!(b.ws.locate(&SessionKey::settings()).is_none());
+    assert_eq!(b.screen, Screen::Project(p));
+}
+
+#[test]
+fn settings_close_others_group_and_stale_return_cleanup() {
+    let mut a = app();
+    let p = ProjectKey::local("/proj");
+    a.screen = Screen::Home;
+
+    // 1. Open Settings from Home, switch to terminal tab, re-open Settings -> stale return cleared.
+    let _ = a.update(Msg::Modal(ModalMsg::OpenSettings));
+    assert_eq!(a.settings_return, Some(Screen::Home));
+    let sess = p.session("s1");
+    a.ws.open(&p, &sess, None);
+    assert_eq!(a.screen, Screen::Terminal);
+    let _ = a.update(Msg::Modal(ModalMsg::OpenSettings));
+    assert_eq!(a.settings_return, None);
+    let _ = a.update(Msg::Modal(ModalMsg::CloseSettings));
+    assert_eq!(a.screen, Screen::Terminal);
+
+    // 2. OpenSettings while :settings is in Win::Os(_) leaves Win::Main's screen untouched.
+    let win_id = iced::window::Id::unique();
+    let _ = a.open_tab_window_for_test(win_id, SessionKey::settings());
+    a.screen = Screen::Home;
+    let _ = a.update(Msg::Modal(ModalMsg::OpenSettings));
+    assert_eq!(a.screen, Screen::Home);
+    a.ws.merge_into_main(workspace::Win::Os(win_id));
+
+    // 3. CloseOthers clears shortcut capture/note and stale settings_return.
+    a.screen = Screen::Project(p.clone());
+    let _ = a.update(Msg::Modal(ModalMsg::OpenSettings));
+    let _ = a.update(Msg::Modal(ModalMsg::SettingsGo(SettingsPage::Shortcuts)));
+    let _ = a.handle_keys(KeysMsg::Capture(Action::Search, None));
+    a.keys.note = Some(crate::app::keys::RebindNote {
+        action: Action::Search,
+        text: "capturing".into(),
+        refused: false,
+        pending: None,
+    });
+    let (at, _) = a.ws.locate(&SessionKey::settings()).unwrap();
+    let sess_idx = a.ws.locate(&sess).unwrap().1;
+    let _ = a.handle_panes(PaneMsg::CloseOthers(at, sess_idx));
+    assert!(a.ws.locate(&SessionKey::settings()).is_none());
+    assert!(a.keys.rebinding.is_none());
+    assert!(a.keys.note.is_none());
+    assert!(a.settings_return.is_none());
+
+    // 4. CloseGroup on sole :settings tab restores originating non-terminal screen.
+    a.screen = Screen::Project(p.clone());
+    let _ = a.handle_panes(PaneMsg::Close(Some(sess)));
+    let _ = a.update(Msg::Modal(ModalMsg::OpenSettings));
+    let _ = a.update(Msg::Modal(ModalMsg::SettingsGo(SettingsPage::Shortcuts)));
+    let _ = a.handle_keys(KeysMsg::Capture(Action::Search, None));
+    let (at, _) = a.ws.locate(&SessionKey::settings()).unwrap();
+    let _ = a.handle_panes(PaneMsg::CloseGroup(at));
+    assert!(a.ws.locate(&SessionKey::settings()).is_none());
+    assert!(a.keys.rebinding.is_none());
+    assert_eq!(a.screen, Screen::Project(p));
 }
 
 #[test]

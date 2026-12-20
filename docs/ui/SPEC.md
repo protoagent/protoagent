@@ -60,7 +60,7 @@ Decisions v1.1 (2026-10-24, prototype iteration):
 │ header: p protoagent · [⌕ Search] · ◯2 waiting ◆1 error · [+ New session] · ↻ · ⚙ · daemon
 ├────────┬──────────────────────────────────────────────┬────────────┤
 │ rail   │ center: Today | Project | Terminal | Run |   │ inspector  │
-│ (nodes)│         PR | Node | Settings                 │ artifacts  │
+│ (nodes)│         PR | Node                            │ artifacts  │
 │projects│                                              │ resources  │
 │sessions│                                              │ activity   │
 └────────┴──────────────────────────────────────────────┴────────────┘
@@ -117,14 +117,20 @@ Header: breadcrumb, name, path. Tabs (`ProjectTab`): **Sessions · Roles · Pipe
 - **Pipelines** (`views/run.rs`): project pipelines (`Edit TOML`), clickable entity cross-links
   for resolved roles/skills/hooks, task input and `Run`, steps, list of runs, and a `Project entities`
   card linking to `Config` and individual files. Empty — "No pipelines yet".
-- **Config** (`views/project/config.rs`, `app/config.rs`): 2-column layout with a `204px` category
-  sidebar (`Instructions`, `Skills & Commands`, `Hooks`, `Settings & MCP`, `Integrations`) and
-  `Show user (~)` toggle. Skills expand inline as multi-file bundles (`SKILL.md`, `scripts/*`,
-  `references/*`, assets) with per-file `Open` (`EditorMsg::OpenOn`), `Open folder`
-  (`FilesMsg::OpenAt`), template creation (`Request::WriteFile`), and a `Run` button launching a
-  session on the default agent in the current project with the linked role/skill attached.
-  `Integrations` lists Linear, Jira slot, and custom `.env.proto` keys with write-only masked
-  `Set` / `Rotate` / `Clear` via `Request::SetProjectSecret`.
+- **Config** (`views/project/config.rs`, `app/config.rs`): clicking the `Config` tab in the Project
+  bar (or `Open Config` in Pipelines) opens a per-project `:config:<path>` `Workspace` tool tab
+  with independent state (`App::configs`). 2-column layout with a `204px` category sidebar
+  (`Instructions`, `Skills & Commands`, `Hooks`, `Settings & MCP`, `Integrations`) and
+  project-scoped entries only, with a `Node config (~) →` footer link jumping to the node screen's
+  `Agents` tab (where installed CLI clients and user-level `~` configs live). Skills expand inline
+  as multi-file bundles (`SKILL.md`, `scripts/*`, `references/*`, assets) with per-file `Open`
+  (`EditorMsg::OpenOn`, hides the Explorer sidebar, opens Markdown in `Preview` with a `frontmatter`
+  metadata card, an `Edit` button switching to `Source` with immediate focus, and a `← Config`
+  return button in the tab strip), `Open folder` (`FilesMsg::OpenAt`, shows the Explorer sidebar),
+  template creation (`Request::WriteFile`, opens editable), and a `Run` button launching a session
+  on the default agent in the current project with the linked role/skill attached. `Integrations`
+  lists Linear and custom `.env.proto` keys with write-only masked `Set` / `Rotate` / `Clear` via
+  `Request::SetProjectSecret`.
 - **History**: closed sessions and agent conversations in the folder → `Open` (resume) / `Fork`; trash icon (`ICON_TRASH`) with confirmation (for a closed session — same as Delete session; for a conversation — deletes it from agent storage: Claude transcript, opencode archive; live conversations have no button).
 - Live: statuses pushed by daemon; files (assignments, artifacts) — polled.
 - Budget: `Set limits` → inspector Resources → proposal modal → project profile
@@ -263,9 +269,11 @@ launch options, session move.
   node), local clone field — found by `origin` or empty, Move disabled without a path and plan.
   After Move, the dialog shows steps Stop and pack → Copy (MB) → Start here; Hide closes it,
   the move continues in the background. Done — new session opens here, original moves to History;
-  error — inline line in dialog (if closed — in event log). Settings (`⚙`, `Ctrl+,`) — General pages (UI scale, terminal
-  font, density, confirm before deleting a session, desktop notifications, session summaries, headless pipeline steps
-  (experimental, off by default, `components/pipeline.md` §3.5), etc.) and Keyboard shortcuts.
+  error — inline line in dialog (if closed — in event log). Settings (`⚙`, `Ctrl+,`) opens as a
+  `:settings` `Workspace` tool tab (ephemeral across restarts, closed via tab `×` or `Esc`) with
+  General pages (UI scale, terminal font, density, confirm before deleting a session, desktop
+  notifications, session summaries, headless pipeline steps (experimental, off by default,
+  `components/pipeline.md` §3.5), etc.) and Keyboard shortcuts.
 
 ### 4.11 Keys
 Source of truth — `crates/ui/src/keys_table.rs` (linux and macOS presets, customizable);

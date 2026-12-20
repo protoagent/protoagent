@@ -10,8 +10,8 @@ use crate::app::{
 };
 use components::{
     boxed, btn, edge, hline, icon, icon_btn, icon_btn_s, semi, surface, t, view_markdown, vline,
-    Kind, ICON_CLOSE, ICON_EXTERNAL, ICON_FILE, ICON_FILE_CODE, ICON_FILE_IMAGE, ICON_OUTLINE,
-    ICON_PANEL_L, ICON_RESTART, ICON_SEARCH, ICON_WRAP,
+    Kind, ICON_BACK, ICON_CLOSE, ICON_EDIT, ICON_EXTERNAL, ICON_FILE, ICON_FILE_CODE,
+    ICON_FILE_IMAGE, ICON_OUTLINE, ICON_PANEL_L, ICON_RESTART, ICON_SEARCH, ICON_WRAP,
 };
 use iced::widget::{button, column, container, mouse_area, scrollable, space, Column, Row};
 use iced::{Alignment, Length};
@@ -35,6 +35,62 @@ use body::*;
 use status::*;
 use tabs::*;
 use toolbar::*;
+
+/// Quiet button returning to the view from which a file was opened directly.
+pub(super) fn back_label_btn<'a>(label: &str) -> El<'a> {
+    button(
+        container(
+            row![
+                icon(ICON_BACK, theme::ICON_BTN_S, FG_2),
+                t(label.to_string(), T_META, FG_2),
+            ]
+            .spacing(SP1)
+            .align_y(Alignment::Center),
+        )
+        .height(Length::Fill)
+        .align_y(Alignment::Center),
+    )
+    .height(theme::H_CTL_S)
+    .padding([0.0, SP2])
+    .style(|_, st| button::Style {
+        background: matches!(st, button::Status::Hovered | button::Status::Pressed)
+            .then_some(theme::HOVER.into()),
+        border: edge(iced::Color::TRANSPARENT, R_S),
+        ..Default::default()
+    })
+    .on_press(Msg::Files(FilesMsg::Editor(EditorMsg::GoBack)))
+    .into()
+}
+
+/// Explicit `Edit` button shown in clean Markdown `Preview` to switch to editable `Source` mode.
+pub(super) fn edit_preview_btn<'a>() -> El<'a> {
+    button(
+        container(
+            row![icon(ICON_EDIT, 12.0, FG), semi("Edit", T_CAP, FG)]
+                .spacing(SP1)
+                .align_y(Alignment::Center),
+        )
+        .height(Length::Fill)
+        .align_y(Alignment::Center),
+    )
+    .height(theme::H_CTL_S)
+    .padding([0.0, SP2])
+    .style(move |_, st| {
+        let hot = matches!(st, button::Status::Hovered | button::Status::Pressed);
+        let bg = if hot { OVERLAY } else { theme::BTN_BG };
+        let border = if hot { theme::DECOR } else { LINE_2 };
+        button::Style {
+            background: Some(bg.into()),
+            text_color: FG,
+            border: edge(border, theme::R_M),
+            ..Default::default()
+        }
+    })
+    .on_press(Msg::Files(FilesMsg::Editor(EditorMsg::SetMdMode(
+        MdMode::Source,
+    ))))
+    .into()
+}
 
 /// Draggable 5px vertical split handle (draws a subtle 1px line in the middle).
 pub(super) fn drag_divider<'a>(which: EditorDivider) -> El<'a> {

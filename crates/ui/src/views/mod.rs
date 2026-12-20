@@ -16,6 +16,7 @@ use protoagent_ui_lib::{components, theme};
 use std::sync::Arc;
 
 pub(crate) mod adapt;
+mod config_rows;
 pub(crate) mod feed;
 pub(crate) mod files;
 mod files_editor;
@@ -62,6 +63,35 @@ pub(in crate::views) struct FrameData<'a> {
     pub(in crate::views) attention: rail::AttentionData,
 }
 
+/// Whether the right Inspector panel should be rendered for the current screen and panes.
+pub(crate) fn show_inspector(app: &App) -> bool {
+    if !app.layout.inspector_open {
+        return false;
+    }
+    let tab_wide =
+        matches!(app.screen, Screen::Project(_)) && app.project_tab != crate::ProjectTab::Sessions;
+    let only_settings_or_config = if app.screen == Screen::Terminal {
+        let mut shown = app
+            .ws
+            .area(crate::workspace::Win::Main)
+            .into_iter()
+            .flat_map(|g| g.grid.iter())
+            .filter_map(|(_, grp)| grp.key());
+        let first = shown.next();
+        first.is_some_and(|k| k.is_settings() || k.is_config())
+            && shown.all(|k| k.is_settings() || k.is_config())
+    } else {
+        false
+    };
+    let wide = matches!(
+        app.screen,
+        Screen::Node(_) | Screen::Prs(_, _) | Screen::Run(_, _)
+    ) || (matches!(app.screen, Screen::Home) && app.selected.is_none())
+        || tab_wide
+        || only_settings_or_config;
+    !wide
+}
+
 pub fn shell(app: &App) -> El<'_> {
     let cards = app.rail_cards();
     let attention = rail::compute_attention(app, &cards);
@@ -74,7 +104,6 @@ pub fn shell(app: &App) -> El<'_> {
         },
         Screen::Terminal => terminals(app, crate::workspace::Win::Main),
         Screen::Prs(project, session) => prs(app, project, session),
-        Screen::Settings(page) => settings::settings(app, *page),
         Screen::Node(id) => fleet::node_screen(app, id),
         Screen::Run(path, run) => match app.states.get(path) {
             Some(p) => run::run_screen(app, p, run),
@@ -128,17 +157,10 @@ pub fn shell(app: &App) -> El<'_> {
             .width(Length::Fill)
             .height(Length::Fill),
     );
-    // Settings, Node, PRs and Run take the whole centre: no inspector (SYSTEM.md §6).
+    // Settings, Config, Node, PRs and Run take the whole centre: no inspector (SYSTEM.md §6).
     // On Today, hide the empty inspector until a session is selected.
     // On Project, the inspector belongs only to Sessions (SYSTEM.md §6).
-    let tab_wide =
-        matches!(app.screen, Screen::Project(_)) && app.project_tab != crate::ProjectTab::Sessions;
-    let wide = matches!(
-        app.screen,
-        Screen::Settings(_) | Screen::Node(_) | Screen::Prs(_, _) | Screen::Run(_, _)
-    ) || (matches!(app.screen, Screen::Home) && app.selected.is_none())
-        || tab_wide;
-    if app.layout.inspector_open && !wide {
+    if show_inspector(app) {
         work = work.push(drag_handle(false));
         work = work.push(inspector(app));
     }

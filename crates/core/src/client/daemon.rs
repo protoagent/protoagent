@@ -141,6 +141,22 @@ pub fn linear(
     }
 }
 
+/// Returns installed CLI agent binaries and user-level (`~`) agent configs on the node.
+/// Returns `Ok(None)` when the node's daemon predates `cap::NODE_CONFIG`.
+pub fn node_config(
+    conn: &mut Connection,
+    refresh: bool,
+) -> Result<Option<crate::project_config::NodeAgentConfig>> {
+    if conn.lacks(protoagent_protocol::cap::NODE_CONFIG) {
+        return Ok(None);
+    }
+    match call_as(conn, &Request::NodeConfig { refresh }) {
+        Err(e) if protoagent_protocol::is_unknown_request(&e) => Ok(None),
+        Ok(cfg) => Ok(Some(cfg)),
+        Err(e) => Err(e),
+    }
+}
+
 /// Atomically sets (`Some`) or clears (`None`) a single key in `<workdir>/.env.proto` on the node.
 /// Secret values are write-only and never returned or logged.
 pub fn set_project_secret(

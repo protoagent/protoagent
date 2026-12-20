@@ -233,6 +233,279 @@ pub struct ProjectConfig {
     pub pipeline_refs: BTreeMap<String, Vec<EntityRef>>,
 }
 
+/// Result of probing a single CLI agent binary on the node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientBinaryProbe {
+    pub id: String,
+    pub installed: bool,
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+/// Installed CLI agent client summary shown in the Node `Agents` sidebar and header card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledClient {
+    pub id: String,
+    pub label: String,
+    pub short_label: String,
+    pub installed: bool,
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub config_path: Option<String>,
+    pub config_rel_path: String,
+    pub config_exists: bool,
+    #[serde(default)]
+    pub instruction_count: usize,
+    #[serde(default)]
+    pub skill_count: usize,
+    #[serde(default)]
+    pub hook_count: usize,
+    #[serde(default)]
+    pub settings_count: usize,
+}
+
+impl InstalledClient {
+    /// Total number of user-level configuration items belonging to this client.
+    pub fn total_items(&self) -> usize {
+        self.instruction_count + self.skill_count + self.hook_count + self.settings_count
+    }
+}
+
+/// Node-level snapshot of installed CLI clients and user (`~`) agent configurations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeAgentConfig {
+    pub home: String,
+    #[serde(default)]
+    pub clients: Vec<InstalledClient>,
+    #[serde(default)]
+    pub instructions: Vec<InstructionEntry>,
+    #[serde(default)]
+    pub skills: Vec<SkillEntry>,
+    #[serde(default)]
+    pub hooks: Vec<HookEntry>,
+    #[serde(default)]
+    pub client_configs: Vec<ClientConfigEntry>,
+}
+
+impl NodeAgentConfig {
+    /// Total number of user-level configuration items across all clients on the node.
+    pub fn total_config_items(&self) -> usize {
+        self.instructions.len() + self.skills.len() + self.hooks.len() + self.client_configs.len()
+    }
+}
+
+struct NodeClientSpec {
+    id: &'static str,
+    label: &'static str,
+    short_label: &'static str,
+    bin: &'static str,
+    config_rel: &'static str,
+}
+
+const NODE_CLIENT_SPECS: &[NodeClientSpec] = &[
+    NodeClientSpec {
+        id: "claude",
+        label: "Claude Code",
+        short_label: "Claude Code",
+        bin: "claude",
+        config_rel: ".claude/settings.json",
+    },
+    NodeClientSpec {
+        id: "agy",
+        label: "Antigravity CLI",
+        short_label: "Antigravity",
+        bin: "agy",
+        config_rel: ".gemini/antigravity-cli/settings.json",
+    },
+    NodeClientSpec {
+        id: "codex",
+        label: "OpenAI Codex CLI",
+        short_label: "Codex",
+        bin: "codex",
+        config_rel: ".codex/config.toml",
+    },
+    NodeClientSpec {
+        id: "opencode",
+        label: "OpenCode TUI",
+        short_label: "OpenCode",
+        bin: "opencode",
+        config_rel: ".config/opencode/opencode.json",
+    },
+    NodeClientSpec {
+        id: "shell",
+        label: "Login shell",
+        short_label: "Shell",
+        bin: "sh",
+        config_rel: "$SHELL",
+    },
+];
+
+/// Probes built-in CLI agent binaries in the current process `PATH` (and `$SHELL`).
+pub fn probe_installed_clients() -> Vec<ClientBinaryProbe> {
+    probe_installed_clients_in(
+        std::env::var_os("PATH").as_deref(),
+        std::env::var("SHELL").ok().as_deref(),
+    )
+}
+
+/// Deterministic variant of [`probe_installed_clients`] taking explicit `PATH` and `SHELL` values.
+pub fn probe_installed_clients_in(
+    path_env: Option<&std::ffi::OsStr>,
+    shell_env: Option<&str>,
+) -> Vec<ClientBinaryProbe> {
+    let timeout = std::time::Duration::from_millis(1500);
+    NODE_CLIENT_SPECS
+        .iter()
+        .map(|spec| {
+            let bin_name = if spec.id == "shell" {
+                shell_env.filter(|s| !s.is_empty()).unwrap_or("/bin/sh")
+            } else {
+                spec.bin
+            };
+            let found = protoagent_sys::find_in_path_in(bin_name, path_env);
+            let Some(bin_path) = found else {
+                return ClientBinaryProbe {
+                    id: spec.id.into(),
+                    installed: false,
+                    binary_path: None,
+                    version: None,
+                };
+            };
+            let version = probe_binary_version(&bin_path, spec.id, timeout);
+            ClientBinaryProbe {
+                id: spec.id.into(),
+                installed: true,
+                binary_path: Some(bin_path.to_string_lossy().into_owned()),
+                version,
+            }
+        })
+        .collect()
+}
+
+fn probe_binary_version(
+    bin: &Path,
+    client_id: &str,
+    timeout: std::time::Duration,
+) -> Option<String> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("--version");
+    let out = protoagent_sys::output_timeout(&mut cmd, timeout)
+        .ok()
+        .flatten()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let line = stdout
+        .lines()
+        .chain(stderr.lines())
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    if !out.status.success() && line.len() > 40 {
+        return None;
+    }
+    Some(clean_version_line(client_id, bin, line))
+}
+
+fn clean_version_line(client_id: &str, bin: &Path, raw: &str) -> String {
+    let trimmed = raw.trim();
+    let cleaned = if client_id == "shell" {
+        let name = bin.file_name().and_then(|n| n.to_str()).unwrap_or("sh");
+        if let Some((_, ver)) = trimmed.split_once("version ") {
+            let short = ver.split([' ', '(', '-']).next().unwrap_or(ver).trim();
+            format!("{name} {short}")
+        } else {
+            trimmed.to_string()
+        }
+    } else if let Some((first, _)) = trimmed.split_once(" (") {
+        first.trim().to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let mut s = cleaned;
+    if s.chars().count() > 32 {
+        s = s.chars().take(31).collect::<String>() + "…";
+    }
+    s
+}
+
+/// Scans user-level (`~`) agent configurations on a node and merges them with binary probes.
+pub fn scan_node_config(user_home: &Path, probes: &[ClientBinaryProbe]) -> NodeAgentConfig {
+    let mut instructions = Vec::new();
+    scan_user_instructions(user_home, &mut instructions);
+    instructions.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+    let mut skills_seen = BTreeMap::new();
+    scan_user_skills(user_home, &mut skills_seen);
+    let skills: Vec<SkillEntry> = skills_seen.into_values().collect();
+
+    let mut hooks = Vec::new();
+    scan_user_hooks(user_home, &mut hooks);
+    hooks.sort_by(|a, b| {
+        a.event
+            .cmp(&b.event)
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut client_configs = Vec::new();
+    scan_user_client_configs(user_home, &mut client_configs);
+    client_configs.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+    let clients = NODE_CLIENT_SPECS
+        .iter()
+        .map(|spec| {
+            let probe = probes.iter().find(|p| p.id == spec.id);
+            let (config_path, config_rel_path, config_exists) = if spec.id == "shell" {
+                let shell = probe
+                    .and_then(|p| p.binary_path.as_deref())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let exists = shell.is_some();
+                (shell, "$SHELL".to_string(), exists)
+            } else {
+                let abs = user_home.join(spec.config_rel);
+                let exists = abs.is_file();
+                (
+                    exists.then(|| abs.to_string_lossy().into_owned()),
+                    format!("~/{}", spec.config_rel),
+                    exists,
+                )
+            };
+            InstalledClient {
+                id: spec.id.into(),
+                label: spec.label.into(),
+                short_label: spec.short_label.into(),
+                installed: probe.is_some_and(|p| p.installed),
+                binary_path: probe.and_then(|p| p.binary_path.clone()),
+                version: probe.and_then(|p| p.version.clone()),
+                config_path,
+                config_rel_path,
+                config_exists,
+                instruction_count: instructions.iter().filter(|i| i.client == spec.id).count(),
+                skill_count: skills.iter().filter(|s| s.client == spec.id).count(),
+                hook_count: hooks.iter().filter(|h| h.client == spec.id).count(),
+                settings_count: client_configs
+                    .iter()
+                    .filter(|c| c.client == spec.id)
+                    .count(),
+            }
+        })
+        .collect();
+
+    NodeAgentConfig {
+        home: user_home.to_string_lossy().into_owned(),
+        clients,
+        instructions,
+        skills,
+        hooks,
+        client_configs,
+    }
+}
+
 struct BuiltinIntegration {
     id: &'static str,
     name: &'static str,
@@ -240,24 +513,12 @@ struct BuiltinIntegration {
     keys: &'static [(&'static str, &'static str, bool)],
 }
 
-const BUILTIN_INTEGRATIONS: &[BuiltinIntegration] = &[
-    BuiltinIntegration {
-        id: "linear",
-        name: "Linear",
-        description: "Issue status cards and links in the session inspector",
-        keys: &[(crate::linear::KEY_VAR, "API key", true)],
-    },
-    BuiltinIntegration {
-        id: "jira",
-        name: "Jira",
-        description: "Issue tracking plugin slot (credentials ready for Jira integration)",
-        keys: &[
-            ("JIRA_URL", "Site URL", true),
-            ("JIRA_EMAIL", "Email", true),
-            ("JIRA_API_TOKEN", "API token", true),
-        ],
-    },
-];
+const BUILTIN_INTEGRATIONS: &[BuiltinIntegration] = &[BuiltinIntegration {
+    id: "linear",
+    name: "Linear",
+    description: "Issue status cards and links in the session inspector",
+    keys: &[(crate::linear::KEY_VAR, "API key", true)],
+}];
 
 /// Scans all 5 config categories for `project_dir` (and the process `HOME` if present), then
 /// resolves role/pipeline cross-references and reverse `used_by` links.
@@ -312,11 +573,25 @@ pub fn scan_with_home(
         h.used_by.dedup();
     }
 
+    // Keep ProjectConfig strictly project-scoped; user (~) configs live on the Node screen.
+    // Role/pipeline cross-links above still see user skills/hooks so global refs never break.
     ProjectConfig {
-        instructions,
-        skills,
-        hooks,
-        client_configs,
+        instructions: instructions
+            .into_iter()
+            .filter(|e| e.scope == ConfigScope::Project)
+            .collect(),
+        skills: skills
+            .into_iter()
+            .filter(|e| e.scope == ConfigScope::Project)
+            .collect(),
+        hooks: hooks
+            .into_iter()
+            .filter(|e| e.scope == ConfigScope::Project)
+            .collect(),
+        client_configs: client_configs
+            .into_iter()
+            .filter(|e| e.scope == ConfigScope::Project)
+            .collect(),
         integrations,
         role_refs,
         pipeline_refs,
@@ -741,27 +1016,7 @@ fn scan_instructions(project_dir: &Path, user_home: Option<&Path>) -> Vec<Instru
     );
 
     if let Some(home) = user_home {
-        let user_files = [
-            (".claude/CLAUDE.md", "claude"),
-            (".codex/AGENTS.md", "codex"),
-            (".gemini/GEMINI.md", "agy"),
-        ];
-        for (rel, client) in user_files {
-            let p = home.join(rel);
-            let shown = format!("~/{rel}");
-            if let Some(entry) = read_instruction(&p, &shown, ConfigScope::User, client) {
-                out.push(entry);
-            }
-        }
-        collect_rule_files(
-            &home.join(".claude/rules"),
-            home,
-            ConfigScope::User,
-            "claude",
-            true,
-            0,
-            &mut out,
-        );
+        scan_user_instructions(home, &mut out);
     }
 
     out.sort_by(|a, b| {
@@ -770,6 +1025,30 @@ fn scan_instructions(project_dir: &Path, user_home: Option<&Path>) -> Vec<Instru
             .then_with(|| a.rel_path.cmp(&b.rel_path))
     });
     out
+}
+
+fn scan_user_instructions(home: &Path, out: &mut Vec<InstructionEntry>) {
+    let user_files = [
+        (".claude/CLAUDE.md", "claude"),
+        (".codex/AGENTS.md", "codex"),
+        (".gemini/GEMINI.md", "agy"),
+    ];
+    for (rel, client) in user_files {
+        let p = home.join(rel);
+        let shown = format!("~/{rel}");
+        if let Some(entry) = read_instruction(&p, &shown, ConfigScope::User, client) {
+            out.push(entry);
+        }
+    }
+    collect_rule_files(
+        &home.join(".claude/rules"),
+        home,
+        ConfigScope::User,
+        "claude",
+        true,
+        0,
+        out,
+    );
 }
 
 fn collect_rule_files(
@@ -905,41 +1184,48 @@ fn scan_skills(project_dir: &Path, user_home: Option<&Path>) -> Vec<SkillEntry> 
     }
 
     if let Some(home) = user_home {
-        scan_skill_root(
-            &home.join(".claude"),
-            home,
-            ConfigScope::User,
-            "claude",
-            true,
-            &mut seen,
-        );
-        scan_skill_dir(
-            &home.join(".gemini/antigravity-cli/skills"),
-            home,
-            ConfigScope::User,
-            "agy",
-            true,
-            &mut seen,
-        );
-        scan_skill_dir(
-            &home.join(".gemini/antigravity-cli/builtin/skills"),
-            home,
-            ConfigScope::User,
-            "agy",
-            true,
-            &mut seen,
-        );
-        scan_skill_dir(
-            &home.join(".codex/skills"),
-            home,
-            ConfigScope::User,
-            "codex",
-            true,
-            &mut seen,
-        );
+        scan_user_skills(home, &mut seen);
     }
 
     seen.into_values().collect()
+}
+
+fn scan_user_skills(
+    home: &Path,
+    seen: &mut BTreeMap<(ConfigScope, SkillKind, String), SkillEntry>,
+) {
+    scan_skill_root(
+        &home.join(".claude"),
+        home,
+        ConfigScope::User,
+        "claude",
+        true,
+        seen,
+    );
+    scan_skill_dir(
+        &home.join(".gemini/antigravity-cli/skills"),
+        home,
+        ConfigScope::User,
+        "agy",
+        true,
+        seen,
+    );
+    scan_skill_dir(
+        &home.join(".gemini/antigravity-cli/builtin/skills"),
+        home,
+        ConfigScope::User,
+        "agy",
+        true,
+        seen,
+    );
+    scan_skill_dir(
+        &home.join(".codex/skills"),
+        home,
+        ConfigScope::User,
+        "codex",
+        true,
+        seen,
+    );
 }
 
 fn scan_skill_root(
@@ -1283,27 +1569,7 @@ fn scan_hooks(project_dir: &Path, user_home: Option<&Path>) -> Vec<HookEntry> {
     );
 
     if let Some(home) = user_home {
-        for (rel, client) in [
-            (".claude/settings.json", "claude"),
-            (".gemini/antigravity-cli/settings.json", "agy"),
-        ] {
-            let shown = format!("~/{rel}");
-            parse_json_hooks(
-                &home.join(rel),
-                &shown,
-                home,
-                ConfigScope::User,
-                client,
-                &mut out,
-            );
-        }
-        parse_codex_notify(
-            &home.join(".codex/config.toml"),
-            "~/.codex/config.toml",
-            home,
-            ConfigScope::User,
-            &mut out,
-        );
+        scan_user_hooks(home, &mut out);
     }
 
     out.sort_by(|a, b| {
@@ -1314,6 +1580,30 @@ fn scan_hooks(project_dir: &Path, user_home: Option<&Path>) -> Vec<HookEntry> {
             .then_with(|| a.id.cmp(&b.id))
     });
     out
+}
+
+fn scan_user_hooks(home: &Path, out: &mut Vec<HookEntry>) {
+    for (rel, client) in [
+        (".claude/settings.json", "claude"),
+        (".gemini/antigravity-cli/settings.json", "agy"),
+    ] {
+        let shown = format!("~/{rel}");
+        parse_json_hooks(
+            &home.join(rel),
+            &shown,
+            home,
+            ConfigScope::User,
+            client,
+            out,
+        );
+    }
+    parse_codex_notify(
+        &home.join(".codex/config.toml"),
+        "~/.codex/config.toml",
+        home,
+        ConfigScope::User,
+        out,
+    );
 }
 
 fn parse_json_hooks(
@@ -1495,43 +1785,7 @@ fn scan_client_configs(project_dir: &Path, user_home: Option<&Path>) -> Vec<Clie
     );
 
     if let Some(home) = user_home {
-        for (rel, kind, client) in [
-            (
-                ".claude/settings.json",
-                ClientConfigKind::Settings,
-                "claude",
-            ),
-            (".claude.json", ClientConfigKind::Mcp, "claude"),
-            (".codex/config.toml", ClientConfigKind::Settings, "codex"),
-            (
-                ".gemini/antigravity-cli/settings.json",
-                ClientConfigKind::Settings,
-                "agy",
-            ),
-            (
-                ".config/opencode/opencode.json",
-                ClientConfigKind::Settings,
-                "opencode",
-            ),
-        ] {
-            let shown = format!("~/{rel}");
-            if let Some(e) =
-                read_client_config(&home.join(rel), &shown, kind, ConfigScope::User, client)
-            {
-                // Skip ~/.claude.json when it carries no MCP servers (avoid noisy UI state file).
-                if rel == ".claude.json" && e.servers.is_empty() {
-                    continue;
-                }
-                out.push(e);
-            }
-        }
-        scan_profile_dir(
-            &home.join(".protoagent/agents.d"),
-            home,
-            ConfigScope::User,
-            true,
-            &mut out,
-        );
+        scan_user_client_configs(home, &mut out);
     }
 
     out.sort_by(|a, b| {
@@ -1540,6 +1794,46 @@ fn scan_client_configs(project_dir: &Path, user_home: Option<&Path>) -> Vec<Clie
             .then_with(|| a.rel_path.cmp(&b.rel_path))
     });
     out
+}
+
+fn scan_user_client_configs(home: &Path, out: &mut Vec<ClientConfigEntry>) {
+    for (rel, kind, client) in [
+        (
+            ".claude/settings.json",
+            ClientConfigKind::Settings,
+            "claude",
+        ),
+        (".claude.json", ClientConfigKind::Mcp, "claude"),
+        (".codex/config.toml", ClientConfigKind::Settings, "codex"),
+        (
+            ".gemini/antigravity-cli/settings.json",
+            ClientConfigKind::Settings,
+            "agy",
+        ),
+        (
+            ".config/opencode/opencode.json",
+            ClientConfigKind::Settings,
+            "opencode",
+        ),
+    ] {
+        let shown = format!("~/{rel}");
+        if let Some(e) =
+            read_client_config(&home.join(rel), &shown, kind, ConfigScope::User, client)
+        {
+            // Skip ~/.claude.json when it carries no MCP servers (avoid noisy UI state file).
+            if rel == ".claude.json" && e.servers.is_empty() {
+                continue;
+            }
+            out.push(e);
+        }
+    }
+    scan_profile_dir(
+        &home.join(".protoagent/agents.d"),
+        home,
+        ConfigScope::User,
+        true,
+        out,
+    );
 }
 
 fn scan_profile_dir(
@@ -1568,12 +1862,45 @@ fn scan_profile_dir(
         } else {
             rel
         };
-        if let Some(e) =
-            read_client_config(&p, &shown, ClientConfigKind::Profile, scope, "protoagent")
-        {
+        let client = std::fs::read_to_string(&p)
+            .ok()
+            .map(|raw| infer_profile_client(&raw))
+            .unwrap_or("protoagent");
+        if let Some(e) = read_client_config(&p, &shown, ClientConfigKind::Profile, scope, client) {
             out.push(e);
         }
     }
+}
+
+fn infer_profile_client(raw: &str) -> &'static str {
+    use crate::agent::AgentKind;
+    if let Ok(profile) = toml::from_str::<crate::profiles::Profile>(raw) {
+        if profile.name == "shell" {
+            return "shell";
+        }
+        return match profile.kind() {
+            AgentKind::Claude => "claude",
+            AgentKind::Agy => "agy",
+            AgentKind::Codex => "codex",
+            AgentKind::Opencode => "opencode",
+            AgentKind::Generic => "protoagent",
+        };
+    }
+    if let Ok(val) = toml::from_str::<toml::Value>(raw) {
+        if let Some(name) = val.get("name").and_then(toml::Value::as_str) {
+            if name == "shell" {
+                return "shell";
+            }
+            return match AgentKind::from_name(name) {
+                AgentKind::Claude => "claude",
+                AgentKind::Agy => "agy",
+                AgentKind::Codex => "codex",
+                AgentKind::Opencode => "opencode",
+                AgentKind::Generic => "protoagent",
+            };
+        }
+    }
+    "protoagent"
 }
 
 fn read_client_config(
@@ -1945,8 +2272,8 @@ mod tests {
 
         // Command & Agent & user skill
         write_file(
-            &proj.join(".claude/commands/design-review.md"),
-            "---\ndescription: UI review\n---\nReview.\n",
+            &proj.join(".claude/commands/review.md"),
+            "---\ndescription: Code review\n---\nReview.\n",
         );
         write_file(
             &proj.join(".claude/agents/reviewer.md"),
@@ -1993,7 +2320,7 @@ mod tests {
 
         let cfg = scan_with_home(&proj, Some(&home), &[], &[]);
 
-        // Instructions: project + user
+        // ProjectConfig is strictly project-scoped; user (~) entries live on NodeAgentConfig.
         assert!(cfg
             .instructions
             .iter()
@@ -2005,7 +2332,72 @@ mod tests {
         assert!(cfg
             .instructions
             .iter()
+            .all(|i| i.scope == ConfigScope::Project));
+        assert!(cfg.skills.iter().all(|s| s.scope == ConfigScope::Project));
+        assert!(cfg.hooks.iter().all(|h| h.scope == ConfigScope::Project));
+        assert!(cfg
+            .client_configs
+            .iter()
+            .all(|c| c.scope == ConfigScope::Project));
+
+        // NodeAgentConfig collects all user (~) entries and per-client counts.
+        write_file(
+            &home.join(".protoagent/agents.d/claude-alt.toml"),
+            "name = \"claude-alt\"\nfamily = \"claude\"\nlaunch = \"claude\"\n[detect]\nkind = \"none\"\n",
+        );
+        let probes = vec![
+            ClientBinaryProbe {
+                id: "claude".into(),
+                installed: true,
+                binary_path: Some("/usr/local/bin/claude".into()),
+                version: Some("2.1.311".into()),
+            },
+            ClientBinaryProbe {
+                id: "agy".into(),
+                installed: true,
+                binary_path: Some("/usr/local/bin/agy".into()),
+                version: Some("0.14.2".into()),
+            },
+        ];
+        let node_cfg = scan_node_config(&home, &probes);
+        assert!(node_cfg
+            .instructions
+            .iter()
             .any(|i| i.rel_path == "~/.claude/CLAUDE.md" && i.scope == ConfigScope::User));
+        assert!(node_cfg.skills.iter().any(|s| s.name == "global-helper"
+            && s.scope == ConfigScope::User
+            && s.client == "agy"));
+        assert!(node_cfg
+            .client_configs
+            .iter()
+            .any(|c| c.name == "claude-alt.toml" && c.client == "claude"));
+        let claude = node_cfg.clients.iter().find(|c| c.id == "claude").unwrap();
+        assert!(claude.installed);
+        assert_eq!(claude.version.as_deref(), Some("2.1.311"));
+        assert_eq!(claude.instruction_count, 1);
+        assert_eq!(claude.settings_count, 1);
+        let agy = node_cfg.clients.iter().find(|c| c.id == "agy").unwrap();
+        assert_eq!(agy.skill_count, 1);
+        let opencode = node_cfg
+            .clients
+            .iter()
+            .find(|c| c.id == "opencode")
+            .unwrap();
+        assert!(!opencode.installed);
+        assert!(!opencode.config_exists);
+
+        // Role referencing a user-home skill still resolves without a broken badge.
+        let global_role = Role {
+            id: "g1".into(),
+            name: "Global".into(),
+            agent: "agy".into(),
+            prompt: "Run /global-helper".into(),
+            ..Default::default()
+        };
+        let with_global = scan_with_home(&proj, Some(&home), &[global_role], &[]);
+        assert!(with_global.role_refs["g1"]
+            .iter()
+            .any(|r| r.kind == EntityRefKind::Skill && r.label == "/global-helper" && !r.broken));
 
         // Multi-file skill bundle checks
         let rust_skill = cfg
@@ -2029,11 +2421,6 @@ mod tests {
         assert!(!rels.iter().any(|r| r.contains("too-deep.md")));
         assert_eq!(rust_skill.files[0].kind, SkillFileKind::Entry);
         assert_eq!(rust_skill.files[1].kind, SkillFileKind::Script);
-
-        // User skill
-        assert!(cfg.skills.iter().any(|s| s.name == "global-helper"
-            && s.scope == ConfigScope::User
-            && s.client == "agy"));
 
         // Hooks
         let reflect = cfg
@@ -2069,8 +2456,7 @@ mod tests {
         // Integrations
         let linear = cfg.integrations.iter().find(|i| i.id == "linear").unwrap();
         assert!(linear.configured);
-        let jira = cfg.integrations.iter().find(|i| i.id == "jira").unwrap();
-        assert!(!jira.configured);
+        assert!(cfg.integrations.iter().all(|i| i.id != "jira"));
         let custom = cfg.integrations.iter().find(|i| i.id == "custom").unwrap();
         assert_eq!(custom.keys.len(), 1);
         assert_eq!(custom.keys[0].key, "CUSTOM_TOKEN");
