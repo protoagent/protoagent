@@ -251,7 +251,6 @@ impl App {
         match &self.screen {
             Screen::Project(_) => {
                 let label = match self.project_tab {
-                    ProjectTab::Config => "Config",
                     ProjectTab::Roles => "Roles",
                     ProjectTab::Pipelines => "Pipelines",
                     ProjectTab::History => "History",
@@ -283,13 +282,20 @@ impl App {
                 if k.is_files() {
                     return None;
                 }
-                let label = if k.is_pr() { "PR" } else { "Session" };
+                let label = if k.is_config() {
+                    "Config"
+                } else if k.is_settings() {
+                    "Settings"
+                } else if k.is_pr() {
+                    "PR"
+                } else {
+                    "Session"
+                };
                 Some(ReturnTarget {
                     label: label.to_string(),
                     dest: ReturnDest::WorkspaceTab(k.clone()),
                 })
             }
-            _ => None,
         }
     }
 

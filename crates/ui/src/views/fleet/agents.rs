@@ -386,16 +386,26 @@ fn client_detail<'a>(
     }
     if (show_all || filter == NodeClientFilter::Skills) && !skills.is_empty() {
         let is_local = node.is_local();
+        let node_scope = ProjectKey {
+            node: node.clone(),
+            path: String::new(),
+        };
         let rows = skills
             .iter()
             .map(|s| {
                 skill_bundle_row(
                     node,
                     s,
-                    app.config.expanded_skills.contains(&s.entry_path),
+                    app.config_of(&node_scope)
+                        .expanded_skills
+                        .contains(&s.entry_path),
                     SkillRowOpts {
                         show_client: false,
                         show_folder: is_local,
+                        toggle_msg: Msg::Config(ConfigMsg::ToggleSkillBundle(
+                            node_scope.clone(),
+                            s.entry_path.clone(),
+                        )),
                         run_msg: None,
                         used_by: None,
                     },

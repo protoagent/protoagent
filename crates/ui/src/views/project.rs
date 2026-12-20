@@ -84,8 +84,8 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
             tab(
                 "Config",
                 Some(config::tab_count(p)),
-                cur == ProjectTab::Config,
-                Msg::View(ViewMsg::ProjectTab(ProjectTab::Config))
+                false,
+                Msg::Config(crate::app::ConfigMsg::Open(p.key()))
             ),
             tab(
                 "History",
@@ -102,7 +102,6 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         ProjectTab::Sessions => sessions(app, p),
         ProjectTab::Roles => roles(app, p),
         ProjectTab::Pipelines => super::run::pipelines(app, p),
-        ProjectTab::Config => config::view(app, p),
         ProjectTab::History if p.history.is_empty() && p.closed.is_empty() => {
             state_block(Block::Empty {
                 title: "No agent sessions here".into(),

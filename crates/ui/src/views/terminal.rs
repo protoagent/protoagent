@@ -32,6 +32,8 @@ pub(super) fn terminals(app: &App, win: Win) -> El<'_> {
             Some(t) => pane_body(app, t),
             None if id.is_files() => super::files::panel(app),
             None if id.is_pr() => super::pr_viewer::panel(app, id),
+            None if id.is_settings() => super::settings::settings(app, app.settings_page),
+            None if id.is_config() => config_pane(app, id),
             None => loading(),
         };
         // a lone pane has no outline (b4) unless its session waits (`wait_ring`); in a split
@@ -397,6 +399,17 @@ pub(crate) fn tab_strip<'a>(
     area.into()
 }
 
+/// Renders a project's `Config` tab (`:config:<path>`) inside a workspace pane.
+fn config_pane<'a>(app: &'a App, key: &SessionKey) -> El<'a> {
+    let Some(project) = key.config_project() else {
+        return loading();
+    };
+    match app.states.get(&project) {
+        Some(st) => super::project::config::panel(app, st),
+        None => loading(),
+    }
+}
+
 /// A tab's name and its font: a preview tab's is italic.
 fn tab_label(app: &App, key: &SessionKey) -> (String, iced::Font) {
     let name = if key.is_files() {
@@ -406,6 +419,20 @@ fn tab_label(app: &App, key: &SessionKey) -> (String, iced::Font) {
             ""
         };
         format!("Files · {}{dot}", app.node_host(&app.files.node))
+    } else if key.is_settings() {
+        "Settings".to_string()
+    } else if let Some(pk) = key.config_project() {
+        let proj_name = app
+            .states
+            .get(&pk)
+            .map(|st| st.info.name.clone())
+            .unwrap_or_else(|| {
+                std::path::Path::new(&pk.path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| pk.path.clone())
+            });
+        format!("Config · {proj_name}")
     } else if let Some(pr_key) = key.pr_key() {
         app.pr_viewer
             .open
@@ -437,10 +464,6 @@ fn tab_face<'a>(
     let preview = app.ws.is_preview(key);
     let (name, font) = tab_label(app, key);
     let name = components::cut(&name, room, T_BODY, font);
-    let mark: El = match &v {
-        Some(v) => components::state_mark(v.state),
-        None => space::horizontal().width(0).into(),
-    };
     // a preview tab (the next rail click replaces it): its name dimmed and italic (VS Code's)
     let fg = match visual {
         TabVisual::Lifted => FG,
@@ -450,6 +473,14 @@ fn tab_face<'a>(
             (true, false) => FG,
             (false, _) => FG_3,
         },
+    };
+    let mark: El = match &v {
+        Some(v) => components::state_mark(v.state),
+        None if key.is_settings() => components::icon(components::ICON_GEAR, theme::ICON_BTN_S, fg),
+        None if key.is_config() => {
+            components::icon(components::ICON_SLIDERS, theme::ICON_BTN_S, fg)
+        }
+        None => space::horizontal().width(0).into(),
     };
     let label: El = if preview {
         iced::widget::text(name)
@@ -601,11 +632,15 @@ pub(crate) fn drag_ghost<'a>(app: &'a App, win: Win) -> El<'a> {
         return space::horizontal().width(0).into();
     }
     let v = view_of(app, key);
-    let name = v
-        .as_ref()
-        .map_or_else(|| key.id.clone(), |v| v.name.clone());
+    let (name, _) = tab_label(app, key);
     let mark: El = match &v {
         Some(v) => components::state_mark(v.state),
+        None if key.is_settings() => {
+            components::icon(components::ICON_GEAR, theme::ICON_BTN_S, theme::FG_2)
+        }
+        None if key.is_config() => {
+            components::icon(components::ICON_SLIDERS, theme::ICON_BTN_S, theme::FG_2)
+        }
         None => space::horizontal().width(0).into(),
     };
     let chip = row![

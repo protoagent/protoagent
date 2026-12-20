@@ -102,6 +102,22 @@ impl App {
             self.activity.retain(|k, _| k.node != *id);
             self.activity_lru.retain(|k| k.node != *id);
             self.pr_viewer.open.retain(|k, _| k.node != *id);
+            self.configs.retain(|k, _| k.node != *id);
+            let removed_cfg_tabs: Vec<SessionKey> = self
+                .ws
+                .areas
+                .values()
+                .flat_map(|g| g.grid.iter())
+                .flat_map(|(_, grp)| grp.tabs.iter())
+                .filter(|k| k.is_config() && k.node == *id)
+                .cloned()
+                .collect();
+            if !removed_cfg_tabs.is_empty() {
+                for k in &removed_cfg_tabs {
+                    self.ws.close_session(k);
+                }
+                let _ = self.after_close();
+            }
             if self
                 .files
                 .editor

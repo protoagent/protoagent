@@ -81,18 +81,7 @@ pub(super) fn settings(app: &App, page: SettingsPage) -> El<'_> {
         SettingsPage::Shortcuts => shortcuts(app),
         SettingsPage::About => about(app),
     };
-    let head = row![
-        semi(page.label(), T_PAGE, FG),
-        space::horizontal(),
-        btn(
-            "Close",
-            Kind::Quiet,
-            true,
-            Some("Esc"),
-            Msg::Modal(ModalMsg::CloseSettings)
-        ),
-    ]
-    .align_y(Alignment::Center);
+    let head = row![semi(page.label(), T_PAGE, FG)].align_y(Alignment::Center);
     row![
         container(nav).width(220).padding(SP3),
         components::vline(),

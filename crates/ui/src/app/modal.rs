@@ -48,6 +48,40 @@ pub enum ModalMsg {
 }
 
 impl App {
+    /// Opens or focuses the `:settings` workspace tab without hijacking the main window if it
+    /// lives in an auxiliary OS window, and updates `settings_return` for non-terminal origins.
+    fn open_settings_tab(&mut self) {
+        if !self.settings_focused() {
+            self.settings_return = (self.screen != Screen::Terminal).then(|| self.screen.clone());
+        }
+        let settings = SessionKey::settings();
+        if let Some((at, idx)) = self.ws.locate(&settings) {
+            if matches!(at.win, crate::workspace::Win::Os(_)) {
+                self.ws.activate(at, idx);
+                return;
+            }
+        }
+        self.ws.open(&ProjectKey::local(""), &settings, None);
+        self.screen = Screen::Terminal;
+    }
+
+    /// Closes the `:settings` workspace tab, clears any pending shortcut capture, and restores
+    /// the originating non-terminal screen when appropriate.
+    pub(crate) fn close_settings_tab(&mut self) -> Task<Msg> {
+        self.keys.rebinding = None;
+        self.keys.note = None;
+        let settings = SessionKey::settings();
+        let was_focused = self.ws.focused_key() == Some(&settings);
+        self.ws.close_session(&settings);
+        if let Some(back) = self.settings_return.take() {
+            if self.ws.is_empty() || was_focused {
+                self.screen = back;
+                return Task::none();
+            }
+        }
+        self.after_close()
+    }
+
     /// The nodes a session of `from` can move to, with their host names: every node but `from`.
     pub(crate) fn move_targets(&self, from: &NodeId) -> Vec<(NodeId, String)> {
         (self.node_ids().into_iter())
@@ -252,26 +286,19 @@ impl App {
             }
             ModalMsg::OpenSettings => {
                 self.palette.close();
-                if !matches!(self.screen, Screen::Settings(_)) {
-                    let page = Screen::Settings(SettingsPage::default());
-                    self.settings_back = std::mem::replace(&mut self.screen, page);
-                }
+                self.open_settings_tab();
                 Task::none()
             }
             ModalMsg::SettingsGo(page) => {
                 self.keys.rebinding = None;
                 self.keys.note = None;
-                self.screen = Screen::Settings(page);
-                Task::none()
-            }
-            ModalMsg::CloseSettings => {
-                self.keys.rebinding = None;
-                self.keys.note = None;
-                if matches!(self.screen, Screen::Settings(_)) {
-                    self.screen = std::mem::take(&mut self.settings_back);
+                self.settings_page = page;
+                if !self.settings_focused() {
+                    self.open_settings_tab();
                 }
                 Task::none()
             }
+            ModalMsg::CloseSettings => self.close_settings_tab(),
             ModalMsg::ToggleKeys => {
                 self.modal = match self.modal {
                     Some(modal::Kind::Keys) => None,
