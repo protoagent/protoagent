@@ -1166,9 +1166,9 @@ fn tab_color_handles_tool_tabs_and_daemon_clear() {
         number: 1,
     });
     for tool in [&files, &pr] {
-        app.rail.tab_colors.insert(tool.id.clone(), 2);
+        app.rail.tab_colors.insert(tool.clone(), 2);
         assert_eq!(app.tab_color(tool), None);
-        app.rail.tab_colors.remove(&tool.id);
+        app.rail.tab_colors.remove(tool);
 
         app.rail.row_menu = Some((tool.clone(), app::MenuAt::Rail));
         app.tab_drag.menu = Some((
@@ -1179,7 +1179,7 @@ fn tab_color_handles_tool_tabs_and_daemon_clear() {
             0,
         ));
         let _ = app.handle(Msg::Session(SessionMsg::SetColor(tool.clone(), Some(2))));
-        assert!(!app.rail.tab_colors.contains_key(&tool.id));
+        assert!(!app.rail.tab_colors.contains_key(tool));
         assert!(app.rail.row_menu.is_none());
         assert!(app.tab_drag.menu.is_none());
     }
@@ -1221,4 +1221,117 @@ fn tab_color_handles_tool_tabs_and_daemon_clear() {
     ));
     assert_eq!(app.tab_color(&s1), None);
     assert!(app.rail.tab_colors_cleared.is_empty());
+}
+
+#[test]
+fn tab_colors_are_scoped_per_node_and_color_saved_does_not_flicker() {
+    let mut app = App::default();
+    let remote = NodeId::new("box");
+    app.nodes.insert(remote.clone(), app::NodeView::default());
+    let local_s = SessionKey::local("s1");
+    let remote_s = SessionKey {
+        node: remote.clone(),
+        id: "s1".into(),
+    };
+
+    // Equal session ids on distinct nodes stay isolated.
+    let _ = app.handle(Msg::Session(SessionMsg::SetColor(local_s.clone(), Some(1))));
+    let _ = app.handle(Msg::Session(SessionMsg::SetColor(
+        remote_s.clone(),
+        Some(4),
+    )));
+    assert_eq!(app.tab_color(&local_s), Some(1));
+    assert_eq!(app.tab_color(&remote_s), Some(4));
+
+    // Seed daemon state with the old colour on `local_s`.
+    let _ = app.handle_daemon(DaemonMsg::Sessions(
+        NodeId::local(),
+        Some(vec![protoagent_protocol::SessionInfo {
+            name: "s1".into(),
+            assignment_id: Some("s1".into()),
+            color: Some(2),
+            ..Default::default()
+        }]),
+    ));
+    // Re-pick 1 -> 5: ColorSaved(5) arriving before the watch update must NOT flicker back to 2.
+    let _ = app.handle(Msg::Session(SessionMsg::SetColor(local_s.clone(), Some(5))));
+    let _ = app.handle(Msg::Session(SessionMsg::ColorSaved(
+        local_s.clone(),
+        Some(5),
+    )));
+    assert_eq!(app.tab_color(&local_s), Some(5));
+    assert_eq!(app.rail.tab_colors.get(&local_s).copied(), Some(5));
+
+    // Stale watch update with old colour 2 does not clear the newer pick 5.
+    let _ = app.handle_daemon(DaemonMsg::Sessions(
+        NodeId::local(),
+        Some(vec![protoagent_protocol::SessionInfo {
+            name: "s1".into(),
+            assignment_id: Some("s1".into()),
+            color: Some(2),
+            ..Default::default()
+        }]),
+    ));
+    assert_eq!(app.tab_color(&local_s), Some(5));
+    assert_eq!(app.rail.tab_colors.get(&local_s).copied(), Some(5));
+
+    // Confirmed watch update drops the local override seamlessly.
+    let _ = app.handle_daemon(DaemonMsg::Sessions(
+        NodeId::local(),
+        Some(vec![protoagent_protocol::SessionInfo {
+            name: "s1".into(),
+            assignment_id: Some("s1".into()),
+            color: Some(5),
+            ..Default::default()
+        }]),
+    ));
+    assert_eq!(app.tab_color(&local_s), Some(5));
+    assert!(!app.rail.tab_colors.contains_key(&local_s));
+    assert_eq!(app.tab_color(&remote_s), Some(4));
+
+    // Persisting ui.json keeps only local entries keyed by bare id.
+    let _ = app.handle(Msg::Session(SessionMsg::SetColor(local_s.clone(), Some(3))));
+    let saved = app.ui_state();
+    assert_eq!(saved.tab_colors.get("s1").copied(), Some(3));
+    assert_eq!(saved.tab_colors.len(), 1);
+    let restored = App::from_ui(saved);
+    assert_eq!(restored.tab_color(&local_s), Some(3));
+    assert_eq!(restored.tab_color(&remote_s), None);
+
+    // Rapid None -> Some(5) -> None: clearing an in-flight pick tombstones it so a delayed
+    // watch delivering Some(5) does not resurrect it.
+    let s2 = SessionKey::local("s2");
+    let _ = app.handle_daemon(DaemonMsg::Sessions(
+        NodeId::local(),
+        Some(vec![protoagent_protocol::SessionInfo {
+            name: "s2".into(),
+            assignment_id: Some("s2".into()),
+            color: None,
+            ..Default::default()
+        }]),
+    ));
+    let _ = app.handle(Msg::Session(SessionMsg::SetColor(s2.clone(), Some(5))));
+    let _ = app.handle(Msg::Session(SessionMsg::SetColor(s2.clone(), None)));
+    assert!(app.rail.tab_colors_cleared.contains(&s2));
+    let _ = app.handle_daemon(DaemonMsg::Sessions(
+        NodeId::local(),
+        Some(vec![protoagent_protocol::SessionInfo {
+            name: "s2".into(),
+            assignment_id: Some("s2".into()),
+            color: Some(5),
+            ..Default::default()
+        }]),
+    ));
+    assert_eq!(app.tab_color(&s2), None);
+    let _ = app.handle_daemon(DaemonMsg::Sessions(
+        NodeId::local(),
+        Some(vec![protoagent_protocol::SessionInfo {
+            name: "s2".into(),
+            assignment_id: Some("s2".into()),
+            color: None,
+            ..Default::default()
+        }]),
+    ));
+    assert_eq!(app.tab_color(&s2), None);
+    assert!(!app.rail.tab_colors_cleared.contains(&s2));
 }

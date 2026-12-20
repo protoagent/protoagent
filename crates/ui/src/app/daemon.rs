@@ -66,8 +66,8 @@ pub const SAFETY_TICKS: u32 = 15;
 pub const BG_TICKS: u32 = 5;
 
 impl App {
-    /// Colours picked before the node kept them (or while it could not) live only in this
-    /// window's `ui.json`: once per watch, the ones the node lacks go to it.
+    /// Colours picked before the node kept them (local entries from `ui.json`, remote entries
+    /// kept in memory for this window): once per watch, the ones the node lacks go to it.
     fn push_local_colors(&mut self, node: &NodeId) -> Task<Msg> {
         let Some(n) = self.nodes.get_mut(node) else {
             return Task::none();
@@ -78,16 +78,14 @@ impl App {
         n.colors_pushed = true;
         let tasks = (n.sessions.iter())
             .filter_map(|i| {
-                let c = *self.rail.tab_colors.get(&i.name)?;
-                (i.color != Some(c)).then(|| (i.name.clone(), c))
-            })
-            .map(|(id, c)| {
                 let key = SessionKey {
                     node: node.clone(),
-                    id,
+                    id: i.name.clone(),
                 };
-                super::sessions::send_color(key, Some(c))
-            });
+                let c = *self.rail.tab_colors.get(&key)?;
+                (i.color != Some(c)).then_some((key, c))
+            })
+            .map(|(key, c)| super::sessions::send_color(key, Some(c)));
         Task::batch(tasks.collect::<Vec<_>>())
     }
 
@@ -283,6 +281,12 @@ impl App {
                 for st in states.map(|(_, st)| st).chain([&mut n.live]) {
                     st.set_sessions_with_index(&n.sessions, &index);
                 }
+                if !self.rail.tab_colors.is_empty() {
+                    let live = &n.live;
+                    self.rail.tab_colors.retain(|k, c| {
+                        k.node != node || live.info_of(&k.id).and_then(|i| i.color) != Some(*c)
+                    });
+                }
                 if !self.rail.tab_colors_cleared.is_empty() {
                     let live = &n.live;
                     self.rail.tab_colors_cleared.retain(|k| {
@@ -398,8 +402,8 @@ mod tests {
     #[test]
     fn local_colours_go_to_the_node_once_per_watch() {
         let mut app = App::default();
-        app.rail.tab_colors.insert("a".into(), 2);
-        app.rail.tab_colors.insert("b".into(), 3);
+        app.rail.tab_colors.insert(SessionKey::local("a"), 2);
+        app.rail.tab_colors.insert(SessionKey::local("b"), 3);
         let info = |name: &str, color| protoagent_protocol::SessionInfo {
             name: name.into(),
             color,
@@ -410,11 +414,28 @@ mod tests {
         let local = NodeId::local();
         let first = app.handle_daemon(DaemonMsg::Sessions(local.clone(), Some(list.clone())));
         assert_eq!(first.units(), 1, "only the colour the node lacks");
+        // "b" was confirmed by the daemon watch and dropped from the local overlay
+        assert_eq!(
+            app.rail.tab_colors.get(&SessionKey::local("b")),
+            None,
+            "confirmed colour dropped"
+        );
         let again = app.handle_daemon(DaemonMsg::Sessions(local.clone(), Some(list.clone())));
         assert_eq!(again.units(), 0, "once per watch");
         let _ = app.handle_daemon(DaemonMsg::Sessions(local.clone(), None));
         let back = app.handle_daemon(DaemonMsg::Sessions(local, Some(list)));
         assert_eq!(back.units(), 1, "a new watch sends again");
+
+        // A local colour must never push to a remote node sharing the same session id.
+        let remote = NodeId::new("box");
+        app.nodes.insert(remote.clone(), NodeView::default());
+        let remote_push =
+            app.handle_daemon(DaemonMsg::Sessions(remote, Some(vec![info("a", None)])));
+        assert_eq!(
+            remote_push.units(),
+            0,
+            "local colour does not leak to remote node"
+        );
     }
 
     #[test]

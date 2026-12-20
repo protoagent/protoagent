@@ -175,7 +175,7 @@ impl App {
         if session.is_tool_tab() {
             return None;
         }
-        if let Some(&c) = self.rail.tab_colors.get(&session.id) {
+        if let Some(&c) = self.rail.tab_colors.get(session) {
             return Some(c);
         }
         if self.rail.tab_colors_cleared.contains(session) {
@@ -650,20 +650,21 @@ impl App {
                 if session.is_tool_tab() {
                     return Task::none();
                 }
-                // shortcut: keyed by bare id, so equal ids on two nodes share a colour
                 match c {
                     Some(c) => {
                         self.rail.tab_colors_cleared.remove(&session);
-                        self.rail.tab_colors.insert(session.id.clone(), c);
+                        self.rail.tab_colors.insert(session.clone(), c);
                     }
                     None => {
-                        self.rail.tab_colors.remove(&session.id);
+                        let had_local = self.rail.tab_colors.remove(&session).is_some();
                         let daemon_has_color = self
                             .node(&session.node)
                             .live
                             .info_of(&session.id)
                             .is_some_and(|i| i.color.is_some());
-                        if daemon_has_color {
+                        // Also tombstone a cleared in-flight pick so a delayed watch update
+                        // carrying that pick cannot briefly resurrect it.
+                        if daemon_has_color || had_local {
                             self.rail.tab_colors_cleared.insert(session.clone());
                         }
                     }
@@ -671,9 +672,19 @@ impl App {
                 send_color(session, c)
             }
             SessionMsg::ColorSaved(session, c) => {
-                // a later pick is still on its way: its own reply drops it
-                if self.rail.tab_colors.get(&session.id).copied() == c {
-                    self.rail.tab_colors.remove(&session.id);
+                // Keep the optimistic colour until the watch confirms it to prevent a 1-frame
+                // flicker when `ColorSaved` arrives before `DaemonMsg::Sessions` (and for older
+                // daemons that never persist colour).
+                if let Some(c) = c {
+                    let confirmed = self
+                        .node(&session.node)
+                        .live
+                        .info_of(&session.id)
+                        .and_then(|i| i.color)
+                        == Some(c);
+                    if confirmed && self.rail.tab_colors.get(&session).copied() == Some(c) {
+                        self.rail.tab_colors.remove(&session);
+                    }
                 }
                 Task::none()
             }

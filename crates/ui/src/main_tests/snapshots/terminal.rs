@@ -767,7 +767,7 @@ fn rail_shown_split() {
         t.conn = termworker::Conn::Connected;
     }
     for (k, tag) in keys[..5].iter().zip([4u8, 4, 5, 5, 5]) {
-        app.rail.tab_colors.insert(k.id.clone(), tag);
+        app.rail.tab_colors.insert(k.clone(), tag);
     }
     check("rail-shown-split", &app);
 }
@@ -798,10 +798,10 @@ fn tab_strip_tags() {
     let _ = app.handle(Msg::Pane(PaneMsg::TabPress(at, 1)));
     // 3 consecutive pink tabs (middle active), blue (from daemon SessionInfo.color),
     // green (waiting), untagged
-    app.rail.tab_colors.insert(keys[0].id.clone(), 4);
-    app.rail.tab_colors.insert(keys[1].id.clone(), 4);
-    app.rail.tab_colors.insert(keys[2].id.clone(), 4);
-    app.rail.tab_colors.insert(keys[4].id.clone(), 1);
+    app.rail.tab_colors.insert(keys[0].clone(), 4);
+    app.rail.tab_colors.insert(keys[1].clone(), 4);
+    app.rail.tab_colors.insert(keys[2].clone(), 4);
+    app.rail.tab_colors.insert(keys[4].clone(), 1);
     if let Some(node) = app.nodes.get_mut(&NodeId::local()) {
         let ds = std::sync::Arc::make_mut(&mut node.live.daemon_status);
         ds.retain(|i| i.name != keys[3].id && i.name != keys[4].id);
@@ -987,7 +987,7 @@ fn overflowing_colored_tabs_do_not_bleed_outside_strip() {
             project: p.clone(),
             session: k.clone(),
         }));
-        app.rail.tab_colors.insert(k.id.clone(), 4);
+        app.rail.tab_colors.insert(k.clone(), 4);
     }
     let (at, _) = app.ws.locate(&keys[0]).expect("group is open");
     let _ = app.handle(Msg::Pane(PaneMsg::ActivateTab(at, 0)));
@@ -1060,14 +1060,14 @@ fn overflowing_colored_tabs_do_not_bleed_outside_strip() {
         assert_no_bleed("overflow-departing", &app, at);
     }
 
-    // 3. Non-overflowing branch (`clip_x(tabs, 0.0)`): no bleed and proper click masking.
+    // 3. Non-overflowing branch (`clip(tabs).offset_x(0.0)`): no bleed and proper click masking.
     let mut short = live(Screen::Terminal);
     for k in &keys[..2] {
         let _ = short.handle(Msg::Session(SessionMsg::OpenTerminal {
             project: p.clone(),
             session: k.clone(),
         }));
-        short.rail.tab_colors.insert(k.id.clone(), 4);
+        short.rail.tab_colors.insert(k.clone(), 4);
     }
     let (short_at, _) = short.ws.locate(&keys[0]).expect("group is open");
     let _ = short.handle(Msg::Pane(PaneMsg::ActivateTab(short_at, 1)));
@@ -1083,5 +1083,45 @@ fn overflowing_colored_tabs_do_not_bleed_outside_strip() {
     assert!(
         has_tab_press(&click_at(&short, short_at, margin_w + 40.0, 17.0)),
         "click on visible tab 0 must emit TabPress"
+    );
+
+    // 4. Virtualized large strip (50 coloured tabs): zero bleed and clickable counters/tabs.
+    let mut many = live(Screen::Terminal);
+    let many_keys: Vec<SessionKey> = (0..50).map(|i| p.session(format!("virt-{i}"))).collect();
+    for k in &many_keys {
+        let _ = many.handle(Msg::Session(SessionMsg::OpenTerminal {
+            project: p.clone(),
+            session: k.clone(),
+        }));
+        many.rail.tab_colors.insert(k.clone(), 4);
+    }
+    let (many_at, _) = many.ws.locate(&many_keys[0]).expect("many group is open");
+    let _ = many.handle(Msg::Pane(PaneMsg::ActivateTab(many_at, 0)));
+    let many_lay = strip::Layout {
+        name: 48.0,
+        edges: (0..=50).map(|i| i as f32 * 130.0).collect(),
+        width: strip_w,
+    };
+    many.strips.scroll(many_at, &many_lay, 0, 2600.0, |_| true);
+    assert_no_bleed("overflow-50-virt", &many, many_at);
+    assert!(
+        !has_tab_press(&click_at(&many, many_at, 150.0, 17.0)),
+        "virtualized strip masks left margin"
+    );
+    assert!(
+        !has_tab_press(&click_at(&many, many_at, 610.0, 17.0)),
+        "virtualized strip masks right margin"
+    );
+    assert!(
+        has_activate_tab(&click_at(&many, many_at, margin_w + 14.0, 17.0)),
+        "virtualized strip left counter stays clickable"
+    );
+    assert!(
+        has_activate_tab(&click_at(&many, many_at, margin_w + strip_w - 14.0, 17.0)),
+        "virtualized strip right counter stays clickable"
+    );
+    assert!(
+        has_tab_press(&click_at(&many, many_at, 380.0, 17.0)),
+        "virtualized strip visible tab stays clickable"
     );
 }

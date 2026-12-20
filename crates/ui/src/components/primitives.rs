@@ -55,7 +55,7 @@ pub fn picker_style(s: pick_list::Status) -> pick_list::Style {
 pub fn edge(color: Color, radius: f32) -> Border {
     Border {
         color,
-        width: 1.0,
+        width: if color.a == 0.0 { 0.0 } else { 1.0 },
         radius: radius.into(),
     }
 }
@@ -842,5 +842,14 @@ mod tests {
         assert_eq!(initials("Anna Lee"), "AL");
         assert_eq!(initials("x"), "X");
         assert_eq!(initials(""), "");
+    }
+
+    #[test]
+    fn edge_uses_zero_width_for_transparent_color() {
+        assert_eq!(
+            super::edge(super::Color::TRANSPARENT, super::R_S).width,
+            0.0
+        );
+        assert_eq!(super::edge(super::LINE, super::R_S).width, 1.0);
     }
 }

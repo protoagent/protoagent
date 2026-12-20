@@ -1,8 +1,8 @@
-//! Custom widgets iced lacks and `components` does not need: `popover` and `clip_x`.
+//! Custom widgets iced lacks and `components` does not need: `popover`, `clip`, and `tab_box`.
 
 use iced::advanced::widget::{tree, Operation, Widget};
 use iced::advanced::{layout, overlay, renderer, Clipboard, Layout, Renderer as _, Shell};
-use iced::{mouse, Element, Event, Length, Point, Rectangle, Size, Vector};
+use iced::{mouse, Color, Element, Event, Length, Point, Rectangle, Size, Vector};
 use tree::Tree;
 
 /// Anchor with an optional popup drawn over everything, below the anchor with right
@@ -243,34 +243,57 @@ impl<M: Clone> overlay::Overlay<M, iced::Theme, iced::Renderer> for Popup<'_, '_
     }
 }
 
-/// Horizontal viewport shifted left by `offset_x` that clips its child's rendering layer
-/// and pointer hit-testing to its own bounds, while letting overlays (e.g. context menus)
+/// Layer-clipping container that restricts both drawing (via `renderer.with_layer`) and
+/// pointer hit-testing to its visible bounds while letting overlays (e.g. context menus)
 /// escape unclipped.
 ///
-/// Compresses the child along the horizontal axis (matching `Scrollable`) so `Length::Fill`
-/// width children resolve to their intrinsic width rather than `f32::INFINITY`. Expects finite,
-/// non-shrinking parent limits. Non-finite or negative `offset_x` clamps to `0.0`.
-pub(crate) fn clip_x<'a, M: 'a>(
-    content: impl Into<Element<'a, M>>,
-    offset_x: f32,
-) -> Element<'a, M> {
-    let offset_x = if offset_x.is_finite() {
-        offset_x.max(0.0)
-    } else {
-        0.0
-    };
-    Element::new(ClipX {
+/// With `.offset_x(ox)`, content is laid out with horizontal compression (matching `Scrollable`)
+/// so `Length::Fill` width children resolve to their intrinsic width rather than `f32::INFINITY`,
+/// and shifted left by `ox`. Non-finite or negative `offset_x` clamps to `0.0`.
+pub(crate) fn clip<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Clip<'a, M> {
+    Clip {
         content: content.into(),
-        offset_x,
-    })
+        width: None,
+        height: None,
+        offset_x: None,
+    }
 }
 
-struct ClipX<'a, M> {
+pub(crate) struct Clip<'a, M> {
     content: Element<'a, M>,
-    offset_x: f32,
+    width: Option<Length>,
+    height: Option<Length>,
+    offset_x: Option<f32>,
 }
 
-impl<M> Widget<M, iced::Theme, iced::Renderer> for ClipX<'_, M> {
+impl<'a, M> Clip<'a, M> {
+    pub(crate) fn width(mut self, width: impl Into<Length>) -> Self {
+        self.width = Some(width.into());
+        self
+    }
+
+    pub(crate) fn height(mut self, height: impl Into<Length>) -> Self {
+        self.height = Some(height.into());
+        self
+    }
+
+    pub(crate) fn offset_x(mut self, offset_x: f32) -> Self {
+        self.offset_x = Some(if offset_x.is_finite() {
+            offset_x.max(0.0)
+        } else {
+            0.0
+        });
+        self
+    }
+}
+
+impl<'a, M: 'a> From<Clip<'a, M>> for Element<'a, M> {
+    fn from(clip: Clip<'a, M>) -> Self {
+        Element::new(clip)
+    }
+}
+
+impl<M> Widget<M, iced::Theme, iced::Renderer> for Clip<'_, M> {
     fn tag(&self) -> tree::Tag {
         self.content.as_widget().tag()
     }
@@ -288,7 +311,21 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for ClipX<'_, M> {
     }
 
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Fill, Length::Fill)
+        let inner = self.content.as_widget().size();
+        let default_w = if self.offset_x.is_some() {
+            Length::Fill
+        } else {
+            inner.width
+        };
+        let default_h = if self.offset_x.is_some() {
+            Length::Fill
+        } else {
+            inner.height
+        };
+        Size::new(
+            self.width.unwrap_or(default_w),
+            self.height.unwrap_or(default_h),
+        )
     }
 
     fn layout(
@@ -297,19 +334,27 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for ClipX<'_, M> {
         renderer: &iced::Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        let limits = limits.width(Length::Fill).height(Length::Fill);
-        let child_limits = layout::Limits::with_compression(
-            Size::ZERO,
-            Size::new(f32::INFINITY, limits.max().height),
-            Size::new(true, limits.compression().height),
-        );
-        let node = self
-            .content
-            .as_widget_mut()
-            .layout(tree, renderer, &child_limits)
-            .move_to(Point::new(-self.offset_x, 0.0));
-        let size = limits.resolve(Length::Fill, Length::Fill, node.size());
-        layout::Node::with_children(size, vec![node])
+        let size = self.size();
+        let limits = limits.width(size.width).height(size.height);
+        let node = match self.offset_x {
+            Some(ox) => {
+                let child_limits = layout::Limits::with_compression(
+                    Size::ZERO,
+                    Size::new(f32::INFINITY, limits.max().height),
+                    Size::new(true, limits.compression().height),
+                );
+                self.content
+                    .as_widget_mut()
+                    .layout(tree, renderer, &child_limits)
+                    .move_to(Point::new(-ox, 0.0))
+            }
+            None => self
+                .content
+                .as_widget_mut()
+                .layout(tree, renderer, &limits.loose()),
+        };
+        let resolved = limits.resolve(size.width, size.height, node.size());
+        layout::Node::with_children(resolved, vec![node])
     }
 
     fn operate(
@@ -436,6 +481,149 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for ClipX<'_, M> {
     }
 }
 
+/// Tab container that paints its background and a 2px top accent bar in the current renderer
+/// layer without creating an extra `Stack` layer per tab.
+pub(crate) fn tab_box<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    bg: Color,
+    top_line: Color,
+) -> Element<'a, M> {
+    Element::new(TabBox {
+        content: content.into(),
+        bg,
+        top_line,
+    })
+}
+
+struct TabBox<'a, M> {
+    content: Element<'a, M>,
+    bg: Color,
+    top_line: Color,
+}
+
+impl<M> Widget<M, iced::Theme, iced::Renderer> for TabBox<'_, M> {
+    fn tag(&self) -> tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.content.as_widget().children()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        self.content.as_widget().diff(tree);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content.as_widget_mut().layout(tree, renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(tree, layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        self.content
+            .as_widget()
+            .mouse_interaction(tree, layout, cursor, viewport, renderer)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        if bounds.intersection(viewport).is_none() {
+            return;
+        }
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds,
+                ..renderer::Quad::default()
+            },
+            self.bg,
+        );
+        self.content
+            .as_widget()
+            .draw(tree, renderer, theme, style, layout, cursor, viewport);
+        if self.top_line != self.bg {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: Rectangle {
+                        height: 2.0_f32.min(bounds.height),
+                        ..bounds
+                    },
+                    ..renderer::Quad::default()
+                },
+                self.top_line,
+            );
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, M, iced::Theme, iced::Renderer>> {
+        self.content
+            .as_widget_mut()
+            .overlay(tree, layout, renderer, viewport, translation)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,7 +739,7 @@ mod tests {
     }
 
     #[test]
-    fn clip_x_sanitizes_offset_and_compresses_fill_children() {
+    fn clip_sanitizes_offset_and_compresses_fill_children() {
         for offset in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -10.0] {
             let inner = mouse_area(
                 container(row![space::horizontal().width(80), text("inside")])
@@ -559,10 +747,10 @@ mod tests {
                     .height(34),
             )
             .on_press(42u32);
-            let el = clip_x(inner, offset);
+            let el: Element<'_, u32> = clip(inner).offset_x(offset).into();
             let mut sim = iced_test::Simulator::with_size(Settings::default(), (300.0, 34.0), el);
-            // `operate` traverses through `ClipX` to reach the inner text.
-            sim.find("inside").expect("text reachable through clip_x");
+            // `operate` traverses through `Clip` to reach the inner text.
+            sim.find("inside").expect("text reachable through clip");
             // Rendering must succeed with finite layout and sanitized offset.
             let _ = sim.snapshot(&iced::Theme::Dark).expect("snapshot renders");
             sim.point_at(Point::new(10.0, 17.0));
@@ -573,16 +761,36 @@ mod tests {
     }
 
     #[test]
-    fn clip_x_masks_cursor_against_ancestor_viewport() {
+    fn clip_without_offset_clips_to_explicit_bounds() {
+        let inner = mouse_area(
+            container(row![space::horizontal().width(180), text("clipped")])
+                .width(180)
+                .height(34),
+        )
+        .on_press(9u32);
+        let el: Element<'_, u32> = clip(inner).width(80).height(34).into();
+        let mut sim = iced_test::Simulator::with_size(Settings::default(), (200.0, 34.0), el);
+        let _ = sim.snapshot(&iced::Theme::Dark).expect("snapshot renders");
+        sim.point_at(Point::new(120.0, 17.0));
+        let _ = sim.simulate(iced_test::simulator::click());
+        sim.point_at(Point::new(40.0, 17.0));
+        let _ = sim.simulate(iced_test::simulator::click());
+        let msgs: Vec<u32> = sim.into_messages().collect();
+        assert_eq!(msgs, vec![9]);
+    }
+
+    #[test]
+    fn clip_masks_cursor_against_ancestor_viewport() {
         let interaction = Rc::new(Cell::new(mouse::Interaction::Idle));
         let build =
             |vp: Rectangle, interaction: Rc<Cell<mouse::Interaction>>| -> Element<'_, u32> {
-                let inner = clip_x(
+                let inner = clip(
                     mouse_area(container(space::horizontal()).width(200).height(34))
                         .interaction(mouse::Interaction::Pointer)
                         .on_press(1),
-                    0.0,
-                );
+                )
+                .offset_x(0.0)
+                .into();
                 Element::new(NarrowViewport {
                     inner,
                     viewport: vp,
@@ -597,11 +805,11 @@ mod tests {
             (200.0, 34.0),
             build(vp, Rc::clone(&interaction)),
         );
-        // Inside ClipX bounds, outside ancestor viewport: masked.
+        // Inside Clip bounds, outside ancestor viewport: masked.
         sim.point_at(Point::new(25.0, 17.0));
         let _ = sim.simulate(iced_test::simulator::click());
         assert_eq!(interaction.get(), mouse::Interaction::None);
-        // Inside both ClipX bounds and ancestor viewport: interactive.
+        // Inside both Clip bounds and ancestor viewport: interactive.
         sim.point_at(Point::new(100.0, 17.0));
         let _ = sim.simulate(iced_test::simulator::click());
         assert_eq!(interaction.get(), mouse::Interaction::Pointer);
@@ -622,14 +830,16 @@ mod tests {
     }
 
     #[test]
-    fn clip_x_press_inside_release_outside_resets_button_state() {
+    fn clip_press_inside_release_outside_resets_button_state() {
         let el: Element<'_, u32> = row![
-            container(clip_x(
-                button(space::horizontal().width(80).height(34))
-                    .padding(0)
-                    .on_press(7),
-                0.0,
-            ))
+            container(
+                clip(
+                    button(space::horizontal().width(80).height(34))
+                        .padding(0)
+                        .on_press(7),
+                )
+                .offset_x(0.0),
+            )
             .width(100)
             .height(34),
             container(space::horizontal()).width(100).height(34),
@@ -643,7 +853,7 @@ mod tests {
         ))]);
         assert_eq!(press_status, vec![iced::event::Status::Captured]);
 
-        // Move outside `clip_x` into the margin and release: button clears `is_pressed`
+        // Move outside `clip` into the margin and release: button clears `is_pressed`
         // (captures the release) without emitting `on_press`.
         let outside = Point::new(150.0, 17.0);
         sim.point_at(outside);
@@ -658,5 +868,70 @@ mod tests {
         let _ = sim.simulate(iced_test::simulator::click());
         let msgs: Vec<u32> = sim.into_messages().collect();
         assert_eq!(msgs, vec![7]);
+    }
+
+    #[test]
+    fn tab_box_forwards_events_and_renders_top_bar() {
+        let el =
+            tab_box(
+                mouse_area(container(text("tab")).width(120).height(34).style(|_| {
+                    container::Style {
+                        background: Some(crate::theme::CANVAS.into()),
+                        ..Default::default()
+                    }
+                }))
+                .on_press(3u32),
+                crate::theme::CANVAS,
+                crate::theme::FG,
+            );
+        let mut sim = iced_test::Simulator::with_size(Settings::default(), (120.0, 34.0), el);
+        sim.find("tab").expect("inner text reachable");
+        let shot = sim.snapshot(&iced::Theme::Dark).expect("snapshot renders");
+        let tmp_dir =
+            std::env::temp_dir().join(format!("protoagent-tab-box-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        shot.matches_image(tmp_dir.join("box"))
+            .expect("write render");
+        let out_png = std::fs::read_dir(&tmp_dir)
+            .expect("read temp dir")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "png"))
+            .expect("png exists");
+        let file = std::fs::File::open(&out_png).expect("open png");
+        let decoder = png::Decoder::new(std::io::BufReader::new(file));
+        let mut reader = decoder.read_info().expect("parse png");
+        let mut buf = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).expect("decode frame");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let to_u8 = |c: f32| (c * 255.0).round() as u8;
+        let top_px = &buf[0..4];
+        assert_eq!(
+            top_px,
+            &[
+                to_u8(crate::theme::FG.r),
+                to_u8(crate::theme::FG.g),
+                to_u8(crate::theme::FG.b),
+                255
+            ],
+            "top accent bar must render above opaque content"
+        );
+        let bot_off = (info.height as usize - 1) * info.line_size;
+        let bot_px = &buf[bot_off..bot_off + 4];
+        assert_eq!(
+            bot_px,
+            &[
+                to_u8(crate::theme::CANVAS.r),
+                to_u8(crate::theme::CANVAS.g),
+                to_u8(crate::theme::CANVAS.b),
+                255
+            ],
+            "body must keep background colour"
+        );
+        sim.point_at(Point::new(60.0, 17.0));
+        let _ = sim.simulate(iced_test::simulator::click());
+        let msgs: Vec<u32> = sim.into_messages().collect();
+        assert_eq!(msgs, vec![3]);
     }
 }

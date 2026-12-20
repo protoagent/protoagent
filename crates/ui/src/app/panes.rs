@@ -323,6 +323,8 @@ impl App {
                 self.after_close()
             }
             PaneMsg::TabScroll(pane, lay, active, px) => {
+                // Close any open tab menu so virtualization cannot strand it offscreen.
+                self.tab_drag.menu = None;
                 let alive = self.ws.all_panes();
                 (self.strips).scroll(pane, &lay, active, px, |p| alive.contains(p));
                 Task::none()

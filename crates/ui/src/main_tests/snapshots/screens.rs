@@ -314,7 +314,9 @@ fn rail_tags() {
         .collect();
     // rail order may differ from the snapshot's: tag the first four, select the second
     for (id, tag) in ids.iter().zip([0u8, 0, 1, 1]) {
-        app.rail.tab_colors.insert(id.clone(), tag);
+        app.rail
+            .tab_colors
+            .insert(SessionKey::local(id.clone()), tag);
     }
     app.selected = Some((p.clone(), SessionKey::local(ids[1].clone())));
     app.screen = Screen::Project(p.clone());

@@ -52,7 +52,11 @@ impl App {
                 pinned: ui.pinned.iter().map(ProjectKey::local).collect(),
                 collapsed: ui.collapsed.iter().map(ProjectKey::local).collect(),
                 folded_nodes: ui.folded_nodes.iter().map(|s| NodeId::new(s)).collect(),
-                tab_colors: ui.tab_colors.clone(),
+                tab_colors: ui
+                    .tab_colors
+                    .iter()
+                    .map(|(id, &c)| (SessionKey::local(id.clone()), c))
+                    .collect(),
                 ..Default::default()
             },
             nodes,
@@ -132,7 +136,13 @@ impl App {
                 .map(|n| n.as_str().to_string())
                 .collect(),
             seen_ready: self.local().seen_ready.clone(),
-            tab_colors: self.rail.tab_colors.clone(),
+            tab_colors: self
+                .rail
+                .tab_colors
+                .iter()
+                .filter(|(k, _)| k.node.is_local())
+                .map(|(k, &c)| (k.id.clone(), c))
+                .collect(),
             prefs: self.prefs.clone(),
             ..self.saved.clone()
         };
