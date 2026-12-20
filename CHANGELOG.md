@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.8.20] - 2026-12-20
 
+### Highlights
+- **Non-blocking `mio` daemon event loop:** `protoagentd` now serves 500+ concurrent clients with flat thread count, cancellable background workers, and batched `halt`, eliminating per-connection and per-attach thread leaks.
+- **Ultra-lightweight SSH Fleet (`watch_delta`):** remote nodes push only changed sessions and revision counters, dropping idle SSH traffic to a 15-byte keepalive every 5 seconds.
+- **True multi-agent parity & per-node model catalogs:** unified `AgentBackend` across Claude Code, Antigravity CLI, Codex, and opencode; every remote node serves its own discovered models, efforts, and custom agents; full Codex watchdog, Activity, and Summary parity.
+- **Faster UI & crisp mixed-DPI rendering:** eliminated `O(S^2)`/`O(P^2)` per-frame work, cached feed syntax/diffs, virtualized editor diff overlay, off-thread debounced Markdown preview, per-scale GPU glyph atlases for mixed-DPI setups, and clean LSP lifecycle.
+- **Conflict-free multi-client attach:** `interactive`, `read_only`, and `follow` attach modes with atomic terminal resize eliminate resize wars between desktop UI and CLI sessions.
+
 ### Architecture & Extensibility
 - Move `AgentKind` and `AgentCaps` into `protoagent-protocol` with `Profile::family` resolution and propagate `AgentKind` in `SessionInfo` ([#761](https://github.com/protoagent/protoagent/issues/761), [#791](https://github.com/protoagent/protoagent/pull/791)).
 - Consolidate per-agent backend logic behind static `&'static dyn AgentBackend` sub-traits ([#762](https://github.com/protoagent/protoagent/issues/762), [#792](https://github.com/protoagent/protoagent/pull/792)).
