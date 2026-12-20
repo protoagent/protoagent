@@ -1,0 +1,120 @@
+# Development Workflow
+
+Practical guide to choosing the right track, tools, mechanical checks, and doc hygiene in
+`protoagent`. Read [`INDEX.md`](INDEX.md) for the codebase map, [`ARCHITECTURE.md`](ARCHITECTURE.md)
+for mandatory rules, and [`../CLAUDE.md`](../CLAUDE.md) for engineering lessons.
+
+## 1. Choosing a Track
+
+| Task Type | Track / Tool | `/epic-spec`? | Who Merges |
+|---|---|---|---|
+| Bug fix, small issue, local refactor | **Track A** — GitHub Issue / `Issue Loop` or direct worktree PR | No | `PR Merger` or human |
+| Cross-crate feature, new subsystem, wire-protocol change, multi-PR epic | **Track B** — `/epic-spec` (`Clarify -> spec.md + contract.json -> Analyze -> Waves -> Close-out`) | Yes | `PR Merger` (per wave) or human |
+| UI improvement, visual defect, new screen | **Track C** — `Designer` role / `/design` (`/ui-design`) + snapshot baselines | Only for multi-PR UI epics | `PR Merger` (after PNG check) or human |
+| PR verification and merging | **Track D** — `PR Merger` role (`/pr-merger`) | No | Human only for `.claude/skills/`, `.protoagent/hooks/`, `skill/*-lessons` |
+
+## 2. Track Details
+
+### Track A — Bugs & Small Issues
+
+Zero extra ceremony — no change pack, no `contract.json`.
+
+- **Autonomous (`Issue Loop` role):** runs `/loop 15m /issue-loop` (`.claude/skills/issue-loop/SKILL.md`), claims the oldest free issue with `(issue-loop)`, works in a fresh `git worktree` from `origin/main`, implements the smallest complete fix with a regression test, runs local CI gates, opens a PR with `Closes #N`, cleans up the worktree and its `CARGO_TARGET_DIR`, and logs lessons on `skill/issue-loop-lessons`.
+- **Interactive:** branch from `origin/main` in a worktree (`fix/issue-N-…`, `refactor/…`, `docs/…`), read the relevant `docs/components/*.md`, write a minimal fix plus a regression test (revert the fix line once to confirm it fails), run checks (§4), and open a PR.
+
+### Track B — Epics & Large Features (`/epic-spec`)
+
+Use `.claude/skills/epic-spec/SKILL.md` for work spanning multiple PRs, crates, or protocol
+changes. Temporary state never enters git:
+
+```sh
+COMMON_ROOT="$(cd "$(git rev-parse --path-format=absolute --git-common-dir)/.." && pwd)"
+PACK_DIR="$COMMON_ROOT/.protoagent/changes/<slug>"
+```
+
+`.protoagent/changes/` is gitignored (`.protoagent/.gitignore`) and enforced untracked by `ARCH-05`.
+Every parallel `git worktree` sees the same pack, containing at most **2 files**: `spec.md`
+(<= 150 lines) and `contract.json`.
+
+Lifecycle:
+1. **Clarify** — Read relevant `docs/components/*.md`, `docs/ARCHITECTURE.md`, and code; ask 3–5 concrete questions with recommended defaults.
+2. **Draft** — Write `$PACK_DIR/spec.md` (Goal/Non-goals, Clarified Decisions, Architecture & Boundaries, Docs to Update, Waves) and `$PACK_DIR/contract.json` (`criteria` with exact `verify` commands and `passes: false`).
+3. **Analyze** — Cross-check the draft against `ARCHITECTURE.md` and `CLAUDE.md`; get owner sign-off before coding.
+4. **Execute by Waves** — One wave per worktree/PR in a fresh context (prevents context rot). Do not rewrite or drop approved `description`/`verify` fields without owner approval — only flip `passes: true` with real `evidence` after running `verify`. Run `./scripts/ci.sh` and include the closed criteria table in the PR body.
+5. **Close-out** — When all criteria pass, update every file in `docs_targets` (`docs/components/*.md`, `docs/INDEX.md`) in the final PR and delete `$PACK_DIR`. `docs/` stays the single source of truth.
+
+### Track C — UI & Design
+
+- Run the `Designer` role or `/design <what to improve>` (`.claude/skills/ui-design/SKILL.md`).
+- Reproduce on `crates/ui/tests/fixtures/live.json`, render variants side by side on sheets, and let the owner choose.
+- Keep colors and sizes strictly in `crates/ui/src/theme.rs` matching [`ui/SYSTEM.md`](ui/SYSTEM.md) (guarded by `theme::tests::tokens_stay_in_their_owners`).
+- Verify live changes with `scripts/ui-shots.sh --out /tmp/a` (`--compare /tmp/a`).
+- Re-record PNG baselines in `crates/ui/tests/snapshots/` (`cargo test -p protoagent-ui --bin protoagent-ui snapshots`) and inspect every changed PNG before committing. Never resolve PNG merge conflicts with `ours`/`theirs`.
+- For reviews and cleanup without full redesign, use `/design-review`, `/design-deslop`, `/interface-design`, and `/ux-audit`.
+
+### Track D — PR Review & Merging
+
+- The `PR Merger` role runs `/loop 15m /pr-merger` (`.claude/skills/pr-merger/SKILL.md`): merges each open PR onto a fresh `origin/main` in a worktree, runs local `fmt` + `clippy` + `cargo test`, reads the full diff, and either merges or comments with concrete `file:line` findings.
+- **Human merge required** for PRs touching `.claude/skills/`, `.protoagent/hooks/`, or `skill/*-lessons` (roles must not approve their own instructions).
+
+## 3. Tools & Roles Inventory
+
+### Roles (`.protoagent/roles.json`)
+- **`Issue Loop`** — autonomous GitHub issue solver (`/loop 15m /issue-loop`, reflection Stop hook).
+- **`PR Merger`** — autonomous local PR verifier and merger (`/loop 15m /pr-merger`, reflection Stop hook).
+- **`Designer`** — interactive UI design workflow (`/ui-design`).
+
+### Skills & Commands (`.claude/skills/`, `.claude/commands/`)
+- **`/epic-spec`** — local change-pack planning and wave execution for multi-PR / cross-crate epics.
+- **`/issue-loop`** — single pass of the autonomous issue solver.
+- **`/pr-merger`** — single pass of the local PR verifier and merger.
+- **`/rust-engineer`** — default role for writing and reviewing Rust code across `issue-loop`, `pr-merger`, `ui-design`, `epic-spec`, and `CLAUDE.md`. Where generic guidance differs from project rules (no `tokio` outside `crates/ui`, `lock().unwrap()` stays), `ARCHITECTURE.md` and `CLAUDE.md` win.
+- **`/ui-design`** (`/design`) — snapshot-driven UI design iteration.
+- **`/interface-design`**, **`/ux-audit`**, **`/design-review`**, **`/design-deslop`** — UI craft, heuristic audits, review, and visual cleanup.
+
+### Hooks (`.protoagent/hooks/`)
+- **`reflect.py`** (`reflect.json`) — Stop hook for loop roles requiring a `Reflection:` line before ending a pass.
+
+## 4. Mechanical Guardrails & Commands
+
+Architectural invariants from [`ARCHITECTURE.md`](ARCHITECTURE.md) are enforced on two levels:
+
+### Level 1 — Fast Gate (`./scripts/arch-check.sh`, ~0.7 s, no Rust build)
+- **`ARCH-01`** — crate dependency direction (`sys <- protocol <- core <- {daemon, cli, ui}`) via `cargo metadata --locked`.
+- **`ARCH-02`** — no direct **or transitive** `tokio` outside `protoagent-ui` (prints the exact dependency path).
+- **`ARCH-03`** — `target_os` restricted to `crates/sys` (Cargo `target` expressions + Rust `src/`, `build.rs`, `examples/`), with a per-file count ratchet for documented UI exceptions.
+- **`ARCH-04`** — every `docs/**/*.md` registered by exact relative path in [`INDEX.md`](INDEX.md).
+- **`ARCH-05`** — no temporary change packs tracked under `.protoagent/changes` or `docs/changes`.
+
+### Level 2 — Compiler & Clippy (AST / MIR)
+- **`[workspace.lints.clippy]`** in root `Cargo.toml` (inherited by all 6 crates): `undocumented_unsafe_blocks = "deny"` and `missing_safety_doc = "deny"`.
+- **`crates/ui/clippy.toml`**: `disallowed-methods` blocks direct `Connection::connect*`, `connect_or_spawn`, `protoagent_core::client::daemon::connect_fresh`, and `UnixStream::connect` outside `crates/ui/src/daemon.rs` (immune to import aliases).
+- **Invariant tests:** `crates/daemon/tests/inv_*.rs`, `theme::tests::tokens_stay_in_their_owners`, debug `lock_order.rs`.
+
+### Common Commands
+
+```sh
+./scripts/arch-check.sh                                                # 5 arch checks (~0.7 s)
+cargo fmt --all --check                                                # formatting
+cargo clippy --workspace --all-targets -- -D warnings                  # lints + unsafe + UI daemon guard
+cargo clippy -p protoagent-core --no-default-features --all-targets -- -D warnings  # no-sqlite check
+env -u CLAUDE_CODE_SESSION_ID cargo test --workspace                   # quick test run
+./scripts/ci.sh                                                        # full local CI (incl. heavy inv_*)
+./scripts/ci-linux.sh                                                  # Linux CI in Docker (from macOS)
+scripts/ui-shots.sh --out /tmp/a                                       # screen captures (--compare /tmp/a)
+cargo deny check                                                       # licenses & advisories (manual, network)
+```
+
+## 5. Documentation Hierarchy & Everyday Rules
+
+1. [`../CLAUDE.md`](../CLAUDE.md) — entry point, language/release/panic rules, engineering lessons.
+2. [`INDEX.md`](INDEX.md) — map of crates, modules, commands, and docs (checked by `ARCH-04`).
+3. [`ARCHITECTURE.md`](ARCHITECTURE.md) — mandatory boundaries and development rules.
+4. `components/*.md` and [`ui/SYSTEM.md`](ui/SYSTEM.md) — authoritative spec, updated in the same PR as behavior changes.
+5. [`PLAN.md`](PLAN.md) and [`FACTORY.md`](FACTORY.md) — vision, frozen v1 formats, and factory plan.
+6. `research/*.md` — investigations and audits (not binding until promoted into `PLAN.md`/`FACTORY.md`/`components/*.md`).
+
+Everyday habits:
+- **English only** in code, comments, docs, commits, PR titles, and PR descriptions.
+- **Parallel sessions use `git worktree`**; stage files by explicit paths (never `git add -A`); delete each worktree and its `CARGO_TARGET_DIR` (~14 GB) when finished.
+- **Tests inside Claude Code** run with `env -u CLAUDE_CODE_SESSION_ID`; wgpu tests run with `--nocapture` (verify no `"skipped"` line).
