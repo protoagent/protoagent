@@ -16,7 +16,7 @@ Origin: two UX audits on 2026-10-28 (B2 → B3 → B4). Systemic items S-1…S-9
 | `--ok` | system healthy (daemon) | StateMark in header |
 | `--pos` / `--neg` | diff lines | `+N` / `−N` only; muted so they do not read as state |
 
-Everything else is neutral: selection (`--raised` + 2px `--fg` bar; in the rail — `--line-2` border around the row, see § 3), focus (`--fg`), "unread", links, star, subagents, CPU (bar brighter than `--fg` only above 50% of machine capacity), launch settings risk (⚠ + `--decor` border). Branded-color exceptions are site icons in link rows (see Row in § 4) and agent emblems (`AGENT_CLAUDE` `#e08463`, `AGENT_AGY` `#9b8cfa`, `AGENT_OPENCODE` `#5ec4b6`, with a soft `11%` background; `shell` and `generic` use neutral `--fg-2`).
+Everything else is neutral: selection (`--raised` + 2px `--fg` bar; in the rail — 3px left pill, border, and group badge, see § 3), focus (`--fg`), "unread", links, star, subagents, CPU (bar brighter than `--fg` only above 50% of machine capacity), launch settings risk (⚠ + `--decor` border). Branded-color exceptions are site icons in link rows (see Row in § 4) and agent emblems (`AGENT_CLAUDE` `#e08463`, `AGENT_AGY` `#9b8cfa`, `AGENT_OPENCODE` `#5ec4b6`, with a soft `11%` background; `shell` and `generic` use neutral `--fg-2`).
 
 ### 1a. Exception: PRs Look Like GitHub
 
@@ -68,7 +68,7 @@ Inside project agent-configuration views (`views/project/config.rs`, `views/proj
 - Default widths: rail 300, inspector 310 (draggable, width persisted).
 - Radii: `--r-s` 4 (kbd, agent glyph) · `--r-m` 6 (buttons, inputs, rows) · `--r-l` 10 (cards, overlays) · `--r-pill` (filters).
 - Surfaces: `--depth` (`#0c0c0e`; window frame: header and rail), `--canvas` (`#131315`; work slab — center and inspector on the same plane, `--r-l`, `--line-2` border, `--s2` margin on right and bottom; divided inside by translucent `--line` `rgba(255,255,255,0.06)`), `--raised` (`#1b1b1e`; cards, selected row), `--overlay` (`#252529`; popovers, overlays, with shadow), `--line-2` (`rgba(255,255,255,0.105)`), `--decor` (`rgba(255,255,255,0.22)`), secondary button background `BTN_BG` (`rgba(255,255,255,0.035)`). Hover is translucent `--hover`, not a new elevation level. Dragged tab drop zone — `DROP` (`rgba(255,255,255,0.10)`, `--fg-3` border). Selected segmented-control item — `PICKED` (`rgba(255,255,255,0.10)`, `--decor` border).
-- Rail: sits on `--depth`; each project is a `--canvas` card with `--line` border (`--r-l`), project title `--t-title`, `needs_me` badge right-aligned. Session rows have 4px spacing. Selected row — `--line-2` border; background is its tag color, or `--overlay` when untagged (one step above the card).
+- Rail: sits on `--depth`; each project is a `--canvas` card with `--line` border (`--r-l`), project title `--t-title`, `needs_me` badge right-aligned. Session rows have 4px spacing. Focused/selected row — 3px `--fg` left pill (6px vertical inset), `--fg-3` border, `600` title, filled `--fg` group badge (`--canvas` numeral) when 2+ groups exist, and its tag color or `--overlay` background when untagged. Other currently shown panes (splits and auxiliary OS windows) — 3px `--fg-3` left pill, `--decor` border, lifted `--overlay` / `--fg-3` group badge, and tag color or `--raised` background when untagged. Hidden background tabs show no pill or border and a transparent `--line-2` group badge.
 
 ## 4. Components
 

@@ -153,7 +153,9 @@ Mockup `docs/ui/mockup/pipeline.html`, code `views/run.rs`, `components/pipeline
   double-click (on tab or rail row), on drag, and on explicit open (palette,
   row menu → Open). Right-click on tab: Keep open, Close others, Close all.
 - An open session is marked in the rail with its group number (ordered left-to-right, top-to-bottom);
-  the number is bright while its tab is visible on screen.
+  currently shown sessions are highlighted regardless of colour tag (focused pane with a `--fg` left pill,
+  `--fg-3` border, semibold title, and filled group number; other shown panes with a `--fg-3` left pill,
+  `--decor` border, and lifted group number; hidden background tabs with a muted outlined group number).
 - A tab can be dragged onto another tab (inserts before it, left bar shows target slot) or onto the
   empty end of a strip (appends last), in its own group or another; rail rows work the same way.
 - Groups have square corners, tab strip starts at the group edge. Tab names shrink so the strip
