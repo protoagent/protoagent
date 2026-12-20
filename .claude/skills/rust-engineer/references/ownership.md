@@ -5,12 +5,12 @@
 ```rust
 // Move semantics (ownership transfer)
 fn take_ownership(s: String) {
-    println!("{}", s);
+    println!("{s}");
 } // s dropped here
 
-// Borrowing (immutable reference)
-fn borrow(s: &String) {
-    println!("{}", s);
+// Borrowing (prefer &str over &String)
+fn borrow(s: &str) {
+    println!("{s}");
 } // s NOT dropped, caller still owns
 
 // Mutable borrowing
@@ -18,17 +18,19 @@ fn borrow_mut(s: &mut String) {
     s.push_str(" world");
 }
 
-// Usage
-let s = String::from("hello");
-borrow(&s);           // OK, immutable borrow
-let mut s2 = s;       // Move, s no longer valid
-borrow_mut(&mut s2);  // OK, mutable borrow
+fn demo() {
+    let s = String::from("hello");
+    borrow(&s); // Deref coercion: &String -> &str
+    let mut s2 = s; // Move: s is no longer valid
+    borrow_mut(&mut s2);
+    take_ownership(s2);
+}
 ```
 
 ## Lifetime Annotations
 
 ```rust
-// Explicit lifetime: returned reference lives as long as input
+// Explicit lifetime: returned reference lives as long as both inputs
 fn longest<'a>(x: &'a str, y: &'a str) -> &'a str {
     if x.len() > y.len() { x } else { y }
 }
@@ -45,20 +47,19 @@ struct Excerpt<'a> {
 
 impl<'a> Excerpt<'a> {
     fn announce_and_return(&self, announcement: &str) -> &'a str {
-        println!("Attention: {}", announcement);
+        println!("Attention: {announcement}");
         self.part
     }
 }
 
-// Static lifetime (lives for entire program)
 const GREETING: &'static str = "Hello, world!";
 ```
 
 ## Smart Pointers
 
 ```rust
-use std::rc::Rc;
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 // Box: heap allocation, single owner
@@ -66,25 +67,22 @@ let b = Box::new(5);
 
 // Rc: reference counting (single-threaded)
 let rc1 = Rc::new(vec![1, 2, 3]);
-let rc2 = Rc::clone(&rc1);  // Increment count
-println!("Count: {}", Rc::strong_count(&rc1));  // 2
+let rc2 = Rc::clone(&rc1);
+assert_eq!(Rc::strong_count(&rc1), 2);
+drop((b, rc2));
 
 // Arc: atomic reference counting (thread-safe)
 let arc1 = Arc::new(vec![1, 2, 3]);
 let arc2 = Arc::clone(&arc1);
 std::thread::spawn(move || {
-    println!("{:?}", arc2);
+    println!("{arc2:?}");
 });
 
 // RefCell: interior mutability (runtime borrow checking)
 let data = RefCell::new(5);
-*data.borrow_mut() += 1;  // Mutable borrow at runtime
+*data.borrow_mut() += 1;
 
-// Combining Rc + RefCell for shared mutable state
-let shared = Rc::new(RefCell::new(vec![1, 2, 3]));
-shared.borrow_mut().push(4);
-
-// Combining Arc + Mutex for thread-safe shared state
+// Combining Arc + Mutex (lock().unwrap() stays in protoagent: crash-only)
 let counter = Arc::new(Mutex::new(0));
 let counter_clone = Arc::clone(&counter);
 std::thread::spawn(move || {
@@ -101,20 +99,18 @@ use std::cell::{Cell, RefCell};
 // Cell: Copy types only
 let c = Cell::new(5);
 c.set(10);
-let val = c.get();
+let _val = c.get();
 
-// RefCell: runtime borrow checking
-let data = RefCell::new(vec![1, 2, 3]);
-data.borrow_mut().push(4);
-
-// Pattern: mock objects with interior mutability
+// RefCell: runtime borrow checking (single-threaded)
 struct MockLogger {
     messages: RefCell<Vec<String>>,
 }
 
 impl MockLogger {
     fn new() -> Self {
-        Self { messages: RefCell::new(Vec::new()) }
+        Self {
+            messages: RefCell::new(Vec::new()),
+        }
     }
 
     fn log(&self, msg: &str) {
@@ -127,13 +123,12 @@ impl MockLogger {
 }
 ```
 
-## Pin and Self-Referential Types
+## `Pin` and Self-Referential Types
 
 ```rust
-use std::pin::Pin;
 use std::marker::PhantomPinned;
+use std::pin::Pin;
 
-// Self-referential struct (requires Pin)
 struct SelfReferential {
     data: String,
     pointer: *const String,
@@ -148,8 +143,10 @@ impl SelfReferential {
             _pin: PhantomPinned,
         });
 
-        // Safe: we're not moving the data after this
         let ptr = &boxed.data as *const String;
+        // SAFETY: `boxed` is pinned on the heap and contains `PhantomPinned`, so `data`
+        // will not be moved before `Self` is dropped. We only update `pointer` to point
+        // at `self.data`, keeping the struct pinned.
         unsafe {
             let mut_ref = Pin::as_mut(&mut boxed);
             Pin::get_unchecked_mut(mut_ref).pointer = ptr;
@@ -158,40 +155,30 @@ impl SelfReferential {
         boxed
     }
 }
-
-// Pin in async contexts
-async fn pinned_future() {
-    // Futures are often self-referential, hence Pin
-    let fut = async { 42 };
-    let pinned = Box::pin(fut);
-    pinned.await;
-}
 ```
 
-## Cow (Clone on Write)
+> Always write a `// SAFETY:` comment (enforced by `[workspace.lints.clippy]
+> undocumented_unsafe_blocks = "deny"` and `missing_safety_doc = "deny"`). Prefer safe `std` /
+> `nix` APIs whenever available.
+
+## `Cow` (Clone on Write)
 
 ```rust
 use std::borrow::Cow;
 
-fn process_text(input: &str) -> Cow<str> {
+fn process_text(input: &str) -> Cow<'_, str> {
     if input.contains("bad") {
-        // Need to modify: allocate new String
         Cow::Owned(input.replace("bad", "good"))
     } else {
-        // No modification needed: just borrow
         Cow::Borrowed(input)
     }
 }
 
-// Usage
-let text1 = "hello world";
-let result1 = process_text(text1);  // Borrowed (no allocation)
-
-let text2 = "bad word";
-let result2 = process_text(text2);  // Owned (allocated)
+let _borrowed = process_text("hello world");
+let _owned = process_text("bad word");
 ```
 
-## Drop Trait and RAII
+## `Drop` Trait and RAII
 
 ```rust
 struct FileGuard {
@@ -199,8 +186,9 @@ struct FileGuard {
 }
 
 impl FileGuard {
-    fn new(name: String) -> Self {
-        println!("Opening {}", name);
+    fn new(name: impl Into<String>) -> Self {
+        let name = name.into();
+        println!("Opening {name}");
         Self { name }
     }
 }
@@ -210,18 +198,11 @@ impl Drop for FileGuard {
         println!("Closing {}", self.name);
     }
 }
-
-// Usage: automatic cleanup
-{
-    let _file = FileGuard::new("data.txt".to_string());
-    // Use file...
-} // Drop called automatically here
 ```
 
-## Common Patterns
+## Builder Pattern with Ownership
 
 ```rust
-// Builder pattern with ownership
 struct Config {
     host: String,
     port: u16,
@@ -233,6 +214,7 @@ impl Config {
     }
 }
 
+#[derive(Default)]
 struct ConfigBuilder {
     host: Option<String>,
     port: Option<u16>,
@@ -257,22 +239,18 @@ impl ConfigBuilder {
     }
 }
 
-// Usage
-let config = Config::builder()
+let _config = Config::builder()
     .host("localhost")
     .port(3000)
-    .build()?;
+    .build();
 ```
 
 ## Best Practices
 
-- Prefer borrowing (&T) over ownership transfer when possible
-- Use &str over String for function parameters
-- Use &[T] over Vec<T> for function parameters
-- Clone only when necessary (profile first)
-- Use Cow<'a, T> for conditional cloning
-- Document lifetime relationships in complex cases
-- Use Arc<Mutex<T>> for shared mutable state across threads
-- Use Rc<RefCell<T>> for shared mutable state in single thread
-- Implement Drop for RAII patterns
-- Use PhantomData to constrain variance when needed
+- Prefer borrowing (`&T`, `&str`, `&[T]`) over owned types (`String`, `Vec<T>`) or `&String`/`&Vec<T>`
+- Clone only when ownership is genuinely needed (profile first)
+- Use `Cow<'_, T>` for conditional cloning with explicit elided lifetime `'_`
+- Document non-trivial lifetime relationships and lock ordering
+- Keep `lock().unwrap()` for poisoned-mutex fail-fast semantics in `protoagent`
+- Implement `Drop` for RAII guards (busy flags, temp files, lock cleanup)
+- Use `PhantomData` to constrain variance and `// SAFETY:` for every `unsafe` block
