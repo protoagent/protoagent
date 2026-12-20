@@ -78,6 +78,12 @@ fn conn(s: &Setup) -> Connection {
     Connection::connect_to(&s.sock).unwrap()
 }
 
+fn ctl_conn(s: &Setup, session: &str) -> Connection {
+    let sock = s.home.join("ctl").join(format!("{session}.sock"));
+    wait_for("ctl.sock up", T, || Connection::available_at(&sock));
+    Connection::connect_to(&sock).unwrap()
+}
+
 fn run(s: &Setup, id: &str) -> Value {
     let runs = conn(s).runs(&s.wd).unwrap();
     runs.as_array()
@@ -176,8 +182,8 @@ fn pipeline_flow() {
     assert!(session_running(&s, &plan));
     let runs_json = std::fs::read_to_string(s.home.join("runs.json")).unwrap();
     assert!(runs_json.contains(&id), "{runs_json}");
-    conn(&s).handoff(&plan, None).unwrap();
-    conn(&s).handoff(&plan, None).unwrap();
+    ctl_conn(&s, &plan).handoff(&plan, None).unwrap();
+    ctl_conn(&s, &plan).handoff(&plan, None).unwrap();
 
     // fix → check fails (one line) → back to fix → check passes → gate
     let r = wait_run(&s, &id, "gate", |r| step_state(r, 3) == "gate");
@@ -225,7 +231,9 @@ fn pipeline_flow() {
     let id2 = r2["id"].as_str().unwrap().to_string();
     let r2 = wait_run(&s, &id2, "plan running", |r| step_state(r, 0) == "running");
     let plan2 = r2["steps"][0]["assignment"].as_str().unwrap().to_string();
-    conn(&s).handoff(&plan2, Some("no access".into())).unwrap();
+    ctl_conn(&s, &plan2)
+        .handoff(&plan2, Some("no access".into()))
+        .unwrap();
     let r2 = wait_run(&s, &id2, "paused", |r| r["state"] == "paused");
     assert_eq!(step_state(&r2, 0), "failed");
     conn(&s)
@@ -376,7 +384,7 @@ fn e2e_flow(s: &Setup, d: &mut Daemon, kill_at: &[&str]) {
     let r = wait_run(s, &id, "plan running", |r| step_state(r, 0) == "running");
     let plan = r["steps"][0]["assignment"].as_str().unwrap().to_string();
     wait_for("plan session up", T, || session_running(s, &plan));
-    conn(s).handoff(&plan, None).unwrap();
+    ctl_conn(s, &plan).handoff(&plan, None).unwrap();
 
     wait_run(s, &id, "gate", |r| step_state(r, 1) == "gate");
     kill(d, "gate", &id);
@@ -387,7 +395,7 @@ fn e2e_flow(s: &Setup, d: &mut Daemon, kill_at: &[&str]) {
     let r = wait_run(s, &id, "code running", |r| step_state(r, 2) == "running");
     let code = r["steps"][2]["assignment"].as_str().unwrap().to_string();
     wait_for("code session up", T, || session_running(s, &code));
-    conn(s).handoff(&code, None).unwrap();
+    ctl_conn(s, &code).handoff(&code, None).unwrap();
     kill(d, "handoff", &id);
 
     // test fails (no FIXED) → feedback → back to code with the text pending
@@ -411,7 +419,7 @@ fn e2e_flow(s: &Setup, d: &mut Daemon, kill_at: &[&str]) {
         .proj
         .join(format!(".protoagent/runs/{id}/feedback-code-1.md"))
         .exists());
-    conn(s).handoff(&code, None).unwrap();
+    ctl_conn(s, &code).handoff(&code, None).unwrap();
 
     let r = wait_run(s, &id, "done", |r| r["state"] == "done");
     assert_eq!(started(&r, "plan"), 1, "{r}");
@@ -641,7 +649,7 @@ agent = "stubborn"
 
     // run 2's handoff must acknowledge well under the 1 s CLI hook budget while run 1 deletes
     let t0 = std::time::Instant::now();
-    conn(&s).handoff(&a2, None).unwrap();
+    ctl_conn(&s, &a2).handoff(&a2, None).unwrap();
     let elapsed = t0.elapsed();
     assert!(
         elapsed < Duration::from_secs(1),
@@ -691,7 +699,7 @@ run = "sh .protoagent/steps/check.sh"
     )
     .unwrap();
 
-    conn(&s).handoff(&a, None).unwrap();
+    ctl_conn(&s, &a).handoff(&a, None).unwrap();
     let r = wait_run(&s, &id, "blocked by trust recheck", |r| {
         step_state(r, 1) == "failed"
     });
@@ -866,7 +874,7 @@ prompt = "Base={base} Handoff={handoff}"
     );
 
     std::fs::write(run_dir.join("handoff-plan.md"), "plan summary\n").unwrap();
-    conn(&s).handoff(&plan_a, None).unwrap();
+    ctl_conn(&s, &plan_a).handoff(&plan_a, None).unwrap();
 
     let r = wait_run(&s, &id, "code running", |r| step_state(r, 2) == "running");
     let code_a = r["steps"][2]["assignment"].as_str().unwrap().to_string();
@@ -886,7 +894,7 @@ prompt = "Base={base} Handoff={handoff}"
         "{}",
         code_saved.prompt
     );
-    conn(&s).handoff(&code_a, None).unwrap();
+    ctl_conn(&s, &code_a).handoff(&code_a, None).unwrap();
     wait_run(&s, &id, "hoffskip done", |r| r["state"] == "done");
 
     // Run 2: `gen` (a run step) writes `handoff-gen.md` -> `code` receives it.
@@ -909,7 +917,7 @@ prompt = "Base={base} Handoff={handoff}"
         "expected prefix {expected2:?}, got {:?}",
         code2_saved.prompt
     );
-    conn(&s).handoff(&code2_a, None).unwrap();
+    ctl_conn(&s, &code2_a).handoff(&code2_a, None).unwrap();
     wait_run(&s, &id2, "hoffrun done", |r| r["state"] == "done");
 }
 
@@ -1022,11 +1030,11 @@ agent = "fake"
     let id1 = r1["id"].as_str().unwrap().to_string();
     let r1 = wait_run(&s, &id1, "s0 running", |r| step_state(r, 0) == "running");
     let a0 = r1["steps"][0]["assignment"].as_str().unwrap().to_string();
-    conn(&s).handoff(&a0, None).unwrap();
+    ctl_conn(&s, &a0).handoff(&a0, None).unwrap();
     let r1 = wait_run(&s, &id1, "s1 running", |r| step_state(r, 1) == "running");
     let a1 = r1["steps"][1]["assignment"].as_str().unwrap().to_string();
     assert!(session_running(&s, &a0), "s0 stays alive during s1");
-    conn(&s).handoff(&a1, None).unwrap();
+    ctl_conn(&s, &a1).handoff(&a1, None).unwrap();
     wait_run(&s, &id1, "r1 done", |r| r["state"] == "done");
     wait_for("r1 s0 stopped", T, || !session_running(&s, &a0));
     wait_for("r1 s1 stopped", T, || !session_running(&s, &a1));
@@ -1038,7 +1046,7 @@ agent = "fake"
     let id2 = r2["id"].as_str().unwrap().to_string();
     let r2 = wait_run(&s, &id2, "r2 s0 running", |r| step_state(r, 0) == "running");
     let b0 = r2["steps"][0]["assignment"].as_str().unwrap().to_string();
-    conn(&s).handoff(&b0, None).unwrap();
+    ctl_conn(&s, &b0).handoff(&b0, None).unwrap();
     let r2 = wait_run(&s, &id2, "r2 s1 running", |r| step_state(r, 1) == "running");
     let b1 = r2["steps"][1]["assignment"].as_str().unwrap().to_string();
     assert!(session_running(&s, &b0));
@@ -1263,4 +1271,157 @@ agent = "custom"
     let de = err.downcast_ref::<DaemonError>().expect("DaemonError");
     assert_eq!(de.code.as_deref(), Some(ERR_UNTRUSTED));
     assert!(de.message.contains("role worker"), "{}", de.message);
+}
+
+/// O1/O2: step sessions connect via per-session `ctl.sock` (`PROTOAGENT_CTL`); privileged
+/// requests return `ERR_DENIED`, and `Handoff` for a step session is denied over the main socket.
+#[test]
+fn ctl_sock_enforces_step_role_and_blocks_main_socket_handoff() {
+    let toml = r#"
+name = "ctlrole"
+
+[[step]]
+id = "s0"
+agent = "fake"
+
+[[step]]
+id = "g"
+gate = "Approve?"
+"#;
+    let s = setup("pa-pipe-ctl", "ctlrole", toml);
+    let _d = start(&s);
+    let r = conn(&s)
+        .run_start(&s.wd, "ctlrole", "t", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let r = wait_run(&s, &id, "s0 running", |r| step_state(r, 0) == "running");
+    let a0 = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+
+    let assert_denied = |res: anyhow::Result<protoagent_protocol::Response>, what: &str| {
+        let e = res.expect_err(&format!("{what} must be denied"));
+        assert!(
+            protoagent_protocol::is_denied(&e),
+            "expected ERR_DENIED for {what}, got: {e:#}"
+        );
+    };
+
+    // Main daemon socket rejects Handoff for a live step session.
+    let e = conn(&s)
+        .handoff(&a0, None)
+        .expect_err("main socket handoff must be denied");
+    assert!(protoagent_protocol::is_denied(&e), "got: {e:#}");
+
+    let mut ctl = ctl_conn(&s, &a0);
+    // Privileged requests over ctl.sock return ERR_DENIED.
+    assert_denied(
+        ctl.call(&protoagent_protocol::Request::RunAction {
+            workdir: s.wd.clone(),
+            run: id.clone(),
+            verb: RunVerb::Approve,
+            reason: String::new(),
+        }),
+        "Approve",
+    );
+    assert_denied(
+        ctl.call(&protoagent_protocol::Request::RunAction {
+            workdir: s.wd.clone(),
+            run: id.clone(),
+            verb: RunVerb::Skip,
+            reason: String::new(),
+        }),
+        "Skip",
+    );
+    assert_denied(
+        ctl.call(&protoagent_protocol::Request::RunStart {
+            workdir: s.wd.clone(),
+            pipeline: "ctlrole".into(),
+            task: "x".into(),
+            trust: true,
+            headless: false,
+        }),
+        "RunStart(trust=true)",
+    );
+    assert_denied(
+        ctl.call(&protoagent_protocol::Request::GithubMerge {
+            url: "https://github.com/o/r/pull/1".into(),
+            head_oid: "deadbeef".into(),
+        }),
+        "GithubMerge",
+    );
+    assert_denied(ctl.call(&protoagent_protocol::Request::Watch), "Watch");
+    assert_denied(
+        ctl.call(&protoagent_protocol::Request::Attach {
+            name: a0.clone(),
+            after_off: 0,
+            feed: false,
+            mode: protoagent_protocol::AttachMode::Interactive,
+        }),
+        "Attach",
+    );
+    // Handoff for another session name over this step's ctl.sock is denied.
+    let e = ctl
+        .handoff("other-session", None)
+        .expect_err("foreign handoff must be denied");
+    assert!(protoagent_protocol::is_denied(&e), "got: {e:#}");
+
+    // Own handoff over ctl.sock succeeds and advances to gate.
+    ctl.handoff(&a0, None).unwrap();
+    wait_run(&s, &id, "gate reached", |r| step_state(r, 1) == "gate");
+}
+
+/// O1b/A5: sandboxed step cannot access daemon.sock, nodes/*.sock, gh-token, or host GH_TOKEN,
+/// while worktree, run_dir, and PROTOAGENT_CTL remain accessible; trusted `sandbox = false` step
+/// can read the separate gh-token file.
+#[test]
+fn sandboxed_step_blocks_secrets_and_main_socket_while_allowing_writes_and_ctl() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let toml = r#"
+name = "sbtest"
+worktree = true
+
+[[step]]
+id = "check"
+sandbox = true
+run = "set -e; echo ok > wt.out; echo ok > \"$PROTOAGENT_RUN_DIR/run.out\"; test ! -e \"$PROTOAGENT_HOME/daemon.sock\"; test ! -e \"$PROTOAGENT_HOME/nodes/n1.sock\"; test ! -e \"$PROTOAGENT_HOME/gh-token\"; test -S \"$PROTOAGENT_CTL\"; test -z \"${GH_TOKEN:-}\""
+
+[[step]]
+id = "trusted"
+sandbox = false
+run = "set -e; test -f \"$PROTOAGENT_HOME/gh-token\"; cat \"$PROTOAGENT_HOME/gh-token\" > \"$PROTOAGENT_RUN_DIR/tok.out\""
+"#;
+    let s = setup("pa-pipe-sb", "sbtest", toml);
+    let _head = init_git_repo(&s.proj);
+    let nodes = s.home.join("nodes");
+    std::fs::create_dir_all(&nodes).unwrap();
+    let _node_l = UnixListener::bind(nodes.join("n1.sock")).unwrap();
+    let gh_tok = s.home.join("gh-token");
+    std::fs::write(&gh_tok, "ghp_separate_token\n").unwrap();
+    std::fs::set_permissions(&gh_tok, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Start daemon with GH_TOKEN in its env so we prove the sandbox strips it.
+    let bin = env!("CARGO_BIN_EXE_protoagentd");
+    let mut cmd = std::process::Command::new(bin);
+    cmd.env("PROTOAGENT_HOME", &s.home)
+        .env("GH_TOKEN", "ghp_host_env_secret")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit());
+    let _d = Daemon(Some(cmd.spawn().unwrap()));
+    wait_for("daemon up", T, || Connection::available_at(&s.sock));
+
+    let r = conn(&s)
+        .run_start(&s.wd, "sbtest", "verify sandbox", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let r = wait_run(&s, &id, "sbtest done", |r| r["state"] == "done");
+    let wt = PathBuf::from(r["worktree"].as_str().unwrap());
+    assert!(wt.join("wt.out").exists());
+    let rd = s.proj.join(".protoagent/runs").join(&id);
+    assert!(rd.join("run.out").exists());
+    assert_eq!(
+        std::fs::read_to_string(rd.join("tok.out")).unwrap(),
+        "ghp_separate_token\n"
+    );
 }

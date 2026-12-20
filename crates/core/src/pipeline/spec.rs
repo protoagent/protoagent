@@ -55,6 +55,9 @@ pub struct Step {
     /// agent/role step must finish with an explicit structured verdict (`ok` or `reject`)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub verdict: bool,
+    /// Override OS sandboxing for this step (`Some(true)` enforces sandbox; `Some(false)` marks a trusted unsandboxed step).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<bool>,
 }
 
 /// Exactly one of `role` / `agent` / `run` / `gate`; validated by `parse`.

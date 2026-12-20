@@ -68,6 +68,9 @@ pub struct Assignment {
     /// (`--resume-session-at`); "" forks the whole conversation. Read on the fork's first start
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub fork_at: String,
+    /// OS sandbox override for this assignment (`Some(true)` enforces sandbox; `Some(false)` disables it)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<bool>,
 }
 
 impl Assignment {

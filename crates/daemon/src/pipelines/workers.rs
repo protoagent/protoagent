@@ -20,6 +20,7 @@ pub(super) struct CreateStepJob {
     pub(super) run_id: String,
     pub(super) worktree: String,
     pub(super) branch: String,
+    pub(super) sandbox: Option<bool>,
     pub(super) spec: protoagent_protocol::NewAssignment,
 }
 
@@ -190,6 +191,7 @@ fn run_step_job(m: &Manager, job: StepJob) -> Done {
                 run_id,
                 worktree,
                 branch,
+                sandbox,
                 spec,
             } = *job;
             let result = reverify_run_trust(&m.reg.home, &workdir, &worktree, &pipeline_name)
@@ -208,8 +210,10 @@ fn run_step_job(m: &Manager, job: StepJob) -> Done {
                         );
                         return Ok(existing.id);
                     }
-                    m.assignment_new_step(&workdir, spec, &run_id, &step_id, &worktree, &branch)
-                        .map(|a| a.id)
+                    m.assignment_new_step(
+                        &workdir, spec, &run_id, &step_id, &worktree, &branch, sandbox,
+                    )
+                    .map(|a| a.id)
                 });
             Done::StepCreated {
                 path,

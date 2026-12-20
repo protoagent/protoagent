@@ -30,6 +30,9 @@ pub struct Profile {
     pub budgets: Budgets,
     #[serde(default)]
     pub extract: ExtractCfg,
+    /// Run sessions of this profile in the OS sandbox (`None` = inherit / unsandboxed default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<bool>,
 }
 
 /// How the agent's session id is found. An unknown value fails the profile parse,
@@ -141,6 +144,7 @@ pub const SHELL_TOML: &str = r#"
 name = "shell"
 description = "Login shell ($SHELL)"
 launch = 'exec "${SHELL:-/bin/sh}" -l'
+sandbox = false
 
 [detect]
 kind = "none"

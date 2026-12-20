@@ -499,6 +499,9 @@ fn cwd() -> String {
 
 fn connect_with_daemon_autostart() -> Result<Connection> {
     use protoagent_core::client::daemon::{connect_fresh, DaemonBuild};
+    if let Some(ctl) = protoagent_protocol::client::ctl_sock_path() {
+        return Connection::connect_to(&ctl);
+    }
     if let Some(t) = TUNNEL.lock().unwrap().as_ref() {
         return t.connect();
     }
@@ -747,6 +750,9 @@ fn run(cli: Cli) -> Result<()> {
     let home = protoagent_core::paths::home();
     let remote = cli.node.is_some();
     if let Some(id) = &cli.node {
+        if protoagent_protocol::client::ctl_sock_path().is_some() {
+            bail!("--node is not allowed from a step session");
+        }
         if !cli.command.takes_node() {
             bail!("this command does not take --node");
         }

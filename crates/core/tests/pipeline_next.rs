@@ -21,6 +21,7 @@ fn step(id: &str, kind: StepKind) -> Step {
         headless: false,
         requires: Vec::new(),
         verdict: false,
+        sandbox: None,
     }
 }
 

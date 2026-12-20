@@ -1,0 +1,479 @@
+//! OS sandbox wrapper for agent and run-step sessions (`O0`/`O1b` in
+//! `docs/components/orchestration.md`). All `#[cfg(target_os)]` sandboxing lives here (`ARCH-03`).
+//!
+//! - Linux: requires `bubblewrap` (`bwrap`). Fails explicitly if missing; never falls back unsandboxed.
+//! - macOS: wraps with `/usr/bin/sandbox-exec` and an SBPL profile that keeps macOS Keychain usable
+//!   for Claude Code login while blocking `~/.protoagent/gh-token`, `daemon.sock`, `nodes/*.sock`,
+//!   `~/.ssh`, and `~/.config/gh`.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Host env vars permitted inside a sandboxed session. All other host vars (e.g. `GH_TOKEN`,
+/// `GITHUB_TOKEN`, `SSH_AUTH_SOCK`, cloud credentials) are stripped.
+const ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "COLORTERM",
+    "TMPDIR",
+    "TZ",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "GOPATH",
+    "NPM_CONFIG_CACHE",
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CONFIG_DIR",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+];
+
+/// Paths and options controlling how a session is sandboxed.
+#[derive(Debug, Clone)]
+pub struct SandboxPolicy {
+    pub workdir: PathBuf,
+    pub run_dir: Option<PathBuf>,
+    pub ctl_sock: Option<PathBuf>,
+    pub protoagent_home: PathBuf,
+    pub user_home: PathBuf,
+    pub writable_paths: Vec<PathBuf>,
+    pub readonly_paths: Vec<PathBuf>,
+    /// Override `bwrap` binary path (used by tests to simulate a missing binary).
+    pub bwrap_bin: Option<PathBuf>,
+}
+
+/// Command line and sanitized environment ready for `exec`.
+#[derive(Debug, Clone)]
+pub struct SandboxedCommand {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// Filters `host_env` through [`ENV_ALLOWLIST`] and applies session-provided `extra_env` overrides.
+pub fn sanitize_env(
+    host_env: &[(String, String)],
+    extra_env: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in host_env {
+        if ENV_ALLOWLIST.contains(&k.as_str()) {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in extra_env {
+        out.insert(k.clone(), v.clone());
+    }
+    out.into_iter().collect()
+}
+
+fn sbpl_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Builds the macOS Seatbelt (SBPL) profile for `policy`. Kept cross-platform so unit tests
+/// validate it on Linux too.
+///
+/// Uses `(allow default)` so macOS Keychain remains reachable for Claude Code login while the
+/// dedicated `gh` token lives in `~/.protoagent/gh-token` (blocked below along with daemon/node
+/// sockets, `~/.ssh`, `~/.config/gh`, and cloud credentials).
+pub fn macos_seatbelt_profile(policy: &SandboxPolicy) -> String {
+    let mut lines = vec![
+        "(version 1)".to_string(),
+        "(allow default)".to_string(),
+        String::new(),
+        "; Deny protoagent home, sockets, gh token, ssh, and cloud credentials".to_string(),
+    ];
+
+    let mut deny_dirs = vec![policy.protoagent_home.clone()];
+    let default_pa = policy.user_home.join(".protoagent");
+    if default_pa != policy.protoagent_home {
+        deny_dirs.push(default_pa.clone());
+    }
+    for rel in [".ssh", ".config/gh", ".aws", ".kube", ".gnupg", ".docker"] {
+        deny_dirs.push(policy.user_home.join(rel));
+    }
+    for dir in &deny_dirs {
+        let p = sbpl_escape(&dir.to_string_lossy());
+        lines.push(format!("(deny file-read* file-write* (subpath \"{p}\"))"));
+        lines.push(format!(
+            "(deny network-outbound (remote unix-socket (subpath \"{p}\")))"
+        ));
+    }
+    // Explicitly deny the separate gh token file even if protoagent_home is overridden elsewhere.
+    let gh_tok = sbpl_escape(&default_pa.join("gh-token").to_string_lossy());
+    lines.push(format!(
+        "(deny file-read* file-write* (literal \"{gh_tok}\"))"
+    ));
+    let home_gh_tok = sbpl_escape(&policy.protoagent_home.join("gh-token").to_string_lossy());
+    if home_gh_tok != gh_tok {
+        lines.push(format!(
+            "(deny file-read* file-write* (literal \"{home_gh_tok}\"))"
+        ));
+    }
+
+    lines.push(String::new());
+    lines.push("; Re-allow session control socket, workdir, run_dir, and caches".to_string());
+    if let Some(ctl) = &policy.ctl_sock {
+        let p = sbpl_escape(&ctl.to_string_lossy());
+        lines.push(format!("(allow file-read* file-write* (literal \"{p}\"))"));
+        lines.push(format!(
+            "(allow network-outbound (remote unix-socket (literal \"{p}\")))"
+        ));
+    }
+    let wd = sbpl_escape(&policy.workdir.to_string_lossy());
+    lines.push(format!("(allow file-read* file-write* (subpath \"{wd}\"))"));
+    if let Some(rd) = &policy.run_dir {
+        let p = sbpl_escape(&rd.to_string_lossy());
+        lines.push(format!("(allow file-read* file-write* (subpath \"{p}\"))"));
+    }
+    for wp in &policy.writable_paths {
+        let p = sbpl_escape(&wp.to_string_lossy());
+        lines.push(format!("(allow file-read* file-write* (subpath \"{p}\"))"));
+    }
+    for rp in &policy.readonly_paths {
+        let p = sbpl_escape(&rp.to_string_lossy());
+        lines.push(format!("(allow file-read* (subpath \"{p}\"))"));
+    }
+    lines.join("\n")
+}
+
+/// Wraps `sh -c <cmd_line>` inside the platform OS sandbox with a secret-free environment.
+pub fn wrap_shell_command(
+    policy: &SandboxPolicy,
+    cmd_line: &str,
+    extra_env: &[(String, String)],
+) -> io::Result<SandboxedCommand> {
+    let host_env: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+    let env = sanitize_env(&host_env, extra_env);
+    wrap_platform(policy, cmd_line, env)
+}
+
+#[cfg(target_os = "linux")]
+fn find_bwrap(policy: &SandboxPolicy) -> io::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(explicit) = &policy.bwrap_bin {
+        if explicit.is_file() {
+            return Ok(explicit.clone());
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "sandbox = true requires bubblewrap (`bwrap`) on Linux, but `{}` was not found; install `bubblewrap` or set `sandbox = false` on trusted steps",
+                explicit.display()
+            ),
+        ));
+    }
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join("bwrap");
+        if let Ok(md) = std::fs::metadata(&candidate) {
+            if md.is_file() && (md.permissions().mode() & 0o111) != 0 {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "sandbox = true requires bubblewrap (`bwrap`) on Linux, but `bwrap` was not found in PATH; install `bubblewrap` or set `sandbox = false` on trusted steps",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn wrap_platform(
+    policy: &SandboxPolicy,
+    cmd_line: &str,
+    env: Vec<(String, String)>,
+) -> io::Result<SandboxedCommand> {
+    let bwrap = find_bwrap(policy)?;
+    let mut args: Vec<String> = vec![
+        "--ro-bind".into(),
+        "/".into(),
+        "/".into(),
+        "--dev".into(),
+        "/dev".into(),
+        "--proc".into(),
+        "/proc".into(),
+        "--tmpfs".into(),
+        "/tmp".into(),
+        "--die-with-parent".into(),
+    ];
+
+    let mask_if_present = |args: &mut Vec<String>, p: &Path| {
+        if p.exists() {
+            let s = p.to_string_lossy().into_owned();
+            args.push("--tmpfs".into());
+            args.push(s);
+        }
+    };
+
+    // Mask protoagent home (daemon.sock, nodes/*.sock, gh-token, trusted/, sessions.json)
+    // and host credential directories.
+    mask_if_present(&mut args, &policy.protoagent_home);
+    let default_pa = policy.user_home.join(".protoagent");
+    if default_pa != policy.protoagent_home {
+        mask_if_present(&mut args, &default_pa);
+    }
+    for rel in [".ssh", ".config/gh", ".aws", ".kube", ".gnupg", ".docker"] {
+        mask_if_present(&mut args, &policy.user_home.join(rel));
+    }
+
+    // Re-expose only this session's ctl.sock from inside protoagent_home.
+    if let Some(ctl) = &policy.ctl_sock {
+        if ctl.exists() {
+            let s = ctl.to_string_lossy().into_owned();
+            args.push("--bind".into());
+            args.push(s.clone());
+            args.push(s);
+        }
+    }
+
+    // Re-expose read-only paths (e.g. shared git common dir for worktrees).
+    for rp in &policy.readonly_paths {
+        if rp.exists() {
+            let s = rp.to_string_lossy().into_owned();
+            args.push("--ro-bind".into());
+            args.push(s.clone());
+            args.push(s);
+        }
+    }
+
+    // Re-expose writable paths AFTER all tmpfs masks so tests/projects under /tmp or home work.
+    let bind_rw = |args: &mut Vec<String>, p: &Path| {
+        if p.exists() {
+            let s = p.to_string_lossy().into_owned();
+            args.push("--bind".into());
+            args.push(s.clone());
+            args.push(s);
+        }
+    };
+    bind_rw(&mut args, &policy.workdir);
+    if let Some(rd) = &policy.run_dir {
+        bind_rw(&mut args, rd);
+    }
+    for wp in &policy.writable_paths {
+        bind_rw(&mut args, wp);
+    }
+
+    args.push("--chdir".into());
+    args.push(policy.workdir.to_string_lossy().into_owned());
+    args.push("--".into());
+    args.push("sh".into());
+    args.push("-c".into());
+    args.push(cmd_line.to_string());
+
+    Ok(SandboxedCommand {
+        program: bwrap.to_string_lossy().into_owned(),
+        args,
+        env,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn wrap_platform(
+    policy: &SandboxPolicy,
+    cmd_line: &str,
+    env: Vec<(String, String)>,
+) -> io::Result<SandboxedCommand> {
+    let seatbelt = Path::new("/usr/bin/sandbox-exec");
+    if !seatbelt.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "sandbox = true requires `/usr/bin/sandbox-exec` on macOS, but it was not found",
+        ));
+    }
+    let profile = macos_seatbelt_profile(policy);
+    Ok(SandboxedCommand {
+        program: seatbelt.to_string_lossy().into_owned(),
+        args: vec![
+            "-p".into(),
+            profile,
+            "--".into(),
+            "sh".into(),
+            "-c".into(),
+            cmd_line.to_string(),
+        ],
+        env,
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn wrap_platform(
+    _policy: &SandboxPolicy,
+    _cmd_line: &str,
+    _env: Vec<(String, String)>,
+) -> io::Result<SandboxedCommand> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "OS sandbox is not supported on this platform",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_policy(base: &Path) -> SandboxPolicy {
+        let home = base.join("pa-home");
+        let user = base.join("user");
+        let wd = base.join("proj");
+        let rd = wd.join(".protoagent/runs/r1");
+        let ctl = home.join("ctl/s1.sock");
+        SandboxPolicy {
+            workdir: wd,
+            run_dir: Some(rd),
+            ctl_sock: Some(ctl),
+            protoagent_home: home,
+            user_home: user,
+            writable_paths: Vec::new(),
+            readonly_paths: Vec::new(),
+            bwrap_bin: None,
+        }
+    }
+
+    #[test]
+    fn sanitize_env_strips_secrets_and_keeps_allowlist() {
+        let host = vec![
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("HOME".into(), "/home/alice".into()),
+            ("GH_TOKEN".into(), "ghp_secret".into()),
+            ("GITHUB_TOKEN".into(), "ghp_secret2".into()),
+            ("SSH_AUTH_SOCK".into(), "/tmp/agent.sock".into()),
+            ("AWS_SECRET_ACCESS_KEY".into(), "aws_secret".into()),
+            ("ANTHROPIC_API_KEY".into(), "sk-ant".into()),
+        ];
+        let extra = vec![
+            ("PROTOAGENT_CTL".into(), "/pa/ctl/s1.sock".into()),
+            ("TERM".into(), "xterm-256color".into()),
+        ];
+        let map: BTreeMap<_, _> = sanitize_env(&host, &extra).into_iter().collect();
+        assert_eq!(map.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+        assert_eq!(map.get("HOME").map(String::as_str), Some("/home/alice"));
+        assert_eq!(
+            map.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("sk-ant")
+        );
+        assert_eq!(
+            map.get("PROTOAGENT_CTL").map(String::as_str),
+            Some("/pa/ctl/s1.sock")
+        );
+        assert_eq!(map.get("TERM").map(String::as_str), Some("xterm-256color"));
+        for forbidden in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "SSH_AUTH_SOCK",
+            "AWS_SECRET_ACCESS_KEY",
+        ] {
+            assert!(!map.contains_key(forbidden), "{forbidden} leaked");
+        }
+    }
+
+    #[test]
+    fn macos_seatbelt_profile_blocks_secrets_and_allows_ctl_and_workdir() {
+        let p = sample_policy(Path::new("/tmp/sb-test"));
+        let sbpl = macos_seatbelt_profile(&p);
+        assert!(sbpl.contains("(version 1)"));
+        assert!(sbpl.contains("(allow default)"));
+        assert!(sbpl.contains("(deny file-read* file-write* (subpath \"/tmp/sb-test/pa-home\"))"));
+        assert!(sbpl.contains("(deny file-read* file-write* (subpath \"/tmp/sb-test/user/.ssh\"))"));
+        assert!(sbpl.contains(
+            "(deny file-read* file-write* (literal \"/tmp/sb-test/user/.protoagent/gh-token\"))"
+        ));
+        assert!(sbpl
+            .contains("(deny file-read* file-write* (literal \"/tmp/sb-test/pa-home/gh-token\"))"));
+        assert!(sbpl.contains(
+            "(allow file-read* file-write* (literal \"/tmp/sb-test/pa-home/ctl/s1.sock\"))"
+        ));
+        assert!(sbpl.contains(
+            "(allow network-outbound (remote unix-socket (literal \"/tmp/sb-test/pa-home/ctl/s1.sock\")))"
+        ));
+        assert!(sbpl.contains("(allow file-read* file-write* (subpath \"/tmp/sb-test/proj\"))"));
+        assert!(sbpl.contains(
+            "(allow file-read* file-write* (subpath \"/tmp/sb-test/proj/.protoagent/runs/r1\"))"
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_bwrap_fails_explicitly() {
+        let mut p = sample_policy(Path::new("/tmp/sb-missing"));
+        p.bwrap_bin = Some(PathBuf::from("/nonexistent/bwrap"));
+        let err = wrap_shell_command(&p, "echo hi", &[]).expect_err("must fail without bwrap");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("bwrap"), "{err}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bwrap_blocks_daemon_sock_ssh_nodes_gh_token_and_env_while_allowing_workdir_run_dir_and_ctl()
+    {
+        use std::os::unix::net::UnixListener;
+
+        let base = std::env::temp_dir().join(format!("pa-sb-linux-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let p = sample_policy(&base);
+        std::fs::create_dir_all(p.protoagent_home.join("nodes")).expect("mkdir nodes");
+        std::fs::create_dir_all(p.protoagent_home.join("ctl")).expect("mkdir ctl");
+        std::fs::create_dir_all(p.user_home.join(".ssh")).expect("mkdir ssh");
+        std::fs::create_dir_all(p.run_dir.as_ref().unwrap()).expect("mkdir run_dir");
+
+        let _daemon_l = UnixListener::bind(p.protoagent_home.join("daemon.sock")).expect("daemon");
+        let _node_l = UnixListener::bind(p.protoagent_home.join("nodes/n1.sock")).expect("node");
+        let _ctl_l = UnixListener::bind(p.ctl_sock.as_ref().unwrap()).expect("ctl");
+        std::fs::write(p.protoagent_home.join("gh-token"), "ghp_secret\n").expect("gh-token");
+        std::fs::write(p.user_home.join(".ssh/id_rsa"), "secret-key\n").expect("ssh");
+
+        let script = format!(
+            concat!(
+                "set -e; ",
+                "echo ok > work.out; ",
+                "echo ok > \"{rd}/run.out\"; ",
+                "test ! -e \"{home}/daemon.sock\"; ",
+                "test ! -e \"{home}/nodes/n1.sock\"; ",
+                "test ! -e \"{home}/gh-token\"; ",
+                "test ! -e \"{user}/.ssh/id_rsa\"; ",
+                "test -S \"{ctl}\"; ",
+                "test -z \"${{GH_TOKEN:-}}\""
+            ),
+            rd = p.run_dir.as_ref().unwrap().display(),
+            home = p.protoagent_home.display(),
+            user = p.user_home.display(),
+            ctl = p.ctl_sock.as_ref().unwrap().display(),
+        );
+        let wrapped = wrap_shell_command(&p, &script, &[]).expect("wrap");
+        let mut cmd = std::process::Command::new(&wrapped.program);
+        cmd.args(&wrapped.args).env_clear();
+        for (k, v) in &wrapped.env {
+            cmd.env(k, v);
+        }
+        let out = crate::output(&mut cmd).expect("run bwrap");
+        let ok = out.status.success();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let work_ok = p.workdir.join("work.out").exists();
+        let run_ok = p.run_dir.as_ref().unwrap().join("run.out").exists();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(ok, "bwrap script failed: {stderr}");
+        assert!(work_ok && run_ok);
+    }
+}

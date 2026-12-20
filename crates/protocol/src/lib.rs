@@ -1648,6 +1648,12 @@ pub fn is_too_large(e: &anyhow::Error) -> bool {
         .is_some_and(|d| d.code.as_deref() == Some(ERR_TOO_LARGE))
 }
 
+/// The daemon refused the request for the caller's role (`ERR_DENIED`).
+pub fn is_denied(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<DaemonError>()
+        .is_some_and(|d| d.code.as_deref() == Some(ERR_DENIED))
+}
+
 /// The daemon could not parse the request: an older build that does not know this action.
 pub fn is_unknown_request(e: &anyhow::Error) -> bool {
     e.downcast_ref::<DaemonError>()
@@ -1821,6 +1827,7 @@ pub fn is_foreign_session_var(name: &str) -> bool {
     matches!(
         name,
         "CLAUDECODE"
+            | "PROTOAGENT_CTL"
             | "AI_AGENT"
             | "CLAUDE_PID"
             | "CLAUDE_EFFORT"

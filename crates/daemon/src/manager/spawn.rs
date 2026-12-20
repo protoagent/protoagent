@@ -61,6 +61,8 @@ impl Manager {
             "PROTOAGENT_HOME".into(),
             self.reg.home.to_string_lossy().into_owned(),
         );
+        let mut step_run_dir: Option<std::path::PathBuf> = None;
+        let mut ctl_sock: Option<std::path::PathBuf> = None;
         if let Some(a) = assignment.as_ref().filter(|a| !a.run.is_empty()) {
             let run_dir = std::path::Path::new(&a.workdir)
                 .join(".protoagent/runs")
@@ -102,6 +104,8 @@ impl Manager {
             };
             let base = run.as_ref().map(|r| r.base.clone()).unwrap_or_default();
             let tree = run.as_ref().map(|r| r.tree.clone()).unwrap_or_default();
+            let ctl = self.ctl.open(&self.reg.home, name)?;
+            merged_env.insert("PROTOAGENT_CTL".into(), ctl.to_string_lossy().into_owned());
             merged_env.insert(
                 "PROTOAGENT_RUN_DIR".into(),
                 run_dir.to_string_lossy().into_owned(),
@@ -115,7 +119,51 @@ impl Manager {
             merged_env.insert("PROTOAGENT_BRANCH".into(), branch);
             merged_env.insert("PROTOAGENT_BASE".into(), base);
             merged_env.insert("PROTOAGENT_TREE".into(), tree);
+            step_run_dir = Some(run_dir);
+            ctl_sock = Some(ctl);
         }
+
+        let sandboxed = assignment
+            .as_ref()
+            .and_then(|a| a.sandbox)
+            .or(profile.sandbox)
+            .unwrap_or(false);
+        let sandbox_policy = sandboxed.then(|| {
+            let user_home = std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| self.reg.home.clone());
+            let mut writable_paths = Vec::new();
+            let mut readonly_paths = Vec::new();
+            for cache in [".cargo", ".rustup", ".npm", ".cache", ".claude"] {
+                let p = user_home.join(cache);
+                if p.exists() {
+                    writable_paths.push(p);
+                }
+            }
+            if cwd != workdir {
+                let cwd_p = std::path::Path::new(&cwd);
+                if let Ok(git_dir) = crate::assignments::git(cwd_p, &["rev-parse", "--git-dir"]) {
+                    let gd = std::path::PathBuf::from(&git_dir);
+                    writable_paths.push(if gd.is_absolute() { gd } else { cwd_p.join(gd) });
+                }
+                if let Ok(common_dir) =
+                    crate::assignments::git(cwd_p, &["rev-parse", "--git-common-dir"])
+                {
+                    let cd = std::path::PathBuf::from(&common_dir);
+                    readonly_paths.push(if cd.is_absolute() { cd } else { cwd_p.join(cd) });
+                }
+            }
+            protoagent_sys::sandbox::SandboxPolicy {
+                workdir: std::path::PathBuf::from(&cwd),
+                run_dir: step_run_dir,
+                ctl_sock,
+                protoagent_home: self.reg.home.clone(),
+                user_home,
+                writable_paths,
+                readonly_paths,
+                bwrap_bin: None,
+            }
+        });
 
         // id is unknown and the profile does not assign it (opencode) — snapshot before launch
         let discover_from = session_id
@@ -125,7 +173,7 @@ impl Manager {
         let echo =
             Arc::<crate::lock_order::Ranked<Vec<u8>, { crate::lock_order::ECHO }>>::default();
         let kind = protoagent_core::agent::for_profile(profile);
-        let child = if headless {
+        let spawned = if headless {
             for (k, v) in protoagent_core::backend::backend(kind).cli().headless_env() {
                 merged_env.insert((*k).into(), (*v).into());
             }
@@ -134,30 +182,51 @@ impl Manager {
             const MAX_STDERR_FILE_BYTES: u64 = 16 * 1024 * 1024;
             let mut stderr_written = 0u64;
             let lines = Arc::clone(&echo);
-            PtyChild::spawn_pipes(&cmdline, &cwd, &merged_env, move |line| {
-                use std::io::Write;
-                // shortcut: a stderr line waits for the agent's next stdout line to show,
-                // fine while every warning comes before a reply; flush on a timer if not
-                if stderr_written < MAX_STDERR_FILE_BYTES {
-                    let room = (MAX_STDERR_FILE_BYTES - stderr_written) as usize;
-                    let slice = &line[..line.len().min(room)];
-                    if file.write_all(slice).is_ok() {
-                        stderr_written += slice.len() as u64;
+            PtyChild::spawn_pipes_with_sandbox(
+                &cmdline,
+                &cwd,
+                &merged_env,
+                sandbox_policy.as_ref(),
+                move |line| {
+                    use std::io::Write;
+                    // shortcut: a stderr line waits for the agent's next stdout line to show,
+                    // fine while every warning comes before a reply; flush on a timer if not
+                    if stderr_written < MAX_STDERR_FILE_BYTES {
+                        let room = (MAX_STDERR_FILE_BYTES - stderr_written) as usize;
+                        let slice = &line[..line.len().min(room)];
+                        if file.write_all(slice).is_ok() {
+                            stderr_written += slice.len() as u64;
+                        }
                     }
-                }
-                let ndjson = protoagent_core::feed::stderr_line(line);
-                crate::registry::push_bounded_echo(
-                    &mut lines.lock().unwrap(),
-                    ndjson.as_bytes(),
-                    crate::registry::MAX_ECHO_BYTES,
-                );
-            })?
+                    let ndjson = protoagent_core::feed::stderr_line(line);
+                    crate::registry::push_bounded_echo(
+                        &mut lines.lock().unwrap(),
+                        ndjson.as_bytes(),
+                        crate::registry::MAX_ECHO_BYTES,
+                    );
+                },
+            )
         } else {
-            PtyChild::spawn(&cmdline, &cwd, &merged_env, 80, 24)?
+            PtyChild::spawn_with_sandbox(
+                &cmdline,
+                &cwd,
+                &merged_env,
+                80,
+                24,
+                sandbox_policy.as_ref(),
+            )
+        };
+        let child = match spawned {
+            Ok(c) => c,
+            Err(e) => {
+                self.ctl.close(name);
+                return Err(e);
+            }
         };
         if let Some(line) = &first_input {
             if let Err(e) = child.write(line.as_bytes()) {
                 child.kill();
+                self.ctl.close(name);
                 return Err(e.into());
             }
         }
@@ -218,6 +287,7 @@ impl Manager {
             if let Err(e) = self.spawn_reader(&session, child, profile) {
                 // nothing would drain its PTY and the session is not registered: stop the agent
                 child.kill();
+                self.ctl.close(name);
                 return Err(e);
             }
         }

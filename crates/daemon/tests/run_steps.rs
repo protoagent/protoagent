@@ -62,7 +62,7 @@ fn run_step_assignments() {
             ..Default::default()
         };
         let a = manager
-            .assignment_new_step(wd, spec, run, name, wts, "pa/run")
+            .assignment_new_step(wd, spec, run, name, wts, "pa/run", None)
             .unwrap();
         assert_eq!(a.step, name);
         manager.assignment_open(wd, &a.id).unwrap()

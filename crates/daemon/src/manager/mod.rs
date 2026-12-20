@@ -150,6 +150,8 @@ pub struct Manager {
     pub linear: Mutex<protoagent_core::linear::Poller>,
     /// queue of the pipeline engine thread (`pipelines.rs`)
     pub(crate) engine: crate::pipelines::Queue,
+    /// per-session `ctl.sock` listeners (`server/ctl.rs`)
+    pub(crate) ctl: crate::server::CtlHub,
     /// the serialized `SessionsUpdate` of a `changes` generation, shared by all watch clients
     watch_cache: Mutex<Option<(u64, Arc<[u8]>)>>,
     /// generation-cached snapshot for `Request::WatchDelta` clients
@@ -192,6 +194,7 @@ impl Manager {
             github: Mutex::default(),
             linear: Mutex::default(),
             engine: Default::default(),
+            ctl: Default::default(),
             watch_cache: Mutex::default(),
             watch_snapshot_cache: Mutex::default(),
             summarizer: Default::default(),
@@ -659,6 +662,7 @@ impl Manager {
         let (s, child) = self.running_child(name)?;
         s.user_stopped
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.ctl.close(name);
         // a headless agent exits on end of input after flushing its transcript; SIGTERM only
         // if it does not
         if child.close_input() && child.wait_done(Duration::from_secs(5)) {
@@ -803,6 +807,7 @@ impl Manager {
                 let _ = self.stop(name);
             }
         }
+        self.ctl.close(name);
         for p in protoagent_core::paths::session_logs(&self.reg.logs_dir, name) {
             let _ = std::fs::remove_file(p);
         }
