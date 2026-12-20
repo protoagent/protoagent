@@ -513,24 +513,12 @@ struct BuiltinIntegration {
     keys: &'static [(&'static str, &'static str, bool)],
 }
 
-const BUILTIN_INTEGRATIONS: &[BuiltinIntegration] = &[
-    BuiltinIntegration {
-        id: "linear",
-        name: "Linear",
-        description: "Issue status cards and links in the session inspector",
-        keys: &[(crate::linear::KEY_VAR, "API key", true)],
-    },
-    BuiltinIntegration {
-        id: "jira",
-        name: "Jira",
-        description: "Issue tracking plugin slot (credentials ready for Jira integration)",
-        keys: &[
-            ("JIRA_URL", "Site URL", true),
-            ("JIRA_EMAIL", "Email", true),
-            ("JIRA_API_TOKEN", "API token", true),
-        ],
-    },
-];
+const BUILTIN_INTEGRATIONS: &[BuiltinIntegration] = &[BuiltinIntegration {
+    id: "linear",
+    name: "Linear",
+    description: "Issue status cards and links in the session inspector",
+    keys: &[(crate::linear::KEY_VAR, "API key", true)],
+}];
 
 /// Scans all 5 config categories for `project_dir` (and the process `HOME` if present), then
 /// resolves role/pipeline cross-references and reverse `used_by` links.
@@ -2468,8 +2456,7 @@ mod tests {
         // Integrations
         let linear = cfg.integrations.iter().find(|i| i.id == "linear").unwrap();
         assert!(linear.configured);
-        let jira = cfg.integrations.iter().find(|i| i.id == "jira").unwrap();
-        assert!(!jira.configured);
+        assert!(cfg.integrations.iter().all(|i| i.id != "jira"));
         let custom = cfg.integrations.iter().find(|i| i.id == "custom").unwrap();
         assert_eq!(custom.keys.len(), 1);
         assert_eq!(custom.keys[0].key, "CUSTOM_TOKEN");
