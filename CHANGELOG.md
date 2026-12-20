@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.23] - 2026-12-20
+
+### Highlights
+- **Settings & Project Config as workspace tool tabs:** app `Settings` and project `Config` now open as first-class workspace tabs (`:settings` and `:config:<path>`) alongside terminals and files, supporting splits, per-project state isolation, and uniform tab switching.
+- **Cleaner skill/file viewer & Markdown editing:** opening a file from Config hides the Explorer sidebar, gives the editor immediate keyboard focus, adds an explicit `Edit` button in Markdown `Preview`, renders YAML frontmatter as a metadata card outside the outline, and adds a `← <Origin>` back button.
+- **Crisp clipped tab strips & framed skill trays:** terminal tab strips now clip in a dedicated renderer layer to eliminate scrolled colour-tag bleed and stray clicks, and expanded skill bundle trays sit cleanly inside framed cards.
+
+### Added
+- Open app `Settings` (`:settings`) and project `Config` (`:config:<path>`) as first-class ephemeral workspace tool tabs with gear/sliders icons, per-project `ConfigUi` isolation, clean lifecycle handling on close/forget/node removal, and automatic Inspector hiding when only Settings/Config panes are visible ([#840](https://github.com/protoagent/protoagent/pull/840)).
+
+### Stability & Bug Fixes
+- Hide the Explorer sidebar when opening skills/files directly from Config, fix immediate keyboard focus in `CodeEditor` (`TextDoc::focus_editor`), add an `Edit` CTA in Markdown `Preview`, render YAML frontmatter as a highlighted metadata card excluded from the headings outline, and add a `← <Origin>` return button in the editor tab strip ([#837](https://github.com/protoagent/protoagent/pull/837)).
+- Clip the terminal tab strip inside a dedicated renderer layer (`w::clip_x`) so scrolled colour-tagged tabs never bleed visually or intercept pointer events outside strip bounds while keeping tab context menus unclipped ([#843](https://github.com/protoagent/protoagent/pull/843)).
+- Frame expanded skill bundle file trays inside an inset rounded `CANVAS` well with a `LINE` border inside `RAISED` cards across Project `Config` and Node `Agents` ([#842](https://github.com/protoagent/protoagent/pull/842)).
+
 ## [0.8.22] - 2026-12-20
 
 ### Highlights
@@ -87,6 +102,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Address remaining post-audit follow-ups across core, daemon, and UI ([#806](https://github.com/protoagent/protoagent/pull/806)).
 - Resolve macOS CI failures: scope GitHub poller `Condvar` per `Poller`, avoid `setsockopt(SO_RCVTIMEO/SO_SNDTIMEO)` after peer close in `attach_lag` and `Connection::handshake`, and route remaining daemon test `git` helpers through `protoagent_sys::output` ([#807](https://github.com/protoagent/protoagent/pull/807)).
 
+[0.8.23]: https://github.com/protoagent/protoagent/compare/v0.8.22...v0.8.23
 [0.8.22]: https://github.com/protoagent/protoagent/compare/v0.8.21...v0.8.22
 [0.8.21]: https://github.com/protoagent/protoagent/compare/v0.8.20...v0.8.21
 [0.8.20]: https://github.com/protoagent/protoagent/compare/v0.8.19...v0.8.20
