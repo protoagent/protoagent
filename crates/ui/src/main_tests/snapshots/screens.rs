@@ -633,7 +633,7 @@ fn palette_overlay() {
 }
 
 /// Project Config tab (Variant B): expanded multi-file skill bundle, collapsed script skill,
-/// hooks, and write-only Linear / Jira integrations.
+/// hooks, and write-only Linear integration.
 #[test]
 fn project_config() {
     use protoagent_core::project_config::*;
@@ -740,34 +740,19 @@ fn project_config() {
             summary: "2 MCP: github, linear".into(),
             servers: vec!["github".into(), "linear".into()],
         }],
-        integrations: vec![
-            IntegrationStatus {
-                id: "linear".into(),
-                name: "Linear".into(),
-                description: "Issue status cards and links in the session inspector".into(),
+        integrations: vec![IntegrationStatus {
+            id: "linear".into(),
+            name: "Linear".into(),
+            description: "Issue status cards and links in the session inspector".into(),
+            configured: true,
+            keys: vec![SecretKeyStatus {
+                key: "LINEAR_API_KEY".into(),
+                label: "API key".into(),
                 configured: true,
-                keys: vec![SecretKeyStatus {
-                    key: "LINEAR_API_KEY".into(),
-                    label: "API key".into(),
-                    configured: true,
-                    required: true,
-                }],
-                builtin: true,
-            },
-            IntegrationStatus {
-                id: "jira".into(),
-                name: "Jira".into(),
-                description: "Issue tracking plugin slot".into(),
-                configured: false,
-                keys: vec![SecretKeyStatus {
-                    key: "JIRA_API_TOKEN".into(),
-                    label: "API token".into(),
-                    configured: false,
-                    required: true,
-                }],
-                builtin: true,
-            },
-        ],
+                required: true,
+            }],
+            builtin: true,
+        }],
         ..Default::default()
     };
     if let Some(st) = app.states.get_mut(&p) {

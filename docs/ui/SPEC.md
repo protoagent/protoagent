@@ -125,7 +125,7 @@ Header: breadcrumb, name, path. Tabs (`ProjectTab`): **Sessions · Roles · Pipe
   `references/*`, assets) with per-file `Open` (`EditorMsg::OpenOn`), `Open folder`
   (`FilesMsg::OpenAt`), template creation (`Request::WriteFile`), and a `Run` button launching a
   session on the default agent in the current project with the linked role/skill attached.
-  `Integrations` lists Linear, Jira slot, and custom `.env.proto` keys with write-only masked
+  `Integrations` lists Linear and custom `.env.proto` keys with write-only masked
   `Set` / `Rotate` / `Clear` via `Request::SetProjectSecret`.
 - **History**: closed sessions and agent conversations in the folder → `Open` (resume) / `Fork`; trash icon (`ICON_TRASH`) with confirmation (for a closed session — same as Delete session; for a conversation — deletes it from agent storage: Claude transcript, opencode archive; live conversations have no button).
 - Live: statuses pushed by daemon; files (assignments, artifacts) — polled.
