@@ -12,6 +12,9 @@ impl App {
         let switched_node = self.files.node != node;
         self.files.menu = None;
         self.files.drag = FileDrag::Idle;
+        self.files.editor.return_to = None;
+        self.files.editor.sidebar_open = true;
+        self.files.search.open = false;
         if switched_node {
             self.files.node = node;
             self.files.model = FileBrowserModel::new(path);

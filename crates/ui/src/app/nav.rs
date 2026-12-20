@@ -45,6 +45,16 @@ impl App {
                 if self.selected.as_ref().is_some_and(|(p, _)| *p == project) {
                     self.selected = None;
                 }
+                if self.files.editor.return_to.as_ref().is_some_and(|r| {
+                    matches!(
+                        &r.dest,
+                        app::ReturnDest::Screen(
+                            Screen::Project(p) | Screen::Prs(p, _) | Screen::Run(p, _)
+                        ) if *p == project
+                    )
+                }) {
+                    self.files.editor.return_to = None;
+                }
                 self.states_lru.retain(|k| *k != project);
                 if let Some(removed) = self.states.remove(&project) {
                     for a in removed.assignments {

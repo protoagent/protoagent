@@ -22,6 +22,11 @@ impl App {
                     self.files.editor.active = Some(idx);
                     self.files.editor.tab_menu = None;
                     self.files.editor.confirm_close = None;
+                    if let Some(doc) = self.files.editor.tabs[idx].text_doc_mut() {
+                        if !doc.is_markdown || doc.md_mode != MdMode::Preview {
+                            doc.focus_editor();
+                        }
+                    }
                     return self.check_active_tab_external();
                 }
                 Task::none()
@@ -49,6 +54,16 @@ impl App {
             }
             EditorMsg::CycleTab(delta) => {
                 self.files.editor.cycle_tab(delta);
+                if let Some(doc) = self
+                    .files
+                    .editor
+                    .active_tab_mut()
+                    .and_then(OpenFileTab::text_doc_mut)
+                {
+                    if !doc.is_markdown || doc.md_mode != MdMode::Preview {
+                        doc.focus_editor();
+                    }
+                }
                 self.check_active_tab_external()
             }
             EditorMsg::CloseTab(idx) => {
@@ -92,6 +107,20 @@ impl App {
             }
             EditorMsg::ToggleSidebar => {
                 self.files.editor.sidebar_open = !self.files.editor.sidebar_open;
+                Task::none()
+            }
+            EditorMsg::GoBack => {
+                if let Some(ret) = self.files.editor.return_to.take() {
+                    match ret.dest {
+                        ReturnDest::Screen(s) => self.screen = s,
+                        ReturnDest::WorkspaceTab(k) => {
+                            if let Some((at, idx)) = self.ws.locate(&k) {
+                                self.ws.activate(at, idx);
+                                self.screen = Screen::Terminal;
+                            }
+                        }
+                    }
+                }
                 Task::none()
             }
             EditorMsg::DividerDrag(which) => {
@@ -218,8 +247,78 @@ impl App {
         self.open_file_on(node, path, edit)
     }
 
+    fn current_return_target(&self) -> Option<ReturnTarget> {
+        match &self.screen {
+            Screen::Project(_) => {
+                let label = match self.project_tab {
+                    ProjectTab::Config => "Config",
+                    ProjectTab::Roles => "Roles",
+                    ProjectTab::Pipelines => "Pipelines",
+                    ProjectTab::History => "History",
+                    ProjectTab::Sessions => "Sessions",
+                };
+                Some(ReturnTarget {
+                    label: label.to_string(),
+                    dest: ReturnDest::Screen(self.screen.clone()),
+                })
+            }
+            Screen::Run(_, _) => Some(ReturnTarget {
+                label: "Run".to_string(),
+                dest: ReturnDest::Screen(self.screen.clone()),
+            }),
+            Screen::Prs(_, _) => Some(ReturnTarget {
+                label: "PRs".to_string(),
+                dest: ReturnDest::Screen(self.screen.clone()),
+            }),
+            Screen::Home => Some(ReturnTarget {
+                label: "Today".to_string(),
+                dest: ReturnDest::Screen(Screen::Home),
+            }),
+            Screen::Node(_) => Some(ReturnTarget {
+                label: "Node".to_string(),
+                dest: ReturnDest::Screen(self.screen.clone()),
+            }),
+            Screen::Terminal => {
+                let k = self.ws.focused_key()?;
+                if k.is_files() {
+                    return None;
+                }
+                let label = if k.is_pr() { "PR" } else { "Session" };
+                Some(ReturnTarget {
+                    label: label.to_string(),
+                    dest: ReturnDest::WorkspaceTab(k.clone()),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `return_to` only if its destination still exists in the workspace.
+    pub(crate) fn valid_return_target(&self) -> Option<&ReturnTarget> {
+        let ret = self.files.editor.return_to.as_ref()?;
+        match &ret.dest {
+            ReturnDest::WorkspaceTab(k) => self.ws.locate(k).is_some().then_some(ret),
+            ReturnDest::Screen(_) => Some(ret),
+        }
+    }
+
     /// `open_file_in_editor` for a file on `node`.
     pub(crate) fn open_file_on(&mut self, node: NodeId, path: String, edit: bool) -> Task<Msg> {
+        let was_in_files =
+            self.terminal_focused() && self.ws.focused_key().is_some_and(SessionKey::is_files);
+        let files_in_os_win = self
+            .ws
+            .locate(&SessionKey::files())
+            .is_some_and(|(at, _)| matches!(at.win, crate::workspace::Win::Os(_)));
+        if !was_in_files {
+            self.files.editor.return_to = if files_in_os_win {
+                None
+            } else {
+                self.current_return_target()
+            };
+            self.files.editor.sidebar_open = false;
+            self.files.search.open = false;
+        }
         self.focus_files_workspace_tab();
         self.open_file_tab(node, path, edit, None)
     }
@@ -232,6 +331,9 @@ impl App {
         path: String,
         line: Option<usize>,
     ) -> Task<Msg> {
+        self.files.editor.return_to = None;
+        self.files.editor.sidebar_open = false;
+        self.files.search.open = false;
         let load = self.open_file_tab(node, path, line.is_some(), line.map(|l| (l, 0)));
         let win = self.open_tab_in_window(SessionKey::files());
         Task::batch([load, win])
@@ -259,7 +361,7 @@ impl App {
                     if doc.is_markdown && doc.md_mode == MdMode::Preview {
                         doc.md_mode = MdMode::Split;
                     }
-                    doc.editor.request_focus();
+                    doc.focus_editor();
                     jump_task = doc
                         .editor
                         .update(&CodeMsg::GotoPosition(line, col))
@@ -267,12 +369,12 @@ impl App {
                 } else {
                     self.files.editor.tabs[existing].pending_jump = Some((line, col));
                 }
-            } else if edit {
-                if let TabBody::Text(doc) = &mut self.files.editor.tabs[existing].body {
-                    if doc.is_markdown && doc.md_mode == MdMode::Preview {
-                        doc.md_mode = MdMode::Split;
-                    }
-                    doc.editor.request_focus();
+            } else if let TabBody::Text(doc) = &mut self.files.editor.tabs[existing].body {
+                if edit && doc.is_markdown && doc.md_mode == MdMode::Preview {
+                    doc.md_mode = MdMode::Split;
+                }
+                if !doc.is_markdown || doc.md_mode != MdMode::Preview {
+                    doc.focus_editor();
                 }
             }
             return Task::batch([self.check_active_tab_external(), jump_task]);

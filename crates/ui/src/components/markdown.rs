@@ -7,8 +7,8 @@
 
 use crate::components::{edge, hline, icon_btn_s, surface, t, Kind, ICON_COPY};
 use crate::theme::{
-    self, CANVAS, FG, FG_2, FG_3, HOVER, LINE, LINE_2, MD_LINK, MONO, NEG, POS, RAISED, R_M, R_S,
-    SANS, SANS_SEMI, SP1, SP2, SP3, SP4, T_BODY, T_CAP, T_HEAD, T_META, T_PAGE, T_TITLE,
+    self, CANVAS, FG, FG_2, FG_3, HOVER, LINE, LINE_2, MD_LINK, MONO, NEG, POS, RAISED, R_L, R_M,
+    R_S, SANS, SANS_SEMI, SP1, SP2, SP3, SP4, T_BODY, T_CAP, T_HEAD, T_META, T_PAGE, T_TITLE,
 };
 use iced::widget::text::{Span, Wrapping};
 use iced::widget::{button, container, rich_text, row, rule, scrollable, space, Column, Row};
@@ -153,6 +153,9 @@ pub enum MdBlock {
         url: String,
         alt: String,
     },
+    Frontmatter {
+        lines: Vec<Vec<(String, Color)>>,
+    },
 }
 
 /// Pre-parsed, pre-highlighted Markdown document ready for cheap rendering.
@@ -179,6 +182,7 @@ impl MdDoc {
         opts.insert(Options::ENABLE_TASKLISTS);
         opts.insert(Options::ENABLE_FOOTNOTES);
         opts.insert(Options::ENABLE_HEADING_ATTRIBUTES);
+        opts.insert(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
 
         let line_starts = build_line_starts(src);
         let mut builder = Builder::new(line_starts);
@@ -374,5 +378,25 @@ name = "protoagent"
         }
         assert_eq!(md.scroll_fraction_for_line(0), 0.0);
         assert_eq!(md.scroll_fraction_for_line(md.total_lines), 1.0);
+    }
+
+    #[test]
+    fn yaml_frontmatter_renders_as_metadata_not_heading() {
+        let src =
+            "---\nname: rust-engineer\ndescription: Writes Rust\n---\n\n# Rust Engineer\n\nBody.\n";
+        let doc = MdDoc::parse(src);
+        assert!(
+            matches!(&doc.blocks[0], MdBlock::Frontmatter { lines } if !lines.is_empty()),
+            "expected Frontmatter block first, got {:?}",
+            doc.blocks.first()
+        );
+        assert!(
+            matches!(&doc.blocks[1], MdBlock::Heading { level: 1, .. }),
+            "expected H1 heading after frontmatter, got {:?}",
+            doc.blocks.get(1)
+        );
+        let outline = doc.outline();
+        assert_eq!(outline.len(), 1);
+        assert_eq!(outline[0].text, "Rust Engineer");
     }
 }

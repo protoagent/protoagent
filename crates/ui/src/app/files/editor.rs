@@ -48,6 +48,18 @@ pub(crate) use view::split_link_path_and_line;
 /// Maximum open file tabs retained at once (oldest clean tab is evicted when exceeded).
 const MAX_OPEN_TABS: usize = 16;
 
+/// Serializes unit tests that rely on `iced_code_editor`'s process-global focused editor ID.
+#[cfg(test)]
+pub(crate) static EDITOR_FOCUS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Acquires [`EDITOR_FOCUS_TEST_LOCK`], recovering gracefully if an earlier test panicked.
+#[cfg(test)]
+pub(crate) fn lock_editor_focus() -> std::sync::MutexGuard<'static, ()> {
+    EDITOR_FOCUS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 /// Default width of the Explorer sidebar when editor tabs are open.
 pub const DEFAULT_SIDEBAR_W: f32 = 280.0;
 /// Minimum Explorer sidebar width when dragging the divider.
@@ -273,6 +285,15 @@ impl TextDoc {
 
     pub fn is_dirty(&self) -> bool {
         self.editor.is_modified()
+    }
+
+    /// Gives this `CodeEditor` full keyboard focus (focused editor ID and canvas focus flag).
+    ///
+    /// `CodeEditor::request_focus()` alone only updates the focused ID; sending
+    /// `CodeMsg::CanvasFocusGained` unlocks `has_canvas_focus` so typing works immediately.
+    pub fn focus_editor(&mut self) {
+        self.editor.request_focus();
+        let _ = self.editor.update(&CodeMsg::CanvasFocusGained);
     }
 
     /// Recomputes the merged diagnostics list from config + LSP sources and pushes it to the editor.
@@ -505,6 +526,19 @@ pub enum ExternalStat {
     Error,
 }
 
+/// Where `EditorMsg::GoBack` returns after opening a file directly from another view.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReturnTarget {
+    pub label: String,
+    pub dest: ReturnDest,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReturnDest {
+    Screen(crate::Screen),
+    WorkspaceTab(SessionKey),
+}
+
 /// Editor tab manager owned by [`crate::app::FilesUi`].
 #[derive(Debug)]
 pub struct EditorTabs {
@@ -512,6 +546,8 @@ pub struct EditorTabs {
     pub active: Option<usize>,
     /// Whether the file explorer list stays visible beside the editor pane.
     pub sidebar_open: bool,
+    /// Origin view to return to via `EditorMsg::GoBack` when a file was opened directly.
+    pub return_to: Option<ReturnTarget>,
     /// Width (px) of the Explorer sidebar when editor tabs are open; persisted in `ui.json`.
     pub sidebar_w: f32,
     /// Left pane share (0.25..0.75) in Markdown Split mode.
@@ -540,6 +576,7 @@ impl Default for EditorTabs {
             tabs: Vec::new(),
             active: None,
             sidebar_open: true,
+            return_to: None,
             sidebar_w: DEFAULT_SIDEBAR_W,
             md_split_ratio: DEFAULT_SPLIT_RATIO,
             dragging_divider: None,
@@ -921,6 +958,7 @@ pub enum EditorMsg {
     ConfirmCloseWorkspace,
     CancelCloseWorkspace,
     ToggleSidebar,
+    GoBack,
     /// Starts or ends dragging one of the internal split dividers.
     DividerDrag(Option<EditorDivider>),
     /// Pointer move while dragging an internal divider.
@@ -1063,6 +1101,7 @@ impl App {
             | EditorMsg::ConfirmCloseWorkspace
             | EditorMsg::CancelCloseWorkspace
             | EditorMsg::ToggleSidebar
+            | EditorMsg::GoBack
             | EditorMsg::DividerDrag(..)
             | EditorMsg::DividerMove(..) => self.handle_editor_tabs(msg),
             EditorMsg::Loaded { .. }

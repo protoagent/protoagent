@@ -43,8 +43,8 @@ impl App {
                         }
                         doc.editor
                             .set_reveal_in_file_manager_enabled(key.node.is_local());
-                        if !doc.is_markdown || edit {
-                            doc.editor.request_focus();
+                        if !doc.is_markdown || doc.md_mode != MdMode::Preview {
+                            doc.focus_editor();
                         }
                         self.files.editor.tabs[idx].body = TabBody::Text(Box::new(doc));
                         self.attach_lsp_for_tab(idx);
@@ -54,7 +54,7 @@ impl App {
                                 if doc.is_markdown && doc.md_mode == MdMode::Preview {
                                     doc.md_mode = MdMode::Split;
                                 }
-                                doc.editor.request_focus();
+                                doc.focus_editor();
                                 tasks.push(
                                     doc.editor
                                         .update(&CodeMsg::GotoPosition(line, col))
