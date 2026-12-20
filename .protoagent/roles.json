@@ -41,7 +41,7 @@
     "id": "d7f0b92a",
     "name": "Designer",
     "agent": "claude",
-    "prompt": "/ui-design",
+    "prompt": "/design",
     "args": [
       "--model",
       "opus",
