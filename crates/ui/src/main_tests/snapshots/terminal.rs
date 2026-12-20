@@ -130,7 +130,7 @@ fn feed_composer() {
     );
 }
 
-/// Focus View read-only tool grouping, subagent progress, Split diff, Plan Mode review card,
+/// Focus View live activity group (expanded), subagent progress, Split diff, Plan Mode review card,
 /// and static live streaming phase line.
 #[test]
 fn feed_focus_plan() {
@@ -153,6 +153,7 @@ fn feed_focus_plan() {
 {"type":"prompt_suggestion","suggestion":"Run cargo test -p protoagent-ui next"}
 "####;
     protoagent_ui_lib::termw::feed_chunks(&t.shared, stream.as_bytes());
+    t.toggled.insert("act-r1".into());
     t.toggled.insert("e1".into());
     t.split_diffs.insert("e1".into());
     check_el(
@@ -171,9 +172,9 @@ fn feed_focus_plan() {
     );
 }
 
-/// An `agy` headless session: Focus View grouping (`read_file` + `grep_search`), `run_command`
-/// with Bash highlighting, `edit_file` with rich diff + Open file + Split toggle, Markdown answer,
-/// and the `agy` composer (read-only mode/model badges + Stop button).
+/// An `agy` headless session: expanded Focus View activity group containing `read_file`,
+/// `grep_search`, `run_command` with Bash highlighting, and `edit_file` with rich diff + Open file
+/// + Split toggle, plus Markdown answer and the `agy` composer (read-only mode/model badges + Stop).
 #[test]
 fn feed_agy() {
     let mut t = workspace::TermScreen::new(ProjectKey::local("/p"), SessionKey::local("agy1"));
@@ -189,6 +190,7 @@ fn feed_agy() {
 "####
     .replace("__ST__", &st);
     protoagent_ui_lib::termw::feed_chunks(&t.shared, stream.as_bytes());
+    t.toggled.insert("act-step-1".into());
     t.toggled.insert("step-3".into());
     t.toggled.insert("step-4".into());
     check_el(
@@ -263,6 +265,227 @@ Linear: https://linear.app/cancore/issue/BUG-1972
     protoagent_ui_lib::termw::feed_chunks(&t.shared, stream.as_bytes());
     check_el(
         "feed-typography",
+        (900.0, 960.0),
+        views::feed::feed_pane(
+            &t,
+            true,
+            protoagent_core::agent::AgentKind::Agy,
+            &views::feed::ComposerDefaults::default(),
+            crate::persist::default_feed_font(),
+            crate::persist::default_feed_width(),
+            &crate::keys_table::Keymap::linux(),
+            false,
+        ),
+    );
+}
+
+/// An `agy` session with both a settled multi-step turn and an actively running turn,
+/// reproducing how mixed tool calls (reads, commands, edits, planning) fragment the feed.
+#[test]
+fn feed_activity() {
+    let t = workspace::TermScreen::new(ProjectKey::local("/work"), SessionKey::local("agy-act"));
+    let st = ["DO", "NE"].concat();
+    let lines_n = |n: usize| {
+        (1..=n)
+            .map(|i| format!("match {i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let tool = |idx: usize, state: &str, name: &str, params: serde_json::Value, output: &str| {
+        serde_json::json!({
+            "event": "step_update",
+            "step_update": {
+                "step_index": idx,
+                "state": state,
+                "step_type": "tool",
+                "tool_name": name,
+                "tool_info": {
+                    "parameters": params,
+                    "output": output
+                }
+            }
+        })
+    };
+    let events = vec![
+        serde_json::json!({
+            "event": "init",
+            "conversation_id": "c-act",
+            "init": {"cwd": "/work", "model": "gemini-3-pro", "permission_mode": "always-proceed"}
+        }),
+        serde_json::json!({
+            "event": "user",
+            "message": {"content": "Audit node agent config views, update the spec, and fix config scan paths."}
+        }),
+        serde_json::json!({
+            "event": "step_update",
+            "step_update": {
+                "step_index": 1,
+                "state": st,
+                "step_type": "thinking",
+                "text": "Scanning UI screens and project_config helpers before drafting the spec."
+            }
+        }),
+        tool(
+            2,
+            &st,
+            "read_file",
+            serde_json::json!({"Path": "/work/crates/ui/src/views/project/config.rs"}),
+            "ok",
+        ),
+        tool(
+            3,
+            &st,
+            "read_file",
+            serde_json::json!({"Path": "/work/crates/ui/src/views/fleet/node.rs"}),
+            "ok",
+        ),
+        tool(
+            4,
+            &st,
+            "read_file",
+            serde_json::json!({"Path": "/work/crates/core/src/project_config.rs"}),
+            "ok",
+        ),
+        tool(
+            5,
+            &st,
+            "run_command",
+            serde_json::json!({"CommandLine": r#"grep -rn "enum Screen\|enum ProjectTab\|OpenOn" crates/ui/src/"#}),
+            &lines_n(14),
+        ),
+        tool(
+            6,
+            &st,
+            "read_file",
+            serde_json::json!({"Path": "/work/crates/ui/src/main_tests/snapshots/screens.rs"}),
+            "ok",
+        ),
+        tool(
+            7,
+            &st,
+            "run_command",
+            serde_json::json!({"CommandLine": r#"grep -rn "fn scan_" crates/core/src/project_config.rs"#}),
+            &lines_n(13),
+        ),
+        tool(8, &st, "exit_plan_mode", serde_json::json!({}), "ok"),
+        tool(
+            9,
+            &st,
+            "update_steps",
+            serde_json::json!({"description": "3 steps updated"}),
+            "ok",
+        ),
+        tool(
+            10,
+            &st,
+            "edit_file",
+            serde_json::json!({
+                "Path": "/work/crates/ui/src/views/project/config.rs",
+                "Target": "fn scan_root(path: &Path) -> Vec<PathBuf> {\n    Vec::new()\n}",
+                "Replacement": "fn scan_root(path: &Path) -> Vec<PathBuf> {\n    let cfg = path.join(\".protoagent\");\n    vec![cfg, path.join(\".claude\")]\n}"
+            }),
+            "updated",
+        ),
+        tool(
+            11,
+            &st,
+            "write_file",
+            serde_json::json!({
+                "Path": "/work/.protoagent/changes/node-agent-config/spec.md",
+                "Content": "# Node Agent Config\n\n- Show binary availability per node\n- Reuse project config view layout\n"
+            }),
+            "written",
+        ),
+        serde_json::json!({
+            "event": "step_update",
+            "step_update": {
+                "step_index": 12,
+                "state": st,
+                "step_type": "agent_response",
+                "text_delta": "Updated `config.rs` and wrote the initial `spec.md`. Ready for the test pass."
+            }
+        }),
+        serde_json::json!({
+            "event": "result",
+            "result": {"status": "SUCCESS", "usage": {"input_tokens": 31200, "context_window": 1000000}}
+        }),
+        serde_json::json!({
+            "event": "user",
+            "message": {"content": "Run the UI snapshot suite and check for any regressions in feed views."}
+        }),
+        tool(
+            20,
+            &st,
+            "read_file",
+            serde_json::json!({"Path": "/work/crates/ui/src/views/feed/mod.rs"}),
+            "ok",
+        ),
+        tool(
+            21,
+            &st,
+            "read_file",
+            serde_json::json!({"Path": "/work/crates/ui/src/views/feed/explore.rs"}),
+            "ok",
+        ),
+        tool(
+            22,
+            &st,
+            "read_file",
+            serde_json::json!({"Path": "/work/crates/ui/src/views/feed/tool.rs"}),
+            "ok",
+        ),
+        tool(
+            23,
+            &st,
+            "run_command",
+            serde_json::json!({"CommandLine": r#"grep -rn "is_read_only_tool\|explore_group" crates/ui/src/"#}),
+            &lines_n(7),
+        ),
+        tool(
+            24,
+            &st,
+            "read_file",
+            serde_json::json!({"Path": "/work/crates/ui/src/main_tests/snapshots/terminal.rs"}),
+            "ok",
+        ),
+        tool(
+            25,
+            &st,
+            "run_command",
+            serde_json::json!({"CommandLine": r#"grep -rn "feed_agy\|feed_focus_plan" crates/ui/src/"#}),
+            &lines_n(11),
+        ),
+        tool(
+            26,
+            &st,
+            "read_file",
+            serde_json::json!({"Path": "/work/crates/ui/src/theme.rs"}),
+            "ok",
+        ),
+        tool(
+            27,
+            &st,
+            "update_steps",
+            serde_json::json!({"description": "Verify feed snapshots"}),
+            "ok",
+        ),
+        tool(
+            28,
+            "ACTIVE",
+            "run_command",
+            serde_json::json!({"CommandLine": "cargo test -p protoagent-ui --bin protoagent-ui snapshots"}),
+            "",
+        ),
+    ];
+    let stream = events
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    protoagent_ui_lib::termw::feed_chunks(&t.shared, stream.as_bytes());
+    check_el(
+        "feed-activity",
         (900.0, 960.0),
         views::feed::feed_pane(
             &t,
