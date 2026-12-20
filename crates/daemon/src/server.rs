@@ -829,12 +829,13 @@ fn spawn_input(
                                 unsub.disarm();
                                 return;
                             };
+                            let turn_changed = session_for_input.user_input(&buf);
                             if child.write(&buf).is_err() {
                                 unsub.disarm();
                                 return;
                             }
                             session_for_input.queue_echo(&buf);
-                            if session_for_input.user_input(&buf) {
+                            if turn_changed {
                                 reg.notify();
                             }
                         } else if mode == AttachMode::Interactive {

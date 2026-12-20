@@ -854,12 +854,13 @@ fn process_incoming(
                         *close_after_flush = true;
                         return true;
                     };
+                    let turn_changed = session.user_input(&payload);
                     if child.write(&payload).is_err() {
                         *close_after_flush = true;
                         return true;
                     }
                     session.queue_echo(&payload);
-                    if session.user_input(&payload) {
+                    if turn_changed {
                         manager.reg.notify();
                     }
                 } else if *mode == AttachMode::Interactive {

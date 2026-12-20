@@ -325,7 +325,7 @@ impl HeadlessProtocol for AgyHeadless {
                 .or_else(|| v["init"]["conversation_id"].as_str())
                 .filter(|s| !s.is_empty())
                 .map(|s| HeadlessEvent::Init(s.to_string())),
-            "user" | "assistant" | "tool_call" | "planner_response" => {
+            "user" | "assistant" | "tool_call" | "planner_response" | "step_update" => {
                 Some(HeadlessEvent::TurnStart)
             }
             "result" => {
