@@ -1,0 +1,42 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.8.20] - 2026-12-20
+
+### Architecture & Extensibility
+- Move `AgentKind` and `AgentCaps` into `protoagent-protocol` with `Profile::family` resolution and propagate `AgentKind` in `SessionInfo` ([#761](https://github.com/protoagent/protoagent/issues/761), [#791](https://github.com/protoagent/protoagent/pull/791)).
+- Consolidate per-agent backend logic behind static `&'static dyn AgentBackend` sub-traits ([#762](https://github.com/protoagent/protoagent/issues/762), [#792](https://github.com/protoagent/protoagent/pull/792)).
+- Normalize `ToolKind` in `core::feed` and decouple feed views from agent-specific tool names and branding ([#763](https://github.com/protoagent/protoagent/issues/763), [#793](https://github.com/protoagent/protoagent/pull/793)).
+- Add semantic `PermissionDecision` and `SessionControl` protocol requests (`cap::SEMANTIC_CONTROL`) with backwards-compatible fallback for older daemons ([#764](https://github.com/protoagent/protoagent/issues/764), [#794](https://github.com/protoagent/protoagent/pull/794)).
+- Serve per-node `AgentCatalog` (models, efforts, custom agents) from the daemon for remote fleet parity (`cap::AGENT_CATALOG`) ([#765](https://github.com/protoagent/protoagent/issues/765), [#795](https://github.com/protoagent/protoagent/pull/795)).
+- Move daemon socket serving to a non-blocking `mio` event loop with a cancellable RPC `WorkerPool` and batched `halt` ([#775](https://github.com/protoagent/protoagent/issues/775), [#804](https://github.com/protoagent/protoagent/pull/804)).
+- Add incremental `watch_delta` streaming (`cap::WATCH_DELTA`) with pushed `health_rev`, `machine_rev`, `github_rev`, and `linear_rev` counters ([#776](https://github.com/protoagent/protoagent/issues/776), [#805](https://github.com/protoagent/protoagent/pull/805)).
+- Add `AttachMode` (`interactive`, `read_only`, `follow`), initial `AttachEvent::Size`, atomic `Session::resize`, and multi-client resize conflict fixes ([#771](https://github.com/protoagent/protoagent/issues/771), [#801](https://github.com/protoagent/protoagent/pull/801)).
+- Document the full-workspace scalability, performance, and extensibility audit in `docs/research/scalability-and-extensibility-audit.md` ([#777](https://github.com/protoagent/protoagent/pull/777)).
+
+### Performance & Scalability
+- Eliminate cross-profile Codex walks and duplicate I/O in `ProjectSnapshot` ([#756](https://github.com/protoagent/protoagent/issues/756), [#786](https://github.com/protoagent/protoagent/pull/786)).
+- Optimize core agent parsers (`agy::probe`, incremental `Activity` and `LoopScan`, `Transcript::update`, `Feed` index, and `Extractor` regex cache) ([#766](https://github.com/protoagent/protoagent/issues/766), [#796](https://github.com/protoagent/protoagent/pull/796)).
+- Make `feed_snapshot` lock-free with respect to `Session::log`, unify headless JSON parsing, buffer `RotatingLog`, and lazily reclaim idle `Screen`/`Feed` state ([#767](https://github.com/protoagent/protoagent/issues/767), [#797](https://github.com/protoagent/protoagent/pull/797)).
+- Split slow watchdog jobs off the 1 s metrics loop, fix `cpu_pct`, and optimize reaper and procfs reads ([#768](https://github.com/protoagent/protoagent/issues/768), [#798](https://github.com/protoagent/protoagent/pull/798)).
+- Reduce daemon/core lock contention (`RwLock` on `Registry::sessions`, per-project `assign_lock`, narrower `spawn_lock`) and optimize pipelines, filesystem ops, and moves ([#769](https://github.com/protoagent/protoagent/issues/769), [#799](https://github.com/protoagent/protoagent/pull/799)).
+- Eliminate quadruple `serde_json::Value` DOM allocations, buffer `read_frame`, remove trailing `read_file` RTT, and complete `Hello` metadata ([#770](https://github.com/protoagent/protoagent/issues/770), [#800](https://github.com/protoagent/protoagent/pull/800)).
+- Eliminate `O(S^2)`/`O(P^2)` per-frame work in `App::view()`, cache `syntect`/diffs in headless `FeedBuf`, virtualize the editor diff overlay, and debounce Markdown split preview off the UI thread ([#757](https://github.com/protoagent/protoagent/issues/757)–[#759](https://github.com/protoagent/protoagent/issues/759), [#787](https://github.com/protoagent/protoagent/pull/787)–[#789](https://github.com/protoagent/protoagent/pull/789)).
+- Keep per-scale GPU glyph atlases on mixed-DPI displays, bound UI caches, fix PR viewer bulk-close leak, and reduce remote SSH fleet polling and tunnel churn ([#772](https://github.com/protoagent/protoagent/issues/772)–[#773](https://github.com/protoagent/protoagent/issues/773), [#802](https://github.com/protoagent/protoagent/pull/802)–[#803](https://github.com/protoagent/protoagent/pull/803)).
+
+### Stability & Bug Fixes
+- Fix idle-attach thread and slot leaks, add post-handshake write timeouts, and remove connection `.expect()` panics ([#748](https://github.com/protoagent/protoagent/issues/748), [#778](https://github.com/protoagent/protoagent/pull/778)).
+- Return structured `ERR_TOO_LARGE` on `MAX_FRAME` overflow while preserving the connection, cap `GitFileDiff::lines`, and fix `json_ok`/`Attach` IDs ([#749](https://github.com/protoagent/protoagent/issues/749), [#779](https://github.com/protoagent/protoagent/pull/779)).
+- Close `RotatingLog` FD on finalize, fix `.stats.json.tmp.*` shutdown race, and bound/clean stderr logs ([#750](https://github.com/protoagent/protoagent/issues/750), [#780](https://github.com/protoagent/protoagent/pull/780)).
+- Route `fs.rs` git subprocesses through `protoagent_sys::output` to avoid subreaper `ECHILD` races ([#751](https://github.com/protoagent/protoagent/issues/751), [#781](https://github.com/protoagent/protoagent/pull/781)).
+- Drop `Session::child` lock before OSC7501 PTY writes and add RAII busy guards to GitHub/Linear pollers ([#752](https://github.com/protoagent/protoagent/issues/752), [#782](https://github.com/protoagent/protoagent/pull/782)).
+- Fix Codex watchdog polling, Activity/Summary parsing, transcript fallback, env stripping, hook fallback, headless persistence/input parity, `protoagent log` streaming, and `Connection::attach_with` ownership ([#753](https://github.com/protoagent/protoagent/issues/753)–[#754](https://github.com/protoagent/protoagent/issues/754), [#783](https://github.com/protoagent/protoagent/pull/783)–[#784](https://github.com/protoagent/protoagent/pull/784)).
+- Fix multi-window visibility/ticks in auxiliary OS windows and `LspHub` process leaks / event delivery ([#755](https://github.com/protoagent/protoagent/issues/755), [#760](https://github.com/protoagent/protoagent/issues/760), [#785](https://github.com/protoagent/protoagent/pull/785), [#790](https://github.com/protoagent/protoagent/pull/790)).
+- Address remaining post-audit follow-ups across core, daemon, and UI ([#806](https://github.com/protoagent/protoagent/pull/806)).
+- Resolve macOS CI failures: scope GitHub poller `Condvar` per `Poller`, avoid `setsockopt(SO_RCVTIMEO/SO_SNDTIMEO)` after peer close in `attach_lag` and `Connection::handshake`, and route remaining daemon test `git` helpers through `protoagent_sys::output` ([#807](https://github.com/protoagent/protoagent/pull/807)).
+
+[0.8.20]: https://github.com/protoagent/protoagent/compare/v0.8.19...v0.8.20
