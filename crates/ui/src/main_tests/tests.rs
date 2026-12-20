@@ -927,3 +927,102 @@ fn idle_remote_node_produces_no_steady_state_rpcs_on_ticks() {
         "machine_rev bump must trigger fleet::poll"
     );
 }
+
+#[test]
+fn sync_feed_views_propagates_resolved_agent_kind_to_stream() {
+    let mut app = App::default();
+    let pk = ProjectKey::local("/proj");
+    let sk = pk.session("s-custom-agy");
+    let mut state = ProjectState::default();
+    state.set_sessions(&std::sync::Arc::new(vec![
+        protoagent_protocol::SessionInfo {
+            id: "s-custom-agy".into(),
+            name: "s-custom-agy".into(),
+            agent_kind: Some(protoagent_core::agent::AgentKind::Agy),
+            ..Default::default()
+        },
+    ]));
+    state.assignments = vec![Assignment {
+        id: "s-custom-agy".into(),
+        name: "work-1".into(),
+        agent: "work".into(),
+        workdir: "/proj".into(),
+        headless: true,
+        ..Default::default()
+    }];
+    app.states.insert(pk.clone(), state);
+    app.ws.open(&pk, &sk, None);
+    app.sync_feed_views();
+
+    let feed = {
+        let s = app.ws.terms[&sk].shared.lock().unwrap();
+        assert_eq!(s.feed_view, Some(true));
+        std::sync::Arc::clone(&s.feed)
+    };
+    assert_eq!(
+        feed.lock().unwrap().kind(),
+        Some(protoagent_core::agent::AgentKind::Agy)
+    );
+}
+
+#[test]
+fn palette_and_session_step_use_terminal_focused_for_aux_window() {
+    let mut app = App {
+        restore: None,
+        ..App::default()
+    };
+    let main_id = iced::window::Id::unique();
+    let aux_id = iced::window::Id::unique();
+    app.os.main = Some(main_id);
+
+    let pk = ProjectKey::local("/p");
+    let main_term = pk.session("main-t");
+    let aux_term = pk.session("aux-t");
+    app.ws.open(&pk, &main_term, None);
+    app.ws.open(&pk, &aux_term, Some(pane_grid::Axis::Vertical));
+    let (aux_at, _) = app.ws.locate(&aux_term).expect("aux term open");
+    let _ = app.window_opened_for_test(aux_id, aux_at);
+
+    app.screen = Screen::Home;
+    app.window_focused(aux_id);
+    assert!(app.terminal_focused());
+
+    let palette_items = app.palette_items();
+    assert!(
+        palette_items
+            .iter()
+            .any(|it| it.label == "Split pane right"),
+        "focused auxiliary terminal window exposes pane actions even when main is on Home"
+    );
+
+    let card = crate::data::HomeCard {
+        path: "/p".into(),
+        name: "p".into(),
+        assignments: vec![
+            Assignment {
+                id: "main-t".into(),
+                name: "Main".into(),
+                agent: "shell".into(),
+                workdir: "/p".into(),
+                ..Default::default()
+            },
+            Assignment {
+                id: "aux-t".into(),
+                name: "Aux".into(),
+                agent: "shell".into(),
+                workdir: "/p".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    app.nodes.get_mut(&NodeId::local()).unwrap().home.cards = vec![card];
+    app.selected = None;
+    let _ = app.handle(Msg::Session(SessionMsg::Step(1)));
+    assert_eq!(
+        app.selected.as_ref().map(|(_, s)| s),
+        Some(&main_term),
+        "SessionMsg::Step cycles open panes in auxiliary window mode without selecting main Screen"
+    );
+    assert_eq!(app.screen, Screen::Home);
+}

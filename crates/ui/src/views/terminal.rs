@@ -758,8 +758,15 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
     let found = app.find(&t.session);
     // the worker feeds only what the pane shows, once the app knows the session: before the
     // first snapshot a headless pane must not drop its feed
-    if found.is_some() {
-        t.shared.lock().unwrap().feed_view = Some(feed);
+    if let Some((p, a)) = found {
+        let feed_buf = {
+            let mut s = t.shared.lock().unwrap();
+            s.feed_view = Some(feed);
+            feed.then(|| std::sync::Arc::clone(&s.feed))
+        };
+        if let Some(feed_buf) = feed_buf {
+            feed_buf.lock().unwrap().set_kind(p.resolved_kind(a));
+        }
     }
     if feed {
         let busy = found.is_some_and(|(p, a)| {

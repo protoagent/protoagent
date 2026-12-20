@@ -62,6 +62,8 @@ pub struct Poller {
     cache: BTreeMap<String, Entry>,
     /// a fetch in flight: other polls answer from the cache
     busy: bool,
+    /// Bumped whenever a network fetch updates `cache`.
+    rev: u64,
 }
 
 /// The identifier of a Linear issue URL: `https://linear.app/<ws>/issue/CAN-3361[/slug]`.
@@ -139,6 +141,14 @@ impl Drop for BusyGuard<'_> {
 /// each project's URLs are fetched with that project's key. Blocks for the network; the lock
 /// is not held meanwhile, and only one refresh runs at a time.
 pub fn poll(p: &std::sync::Mutex<Poller>, items: &[protoagent_protocol::LinearItem]) -> View {
+    poll_with_changed(p, items).0
+}
+
+/// Like [`poll`], also returning `true` when a network fetch updated cached entries.
+pub fn poll_with_changed(
+    p: &std::sync::Mutex<Poller>,
+    items: &[protoagent_protocol::LinearItem],
+) -> (View, bool) {
     let now = crate::time::unix_now();
     let mut out = View::default();
     let mut stale: Vec<(&str, String, String)> = Vec::new();
@@ -158,7 +168,7 @@ pub fn poll(p: &std::sync::Mutex<Poller>, items: &[protoagent_protocol::LinearIt
             stale.push((it.dir.as_str(), it.url.clone(), id.to_string()));
         }
         if g.busy || stale.is_empty() {
-            return out;
+            return (out, false);
         }
     }
     // Read `.env.proto` outside the poller mutex and at most once per unique project dir.
@@ -185,7 +195,7 @@ pub fn poll(p: &std::sync::Mutex<Poller>, items: &[protoagent_protocol::LinearIt
         }
     }
     if due.is_empty() {
-        return out;
+        return (out, false);
     }
     let busy = {
         let mut g = p.lock().unwrap();
@@ -197,7 +207,7 @@ pub fn poll(p: &std::sync::Mutex<Poller>, items: &[protoagent_protocol::LinearIt
                     }
                 }
             }
-            return out;
+            return (out, false);
         }
         BusyGuard::new(p, &mut g)
     };
@@ -207,15 +217,26 @@ pub fn poll(p: &std::sync::Mutex<Poller>, items: &[protoagent_protocol::LinearIt
             got.extend(fetch(key, chunk, now));
         }
     }
+    let changed = !got.is_empty();
     let mut g = p.lock().unwrap();
     for (url, e) in got {
         out.entries.insert(url.clone(), e.clone());
         g.cache.insert(url, e);
     }
+    if changed {
+        g.rev = g.rev.wrapping_add(1);
+    }
     // bounded by idle time: an issue no client asked about for an hour is dropped
     g.cache.retain(|_, e| now < e.fetched_at + IDLE);
     busy.release(&mut g);
-    out
+    (out, changed)
+}
+
+impl Poller {
+    /// Revision counter incremented whenever a network fetch updates the cache.
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
 }
 
 /// The GraphQL query for `(url, identifier)` pairs: alias `iN` for the N-th.
@@ -475,5 +496,27 @@ mod tests {
         let v = poll(&p, &items);
         assert!(v.entries.is_empty());
         assert!(p.lock().unwrap().busy, "must not clobber in-flight busy");
+    }
+
+    #[test]
+    fn poll_with_changed_stays_false_on_cache_hit() {
+        let url = "https://linear.app/w/issue/CAN-42".to_string();
+        let mut poller = Poller::default();
+        poller.cache.insert(
+            url.clone(),
+            Entry {
+                fetched_at: crate::time::unix_now(),
+                ..Entry::default()
+            },
+        );
+        let p = std::sync::Mutex::new(poller);
+        let items = [protoagent_protocol::LinearItem {
+            dir: "/nonexistent".into(),
+            url,
+        }];
+        let (v, changed) = poll_with_changed(&p, &items);
+        assert!(!changed);
+        assert_eq!(p.lock().unwrap().rev(), 0);
+        assert_eq!(v.entries.len(), 1);
     }
 }

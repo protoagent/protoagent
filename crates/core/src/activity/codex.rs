@@ -247,61 +247,75 @@ fn complete_shell(
     }
 }
 
-/// Parses an OpenAI Codex rollout JSONL transcript into the shared [`Activity`] feed.
-pub fn read(data: &str) -> Activity {
-    // Prefer `event_msg/user_message` when present (matches `detect::codex` and avoids
-    // double-counting turns when rollouts also emit `response_item/message` user copies).
-    let use_event_user = data
-        .lines()
-        .any(|l| l.contains("\"event_msg\"") && l.contains("\"user_message\""));
+#[derive(Clone)]
+struct CodexCore {
+    use_event_user: bool,
+    turns: Vec<Turn>,
+    last_at: Vec<String>,
+    usage: Usage,
+    prev_total_in: u64,
+    prev_total_out: u64,
+    latest_context: u64,
+    latest_model: String,
+    permission_mode: String,
+    prs: Vec<LinkedPr>,
+    cwd: String,
+    cmds: CommandTracker<PendingCodexCall>,
+}
 
-    let mut turns: Vec<Turn> = Vec::new();
-    let mut last_at: Vec<String> = Vec::new();
-    let mut usage = Usage::default();
-    let mut prev_total_in = 0u64;
-    let mut prev_total_out = 0u64;
-    let mut latest_context = 0u64;
-    let mut latest_model = String::new();
-    let mut permission_mode = String::new();
-    let mut prs: Vec<LinkedPr> = Vec::new();
-    let mut cwd = String::new();
-    let mut cmds: CommandTracker<PendingCodexCall> = CommandTracker::new();
+impl CodexCore {
+    fn new(use_event_user: bool) -> Self {
+        Self {
+            use_event_user,
+            turns: Vec::new(),
+            last_at: Vec::new(),
+            usage: Usage::default(),
+            prev_total_in: 0,
+            prev_total_out: 0,
+            latest_context: 0,
+            latest_model: String::new(),
+            permission_mode: String::new(),
+            prs: Vec::new(),
+            cwd: String::new(),
+            cmds: CommandTracker::new(),
+        }
+    }
 
-    for line in data.lines() {
+    fn feed_line(&mut self, line: &str) {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
+            return;
         };
         let ts = v["timestamp"].as_str().unwrap_or_default().to_string();
         let p = &v["payload"];
         match v["type"].as_str() {
             Some("session_meta") => {
                 if let Some(c) = p["cwd"].as_str().filter(|s| !s.is_empty()) {
-                    cwd = c.to_string();
+                    self.cwd = c.to_string();
                 }
                 if let Some(m) = p["model"].as_str().filter(|s| !s.is_empty()) {
-                    latest_model = m.to_string();
+                    self.latest_model = m.to_string();
                 }
             }
             Some("turn_context") => {
                 if let Some(m) = p["model"].as_str().filter(|s| !s.is_empty()) {
-                    latest_model = m.to_string();
+                    self.latest_model = m.to_string();
                 }
                 if let Some(ap) = p["approval_policy"].as_str().filter(|s| !s.is_empty()) {
-                    permission_mode = ap.to_string();
+                    self.permission_mode = ap.to_string();
                 }
             }
             Some("event_msg") => match p["type"].as_str() {
-                Some("user_message") if use_event_user => {
+                Some("user_message") if self.use_event_user => {
                     if let Some(msg) = p["message"].as_str().and_then(clean_prompt) {
-                        push_turn(&mut turns, &mut last_at, msg, ts);
+                        push_turn(&mut self.turns, &mut self.last_at, msg, ts);
                     }
                 }
                 Some("agent_message") => {
                     if let Some(msg) = p["message"].as_str().filter(|s| !s.trim().is_empty()) {
-                        if let Some(turn_idx) = turns.len().checked_sub(1) {
-                            turns[turn_idx].answer = Some(super::clip(msg));
+                        if let Some(turn_idx) = self.turns.len().checked_sub(1) {
+                            self.turns[turn_idx].answer = Some(super::clip(msg));
                             if !ts.is_empty() {
-                                last_at[turn_idx] = ts;
+                                self.last_at[turn_idx] = ts;
                             }
                         }
                     }
@@ -317,30 +331,30 @@ pub fn read(data: &str) -> Activity {
                         let tot_in = total["input_tokens"].as_u64().unwrap_or(0);
                         let cached = total["cached_input_tokens"].as_u64().unwrap_or(0);
                         let tot_out = total["output_tokens"].as_u64().unwrap_or(0);
-                        usage.input = tot_in.saturating_sub(cached);
-                        usage.cache_read = cached;
-                        usage.output = tot_out;
-                        if tot_in >= prev_total_in {
-                            turn_in_delta = tot_in - prev_total_in;
-                            prev_total_in = tot_in;
+                        self.usage.input = tot_in.saturating_sub(cached);
+                        self.usage.cache_read = cached;
+                        self.usage.output = tot_out;
+                        if tot_in >= self.prev_total_in {
+                            turn_in_delta = tot_in - self.prev_total_in;
+                            self.prev_total_in = tot_in;
                         }
-                        if tot_out >= prev_total_out {
-                            turn_out_delta = tot_out - prev_total_out;
-                            prev_total_out = tot_out;
+                        if tot_out >= self.prev_total_out {
+                            turn_out_delta = tot_out - self.prev_total_out;
+                            self.prev_total_out = tot_out;
                         }
                     }
                     if last.is_object() {
                         let last_in = last["input_tokens"].as_u64().unwrap_or(0);
                         let last_out = last["output_tokens"].as_u64().unwrap_or(0);
                         if last_in > 0 {
-                            latest_context = last_in;
+                            self.latest_context = last_in;
                         }
                         if !total.is_object() {
                             turn_in_delta = last_in;
                             turn_out_delta = last_out;
                         }
                     }
-                    if let Some(turn) = turns.last_mut() {
+                    if let Some(turn) = self.turns.last_mut() {
                         turn.input = turn.input.saturating_add(turn_in_delta);
                         turn.output = turn.output.saturating_add(turn_out_delta);
                     }
@@ -349,19 +363,19 @@ pub fn read(data: &str) -> Activity {
             },
             Some("response_item") => match p["type"].as_str() {
                 Some("message") => match p["role"].as_str() {
-                    Some("user") if !use_event_user => {
+                    Some("user") if !self.use_event_user => {
                         if let Some(msg) = codex_message_text(&p["content"]) {
                             if let Some(clean) = clean_prompt(&msg) {
-                                push_turn(&mut turns, &mut last_at, clean, ts);
+                                push_turn(&mut self.turns, &mut self.last_at, clean, ts);
                             }
                         }
                     }
                     Some("assistant") => {
                         if let Some(text) = codex_message_text(&p["content"]) {
-                            if let Some(turn_idx) = turns.len().checked_sub(1) {
-                                turns[turn_idx].answer = Some(super::clip(&text));
+                            if let Some(turn_idx) = self.turns.len().checked_sub(1) {
+                                self.turns[turn_idx].answer = Some(super::clip(&text));
                                 if !ts.is_empty() {
-                                    last_at[turn_idx] = ts;
+                                    self.last_at[turn_idx] = ts;
                                 }
                             }
                         }
@@ -369,12 +383,12 @@ pub fn read(data: &str) -> Activity {
                     _ => {}
                 },
                 Some("function_call" | "custom_tool_call") => {
-                    let Some(turn_idx) = turns.len().checked_sub(1) else {
-                        continue;
+                    let Some(turn_idx) = self.turns.len().checked_sub(1) else {
+                        return;
                     };
-                    turns[turn_idx].answer = None;
+                    self.turns[turn_idx].answer = None;
                     if !ts.is_empty() {
-                        last_at[turn_idx] = ts.clone();
+                        self.last_at[turn_idx] = ts.clone();
                     }
                     let name = p["name"].as_str().unwrap_or_default();
                     let call_id = p["call_id"].as_str().unwrap_or_default();
@@ -384,23 +398,29 @@ pub fn read(data: &str) -> Activity {
                         .unwrap_or_default();
                     if name == "apply_patch" {
                         for (file, added, removed, created) in
-                            parse_patch_edits(raw_args, &p["arguments"], &cwd)
+                            parse_patch_edits(raw_args, &p["arguments"], &self.cwd)
                         {
-                            push_edit(&mut turns[turn_idx].steps, file, added, removed, created);
+                            push_edit(
+                                &mut self.turns[turn_idx].steps,
+                                file,
+                                added,
+                                removed,
+                                created,
+                            );
                         }
                     } else if matches!(name, "shell" | "exec_command" | "shell_command") {
                         if let Some(cmd) = codex_shell_cmd(raw_args, &p["arguments"]) {
                             if super::read_only(&cmd) {
-                                push_explore(&mut turns[turn_idx].steps, super::clip(&cmd));
+                                push_explore(&mut self.turns[turn_idx].steps, super::clip(&cmd));
                             } else {
-                                let step_idx = turns[turn_idx].steps.len();
-                                turns[turn_idx].steps.push(Step::Command {
+                                let step_idx = self.turns[turn_idx].steps.len();
+                                self.turns[turn_idx].steps.push(Step::Command {
                                     text: super::clip(&cmd),
                                     secs: None,
                                     failed: false,
                                 });
                                 if !call_id.is_empty() {
-                                    cmds.insert(
+                                    self.cmds.insert(
                                         call_id,
                                         PendingCodexCall::Shell(PendingShell {
                                             turn_idx,
@@ -414,43 +434,50 @@ pub fn read(data: &str) -> Activity {
                         }
                     } else if name == "write_stdin" && !call_id.is_empty() {
                         if let Some(sid) = codex_session_id(raw_args, &p["arguments"]) {
-                            cmds.insert(call_id, PendingCodexCall::SessionStdin { sid });
+                            self.cmds
+                                .insert(call_id, PendingCodexCall::SessionStdin { sid });
                         }
                     } else if matches!(name, "web_search" | "web_search_call") {
                         if let Some(url) = first_url(raw_args, &p["arguments"]) {
-                            turns[turn_idx].steps.push(Step::Fetch { url });
+                            self.turns[turn_idx].steps.push(Step::Fetch { url });
                         } else {
-                            push_explore(&mut turns[turn_idx].steps, "web search".to_string());
+                            push_explore(&mut self.turns[turn_idx].steps, "web search".to_string());
                         }
                     } else if matches!(name, "spawn_agent" | "subagent") {
                         let text = agent_label(raw_args, &p["arguments"], name);
-                        turns[turn_idx].steps.push(Step::Agent { text });
+                        self.turns[turn_idx].steps.push(Step::Agent { text });
                     }
                 }
                 Some("function_call_output" | "custom_tool_call_output") => {
-                    if let Some(turn_idx) = turns.len().checked_sub(1) {
+                    if let Some(turn_idx) = self.turns.len().checked_sub(1) {
                         if !ts.is_empty() {
-                            last_at[turn_idx] = ts.clone();
+                            self.last_at[turn_idx] = ts.clone();
                         }
                     }
                     let call_id = p["call_id"].as_str().unwrap_or_default();
                     let output = p["output"].as_str().unwrap_or_default();
                     if let Some(sid) = codex_running_session_id(output) {
-                        cmds.defer(call_id, sid);
-                    } else if let Some(call) = cmds.complete(call_id) {
+                        self.cmds.defer(call_id, sid);
+                    } else if let Some(call) = self.cmds.complete(call_id) {
                         match call {
                             PendingCodexCall::Shell(shell) => {
-                                complete_shell(&mut turns, &mut prs, &shell, output, &ts);
+                                complete_shell(&mut self.turns, &mut self.prs, &shell, output, &ts);
                             }
                             PendingCodexCall::SessionStdin { sid } => {
                                 let finished = output.contains("Process exited with code ");
                                 let bg = if finished {
-                                    cmds.complete_deferred(&sid)
+                                    self.cmds.complete_deferred(&sid)
                                 } else {
-                                    cmds.peek_deferred(&sid).cloned()
+                                    self.cmds.peek_deferred(&sid).cloned()
                                 };
                                 if let Some(PendingCodexCall::Shell(shell)) = bg {
-                                    complete_shell(&mut turns, &mut prs, &shell, output, &ts);
+                                    complete_shell(
+                                        &mut self.turns,
+                                        &mut self.prs,
+                                        &shell,
+                                        output,
+                                        &ts,
+                                    );
                                 }
                             }
                         }
@@ -462,30 +489,92 @@ pub fn read(data: &str) -> Activity {
         }
     }
 
-    for (turn, end) in turns.iter_mut().zip(last_at.iter()) {
-        turn.secs = super::secs_between(&turn.at, end).unwrap_or(0);
-    }
-    let models = if !latest_model.is_empty() && (usage.input_total() > 0 || usage.output > 0) {
-        vec![ModelUsage {
-            name: latest_model.clone(),
-            cost_usd: 0.0,
-            input: usage.input_total(),
-            output: usage.output,
-        }]
-    } else {
-        Vec::new()
-    };
+    fn snapshot(&self) -> Activity {
+        let mut turns = self.turns.clone();
+        for (turn, end) in turns.iter_mut().zip(self.last_at.iter()) {
+            turn.secs = super::secs_between(&turn.at, end).unwrap_or(0);
+        }
+        let models = if !self.latest_model.is_empty()
+            && (self.usage.input_total() > 0 || self.usage.output > 0)
+        {
+            vec![ModelUsage {
+                name: self.latest_model.clone(),
+                cost_usd: 0.0,
+                input: self.usage.input_total(),
+                output: self.usage.output,
+            }]
+        } else {
+            Vec::new()
+        };
 
-    Activity {
-        turns,
-        usage,
-        models,
-        context: latest_context,
-        model: latest_model,
-        permission_mode,
-        prs,
-        ..Activity::default()
+        Activity {
+            turns,
+            usage: self.usage,
+            models,
+            context: self.latest_context,
+            model: self.latest_model.clone(),
+            permission_mode: self.permission_mode.clone(),
+            prs: self.prs.clone(),
+            ..Activity::default()
+        }
     }
+}
+
+/// Incremental Codex rollout activity scanner.
+///
+/// Tracks both `event_msg/user_message` and `response_item/message` user modes until the first
+/// `event_msg/user_message` arrives, at which point the fallback scanner is dropped so memory
+/// stays O(turns) rather than O(file size).
+#[derive(Clone)]
+pub(super) struct CodexActivityScanner {
+    event_core: CodexCore,
+    fallback_core: Option<CodexCore>,
+    seen_event_user: bool,
+}
+
+impl Default for CodexActivityScanner {
+    fn default() -> Self {
+        Self {
+            event_core: CodexCore::new(true),
+            fallback_core: Some(CodexCore::new(false)),
+            seen_event_user: false,
+        }
+    }
+}
+
+impl CodexActivityScanner {
+    pub(super) fn feed_lines(&mut self, data: &str) {
+        for line in data.lines() {
+            if !self.seen_event_user
+                && line.contains("\"event_msg\"")
+                && line.contains("\"user_message\"")
+            {
+                self.seen_event_user = true;
+                self.fallback_core = None;
+            }
+            self.event_core.feed_line(line);
+            if let Some(fb) = self.fallback_core.as_mut() {
+                fb.feed_line(line);
+            }
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> Activity {
+        if self.seen_event_user {
+            self.event_core.snapshot()
+        } else {
+            self.fallback_core
+                .as_ref()
+                .map_or_else(|| self.event_core.snapshot(), CodexCore::snapshot)
+        }
+    }
+}
+
+/// Parses an OpenAI Codex rollout JSONL transcript into the shared [`Activity`] feed.
+pub fn read(data: &str) -> Activity {
+    let mut scanner = CodexActivityScanner::default();
+    scanner.feed_lines(data);
+    scanner.snapshot()
 }
 
 #[cfg(test)]
@@ -702,5 +791,45 @@ mod tests {
         let act = crate::activity::read_for(AgentKind::Codex, &data);
         assert_eq!(act.turns[0].input, 500);
         assert_eq!(act.turns[0].output, 80);
+    }
+
+    #[test]
+    fn codex_activity_stream_matches_full_read_across_cuts() {
+        let lines_event = [
+            json!({"timestamp": "2026-12-01T10:00:00Z", "type": "session_meta", "payload": {"id": "s", "cwd": "/r"}}),
+            json!({"timestamp": "2026-12-01T10:00:01Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Dup user"}]}}),
+            json!({"timestamp": "2026-12-01T10:00:02Z", "type": "event_msg", "payload": {"type": "user_message", "message": "Real user"}}),
+            json!({"timestamp": "2026-12-01T10:00:03Z", "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done."}]}}),
+        ];
+        let lines_fallback = [
+            json!({"timestamp": "2026-12-01T10:00:00Z", "type": "session_meta", "payload": {"id": "s", "cwd": "/r"}}),
+            json!({"timestamp": "2026-12-01T10:00:01Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Fallback user"}]}}),
+            json!({"timestamp": "2026-12-01T10:00:03Z", "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Answer."}]}}),
+        ];
+        let dir = std::env::temp_dir().join(format!("pa-codex-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (tag, lines) in [
+            ("event", &lines_event[..]),
+            ("fallback", &lines_fallback[..]),
+        ] {
+            let full: String = lines.iter().map(|v| format!("{v}\n")).collect();
+            let want = read(&full);
+            let path = dir.join(format!("{tag}.jsonl"));
+            let mut stream = crate::activity::ActivityStream::for_kind(AgentKind::Codex);
+            let mut last = None;
+            for cut in [17, 63, 140, full.len()] {
+                let end = cut.min(full.len());
+                std::fs::write(&path, &full[..end]).unwrap();
+                last = stream.update_file(&path);
+            }
+            assert_eq!(last.unwrap(), want, "case {tag}");
+        }
+        let mut empty = crate::activity::ActivityStream::for_kind(AgentKind::Opencode);
+        let p = dir.join("event.jsonl");
+        assert_eq!(empty.update_file(&p).unwrap(), Activity::default());
+        let mut generic = crate::activity::ActivityStream::for_kind(AgentKind::Generic);
+        assert_eq!(generic.update_file(&p).unwrap(), Activity::default());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

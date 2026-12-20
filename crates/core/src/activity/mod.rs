@@ -545,13 +545,17 @@ impl ClaudeActivityScanner {
 enum ActivityScannerInner {
     Claude(ClaudeActivityScanner),
     Agy(agy::AgyActivityScanner),
+    Codex(Box<codex::CodexActivityScanner>),
+    Empty,
 }
 
 impl ActivityScannerInner {
     fn for_kind(kind: crate::agent::AgentKind) -> Self {
         match kind {
+            crate::agent::AgentKind::Claude => Self::Claude(ClaudeActivityScanner::new(false)),
             crate::agent::AgentKind::Agy => Self::Agy(agy::AgyActivityScanner::default()),
-            _ => Self::Claude(ClaudeActivityScanner::new(false)),
+            crate::agent::AgentKind::Codex => Self::Codex(Box::default()),
+            crate::agent::AgentKind::Opencode | crate::agent::AgentKind::Generic => Self::Empty,
         }
     }
 
@@ -559,6 +563,8 @@ impl ActivityScannerInner {
         match self {
             Self::Claude(s) => s.feed_lines(data),
             Self::Agy(s) => s.feed_lines(data),
+            Self::Codex(s) => s.feed_lines(data),
+            Self::Empty => {}
         }
     }
 
@@ -566,6 +572,8 @@ impl ActivityScannerInner {
         match self {
             Self::Claude(s) => s.snapshot(),
             Self::Agy(s) => s.snapshot(),
+            Self::Codex(s) => s.snapshot(),
+            Self::Empty => Activity::default(),
         }
     }
 }

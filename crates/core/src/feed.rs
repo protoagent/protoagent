@@ -969,6 +969,11 @@ impl Stream {
         self.kind = Some(kind);
     }
 
+    /// The explicit agent dialect configured for this stream, if any.
+    pub fn kind(&self) -> Option<crate::agent::AgentKind> {
+        self.kind
+    }
+
     /// Whether a partial (newline-unterminated) line is currently buffered.
     pub fn has_partial_line(&self) -> bool {
         !self.line.is_empty()

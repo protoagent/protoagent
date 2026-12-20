@@ -113,6 +113,17 @@ pub fn poll(
     heads: &[protoagent_protocol::GithubHead],
     focused: bool,
 ) -> View {
+    poll_with_changed(p, home, urls, heads, focused).0
+}
+
+/// Like [`poll`], also returning `true` when a network fetch updated cached entries.
+pub fn poll_with_changed(
+    p: &std::sync::Mutex<Poller>,
+    home: &std::path::Path,
+    urls: &[String],
+    heads: &[protoagent_protocol::GithubHead],
+    focused: bool,
+) -> (View, bool) {
     let now = crate::time::unix_now();
     let heads: Vec<_> = heads.iter().filter(|h| !h.branch.is_empty()).collect();
     // `git remote` runs outside the lock: other polls and the PR actions do not wait on it
@@ -244,11 +255,12 @@ pub fn poll(
             .filter_map(|h| Some((h.cwd.clone(), g.remotes.get(&h.cwd)?.0.clone())))
             .collect(),
     };
+    let changed = cache_to_save.is_some();
     drop(g);
     if let Some(snap) = cache_to_save {
         write_cache(home, &snap);
     }
-    view
+    (view, changed)
 }
 
 /// The node's validated client for an explicit action, connecting if needed.
