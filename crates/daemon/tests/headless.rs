@@ -167,3 +167,128 @@ fn a_real_headless_agy_answers() {
     conn.call_stop(&a.id).unwrap();
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// Stub `agy-stub` headless session: verifies turn state transitions across initial idle launch,
+/// user prompts, `step_update` output, closing-question `result`, follow-up turn, and fresh
+/// launch with an initial prompt.
+#[test]
+fn headless_agy_turn_state_tracks_prompts_step_updates_and_results() {
+    let home = common::temp_home("pa-headless-agy-turn");
+    let sock = home.join("daemon.sock");
+    let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
+    manager.start_background_tasks();
+    common::listen(&manager, &sock);
+    let proj = home.join("proj");
+    let agents = proj.join(".protoagent").join("agents.d");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join("agy-stub.toml"),
+        r#"name = "agy-stub"
+launch = '''sh -c 'while IFS= read -r line; do case "$line" in *"__ASK__"*) printf "{\"event\":\"step_update\",\"step_update\":{\"step_index\":1,\"state\":\"ACTIVE\",\"step_type\":\"tool\",\"tool_name\":\"read_file\"}}\n" ;; *"__QUESTION__"*) printf "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"Proceed?\"}}\n" ;; *"__DONE__"*) printf "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"All done.\"}}\n" ;; esac; done' --'''
+
+[detect]
+kind = "none"
+"#,
+    )
+    .unwrap();
+
+    let wd = proj.to_str().unwrap().to_string();
+    let mut conn = Connection::connect_to(&sock).unwrap();
+    let info_of = |conn: &mut Connection, id: &str| {
+        conn.list()
+            .unwrap()
+            .into_iter()
+            .find(|i| i.name == id)
+            .expect("session info")
+    };
+    let wait_state = |conn: &mut Connection,
+                      id: &str,
+                      what: &str,
+                      ok: &dyn Fn(&protoagent_protocol::SessionInfo) -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let s = info_of(conn, id);
+            if ok(&s) {
+                return s;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}: {s:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    // 1. Launched without a prompt -> starts idle.
+    let spec = NewAssignment {
+        name: "agy-no-prompt".into(),
+        agent: "agy-stub".into(),
+        headless: true,
+        ..Default::default()
+    };
+    let a = new_assignment(&mut conn, &wd, spec, true, None).unwrap();
+    wait_state(&mut conn, &a.id, "initial idle", &|s| {
+        s.status == Status::Running && s.idle && s.waiting_since.is_empty()
+    });
+
+    // 2. User prompt + step_update -> busy (Running).
+    let msg = protoagent_core::agent::AgentKind::Agy.headless_user_message("__ASK__");
+    conn.input(&a.id, msg.as_bytes()).unwrap();
+    wait_state(&mut conn, &a.id, "running after prompt", &|s| {
+        !s.idle && s.waiting_since.is_empty()
+    });
+
+    // 3. Result ending in a question -> idle + waiting_since set.
+    let q = protoagent_core::agent::AgentKind::Agy.headless_user_message("__QUESTION__");
+    conn.input(&a.id, q.as_bytes()).unwrap();
+    wait_state(&mut conn, &a.id, "waiting on closing question", &|s| {
+        s.idle && !s.waiting_since.is_empty()
+    });
+
+    // 4. Follow-up user message + step_update -> busy (Running), waiting cleared.
+    let msg2 = protoagent_core::agent::AgentKind::Agy.headless_user_message("__ASK__");
+    conn.input(&a.id, msg2.as_bytes()).unwrap();
+    wait_state(&mut conn, &a.id, "running after follow-up prompt", &|s| {
+        !s.idle && s.waiting_since.is_empty()
+    });
+
+    // 5. Plain result -> idle, waiting empty.
+    let done = protoagent_core::agent::AgentKind::Agy.headless_user_message("__DONE__");
+    conn.input(&a.id, done.as_bytes()).unwrap();
+    wait_state(&mut conn, &a.id, "idle after plain result", &|s| {
+        s.idle && s.waiting_since.is_empty()
+    });
+
+    // 5b. Non-TurnStart trigger -> stub emits step_update alone, flipping idle to false.
+    conn.input(&a.id, b"{\"event\":\"ping\",\"tag\":\"__ASK__\"}\n")
+        .unwrap();
+    wait_state(&mut conn, &a.id, "running from step_update alone", &|s| {
+        !s.idle && s.waiting_since.is_empty()
+    });
+    conn.input(&a.id, b"{\"event\":\"ping\",\"tag\":\"__DONE__\"}\n")
+        .unwrap();
+    wait_state(&mut conn, &a.id, "idle after second plain result", &|s| {
+        s.idle && s.waiting_since.is_empty()
+    });
+
+    conn.call_stop(&a.id).unwrap();
+
+    // 6. Fresh launch with an initial prompt -> immediately busy (idle == false).
+    let spec_with_prompt = NewAssignment {
+        name: "agy-with-prompt".into(),
+        agent: "agy-stub".into(),
+        prompt: "start working".into(),
+        headless: true,
+        ..Default::default()
+    };
+    let b = new_assignment(&mut conn, &wd, spec_with_prompt, true, None).unwrap();
+    let s = info_of(&mut conn, &b.id);
+    assert!(
+        !s.idle,
+        "fresh headless agy launch with prompt must start busy: {s:?}"
+    );
+    assert!(s.waiting_since.is_empty());
+
+    conn.call_stop(&b.id).unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+}

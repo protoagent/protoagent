@@ -769,9 +769,10 @@ impl Manager {
 
     pub fn session_write(&self, name: &str, data: &[u8]) -> anyhow::Result<()> {
         let (s, child) = self.running_child(name)?;
+        let turn_changed = s.user_input(data);
         child.write(data)?;
         s.queue_echo(data);
-        if s.user_input(data) {
+        if turn_changed {
             self.reg.notify();
         }
         Ok(())

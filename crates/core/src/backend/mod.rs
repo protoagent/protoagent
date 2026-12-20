@@ -460,6 +460,29 @@ mod tests {
     }
 
     #[test]
+    fn agy_headless_parses_step_update_and_result_events() {
+        let agy_hp = backend(AgentKind::Agy).headless().unwrap();
+
+        for line in [
+            r#"{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input"}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"parameters":{"Path":"/w/lib.rs"}}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Working"}}"#,
+        ] {
+            assert_eq!(
+                agy_hp.parse_event(line, false),
+                Some(HeadlessEvent::TurnStart),
+                "expected TurnStart for {line}"
+            );
+        }
+
+        let res = r#"{"event":"result","result":{"status":"SUCCESS","response":"Done."}}"#;
+        assert_eq!(
+            agy_hp.parse_event(res, false),
+            Some(HeadlessEvent::TurnEnd("Done.".into()))
+        );
+    }
+
+    #[test]
     fn store_for_detect_maps_all_detect_kinds() {
         assert!(store_for_detect(DetectKind::FileGlob).is_some());
         assert!(store_for_detect(DetectKind::Agy).is_some());

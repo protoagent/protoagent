@@ -154,6 +154,7 @@ impl Manager {
         // queued before the reader starts: the first message comes before any output
         if let Some(line) = &first_input {
             session.queue_echo(line.as_bytes());
+            session.user_input(line.as_bytes());
         }
         // the child is cloned out: `spawn_reader` reads `info`, and the lock order is
         // info, then child (`Registry` doc comment)

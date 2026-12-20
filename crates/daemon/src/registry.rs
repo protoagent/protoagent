@@ -437,7 +437,29 @@ impl Session {
         }
     }
 
+    /// Records user input sent to the session.
+    ///
+    /// For headless sessions, an NDJSON line that the backend recognizes as
+    /// [`protoagent_core::backend::HeadlessEvent::TurnStart`] immediately starts a turn
+    /// (`Event::Submit`) so the UI reflects busy state before the agent writes its first output
+    /// line. For PTY sessions (and non-turn-start headless input), strips passive focus/mouse
+    /// escapes and clears any active wait (`Event::Input`).
     pub fn user_input(&self, data: &[u8]) -> bool {
+        if self.headless {
+            if let Some(proto) = protoagent_core::backend::backend(self.kind).headless() {
+                if let Ok(text) = std::str::from_utf8(data) {
+                    if text.lines().any(|line| {
+                        line.trim_start().starts_with('{')
+                            && matches!(
+                                proto.parse_event(line, false),
+                                Some(protoagent_core::backend::HeadlessEvent::TurnStart)
+                            )
+                    }) {
+                        return self.on_turn(Event::Submit);
+                    }
+                }
+            }
+        }
         let mut rest = data;
         while let Some(r) = rest
             .strip_prefix(b"\x1b[I")
@@ -1467,6 +1489,47 @@ mod tests {
             s.snapshot().idle,
             "custom profile name with AgentKind::Agy should start idle via osc7501_turns"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headless_agy_user_input_transitions_idle_to_busy_on_turn_start() {
+        let dir = std::env::temp_dir().join(format!("pa-agy-input-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let info = SessionInfo {
+            name: "agy-headless".into(),
+            workdir: dir.display().to_string(),
+            status: Status::Running,
+            agent_kind: Some(protoagent_core::agent::AgentKind::Agy),
+            ..Default::default()
+        };
+        let s = Session {
+            headless: true,
+            kind: protoagent_core::agent::AgentKind::Agy,
+            ..Session::new("agy-headless", "agy", "agy", info, None, &dir)
+        };
+        assert!(s.snapshot().idle, "agy starts idle before any prompt");
+
+        // End a turn on a question so waiting_since is populated while idle.
+        assert!(s.on_turn(Event::TurnEnd("Continue?".into())));
+        let snap = s.snapshot();
+        assert!(snap.idle);
+        assert!(!snap.waiting_since.is_empty());
+
+        // Non-turn-start input clears waiting but keeps idle=true.
+        assert!(s.user_input(br#"{"event":"other"}"#));
+        let snap = s.snapshot();
+        assert!(snap.idle);
+        assert!(snap.waiting_since.is_empty());
+
+        // Restore closing question, then send a real user message.
+        assert!(s.on_turn(Event::TurnEnd("Ship it?".into())));
+        assert!(s.user_input(b"{\"event\":\"user\",\"message\":{\"content\":\"hi\"}}\n"));
+        let snap = s.snapshot();
+        assert!(!snap.idle, "user message must mark turn busy");
+        assert!(snap.waiting_since.is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

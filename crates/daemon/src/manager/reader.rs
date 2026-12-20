@@ -665,4 +665,42 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn agy_step_update_emits_turn_start_with_and_without_feed() {
+        let home = temp("agy-step-update");
+        let info = SessionInfo {
+            workdir: home.display().to_string(),
+            ..Default::default()
+        };
+        let s = Session {
+            headless: true,
+            kind: protoagent_core::agent::AgentKind::Agy,
+            ..Session::new("a", "agy", "agy", info, None, &home)
+        };
+        let mut scan = HeadlessStreamScanner::new(s.kind, true);
+
+        let step_line = br#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"read_file"}}"#;
+        let result_line =
+            br#"{"event":"result","result":{"status":"SUCCESS","response":"All good."}}"#;
+
+        // With `feed == None` (scanner path).
+        let (_, evs) =
+            s.record_output_with(&[step_line.as_slice(), b"\n"].concat(), Some(&mut scan));
+        assert_eq!(evs, vec![HeadlessEvent::TurnStart]);
+        let (_, evs) =
+            s.record_output_with(&[result_line.as_slice(), b"\n"].concat(), Some(&mut scan));
+        assert_eq!(evs, vec![HeadlessEvent::TurnEnd("All good.".into())]);
+
+        // With `feed == Some` (single-pass feed + scanner path).
+        let (_snap, _total, _sub) = s.attach_feed_snapshot();
+        let (_, evs) =
+            s.record_output_with(&[step_line.as_slice(), b"\n"].concat(), Some(&mut scan));
+        assert_eq!(evs, vec![HeadlessEvent::TurnStart]);
+        let (_, evs) =
+            s.record_output_with(&[result_line.as_slice(), b"\n"].concat(), Some(&mut scan));
+        assert_eq!(evs, vec![HeadlessEvent::TurnEnd("All good.".into())]);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
