@@ -442,22 +442,61 @@ impl Engine {
                 },
                 String::new(),
             ),
-            Action::CreateStep { step, spec } => (
-                FlightKind::CreateStep(step),
-                StepJob::CreateStep(Box::new(CreateStepJob {
-                    path: path.to_path_buf(),
-                    gen,
-                    step,
-                    pipeline_name: run.pipeline.name.clone(),
-                    is_run: matches!(run.pipeline.steps[step].kind, StepKind::Run { .. }),
-                    workdir: run.workdir.clone(),
-                    run_id: run.id.clone(),
-                    worktree: run.worktree.clone(),
-                    branch: run.branch.clone(),
-                    spec,
-                })),
-                String::new(),
-            ),
+            Action::CreateStep { step, mut spec } => {
+                let dir = PathBuf::from(pipeline::run_dir(run));
+                let checks: Vec<(usize, bool)> = (0..step)
+                    .filter(|&j| {
+                        matches!(
+                            run.steps[j].state,
+                            StepState::Done {
+                                assignment: Some(_),
+                                ..
+                            }
+                        )
+                    })
+                    .map(|j| {
+                        let p = dir.join(format!("handoff-{}.md", run.pipeline.steps[j].id));
+                        (j, p.exists())
+                    })
+                    .collect();
+                let changed = checks
+                    .iter()
+                    .any(|&(j, exists)| run.steps[j].has_handoff != Some(exists));
+                if changed {
+                    self.update(path, |r| {
+                        for (j, exists) in checks {
+                            r.steps[j].has_handoff = Some(exists);
+                        }
+                    });
+                }
+                let Some(run) = self.active.get(path) else {
+                    return StartOutcome::Skipped;
+                };
+                if spec.agent != "sh"
+                    && protoagent_core::agent::AgentKind::from_name(&spec.agent)
+                        .caps()
+                        .user_prompt
+                {
+                    spec.prompt = pipeline::render_prompt(run, step);
+                }
+                (
+                    FlightKind::CreateStep(step),
+                    StepJob::CreateStep(Box::new(CreateStepJob {
+                        path: path.to_path_buf(),
+                        gen,
+                        step,
+                        step_id: run.pipeline.steps[step].id.clone(),
+                        pipeline_name: run.pipeline.name.clone(),
+                        is_run: matches!(run.pipeline.steps[step].kind, StepKind::Run { .. }),
+                        workdir: run.workdir.clone(),
+                        run_id: run.id.clone(),
+                        worktree: run.worktree.clone(),
+                        branch: run.branch.clone(),
+                        spec,
+                    })),
+                    String::new(),
+                )
+            }
             Action::OpenStep { step, assignment } => {
                 let starting = matches!(
                     &run.steps[step].state,
@@ -565,12 +604,18 @@ impl Engine {
                     return;
                 };
                 match result {
-                    Ok((wt, br)) => {
+                    Ok((wt, br, base)) => {
                         if let Some(reply) = flight.delete_after.take() {
                             self.dispatch_delete(path, reply, None, Some((wt, br)));
                             return;
                         }
-                        self.update(&path, |r| (r.worktree, r.branch) = (wt, br));
+                        self.update(&path, |r| {
+                            r.worktree = wt;
+                            r.branch = br;
+                            if !base.is_empty() {
+                                r.base = base;
+                            }
+                        });
                         self.continue_flight(&path, flight.queued);
                     }
                     Err(e) => {

@@ -69,6 +69,7 @@ fn new_run(steps: Vec<Step>) -> Run {
         workdir: "/w".into(),
         worktree: String::new(),
         branch: String::new(),
+        base: String::new(),
         state: RunState::Running,
         cursor: 0,
         steps: vec![
@@ -77,6 +78,7 @@ fn new_run(steps: Vec<Step>) -> Run {
                 state: StepState::Pending,
                 pending_input: None,
                 prev_assignment: None,
+                has_handoff: None,
             };
             n
         ],
@@ -949,4 +951,63 @@ fn a_headless_step_needs_the_runs_consent() {
     assert!(on.headless);
     assert_eq!(on.args[..2], ["--model", "opus"]);
     assert!(on.prompt.ends_with(HEADLESS_CONTRACT), "{}", on.prompt);
+}
+
+#[test]
+fn render_prompt_substitutes_base_and_respects_has_handoff() {
+    let mut s2 = agent("code");
+    if let StepKind::Agent { prompt, .. } = &mut s2.kind {
+        *prompt = "Base={base}; prev={handoff}".into();
+    }
+    let mut r = new_run(vec![
+        agent("plan"),
+        cmd("test", "cargo test"),
+        on_fail(s2, "plan", 3),
+    ]);
+    r.base = "deadbeef1234".into();
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, _) = drive(&r, handoff(0));
+    let (mut r, _) = drive(&r, exited(1, 0));
+
+    // When `test` has no handoff file, `{handoff}` skips back to `plan`.
+    r.steps[0].has_handoff = Some(true);
+    r.steps[1].has_handoff = Some(false);
+    let p = render_prompt(&r, 2);
+    assert!(
+        p.starts_with("Base=deadbeef1234; prev=/w/.protoagent/runs/r1/handoff-plan.md\n\n"),
+        "{p}"
+    );
+
+    // When a run step wrote a handoff file, it is picked as the nearest handoff.
+    r.steps[1].has_handoff = Some(true);
+    let p = render_prompt(&r, 2);
+    assert!(
+        p.starts_with("Base=deadbeef1234; prev=/w/.protoagent/runs/r1/handoff-test.md\n\n"),
+        "{p}"
+    );
+
+    // When no earlier step has a handoff file, `{handoff}` is empty.
+    r.steps[0].has_handoff = Some(false);
+    r.steps[1].has_handoff = Some(false);
+    let p = render_prompt(&r, 2);
+    assert!(p.starts_with("Base=deadbeef1234; prev=\n\n"), "{p}");
+
+    // Empty base substitutes empty string.
+    r.base.clear();
+    let p = render_prompt(&r, 2);
+    assert!(p.starts_with("Base=; prev=\n\n"), "{p}");
+
+    // Loop-back resets `has_handoff` to `None` on cleared steps.
+    r.steps[1].has_handoff = Some(true);
+    r.steps[2].has_handoff = Some(false);
+    let (back, _) = drive(
+        &r,
+        Event::Blocked {
+            assignment: a(2),
+            reason: "retry".into(),
+        },
+    );
+    assert_eq!(back.cursor, 0);
+    assert_eq!(back.steps[1].has_handoff, None);
+    assert_eq!(back.steps[2].has_handoff, None);
 }

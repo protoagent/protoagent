@@ -61,6 +61,59 @@ impl Manager {
             "PROTOAGENT_HOME".into(),
             self.reg.home.to_string_lossy().into_owned(),
         );
+        if let Some(a) = assignment.as_ref().filter(|a| !a.run.is_empty()) {
+            let run_dir = std::path::Path::new(&a.workdir)
+                .join(".protoagent/runs")
+                .join(&a.run);
+            let run: Option<protoagent_core::pipeline::Run> =
+                std::fs::read(run_dir.join("run.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok());
+            let step_id = if !a.step.is_empty() {
+                a.step.clone()
+            } else {
+                run.as_ref()
+                    .and_then(|r| {
+                        r.steps
+                            .iter()
+                            .zip(&r.pipeline.steps)
+                            .find(|(s, _)| s.state.assignment() == Some(a.id.as_str()))
+                            .map(|(_, spec)| spec.id.clone())
+                    })
+                    .unwrap_or_default()
+            };
+            let attempt = run
+                .as_ref()
+                .and_then(|r| {
+                    let idx = if !step_id.is_empty() {
+                        r.pipeline.steps.iter().position(|p| p.id == step_id)
+                    } else {
+                        r.steps
+                            .iter()
+                            .position(|s| s.state.assignment() == Some(a.id.as_str()))
+                    }?;
+                    r.steps.get(idx).map(|s| s.attempt)
+                })
+                .unwrap_or(0);
+            let branch = if !a.branch.is_empty() {
+                a.branch.clone()
+            } else {
+                run.as_ref().map(|r| r.branch.clone()).unwrap_or_default()
+            };
+            let base = run.as_ref().map(|r| r.base.clone()).unwrap_or_default();
+            merged_env.insert(
+                "PROTOAGENT_RUN_DIR".into(),
+                run_dir.to_string_lossy().into_owned(),
+            );
+            merged_env.insert("PROTOAGENT_STEP".into(), step_id);
+            merged_env.insert("PROTOAGENT_ATTEMPT".into(), attempt.to_string());
+            merged_env.insert(
+                "PROTOAGENT_TASK".into(),
+                run_dir.join("task.md").to_string_lossy().into_owned(),
+            );
+            merged_env.insert("PROTOAGENT_BRANCH".into(), branch);
+            merged_env.insert("PROTOAGENT_BASE".into(), base);
+        }
 
         // id is unknown and the profile does not assign it (opencode) — snapshot before launch
         let discover_from = session_id

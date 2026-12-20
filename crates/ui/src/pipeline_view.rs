@@ -263,7 +263,7 @@ pub fn gate_handoff(run: &Run, i: usize) -> Option<String> {
                     assignment: Some(_),
                     ..
                 }
-            )
+            ) && s.has_handoff != Some(false)
         })
         .map(|(_, p)| format!("handoff-{}.md", p.id))
 }

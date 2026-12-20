@@ -50,6 +50,7 @@ pub fn render_prompt(run: &Run, step: usize) -> String {
     let dir = run_dir(run);
     let id = &run.pipeline.steps[step].id;
     // the nearest earlier step that ended with a session (a gate leaves no handoff)
+    // and whose handoff file exists (or was not yet checked on disk)
     let handoff = run.steps[..step]
         .iter()
         .zip(&run.pipeline.steps)
@@ -61,7 +62,7 @@ pub fn render_prompt(run: &Run, step: usize) -> String {
                     assignment: Some(_),
                     ..
                 }
-            )
+            ) && s.has_handoff != Some(false)
         })
         .map(|(_, p)| format!("{dir}/handoff-{}.md", p.id))
         .unwrap_or_default();
@@ -75,7 +76,8 @@ pub fn render_prompt(run: &Run, step: usize) -> String {
         .replace("{task}", &format!("{dir}/task.md"))
         .replace("{handoff}", &handoff)
         .replace("{feedback}", &feedback)
-        .replace("{run_dir}", &dir);
+        .replace("{run_dir}", &dir)
+        .replace("{base}", &run.base);
     let mut contract = STEP_CONTRACT
         .replace("{run_dir}", &dir)
         .replace("{step}", id);
@@ -527,6 +529,7 @@ impl Step {
                 s.prev_assignment = Some(a.clone());
             }
             s.state = StepState::Pending;
+            s.has_handoff = None;
         }
         self.log(Some(t), "returned", &from);
         self.restart(t);

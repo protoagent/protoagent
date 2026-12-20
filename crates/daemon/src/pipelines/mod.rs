@@ -128,6 +128,7 @@ impl Manager {
         let dir = runs_dir(&wd).join(&id);
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("task.md"), task)?;
+        let base = crate::assignments::git(&wd, &["rev-parse", "HEAD"]).unwrap_or_default();
         let run = Run {
             v: 1,
             id,
@@ -138,6 +139,7 @@ impl Manager {
                     state: StepState::Pending,
                     pending_input: None,
                     prev_assignment: None,
+                    has_handoff: None,
                 };
                 spec.steps.len()
             ],
@@ -145,6 +147,7 @@ impl Manager {
             workdir: wds,
             worktree: String::new(),
             branch: String::new(),
+            base,
             state: RunState::Running,
             cursor: 0,
             history: Vec::new(),

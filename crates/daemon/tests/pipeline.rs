@@ -707,3 +707,208 @@ run = "sh .protoagent/steps/check.sh"
         "tampered step script must not have executed"
     );
 }
+
+fn init_git_repo(dir: &std::path::Path) -> String {
+    let run_git = |args: &[&str]| -> String {
+        let out = protoagent_sys::output(
+            std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-C",
+                ])
+                .arg(dir)
+                .args(args),
+        )
+        .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(&["init", "-q", "-b", "main"]);
+    run_git(&["commit", "-q", "--allow-empty", "-m", "init"]);
+    run_git(&["rev-parse", "HEAD"])
+}
+
+/// A1/V5: run steps receive `PROTOAGENT_RUN_DIR/STEP/ATTEMPT/TASK/BRANCH/BASE` and persist
+/// `Assignment.step` and `Run.base`, updating `PROTOAGENT_ATTEMPT` on `on_fail` loop-back.
+#[test]
+fn run_step_env_and_assignment_step() {
+    let toml = r#"
+name = "envtest"
+worktree = true
+
+[[step]]
+id = "prep"
+run = "printf '%s\n%s\n%s\n%s\n%s\n%s\n' \"$PROTOAGENT_RUN_DIR\" \"$PROTOAGENT_STEP\" \"$PROTOAGENT_ATTEMPT\" \"$PROTOAGENT_TASK\" \"$PROTOAGENT_BRANCH\" \"$PROTOAGENT_BASE\" > \"$PROTOAGENT_RUN_DIR/prep-$PROTOAGENT_ATTEMPT.env\""
+
+[[step]]
+id = "check"
+run = "printf '%s\n%s\n%s\n%s\n%s\n%s\n' \"$PROTOAGENT_RUN_DIR\" \"$PROTOAGENT_STEP\" \"$PROTOAGENT_ATTEMPT\" \"$PROTOAGENT_TASK\" \"$PROTOAGENT_BRANCH\" \"$PROTOAGENT_BASE\" > \"$PROTOAGENT_RUN_DIR/check-$PROTOAGENT_ATTEMPT.env\"; if [ ! -f \"$PROTOAGENT_RUN_DIR/fail-once\" ]; then touch \"$PROTOAGENT_RUN_DIR/fail-once\"; exit 1; fi"
+on_fail = "prep"
+max_attempts = 2
+"#;
+    let s = setup("pa-pipe-env", "envtest", toml);
+    let head = init_git_repo(&s.proj);
+    let _d = start(&s);
+
+    let r = conn(&s)
+        .run_start(&s.wd, "envtest", "check env task", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let r = wait_run(&s, &id, "envtest done", |r| r["state"] == "done");
+
+    let run_dir = s.proj.join(".protoagent/runs").join(&id);
+    let run_dir_s = run_dir.to_string_lossy().to_string();
+    let task_s = run_dir.join("task.md").to_string_lossy().to_string();
+    let branch = r["branch"].as_str().unwrap();
+    assert!(!branch.is_empty(), "{r}");
+    assert_eq!(r["base"].as_str(), Some(head.as_str()), "{r}");
+
+    let check_lines = |file: &str, step: &str, attempt: &str| {
+        let text = std::fs::read_to_string(run_dir.join(file)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                run_dir_s.as_str(),
+                step,
+                attempt,
+                task_s.as_str(),
+                branch,
+                head.as_str()
+            ],
+            "{file}: {text}"
+        );
+    };
+    check_lines("prep-0.env", "prep", "0");
+    check_lines("prep-1.env", "prep", "1");
+    check_lines("check-0.env", "check", "0");
+    assert_eq!(
+        std::fs::read_to_string(run_dir.join("task.md")).unwrap(),
+        "check env task"
+    );
+
+    let check_assign = r["steps"][1]["assignment"].as_str().unwrap();
+    let saved = protoagent_core::store::read_assignment(&s.proj, check_assign).unwrap();
+    assert_eq!(saved.step, "check");
+    let prep_assign = r["steps"][0]["assignment"].as_str().unwrap();
+    let saved_prep = protoagent_core::store::read_assignment(&s.proj, prep_assign).unwrap();
+    assert_eq!(saved_prep.step, "prep");
+}
+
+/// A1/V5: `{base}` renders in agent prompts (including step 0 with `worktree = true`) and
+/// `{handoff}` resolves to the nearest done step with an existing `handoff-<id>.md`.
+#[test]
+fn agent_prompt_resolves_base_and_existing_handoff() {
+    let toml_skip = r#"
+name = "hoffskip"
+worktree = true
+
+[[step]]
+id = "plan"
+agent = "claude"
+prompt = "Base={base}"
+
+[[step]]
+id = "test"
+run = "exit 0"
+
+[[step]]
+id = "code"
+agent = "claude"
+prompt = "Base={base} Handoff={handoff}"
+"#;
+    let s = setup("pa-pipe-hoff", "hoffskip", toml_skip);
+    std::fs::write(
+        s.proj.join(".protoagent/agents.d/claude.toml"),
+        "name = \"claude\"\nlaunch = \"sh -c 'sleep 100' --\"\n\n[detect]\nkind = \"none\"\n",
+    )
+    .unwrap();
+    let toml_run_handoff = r#"
+name = "hoffrun"
+worktree = true
+
+[[step]]
+id = "gen"
+run = "printf 'generated' > \"$PROTOAGENT_RUN_DIR/handoff-gen.md\""
+
+[[step]]
+id = "code"
+agent = "claude"
+prompt = "Base={base} Handoff={handoff}"
+"#;
+    std::fs::write(
+        s.proj.join(".protoagent/pipelines/hoffrun.toml"),
+        toml_run_handoff,
+    )
+    .unwrap();
+    let head = init_git_repo(&s.proj);
+    let _d = start(&s);
+
+    // Run 1: `test` writes no handoff file -> `code` receives `handoff-plan.md`.
+    let r = conn(&s)
+        .run_start(&s.wd, "hoffskip", "t1", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let run_dir = s.proj.join(".protoagent/runs").join(&id);
+    let r = wait_run(&s, &id, "plan running", |r| step_state(r, 0) == "running");
+    let plan_a = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+    let plan_saved = protoagent_core::store::read_assignment(&s.proj, &plan_a).unwrap();
+    assert_eq!(plan_saved.step, "plan");
+    assert!(
+        plan_saved.prompt.starts_with(&format!("Base={head}\n\n")),
+        "{}",
+        plan_saved.prompt
+    );
+
+    std::fs::write(run_dir.join("handoff-plan.md"), "plan summary\n").unwrap();
+    conn(&s).handoff(&plan_a, None).unwrap();
+
+    let r = wait_run(&s, &id, "code running", |r| step_state(r, 2) == "running");
+    let code_a = r["steps"][2]["assignment"].as_str().unwrap().to_string();
+    let code_saved = protoagent_core::store::read_assignment(&s.proj, &code_a).unwrap();
+    assert_eq!(code_saved.step, "code");
+    let expected = format!(
+        "Base={head} Handoff={}\n\n",
+        run_dir.join("handoff-plan.md").display()
+    );
+    assert!(
+        code_saved.prompt.starts_with(&expected),
+        "expected prefix {expected:?}, got {:?}",
+        code_saved.prompt
+    );
+    assert!(
+        !code_saved.prompt.contains("handoff-test.md"),
+        "{}",
+        code_saved.prompt
+    );
+    conn(&s).handoff(&code_a, None).unwrap();
+    wait_run(&s, &id, "hoffskip done", |r| r["state"] == "done");
+
+    // Run 2: `gen` (a run step) writes `handoff-gen.md` -> `code` receives it.
+    let r2 = conn(&s)
+        .run_start(&s.wd, "hoffrun", "t2", true, false)
+        .unwrap();
+    let id2 = r2["id"].as_str().unwrap().to_string();
+    let run_dir2 = s.proj.join(".protoagent/runs").join(&id2);
+    let r2 = wait_run(&s, &id2, "hoffrun code running", |r| {
+        step_state(r, 1) == "running"
+    });
+    let code2_a = r2["steps"][1]["assignment"].as_str().unwrap().to_string();
+    let code2_saved = protoagent_core::store::read_assignment(&s.proj, &code2_a).unwrap();
+    let expected2 = format!(
+        "Base={head} Handoff={}\n\n",
+        run_dir2.join("handoff-gen.md").display()
+    );
+    assert!(
+        code2_saved.prompt.starts_with(&expected2),
+        "expected prefix {expected2:?}, got {:?}",
+        code2_saved.prompt
+    );
+    conn(&s).handoff(&code2_a, None).unwrap();
+    wait_run(&s, &id2, "hoffrun done", |r| r["state"] == "done");
+}

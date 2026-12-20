@@ -14,6 +14,7 @@ pub(super) struct CreateStepJob {
     pub(super) path: PathBuf,
     pub(super) gen: u64,
     pub(super) step: usize,
+    pub(super) step_id: String,
     pub(super) pipeline_name: String,
     pub(super) is_run: bool,
     pub(super) workdir: String,
@@ -71,7 +72,7 @@ pub(super) enum Done {
     Worktree {
         path: PathBuf,
         gen: u64,
-        result: anyhow::Result<(String, String)>,
+        result: anyhow::Result<(String, String, String)>,
     },
     StepCreated {
         path: PathBuf,
@@ -171,16 +172,20 @@ fn run_step_job(m: &Manager, job: StepJob) -> Done {
             workdir,
             name,
             id,
-        } => Done::Worktree {
-            path,
-            gen,
-            result: crate::assignments::add_worktree(&workdir, &name, &id),
-        },
+        } => {
+            let result = crate::assignments::add_worktree(&workdir, &name, &id).map(|(wt, br)| {
+                let base = crate::assignments::git(Path::new(&wt), &["rev-parse", "HEAD"])
+                    .unwrap_or_default();
+                (wt, br, base)
+            });
+            Done::Worktree { path, gen, result }
+        }
         StepJob::CreateStep(job) => {
             let CreateStepJob {
                 path,
                 gen,
                 step,
+                step_id,
                 pipeline_name,
                 is_run,
                 workdir,
@@ -195,7 +200,7 @@ fn run_step_job(m: &Manager, job: StepJob) -> Done {
                 Ok(())
             }
             .and_then(|()| {
-                m.assignment_new_step(&workdir, spec, &run_id, &worktree, &branch)
+                m.assignment_new_step(&workdir, spec, &run_id, &step_id, &worktree, &branch)
                     .map(|a| a.id)
             });
             Done::StepCreated {
