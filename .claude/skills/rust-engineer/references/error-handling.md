@@ -1,198 +1,104 @@
 # Error Handling in Rust
 
-## Result and Option Basics
+> **`protoagent` Rule (`ARCHITECTURE.md` §5.1, §5.3):**
+> - Use **`thiserror`** when the caller matches error variants (`protocol`, daemon error codes).
+> - Use **`anyhow::Result`** with `.context(...)` everywhere else (`core`, `cli`).
+> - **`lock().unwrap()`** (and `RwLock`/`Condvar` waits) stay — a poisoned mutex is a bug and the
+>   daemon is crash-only.
+> - Any other `unwrap()` in non-test code must become `?`, a default value, or
+>   `expect("why it cannot fail")`.
+
+## `Result` and `Option` Basics
 
 ```rust
-// Result: operation that can fail
-fn divide(a: f64, b: f64) -> Result<f64, String> {
-    if b == 0.0 {
-        Err("Division by zero".to_string())
-    } else {
-        Ok(a / b)
-    }
+fn divide(a: f64, b: f64) -> Option<f64> {
+    (b != 0.0).then_some(a / b)
 }
 
-// Option: value that might be absent
-fn find_user(id: u64) -> Option<User> {
-    if id == 1 {
-        Some(User { id, name: "Alice".to_string() })
-    } else {
-        None
-    }
+fn find_user(id: u64) -> Option<&'static str> {
+    (id == 1).then_some("Alice")
 }
 
-// Using ? operator for propagation
-fn calculate(a: f64, b: f64, c: f64) -> Result<f64, String> {
-    let x = divide(a, b)?;  // Returns Err early if division fails
-    let y = divide(x, c)?;
-    Ok(y)
+// Propagate with `?`
+fn calculate(a: f64, b: f64, c: f64) -> Option<f64> {
+    let x = divide(a, b)?;
+    divide(x, c)
 }
 ```
 
-## Custom Error Types
-
-```rust
-use std::fmt;
-
-// Manual error type
-#[derive(Debug)]
-enum AppError {
-    NotFound(String),
-    InvalidInput(String),
-    DatabaseError(String),
-}
-
-impl fmt::Display for AppError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            AppError::NotFound(msg) => write!(f, "Not found: {}", msg),
-            AppError::InvalidInput(msg) => write!(f, "Invalid input: {}", msg),
-            AppError::DatabaseError(msg) => write!(f, "Database error: {}", msg),
-        }
-    }
-}
-
-impl std::error::Error for AppError {}
-
-// Usage
-fn get_user(id: u64) -> Result<User, AppError> {
-    if id == 0 {
-        return Err(AppError::InvalidInput("ID cannot be zero".to_string()));
-    }
-    // ... fetch user
-    Err(AppError::NotFound(format!("User {} not found", id)))
-}
-```
-
-## Using thiserror
+## Using `thiserror` (Structured Errors)
 
 ```rust
 use thiserror::Error;
 
 #[derive(Error, Debug)]
-enum DataError {
-    #[error("Data not found: {0}")]
+pub enum DataError {
+    #[error("data not found: {0}")]
     NotFound(String),
 
-    #[error("Invalid ID: {id}, reason: {reason}")]
+    #[error("invalid id {id}: {reason}")]
     InvalidId { id: u64, reason: String },
 
-    #[error("IO error")]
+    #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
-    #[error("Parse error")]
-    Parse(#[from] std::num::ParseIntError),
+    #[error("parse integer error: {0}")]
+    ParseInt(#[from] std::num::ParseIntError),
 
-    #[error("Database error: {0}")]
-    Database(#[from] sqlx::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
 }
 
-// Usage with automatic conversions
-fn read_config(path: &str) -> Result<Config, DataError> {
-    let content = std::fs::read_to_string(path)?;  // Auto-converts io::Error
-    let port: u16 = content.parse()?;  // Auto-converts ParseIntError
-    Ok(Config { port })
+fn read_port(path: &std::path::Path) -> Result<u16, DataError> {
+    let content = std::fs::read_to_string(path)?;
+    let port: u16 = content.trim().parse()?;
+    Ok(port)
 }
 ```
 
-## Using anyhow for Applications
+## Using `anyhow` (Context-Rich Propagation)
 
 ```rust
-use anyhow::{Result, Context, bail, ensure};
+use anyhow::{bail, ensure, Context, Result};
 
-// Simple error handling for applications
-fn process_file(path: &str) -> Result<()> {
+fn process_file(path: &std::path::Path) -> Result<String> {
     let content = std::fs::read_to_string(path)
-        .context(format!("Failed to read file: {}", path))?;
+        .with_context(|| format!("read file {}", path.display()))?;
 
-    ensure!(!content.is_empty(), "File is empty");
+    ensure!(!content.is_empty(), "file {} is empty", path.display());
 
-    if content.len() > 1000 {
-        bail!("File too large");
+    if content.len() > 1_000_000 {
+        bail!("file {} exceeds size limit", path.display());
     }
 
-    // Process content...
-    Ok(())
-}
-
-// Adding context to errors
-fn main() -> Result<()> {
-    process_file("config.txt")
-        .context("Failed to process configuration")?;
-    Ok(())
+    Ok(content)
 }
 ```
 
-## Option Combinators
+## `Option` and `Result` Combinators
 
 ```rust
-// map: transform Option<T> to Option<U>
-let num: Option<i32> = Some(5);
-let doubled = num.map(|n| n * 2);  // Some(10)
-
-// and_then: chain operations
-let result = Some(5)
-    .and_then(|n| if n > 0 { Some(n * 2) } else { None })
-    .and_then(|n| Some(n + 1));  // Some(11)
-
-// or: provide alternative
-let value = None.or(Some(42));  // Some(42)
-
-// unwrap_or: provide default
-let value = None.unwrap_or(42);  // 42
-
-// unwrap_or_else: compute default lazily
-let value = None.unwrap_or_else(|| expensive_computation());
-
-// filter: conditional None
-let num = Some(5).filter(|&n| n > 10);  // None
-
-// Pattern matching
-match find_user(1) {
-    Some(user) => println!("Found: {}", user.name),
-    None => println!("User not found"),
+fn option_examples() {
+    let num: Option<i32> = Some(5);
+    let _doubled = num.map(|n| n * 2);
+    let _chained = num.filter(|&n| n > 0).map(|n| n + 1);
+    let _fallback = None::<i32>.unwrap_or(42);
+    let _lazy = None::<i32>.unwrap_or_else(|| 21 * 2);
 }
 
-// if let for simple cases
-if let Some(user) = find_user(1) {
-    println!("Found: {}", user.name);
+fn result_examples(raw: &str) -> Result<i32, std::num::ParseIntError> {
+    let parsed = raw.trim().parse::<i32>()?;
+    Ok(parsed * 2)
+}
+
+fn expect_with_invariant() -> u16 {
+    let raw = "8080";
+    // Acceptable only when the invariant is provably guaranteed here.
+    raw.parse().expect("hardcoded port literal is valid u16")
 }
 ```
 
-## Result Combinators
-
-```rust
-// map: transform Ok value
-let result: Result<i32, String> = Ok(5);
-let doubled = result.map(|n| n * 2);  // Ok(10)
-
-// map_err: transform error
-let result: Result<i32, &str> = Err("error");
-let mapped = result.map_err(|e| e.to_uppercase());  // Err("ERROR")
-
-// and_then: chain fallible operations
-fn parse_then_double(s: &str) -> Result<i32, std::num::ParseIntError> {
-    s.parse::<i32>()
-        .and_then(|n| Ok(n * 2))
-}
-
-// or_else: provide alternative computation
-let result = Err("error").or_else(|_| Ok(42));  // Ok(42)
-
-// unwrap_or: provide default
-let value = Err("error").unwrap_or(42);  // 42
-
-// expect: unwrap with custom panic message
-let value = result.expect("Failed to parse number");
-
-// Pattern matching
-match divide(10.0, 2.0) {
-    Ok(result) => println!("Result: {}", result),
-    Err(e) => eprintln!("Error: {}", e),
-}
-```
-
-## Error Conversion and From Trait
+## Error Conversion (`From` / `ok_or`)
 
 ```rust
 use std::io;
@@ -206,80 +112,48 @@ enum MyError {
 
 impl From<io::Error> for MyError {
     fn from(err: io::Error) -> Self {
-        MyError::Io(err)
+        Self::Io(err)
     }
 }
 
 impl From<ParseIntError> for MyError {
     fn from(err: ParseIntError) -> Self {
-        MyError::Parse(err)
+        Self::Parse(err)
     }
 }
 
-// Now ? operator works with automatic conversion
-fn read_and_parse(path: &str) -> Result<i32, MyError> {
-    let content = std::fs::read_to_string(path)?;  // io::Error -> MyError
-    let number = content.trim().parse()?;  // ParseIntError -> MyError
+fn read_and_parse(path: &std::path::Path) -> Result<i32, MyError> {
+    let content = std::fs::read_to_string(path)?;
+    let number = content.trim().parse()?;
     Ok(number)
 }
 ```
 
-## Advanced Error Patterns
+## Backtrace (Stable Since Rust 1.65)
 
 ```rust
-// Multiple error sources with Box<dyn Error>
-use std::error::Error;
+use std::backtrace::Backtrace;
 
-fn complex_operation() -> Result<String, Box<dyn Error>> {
-    let file = std::fs::read_to_string("data.txt")?;
-    let number: i32 = file.trim().parse()?;
-    Ok(format!("Number: {}", number))
-}
-
-// Error with backtrace (nightly)
 #[derive(Debug)]
 struct DetailedError {
     message: String,
-    backtrace: std::backtrace::Backtrace,
+    backtrace: Backtrace,
 }
 
 impl DetailedError {
     fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            backtrace: std::backtrace::Backtrace::capture(),
+            backtrace: Backtrace::capture(),
         }
     }
 }
-
-// Recoverable vs unrecoverable errors
-fn might_fail(value: i32) -> Result<i32, String> {
-    if value < 0 {
-        Err("Negative value".to_string())  // Recoverable
-    } else if value > 1000 {
-        panic!("Value too large!");  // Unrecoverable
-    } else {
-        Ok(value * 2)
-    }
-}
-```
-
-## Try Blocks (Nightly)
-
-```rust
-#![feature(try_blocks)]
-
-// Try block for localized error handling
-let result: Result<i32, Box<dyn Error>> = try {
-    let file = std::fs::read_to_string("config.txt")?;
-    let num: i32 = file.trim().parse()?;
-    num * 2
-};
 ```
 
 ## Error Context Pattern
 
 ```rust
+use std::error::Error;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -303,32 +177,16 @@ impl ContextError {
         self
     }
 }
-
-// Extension trait for adding context
-trait Context<T> {
-    fn context(self, message: impl Into<String>) -> Result<T, ContextError>;
-}
-
-impl<T, E: Error + Send + Sync + 'static> Context<T> for Result<T, E> {
-    fn context(self, message: impl Into<String>) -> Result<T, ContextError> {
-        self.map_err(|e| ContextError::new(message).with_source(e))
-    }
-}
 ```
 
 ## Best Practices
 
-- Use Result for recoverable errors, panic! for unrecoverable bugs
-- Prefer ? operator over unwrap() in production code
-- Use expect() with descriptive messages instead of unwrap()
-- Use thiserror for libraries (structured errors)
-- Use anyhow for applications (simple error handling)
-- Implement std::error::Error trait for custom error types
-- Add context to errors as they propagate up the stack
-- Use #[from] in thiserror for automatic conversions
-- Document error conditions in function documentation
-- Use Option::ok_or() to convert Option to Result
-- Use Result::ok() to convert Result to Option (discarding error)
-- Avoid String as error type (use custom types instead)
-- Use ensure! and bail! from anyhow for cleaner checks
-- Log errors at boundaries, return them in library code
+- Use `Result` for recoverable errors, `panic!` only for unrecoverable bugs
+- Keep `lock().unwrap()` (and `RwLock`/`Condvar` waits) in `protoagent` (crash-only daemon)
+- Avoid non-lock `unwrap()` in non-test code: use `?`, a default, or `expect("why it cannot fail")`
+- Use `thiserror` when callers match variants; use `anyhow::Result` + `.with_context(...)` otherwise
+- Avoid `String` and `Box<dyn Error>` as public error types in `protoagent` crates
+- Use `Option::ok_or` / `ok_or_else` to convert `Option` to `Result`
+- Use `ensure!` and `bail!` from `anyhow` for concise invariant checks
+- Document error conditions on public functions returning `Result`
+- Log errors at boundaries (server/CLI/UI edge), return them from library code

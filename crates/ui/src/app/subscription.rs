@@ -178,6 +178,12 @@ impl App {
                 _ => None,
             }));
         }
+        if self.tab_drag.has_edge_scroll() {
+            subs.push(
+                iced::time::every(std::time::Duration::from_millis(32))
+                    .map(|_| Msg::Pane(PaneMsg::StripAutoScroll)),
+            );
+        }
         if !self.files.drag.is_idle() {
             subs.push(iced::event::listen_with(|e, _, _| match e {
                 iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
