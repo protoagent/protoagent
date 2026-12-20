@@ -147,6 +147,38 @@ fn tabs_reorder() {
     assert_eq!(ws.focused_key(), Some(&a));
 }
 
+#[test]
+fn reorder_tab_and_restore_preview() {
+    let p = ProjectKey::local("/p");
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(SessionKey::local);
+    let mut ws = Workspace::default();
+    for k in [&a, &b] {
+        ws.open(&p, k, None);
+    }
+    ws.preview(&p, &c);
+    let (pane, _) = ws.locate(&a).expect("a is open");
+    // No-op guards
+    assert!(!ws.reorder_tab(pane, 0, 0));
+    assert!(!ws.reorder_tab(pane, 0, 10));
+    assert!(!ws.reorder_tab(pane, 10, 0));
+    // Move `a` right to index 2: c stays preview
+    assert!(ws.reorder_tab(pane, 0, 2));
+    assert_eq!(tabs(&ws), [vec!["b", "c", "a"]]);
+    assert_eq!(ws.focused_key(), Some(&a));
+    assert!(ws.is_preview(&c), "other tab's preview marker stays");
+    // Move `a` left to index 0
+    assert!(ws.reorder_tab(pane, 2, 0));
+    assert_eq!(tabs(&ws), [vec!["a", "b", "c"]]);
+    assert_eq!(ws.focused_key(), Some(&a));
+    // Pin `c` then restore preview; absent session `d` is ignored
+    ws.pin(&c);
+    assert!(!ws.is_preview(&c));
+    ws.restore_preview(pane, &d);
+    assert!(!ws.is_preview(&d) && !ws.is_preview(&c));
+    ws.restore_preview(pane, &c);
+    assert!(ws.is_preview(&c));
+}
+
 /// Rail clicks share one preview tab; an open, a drag or a double click keeps it; the
 /// preview survives a save; "close others" leaves one tab.
 #[test]

@@ -238,6 +238,36 @@ impl Workspace {
         }
     }
 
+    /// Move tab `from` to index `to` within group `at`, keeping it active and focused.
+    /// Does not touch `grp.preview` (which is keyed by `SessionKey`).
+    pub fn reorder_tab(&mut self, at: At, from: usize, to: usize) -> bool {
+        let already_focused = self.focus_at() == Some(at);
+        let Some(grp) = self.get_mut(at) else {
+            return false;
+        };
+        let len = grp.tabs.len();
+        if from >= len || to >= len || from == to {
+            return false;
+        }
+        let was_active = grp.active == from;
+        let moved = grp.tabs.remove(from);
+        grp.tabs.insert(to, moved);
+        grp.active = to;
+        if !(already_focused && was_active) {
+            self.focus(at);
+        }
+        true
+    }
+
+    /// Restore `session` as group `at`'s preview tab if it is still in that group.
+    pub fn restore_preview(&mut self, at: At, session: &SessionKey) {
+        if let Some(grp) = self.get_mut(at) {
+            if grp.tabs.contains(session) {
+                grp.preview = Some(session.clone());
+            }
+        }
+    }
+
     /// Whether a session's tab is a preview.
     pub fn is_preview(&self, session: &SessionKey) -> bool {
         (self.areas.values())

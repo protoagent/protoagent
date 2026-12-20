@@ -593,11 +593,16 @@ impl App {
         // the same for a widget's redraw (wheel, selection, link hover), its typed input and a
         // key `handle_key` hands on (a second update per keystroke): their handlers change no
         // App state the tail reads
-        // and a tab strip's scroll (many per second from a touchpad): it moves only `strips`
+        // and a tab strip's scroll / live drag / ghost pointer (many per second)
         if let Msg::Term(
             TermMsg::Key(_) | TermMsg::Widget(_, TermWidgetMsg::Changed | TermWidgetMsg::Input(_)),
         )
-        | Msg::Pane(PaneMsg::TabScroll(..)) = msg
+        | Msg::Pane(
+            PaneMsg::TabScroll(..)
+            | PaneMsg::StripDrag { .. }
+            | PaneMsg::StripAutoScroll
+            | PaneMsg::Pointer(..),
+        ) = msg
         {
             return self.handle(msg);
         }
