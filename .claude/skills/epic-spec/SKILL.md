@@ -5,8 +5,9 @@ description: Plan and track a multi-PR feature or cross-crate epic using a light
 
 # Epic spec
 
-Plan and execute a large feature or cross-crate epic with minimal ceremony while keeping `docs/`
-as the single source of truth. Follow `CLAUDE.md` and `docs/ARCHITECTURE.md`.
+Work as `/rust-engineer` when designing and writing Rust code. Plan and execute a large feature or
+cross-crate epic with minimal ceremony while keeping `docs/` as the single source of truth. Follow
+`CLAUDE.md` and `docs/ARCHITECTURE.md`.
 
 ## When to use / skip
 
@@ -68,7 +69,7 @@ output) after actually running `verify`.
    in `core`/`daemon`, `target_os` in `crates/sys`, lock order, frozen v1 formats, UI tokens and
    snapshots) and `CLAUDE.md` engineering lessons. Wait for owner sign-off before coding.
 4. **Execute by Waves** — Implement one wave per worktree/PR in a fresh context:
-   - Read `spec.md` and `contract.json` from `$PACK_DIR`.
+   - Work as `/rust-engineer`: read `spec.md` and `contract.json` from `$PACK_DIR`.
    - Run every wave criterion's `verify` command (`env -u CLAUDE_CODE_SESSION_ID` for Cargo tests;
      wgpu tests with `--nocapture` and confirm no `"skipped"` line; if touching `crates/core`,
      also run `cargo clippy -p protoagent-core --no-default-features --all-targets -- -D warnings`).
