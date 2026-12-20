@@ -52,5 +52,21 @@
     "mem_max": "",
     "star": false,
     "last_run_at": ""
+  },
+  {
+    "id": "a4f7c2e1",
+    "name": "Release",
+    "agent": "claude",
+    "prompt": "/release",
+    "args": [
+      "--model",
+      "opus",
+      "--effort",
+      "high"
+    ],
+    "worktree": false,
+    "mem_max": "",
+    "star": false,
+    "last_run_at": ""
   }
 ]

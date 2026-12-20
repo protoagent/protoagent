@@ -22,6 +22,7 @@ jobs:
     outputs:
       version: ${{ steps.ver.outputs.version }}
       tag: ${{ steps.ver.outputs.tag }}
+      prerelease: ${{ steps.ver.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
       - id: ver
@@ -34,8 +35,13 @@ jobs:
             tag="${{ inputs.tag }}"
             tag="${tag:-v$v}"
           fi
+          case "$v" in
+            *-*) prerelease=true ;;
+            *) prerelease=false ;;
+          esac
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
 
   build-linux:
     needs: prepare
@@ -47,7 +53,16 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --workspace
+      - run: cargo build --release --workspace --locked
+      - name: Verify embedded CLI version
+        if: github.event_name == 'push'
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          got=$(./target/release/protoagent --version)
+          expected="protoagent ${VERSION}"
+          echo "protoagent --version: ${got}"
+          test "$got" = "$expected" || { echo "expected '${expected}', got '${got}'" >&2; exit 1; }
       - name: Package Linux desktop and headless node archives
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -72,7 +87,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --workspace
+      - run: cargo build --release --workspace --locked
+      - name: Verify embedded CLI version
+        if: github.event_name == 'push'
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          got=$(./target/release/protoagent --version)
+          expected="protoagent ${VERSION}"
+          echo "protoagent --version: ${got}"
+          test "$got" = "$expected" || { echo "expected '${expected}', got '${got}'" >&2; exit 1; }
       - name: Bundle and archive protoagent.app
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -94,6 +118,7 @@ jobs:
       sha_linux: ${{ steps.sums.outputs.sha_linux }}
       sha_macos: ${{ steps.sums.outputs.sha_macos }}
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -105,24 +130,72 @@ jobs:
           cd dist
           sha256sum protoagent-*.tar.gz protoagent-*.zip | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          echo "sha_linux=$(awk "/protoagent-${TAG}-x86_64-unknown-linux-gnu\\.tar\\.gz/{print \$1}" SHA256SUMS.txt)" >> "$GITHUB_OUTPUT"
-          echo "sha_macos=$(awk "/protoagent-${TAG}-aarch64-apple-darwin\\.zip/{print \$1}" SHA256SUMS.txt)" >> "$GITHUB_OUTPUT"
+          sha_linux=$(awk -v f="protoagent-${TAG}-x86_64-unknown-linux-gnu.tar.gz" '$2 == f {print $1}' SHA256SUMS.txt)
+          sha_macos=$(awk -v f="protoagent-${TAG}-aarch64-apple-darwin.zip" '$2 == f {print $1}' SHA256SUMS.txt)
+          test -n "$sha_linux" || { echo "missing linux sha256 in SHA256SUMS.txt" >&2; exit 1; }
+          test -n "$sha_macos" || { echo "missing macos sha256 in SHA256SUMS.txt" >&2; exit 1; }
+          echo "sha_linux=$sha_linux" >> "$GITHUB_OUTPUT"
+          echo "sha_macos=$sha_macos" >> "$GITHUB_OUTPUT"
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          version = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          changelog = pathlib.Path("CHANGELOG.md")
+          if not changelog.is_file():
+              raise SystemExit(0)
+
+          text = changelog.read_text(encoding="utf-8")
+          heading_re = re.compile(rf"^## \[{re.escape(version)}\](?:\s*-\s*.*)?$", re.MULTILINE)
+          m = heading_re.search(text)
+          if not m:
+              raise SystemExit(0)
+
+          rest = text[m.end():]
+          lines = []
+          for line in rest.splitlines():
+              if re.match(r"^## \[", line) or re.match(r"^\[[^\]]+\]:\s*https?://", line):
+                  break
+              lines.append(line)
+
+          body = "\n".join(lines).strip()
+          if not body:
+              raise SystemExit(0)
+
+          notes = f"## What's Changed in {tag}\n\n{body}"
+          link_m = re.search(rf"^\[{re.escape(version)}\]:\s*(\S+)", text, re.MULTILINE)
+          if link_m:
+              notes += f"\n\n**Full Changelog**: {link_m.group(1)}"
+          pathlib.Path("release-notes.md").write_text(notes + "\n", encoding="utf-8")
+          PY
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
         run: |
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$TAG" dist/* \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "$TAG" \
-              --generate-notes
+            args=(--repo "$GITHUB_REPOSITORY" --title "$TAG")
+            if [ "$PRERELEASE" = "true" ]; then
+              args+=(--prerelease)
+            fi
+            if [ -s release-notes.md ]; then
+              args+=(--notes-file release-notes.md)
+            else
+              args+=(--generate-notes)
+            fi
+            gh release create "$TAG" dist/* "${args[@]}"
           fi
 
   homebrew:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.prepare.outputs.prerelease != 'true'
     needs: [prepare, publish]
     runs-on: ubuntu-22.04
     steps:
@@ -168,7 +241,7 @@ jobs:
           fi
 
   website:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.prepare.outputs.prerelease != 'true'
     needs: [prepare, publish]
     runs-on: ubuntu-22.04
     steps:
@@ -197,31 +270,47 @@ jobs:
           import os, re, pathlib
 
           tag = os.environ["TAG"]
-          p = pathlib.Path("site/index.html")
-          html = p.read_text(encoding="utf-8")
+          for name in ("index.html", "download.html"):
+              p = pathlib.Path("site") / name
+              if not p.is_file():
+                  continue
+              html = p.read_text(encoding="utf-8")
 
-          html = re.sub(
-              r'(<span id="(?:nav|dl)-version">)v\d+\.\d+\.\d+(</span>)',
-              rf'\g<1>{tag}\g<2>',
-              html,
-          )
-          html = re.sub(
-              r'(https://github\.com/protoagent/protoagent/releases/download/)v\d+\.\d+\.\d+(/[^"\']*?)v\d+\.\d+\.\d+',
-              rf'\g<1>{tag}\g<2>{tag}',
-              html,
-          )
-          html = re.sub(
-              r'(https://github\.com/protoagent/protoagent/releases/download/)v\d+\.\d+\.\d+(/SHA256SUMS\.txt)',
-              rf'\g<1>{tag}\g<2>',
-              html,
-          )
-          assert tag in html, f"{tag} not found in index.html after substitution"
-          p.write_text(html, encoding="utf-8")
+              html = re.sub(
+                  r'(<span id="(?:nav|dl)-version"[^>]*>)v\d+\.\d+\.\d+(</span>)',
+                  rf'\g<1>{tag}\g<2>',
+                  html,
+              )
+              html = re.sub(
+                  r'(https://github\.com/protoagent/protoagent/releases/download/)v\d+\.\d+\.\d+(/[^"\']*?)v\d+\.\d+\.\d+',
+                  rf'\g<1>{tag}\g<2>{tag}',
+                  html,
+              )
+              html = re.sub(
+                  r'(https://github\.com/protoagent/protoagent/releases/download/)v\d+\.\d+\.\d+(/SHA256SUMS\.txt)',
+                  rf'\g<1>{tag}\g<2>',
+                  html,
+              )
+              assert tag in html, f"{tag} not found in {name} after substitution"
+              stale_spans = [
+                  v for v in re.findall(r'<span id="(?:nav|dl)-version"[^>]*>(v\d+\.\d+\.\d+)</span>', html)
+                  if v != tag
+              ]
+              assert not stale_spans, f"stale version span(s) in {name}: {stale_spans}"
+              stale_urls = [
+                  v for v in re.findall(r'/releases/download/(v\d+\.\d+\.\d+)/', html)
+                  if v != tag
+              ]
+              assert not stale_urls, f"stale download URL version(s) in {name}: {stale_urls}"
+              p.write_text(html, encoding="utf-8")
           PY
           cd site
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add index.html install.sh
+          files=(install.sh)
+          [ -f index.html ] && files+=(index.html)
+          [ -f download.html ] && files+=(download.html)
+          git add "${files[@]}"
           if ! git diff --cached --quiet; then
             git commit -m "chore(site): release ${TAG}"
             git push
