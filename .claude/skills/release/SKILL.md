@@ -1,6 +1,6 @@
 ---
 name: release
-description: Prepare and publish a protoagent release - collect changelog since the last tag, bump version (patch by default or as specified), open a release PR, tag main after merge, publish GitHub Release notes, and update the website when needed.
+description: Prepare, merge, tag, and publish a protoagent release end-to-end - collect changelog since the last tag, bump version (patch by default or as specified), verify locally, open and merge the release PR, tag the exact merge commit, monitor release.yml, verify GitHub Release/Homebrew/website; pass --draft to pause for review before merging.
 ---
 
 # Release
@@ -16,18 +16,25 @@ Accepted argument forms:
 - `major`: bump major (`0.8.20` -> `1.0.0`).
 - Explicit semver (`0.9.0`, `v0.9.0`, or prerelease `0.9.0-rc.1` / `v0.9.0-rc.1`): strip any
   leading `v` for `Cargo.toml` and `CHANGELOG.md`; keep the `v` prefix for the git tag (`vX.Y.Z`).
+- Optional mode flag: `--draft` (or `draft`) — pause after Phase 1 with a draft `Release vX.Y.Z`
+  PR for manual owner review before merging and tagging.
 
 Validate before making changes:
 1. Target version is strictly greater than `[workspace.package].version` in root `Cargo.toml`.
 2. Tag `vX.Y.Z` does not already exist locally or on `origin`.
 3. `git rev-list --count "${PREV_TAG}..origin/main"` is greater than `0`.
 
-Releases run in two phases:
-- **Phase 1 — Prepare Release PR:** collect changelog, audit release hygiene, bump version, verify
-  locally, and open a draft `Release vX.Y.Z` PR for owner review.
-- **Phase 2 — Tag & Publish:** after the Release PR is approved and merged into `origin/main`, push
-  the annotated tag `vX.Y.Z`, monitor `.github/workflows/release.yml`, verify the GitHub Release
-  and Homebrew tap, and verify/update `protoagent/protoagent.github.io`.
+By **default** (no `--draft`), `/release` runs **Phase 1 and Phase 2 end-to-end automatically in
+one run** without pausing for manual confirmations, stopping early only if a gate fails (red CI on
+`origin/main`, failing local `./scripts/ci.sh`, new security advisory in `cargo deny check`,
+unaddressed breaking wire change, or failing `release.yml`):
+- **Phase 1 — Prepare, Verify & Merge Release PR:** collect changelog, audit release hygiene, bump
+  version & lockfile, run full local CI, open `Release vX.Y.Z` PR, and (unless `--draft` was
+  passed) merge it directly into `origin/main` once ready.
+- **Phase 2 — Tag, Publish & Verify:** immediately capture the exact merged Release PR commit SHA
+  (`mergeCommit.oid`), push annotated tag `vX.Y.Z` on that commit, monitor
+  `.github/workflows/release.yml`, verify the GitHub Release and Homebrew tap, and verify/update
+  `protoagent/protoagent.github.io`.
 
 Never push a `v*` tag before the Release PR is merged into `origin/main` (avoids orphaned tags on
 merge/squash commits and prevents publishing unmerged code).
@@ -99,7 +106,7 @@ Check these items when preparing every version bump:
     strips `-prerelease` suffixes, so pre-releases **must** be flagged `--prerelease` on GitHub
     and skip the `homebrew` and `website` jobs so `/releases/latest` is not hijacked.
 
-## Phase 1 — Prepare Changelog & Open Release PR
+## Phase 1 — Prepare, Verify & Merge Release PR
 
 1. Fetch and determine the base tag and target version:
    ```sh
@@ -109,9 +116,13 @@ Check these items when preparing every version bump:
    # For a pre-release (changes since the most recent tag, including pre-releases):
    # PREV_TAG=$(git describe --tags --abbrev=0 --match 'v*' origin/main)
    git rev-list --count "${PREV_TAG}..origin/main"
+   BASE_SHA=$(git rev-parse origin/main)
    ```
 2. Work in a fresh `git worktree` from `origin/main` on branch `release/vX.Y.Z`, using a separate
-   `CARGO_TARGET_DIR` outside tmpfs `/tmp` (deleted at cleanup).
+   `CARGO_TARGET_DIR` outside tmpfs `/tmp` (deleted at cleanup). In non-login shells, ensure
+   `PATH="$HOME/.cargo/bin:$PATH"` before invoking `cargo`, and pass
+   `-c user.name=... -c user.email=...` (matching recent commits) to `git commit`/`git tag` if
+   `git config user.name` is unset.
 3. **Collect changes strictly since `${PREV_TAG}`:**
    - `git log "${PREV_TAG}..origin/main" --merges --oneline`
    - `git log "${PREV_TAG}..origin/main" --no-merges --oneline`
@@ -164,44 +175,59 @@ Check these items when preparing every version bump:
      '
      ```
    - Run `cargo deny check` if `cargo-deny` is installed.
-7. **Commit & open Release PR:**
+7. **Commit, Open & Merge Release PR:**
+   - Before opening/merging, check if `origin/main` moved while local CI ran:
+     ```sh
+     git fetch origin main
+     git rev-list --count "${BASE_SHA}..origin/main"
+     ```
+     If new commits landed, merge/rebase `origin/main` into `release/vX.Y.Z`, add those newly
+     merged PRs to `CHANGELOG.md`, update `BASE_SHA`, and re-verify before merging so no
+     undocumented PR slips into the release.
    - Stage files explicitly (`git add Cargo.toml Cargo.lock CHANGELOG.md` plus any verified
      release-hygiene doc/packaging fixes — never `git add -A`).
    - Commit with message `Release vX.Y.Z`.
-   - Push `release/vX.Y.Z` and open a **draft** PR (`gh pr create --draft`) titled
-     `Release vX.Y.Z` containing:
+   - Push `release/vX.Y.Z` and open a PR titled `Release vX.Y.Z` — **non-draft** (`gh pr create`)
+     by default, or **draft** (`gh pr create --draft`) **only** when `--draft` was requested —
+     containing:
      - Version bump summary (`${PREV_TAG}` -> `vX.Y.Z`)
      - Rendered GitHub Release Notes preview (`## What's Changed in vX.Y.Z` + `**Full Changelog**`)
      - Pre-release audit results (CI, `cargo deny`, protocol/packaging/website assessment)
-     - Note that tagging happens after the PR is merged
-   - Remove the temporary worktree and its `CARGO_TARGET_DIR`.
-8. **Pause for owner approval before marking ready and merging:**
-   - Keep the PR as a **draft** while waiting for owner review because the autonomous `PR Merger`
-     role (`/loop 15m /pr-merger`) merges non-draft green PRs automatically, which would merge
-     `Cargo.toml` and `CHANGELOG.md` before the owner approves the version or notes.
-   - After the owner approves, run `gh pr ready <pr>` and merge (only open a non-draft PR directly
-     if the owner explicitly requested a full unattended end-to-end release and all checks are green).
+     - Note that tagging happens immediately after the PR is merged
+   - Remove the temporary worktree and its `CARGO_TARGET_DIR` **before** running
+     `gh pr merge <pr> --merge --delete-branch` (otherwise `--delete-branch` fails while the
+     worktree still holds `release/vX.Y.Z`).
+   - Unless `--draft` was passed, merge immediately (`gh pr merge <pr> --merge --delete-branch`)
+     and continue straight into Phase 2 without pausing.
+8. **Optional `--draft` pause:**
+   - Only when `--draft` was explicitly passed, keep the PR as a **draft** while waiting for owner
+     review so the autonomous `PR Merger` role (`/loop 15m /pr-merger`) does not merge `Cargo.toml`
+     and `CHANGELOG.md` before the owner approves the version or notes.
+   - After the owner approves, run `gh pr ready <pr>`, merge with `--merge --delete-branch`, and
+     proceed to Phase 2.
 
 ## Phase 2 — Tag, Publish on GitHub & Update Website
 
-1. Confirm the Release PR is merged into `origin/main` and inspect the exact commit to tag:
+1. Confirm the Release PR is merged into `origin/main` and capture its exact merge commit SHA
+   (never tag floating `origin/main` blindly — tagging `mergeCommit.oid` guarantees another PR
+   landing on `origin/main` seconds later cannot sneak into `vX.Y.Z` without a changelog entry):
    ```sh
    git fetch origin main --tags
-   git log -n 5 --oneline origin/main
-   git show origin/main:Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -1
+   TAG_COMMIT=$(gh pr view <pr-number> --json mergeCommit --jq '.mergeCommit.oid')
+   git show "${TAG_COMMIT}:Cargo.toml" | sed -n 's/^version = "\(.*\)"/\1/p' | head -1
+   git merge --ff-only origin/main
    ```
-   Verify the version equals `X.Y.Z` and `origin/main` is the Release PR merge commit. If another
-   PR merged on top of the Release PR before tagging, tag the Release PR's merge commit SHA
-   (or ask the owner before tagging later commits).
-2. Create and push the annotated tag on that verified commit (`TAG_COMMIT`, normally `origin/main`):
+   Verify the version at `$TAG_COMMIT` equals `X.Y.Z`.
+2. Create and push the annotated tag on `$TAG_COMMIT`:
    ```sh
    git tag -a "vX.Y.Z" "$TAG_COMMIT" -m "Release vX.Y.Z"
    git push origin "vX.Y.Z"
    ```
 3. **Monitor `.github/workflows/release.yml`:**
    ```sh
-   gh run list --workflow release.yml --branch "vX.Y.Z" --limit 1
-   gh run watch <run-id>
+   sleep 5
+   RUN_ID=$(gh run list --workflow release.yml --branch "vX.Y.Z" --limit 1 --json databaseId --jq '.[0].databaseId')
+   gh run watch "$RUN_ID" --exit-status
    ```
    **Never** create a non-draft GitHub Release before `release.yml` uploads `dist/*` — doing so
    points `/releases/latest` at an asset-less release and breaks `protoagent update` and
