@@ -103,7 +103,7 @@ Replaced Launchpad (`docs/ui/REDESIGN.md`, decision 3), `views/home.rs`.
 - Empty states: "No sessions yet" / "All clear".
 
 ### 4.2 Project
-Header: breadcrumb, name, path. Tabs (`ProjectTab`): **Sessions · Roles · Pipelines · History**.
+Header: breadcrumb, name, path. Tabs (`ProjectTab`): **Sessions · Roles · Pipelines · Config · History**.
 - **Sessions**: launch bar (agent + launch options: model, effort, claude permissions,
   per-session git worktree, RAM limit, extra args — `LaunchOpts`, `persist.rs`) → `Start` →
   session created and opened, prompt typed in TUI. Table is SessionRow standard
@@ -111,9 +111,20 @@ Header: breadcrumb, name, path. Tabs (`ProjectTab`): **Sessions · Roles · Pipe
   Restart, delete with confirmation). A pipeline run is a run row with the current step's session
   indented below it. Below the table — Recent (agent conversations without an assignment →
   `Open` / `Fork`), `All history` goes to the History tab.
-- **Roles**: project roles, `+ New role`, role editor (launch options).
-- **Pipelines** (`views/run.rs`): project pipelines (`Edit TOML`), task input and `Run`,
-  steps, list of runs. Empty — "No pipelines yet".
+- **Roles**: project roles, `+ New role`, role editor (launch options, skill/command/agent token
+  pills, and project hook `--settings` toggles). Role rows display clickable R2 category-tinted
+  entity pills (skills, hooks, model, effort, worktree) and red missing-reference diagnostics.
+- **Pipelines** (`views/run.rs`): project pipelines (`Edit TOML`), clickable entity cross-links
+  for resolved roles/skills/hooks, task input and `Run`, steps, list of runs, and a `Project entities`
+  card linking to `Config` and individual files. Empty — "No pipelines yet".
+- **Config** (`views/project/config.rs`, `app/config.rs`): 2-column layout with a `204px` category
+  sidebar (`Instructions`, `Skills & Commands`, `Hooks`, `Settings & MCP`, `Integrations`) and
+  `Show user (~)` toggle. Skills expand inline as multi-file bundles (`SKILL.md`, `scripts/*`,
+  `references/*`, assets) with per-file `Open` (`EditorMsg::OpenOn`), `Open folder`
+  (`FilesMsg::OpenAt`), template creation (`Request::WriteFile`), and a `Run` button launching a
+  session on the default agent in the current project with the linked role/skill attached.
+  `Integrations` lists Linear, Jira slot, and custom `.env.proto` keys with write-only masked
+  `Set` / `Rotate` / `Clear` via `Request::SetProjectSecret`.
 - **History**: closed sessions and agent conversations in the folder → `Open` (resume) / `Fork`; trash icon (`ICON_TRASH`) with confirmation (for a closed session — same as Delete session; for a conversation — deletes it from agent storage: Claude transcript, opencode archive; live conversations have no button).
 - Live: statuses pushed by daemon; files (assignments, artifacts) — polled.
 - Budget: `Set limits` → inspector Resources → proposal modal → project profile
