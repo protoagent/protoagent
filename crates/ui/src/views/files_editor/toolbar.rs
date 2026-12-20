@@ -75,19 +75,28 @@ pub(in crate::views) fn file_toolbar<'a>(app: &'a App, tab: &'a OpenFileTab) -> 
             Msg::Files(FilesMsg::Editor(EditorMsg::Reload)),
         ));
         if doc.can_write {
-            let save_label = if doc.saving { "Saving…" } else { "Save" };
-            let save_kind = if (doc.is_dirty() || doc.deleted_on_disk) && !doc.saving {
-                Kind::Primary
+            if doc.is_markdown
+                && doc.md_mode == MdMode::Preview
+                && !doc.is_dirty()
+                && !doc.deleted_on_disk
+                && !doc.saving
+            {
+                right = right.push(edit_preview_btn());
             } else {
-                Kind::Quiet
-            };
-            right = right.push(btn(
-                save_label,
-                save_kind,
-                false,
-                None,
-                Msg::Files(FilesMsg::Editor(EditorMsg::Save { force: false })),
-            ));
+                let save_label = if doc.saving { "Saving…" } else { "Save" };
+                let save_kind = if (doc.is_dirty() || doc.deleted_on_disk) && !doc.saving {
+                    Kind::Primary
+                } else {
+                    Kind::Quiet
+                };
+                right = right.push(btn(
+                    save_label,
+                    save_kind,
+                    false,
+                    None,
+                    Msg::Files(FilesMsg::Editor(EditorMsg::Save { force: false })),
+                ));
+            }
         } else {
             right = right.push(
                 boxed(

@@ -36,12 +36,12 @@ pub(crate) use windows::OsWindows;
 pub(crate) use config::{ConfigMsg, ConfigSection, ConfigUi, NewTemplateKind};
 pub(crate) use daemon::{DaemonMsg, NodeView, BG_TICKS};
 pub(crate) use drag::{DragMsg, RailUi};
-#[cfg(test)]
-pub(crate) use files::LoadedFile;
 pub(crate) use files::{
     can_format_config, DiffOverlay, DiffViewMode, EditorDivider, EditorMsg, FileDrag, FilesMsg,
-    FilesUi, InlineAction, OpenFileTab, TabBody, TextDoc, ThumbKey,
+    FilesUi, InlineAction, OpenFileTab, ReturnDest, TabBody, TextDoc, ThumbKey,
 };
+#[cfg(test)]
+pub(crate) use files::{lock_editor_focus, LoadedFile};
 #[cfg(test)]
 pub(crate) use fleet::FolderBrowser;
 pub(crate) use fleet::{

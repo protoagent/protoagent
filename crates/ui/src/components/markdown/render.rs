@@ -255,6 +255,35 @@ where
                     .into()
             }
         }
+        MdBlock::Frontmatter { lines } => {
+            let header = container(t("frontmatter", T_CAP, FG_3).font(MONO))
+                .padding([SP1, SP3])
+                .width(Length::Fill);
+            let rows = Column::with_children(lines.iter().map(|line| {
+                let spans: Vec<Span<'static, ()>> = line
+                    .iter()
+                    .map(|(txt, col)| Span::new(txt.clone()).font(MONO).color(*col))
+                    .collect();
+                rich_text(spans)
+                    .size(T_META)
+                    .color(FG)
+                    .wrapping(Wrapping::Word)
+                    .into()
+            }))
+            .spacing(1.0)
+            .padding([SP2, SP3]);
+
+            container(
+                Column::new()
+                    .push(header)
+                    .push(hline())
+                    .push(rows)
+                    .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .style(|_| surface(RAISED, LINE, R_L))
+            .into()
+        }
         MdBlock::List { start, items } => {
             let has_tasks = items.iter().any(|i| i.task.is_some());
             let rows = items.iter().enumerate().map(|(idx, item)| {

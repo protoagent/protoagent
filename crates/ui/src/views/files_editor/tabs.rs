@@ -151,8 +151,18 @@ pub(in crate::views) fn tab_strip(app: &App) -> El<'_> {
         scrollable::Scrollbar::new().width(2).scroller_width(2),
     ));
 
+    let mut left_ctls = Row::new().spacing(SP1).align_y(Alignment::Center);
+    if let Some(ret) = app.valid_return_target() {
+        left_ctls = left_ctls
+            .push(back_label_btn(&ret.label))
+            .push(space::horizontal().width(SP1))
+            .push(container(vline()).height(16.0))
+            .push(space::horizontal().width(SP1));
+    }
+    left_ctls = left_ctls.push(sidebar_btn);
+
     container(
-        row![sidebar_btn, tabs_scroll]
+        row![left_ctls, tabs_scroll]
             .spacing(SP2)
             .align_y(Alignment::Center),
     )

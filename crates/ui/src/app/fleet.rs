@@ -102,6 +102,22 @@ impl App {
             self.activity.retain(|k, _| k.node != *id);
             self.activity_lru.retain(|k| k.node != *id);
             self.pr_viewer.open.retain(|k, _| k.node != *id);
+            if self
+                .files
+                .editor
+                .return_to
+                .as_ref()
+                .is_some_and(|r| match &r.dest {
+                    app::ReturnDest::Screen(Screen::Node(n)) => n == id,
+                    app::ReturnDest::Screen(
+                        Screen::Project(p) | Screen::Prs(p, _) | Screen::Run(p, _),
+                    ) => p.node == *id,
+                    app::ReturnDest::WorkspaceTab(k) => k.node == *id,
+                    app::ReturnDest::Screen(_) => false,
+                })
+            {
+                self.files.editor.return_to = None;
+            }
             if self.screen == Screen::Node(id.clone()) {
                 self.screen = Screen::Home;
             }

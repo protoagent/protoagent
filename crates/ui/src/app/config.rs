@@ -227,10 +227,7 @@ impl App {
             ConfigMsg::Created { project, path, res } => match res {
                 Ok(()) => {
                     self.config.new_form = None;
-                    let open = self.handle(Msg::Files(FilesMsg::Editor(app::EditorMsg::OpenOn {
-                        node: project.node.clone(),
-                        path,
-                    })));
+                    let open = self.open_file_on(project.node.clone(), path, true);
                     let d = Daemon::for_node(&project.node);
                     let wd = project.path.clone();
                     let summarize = self.prefs.summaries;
@@ -525,5 +522,86 @@ mod tests {
             "secret form is cleared after save so no value lingers in UI state"
         );
         assert!(app.states[&p].config.integrations[0].configured);
+    }
+
+    #[test]
+    fn config_open_file_hides_browser_and_open_folder_shows_it() {
+        let mut app = App::default();
+        let node = NodeId::local();
+        let path = "/tmp/demo/.claude/skills/rust-engineer/SKILL.md".to_string();
+        let dir = "/tmp/demo/.claude/skills/rust-engineer".to_string();
+
+        app.screen = Screen::Home;
+        assert!(app.files.editor.sidebar_open);
+
+        let _ = app.handle_config(ConfigMsg::OpenFile(node.clone(), path.clone()));
+        assert_eq!(app.screen, Screen::Terminal);
+        assert_eq!(app.ws.focused_key(), Some(&SessionKey::files()));
+        assert!(!app.files.editor.sidebar_open);
+        assert_eq!(
+            app.files.editor.active_tab().map(|t| t.key.path.as_str()),
+            Some(path.as_str())
+        );
+
+        let _ = app.handle_config(ConfigMsg::OpenFolder(node, dir));
+        assert_eq!(app.screen, Screen::Terminal);
+        assert_eq!(app.ws.focused_key(), Some(&SessionKey::files()));
+        assert!(app.files.editor.sidebar_open);
+    }
+
+    #[test]
+    fn config_created_skill_opens_editable_without_browser() {
+        use iced_code_editor::Message as CodeMsg;
+        use protoagent_ui_lib::files_model::MdMode;
+        let _focus_guard = app::lock_editor_focus();
+
+        let mut app = App::default();
+        let p = ProjectKey {
+            node: NodeId::local(),
+            path: "/tmp/demo".into(),
+        };
+        let path = "/tmp/demo/.claude/skills/new-skill/SKILL.md".to_string();
+        app.screen = Screen::Home;
+
+        let _ = app.handle_config(ConfigMsg::Created {
+            project: p,
+            path: path.clone(),
+            res: Ok(()),
+        });
+        assert!(!app.files.editor.sidebar_open);
+        let tab = app.files.editor.active_tab().expect("new tab created");
+        let key = tab.key.clone();
+        let gen = tab.gen;
+
+        let _ = app.handle_files(FilesMsg::Editor(app::EditorMsg::Loaded {
+            key,
+            gen,
+            edit: true,
+            res: Ok(app::LoadedFile::Text {
+                text: "# Skill\n".into(),
+                mtime_ms: Some(1_000),
+                size: 8,
+                can_write: true,
+            }),
+        }));
+        let doc = app.files.editor.active_tab().unwrap().text_doc().unwrap();
+        assert_eq!(doc.md_mode, MdMode::Split);
+
+        let _ = app.handle_files(FilesMsg::Editor(app::EditorMsg::Event(
+            CodeMsg::CharacterInput('x'),
+        )));
+        let content = app
+            .files
+            .editor
+            .active_tab()
+            .unwrap()
+            .text_doc()
+            .unwrap()
+            .editor
+            .content();
+        assert!(
+            content.starts_with('x'),
+            "expected immediate typing to mutate buffer, got {content:?}"
+        );
     }
 }
