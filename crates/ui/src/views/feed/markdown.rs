@@ -16,8 +16,8 @@ use protoagent_ui_lib::components::{icon_btn_s, surface, t, Kind, ICON_COPY};
 use protoagent_ui_lib::feed_md::{InlineSpan, MdBlock, TableAlign};
 use protoagent_ui_lib::termw::{CachedCodeBlock, CachedMd};
 use protoagent_ui_lib::theme::{
-    DEPTH, FG, FG_2, FG_3, ITALIC, LINE, LINE_2, MONO, MONO_SEMI, RAISED, RUN, R_M, SANS,
-    SANS_SEMI, SP1, SP2, SP3, SP_XS, T_BODY, T_CAP, T_HEAD, T_META, T_PAGE, T_TITLE,
+    DEPTH, FG, FG_2, FG_3, LINE, LINE_2, MD_LINK, MONO, MONO_SEMI, RAISED, R_M, SP1, SP2, SP3,
+    SP_XS, T_BODY, T_CAP, T_HEAD, T_META, T_PAGE, T_TITLE,
 };
 
 /// Render a pre-parsed and pre-highlighted [`CachedMd`] without running `syntect` or joining lines.
@@ -129,17 +129,11 @@ fn render_inlines<'a>(
         .iter()
         .map(|s| {
             let mut sp = if s.code {
-                style::inline_code_span(s.text.clone(), size, heading || s.bold)
+                style::inline_code_span(s.text.clone(), size, s.link.is_some())
             } else {
-                let font = if heading || s.bold {
-                    SANS_SEMI
-                } else if s.italic {
-                    ITALIC
-                } else {
-                    SANS
-                };
+                let font = style::prose_font(heading || s.bold, s.italic);
                 let color = if s.link.is_some() {
-                    RUN
+                    MD_LINK
                 } else if s.strike {
                     FG_3
                 } else {

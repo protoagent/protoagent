@@ -1018,6 +1018,8 @@ fn main() -> iced::Result {
             .font(theme::FONT_ITALIC)
             .font(theme::FONTS_SANS[0])
             .font(theme::FONTS_SANS[1])
+            .font(theme::FONTS_SANS[2])
+            .font(theme::FONTS_SANS[3])
             .default_font(theme::SANS)
             // UI scale: a setting (Settings → Interface size)
             .scale_factor(|app: &App, _| app.prefs.scale as f32)

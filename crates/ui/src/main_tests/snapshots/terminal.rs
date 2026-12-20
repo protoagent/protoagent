@@ -279,6 +279,68 @@ Linear: https://linear.app/cancore/issue/BUG-1972
     );
 }
 
+/// Russian + Latin feed response reproducing mixed fonts, bright links, and inline code pills.
+#[test]
+fn feed_typography_ru() {
+    let t = workspace::TermScreen::new(ProjectKey::local("/p"), SessionKey::local("agy-typo-ru"));
+    let md = "\
+Воспроизвёл баг в изолированном worktree `protoagent-design-skill-tray`: у раскрытого блока файлов в [config_rows.rs](file:///work/config_rows.rs) был полноширинный фон `CANVAS` без рамки и скругления — на **последнем** скилле он буквально растворялся в фоне страницы.
+
+Поскольку `config_rows.rs` общий, фикс автоматически исправит и экран проекта, и вкладку `Agents` на ноде.
+
+### Лист сравнения и рендеры
+
+- **Крупный лист (2×2):** [skill-tray-variants.png](file:///work/skill-tray-variants.png) (*открыт через `xdg-open`*)
+- Полные экраны (`1440×900` @2x, `theme::tests` — 5/5 зелёные):
+  - **Before:** [tray-before-tiny-skia.png](file:///work/tray-before-tiny-skia.png)
+  - **A (`CANVAS` + рамка `LINE` внутри `RAISED`):** [tray-var-a-tiny-skia.png](file:///work/tray-var-a-tiny-skia.png)
+  - **B (`BTN_BG` мягкий тинт + рамка `LINE` внутри `RAISED`):** [tray-var-b-tiny-skia.png](file:///work/tray-var-b-tiny-skia.png)
+  - **C (`DEPTH` тёмный колодец + рамка `LINE` внутри `RAISED`):** [tray-var-c-tiny-skia.png](file:///work/tray-var-c-tiny-skia.png)
+- Проверка стилей: ~~зачёркнутый~~, ***жирный курсив*** и ссылка на [`style.rs`](file:///work/style.rs).";
+
+    let st = ["DO", "NE"].concat();
+    let events = [
+        serde_json::json!({
+            "event": "init",
+            "conversation_id": "c1",
+            "init": {"cwd": "/work", "model": "gemini-3-pro", "permission_mode": "accept-edits"}
+        }),
+        serde_json::json!({
+            "event": "user",
+            "message": {"content": "Проверь типографику"}
+        }),
+        serde_json::json!({
+            "event": "step_update",
+            "step_update": {"step_index": 1, "state": st, "step_type": "agent_response", "text_delta": md}
+        }),
+        serde_json::json!({
+            "event": "result",
+            "result": {"status": "SUCCESS", "usage": {"input_tokens": 12400, "context_window": 1000000}}
+        }),
+    ];
+    let stream = events
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    protoagent_ui_lib::termw::feed_chunks(&t.shared, stream.as_bytes());
+    check_el(
+        "feed-typography-ru",
+        (860.0, 680.0),
+        views::feed::feed_pane(
+            &t,
+            true,
+            protoagent_core::agent::AgentKind::Agy,
+            &views::feed::ComposerDefaults::default(),
+            crate::persist::default_feed_font(),
+            crate::persist::default_feed_width(),
+            &crate::keys_table::Keymap::linux(),
+            false,
+        ),
+    );
+}
+
 /// An `agy` session with both a settled multi-step turn and an actively running turn,
 /// reproducing how mixed tool calls (reads, commands, edits, planning) fragment the feed.
 #[test]

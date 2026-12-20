@@ -120,15 +120,9 @@ where
         .iter()
         .map(|r| {
             let mut sp = if r.code {
-                style::inline_code_span(r.text.clone(), size, r.strong || heading)
+                style::inline_code_span(r.text.clone(), size, r.link.is_some())
             } else {
-                let font: Font = if r.strong || heading {
-                    SANS_SEMI
-                } else if r.emphasis {
-                    theme::ITALIC
-                } else {
-                    SANS
-                };
+                let font = style::prose_font(r.strong || heading, r.emphasis);
                 let color = if r.link.is_some() {
                     MD_LINK
                 } else {

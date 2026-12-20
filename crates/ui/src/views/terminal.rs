@@ -442,7 +442,7 @@ fn tab_label(app: &App, key: &SessionKey) -> (String, iced::Font) {
         view_of(app, key).map_or_else(|| key.id.clone(), |v| v.name)
     };
     let font = if app.ws.is_preview(key) {
-        theme::ITALIC
+        theme::SANS_ITALIC
     } else {
         SANS
     };
@@ -485,7 +485,7 @@ fn tab_face<'a>(
     let label: El = if preview {
         iced::widget::text(name)
             .size(T_BODY)
-            .font(theme::ITALIC)
+            .font(theme::SANS_ITALIC)
             .color(fg)
             .into()
     } else {

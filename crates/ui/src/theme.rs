@@ -139,10 +139,15 @@ pub const EXT_CODE: Color = color(0x6a, 0xb4, 0xf8);
 pub const EXT_DATA: Color = color(0xe0, 0xb8, 0x63);
 pub const EXT_SHELL: Color = color(0x5e, 0xc4, 0xb6);
 pub const EXT_MEDIA: Color = color(0xd6, 0x84, 0xd6);
-/// Link tint in rendered Markdown documents.
-pub const MD_LINK: Color = color(0x6a, 0xb4, 0xf8);
+/// Markdown typography tokens shared across Feed, PR Viewer, and Files Preview.
+pub const MD_LINK: Color = color(0x8e, 0xae, 0xc9);
+/// Quiet resting underline tint for Markdown links (drawn by `SelectableRich`).
+pub const MD_LINK_UNDERLINE: Color = rgba(0x8e, 0xae, 0xc9, 0.42);
+/// Borderless soft fill for Markdown inline code pills (adapts on `CANVAS` and `RAISED`).
+pub const MD_CODE_BG: Color = rgba(0xff, 0xff, 0xff, 0.055);
+pub const MD_CODE_FG: Color = FG_2;
 /// Translucent highlight color drawn behind selected text in the headless feed.
-pub const SELECTION_BG: Color = rgba(0x59, 0x8f, 0xeb, 0.32);
+pub const SELECTION_BG: Color = rgba(0x8e, 0xae, 0xc9, 0.22);
 
 // ——— B4: type sizes (weights: SANS 400, SANS_SEMI 600) ———
 /// the caption under a session header's name (state, age, why)
@@ -239,14 +244,25 @@ pub const FONT_ITALIC: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Ita
 /// iced picks a weight only if that face is loaded: load every one used (B4: 400 and 600).
 /// Geist with the UI's symbols added (`scripts/ui-fonts.sh`): no system font fallback, so the
 /// UI looks the same on every OS.
-pub const FONTS_SANS: [&[u8]; 2] = [
+pub const FONTS_SANS: [&[u8]; 4] = [
     include_bytes!("../assets/fonts/GeistUi-Regular.ttf"),
     include_bytes!("../assets/fonts/GeistUi-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/GeistUi-Italic.ttf"),
+    include_bytes!("../assets/fonts/GeistUi-SemiBoldItalic.ttf"),
 ];
 
 pub const SANS: Font = Font::with_name("Geist");
 pub const SANS_SEMI: Font = Font {
     weight: font::Weight::Semibold,
+    ..SANS
+};
+pub const SANS_ITALIC: Font = Font {
+    style: font::Style::Italic,
+    ..SANS
+};
+pub const SANS_SEMI_ITALIC: Font = Font {
+    weight: font::Weight::Semibold,
+    style: font::Style::Italic,
     ..SANS
 };
 pub const MONO: Font = Font::with_name("JetBrains Mono");
@@ -255,7 +271,7 @@ pub const MONO_SEMI: Font = Font {
     weight: font::Weight::Bold,
     ..MONO
 };
-pub const ITALIC: Font = Font {
+pub const MONO_ITALIC: Font = Font {
     style: font::Style::Italic,
     ..MONO
 };
@@ -375,11 +391,6 @@ mod tests {
             "PipelineGraph: the frame of the node that needs me (pipeline.html .node.cur.err)",
         ),
         ("termw/widget.rs", "RUN", "terminal link underline"),
-        (
-            "views/feed/markdown.rs",
-            "RUN",
-            "Markdown link, as the terminal link underline",
-        ),
         ("termw/frame.rs", "RUN", "terminal text selection"),
         (
             "views/project.rs",

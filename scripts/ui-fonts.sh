@@ -31,7 +31,7 @@ need = sorted({c for c in text if 0x2000 <= ord(c) < 0x2E80})
 sources = [fonts / "JetBrainsMono-Regular.ttf", noto / "NotoSansSymbols2-Regular.ttf",
            noto / "NotoSansMath-Regular.ttf", noto / "NotoSansSymbols-Regular.ttf"]
 cmaps = {s: set(TTFont(s).getBestCmap()) for s in sources}
-for weight in ["Regular", "SemiBold"]:
+for weight in ["Regular", "SemiBold", "Italic", "SemiBoldItalic"]:
     geist = fonts / f"Geist-{weight}.ttf"
     have = set(TTFont(geist).getBestCmap())
     by_src = {}

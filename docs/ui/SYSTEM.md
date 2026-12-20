@@ -39,6 +39,8 @@ PR row (like a GitHub list item): state icon · title 600 and CI icon · `#97 op
 
 Inside the headless feed (`views/feed/*`), code, Bash commands, `/slash` commands, `@file` mentions, and diff lines use a restrained syntax palette `SYN_*` (`SYN_KW`, `SYN_FN`, `SYN_STR`, `SYN_NUM`, `SYN_TYPE`, `SYN_COMMENT`, `SYN_OP`, `SYN_CMD_BG`, `SYN_FILE_BG`) and diff background tints `DIFF_*` (`DIFF_POS_BG`, `DIFF_POS_GUTTER`, `DIFF_POS_WORD`, `DIFF_NEG_BG`, `DIFF_NEG_GUTTER`, `DIFF_NEG_WORD`, `DIFF_HUNK_BG`). The send button and user-turn marker in the feed use the warm `AGENT_CLAUDE` accent. Outside `views/feed/*`, `DIFF_*` and `SYN_*` tokens are forbidden.
 
+Across rendered Markdown surfaces (Headless Feed, PR Viewer, and Files Preview), links use desaturated slate `MD_LINK` (`#8eaec9`) with soft resting underline `MD_LINK_UNDERLINE` (`rgba(142,174,201,0.42)`, full `MD_LINK` on hover in `SelectableRich`), inline code uses borderless `MD_CODE_BG` (`rgba(255,255,255,0.055)`) with `MD_CODE_FG` (`--fg-2`), and feed text selection uses `SELECTION_BG` (`rgba(142,174,201,0.22)`).
+
 ### 1c. Exception: Agent Config Entity Pills (`Config`, `Roles`, `Pipelines`, Role Drawer)
 
 Inside project agent-configuration views (`views/project/config.rs`, `views/project.rs` role rows, `views/run.rs` pipeline entity rows, `modal/launch.rs` role drawer pickers), entity pills (`components::entity_pill` / `entity_pill_btn`) reuse soft `13%` fills from the existing `EXT_*` palette (`EXT_DOC` skills and instructions, `EXT_SHELL` hooks and scripts, `EXT_CODE` commands, subagents, and roles, `EXT_DATA` model, MCP servers, and scoped badges), `POS` for configured `.env.proto` integration status badges, and `ERR_B` / `ERR_T` (via `components::broken_pill`) solely for missing/broken entity references.
@@ -55,8 +57,9 @@ Inside project agent-configuration views (`views/project/config.rs`, `views/proj
 | `--t-page` | 20 / 26 | screen title |
 
 - Weights: 400 and 600. No others.
+- Embedded `Geist` faces (`FONTS_SANS`): 400 Regular (`SANS`), 600 SemiBold (`SANS_SEMI`), 400 Italic (`SANS_ITALIC`), and 600 SemiBold Italic (`SANS_SEMI_ITALIC`). Prose emphasis and preview tab titles stay in `Geist`; `MONO_ITALIC` is reserved strictly for code comments.
 - Text colors: `--fg` (#edeef0), `--fg-2` (#b0b4ba), `--fg-3` (#8b8d98, ≥4.8:1 on all surfaces). `--decor` and `--line*` are never text.
-- Monospace font only for identifiers: paths, branches, commands, `#numbers`, hashes, key hints. States, counters, and times use sans with `tabular-nums`.
+- Monospace font only for identifiers: paths, branches, commands, `#numbers`, hashes, key hints. States, counters, and times use sans with `tabular-nums`. Inline Markdown code uses regular `JetBrains Mono` at `0.90×` (`INLINE_CODE_SCALE`, never weight 700) in a borderless translucent pill (`MD_CODE_BG`, `MD_CODE_FG`).
 - Section labels: `--t-meta` 600 `--fg-3`, sentence/normal case (no tracked all-caps).
 
 ## 3. Space and Shape
