@@ -100,6 +100,7 @@ pub enum ProjectTab {
     Sessions,
     Roles,
     Pipelines,
+    Config,
     History,
 }
 
@@ -169,6 +170,8 @@ pub enum Msg {
     PrViewer(PrViewerMsg),
     /// the Roles tab and the role editor, handled by `App::handle_roles`
     Role(RoleMsg),
+    /// the Config tab (instructions, skill bundles, hooks, MCP, integrations), `App::handle_config`
+    Config(app::ConfigMsg),
     /// the run screen and the Pipelines tab, handled by `App::handle_runs`
     Run(RunMsg),
     /// the queue and peek overlay, handled by `App::handle_queue`
@@ -262,6 +265,8 @@ pub struct App {
     pub fields: modal::Fields,
     /// Roles tab search, role editor prompt, roles being started
     pub roles: app::RolesUi,
+    /// Config tab section, scope toggle, expanded skill bundles, template & secret forms
+    pub config: app::ConfigUi,
     /// the run screen's picked step and tail, the Pipelines tab's pipeline and task
     pub runs: app::RunsUi,
     /// the agent and options the next session starts with
@@ -316,6 +321,7 @@ impl Default for App {
             modal: None,
             fields: modal::Fields::default(),
             roles: app::RolesUi::default(),
+            config: app::ConfigUi::default(),
             runs: app::RunsUi::default(),
             launch: app::LaunchUi::default(),
             rail: app::RailUi::default(),
@@ -720,6 +726,7 @@ impl App {
             Msg::Pr(m) => self.handle_prs(m),
             Msg::PrViewer(m) => self.handle_pr_viewer(m),
             Msg::Role(m) => self.handle_roles(m),
+            Msg::Config(m) => self.handle_config(m),
             Msg::Run(m) => self.handle_runs(m),
             Msg::Queue(m) => self.handle_queue(m),
             Msg::Fleet(m) => self.handle_fleet(m),
@@ -808,13 +815,13 @@ impl App {
             layers.push(palette::view(&self.palette));
         }
         if let Some(kind) = &self.modal {
-            let project_commands = match kind {
+            let (project_commands, project_config) = match kind {
                 modal::Kind::Role { project, .. } => self
                     .states
                     .get(project)
-                    .map(|s| s.commands.as_slice())
-                    .unwrap_or(&[]),
-                _ => &[],
+                    .map(|s| (s.commands.as_slice(), Some(&s.config)))
+                    .unwrap_or((&[], None)),
+                _ => (&[][..], None),
             };
             let modal_node = match kind {
                 modal::Kind::Role { project, .. } => project.node.clone(),
@@ -831,6 +838,7 @@ impl App {
                 &self.keys.map,
                 self.launch.node_catalogs(&modal_node),
                 project_commands,
+                project_config,
             ));
         }
         let el = iced::widget::Stack::with_children(layers).into();

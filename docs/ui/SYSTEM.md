@@ -39,6 +39,10 @@ PR row (like a GitHub list item): state icon · title 600 and CI icon · `#97 op
 
 Inside the headless feed (`views/feed/*`), code, Bash commands, `/slash` commands, `@file` mentions, and diff lines use a restrained syntax palette `SYN_*` (`SYN_KW`, `SYN_FN`, `SYN_STR`, `SYN_NUM`, `SYN_TYPE`, `SYN_COMMENT`, `SYN_OP`, `SYN_CMD_BG`, `SYN_FILE_BG`) and diff background tints `DIFF_*` (`DIFF_POS_BG`, `DIFF_POS_GUTTER`, `DIFF_POS_WORD`, `DIFF_NEG_BG`, `DIFF_NEG_GUTTER`, `DIFF_NEG_WORD`, `DIFF_HUNK_BG`). The send button and user-turn marker in the feed use the warm `AGENT_CLAUDE` accent. Outside `views/feed/*`, `DIFF_*` and `SYN_*` tokens are forbidden.
 
+### 1c. Exception: Agent Config Entity Pills (`Config`, `Roles`, `Pipelines`, Role Drawer)
+
+Inside project agent-configuration views (`views/project/config.rs`, `views/project.rs` role rows, `views/run.rs` pipeline entity rows, `modal/launch.rs` role drawer pickers), entity pills (`components::entity_pill` / `entity_pill_btn`) reuse soft `13%` fills from the existing `EXT_*` palette (`EXT_DOC` skills and instructions, `EXT_SHELL` hooks and scripts, `EXT_CODE` commands, subagents, and roles, `EXT_DATA` model, MCP servers, and scoped badges), `POS` for configured `.env.proto` integration status badges, and `ERR_B` / `ERR_T` (via `components::broken_pill`) solely for missing/broken entity references.
+
 ## 2. Typography
 
 | Token | Size / Line | Purpose |
@@ -139,7 +143,8 @@ Code: `model::needs_me` (`crates/ui/src/model.rs`), per-node aggregation — `vi
 | Sessions table | project overview, "why", resources | PR details |
 | Inspector | artifacts of the selected session | — ; visible only on Sessions tab, in terminal via Ctrl I |
 | PR screen | working with the session's PRs | inspector |
-| Pipelines tab | project pipelines, launch, run list | — |
+| Pipelines tab | project pipelines, launch, run list, entity cross-links | — |
+| Config tab | project/user agent instructions, skill bundles, hooks, settings/MCP/profiles, write-only `.env.proto` integrations | inspector |
 | Run screen | graph, current step and its actions, step history | inspector |
 | Node screen | machine: status, compact telemetry and facts, its projects (with active/history counts and disk usage), recent sessions | — |
 | Queue | attention | — |

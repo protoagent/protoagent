@@ -31,6 +31,7 @@ pub mod paths;
 pub mod pipeline;
 pub mod profiles;
 pub mod project;
+pub mod project_config;
 pub mod roles;
 pub mod stats;
 pub mod storage;

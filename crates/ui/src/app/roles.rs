@@ -26,6 +26,10 @@ pub enum RoleMsg {
         token: String,
         scoped: bool,
     },
+    /// toggle a `--settings <rel_path>` hook file in the role's extra arguments
+    ToggleHook {
+        rel_path: String,
+    },
     /// `start`: Save & start
     Save {
         start: bool,
@@ -174,6 +178,11 @@ impl App {
                 {
                     self.fields.launch.perm = persist::Perm::DontAsk;
                 }
+                Task::none()
+            }
+            RoleMsg::ToggleHook { rel_path } => {
+                self.fields.launch.extra_args =
+                    toggle_settings_arg(&self.fields.launch.extra_args, &rel_path);
                 Task::none()
             }
             RoleMsg::Save { start } => {
@@ -401,6 +410,79 @@ pub(crate) fn pin_as_role(
     Ok(())
 }
 
+/// Splits a shell-style argument string into unquoted tokens while preserving quoted substrings.
+fn split_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), ch) if ch == q => quote = None,
+            (Some(_), ch) => cur.push(ch),
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '\\') => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            (None, ch) if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            (None, ch) => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn quote_if_needed(tok: &str) -> String {
+    if tok.chars().any(|c| c.is_whitespace() || c == '"') {
+        format!("\"{}\"", tok.replace('"', "\\\""))
+    } else {
+        tok.to_string()
+    }
+}
+
+/// Returns `true` if `extra_args` already passes `--settings <rel_path>`.
+pub(crate) fn has_settings_arg(extra_args: &str, rel_path: &str) -> bool {
+    let toks = split_args(extra_args);
+    let mut i = 0;
+    while i + 1 < toks.len() {
+        if toks[i] == "--settings" && toks[i + 1] == rel_path {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Toggles `--settings <rel_path>` inside `extra_args`, preserving all other flags.
+pub(crate) fn toggle_settings_arg(extra_args: &str, rel_path: &str) -> String {
+    let toks = split_args(extra_args);
+    let mut kept: Vec<String> = Vec::new();
+    let mut removed = false;
+    let mut i = 0;
+    while i < toks.len() {
+        if i + 1 < toks.len() && toks[i] == "--settings" && toks[i + 1] == rel_path {
+            removed = true;
+            i += 2;
+            continue;
+        }
+        kept.push(quote_if_needed(&toks[i]));
+        i += 1;
+    }
+    if !removed {
+        kept.push("--settings".into());
+        kept.push(quote_if_needed(rel_path));
+    }
+    kept.join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,5 +573,21 @@ mod tests {
             role: "r".into(),
         }));
         assert!(app.roles.failed.is_empty());
+    }
+
+    #[test]
+    fn entity_refs_toggle_hook_adds_and_removes_settings_arg() {
+        let added = toggle_settings_arg("--add-dir ../shared", ".protoagent/hooks/reflect.json");
+        assert_eq!(
+            added,
+            "--add-dir ../shared --settings .protoagent/hooks/reflect.json"
+        );
+        assert!(has_settings_arg(&added, ".protoagent/hooks/reflect.json"));
+        let removed = toggle_settings_arg(&added, ".protoagent/hooks/reflect.json");
+        assert_eq!(removed, "--add-dir ../shared");
+        assert!(!has_settings_arg(
+            &removed,
+            ".protoagent/hooks/reflect.json"
+        ));
     }
 }

@@ -70,7 +70,9 @@ sequentially to domain handlers (`sessions`, `fs`, `assignments`, `projects`, `i
 `pipelines`, `moves`); a handler consumes (`ControlFlow::Break`) its own variants and returns
 others (`Continue`), and an unclaimed request yields a "misplaced action" error. File requests
 (`ReadFile`, `WriteFile`, `ListFiles`, `StatFile`, `CreateDir`, `RenamePath`, `DeletePath`,
-`ListDirs`, `ProjectCreate`) are executed by `fs.rs` helpers.
+`ListDirs`, `ProjectCreate`) are executed by `fs.rs` helpers. `SetProjectSecret` is handled in
+the `projects` domain handler via `core::project_config::set_project_secret` (atomic `0600` write
+to `<workdir>/.env.proto`, keys validated as `[A-Z_][A-Z0-9_]*`, values never logged or returned).
 
 Log rotation happens in `append` when a segment overflows; there is no separate tick.
 

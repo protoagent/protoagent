@@ -592,15 +592,29 @@ fn pipeline<'a>(
             .into()
     };
     let side: El = column![label("Run steps"), side_body].spacing(SP2).into();
-    column![
-        head,
-        bar,
-        components::scroll_x(graph),
-        column![label("Runs"), runs].spacing(SP2),
-        side
-    ]
-    .spacing(SP4)
-    .into()
+    let refs = p
+        .config
+        .pipeline_refs
+        .get(name)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut out = column![head].spacing(SP4);
+    if let Some(pills) = super::project::config::entity_ref_pills(&p.key(), refs) {
+        out = out.push(
+            row![label("Entities"), pills]
+                .spacing(SP2)
+                .align_y(Alignment::Center),
+        );
+    }
+    out = out
+        .push(bar)
+        .push(components::scroll_x(graph))
+        .push(column![label("Runs"), runs].spacing(SP2))
+        .push(side);
+    if let Some(entities) = super::project::config::project_entities_card(p) {
+        out = out.push(entities);
+    }
+    out.into()
 }
 
 #[cfg(test)]

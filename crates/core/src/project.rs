@@ -120,6 +120,9 @@ pub struct ProjectSnapshot {
     /// slash commands, skills, and custom agents discovered from `.claude/` (project + user)
     #[serde(default)]
     pub commands: Vec<ProjectCommand>,
+    /// structured project/user agent config, multi-file skill bundles, hooks, MCP, integrations, and cross-refs
+    #[serde(default)]
+    pub config: crate::project_config::ProjectConfig,
 }
 
 /// Canonical path of General (the same project key as `validate_workdir` gives).
@@ -327,6 +330,12 @@ pub fn snapshot_with_jobs(
     };
     let (titles, turns) = titles_and_turns(&profiles, &assignments);
     let runs = shown_runs(crate::pipeline::run::list(Path::new(&abs)), &assignments);
+    let pipelines: Vec<(String, Result<crate::pipeline::Pipeline, String>)> =
+        crate::pipeline::list(Path::new(&abs), &roles)
+            .into_iter()
+            .map(|(name, p)| (name, p.map_err(|e| e.to_string())))
+            .collect();
+    let config = crate::project_config::scan(Path::new(&abs), &roles, &pipelines);
     let snap = ProjectSnapshot {
         titles,
         turns,
@@ -334,11 +343,9 @@ pub fn snapshot_with_jobs(
         profiles,
         step_results: crate::pipeline::step_results(home, &runs),
         commands: scan_claude_context(Path::new(&abs)),
+        config,
         runs,
-        pipelines: crate::pipeline::list(Path::new(&abs), &roles)
-            .into_iter()
-            .map(|(name, p)| (name, p.map_err(|e| e.to_string())))
-            .collect(),
+        pipelines,
         roles,
         branches: live_branches(&assignments),
         git: in_git_tree(Path::new(&abs)),
