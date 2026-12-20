@@ -99,6 +99,103 @@ impl Layout {
         }
     }
 
+    /// The number of tabs in this layout.
+    pub fn tab_count(&self) -> usize {
+        self.edges.len().saturating_sub(1)
+    }
+
+    /// The index tab `current` moves to when dragged to `content_x`.
+    ///
+    /// A swap happens only once `content_x` crosses a neighbor's midpoint; because swapping a
+    /// dragged tab of width `w_d` with its neighbor shifts that midpoint by `w_d`, repeating
+    /// this call on the updated layout at the same `content_x` is a fixed point (zero oscillation).
+    pub fn reorder_target(&self, current: usize, content_x: f32) -> usize {
+        let n = self.tab_count();
+        if n <= 1 || current >= n {
+            return current.min(n.saturating_sub(1));
+        }
+        let mut target = current;
+        for j in (current + 1)..n {
+            let mid = (self.edges[j] + self.edges[j + 1]) * 0.5;
+            if content_x > mid {
+                target = j;
+            } else {
+                break;
+            }
+        }
+        if target != current {
+            return target;
+        }
+        for j in (0..current).rev() {
+            let mid = (self.edges[j] + self.edges[j + 1]) * 0.5;
+            if content_x < mid {
+                target = j;
+            } else {
+                break;
+            }
+        }
+        target
+    }
+
+    /// The insertion slot (`0..=tab_count()`) for a tab not yet in this strip, at `content_x`.
+    pub fn insert_slot(&self, content_x: f32) -> usize {
+        let n = self.tab_count();
+        for j in 0..n {
+            let mid = (self.edges[j] + self.edges[j + 1]) * 0.5;
+            if content_x < mid {
+                return j;
+            }
+        }
+        n
+    }
+
+    /// Reorder the cached tab widths in-place from `from` to `to`, recomputing `edges`
+    /// without allocating.
+    pub fn move_tab(&mut self, from: usize, to: usize) {
+        let n = self.tab_count();
+        if from >= n || to >= n || from == to {
+            return;
+        }
+        // Convert prefix sums into widths in `edges[0..n]`.
+        for i in 0..n {
+            self.edges[i] = self.edges[i + 1] - self.edges[i];
+        }
+        if from < to {
+            self.edges[from..=to].rotate_left(1);
+        } else {
+            self.edges[to..=from].rotate_right(1);
+        }
+        // Rebuild prefix sums in-place.
+        let mut acc = 0.0;
+        for slot in self.edges.iter_mut().take(n) {
+            let w = *slot;
+            *slot = acc;
+            acc += w;
+        }
+        self.edges[n] = acc;
+    }
+
+    /// Horizontal auto-scroll step (in px, negative = left, positive = right) when `local_x`
+    /// sits inside either `edge_zone` of an overflowing strip and further scroll room remains.
+    pub fn edge_scroll_delta(
+        &self,
+        offset: f32,
+        local_x: f32,
+        edge_zone: f32,
+        step_px: f32,
+    ) -> Option<f32> {
+        if !self.overflows() || edge_zone <= 0.0 || step_px <= 0.0 {
+            return None;
+        }
+        if local_x < edge_zone && offset > 0.5 {
+            Some(-step_px)
+        } else if local_x > self.width - edge_zone && offset < self.max_offset() - 0.5 {
+            Some(step_px)
+        } else {
+            None
+        }
+    }
+
     /// The scroll that brings tab `i` into view from `offset`, the least move.
     pub fn reveal(&self, offset: f32, i: usize) -> f32 {
         let (a, b) = (self.edges[i], self.edges[i + 1]);
@@ -135,11 +232,31 @@ impl<K: Hash + Eq + Copy> Strips<K> {
     /// The scroll of `strip` laid out as `lay` with tab `active` shown: the wheel's, kept in
     /// range; a newly active tab comes into view (VS Code keeps it in view).
     pub fn offset(&self, strip: &K, lay: &Layout, active: usize) -> f32 {
+        self.offset_with_slot(strip, lay, active, active)
+    }
+
+    /// Like [`Self::offset`], but reveals `reveal_slot` in `lay` when a transient preview tab
+    /// shifts display indices while the stored scroll key remains `active`.
+    pub fn offset_with_slot(
+        &self,
+        strip: &K,
+        lay: &Layout,
+        active: usize,
+        reveal_slot: usize,
+    ) -> f32 {
         match self.offsets.get(strip) {
             Some(&(o, a)) if a == active => o.clamp(0.0, lay.max_offset()),
-            Some(&(o, _)) => lay.reveal(o, active),
-            None => lay.reveal(0.0, active),
+            Some(&(o, _)) => lay.reveal(o, reveal_slot),
+            None => lay.reveal(0.0, reveal_slot),
         }
+    }
+
+    /// Record `active` at its current clamped/revealed scroll and return that offset.
+    /// Keeps the viewport stable when a dragged tab's index changes inside the same strip.
+    pub fn sync_active(&mut self, strip: K, lay: &Layout, active: usize) -> f32 {
+        let o = self.offset(&strip, lay, active);
+        self.offsets.insert(strip, (o, active));
+        o
     }
 
     /// Scroll `strip` by `px` (positive: right) from where it shows; `alive` drops the
@@ -220,5 +337,108 @@ mod tests {
         );
         s.scroll(2, &l, 0, 0.0, |k| *k != 1);
         assert_eq!(s.offset(&1, &l, 4), 200.0, "a closed strip's scroll goes");
+    }
+
+    #[test]
+    fn reorder_target_is_a_fixed_point_for_variable_widths() {
+        let cases: [&[f32]; 3] = [
+            &[50.0, 220.0, 60.0],
+            &[220.0, 50.0, 50.0, 180.0],
+            &[100.0, 100.0, 100.0, 100.0],
+        ];
+        for widths in cases {
+            let mut edges = vec![0.0];
+            for &w in widths {
+                edges.push(edges[edges.len() - 1] + w);
+            }
+            let content = *edges.last().expect("non-empty edges");
+            let lay = Layout {
+                name: 100.0,
+                edges,
+                width: content,
+            };
+            for cur in 0..lay.tab_count() {
+                let mut x = -40.0;
+                while x <= content + 40.0 {
+                    let next = lay.reorder_target(cur, x);
+                    let mut after = lay.clone();
+                    after.move_tab(cur, next);
+                    assert_eq!(
+                        after.reorder_target(next, x),
+                        next,
+                        "oscillation for widths={widths:?} cur={cur} x={x} next={next}"
+                    );
+                    x += 1.0;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reorder_sweeps_across_multiple_tabs_and_insert_slot_bounds() {
+        let lay = Layout {
+            name: 100.0,
+            edges: vec![0.0, 60.0, 160.0, 220.0, 320.0],
+            width: 320.0,
+        };
+        assert_eq!(lay.tab_count(), 4);
+        // Fast sweep right from tab 0 past midpoint of tab 2 (190.0)
+        assert_eq!(lay.reorder_target(0, 191.0), 2);
+        assert_eq!(lay.reorder_target(0, 999.0), 3);
+        // Fast sweep left from tab 3 past midpoint of tab 1 (110.0)
+        assert_eq!(lay.reorder_target(3, 109.0), 1);
+        assert_eq!(lay.reorder_target(3, -50.0), 0);
+        // Insert slot boundaries (midpoints: 30, 110, 190, 270)
+        assert_eq!(lay.insert_slot(-10.0), 0);
+        assert_eq!(lay.insert_slot(29.0), 0);
+        assert_eq!(lay.insert_slot(31.0), 1);
+        assert_eq!(lay.insert_slot(189.0), 2);
+        assert_eq!(lay.insert_slot(191.0), 3);
+        assert_eq!(lay.insert_slot(271.0), 4);
+        // Degenerate / out-of-range guards
+        let mut copy = lay.clone();
+        copy.move_tab(1, 1);
+        copy.move_tab(1, 99);
+        assert_eq!(copy, lay);
+        assert_eq!(lay.reorder_target(99, 50.0), 3);
+    }
+
+    #[test]
+    fn edge_scroll_delta_and_sync_active() {
+        let l = Layout::new(M, 400.0, &[(200.0, 40.0, 0.0); 6]);
+        assert!(l.overflows());
+        // At start: cannot scroll left, can scroll right
+        assert_eq!(l.edge_scroll_delta(0.0, 10.0, 36.0, 18.0), None);
+        assert_eq!(l.edge_scroll_delta(0.0, 390.0, 36.0, 18.0), Some(18.0));
+        // Middle: both edges active, interior idle
+        assert_eq!(l.edge_scroll_delta(100.0, 10.0, 36.0, 18.0), Some(-18.0));
+        assert_eq!(l.edge_scroll_delta(100.0, 200.0, 36.0, 18.0), None);
+        assert_eq!(l.edge_scroll_delta(100.0, 390.0, 36.0, 18.0), Some(18.0));
+        // At max offset (320): cannot scroll right, can scroll left
+        assert_eq!(l.edge_scroll_delta(320.0, 390.0, 36.0, 18.0), None);
+        assert_eq!(l.edge_scroll_delta(320.0, 10.0, 36.0, 18.0), Some(-18.0));
+        // Non-overflowing strip never edge-scrolls
+        let fits = Layout::new(M, 1000.0, &[(200.0, 40.0, 0.0); 2]);
+        assert_eq!(fits.edge_scroll_delta(0.0, 10.0, 36.0, 18.0), None);
+        // sync_active stores revealed offset for the new active index
+        let mut s = Strips::<u8>::default();
+        assert_eq!(s.sync_active(1, &l, 4), 200.0);
+        s.scroll(1, &l, 4, 20.0, |_| true);
+        assert_eq!(s.offset(&1, &l, 4), 220.0);
+        assert_eq!(s.sync_active(1, &l, 3), 220.0);
+        assert_eq!(s.offset(&1, &l, 3), 220.0);
+    }
+
+    #[test]
+    fn offset_with_slot_preserves_scroll_and_reveals_shifted_active() {
+        let l = Layout::new(M, 400.0, &[(200.0, 40.0, 0.0); 6]);
+        let mut s = Strips::<u8>::default();
+        // No stored scroll: reveals the shifted slot (5 instead of 4).
+        assert_eq!(s.offset_with_slot(&1, &l, 4, 5), 320.0);
+        // Stored scroll keyed on `active = 4`: stays put even when display slot shifts to 5.
+        s.scroll(1, &l, 4, -50.0, |_| true); // 200 - 50 = 150
+        assert_eq!(s.offset_with_slot(&1, &l, 4, 5), 150.0);
+        // Stored scroll keyed on a different active tab: reveals `reveal_slot`.
+        assert_eq!(s.offset_with_slot(&1, &l, 3, 5), 320.0);
     }
 }

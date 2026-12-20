@@ -154,13 +154,18 @@ Mockup `docs/ui/mockup/pipeline.html`, code `views/run.rs`, `components/pipeline
   row menu → Open). Right-click on tab: Keep open, Close others, Close all.
 - An open session is marked in the rail with its group number (ordered left-to-right, top-to-bottom);
   the number is bright while its tab is visible on screen.
-- A tab can be dragged onto another tab (inserts before it, left bar shows target slot) or onto the
-  empty end of a strip (appends last), in its own group or another; rail rows work the same way.
+- Dragging a tab inside its strip reorders tabs in real time as the cursor crosses neighbor
+  midpoints (variable-width hysteresis prevents oscillation; the dragged tab lifts visually).
+  Dragging a tab over another group's strip (or dragging a rail row onto a strip) splices a live
+  preview tab so neighbors shift aside before drop, without prematurely closing a single-tab source
+  group. Dragging near the edges of an overflowing strip auto-scrolls it smoothly. Pressing `Escape`
+  cancels a tab drag and restores its original position and preview state.
 - Groups have square corners, tab strip starts at the group edge. Tab names shrink so the strip
   fits; when even narrow tabs don't fit, the strip scrolls smoothly per pixel (wheel tick — 40 px,
   touchpad — native delta), keeping the active tab visible; edge overlays show hidden counts
   `‹N` / `N›` (click → adjacent hidden tab).
-- While dragging a session, a pill under the cursor shows its state and name.
+- While dragging a session outside a tab strip (e.g. over pane drop zones), a pill under the cursor
+  shows its state and name.
 - Layout (palette, Layout section): presets "single group", "2 / 3 columns", "2 rows", "grid
   2×2" rearrange groups without touching terminals (excess groups merge into the last one, missing ones
   pull tabs from the fullest group); "even group sizes"; "Focus group N"; "Move tab to group N / a
