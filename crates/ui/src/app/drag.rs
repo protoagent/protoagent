@@ -49,6 +49,8 @@ pub struct RailUi {
     pub folded_nodes: std::collections::BTreeSet<NodeId>,
     /// session id → colour tag (`UiState::tab_colors`)
     pub tab_colors: std::collections::BTreeMap<String, u8>,
+    /// session keys whose colour was cleared locally while waiting for the daemon's watch update
+    pub tab_colors_cleared: std::collections::HashSet<SessionKey>,
     pub drag: RailDrag,
     /// assignment whose `⋯` row menu is open
     pub row_menu: Option<(SessionKey, super::MenuAt)>,

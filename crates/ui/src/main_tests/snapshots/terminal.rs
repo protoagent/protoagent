@@ -548,3 +548,67 @@ fn rail_shown_split() {
     }
     check("rail-shown-split", &app);
 }
+
+/// Terminal tab strip with colour tags: three consecutive same-coloured tabs (middle active),
+/// another tag colour, an inactive waiting tagged tab (wait top line over tag tint), and an
+/// untagged tab. Rendered on both focused (`OVERLAY`) and unfocused (`CANVAS`) title bars to
+/// confirm opaque compositing keeps tint hues identical.
+#[test]
+fn tab_strip_tags() {
+    let mut app = live(Screen::Terminal);
+    let (p, _) = busiest(&app);
+    let keys: Vec<SessionKey> = (app.states[&p].assignments.iter())
+        .map(|a| p.session(&a.id))
+        .take(6)
+        .collect();
+    assert_eq!(keys.len(), 6, "fixture has at least 6 sessions");
+    for k in &keys {
+        let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
+            project: p.clone(),
+            session: k.clone(),
+        }));
+    }
+    for t in app.ws.terms.values_mut() {
+        t.conn = termworker::Conn::Connected;
+    }
+    let (at, _) = app.ws.locate(&keys[0]).expect("group is open");
+    let _ = app.handle(Msg::Pane(PaneMsg::TabPress(at, 1)));
+    // 3 consecutive pink tabs (middle active), blue (from daemon SessionInfo.color),
+    // green (waiting), untagged
+    app.rail.tab_colors.insert(keys[0].id.clone(), 4);
+    app.rail.tab_colors.insert(keys[1].id.clone(), 4);
+    app.rail.tab_colors.insert(keys[2].id.clone(), 4);
+    app.rail.tab_colors.insert(keys[4].id.clone(), 1);
+    if let Some(node) = app.nodes.get_mut(&NodeId::local()) {
+        let ds = std::sync::Arc::make_mut(&mut node.live.daemon_status);
+        ds.retain(|i| i.name != keys[3].id && i.name != keys[4].id);
+        ds.push(protoagent_protocol::SessionInfo {
+            name: keys[3].id.clone(),
+            assignment_id: Some(keys[3].id.clone()),
+            status: protoagent_protocol::Status::Running,
+            color: Some(3),
+            ..Default::default()
+        });
+        ds.push(protoagent_protocol::SessionInfo {
+            name: keys[4].id.clone(),
+            assignment_id: Some(keys[4].id.clone()),
+            status: protoagent_protocol::Status::Running,
+            waiting_since: "2026-11-28T11:55:00Z".into(),
+            idle: true,
+            ..Default::default()
+        });
+        let ds = node.live.daemon_status.clone();
+        if let Some(st) = app.states.get_mut(&p) {
+            st.daemon_status = ds;
+        }
+    }
+    let grp = app.ws.get(at).expect("group exists");
+    let focused_bar =
+        iced::widget::container(views::terminal::tab_strip(&app, at, grp, true, 1000.0))
+            .style(|_| protoagent_ui_lib::components::surface(theme::OVERLAY, theme::LINE_2, 0.0));
+    let unfocused_bar =
+        iced::widget::container(views::terminal::tab_strip(&app, at, grp, false, 1000.0))
+            .style(|_| protoagent_ui_lib::components::surface(theme::CANVAS, theme::LINE, 0.0));
+    let el = iced::widget::column![focused_bar, unfocused_bar].spacing(theme::SP2);
+    check_el("tab-strip-tags", (1000.0, 80.0), el.into());
+}

@@ -172,10 +172,17 @@ impl App {
     /// The session's colour tag, if the user set one: the node keeps it; a local one stands
     /// for a daemon that cannot, or for one not yet confirmed.
     pub(crate) fn tab_color(&self, session: &SessionKey) -> Option<u8> {
-        self.rail.tab_colors.get(&session.id).copied().or_else(|| {
-            let live = &self.node(&session.node).live;
-            live.info_of(&session.id).and_then(|i| i.color)
-        })
+        if session.is_tool_tab() {
+            return None;
+        }
+        if let Some(&c) = self.rail.tab_colors.get(&session.id) {
+            return Some(c);
+        }
+        if self.rail.tab_colors_cleared.contains(session) {
+            return None;
+        }
+        let live = &self.node(&session.node).live;
+        live.info_of(&session.id).and_then(|i| i.color)
     }
 
     /// Id of the session the rail highlights, if it belongs to `project`.
@@ -638,12 +645,29 @@ impl App {
                 Task::none()
             }
             SessionMsg::SetColor(session, c) => {
+                self.rail.row_menu = None;
+                self.tab_drag.menu = None;
+                if session.is_tool_tab() {
+                    return Task::none();
+                }
                 // shortcut: keyed by bare id, so equal ids on two nodes share a colour
                 match c {
-                    Some(c) => self.rail.tab_colors.insert(session.id.clone(), c),
-                    None => self.rail.tab_colors.remove(&session.id),
-                };
-                self.rail.row_menu = None;
+                    Some(c) => {
+                        self.rail.tab_colors_cleared.remove(&session);
+                        self.rail.tab_colors.insert(session.id.clone(), c);
+                    }
+                    None => {
+                        self.rail.tab_colors.remove(&session.id);
+                        let daemon_has_color = self
+                            .node(&session.node)
+                            .live
+                            .info_of(&session.id)
+                            .is_some_and(|i| i.color.is_some());
+                        if daemon_has_color {
+                            self.rail.tab_colors_cleared.insert(session.clone());
+                        }
+                    }
+                }
                 send_color(session, c)
             }
             SessionMsg::ColorSaved(session, c) => {

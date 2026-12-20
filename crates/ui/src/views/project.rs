@@ -747,7 +747,7 @@ pub(super) fn row_menu<'a>(
 }
 
 /// The menu's colour tag row: ⊘ clears, a dot sets; the current one is ringed.
-fn color_dots<'a>(session: &SessionKey, current: Option<u8>) -> El<'a> {
+pub(super) fn color_dots<'a>(session: &SessionKey, current: Option<u8>) -> El<'a> {
     let dot = |c: Option<u8>| -> El<'a> {
         let fill = c.map_or(theme::RAISED, |i| theme::TAGS[i as usize]);
         let ring = if c == current { FG } else { LINE };

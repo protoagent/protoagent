@@ -77,6 +77,29 @@ pub const TAGS: [Color; 6] = [
 pub fn tag_tint(i: u8) -> Option<Color> {
     TAGS.get(i as usize).map(|c| Color { a: 0.16, ..*c })
 }
+
+/// Alpha-composite `fg` at `alpha` over opaque `base`, returning an opaque colour so the
+/// underlying surface (such as a focused split pane's `OVERLAY` title bar) never shifts the tint.
+const fn blend(base: Color, fg: Color, alpha: f32) -> Color {
+    let inv = 1.0 - alpha;
+    Color {
+        r: base.r * inv + fg.r * alpha,
+        g: base.g * inv + fg.g * alpha,
+        b: base.b * inv + fg.b * alpha,
+        a: 1.0,
+    }
+}
+
+/// Terminal tab background for a colour tag: inactive matches the rail's 16% tint over `CANVAS`,
+/// active is denser (24%) over `TERM_BG` so consecutive same-coloured tabs stay distinguishable.
+pub fn tab_tag_bg(i: u8, active: bool) -> Option<Color> {
+    let tag = *TAGS.get(i as usize)?;
+    Some(if active {
+        blend(TERM_BG, tag, 0.24)
+    } else {
+        blend(CANVAS, tag, 0.16)
+    })
+}
 pub const GH_PENDING: Color = color(0xd2, 0x99, 0x22);
 pub const GH_LINK: Color = color(0x44, 0x93, 0xf8);
 
@@ -610,5 +633,21 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn tab_tag_bg_composites_active_and_inactive() {
+        assert!(super::tab_tag_bg(super::TAGS.len() as u8, false).is_none());
+        assert!(super::tab_tag_bg(255, true).is_none());
+        for i in 0..super::TAGS.len() as u8 {
+            let tag = super::TAGS[i as usize];
+            let inactive = super::tab_tag_bg(i, false).expect("valid tag");
+            let active = super::tab_tag_bg(i, true).expect("valid tag");
+            assert_eq!(inactive.a, 1.0);
+            assert_eq!(active.a, 1.0);
+            assert_eq!(inactive, super::blend(super::CANVAS, tag, 0.16));
+            assert_eq!(active, super::blend(super::TERM_BG, tag, 0.24));
+            assert_ne!(active, inactive);
+        }
     }
 }

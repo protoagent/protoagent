@@ -229,7 +229,7 @@ enum TabVisual {
 /// A group's tabs in `width` (`strip::Layout`): the names shrink to fit (VS Code's "shrink");
 /// past the minimum the strip scrolls by the pixel (wheel, touchpad), the active tab kept in
 /// view; counters over the ends say how many are hidden (a click brings the next one forward).
-fn tab_strip<'a>(
+pub(crate) fn tab_strip<'a>(
     app: &'a App,
     pane: At,
     grp: &'a crate::workspace::Group,
@@ -330,12 +330,7 @@ fn tab_strip<'a>(
             )
         }
         TabItem::Preview { key } => {
-            let (body, bg) = tab_face(app, key, false, focused, lay.name, TabVisual::Lifted, false);
-            let bar = container(space::horizontal())
-                .width(2)
-                .height(TAB_H)
-                .style(move |_| surface(bg, iced::Color::TRANSPARENT, 0.0));
-            row![bar, body].into()
+            tab_face(app, key, false, focused, lay.name, TabVisual::Lifted, false)
         }
     });
     let tabs = row![].extend(tabs).spacing(1.0).height(TAB_H);
@@ -437,7 +432,7 @@ fn tab_face<'a>(
     room: f32,
     visual: TabVisual,
     interactive_close: bool,
-) -> (El<'a>, iced::Color) {
+) -> El<'a> {
     let v = view_of(app, key);
     let preview = app.ws.is_preview(key);
     let (name, font) = tab_label(app, key);
@@ -488,12 +483,22 @@ fn tab_face<'a>(
     let accent = if focused { FG } else { FG_3 };
     let waiting = v.as_ref().and_then(|v| components::wait_ring(v.state));
     // VS Code's tabs: the shown one takes the terminal's ground and a top line, bright in the
-    // focused group; a lifted tab sits on RAISED with a bright top line, departing dims away.
+    // focused group; a colour tag tints tabs opaquely so split-pane focus (`OVERLAY`) does not
+    // wash it out and adjacent same-coloured tabs stay distinct; a lifted tab sits on RAISED
+    // (or its active tag tint) with a bright top line, departing dims away.
     let (bg, line) = match visual {
-        TabVisual::Lifted => (theme::RAISED, FG),
+        TabVisual::Lifted => (
+            app.tab_color(key)
+                .and_then(|c| theme::tab_tag_bg(c, true))
+                .unwrap_or(theme::RAISED),
+            FG,
+        ),
         TabVisual::Departing => (CANVAS, CANVAS),
         TabVisual::Normal => {
-            let bg = if on { TERM_BG } else { CANVAS };
+            let bg = app
+                .tab_color(key)
+                .and_then(|c| theme::tab_tag_bg(c, on))
+                .unwrap_or(if on { TERM_BG } else { CANVAS });
             let line = match (on, waiting) {
                 (true, _) => accent,
                 (false, Some(w)) => w,
@@ -502,13 +507,15 @@ fn tab_face<'a>(
             (bg, line)
         }
     };
+    // keep the 2px left inset (`STRIP.chrome` counts it) while letting the top line span flush
+    let content = row![space::horizontal().width(2), face];
     let top = container(space::horizontal())
         .width(Length::Fill)
         .height(2)
         .style(move |_| surface(line, iced::Color::TRANSPARENT, 0.0));
-    let body = container(iced::widget::stack![face, top])
-        .style(move |_| surface(bg, iced::Color::TRANSPARENT, 0.0));
-    (body.into(), bg)
+    container(iced::widget::stack![content, top])
+        .style(move |_| surface(bg, iced::Color::TRANSPARENT, 0.0))
+        .into()
 }
 
 /// One tab: the session's state mark, its name, a close button on the shown one.
@@ -524,12 +531,7 @@ fn group_tab<'a>(
     visual: TabVisual,
 ) -> El<'a> {
     let preview = app.ws.is_preview(key);
-    let (body, bg) = tab_face(app, key, on, focused, room, visual, true);
-    let bar = container(space::horizontal())
-        .width(2)
-        .height(TAB_H)
-        .style(move |_| surface(bg, iced::Color::TRANSPARENT, 0.0));
-    let body = row![bar, body];
+    let body = tab_face(app, key, on, focused, room, visual, true);
     let mut tab = iced::widget::mouse_area(body)
         .on_press(Msg::Pane(PaneMsg::TabPress(pane, i)))
         .on_middle_press(Msg::Pane(PaneMsg::Close(Some(key.clone()))))
@@ -538,12 +540,12 @@ fn group_tab<'a>(
     if app.dragged().is_some() {
         tab = tab.interaction(iced::mouse::Interaction::Grabbing);
     }
-    let menu = (app.tab_drag.menu == Some((pane, i))).then(|| tab_menu(app, pane, i, preview));
+    let menu = (app.tab_drag.menu == Some((pane, i))).then(|| tab_menu(app, pane, i, key, preview));
     crate::w::popover(tab, menu, Msg::Pane(PaneMsg::TabMenu(None)))
 }
 
 /// A tab's right-click menu: keep a preview, close it, the others, or the whole group.
-fn tab_menu<'a>(app: &App, pane: At, i: usize, preview: bool) -> El<'a> {
+fn tab_menu<'a>(app: &App, pane: At, i: usize, key: &SessionKey, preview: bool) -> El<'a> {
     let item = |l: &str, m: Msg| -> El<'a> {
         components::area(
             container(t(l.to_string(), T_BODY, FG)).padding([SP1, SP2]),
@@ -576,6 +578,11 @@ fn tab_menu<'a>(app: &App, pane: At, i: usize, preview: bool) -> El<'a> {
     for cmd in moves {
         let m = Msg::Pane(PaneMsg::Layout(Some((pane, i)), cmd));
         c = c.push(item(&cmd.label(panes.len()), m));
+    }
+    if !key.is_tool_tab() {
+        c = c
+            .push(container(components::hline()).padding([SP1, 0.0]))
+            .push(super::project::color_dots(key, app.tab_color(key)));
     }
     components::boxed(c, OVERLAY, LINE, R_L).padding(SP1).into()
 }

@@ -1074,3 +1074,90 @@ fn palette_and_session_step_use_terminal_focused_for_aux_window() {
     );
     assert_eq!(app.screen, Screen::Home);
 }
+
+#[test]
+fn set_color_closes_tab_menu() {
+    let mut app = App::default();
+    let p = ProjectKey::local("/p");
+    let s = p.session("s1");
+    app.ws.open(&p, &s, None);
+    let (at, _) = app.ws.locate(&s).expect("session is open");
+    let _ = app.handle(Msg::Pane(PaneMsg::TabMenu(Some((at, 0)))));
+    assert_eq!(app.tab_drag.menu, Some((at, 0)));
+    let _ = app.handle(Msg::Session(SessionMsg::SetColor(s.clone(), Some(4))));
+    assert_eq!(app.tab_color(&s), Some(4));
+    assert!(app.tab_drag.menu.is_none());
+    let _ = app.handle(Msg::Pane(PaneMsg::TabMenu(Some((at, 0)))));
+    assert_eq!(app.tab_drag.menu, Some((at, 0)));
+    let _ = app.handle(Msg::Session(SessionMsg::SetColor(s.clone(), None)));
+    assert_eq!(app.tab_color(&s), None);
+    assert!(app.tab_drag.menu.is_none());
+}
+
+#[test]
+fn tab_color_handles_tool_tabs_and_daemon_clear() {
+    let mut app = App::default();
+    let files = SessionKey::files();
+    let pr = SessionKey::pr(&crate::ids::PrKey {
+        node: NodeId::local(),
+        owner: "o".into(),
+        repo: "r".into(),
+        number: 1,
+    });
+    for tool in [&files, &pr] {
+        app.rail.tab_colors.insert(tool.id.clone(), 2);
+        assert_eq!(app.tab_color(tool), None);
+        app.rail.tab_colors.remove(&tool.id);
+
+        app.rail.row_menu = Some((tool.clone(), app::MenuAt::Rail));
+        app.tab_drag.menu = Some((
+            workspace::At {
+                win: workspace::Win::Main,
+                pane: iced::widget::pane_grid::State::new(()).1,
+            },
+            0,
+        ));
+        let _ = app.handle(Msg::Session(SessionMsg::SetColor(tool.clone(), Some(2))));
+        assert!(!app.rail.tab_colors.contains_key(&tool.id));
+        assert!(app.rail.row_menu.is_none());
+        assert!(app.tab_drag.menu.is_none());
+    }
+
+    let s1 = SessionKey::local("s1");
+    let _ = app.handle_daemon(DaemonMsg::Sessions(
+        NodeId::local(),
+        Some(vec![protoagent_protocol::SessionInfo {
+            name: "s1".into(),
+            assignment_id: Some("s1".into()),
+            color: Some(3),
+            ..Default::default()
+        }]),
+    ));
+    assert_eq!(app.tab_color(&s1), Some(3));
+
+    // clearing hides daemon's stale colour immediately until watch confirms color: None
+    let _ = app.handle(Msg::Session(SessionMsg::SetColor(s1.clone(), None)));
+    assert_eq!(app.tab_color(&s1), None);
+    assert!(app.rail.tab_colors_cleared.contains(&s1));
+
+    // re-picking clears the tombstone and overrides immediately
+    let _ = app.handle(Msg::Session(SessionMsg::SetColor(s1.clone(), Some(5))));
+    assert_eq!(app.tab_color(&s1), Some(5));
+    assert!(!app.rail.tab_colors_cleared.contains(&s1));
+
+    // clear again and verify daemon watch confirmation removes the tombstone
+    let _ = app.handle(Msg::Session(SessionMsg::SetColor(s1.clone(), None)));
+    assert_eq!(app.tab_color(&s1), None);
+    assert!(app.rail.tab_colors_cleared.contains(&s1));
+    let _ = app.handle_daemon(DaemonMsg::Sessions(
+        NodeId::local(),
+        Some(vec![protoagent_protocol::SessionInfo {
+            name: "s1".into(),
+            assignment_id: Some("s1".into()),
+            color: None,
+            ..Default::default()
+        }]),
+    ));
+    assert_eq!(app.tab_color(&s1), None);
+    assert!(app.rail.tab_colors_cleared.is_empty());
+}
