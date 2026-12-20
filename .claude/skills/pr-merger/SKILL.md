@@ -15,11 +15,19 @@ A red GitHub CI does not count while Actions does not run (billing): local check
 
 1. Merge the PR into a fresh `origin/main`. A conflict: comment in the PR and skip it.
 2. Run what CI runs: `cargo fmt --all --check`,
+   `./scripts/arch-check.sh`,
    `cargo clippy --workspace --all-targets -- -D warnings`,
    `env -u CLAUDE_CODE_SESSION_ID cargo test --workspace`.
-3. Read the whole diff and the code around it; check it against the issue and CLAUDE.md:
-   does it solve the task, edge cases, `unwrap`, `// SAFETY:` comments, tests for new logic,
-   code nobody needs.
+3. Read the whole diff and the code around it in **two passes**:
+   - **Pass 1 — Spec & scope compliance:** does it solve the linked issue (or every closed
+     `contract.json` criterion listed in the PR body) with no unrequested scope creep? Are
+     affected `docs/components/*.md` and `docs/INDEX.md` updated in the same PR? Any dead or
+     unneeded code?
+   - **Pass 2 — `protoagent` invariants & lessons:** check edge cases, lock order
+     (`Registry`/`Session`, `spawn_lock` / name reservation), single state owner (`turn.rs`),
+     protocol wire-shape tests + `is_unknown_request` fallback + `#[serde(default)]` for frozen
+     v1 formats, non-lock `unwrap()`s, regression tests exercising the broken path (not only a
+     new helper), and UI tokens/snapshots (changed PNGs visually inspected).
 4. All green and the review clean: `gh pr merge --merge --delete-branch` (add `--admin` only when
    the failed CI is the only blocker), then `git fetch` and check the next PR on the new main.
    Otherwise comment the concrete problems (`file:line`) in the PR and do not merge.

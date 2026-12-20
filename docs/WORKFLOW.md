@@ -54,7 +54,7 @@ Lifecycle:
 
 ### Track D — PR Review & Merging
 
-- The `PR Merger` role runs `/loop 15m /pr-merger` (`.claude/skills/pr-merger/SKILL.md`): merges each open PR onto a fresh `origin/main` in a worktree, runs local `fmt` + `clippy` + `cargo test`, reads the full diff, and either merges or comments with concrete `file:line` findings.
+- The `PR Merger` role runs `/loop 15m /pr-merger` (`.claude/skills/pr-merger/SKILL.md`): merges each open PR onto a fresh `origin/main` in a worktree, runs local `fmt` + `arch-check.sh` + `clippy` + `cargo test`, performs a **two-pass review** (Pass 1: spec/scope & docs; Pass 2: `protoagent` invariants & lessons), and either merges or comments with concrete `file:line` findings.
 - **Human merge required** for PRs touching `.claude/skills/`, `.protoagent/hooks/`, or `skill/*-lessons` (roles must not approve their own instructions).
 
 ## 3. Tools & Roles Inventory
@@ -67,7 +67,8 @@ Lifecycle:
 ### Skills & Commands (`.claude/skills/`, `.claude/commands/`)
 - **`/epic-spec`** — local change-pack planning and wave execution for multi-PR / cross-crate epics.
 - **`/issue-loop`** — single pass of the autonomous issue solver.
-- **`/pr-merger`** — single pass of the local PR verifier and merger.
+- **`/pr-merger`** — single pass of the local PR verifier and merger (two-pass review).
+- **`/doc-gardener`** — periodic doc-drift audit verifying `docs/INDEX.md` and `docs/components/*.md` against the codebase and opening one small sync PR when needed.
 - **`/rust-engineer`** — default role for writing and reviewing Rust code across `issue-loop`, `pr-merger`, `ui-design`, `epic-spec`, and `CLAUDE.md`. Where generic guidance differs from project rules (no `tokio` outside `crates/ui`, `lock().unwrap()` stays), `ARCHITECTURE.md` and `CLAUDE.md` win.
 - **`/ui-design`** (`/design`) — snapshot-driven UI design iteration.
 - **`/interface-design`**, **`/ux-audit`**, **`/design-review`**, **`/design-deslop`** — UI craft, heuristic audits, review, and visual cleanup.
