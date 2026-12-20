@@ -1,0 +1,77 @@
+---
+name: epic-spec
+description: Plan and track a multi-PR feature or cross-crate epic using a lightweight local change pack (Clarify -> spec.md + contract.json -> Analyze -> Waves -> Close-out) without duplicating docs/.
+---
+
+# Epic spec
+
+Plan and execute a large feature or cross-crate epic with minimal ceremony while keeping `docs/`
+as the single source of truth. Follow `CLAUDE.md` and `docs/ARCHITECTURE.md`.
+
+## When to use / skip
+
+- **Use** for cross-crate features, new subsystems, wire-protocol changes, or multi-PR epics.
+- **Skip** for bug fixes, `issue-loop` passes, local refactors, or minor UI tweaks.
+
+## Location (zero repo clutter, shared across worktrees)
+
+Resolve the shared repository root so every `git worktree` sees the same active pack:
+
+```sh
+COMMON_ROOT="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)"
+PACK_DIR="$COMMON_ROOT/.protoagent/changes/<slug>"
+```
+
+`.protoagent/changes/` is gitignored (never committed; enforced by `ARCH-07` in
+`scripts/arch-check.sh`). Each pack contains at most **2 files**:
+
+1. **`spec.md`** (<= 150 lines):
+   - **Goal & Non-goals** — what is built and what is explicitly out of scope.
+   - **Clarified Decisions** — choices locked during Clarify so later sessions do not revisit them.
+   - **Architecture & Boundaries** — crates, locks, wire formats, UI tokens, and invariants touched.
+   - **Docs to Update on Close-out** — exact `docs/components/*.md`, `docs/INDEX.md`, or `CLAUDE.md` files.
+   - **Waves** — independent PR-sized slices, each executable in a fresh session/worktree.
+
+2. **`contract.json`** (machine-checkable validation contract):
+
+```json
+{
+  "epic": "<slug>",
+  "docs_targets": [
+    "docs/components/daemon.md",
+    "docs/components/protocol.md"
+  ],
+  "criteria": [
+    {
+      "id": "C1",
+      "wave": 1,
+      "description": "Concrete observable behavior required by the epic",
+      "verify": "cargo test -p protoagent-daemon <test_name>",
+      "passes": false,
+      "evidence": null
+    }
+  ]
+}
+```
+
+**Contract rule:** once approved, never rewrite or drop `description` or `verify` without owner
+approval. Only flip `passes` to `true` and fill `evidence` (commit hash, test summary, or command
+output) after actually running `verify`.
+
+## Lifecycle
+
+1. **Clarify** — Read relevant `docs/components/*.md`, `docs/ARCHITECTURE.md`, and code. Ask 3–5
+   concrete questions about ambiguities, edge cases, and trade-offs, with a recommended default for
+   each.
+2. **Draft** — Create `$PACK_DIR/spec.md` and `$PACK_DIR/contract.json`.
+3. **Analyze** — Cross-check the draft against `docs/ARCHITECTURE.md` (crate boundaries, no `tokio`
+   in `core`/`daemon`, `target_os` in `crates/sys`, lock order, frozen v1 formats, UI tokens and
+   snapshots) and `CLAUDE.md` engineering lessons. Wait for owner sign-off before coding.
+4. **Execute by Waves** — Implement one wave per worktree/PR in a fresh context:
+   - Read `spec.md` and `contract.json` from `$PACK_DIR`.
+   - Run every wave criterion's `verify` command; update `passes` and `evidence` in `contract.json`.
+   - Run `./scripts/ci.sh` (includes `./scripts/arch-check.sh`).
+   - Paste a short table of closed criteria (`id`, `description`, `verify`, `evidence`) into the PR
+     description.
+5. **Close-out** — When all criteria pass, update every file listed in `docs_targets` in the final
+   PR so `docs/` reflects the shipped behavior, then delete `$PACK_DIR`.

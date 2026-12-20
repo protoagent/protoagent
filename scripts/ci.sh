@@ -6,6 +6,9 @@ cd "$(dirname "$0")/.."
 echo "== fmt =="
 cargo fmt --check --all
 
+echo "== arch-check =="
+./scripts/arch-check.sh
+
 echo "== build =="
 cargo build --workspace
 

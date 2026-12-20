@@ -33,6 +33,7 @@ step() {
 }
 step deps sh -c "apt-get update -qq && apt-get install -y -qq libxkbcommon-dev libwayland-dev python3 >/dev/null && rustup component add rustfmt clippy"
 step fmt cargo fmt --all --check
+step arch ./scripts/arch-check.sh
 step build cargo build --workspace --locked
 step clippy cargo clippy --workspace --all-targets --locked -- -D warnings
 step test cargo test --workspace --locked
