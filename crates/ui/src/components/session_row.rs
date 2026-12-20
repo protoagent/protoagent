@@ -100,6 +100,53 @@ fn line2<'a, M: 'a>(s: &SessionView) -> Element<'a, M> {
     .into()
 }
 
+/// Compact rail row with optional semibold title.
+pub fn compact_session_row<'a, M: Clone + 'a>(
+    s: &SessionView,
+    cx: RowCtx<'a, M>,
+    title_bold: bool,
+) -> Element<'a, M> {
+    let m = state_mark(s.state);
+    let age = if compact_age(s.state) {
+        s.age.as_str()
+    } else {
+        ""
+    };
+    let num: Element<'a, M> = match (cx.show_num, cx.num) {
+        (true, Some(n)) => kbd(&((n + 1) % 10).to_string()),
+        _ => space::horizontal().width(0).into(),
+    };
+    let title_font = if title_bold { SANS_SEMI } else { SANS };
+    let r = row![
+        m,
+        fit(s.name.clone(), T_BODY, FG, title_font),
+        badges(s),
+        t(age.to_string(), T_META, FG_2),
+        ag(&s.agent),
+        num
+    ]
+    .push(
+        cx.end
+            .unwrap_or_else(|| space::horizontal().width(0).into()),
+    )
+    .spacing(SP2)
+    .align_y(Alignment::Center)
+    .padding(Padding {
+        left: SP3,
+        right: SP2,
+        ..Padding::ZERO
+    })
+    .height(H_ROW_C);
+    let body: Element<'a, M> = match cx.right {
+        // the name line gives up its lower air: the two lines read as one row
+        Some(sub) => column![r.height(H_ROW_C - SP2), sub].into(),
+        None => r.into(),
+    };
+    area(sel_bar(body, cx.on), cx.on, cx.press)
+        .width(Length::Fill)
+        .into()
+}
+
 pub fn session_row<'a, M: Clone + 'a>(
     s: &SessionView,
     v: Var,
@@ -107,45 +154,7 @@ pub fn session_row<'a, M: Clone + 'a>(
 ) -> Element<'a, M> {
     let m = state_mark(s.state);
     match v {
-        Var::Compact => {
-            let age = if compact_age(s.state) {
-                s.age.as_str()
-            } else {
-                ""
-            };
-            let num: Element<'a, M> = match (cx.show_num, cx.num) {
-                (true, Some(n)) => kbd(&((n + 1) % 10).to_string()),
-                _ => space::horizontal().width(0).into(),
-            };
-            let r = row![
-                m,
-                fit(s.name.clone(), T_BODY, FG, SANS),
-                badges(s),
-                t(age.to_string(), T_META, FG_2),
-                ag(&s.agent),
-                num
-            ]
-            .push(
-                cx.end
-                    .unwrap_or_else(|| space::horizontal().width(0).into()),
-            )
-            .spacing(SP2)
-            .align_y(Alignment::Center)
-            .padding(Padding {
-                left: SP3,
-                right: SP2,
-                ..Padding::ZERO
-            })
-            .height(H_ROW_C);
-            let body: Element<'a, M> = match cx.right {
-                // the name line gives up its lower air: the two lines read as one row
-                Some(sub) => column![r.height(H_ROW_C - SP2), sub].into(),
-                None => r.into(),
-            };
-            area(sel_bar(body, cx.on), cx.on, cx.press)
-                .width(Length::Fill)
-                .into()
-        }
+        Var::Compact => compact_session_row(s, cx, false),
         Var::Header => {
             let (name, sub) = (crate::theme::T_HEAD, crate::theme::T_CAP);
             let cap = row![

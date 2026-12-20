@@ -508,3 +508,43 @@ fn group_window() {
         views::window_view(&app, win),
     );
 }
+
+/// Split panes with matching colour tags on neighbouring rail rows: Pane 1 shows `keys[0]`
+/// (pink) with hidden tabs `keys[1]` (pink) and `keys[2]` (lavender); Pane 2 is focused and
+/// shows `keys[3]` (lavender); `keys[4]` (lavender) is closed and `keys[5]` is untagged.
+#[test]
+fn rail_shown_split() {
+    let mut app = live(Screen::Home);
+    let (p, _) = busiest(&app);
+    let card = app
+        .rail_cards()
+        .into_iter()
+        .find(|c| c.key() == p)
+        .expect("busiest project card");
+    let keys: Vec<SessionKey> = data::ordered(&card.assignments, app.rail.order.get(&p))
+        .into_iter()
+        .map(|a| p.session(&a.id))
+        .take(6)
+        .collect();
+    assert_eq!(keys.len(), 6, "the busiest project has six sessions");
+    for k in &keys[..3] {
+        let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
+            project: p.clone(),
+            session: k.clone(),
+        }));
+    }
+    let (pane, _) = app.ws.locate(&keys[0]).expect("keys[0] is open");
+    let _ = app.handle(Msg::Pane(PaneMsg::TabPress(pane, 0)));
+    let _ = app.handle(Msg::Session(SessionMsg::OpenBeside {
+        project: p,
+        session: keys[3].clone(),
+        axis: pane_grid::Axis::Vertical,
+    }));
+    for t in app.ws.terms.values_mut() {
+        t.conn = termworker::Conn::Connected;
+    }
+    for (k, tag) in keys[..5].iter().zip([4u8, 4, 5, 5, 5]) {
+        app.rail.tab_colors.insert(k.id.clone(), tag);
+    }
+    check("rail-shown-split", &app);
+}
