@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.22] - 2026-12-20
+
+### Highlights
+- **Node `Agents` config tab (`cap::NODE_CONFIG`):** inspect installed CLI coding-agent binaries, versions, and user-level (`~`) instructions, skill bundles, hooks, settings, MCP servers, and `~/.protoagent/agents.d` profiles on local and remote SSH nodes, while keeping Project `Config` strictly project-scoped.
+- **Compact live activity card in Focus View:** consecutive runs of 2+ headless tool calls (including interleaved thinking) now fold into a live 2-zone progress card while running and auto-collapse to a single summary line with diff totals once settled.
+- **Colour-tagged terminal tabs & client-agnostic PR/artifact extraction:** terminal tabs now tint with their session's colour tag (with a right-click colour picker), and transcript PR/artifact extraction now works across truncated >2 KB `agy` commands and `gh -R`/`--repo` invocations.
+
+### Upgrade Notes
+- Restart your local daemon (`protoagent daemon --restart`) and update remote SSH nodes (`curl -fsSL https://protoagent.app/install.sh | sh -s -- --node`) to enable the new **Node → Agents** config tab (`cap::NODE_CONFIG`) and client-agnostic transcript PR/artifact extraction. Older daemons remain backwards-compatible and show an upgrade notice in the `Agents` tab without falling back to local files.
+
+### Added
+- Add a client-first **Node → Agents** tab (`Overview · Agents` on `Screen::Node`) backed by `Request::NodeConfig` / `cap::NODE_CONFIG` with 60 s cached CLI binary probing (`claude`, `agy`, `codex`, `opencode`, `shell`) and user-home (`~`) config scanning; scope Project `Config` to project files only with a `Node config (~) →` footer link ([#835](https://github.com/protoagent/protoagent/pull/835)).
+- Fold consecutive runs of 2+ headless feed tool calls into a compact **Live Activity Card** with a static 2 px progress bar and live step ticker while running, auto-collapsing to a single summary line with error badges and `+N −M` diff totals once settled, and expanding inline on click ([#834](https://github.com/protoagent/protoagent/pull/834)).
+- Tint terminal tabs across main, split, and detached windows with their session's colour tag (`theme::tab_tag_bg`), add a colour tag picker to the session tab right-click menu, keep tool tabs and pane headers neutral with `WAIT` top lines prioritized, and eliminate the 2 px top-left tab bar notch ([#828](https://github.com/protoagent/protoagent/pull/828)).
+
+### Stability & Bug Fixes
+- Make transcript PR and artifact extraction client-agnostic (`ArtifactSink` + backend-owned `TranscriptAdapter` / `TranscriptParser`), recover truncated >2 KB `agy` JSON command strings, support `gh -R`/`--repo` flags and bare `gh pr merge`, and parse push/PR output banners safely while ignoring read-only shell commands ([#831](https://github.com/protoagent/protoagent/pull/831)).
+- Remove the unimplemented Jira placeholder from Project `Config → Integrations` so only built-in Linear and custom `.env.proto` keys are displayed ([#832](https://github.com/protoagent/protoagent/pull/832)).
+
 ## [0.8.21] - 2026-12-20
 
 ### Highlights
@@ -68,5 +87,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Address remaining post-audit follow-ups across core, daemon, and UI ([#806](https://github.com/protoagent/protoagent/pull/806)).
 - Resolve macOS CI failures: scope GitHub poller `Condvar` per `Poller`, avoid `setsockopt(SO_RCVTIMEO/SO_SNDTIMEO)` after peer close in `attach_lag` and `Connection::handshake`, and route remaining daemon test `git` helpers through `protoagent_sys::output` ([#807](https://github.com/protoagent/protoagent/pull/807)).
 
+[0.8.22]: https://github.com/protoagent/protoagent/compare/v0.8.21...v0.8.22
 [0.8.21]: https://github.com/protoagent/protoagent/compare/v0.8.20...v0.8.21
 [0.8.20]: https://github.com/protoagent/protoagent/compare/v0.8.19...v0.8.20
