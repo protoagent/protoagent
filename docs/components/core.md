@@ -101,7 +101,10 @@ discovery is not needed. Budget "Apply" from UI — `write_project_budget` →
 | Sqlite (opencode) | `MAX(time_created)` by directory | id with `time_created > snapshot` (read-only, busy_timeout 5s) |
 | Agy (agy) | list of `conversation_id` in `conversation_summaries.db` by `workspace_uris` | new `conversation_id` absent from snapshot and not held by another host (read-only, busy_timeout 2s) |
 
-Discovery: poll 500ms; total timeout 10 min — daemon thread (`Manager::spawn_discovery`).
+Discovery: daemon thread (`Manager::spawn_discovery`) polls while the session runs with backoff
+(`500ms` < 60s, `2s` < 600s, `5s` thereafter). For `agy`, it prefers exact open-FD ownership
+(`presence/<id>.lock` / `conversations/<id>.db`) via `agy_session_id_for_pid` before falling back
+to SQLite polling (skipping IDs owned by another live `agy` session).
 Runs only if id is unknown and the profile does not assign it (opencode, forks);
 resume reuses a known id. A discovered id already used by another session is skipped.
 Claude enc rule: `path.replace('/', "-")`.
@@ -132,8 +135,10 @@ transcript (`~/.claude/projects/<dir>/<session>.jsonl` or
 `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`), live or not:
 URLs from user/assistant text and WebFetch targets, PR/issue URLs from tool results (`gh` output
 via `Bash` or `agy`'s `run_command`), files changed by Write/Edit/MultiEdit/NotebookEdit /
-`write_file`/`edit_file` (`file`), and top-level `brain/<id>/*.md` artifacts for `agy`. The UI
-merges them with `extracted.json` and re-parses a transcript only when its mtime changes.
+`write_file`/`edit_file` (`file`), `file://`, `/...`, and `~/...` paths in answers, and top-level
+Markdown and image artifacts (`brain/<id>/*.md`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`) for
+`agy`. The UI merges them with `extracted.json` and re-parses a transcript only when its mtime
+changes.
 
 ## Session summary (`summary.rs`)
 

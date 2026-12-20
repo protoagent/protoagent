@@ -18,8 +18,9 @@ use crate::profiles::{DetectKind, Profile};
 pub(crate) use agy::strip_agy_env;
 pub use agy::{
     agy_custom_agents, agy_data_dir_from_db, agy_export_summary, agy_import_summary,
-    agy_models_stale, agy_snapshot_db, agy_subagent_counts, agy_subagents, agy_summary_text,
-    load_cached_agy_models, parse_agy_models, refresh_agy_models, AgyModel, AgySubagent,
+    agy_models_stale, agy_session_id_for_pid, agy_snapshot_db, agy_subagent_counts, agy_subagents,
+    agy_summary_text, load_cached_agy_models, parse_agy_models, refresh_agy_models, AgyModel,
+    AgySubagent,
 };
 pub use claude::{claude_dir, claude_transcript};
 pub(crate) use codex::clean_prompt;
@@ -167,7 +168,7 @@ pub fn discover_until(
     }
 }
 
-fn probe(profile: &Profile, workdir: &str, before: &Marker) -> Result<Option<String>> {
+pub fn probe(profile: &Profile, workdir: &str, before: &Marker) -> Result<Option<String>> {
     let Some(store) = crate::backend::store_for_detect(profile.detect.kind) else {
         return Ok(None);
     };

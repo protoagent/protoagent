@@ -167,6 +167,16 @@ pub fn exe_path(pid: i32) -> Option<std::path::PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/exe")).ok()
 }
 
+/// Paths currently opened by `pid` (read from `/proc/<pid>/fd`; empty if unreadable).
+pub fn open_files(pid: i32) -> Vec<std::path::PathBuf> {
+    let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter_map(|e| std::fs::read_link(e.path()).ok())
+        .collect()
+}
+
 /// Orphaned descendants are re-parented to us instead of init. `Ok(true)`: supported.
 pub fn become_subreaper() -> std::io::Result<bool> {
     // SAFETY: PR_SET_CHILD_SUBREAPER takes an integer flag; no pointers involved.
@@ -395,5 +405,19 @@ mod tests {
         let p_full = super::proc_info(pid).expect("self");
         assert_eq!(p_full.pid, pid);
         assert_eq!(p_full.sid, p.sid);
+    }
+
+    #[test]
+    fn open_files_includes_open_temp_file() {
+        let path = std::env::temp_dir().join(format!("pa-open-files-{}.tmp", std::process::id()));
+        let file = std::fs::File::create(&path).expect("create temp file");
+        let got = super::open_files(std::process::id() as i32);
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            got.iter().any(|p| p == &path),
+            "expected {} in {got:?}",
+            path.display()
+        );
     }
 }
