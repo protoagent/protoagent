@@ -19,8 +19,8 @@ use iced::widget::{
 };
 use iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector};
 use protoagent_ui_lib::components::{
-    btn, edge, icon, icon_btn_s, t, Kind, ICON_ARROW_UP, ICON_AT, ICON_CLOSE, ICON_FILE_CODE,
-    ICON_IMAGE, ICON_SHIELD, ICON_SLASH, ICON_SPARK, ICON_STOP,
+    btn, edge, icon, icon_btn_s, t, Kind, ICON_ARROW_UP, ICON_AT, ICON_CLOSE, ICON_FILE,
+    ICON_FILE_CODE, ICON_IMAGE, ICON_SHIELD, ICON_SLASH, ICON_SPARK, ICON_STOP,
 };
 use protoagent_ui_lib::theme::{
     BTN_BG, CANVAS, DECOR, FG, FG_2, FG_3, HOVER, H_CTL, LINE_2, MONO, MONO_SEMI, NEG, OVERLAY,
@@ -754,14 +754,20 @@ pub(crate) fn composer<'a>(
         })
         .width(Length::Fill);
 
-    let attachments_slot: El<'a> = if !pane.attachments.is_empty() {
+    let total_chips = pane.attachments.len() + pane.uploading.len();
+    let attachments_slot: El<'a> = if total_chips > 0 {
         let mut chips = Row::new().spacing(SP1 + SP_XS).align_y(Alignment::Center);
         for (idx, att) in pane.attachments.iter().enumerate() {
+            let ic = if att.is_image { ICON_IMAGE } else { ICON_FILE };
             let chip = container(
                 row![
-                    icon(ICON_IMAGE, 12.0, SYN_FN),
+                    icon(ic, 12.0, SYN_FN),
                     t(
-                        format!("{} · {} KB", att.label, att.size_kb),
+                        format!(
+                            "{} · {}",
+                            att.label,
+                            protoagent_core::feed::format_byte_size(att.size_bytes)
+                        ),
                         fs(T_CAP),
                         FG_2
                     )
@@ -783,7 +789,34 @@ pub(crate) fn composer<'a>(
             });
             chips = chips.push(chip);
         }
-        container(chips)
+        for pending in &pane.uploading {
+            let ic = if pending.is_image {
+                ICON_IMAGE
+            } else {
+                ICON_FILE
+            };
+            let chip = container(
+                row![
+                    icon(ic, 12.0, FG_3),
+                    t(format!("Uploading {}…", pending.label), fs(T_CAP), FG_3).font(MONO),
+                ]
+                .spacing(SP1)
+                .align_y(Alignment::Center),
+            )
+            .padding([SP_XS, SP2])
+            .style(|_| container::Style {
+                background: Some(Background::Color(OVERLAY)),
+                border: edge(LINE_2, R_S),
+                ..Default::default()
+            });
+            chips = chips.push(chip);
+        }
+        let body: El<'a> = if total_chips > 1 {
+            chips.wrap().vertical_spacing(SP1).into()
+        } else {
+            chips.into()
+        };
+        container(body)
             .padding(Padding {
                 top: SP2,
                 right: SP3,
@@ -1269,11 +1302,14 @@ mod tests {
         }
 
         // 4. Adding an attachment chip: focus must remain in the editor.
-        pane.attachments.push(crate::workspace::AttachedImage {
+        pane.attachments.push(crate::workspace::AttachedFile {
             label: "img.png".to_string(),
-            media_type: "image/png".to_string(),
-            base64: String::new(),
-            size_kb: 1,
+            payload: crate::workspace::AttachmentPayload::Inline {
+                media_type: "image/png".to_string(),
+                base64: String::new(),
+            },
+            size_bytes: 1024,
+            is_image: true,
         });
         {
             let mut el_att = composer(

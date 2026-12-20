@@ -8,8 +8,11 @@ mod feed_compose;
 mod feed_control;
 mod feed_strategy;
 mod requests;
+pub use clipboard::PastedUpload;
 use clipboard::*;
 use requests::*;
+
+static UPLOAD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Terminal messages, `Msg::Term`; worker and widget events carry the session id.
 #[derive(Debug, Clone)]
@@ -25,8 +28,8 @@ pub enum TermMsg {
     Paste,
     /// Ctrl+V in a remote session: the clipboard image as a file on the node, else ^V
     CtrlV,
-    /// a clipboard image saved where the session's agent can read it: its path, or why not
-    PastePath(SessionKey, Result<String, String>),
+    /// a clipboard image or dropped file(s) saved where the session's agent can read them
+    PastePath(SessionKey, Result<PastedUpload, String>),
     /// a file dropped on the window: its path goes into the focused session as typed text
     FileDropped(std::path::PathBuf),
     Copy,
@@ -60,8 +63,14 @@ pub enum TermMsg {
     FeedCopy(String),
     /// lazily format and copy a tool call's unified diff to clipboard (avoids per-frame allocation)
     FeedCopyToolDiff(SessionKey, String),
-    /// remove an attached clipboard image from the composer by index
+    /// remove an attached file or image from the composer by index
     FeedRemoveAttachment(SessionKey, usize),
+    /// a pasted or dropped file/image finished copying (inline base64 or node path)
+    FeedAttachmentReady {
+        session: SessionKey,
+        upload_id: u64,
+        result: Result<crate::workspace::AttachedFile, String>,
+    },
     /// step through previously sent prompts (`-1` older, `+1` newer)
     FeedHistory(SessionKey, i32),
     /// cycle permission mode (`Shift+Tab`: default → acceptEdits → plan [→ auto])
@@ -130,6 +139,7 @@ impl TermMsg {
             | TermMsg::FeedEditorAction(s, _)
             | TermMsg::FeedCompletePick(s, _)
             | TermMsg::FeedInsertPrefix(s, _)
+            | TermMsg::FeedAttachmentReady { session: s, .. }
             | TermMsg::FeedSend(s)
             | TermMsg::FeedAnswer(s, ..)
             | TermMsg::FeedDenyWith(s, _)
@@ -160,7 +170,22 @@ impl App {
             match msg {
                 TermMsg::Paste | TermMsg::CtrlV => {
                     if let Ok(mut cb) = arboard::Clipboard::new() {
-                        if let Some(text) = cb.get_text().ok().filter(|s| !s.is_empty()) {
+                        if let Some(paths) = files_from_clipboard(&mut cb) {
+                            let Some((p, a)) = self.find(&k) else {
+                                return Task::none();
+                            };
+                            let inline_images = p.resolved_kind(a).caps().headless_images;
+                            let tasks: Vec<Task<Msg>> = paths
+                                .into_iter()
+                                .map(|path| {
+                                    let is_img = image_file_spec(&path).is_some();
+                                    let label = file_attachment_label(&path);
+                                    let upload_id = self.begin_feed_upload(&k, label, is_img);
+                                    attach_file(k.clone(), upload_id, path, inline_images)
+                                })
+                                .collect();
+                            return Task::batch(tasks);
+                        } else if let Some(text) = cb.get_text().ok().filter(|s| !s.is_empty()) {
                             if let Some(t) = self.ws.terms.get_mut(&k) {
                                 t.draft_editor
                                     .perform(iced::widget::text_editor::Action::Edit(
@@ -171,45 +196,31 @@ impl App {
                                 t.draft = t.draft_editor.text();
                             }
                         } else if let Ok(img) = cb.get_image() {
-                            // Agents without `headless_images` (e.g. `agy`) only accept text
-                            // content on stream-json stdin — upload/save the PNG on the session's
-                            // node and paste its path into the composer instead.
                             let Some((p, a)) = self.find(&k) else {
                                 return Task::none();
                             };
-                            if !p.resolved_kind(a).caps().headless_images {
-                                return paste_image(k, img);
-                            }
-                            if let (Some(t), Ok(att)) =
-                                (self.ws.terms.get_mut(&k), encode_clipboard_png(&img))
-                            {
-                                t.attachments.push(att);
-                            }
+                            let inline_images = p.resolved_kind(a).caps().headless_images;
+                            let label = format!("{}×{} PNG", img.width, img.height);
+                            let upload_id = self.begin_feed_upload(&k, label, true);
+                            return attach_clipboard_image(k, upload_id, img, inline_images);
                         }
                     }
                 }
-                TermMsg::PastePath(_, res) => match res {
-                    Ok(path) => {
-                        if let Some(t) = self.ws.terms.get_mut(&k) {
-                            let mut paste = String::new();
-                            let cur = t.draft_editor.text();
-                            if !cur.is_empty() && !cur.ends_with(' ') && !cur.ends_with('\n') {
-                                paste.push(' ');
-                            }
-                            paste.push_str(&path);
-                            paste.push(' ');
-                            t.draft_editor
-                                .perform(iced::widget::text_editor::Action::Edit(
-                                    iced::widget::text_editor::Edit::Paste(std::sync::Arc::new(
-                                        paste,
-                                    )),
-                                ));
-                            t.draft = t.draft_editor.text();
-                        }
-                    }
-                    Err(e) => self.push_event(&format!("image paste failed: {e}"), None),
-                },
                 TermMsg::FileDropped(path) => {
+                    let Some(project_path) = self.ws.terms.get(&k).map(|t| t.project.path.clone())
+                    else {
+                        return Task::none();
+                    };
+                    if should_copy_dropped_file(&k.node, &project_path, &path) {
+                        let Some((p, a)) = self.find(&k) else {
+                            return Task::none();
+                        };
+                        let inline_images = p.resolved_kind(a).caps().headless_images;
+                        let is_img = image_file_spec(&path).is_some();
+                        let label = file_attachment_label(&path);
+                        let upload_id = self.begin_feed_upload(&k, label, is_img);
+                        return attach_file(k, upload_id, path, inline_images);
+                    }
                     if let Some(t) = self.ws.terms.get_mut(&k) {
                         let rel = path
                             .strip_prefix(&t.project.path)
@@ -310,7 +321,10 @@ impl App {
                 let (Some(t), Ok(mut cb)) = (self.ws.focused(), arboard::Clipboard::new()) else {
                     return Task::none();
                 };
-                if let Ok(text) = cb.get_text() {
+                if let Some(paths) = files_from_clipboard(&mut cb) {
+                    return paste_files(t.session.clone(), paths, true);
+                }
+                if let Some(text) = cb.get_text().ok().filter(|s| !s.is_empty()) {
                     let bracketed = t.shared.lock().unwrap().bracketed_paste();
                     term_cmd(&t.session, TermCmd::Input(paste_bytes(&text, bracketed)));
                     return Task::none();
@@ -324,19 +338,31 @@ impl App {
                 let Some(t) = self.ws.focused() else {
                     return Task::none();
                 };
-                match arboard::Clipboard::new().and_then(|mut c| c.get_image()) {
-                    Ok(img) => paste_image(t.session.clone(), img),
-                    Err(_) => Task::done(Msg::Term(TermMsg::Key(vec![0x16]))),
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    if let Some(paths) = files_from_clipboard(&mut cb) {
+                        return paste_files(t.session.clone(), paths, true);
+                    }
+                    if let Ok(img) = cb.get_image() {
+                        return paste_image(t.session.clone(), img);
+                    }
                 }
+                Task::done(Msg::Term(TermMsg::Key(vec![0x16])))
             }
             TermMsg::PastePath(session, r) => {
-                match (r, self.ws.terms.get(&session)) {
-                    (Ok(path), Some(t)) => {
+                let Some(t) = self.ws.terms.get(&session) else {
+                    return Task::none();
+                };
+                match r {
+                    Ok(upload) => {
                         let bracketed = t.shared.lock().unwrap().bracketed_paste();
-                        term_cmd(&session, TermCmd::Input(paste_bytes(&path, bracketed)));
+                        term_cmd(
+                            &session,
+                            TermCmd::Input(paste_bytes(&upload.paste_text, bracketed)),
+                        );
+                        let notice = format_upload_notice(&upload.files);
+                        self.push_event(&notice, Some(session));
                     }
-                    (Ok(_), None) => {}
-                    (Err(e), _) => self.push_event(&format!("image paste failed: {e}"), None),
+                    Err(e) => self.push_event(&format!("file upload failed: {e}"), Some(session)),
                 }
                 Task::none()
             }
@@ -344,9 +370,8 @@ impl App {
                 let Some(t) = self.ws.focused() else {
                     return Task::none();
                 };
-                if !t.session.node.is_local() {
-                    self.push_event("drop works for local sessions only", None);
-                    return Task::none();
+                if should_copy_dropped_file(&t.session.node, &t.project.path, &path) {
+                    return paste_files(t.session.clone(), vec![path], true);
                 }
                 let bracketed = t.shared.lock().unwrap().bracketed_paste();
                 // trailing space separates several dropped files
@@ -457,6 +482,7 @@ impl App {
             | TermMsg::FeedCopy(..)
             | TermMsg::FeedCopyToolDiff(..)
             | TermMsg::FeedRemoveAttachment(..)
+            | TermMsg::FeedAttachmentReady { .. }
             | TermMsg::FeedHistory(..)
             | TermMsg::FeedSend(..)) => self.handle_feed_compose(msg),
             msg @ (TermMsg::FeedSetModel(..)
@@ -575,6 +601,19 @@ impl App {
         )
     }
 
+    /// Records an in-flight copy/upload chip in a feed composer and returns its unique id.
+    fn begin_feed_upload(&mut self, session: &SessionKey, label: String, is_image: bool) -> u64 {
+        let id = UPLOAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.ws.terms.get_mut(session) {
+            t.uploading.push(crate::workspace::PendingUpload {
+                id,
+                label,
+                is_image,
+            });
+        }
+        id
+    }
+
     /// Initializes feed composer metadata (slash commands, and `initialize` control request for
     /// agents with `control_requests`) once both the session's project state and connection are
     /// ready. Called from both `TermMsg::Conn` and `NavMsg::ProjectLoaded` so event order does
@@ -633,6 +672,20 @@ impl App {
         }
         Task::none()
     }
+}
+
+/// Whether a dropped file should be copied/uploaded to the session node instead of referenced
+/// in place. Only local non-image files already inside the session's project keep an in-place
+/// path/`@file` reference.
+pub(in crate::app) fn should_copy_dropped_file(
+    node: &NodeId,
+    project_path: &str,
+    path: &std::path::Path,
+) -> bool {
+    image_file_spec(path).is_some()
+        || !node.is_local()
+        || project_path.is_empty()
+        || !path.starts_with(project_path)
 }
 
 /// Saves a clipboard image as a PNG where the session's agent can read it (on its node),
@@ -1020,5 +1073,450 @@ mod tests {
             .unwrap()
             .set_pty(120, 40);
         assert!(!app.should_ping_pong_tail_end(&pty_sk));
+    }
+
+    #[test]
+    fn image_file_spec_classifies_inline_copied_and_non_images() {
+        use super::clipboard::image_file_spec;
+        use std::path::Path;
+
+        for (p, media, ext) in [
+            ("shot.png", Some("image/png"), "png"),
+            ("SHOT.JPG", Some("image/jpeg"), "jpg"),
+            ("photo.jpeg", Some("image/jpeg"), "jpg"),
+            ("anim.gif", Some("image/gif"), "gif"),
+            ("pic.webp", Some("image/webp"), "webp"),
+            ("raw.bmp", None, "bmp"),
+            ("scan.heic", None, "heic"),
+            ("vec.svg", None, "svg"),
+        ] {
+            let spec = image_file_spec(Path::new(p)).expect(p);
+            assert_eq!(spec.inline_media_type, media, "{p}");
+            assert_eq!(spec.ext, ext, "{p}");
+        }
+
+        for p in ["main.rs", "notes.txt", "README", "dir/noext"] {
+            assert!(image_file_spec(Path::new(p)).is_none(), "{p}");
+        }
+    }
+
+    #[test]
+    fn build_file_attachment_copies_immediately_so_source_can_be_deleted() {
+        use super::clipboard::build_file_attachment;
+        use crate::workspace::AttachmentPayload;
+        use crate::NodeId;
+
+        let dir = std::env::temp_dir().join(format!("pa-img-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png_src = dir.join("shot.png");
+        let heic_src = dir.join("shot.heic");
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-bytes";
+        let heic_bytes = b"fake-heic-bytes";
+        std::fs::write(&png_src, png_bytes).unwrap();
+        std::fs::write(&heic_src, heic_bytes).unwrap();
+
+        let node = NodeId::local();
+        let inline_png = build_file_attachment(&node, &png_src, true).unwrap();
+        let copied_png = build_file_attachment(&node, &png_src, false).unwrap();
+        let fallback_heic = build_file_attachment(&node, &heic_src, true).unwrap();
+
+        // Delete sources immediately after building attachments.
+        std::fs::remove_file(&png_src).unwrap();
+        std::fs::remove_file(&heic_src).unwrap();
+
+        match inline_png.payload {
+            AttachmentPayload::Inline { media_type, base64 } => {
+                assert_eq!(media_type, "image/png");
+                assert_eq!(base64, super::base64_encode(png_bytes));
+            }
+            other => panic!("expected inline payload, got {other:?}"),
+        }
+
+        let copied_png_path = match copied_png.payload {
+            AttachmentPayload::NodePath(p) => p,
+            other => panic!("expected node path payload, got {other:?}"),
+        };
+        assert_ne!(std::path::Path::new(&copied_png_path), png_src.as_path());
+        assert_eq!(std::fs::read(&copied_png_path).unwrap(), png_bytes);
+
+        let fallback_heic_path = match fallback_heic.payload {
+            AttachmentPayload::NodePath(p) => p,
+            other => panic!("expected node path fallback for heic, got {other:?}"),
+        };
+        assert_ne!(
+            std::path::Path::new(&fallback_heic_path),
+            heic_src.as_path()
+        );
+        assert_eq!(std::fs::read(&fallback_heic_path).unwrap(), heic_bytes);
+
+        let _ = std::fs::remove_file(&copied_png_path);
+        let _ = std::fs::remove_file(&fallback_heic_path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_file_attachment_copies_non_image_files_preserving_name_and_size() {
+        use super::clipboard::build_file_attachment;
+        use crate::workspace::AttachmentPayload;
+        use crate::NodeId;
+
+        let dir = std::env::temp_dir().join(format!("pa-file-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("error report (final).log");
+        let bytes = b"line 1\nline 2\nline 3\n";
+        std::fs::write(&src, bytes).unwrap();
+
+        let att = build_file_attachment(&NodeId::local(), &src, true).unwrap();
+        std::fs::remove_file(&src).unwrap();
+
+        assert!(!att.is_image);
+        assert_eq!(att.label, "error report (final).log");
+        assert_eq!(att.size_bytes, bytes.len() as u64);
+        let copied = match att.payload {
+            AttachmentPayload::NodePath(p) => p,
+            other => panic!("expected node path payload for non-image file, got {other:?}"),
+        };
+        let copied_name = std::path::Path::new(&copied)
+            .file_name()
+            .unwrap()
+            .to_string_lossy();
+        assert!(
+            copied_name.ends_with(".log"),
+            "copied filename should preserve extension: {copied_name}"
+        );
+        assert_eq!(std::fs::read(&copied).unwrap(), bytes);
+
+        let _ = std::fs::remove_file(&copied);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn should_copy_dropped_file_rules() {
+        use super::should_copy_dropped_file;
+        use crate::NodeId;
+        use std::path::Path;
+
+        let local = NodeId::local();
+        let remote = NodeId::new("node-b");
+
+        assert!(!should_copy_dropped_file(
+            &local,
+            "/proj",
+            Path::new("/proj/src/main.rs")
+        ));
+        assert!(should_copy_dropped_file(
+            &local,
+            "/proj",
+            Path::new("/proj/assets/shot.png")
+        ));
+        assert!(should_copy_dropped_file(
+            &local,
+            "/proj",
+            Path::new("/tmp/notes.txt")
+        ));
+        assert!(should_copy_dropped_file(
+            &local,
+            "/proj",
+            Path::new("/proj2/src/main.rs")
+        ));
+        assert!(should_copy_dropped_file(
+            &remote,
+            "/proj",
+            Path::new("/proj/src/main.rs")
+        ));
+    }
+
+    #[test]
+    fn build_upload_filename_preserves_extensions_for_cyrillic_and_edge_cases() {
+        use super::clipboard::build_upload_filename;
+
+        let check_safe = |name: &str| {
+            assert!(
+                name.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+                "unsafe upload filename: {name:?}"
+            );
+        };
+
+        let cyr_img = build_upload_filename(100, 1, Some("скриншот.png"), "bin");
+        assert_eq!(cyr_img, "paste-100-1.png");
+        check_safe(&cyr_img);
+
+        let mixed = build_upload_filename(100, 2, Some("Снимок экрана 2026.PNG"), "bin");
+        assert_eq!(mixed, "paste-100-2-2026.png");
+        check_safe(&mixed);
+
+        let makefile = build_upload_filename(100, 3, Some("Makefile"), "bin");
+        assert_eq!(makefile, "paste-100-3-Makefile");
+        check_safe(&makefile);
+
+        let cyr_no_ext = build_upload_filename(100, 4, Some("отчёт"), "bin");
+        assert_eq!(cyr_no_ext, "paste-100-4.bin");
+        check_safe(&cyr_no_ext);
+
+        let long_name = format!("{}.log", "a".repeat(80));
+        let long_out = build_upload_filename(100, 5, Some(&long_name), "bin");
+        assert!(long_out.ends_with(".log"), "lost extension: {long_out}");
+        assert!(long_out.len() <= 80, "filename too long: {long_out}");
+        check_safe(&long_out);
+    }
+
+    #[test]
+    fn read_file_bytes_rejects_directories_and_empty_when_disallowed() {
+        use super::clipboard::read_file_bytes;
+
+        let dir = std::env::temp_dir().join(format!("pa-read-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(read_file_bytes(&dir, true).is_err());
+
+        let empty = dir.join("empty.png");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(read_file_bytes(&empty, false).is_err());
+        assert_eq!(read_file_bytes(&empty, true).unwrap(), b"");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closed_pane_attachment_ready_cleans_up_without_event() {
+        use super::*;
+        use crate::workspace::{AttachedFile, AttachmentPayload};
+
+        let mut app = App::default();
+        let closed = SessionKey::local("gone");
+        let task = app.handle_term(TermMsg::FeedAttachmentReady {
+            session: closed,
+            upload_id: 99,
+            result: Ok(AttachedFile {
+                label: "shot.png".into(),
+                payload: AttachmentPayload::NodePath("/tmp/pa-nonexistent-closed.png".into()),
+                size_bytes: 128,
+                is_image: true,
+            }),
+        });
+        assert!(
+            app.events.is_empty(),
+            "closed pane must not push Added event"
+        );
+        assert!(
+            task.units() >= 1,
+            "closed pane local NodePath must schedule cleanup"
+        );
+    }
+
+    #[test]
+    fn build_clipboard_attachment_generates_unique_files_for_non_inline_and_inline_for_claude() {
+        use super::clipboard::build_clipboard_attachment;
+        use crate::workspace::AttachmentPayload;
+        use crate::NodeId;
+        use std::borrow::Cow;
+
+        let rgba = vec![255u8; 2 * 2 * 4];
+        let img = arboard::ImageData {
+            width: 2,
+            height: 2,
+            bytes: Cow::Owned(rgba),
+        };
+        let node = NodeId::local();
+
+        let a = build_clipboard_attachment(&node, &img, false).unwrap();
+        let b = build_clipboard_attachment(&node, &img, false).unwrap();
+        assert!(a.is_image);
+        assert!(a.size_bytes > 0);
+        let p1 = match a.payload {
+            AttachmentPayload::NodePath(p) => p,
+            other => panic!("expected node path, got {other:?}"),
+        };
+        let p2 = match b.payload {
+            AttachmentPayload::NodePath(p) => p,
+            other => panic!("expected node path, got {other:?}"),
+        };
+        assert_ne!(p1, p2, "consecutive pastes must not overwrite each other");
+        assert!(std::path::Path::new(&p1).is_file());
+        assert!(std::path::Path::new(&p2).is_file());
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
+
+        let inline = build_clipboard_attachment(&node, &img, true).unwrap();
+        assert_eq!(inline.label, "2×2 PNG");
+        assert!(inline.is_image);
+        match inline.payload {
+            AttachmentPayload::Inline { media_type, base64 } => {
+                assert_eq!(media_type, "image/png");
+                assert!(!base64.is_empty());
+            }
+            other => panic!("expected inline payload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compose_text_with_lines_formats_attached_lines() {
+        use super::feed_compose::compose_text_with_lines;
+        use protoagent_core::feed::format_attached_line;
+
+        let l1 = format_attached_line("/a/1.png", "1.png", 1024, true);
+        let l2 = format_attached_line("/a/2.pdf", "2.pdf", 2048, false);
+        assert_eq!(compose_text_with_lines("hello", &[]), "hello");
+        assert_eq!(
+            compose_text_with_lines("  ", &[l1.clone(), l2]),
+            format!(
+                "{l1}\n{}",
+                format_attached_line("/a/2.pdf", "2.pdf", 2048, false)
+            )
+        );
+        assert_eq!(
+            compose_text_with_lines("look", std::slice::from_ref(&l1)),
+            format!("{l1}\nlook")
+        );
+    }
+
+    #[test]
+    fn feed_file_dropped_attaches_files_and_tracks_uploading_and_notices() {
+        use super::*;
+        use crate::workspace::{AttachedFile, AttachmentPayload};
+        use protoagent_core::store::Assignment;
+
+        let mut app = App::default();
+        let pk = ProjectKey::local("/proj");
+        let agy_sk = pk.session("agy1");
+        let claude_sk = pk.session("c1");
+        app.states.insert(
+            pk.clone(),
+            ProjectState {
+                node: NodeId::local(),
+                path: "/proj".into(),
+                assignments: vec![
+                    Assignment {
+                        id: "agy1".into(),
+                        agent: "agy".into(),
+                        headless: true,
+                        ..Default::default()
+                    },
+                    Assignment {
+                        id: "c1".into(),
+                        agent: "claude".into(),
+                        headless: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let remote_pk = ProjectKey {
+            node: NodeId::new("remote-a"),
+            path: "/rproj".into(),
+        };
+        let remote_pty_sk = remote_pk.session("rpty");
+        app.states.insert(
+            remote_pk.clone(),
+            ProjectState {
+                node: NodeId::new("remote-a"),
+                path: "/rproj".into(),
+                assignments: vec![Assignment {
+                    id: "rpty".into(),
+                    agent: "claude".into(),
+                    headless: false,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+
+        app.ws.open(&pk, &agy_sk, None);
+        app.ws.open(&pk, &claude_sk, None);
+        app.ws.open(&remote_pk, &remote_pty_sk, None);
+
+        // Focus agy feed pane.
+        let (pane, idx) = app.ws.locate(&agy_sk).unwrap();
+        app.ws.activate(pane, idx);
+
+        // Dropping a local code file inside project inserts @rel/path.
+        let _ = app.handle_term(TermMsg::FileDropped(std::path::PathBuf::from(
+            "/proj/src/main.rs",
+        )));
+        assert_eq!(app.ws.terms[&agy_sk].draft, "@src/main.rs ");
+        assert!(app.ws.terms[&agy_sk].uploading.is_empty());
+
+        // Dropping a PNG shows a pending upload chip and does NOT insert raw path text into draft.
+        let task = app.handle_term(TermMsg::FileDropped(std::path::PathBuf::from(
+            "/tmp/screenshot.png",
+        )));
+        assert!(task.units() >= 1, "image drop must run async copy task");
+        assert_eq!(app.ws.terms[&agy_sk].draft, "@src/main.rs ");
+        assert_eq!(app.ws.terms[&agy_sk].uploading.len(), 1);
+        let upload_id = app.ws.terms[&agy_sk].uploading[0].id;
+        assert_eq!(app.ws.terms[&agy_sk].uploading[0].label, "screenshot.png");
+
+        // FeedAttachmentReady clears uploading, appends chip, and logs notice with filename + size.
+        let ev_before = app.events.len();
+        let attached = AttachedFile {
+            label: "screenshot.png".into(),
+            payload: AttachmentPayload::NodePath("/tmp/pa-nonexistent-test.png".into()),
+            size_bytes: 12 * 1024,
+            is_image: true,
+        };
+        let _ = app.handle_term(TermMsg::FeedAttachmentReady {
+            session: agy_sk.clone(),
+            upload_id,
+            result: Ok(attached),
+        });
+        assert!(app.ws.terms[&agy_sk].uploading.is_empty());
+        assert_eq!(app.ws.terms[&agy_sk].attachments.len(), 1);
+        assert_eq!(app.ws.terms[&agy_sk].draft, "@src/main.rs ");
+        assert_eq!(app.events.len(), ev_before + 1);
+        assert_eq!(
+            app.events.last().unwrap().text,
+            "Added screenshot.png (12 KB)"
+        );
+
+        // Removing a local NodePath attachment schedules cleanup.
+        let rm_task = app.handle_term(TermMsg::FeedRemoveAttachment(agy_sk.clone(), 0));
+        assert!(app.ws.terms[&agy_sk].attachments.is_empty());
+        assert!(
+            rm_task.units() >= 1,
+            "removing local NodePath attachment must schedule file cleanup"
+        );
+
+        // Claude feed pane also attaches dropped PNG and outside-project files asynchronously.
+        let (pane, idx) = app.ws.locate(&claude_sk).unwrap();
+        app.ws.activate(pane, idx);
+        let c_task = app.handle_term(TermMsg::FileDropped(std::path::PathBuf::from(
+            "/tmp/claude-shot.png",
+        )));
+        assert!(c_task.units() >= 1);
+        assert!(app.ws.terms[&claude_sk].draft.is_empty());
+        assert_eq!(app.ws.terms[&claude_sk].uploading.len(), 1);
+
+        let f_task = app.handle_term(TermMsg::FileDropped(std::path::PathBuf::from(
+            "/tmp/outside-notes.txt",
+        )));
+        assert!(f_task.units() >= 1);
+        assert!(app.ws.terms[&claude_sk].draft.is_empty());
+        assert_eq!(app.ws.terms[&claude_sk].uploading.len(), 2);
+
+        // Remote PTY: dropping both images and non-images runs async copy/upload task.
+        let (pane, idx) = app.ws.locate(&remote_pty_sk).unwrap();
+        app.ws.activate(pane, idx);
+        let ev_before = app.events.len();
+        let r_img_task = app.handle_term(TermMsg::FileDropped(std::path::PathBuf::from(
+            "/tmp/remote-shot.png",
+        )));
+        assert!(r_img_task.units() >= 1);
+        let r_file_task = app.handle_term(TermMsg::FileDropped(std::path::PathBuf::from(
+            "/tmp/notes.txt",
+        )));
+        assert!(r_file_task.units() >= 1);
+        assert_eq!(app.events.len(), ev_before);
+
+        // PTY PastePath reports added filename and size in events.
+        let _ = app.handle_term(TermMsg::PastePath(
+            remote_pty_sk.clone(),
+            Ok(PastedUpload {
+                paste_text: "/tmp/protoagent-paste-1000/paste-1-0-notes.txt ".into(),
+                files: vec![("notes.txt".into(), 2048)],
+            }),
+        ));
+        assert_eq!(app.events.len(), ev_before + 1);
+        assert_eq!(app.events.last().unwrap().text, "Added notes.txt (2 KB)");
     }
 }

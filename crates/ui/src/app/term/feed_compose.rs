@@ -244,11 +244,64 @@ impl App {
                 }
                 Task::none()
             }
-            TermMsg::FeedRemoveAttachment(session, idx) => {
-                if let Some(t) = self.ws.terms.get_mut(&session) {
-                    if idx < t.attachments.len() {
-                        t.attachments.remove(idx);
+            TermMsg::FeedAttachmentReady {
+                session,
+                upload_id,
+                result,
+            } => {
+                let Some(t) = self.ws.terms.get_mut(&session) else {
+                    if let (
+                        true,
+                        Ok(crate::workspace::AttachedFile {
+                            payload: crate::workspace::AttachmentPayload::NodePath(path),
+                            ..
+                        }),
+                    ) = (session.node.is_local(), result)
+                    {
+                        return perform(
+                            move || {
+                                let _ = std::fs::remove_file(path);
+                            },
+                            |_| Msg::Noop,
+                        );
                     }
+                    return Task::none();
+                };
+                t.uploading.retain(|u| u.id != upload_id);
+                match result {
+                    Ok(att) => {
+                        let notice = format_upload_notice(&[(att.label.clone(), att.size_bytes)]);
+                        t.attachments.push(att);
+                        self.push_event(&notice, Some(session.clone()));
+                        if self.ws.focused_key() == Some(&session) {
+                            return iced::widget::operation::focus(
+                                crate::views::feed::composer::feed_composer_id(&session),
+                            );
+                        }
+                    }
+                    Err(e) => self.push_event(&format!("upload failed: {e}"), Some(session)),
+                }
+                Task::none()
+            }
+            TermMsg::FeedRemoveAttachment(session, idx) => {
+                let removed =
+                    self.ws.terms.get_mut(&session).and_then(|t| {
+                        (idx < t.attachments.len()).then(|| t.attachments.remove(idx))
+                    });
+                if let (
+                    true,
+                    Some(crate::workspace::AttachedFile {
+                        payload: crate::workspace::AttachmentPayload::NodePath(path),
+                        ..
+                    }),
+                ) = (session.node.is_local(), removed)
+                {
+                    return perform(
+                        move || {
+                            let _ = std::fs::remove_file(path);
+                        },
+                        |_| Msg::Noop,
+                    );
                 }
                 Task::none()
             }
@@ -288,7 +341,27 @@ impl App {
                 let text = t.take_draft();
                 let attachments = std::mem::take(&mut t.attachments);
                 t.history_idx = None;
-                if !text.trim().is_empty() || !attachments.is_empty() {
+                let total_count = attachments.len();
+                let first_meta = attachments.first().map(|a| (a.label.clone(), a.size_bytes));
+                let mut inline_imgs: Vec<(String, String)> = Vec::new();
+                let mut node_lines: Vec<String> = Vec::new();
+                for att in attachments {
+                    match att.payload {
+                        crate::workspace::AttachmentPayload::Inline { media_type, base64 } => {
+                            inline_imgs.push((media_type, base64));
+                        }
+                        crate::workspace::AttachmentPayload::NodePath(path) => {
+                            node_lines.push(protoagent_core::feed::format_attached_line(
+                                &path,
+                                &att.label,
+                                att.size_bytes,
+                                att.is_image,
+                            ));
+                        }
+                    }
+                }
+                let send_text = compose_text_with_lines(&text, &node_lines);
+                if !send_text.trim().is_empty() || !inline_imgs.is_empty() {
                     if !text.trim().is_empty()
                         && t.history.last().map(String::as_str) != Some(text.as_str())
                     {
@@ -298,23 +371,36 @@ impl App {
                     let f = feed.lock().unwrap();
                     t.queued
                         .retain(|(q, at)| !crate::views::feed::echoed(&f.feed().items, q, *at));
-                    let queued_label = if text.trim().is_empty() {
-                        format!("[{} image(s)]", attachments.len())
-                    } else {
+                    let queued_label = if !text.trim().is_empty() {
                         text.clone()
+                    } else if let (1, Some((label, size_bytes))) = (total_count, first_meta) {
+                        format!(
+                            "[{label} · {}]",
+                            protoagent_core::feed::format_byte_size(size_bytes)
+                        )
+                    } else {
+                        format!("[{total_count} files]")
                     };
                     t.queued.push((queued_label, f.feed().items.len()));
                     drop(f);
-                    let imgs: Vec<(String, String)> = attachments
-                        .into_iter()
-                        .map(|a| (a.media_type, a.base64))
-                        .collect();
-                    let line = kind.headless_user_message_with_images(&text, &imgs);
+                    let line = kind.headless_user_message_with_images(&send_text, &inline_imgs);
                     term_cmd(&session, TermCmd::Send(line.into_bytes()));
                 }
                 Task::none()
             }
             _ => unreachable!("routed by handle_term"),
         }
+    }
+}
+
+/// Prepends formatted `[Attached ...]` descriptor lines to the user's draft text for agents
+/// whose `stream-json` stdin only accepts text blocks.
+pub(in crate::app) fn compose_text_with_lines(text: &str, lines: &[String]) -> String {
+    if lines.is_empty() {
+        text.to_string()
+    } else if text.trim().is_empty() {
+        lines.join("\n")
+    } else {
+        format!("{}\n{text}", lines.join("\n"))
     }
 }

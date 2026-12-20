@@ -16,7 +16,11 @@ pub(super) fn item<'a>(
     input_blocked: bool,
 ) -> El<'a> {
     match item {
-        Item::User { text, uuid } => user(pane, text, uuid, agent_accent(agent_kind)),
+        Item::User {
+            text,
+            uuid,
+            attachments,
+        } => user(pane, text, uuid, attachments, agent_accent(agent_kind)),
         Item::Text { text } => {
             if let Some(parsed) = cache.md.get(&idx) {
                 assistant_text(pane, idx, parsed, text)
@@ -185,22 +189,72 @@ pub(super) fn thinking<'a>(pane: &TermScreen, idx: usize, text: &str) -> El<'a> 
     column![head, quoted].spacing(SP1).into()
 }
 
-/// A right-aligned user bubble with the agent's accent dot, Fork & Undo actions,
-/// and highlighted `/commands` and `@files`.
-pub(super) fn user<'a>(pane: &TermScreen, text: &str, uuid: &str, accent: Color) -> El<'a> {
+/// A right-aligned user bubble with the agent's accent dot, attached file/image chips,
+/// Fork & Undo actions, and highlighted `/commands` and `@files`.
+pub(super) fn user<'a>(
+    pane: &TermScreen,
+    text: &str,
+    uuid: &str,
+    attachments: &[protoagent_core::feed::UserAttachment],
+    accent: Color,
+) -> El<'a> {
     if is_interruption_notice(text) {
         let clean = text.trim().trim_start_matches('[').trim_end_matches(']');
         return notice_line(clean);
     }
 
     let key = &pane.session;
-    let msg_text = selectable::selectable_rich(user_message_spans(text))
-        .selection(current_selection())
-        .size(fs(T_BODY))
-        .wrapping(Wrapping::Word)
-        .width(Length::Fill);
+    let chips_el: Option<El<'a>> = (!attachments.is_empty()).then(|| {
+        let mut chips = iced::widget::Row::new()
+            .spacing(SP1 + SP_XS)
+            .align_y(Alignment::Center);
+        for att in attachments {
+            let ic = if att.is_image { ICON_IMAGE } else { ICON_FILE };
+            let chip = container(
+                row![
+                    icon(ic, 12.0, accent),
+                    t(
+                        format!(
+                            "{} · {}",
+                            att.label,
+                            protoagent_core::feed::format_byte_size(att.size_bytes)
+                        ),
+                        fs(T_CAP),
+                        FG_2
+                    )
+                    .font(MONO),
+                ]
+                .spacing(SP1)
+                .align_y(Alignment::Center),
+            )
+            .padding([SP_XS, SP2])
+            .style(|_| container::Style {
+                background: Some(Background::Color(RAISED)),
+                border: edge(LINE_2, R_S),
+                ..Default::default()
+            });
+            chips = chips.push(chip);
+        }
+        chips.wrap().vertical_spacing(SP1).into()
+    });
 
-    let mut body = row![msg_text].spacing(SP2).align_y(Alignment::Start);
+    let has_text = !text.trim().is_empty();
+    let (header_chips, mut body) = match (has_text, chips_el) {
+        (false, Some(chips)) => (
+            None,
+            row![container(chips).width(Length::Fill)]
+                .spacing(SP2)
+                .align_y(Alignment::Start),
+        ),
+        (_, chips) => {
+            let msg_text = selectable::selectable_rich(user_message_spans(text))
+                .selection(current_selection())
+                .size(fs(T_BODY))
+                .wrapping(Wrapping::Word)
+                .width(Length::Fill);
+            (chips, row![msg_text].spacing(SP2).align_y(Alignment::Start))
+        }
+    };
     let asked = pane.rewind.as_ref().filter(|(u, _)| u == uuid);
     if !uuid.is_empty() && asked.is_none() {
         let fork = Msg::Session(crate::SessionMsg::ForkAt {
@@ -218,7 +272,11 @@ pub(super) fn user<'a>(pane: &TermScreen, text: &str, uuid: &str, accent: Color)
         );
     }
 
-    let mut col = column![body].spacing(SP2);
+    let mut col = column![].spacing(SP2);
+    if let Some(chips) = header_chips {
+        col = col.push(chips);
+    }
+    col = col.push(body);
     if let Some((_, dry)) = asked {
         let cancel = btn(
             "Cancel",
