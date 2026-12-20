@@ -1,6 +1,6 @@
 //! The feed of a headless Claude / Agy session (`core::feed`): messages with real GFM Markdown
 //! tables, syntax-highlighted code and Bash commands, unified/split diffs with real file line
-//! numbers and intra-line word-diff, Focus View read-only tool grouping, collapsible thinking
+//! numbers and intra-line word-diff, compact Focus View live activity cards, collapsible thinking
 //! traces, live static streaming phase, Plan Mode review cards, subagent progress, and a
 //! VS Code-style multiline composer with `/` & `@` menus (Variant C: Claude Accent).
 
@@ -28,7 +28,8 @@ use super::*;
 use crate::data::SessionState;
 use components::{
     btn, chevron, edge, icon, icon_btn_s, semi, state_mark, state_word_at, surface, t, wait_ring,
-    Kind, ICON_COPY, ICON_EXTERNAL, ICON_FILE, ICON_IMAGE, ICON_SPARK, ICON_STOP, ICON_TERM,
+    Kind, ICON_COPY, ICON_EDIT, ICON_EXTERNAL, ICON_FILE, ICON_IMAGE, ICON_SEARCH, ICON_SPARK,
+    ICON_STOP, ICON_SYMLINK, ICON_TERM,
 };
 pub(crate) use diff::tool_diff_copy_text;
 use diff::{
@@ -447,21 +448,33 @@ pub(crate) fn feed_pane<'a>(
     if skip > 0 {
         rendered.push(t(format!("{skip} earlier items"), fs(T_META), FG_3).into());
     }
-    // Focus View: group runs of 2+ completed read-only tool calls into one scannable row.
+    // Focus View: fold consecutive runs of 2+ tool calls (with interleaved Thinking traces)
+    // into a live activity card while running and a 1-line summary once settled.
+    let mut last_grouped_active = false;
     let mut rel = 0usize;
     while rel < visible.len() {
-        if is_read_only_tool(&visible[rel]) {
+        if is_activity_item(&visible[rel]) {
             let start = rel;
-            while rel < visible.len() && is_read_only_tool(&visible[rel]) {
+            let mut tool_count = 0usize;
+            while rel < visible.len() && is_activity_item(&visible[rel]) {
+                if is_tool_item(&visible[rel]) {
+                    tool_count += 1;
+                }
                 rel += 1;
             }
-            if rel - start >= 2 {
-                rendered.push(explore_group(
+            if tool_count >= 2 {
+                if rel == visible.len()
+                    && matches!(visible.last(), Some(Item::Tool { result: None, .. }))
+                {
+                    last_grouped_active = true;
+                }
+                rendered.push(activity_group(
                     pane,
                     skip + start,
                     &visible[start..rel],
                     &cache,
                     agent_kind,
+                    caps.control_requests,
                     keymap,
                     input_blocked,
                 ));
@@ -493,10 +506,13 @@ pub(crate) fn feed_pane<'a>(
         rendered.push(el);
         rel += 1;
     }
+    let suppress_live = last_grouped_active && matches!(live, LivePhase::ToolInput { .. });
     if let Some(partial) = partial_cached {
         rendered.push(render_cached_blocks(&pane.session.node, &partial));
-    } else if let Some(live_line) = live_phase_line(&live) {
-        rendered.push(live_line);
+    } else if !suppress_live {
+        if let Some(live_line) = live_phase_line(&live) {
+            rendered.push(live_line);
+        }
     }
     for q in &queued_texts {
         let bubble = container(
@@ -638,30 +654,120 @@ mod tests {
     use super::*;
 
     #[test]
-    fn explore_summary_groups_files_searches_and_fetches() {
-        let mk = |name: &str, kind: ToolKind| Item::Tool {
+    fn activity_stats_and_breakdown_count_all_tool_kinds() {
+        let mk = |name: &str, kind: ToolKind, input: Value| Item::Tool {
             id: "t".into(),
             name: name.into(),
             kind,
-            input: serde_json::json!({}),
+            input,
             result: Some("ok".into()),
             is_error: false,
             patch: Vec::new(),
             substeps: Vec::new(),
         };
         let items = [
-            mk("Read", ToolKind::Read),
-            mk("read_file", ToolKind::Read),
-            mk("Grep", ToolKind::Search),
-            mk("WebFetch", ToolKind::Fetch),
+            Item::Thinking {
+                text: "planning".into(),
+            },
+            mk("Read", ToolKind::Read, serde_json::json!({})),
+            mk("read_file", ToolKind::Read, serde_json::json!({})),
+            mk("Grep", ToolKind::Search, serde_json::json!({})),
+            mk("WebFetch", ToolKind::Fetch, serde_json::json!({})),
+            mk("Bash", ToolKind::Shell, serde_json::json!({})),
+            mk(
+                "Edit",
+                ToolKind::Edit,
+                serde_json::json!({
+                    "file_path": "/work/a.rs",
+                    "old_string": "let x = 1;",
+                    "new_string": "let x = 2;\nlet y = 3;",
+                }),
+            ),
+            mk("Agent", ToolKind::Subagent, serde_json::json!({})),
+            mk("update_steps", ToolKind::Other, serde_json::json!({})),
         ];
-        assert!(items.iter().all(is_read_only_tool));
+        assert!(items.iter().all(is_activity_item));
+        let stats = ActivityStats::from_slice(&items);
+        assert_eq!(stats.total_steps, 8);
+        assert_eq!(stats.done_steps, 8);
+        assert_eq!(stats.thoughts, 1);
+        assert_eq!(stats.added, 2);
+        assert_eq!(stats.removed, 1);
+        assert_eq!(stats.state(), SessionState::Done);
         assert_eq!(
-            explore_summary(&items),
-            "Explored 2 files, 1 search, 1 fetch"
+            stats.reads
+                + stats.searches
+                + stats.fetches
+                + stats.commands
+                + stats.edits
+                + stats.subagents
+                + stats.other,
+            stats.total_steps
         );
-        assert!(!is_read_only_tool(&mk("Edit", ToolKind::Edit)));
-        assert!(!is_read_only_tool(&mk("Bash", ToolKind::Shell)));
+        assert_eq!(
+            activity_breakdown(&stats),
+            "2 reads, 1 search, 1 fetch, 1 cmd, 1 edit, 1 agent, 1 action"
+        );
+    }
+
+    #[test]
+    fn activity_stats_tracks_running_and_error_states() {
+        let mk = |result: Option<&str>, is_error: bool| Item::Tool {
+            id: "t".into(),
+            name: "Bash".into(),
+            kind: ToolKind::Shell,
+            input: serde_json::json!({}),
+            result: result.map(str::to_string),
+            is_error,
+            patch: Vec::new(),
+            substeps: Vec::new(),
+        };
+        let running = [mk(Some("ok"), true), mk(Some("ok"), false), mk(None, false)];
+        let rs = ActivityStats::from_slice(&running);
+        assert_eq!(rs.state(), SessionState::Running);
+        assert_eq!(rs.errors, 1);
+        assert_eq!(rs.done_steps, 2);
+        assert_eq!(rs.total_steps, 3);
+        assert_eq!(rs.last_done_idx, Some(1));
+        assert_eq!(rs.active_idx, Some(2));
+
+        let failed = [mk(Some("ok"), false), mk(Some("boom"), true)];
+        let fs = ActivityStats::from_slice(&failed);
+        assert_eq!(fs.state(), SessionState::Error);
+        assert_eq!(fs.errors, 1);
+    }
+
+    #[test]
+    fn compact_step_target_strips_project_prefix_and_truncates_utf8() {
+        let read_it = Item::Tool {
+            id: "r1".into(),
+            name: "read_file".into(),
+            kind: ToolKind::Read,
+            input: serde_json::json!({"file_path": "/work/crates/ui/src/theme.rs"}),
+            result: Some("ok".into()),
+            is_error: false,
+            patch: Vec::new(),
+            substeps: Vec::new(),
+        };
+        let (ic, name, arg) = compact_step_target(&read_it, "/work/");
+        assert!(ic.is_some());
+        assert_eq!(name, "read_file");
+        assert_eq!(arg, "crates/ui/src/theme.rs");
+
+        let long = "ф".repeat(90);
+        let cmd_it = Item::Tool {
+            id: "c1".into(),
+            name: "run_command".into(),
+            kind: ToolKind::Shell,
+            input: serde_json::json!({"command": long}),
+            result: None,
+            is_error: false,
+            patch: Vec::new(),
+            substeps: Vec::new(),
+        };
+        let (_, _, truncated) = compact_step_target(&cmd_it, "/work");
+        assert_eq!(truncated.chars().count(), 64);
+        assert!(truncated.ends_with('…'));
     }
 
     #[test]
