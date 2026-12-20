@@ -11,7 +11,7 @@ for mandatory rules, and [`../CLAUDE.md`](../CLAUDE.md) for engineering lessons.
 | Bug fix, small issue, local refactor | **Track A** — GitHub Issue / `Issue Loop` or direct worktree PR | No | `PR Merger` or human |
 | Cross-crate feature, new subsystem, wire-protocol change, multi-PR epic | **Track B** — `/epic-spec` (`Clarify -> spec.md + contract.json -> Analyze -> Waves -> Close-out`) | Yes | `PR Merger` (per wave) or human |
 | UI improvement, visual defect, new screen | **Track C** — `Designer` role / `/design` (`/ui-design`) + snapshot baselines | Only for multi-PR UI epics | `PR Merger` (after PNG check) or human |
-| PR verification and merging | **Track D** — `PR Merger` role (`/pr-merger`) | No | Human only for `.claude/skills/`, `.protoagent/hooks/`, `skill/*-lessons` |
+| PR verification and merging | **Track D** — `PR Merger` role (`/pr-merger`) | No | Human only for `.claude/skills/`, `.protoagent/hooks/`, `scripts/arch-check.sh`, `crates/ui/clippy.toml`, `skill/*-lessons` |
 
 ## 2. Track Details
 
@@ -54,8 +54,8 @@ Lifecycle:
 
 ### Track D — PR Review & Merging
 
-- The `PR Merger` role runs `/loop 15m /pr-merger` (`.claude/skills/pr-merger/SKILL.md`): merges each open PR onto a fresh `origin/main` in a worktree, runs local `arch-check` + `fmt` + `clippy` (incl. `core --no-default-features`) + `cargo test`, reads the full diff, and either merges or comments with concrete `file:line` findings.
-- **Human merge required** for PRs touching `.claude/skills/`, `.protoagent/hooks/`, or `skill/*-lessons` (roles must not approve their own instructions).
+- The `PR Merger` role runs `/loop 15m /pr-merger` (`.claude/skills/pr-merger/SKILL.md`): merges each open PR onto a fresh `origin/main` in a worktree, runs local `arch-check` + `fmt` + `clippy` (incl. `core --no-default-features`) + `cargo test` + `cargo test -p protoagent-cli`, performs a **two-pass review** (Pass 1: spec/scope & docs; Pass 2: `protoagent` invariants, `unsafe` soundness & lessons), and either merges or comments with concrete `file:line` findings.
+- **Human merge required** for PRs touching `.claude/skills/`, `.protoagent/hooks/`, `scripts/arch-check.sh`, `crates/ui/clippy.toml`, or `skill/*-lessons` (roles must not approve their own instructions or weaken guardrails).
 
 ## 3. Tools & Roles Inventory
 
@@ -67,7 +67,8 @@ Lifecycle:
 ### Skills & Commands (`.claude/skills/`, `.claude/commands/`)
 - **`/epic-spec`** — local change-pack planning and wave execution for multi-PR / cross-crate epics.
 - **`/issue-loop`** — single pass of the autonomous issue solver.
-- **`/pr-merger`** — single pass of the local PR verifier and merger.
+- **`/pr-merger`** — single pass of the local PR verifier and merger (two-pass review).
+- **`/doc-gardener`** — periodic doc-drift audit verifying `docs/INDEX.md` and `docs/components/*.md` against the codebase and opening one small sync PR when needed.
 - **`/rust-engineer`** — default role for writing and reviewing Rust code across `issue-loop`, `pr-merger`, `ui-design`, `epic-spec`, and `CLAUDE.md`. Where generic guidance differs from project rules (no `tokio` outside `crates/ui`, `lock().unwrap()` stays), `ARCHITECTURE.md` and `CLAUDE.md` win.
 - **`/ui-design`** (`/design`) — snapshot-driven UI design iteration.
 - **`/interface-design`**, **`/ux-audit`**, **`/design-review`**, **`/design-deslop`** — UI craft, heuristic audits, review, and visual cleanup.
