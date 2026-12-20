@@ -455,16 +455,16 @@ mod tests {
     #[test]
     fn project_config_run_entity_targets_default_agent_and_project() {
         let spec = app::sessions::entity_run_assignment(
-            "ui-design",
+            "design",
             "claude",
             persist::LaunchOpts::default(),
-            "/ui-design".into(),
+            "/design".into(),
             Some("d7f0b92a".into()),
             true,
         );
-        assert_eq!(spec.name, "ui-design");
+        assert_eq!(spec.name, "design");
         assert_eq!(spec.agent, "claude");
-        assert_eq!(spec.prompt, "/ui-design");
+        assert_eq!(spec.prompt, "/design");
         assert_eq!(spec.role, "d7f0b92a");
         assert!(!spec.adhoc);
         assert!(spec.args.contains(&"--permission-mode".to_string()));

@@ -1112,7 +1112,7 @@ mod tests {
             line(j!({"type": "queue-operation", "operation": "enqueue", "content": "<task-notification>"})),
             user(ts, "go".into()),
             // two blocks of one streamed message: its usage counts once
-            msg("m1", "claude-opus-5-5", j!({"type": "tool_use", "id": "s", "name": "Skill", "input": {"skill": "ui-design"}})),
+            msg("m1", "claude-opus-5-5", j!({"type": "tool_use", "id": "s", "name": "Skill", "input": {"skill": "design"}})),
             msg("m1", "claude-opus-5-5", j!({"type": "tool_use", "id": "w", "name": "WebFetch", "input": {"url": "https://x.dev"}})),
             msg("m2", "<synthetic>", j!({"type": "tool_use", "id": "a", "name": "Bash", "input": {"command": "sed -i s/y/z/ f0.rs", "description": "Patch"}})),
             res(ts, "a", false, bash(1)),
@@ -1160,7 +1160,7 @@ mod tests {
             a.turns[0].steps,
             vec![
                 Step::Skill {
-                    name: "ui-design".into()
+                    name: "design".into()
                 },
                 Step::Fetch {
                     url: "https://x.dev".into()

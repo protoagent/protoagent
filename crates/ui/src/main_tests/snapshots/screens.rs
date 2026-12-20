@@ -691,26 +691,26 @@ fn project_config() {
                 used_by: vec![],
             },
             SkillEntry {
-                name: "ui-design".into(),
+                name: "design".into(),
                 kind: SkillKind::Skill,
                 scope: ConfigScope::Project,
                 client: "claude".into(),
-                dir_path: format!("{}/.claude/skills/ui-design", p.path),
-                entry_path: format!("{}/.claude/skills/ui-design/SKILL.md", p.path),
-                rel_path: ".claude/skills/ui-design/SKILL.md".into(),
+                dir_path: format!("{}/.claude/skills/design", p.path),
+                entry_path: format!("{}/.claude/skills/design/SKILL.md", p.path),
+                rel_path: ".claude/skills/design/SKILL.md".into(),
                 description: "Snapshot fixture, variants side by side, owner pick, baselines"
                     .into(),
                 allowed_tools: vec![],
                 files: vec![
                     SkillFile {
                         rel_path: "SKILL.md".into(),
-                        abs_path: format!("{}/.claude/skills/ui-design/SKILL.md", p.path),
+                        abs_path: format!("{}/.claude/skills/design/SKILL.md", p.path),
                         size: 5309,
                         kind: SkillFileKind::Entry,
                     },
                     SkillFile {
                         rel_path: "scripts/sheet.py".into(),
-                        abs_path: format!("{}/.claude/skills/ui-design/scripts/sheet.py", p.path),
+                        abs_path: format!("{}/.claude/skills/design/scripts/sheet.py", p.path),
                         size: 2450,
                         kind: SkillFileKind::Script,
                     },
@@ -812,7 +812,7 @@ fn project_roles_entity_refs() {
             id: "d7f0b92a".into(),
             name: "Designer".into(),
             agent: "claude".into(),
-            prompt: "/ui-design".into(),
+            prompt: "/design".into(),
             args: vec![
                 "--model".into(),
                 "opus".into(),
@@ -871,8 +871,8 @@ fn project_roles_entity_refs() {
         vec![
             EntityRef {
                 kind: EntityRefKind::Skill,
-                label: "/ui-design".into(),
-                target_path: Some(format!("{}/.claude/skills/ui-design/SKILL.md", p.path)),
+                label: "/design".into(),
+                target_path: Some(format!("{}/.claude/skills/design/SKILL.md", p.path)),
                 broken: false,
             },
             EntityRef {

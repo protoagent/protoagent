@@ -10,7 +10,7 @@ for mandatory rules, and [`../CLAUDE.md`](../CLAUDE.md) for engineering lessons.
 |---|---|---|---|
 | Bug fix, small issue, local refactor | **Track A** — GitHub Issue / `Issue Loop` or direct worktree PR | No | `PR Merger` or human |
 | Cross-crate feature, new subsystem, wire-protocol change, multi-PR epic | **Track B** — `/epic-spec` (`Clarify -> spec.md + contract.json -> Analyze -> Waves -> Close-out`) | Yes | `PR Merger` (per wave) or human |
-| UI improvement, visual defect, new screen | **Track C** — `Designer` role / `/design` (`/ui-design`) + snapshot baselines | Only for multi-PR UI epics | `PR Merger` (after PNG check) or human |
+| UI improvement, visual defect, new screen | **Track C** — `Designer` role / `/design` + snapshot baselines | Only for multi-PR UI epics | `PR Merger` (after PNG check) or human |
 | PR verification and merging | **Track D** — `PR Merger` role (`/pr-merger`) | No | Human only for `.claude/skills/`, `.protoagent/hooks/`, `scripts/arch-check.sh`, `crates/ui/clippy.toml`, `skill/*-lessons` |
 
 ## 2. Track Details
@@ -45,12 +45,11 @@ Lifecycle:
 
 ### Track C — UI & Design
 
-- Run the `Designer` role or `/design <what to improve>` (`.claude/skills/ui-design/SKILL.md`).
+- Run the `Designer` role or `/design <what to improve>` (`.claude/skills/design/SKILL.md`).
 - Reproduce on `crates/ui/tests/fixtures/live.json`, render variants side by side on sheets, and let the owner choose.
 - Keep colors and sizes strictly in `crates/ui/src/theme.rs` matching [`ui/SYSTEM.md`](ui/SYSTEM.md) (guarded by `theme::tests::tokens_stay_in_their_owners`).
 - Verify live changes with `scripts/ui-shots.sh --out /tmp/a` (`--compare /tmp/a`).
 - Re-record PNG baselines by deleting stale/changed files in `crates/ui/tests/snapshots/` and rerunning `cargo test -p protoagent-ui --bin protoagent-ui snapshots` (without deleting, the test only compares against existing baselines), then inspect every changed PNG before committing. Never resolve PNG merge conflicts with `ours`/`theirs`.
-- For reviews and cleanup without full redesign, use `/design-review`, `/design-deslop`, `/interface-design`, and `/ux-audit`.
 
 ### Track D — PR Review & Merging
 
@@ -62,18 +61,17 @@ Lifecycle:
 ### Roles (`.protoagent/roles.json`)
 - **`Issue Loop`** — autonomous GitHub issue solver (`/loop 15m /issue-loop`, reflection Stop hook).
 - **`PR Merger`** — autonomous local PR verifier and merger (`/loop 15m /pr-merger`, reflection Stop hook).
-- **`Designer`** — interactive UI design workflow (`/ui-design`).
+- **`Designer`** — interactive UI design workflow (`/design`).
 - **`Release`** — automated end-to-end release preparation and publication workflow (`/release`; `--draft` pauses before merge/tag).
 
-### Skills & Commands (`.claude/skills/`, `.claude/commands/`)
+### Skills (`.claude/skills/`)
 - **`/epic-spec`** — local change-pack planning and wave execution for multi-PR / cross-crate epics.
 - **`/issue-loop`** — single pass of the autonomous issue solver.
 - **`/pr-merger`** — single pass of the local PR verifier and merger (two-pass review).
 - **`/doc-gardener`** — periodic doc-drift audit verifying `docs/INDEX.md` and `docs/components/*.md` against the codebase and opening one small sync PR when needed.
 - **`/release`** — prepare, verify, merge, tag, and publish a release end-to-end: collect `CHANGELOG.md` since the last tag, bump version (patch by default or as specified), open and merge the release PR, tag the exact merge commit, monitor `release.yml`, publish GitHub Release notes, and verify/update the website. Pass `--draft` to pause for manual review before merging and tagging.
-- **`/rust-engineer`** — default role for writing and reviewing Rust code across `issue-loop`, `pr-merger`, `ui-design`, `epic-spec`, and `CLAUDE.md`. Where generic guidance differs from project rules (no `tokio` outside `crates/ui`, `lock().unwrap()` stays), `ARCHITECTURE.md` and `CLAUDE.md` win.
-- **`/ui-design`** (`/design`) — snapshot-driven UI design iteration.
-- **`/interface-design`**, **`/ux-audit`**, **`/design-review`**, **`/design-deslop`** — UI craft, heuristic audits, review, and visual cleanup.
+- **`/rust-engineer`** — default role for writing and reviewing Rust code across `issue-loop`, `pr-merger`, `design`, `epic-spec`, and `CLAUDE.md`. Where generic guidance differs from project rules (no `tokio` outside `crates/ui`, `lock().unwrap()` stays), `ARCHITECTURE.md` and `CLAUDE.md` win.
+- **`/design`** — snapshot-driven UI design iteration.
 
 ### Hooks (`.protoagent/hooks/`)
 - **`reflect.py`** (`reflect.json`) — Stop hook for loop roles requiring a `Reflection:` line before ending a pass.
