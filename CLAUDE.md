@@ -5,6 +5,10 @@
 Start with `docs/INDEX.md` (map of crates, modules and docs) and `docs/ARCHITECTURE.md`
 (mandatory development rules). Read further docs only as the task needs them.
 
+- `./scripts/arch-check.sh` and workspace Clippy lints (`[workspace.lints.clippy]`, `crates/ui/clippy.toml`) mechanically enforce core `docs/ARCHITECTURE.md` rules (run by `./scripts/ci.sh`).
+- For multi-PR or cross-crate epics, use `/epic-spec`; active packs stay local in gitignored `.protoagent/changes/<slug>/` and are folded into `docs/` on close-out.
+- When writing or reviewing Rust code, work as `/rust-engineer` (`.claude/skills/rust-engineer/SKILL.md`); where project rules differ (no `tokio` outside `crates/ui`, `lock().unwrap()` stays), `docs/ARCHITECTURE.md` and this file win.
+
 ## Language
 
 - Code, comments, documentation, commit messages, PR titles, and PR descriptions: **English only**.

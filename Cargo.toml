@@ -35,3 +35,7 @@ codegen-units = 1
 # panicking daemon thread still names its functions. No panic = "abort": the daemon is
 # crash-only per thread, a panicking connection must not take the process down.
 strip = "debuginfo"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"

@@ -291,8 +291,10 @@ fn sysctl_value<T: Copy>(name: &std::ffi::CStr) -> Option<T> {
             0,
         )
     };
-    // SAFETY: success with the full size means the kernel initialised all of `v`.
-    (rc == 0 && len == size_of::<T>()).then(|| unsafe { v.assume_init() })
+    (rc == 0 && len == size_of::<T>()).then(|| {
+        // SAFETY: success with the full size means the kernel initialised all of `v`.
+        unsafe { v.assume_init() }
+    })
 }
 
 /// Marker trait for plain-data kernel structs where an all-zero bit pattern is valid.

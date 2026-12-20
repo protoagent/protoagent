@@ -504,6 +504,7 @@ mod tests {
     /// A daemon that reports its capabilities without `read_file` is not asked for the file:
     /// the download falls back to `ssh cat` without a request it would reject (#625).
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn download_skips_the_request_a_daemon_lacks() {
         use protoagent_protocol::{read_json, write_json, Hello, HelloAck, Response};
         let dir = std::env::temp_dir().join(format!("pa-caps-read-{}", std::process::id()));

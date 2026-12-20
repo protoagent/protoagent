@@ -20,3 +20,6 @@ crossterm = "0.28"
 
 [dev-dependencies]
 libc = { workspace = true }
+
+[lints]
+workspace = true

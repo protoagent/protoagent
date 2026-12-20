@@ -54,3 +54,6 @@ ttf-parser = "0.25"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rfd = { version = "0.17", default-features = false }
+
+[lints]
+workspace = true

@@ -27,3 +27,6 @@ ureq = { version = "3.5.0", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 libc = { workspace = true }
+
+[lints]
+workspace = true

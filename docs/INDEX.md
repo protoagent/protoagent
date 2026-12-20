@@ -76,7 +76,7 @@ depend on `daemon`.
 | Protocol, daemon, core, CLI | `components/{protocol,daemon,core,cli}.md` |
 | UI: code architecture | `components/ui.md` |
 | UI: screens and spec | `ui/SPEC.md` |
-| UI: design system (mandatory for code) | `ui/SYSTEM.md`, reference `ui/mockup/b4.html` |
+| UI: design system (mandatory for code) | `ui/SYSTEM.md`, reference `ui/mockup/b4.html` (`ui/mockup/README.md`) |
 | UI: iced rules, redesign decisions | `ui/REDESIGN.md` |
 | Terminal and its GPU renderer | `components/terminal.md`, `components/terminal-render.md` |
 | Keys | `components/keys.md` |
@@ -85,12 +85,14 @@ depend on `daemon`.
 | GitHub | `components/github.md`, `components/pr-viewer.md` |
 | Pipelines | `components/pipeline.md` |
 | Verification, orchestration (plans) | `components/verification.md`, `components/orchestration.md` |
-| Research | `research/` (signals, permissions, structured output, renderer, `research/code-factory.md` — code factory and multi-agent workflows, `research/scalability-and-extensibility-audit.md` — per-client extensibility, scalability, and performance audit) |
+| Research (signals, UI, output) | `research/agent-signals.md` (signals & hooks), `research/context-permissions.md` (scoped permissions), `research/structured-output.md` (structured JSON output), `research/ghostty-1.4-render.md` (GPU renderer), `research/feed-text-selection.md` (feed text selection) |
+| Research (architecture & factory) | `research/remote-node-delegation.md` (remote subagent delegation), `research/code-factory.md` (code factory & multi-agent workflows), `research/scalability-and-extensibility-audit.md` (extensibility, scalability & perf audit) |
 
 ## Commands
 
 ```sh
-./scripts/ci.sh                      # fmt, build, clippy -D warnings, test, build without sqlite, heavy invariants
+./scripts/arch-check.sh              # architectural invariants (no Rust build)
+./scripts/ci.sh                      # fmt, arch-check, build, clippy -D warnings, test, build without sqlite, heavy invariants
 cargo test --workspace               # quick run (heavy invariants #[ignore])
 ./scripts/ci-linux.sh                # same steps on Linux in Docker (from macOS)
 scripts/ui-shots.sh --out /tmp/a     # screen screenshots; --compare /tmp/a — pixel diff
@@ -101,4 +103,4 @@ cargo deny check                     # licenses, advisories, duplicate versions,
 `cargo deny check` is not part of CI: advisory checks pull the RustSec database from the network, and a new advisory
 breaks the build without code changes. Run manually (`cargo install cargo-deny --locked`).
 
-GitHub Actions (`.github/workflows/ci.yml`) runs `fmt`, `clippy --all-targets`, `cargo test --workspace`, as well as clippy `protoagent-core --no-default-features` and `cargo test -p protoagent-cli` (build without `sqlite`) on Linux and macOS.
+GitHub Actions (`.github/workflows/ci.yml`) runs `fmt`, `arch-check`, `clippy --all-targets`, `cargo test --workspace`, as well as clippy `protoagent-core --no-default-features` and `cargo test -p protoagent-cli` (build without `sqlite`) on Linux and macOS.
