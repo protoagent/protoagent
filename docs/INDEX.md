@@ -72,6 +72,7 @@ depend on `daemon`.
 | Installation and quick start | `../README.md` |
 | Vision, principles, specification, data formats, milestones | `PLAN.md` |
 | Development rules (summary) | `ARCHITECTURE.md` |
+| Development workflow (tracks, skills, checks) | `WORKFLOW.md` |
 | Factory (plan) | `FACTORY.md` |
 | Protocol, daemon, core, CLI | `components/{protocol,daemon,core,cli}.md` |
 | UI: code architecture | `components/ui.md` |
