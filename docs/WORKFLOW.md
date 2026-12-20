@@ -49,12 +49,12 @@ Lifecycle:
 - Reproduce on `crates/ui/tests/fixtures/live.json`, render variants side by side on sheets, and let the owner choose.
 - Keep colors and sizes strictly in `crates/ui/src/theme.rs` matching [`ui/SYSTEM.md`](ui/SYSTEM.md) (guarded by `theme::tests::tokens_stay_in_their_owners`).
 - Verify live changes with `scripts/ui-shots.sh --out /tmp/a` (`--compare /tmp/a`).
-- Re-record PNG baselines in `crates/ui/tests/snapshots/` (`cargo test -p protoagent-ui --bin protoagent-ui snapshots`) and inspect every changed PNG before committing. Never resolve PNG merge conflicts with `ours`/`theirs`.
+- Re-record PNG baselines by deleting stale/changed files in `crates/ui/tests/snapshots/` and rerunning `cargo test -p protoagent-ui --bin protoagent-ui snapshots` (without deleting, the test only compares against existing baselines), then inspect every changed PNG before committing. Never resolve PNG merge conflicts with `ours`/`theirs`.
 - For reviews and cleanup without full redesign, use `/design-review`, `/design-deslop`, `/interface-design`, and `/ux-audit`.
 
 ### Track D — PR Review & Merging
 
-- The `PR Merger` role runs `/loop 15m /pr-merger` (`.claude/skills/pr-merger/SKILL.md`): merges each open PR onto a fresh `origin/main` in a worktree, runs local `fmt` + `arch-check.sh` + `clippy` + `cargo test` + `no-sqlite` (`protoagent-core --no-default-features` and `protoagent-cli`), performs a **two-pass review** (Pass 1: spec/scope & docs; Pass 2: `protoagent` invariants, `unsafe` soundness & lessons), and either merges or comments with concrete `file:line` findings.
+- The `PR Merger` role runs `/loop 15m /pr-merger` (`.claude/skills/pr-merger/SKILL.md`): merges each open PR onto a fresh `origin/main` in a worktree, runs local `arch-check` + `fmt` + `clippy` (incl. `core --no-default-features`) + `cargo test` + `cargo test -p protoagent-cli`, performs a **two-pass review** (Pass 1: spec/scope & docs; Pass 2: `protoagent` invariants, `unsafe` soundness & lessons), and either merges or comments with concrete `file:line` findings.
 - **Human merge required** for PRs touching `.claude/skills/`, `.protoagent/hooks/`, `scripts/arch-check.sh`, `crates/ui/clippy.toml`, or `skill/*-lessons` (roles must not approve their own instructions or weaken guardrails).
 
 ## 3. Tools & Roles Inventory
@@ -99,6 +99,7 @@ Architectural invariants from [`ARCHITECTURE.md`](ARCHITECTURE.md) are enforced 
 cargo fmt --all --check                                                # formatting
 cargo clippy --workspace --all-targets -- -D warnings                  # lints + unsafe + UI daemon guard
 cargo clippy -p protoagent-core --no-default-features --all-targets -- -D warnings  # no-sqlite check
+cargo test -p protoagent-cli                                           # cli tests (no-sqlite build)
 env -u CLAUDE_CODE_SESSION_ID cargo test --workspace                   # quick test run
 ./scripts/ci.sh                                                        # full local CI (incl. heavy inv_*)
 ./scripts/ci-linux.sh                                                  # Linux CI in Docker (from macOS)
