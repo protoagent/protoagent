@@ -17,17 +17,22 @@ A red GitHub CI does not count while Actions does not run (billing): local check
 2. Run what CI runs: `cargo fmt --all --check`,
    `./scripts/arch-check.sh`,
    `cargo clippy --workspace --all-targets -- -D warnings`,
-   `env -u CLAUDE_CODE_SESSION_ID cargo test --workspace`.
+   `env -u CLAUDE_CODE_SESSION_ID cargo test --workspace`,
+   `cargo clippy -p protoagent-core --no-default-features --all-targets -- -D warnings`,
+   `env -u CLAUDE_CODE_SESSION_ID cargo test -p protoagent-cli`.
 3. Read the whole diff and the code around it in **two passes**:
    - **Pass 1 — Spec & scope compliance:** does it solve the linked issue (or every closed
      `contract.json` criterion listed in the PR body) with no unrequested scope creep? Are
-     affected `docs/components/*.md` and `docs/INDEX.md` updated in the same PR? Any dead or
-     unneeded code?
+     affected `docs/` (`components/*.md`, `INDEX.md`, `WORKFLOW.md`) updated in the same PR? Any
+     dead or unneeded code?
    - **Pass 2 — `protoagent` invariants & lessons:** check edge cases, lock order
      (`Registry`/`Session`, `spawn_lock` / name reservation), single state owner (`turn.rs`),
      protocol wire-shape tests + `is_unknown_request` fallback + `#[serde(default)]` for frozen
-     v1 formats, non-lock `unwrap()`s, regression tests exercising the broken path (not only a
-     new helper), and UI tokens/snapshots (changed PNGs visually inspected).
+     v1 formats, non-lock `unwrap()`s, `unsafe` soundness (verify the stated `// SAFETY:`
+     invariant actually holds — UB, aliasing, lifetime/alignment, signal-safety — since Clippy
+     only checks presence, and check whether safe `std`/`nix` covers it per `ARCHITECTURE.md`
+     §5.2), regression tests exercising the broken path (not only a new helper), and UI
+     tokens/snapshots (changed PNGs visually inspected).
 4. All green and the review clean: `gh pr merge --merge --delete-branch` (add `--admin` only when
    the failed CI is the only blocker), then `git fetch` and check the next PR on the new main.
    Otherwise comment the concrete problems (`file:line`) in the PR and do not merge.
@@ -36,8 +41,9 @@ A red GitHub CI does not count while Actions does not run (billing): local check
 
 ## Never
 
-- Merge a PR that changes `.claude/skills/` or `.protoagent/hooks/`: a human merges those
-  (the roles would approve their own instructions). Leave a comment that it waits for a human.
+- Merge a PR that changes `.claude/skills/`, `.protoagent/hooks/`, `scripts/arch-check.sh`, or
+  `crates/ui/clippy.toml`: a human merges those (roles must not approve their own instructions
+  or weaken architectural guardrails). Leave a comment that it waits for a human.
 
 ## Reflection (every pass, last step)
 

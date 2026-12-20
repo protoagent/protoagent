@@ -11,7 +11,7 @@ for mandatory rules, and [`../CLAUDE.md`](../CLAUDE.md) for engineering lessons.
 | Bug fix, small issue, local refactor | **Track A** — GitHub Issue / `Issue Loop` or direct worktree PR | No | `PR Merger` or human |
 | Cross-crate feature, new subsystem, wire-protocol change, multi-PR epic | **Track B** — `/epic-spec` (`Clarify -> spec.md + contract.json -> Analyze -> Waves -> Close-out`) | Yes | `PR Merger` (per wave) or human |
 | UI improvement, visual defect, new screen | **Track C** — `Designer` role / `/design` (`/ui-design`) + snapshot baselines | Only for multi-PR UI epics | `PR Merger` (after PNG check) or human |
-| PR verification and merging | **Track D** — `PR Merger` role (`/pr-merger`) | No | Human only for `.claude/skills/`, `.protoagent/hooks/`, `skill/*-lessons` |
+| PR verification and merging | **Track D** — `PR Merger` role (`/pr-merger`) | No | Human only for `.claude/skills/`, `.protoagent/hooks/`, `scripts/arch-check.sh`, `crates/ui/clippy.toml`, `skill/*-lessons` |
 
 ## 2. Track Details
 
@@ -54,8 +54,8 @@ Lifecycle:
 
 ### Track D — PR Review & Merging
 
-- The `PR Merger` role runs `/loop 15m /pr-merger` (`.claude/skills/pr-merger/SKILL.md`): merges each open PR onto a fresh `origin/main` in a worktree, runs local `fmt` + `arch-check.sh` + `clippy` + `cargo test`, performs a **two-pass review** (Pass 1: spec/scope & docs; Pass 2: `protoagent` invariants & lessons), and either merges or comments with concrete `file:line` findings.
-- **Human merge required** for PRs touching `.claude/skills/`, `.protoagent/hooks/`, or `skill/*-lessons` (roles must not approve their own instructions).
+- The `PR Merger` role runs `/loop 15m /pr-merger` (`.claude/skills/pr-merger/SKILL.md`): merges each open PR onto a fresh `origin/main` in a worktree, runs local `fmt` + `arch-check.sh` + `clippy` + `cargo test` + `no-sqlite` (`protoagent-core --no-default-features` and `protoagent-cli`), performs a **two-pass review** (Pass 1: spec/scope & docs; Pass 2: `protoagent` invariants, `unsafe` soundness & lessons), and either merges or comments with concrete `file:line` findings.
+- **Human merge required** for PRs touching `.claude/skills/`, `.protoagent/hooks/`, `scripts/arch-check.sh`, `crates/ui/clippy.toml`, or `skill/*-lessons` (roles must not approve their own instructions or weaken guardrails).
 
 ## 3. Tools & Roles Inventory
 

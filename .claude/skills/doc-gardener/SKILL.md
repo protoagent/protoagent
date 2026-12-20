@@ -9,12 +9,16 @@ Work as `/rust-engineer` and follow `CLAUDE.md` and `docs/ARCHITECTURE.md`.
 
 ## Rules
 
-- Fix **only** verified factual drift: file paths, module maps, symbol/request/command names, and
-  script references.
+- Fix **only** verified factual drift in descriptions of *implemented* code: file paths, module
+  maps, symbol/request/command names, and script references.
+- Never modify or delete sections marked `Planned`, `not in code`, or `Status: plan`.
 - Never invent rationale, never change Rust code behavior, and never rewrite historical
   `docs/research/*.md` bodies.
 
 ## Pass
+
+First check for an already open gardening PR (`gh pr list --state open --search "in:title 'docs: garden'"`):
+if one exists, stop and report it (or reuse its branch) instead of opening a duplicate PR.
 
 Work in a fresh `git worktree` from `origin/main` on branch `docs/garden-YYYY-MM-DD`.
 
@@ -29,7 +33,8 @@ Work in a fresh `git worktree` from `origin/main` on branch `docs/garden-YYYY-MM
    `$(cd "$(git rev-parse --path-format=absolute --git-common-dir)/.." && pwd)/.protoagent/changes/`
    for packs whose criteria all pass or whose epic is already merged. List them for the owner
    without deleting them automatically.
-5. **Verify & PR:** if no doc drift was found, remove the worktree and report `No doc drift found.`
+5. **Verify & PR:** if no doc drift was found, remove the worktree and delete the unused branch
+   (`git branch -D docs/garden-YYYY-MM-DD`), then report `No doc drift found.`
    Otherwise:
    - Run `./scripts/arch-check.sh` and confirm it passes.
    - Review `git diff` to confirm every edit is factual and minimal.

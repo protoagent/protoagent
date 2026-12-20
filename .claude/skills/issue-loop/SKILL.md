@@ -18,7 +18,9 @@ Work as `/rust-engineer` and follow CLAUDE.md.
 5. Before the PR run what CI runs; all must pass (GitHub CI may not run, local checks are the gate):
    `cargo fmt --all --check`, `./scripts/arch-check.sh`,
    `cargo clippy --workspace --all-targets -- -D warnings`,
-   `env -u CLAUDE_CODE_SESSION_ID cargo test --workspace`.
+   `env -u CLAUDE_CODE_SESSION_ID cargo test --workspace`,
+   `cargo clippy -p protoagent-core --no-default-features --all-targets -- -D warnings`,
+   `env -u CLAUDE_CODE_SESSION_ID cargo test -p protoagent-cli`.
 6. Open the PR with `Closes #N` (or `Part of #N`): what changed, why, how it was checked.
    Comment the PR link in the issue.
 7. Remove the worktree, its `CARGO_TARGET_DIR` (a per-worktree target is ~14 GB; the disk fills) and scratch files.
