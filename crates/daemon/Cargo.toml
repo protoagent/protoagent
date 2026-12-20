@@ -30,3 +30,6 @@ signal-hook = "0.3"
 
 [dev-dependencies]
 protoagent-core = { path = "../core", features = ["sqlite"] }
+
+[lints]
+workspace = true

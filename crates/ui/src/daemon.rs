@@ -140,6 +140,7 @@ impl Daemon {
 
     /// Connects to the running daemon; does not start it. Prefer [`Self::with_conn`] for
     /// request/response RPCs; keep `connect()` for dedicated streams (`watch`, `attach`).
+    #[allow(clippy::disallowed_methods)]
     pub fn connect(&self) -> Result<Connection> {
         if !self.node.is_local() {
             return self.remote();
@@ -223,6 +224,7 @@ impl Daemon {
 
     /// Connects, starting the local daemon if it is down. A node's tunnel starts its daemon
     /// on every reconnect (`node-info`), so a remote node only connects.
+    #[allow(clippy::disallowed_methods)]
     pub fn connect_or_start(&self) -> Result<Connection> {
         if !self.node.is_local() {
             return self.remote();
@@ -231,6 +233,7 @@ impl Daemon {
     }
 
     /// Connects, starting the daemon or restarting an idle one that runs an old build.
+    #[allow(clippy::disallowed_methods)]
     pub fn connect_fresh(&self) -> Result<(Connection, DaemonBuild)> {
         if !self.node.is_local() {
             return Ok((self.remote()?, DaemonBuild::Current));
@@ -292,6 +295,7 @@ pub fn bring_up_daemon(daemon: &Daemon) -> Result<String, String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 

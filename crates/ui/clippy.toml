@@ -1,0 +1,10 @@
+disallowed-methods = [
+    { path = "protoagent_protocol::client::Connection::connect", reason = "ARCHITECTURE.md §1.6: UI talks to the daemon only via crates/ui/src/daemon.rs (Daemon::for_node)" },
+    { path = "protoagent_protocol::client::Connection::connect_to", reason = "ARCHITECTURE.md §1.6: UI talks to the daemon only via crates/ui/src/daemon.rs (Daemon::for_node)" },
+    { path = "protoagent_protocol::client::Connection::connect_to_as", reason = "ARCHITECTURE.md §1.6: UI talks to the daemon only via crates/ui/src/daemon.rs (Daemon::for_node)" },
+    { path = "protoagent_protocol::client::Connection::connect_to_within", reason = "ARCHITECTURE.md §1.6: UI talks to the daemon only via crates/ui/src/daemon.rs (Daemon::for_node)" },
+    { path = "protoagent_protocol::client::Connection::connect_to_within_as", reason = "ARCHITECTURE.md §1.6: UI talks to the daemon only via crates/ui/src/daemon.rs (Daemon::for_node)" },
+    { path = "protoagent_protocol::client::connect_or_spawn", reason = "ARCHITECTURE.md §1.6: UI talks to the daemon only via crates/ui/src/daemon.rs (Daemon::for_node)" },
+    { path = "protoagent_core::client::daemon::connect_fresh", reason = "ARCHITECTURE.md §1.6: UI talks to the daemon only via crates/ui/src/daemon.rs (Daemon::for_node)" },
+    { path = "std::os::unix::net::UnixStream::connect", reason = "ARCHITECTURE.md §1.6: UI talks to the daemon only via crates/ui/src/daemon.rs (Daemon::for_node)" },
+]

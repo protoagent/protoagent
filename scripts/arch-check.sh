@@ -1,11 +1,20 @@
 #!/usr/bin/env bash
 # Lightweight architectural invariant checks for protoagent.
-# Enforces rules from docs/ARCHITECTURE.md without compiling Rust.
+# Runs without compiling Rust (~0.2s via `cargo metadata`).
+# Note: `unsafe` documentation (`undocumented_unsafe_blocks`, `missing_safety_doc`) and UI
+# daemon-connection boundaries (`crates/ui/clippy.toml` `disallowed-methods`) are enforced
+# directly by Clippy at compile/type level.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+if ! command -v cargo >/dev/null 2>&1 && [ -x "$HOME/.cargo/bin/cargo" ]; then
+    export PATH="$HOME/.cargo/bin:$PATH"
+fi
+
 python3 - <<'PY'
+from collections import deque
 import glob
+import json
 import os
 import re
 import subprocess
@@ -23,19 +32,333 @@ def add_error(rule, summary, location, why, fix, ref):
     )
 
 
-def strip_rust_comment(line):
-    return line.split("//", 1)[0]
+def strip_rust_comments_and_strings(src):
+    """Replace Rust comments and string/char literal bodies with spaces, preserving newlines."""
+    out = []
+    n = len(src)
+    i = 0
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+
+        # Line comment: // ... \n
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+
+        # Block comment (nested): /* ... */
+        if ch == "/" and nxt == "*":
+            depth = 1
+            i += 2
+            out.append("  ")
+            while i < n and depth > 0:
+                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                else:
+                    out.append("\n" if src[i] == "\n" else " ")
+                    i += 1
+            continue
+
+        # Raw string literal: r#"..."#, br#"..."#, cr#"..."#
+        prev_is_ident = i > 0 and (src[i - 1].isalnum() or src[i - 1] == "_")
+        raw_prefix_len = 0
+        if not prev_is_ident:
+            if ch == "r" and nxt in ('"', "#"):
+                raw_prefix_len = 1
+            elif ch in ("b", "c") and nxt == "r" and i + 2 < n and src[i + 2] in ('"', "#"):
+                raw_prefix_len = 2
+        if raw_prefix_len:
+            j = i + raw_prefix_len
+            hashes = 0
+            while j < n and src[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and src[j] == '"':
+                j += 1
+                out.append(" " * (j - i))
+                closing = '"' + "#" * hashes
+                end = src.find(closing, j)
+                if end == -1:
+                    end = n
+                    tail = 0
+                else:
+                    tail = len(closing)
+                for k in range(j, end):
+                    out.append("\n" if src[k] == "\n" else " ")
+                out.append(" " * tail)
+                i = end + tail
+                continue
+
+        # Normal string literal: "...", b"...", c"..."
+        if ch == '"' or (not prev_is_ident and ch in ("b", "c") and nxt == '"'):
+            start = i
+            i += 1 if ch == '"' else 2
+            out.append(" " * (i - start))
+            while i < n:
+                c = src[i]
+                if c == "\\" and i + 1 < n:
+                    out.append(" ")
+                    out.append("\n" if src[i + 1] == "\n" else " ")
+                    i += 2
+                    continue
+                if c == '"':
+                    out.append(" ")
+                    i += 1
+                    break
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+            continue
+
+        # Char / byte literal (skip lifetimes like 'a)
+        if ch == "'" or (not prev_is_ident and ch == "b" and nxt == "'"):
+            start = i
+            tick = i if ch == "'" else i + 1
+            if tick + 1 < n and src[tick + 1] == "\\":
+                end = src.find("'", tick + 2)
+                if end != -1 and end - tick <= 12 and "\n" not in src[tick:end]:
+                    out.append(" " * (end + 1 - start))
+                    i = end + 1
+                    continue
+            elif tick + 2 < n and src[tick + 2] == "'" and src[tick + 1] != "\n":
+                out.append(" " * (tick + 3 - start))
+                i = tick + 3
+                continue
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out)
 
 
-def strip_toml_comment(line):
-    return line.split("#", 1)[0]
+def skip_bracketed(text, pos, open_ch, close_ch):
+    """Given text[pos] == open_ch, return index right after matching close_ch."""
+    depth = 0
+    n = len(text)
+    while pos < n:
+        if text[pos] == open_ch:
+            depth += 1
+        elif text[pos] == close_ch:
+            depth -= 1
+            if depth == 0:
+                return pos + 1
+        pos += 1
+    return n
 
 
-def iter_rs_files(pattern, exclude_sys=False):
-    for path in sorted(glob.glob(pattern, recursive=True)):
+CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+
+
+def strip_cfg_test_items(code):
+    """Blank out only the item/block immediately annotated by #[cfg(test)], keeping newlines."""
+    chars = list(code)
+    n = len(code)
+    pos = 0
+    while True:
+        m = CFG_TEST_RE.search(code, pos)
+        if not m:
+            break
+        start = m.start()
+        cur = m.end()
+
+        # Skip any stacked attributes following #[cfg(test)]
+        while cur < n:
+            while cur < n and code[cur].isspace():
+                cur += 1
+            if cur < n and code[cur] == "#":
+                j = cur + 1
+                while j < n and code[j].isspace():
+                    j += 1
+                if j < n and code[j] == "[":
+                    cur = skip_bracketed(code, j, "[", "]")
+                    continue
+            break
+
+        # Skip the annotated item: either up to matching `}` or terminating `;`
+        brace_depth = 0
+        paren_depth = 0
+        saw_brace = False
+        while cur < n:
+            c = code[cur]
+            if c == "(":
+                paren_depth += 1
+            elif c == ")" and paren_depth > 0:
+                paren_depth -= 1
+            elif c == "{":
+                brace_depth += 1
+                saw_brace = True
+            elif c == "}" and brace_depth > 0:
+                brace_depth -= 1
+                if saw_brace and brace_depth == 0:
+                    cur += 1
+                    break
+            elif c == ";" and brace_depth == 0 and paren_depth == 0:
+                cur += 1
+                break
+            cur += 1
+
+        for k in range(start, cur):
+            if chars[k] != "\n":
+                chars[k] = " "
+        pos = cur
+
+    return "".join(chars)
+
+
+# Load Cargo metadata once for ARCH-01, ARCH-02, and Cargo target_os check in ARCH-03
+try:
+    meta_res = subprocess.run(
+        ["cargo", "metadata", "--locked", "--format-version=1"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+except FileNotFoundError:
+    meta_res = None
+
+if meta_res is None or meta_res.returncode != 0:
+    detail = "cargo not found" if meta_res is None else meta_res.stderr.strip()
+    add_error(
+        "ARCH-01",
+        f"Failed to run `cargo metadata --locked --format-version=1`: {detail}",
+        "Cargo.toml",
+        "ARCH-01, ARCH-02, and ARCH-03 rely on the resolved Cargo dependency graph.",
+        "Ensure cargo is installed and Cargo.lock is up to date.",
+        "docs/ARCHITECTURE.md",
+    )
+    meta = None
+else:
+    meta = json.loads(meta_res.stdout)
+
+if meta is not None:
+    packages = {p["id"]: p for p in meta["packages"]}
+    ws_ids = set(meta["workspace_members"])
+    ws_pkgs = [packages[pid] for pid in ws_ids if pid in packages]
+    ws_names = {p["name"] for p in ws_pkgs}
+
+    # ARCH-01: Crate dependency direction (from resolved Cargo metadata)
+    ALLOWED_WORKSPACE_DEPS = {
+        "protoagent-sys": set(),
+        "protoagent-protocol": {"protoagent-sys"},
+        "protoagent-core": {"protoagent-sys", "protoagent-protocol"},
+        "protoagent-daemon": {"protoagent-sys", "protoagent-protocol", "protoagent-core"},
+        "protoagent-cli": {"protoagent-sys", "protoagent-protocol", "protoagent-core"},
+        "protoagent-ui": {"protoagent-sys", "protoagent-protocol", "protoagent-core"},
+    }
+    for pkg in sorted(ws_pkgs, key=lambda p: p["name"]):
+        name = pkg["name"]
+        manifest_rel = os.path.relpath(pkg["manifest_path"]).replace(os.sep, "/")
+        if name not in ALLOWED_WORKSPACE_DEPS:
+            add_error(
+                "ARCH-01",
+                f"Unknown workspace crate '{name}' not in dependency allowlist",
+                manifest_rel,
+                "ARCHITECTURE.md §1 / docs/INDEX.md define explicit workspace crate layers.",
+                "Add the crate and its allowed dependencies to ALLOWED_WORKSPACE_DEPS in scripts/arch-check.sh and update docs/INDEX.md.",
+                "docs/INDEX.md",
+            )
+            continue
+        allowed = ALLOWED_WORKSPACE_DEPS[name]
+        seen = set()
+        for dep in pkg["dependencies"]:
+            dep_name = dep["name"]
+            if (dep_name in ws_names or dep_name.startswith("protoagent-")) and dep_name not in allowed:
+                kind = dep.get("kind") or "normal"
+                key = (dep_name, kind)
+                if key in seen:
+                    continue
+                seen.add(key)
+                add_error(
+                    "ARCH-01",
+                    f"Disallowed workspace dependency '{dep_name}' ({kind}) in '{name}'",
+                    manifest_rel,
+                    "ARCHITECTURE.md §1 — dependency direction is sys <- protocol <- core <- {daemon, cli, ui}; clients do not depend on daemon.",
+                    f"Remove '{dep_name}' from {manifest_rel} or move shared code to a lower-layer crate.",
+                    "docs/ARCHITECTURE.md",
+                )
+
+    # ARCH-02: No tokio outside protoagent-ui (direct AND transitive)
+    resolve_nodes = meta.get("resolve", {}).get("nodes", [])
+    adj = {node["id"]: node.get("dependencies", []) for node in resolve_nodes}
+    id_to_name = {pid: p["name"] for pid, p in packages.items()}
+    for pkg in sorted(ws_pkgs, key=lambda p: p["name"]):
+        name = pkg["name"]
+        if name == "protoagent-ui":
+            continue
+        manifest_rel = os.path.relpath(pkg["manifest_path"]).replace(os.sep, "/")
+        start = pkg["id"]
+        q = deque([(start, [name])])
+        visited = {start}
+        found_chain = None
+        while q:
+            cur, chain = q.popleft()
+            for dep_id in adj.get(cur, []):
+                dep_name = id_to_name.get(dep_id, dep_id)
+                if dep_name == "tokio":
+                    found_chain = chain + [dep_name]
+                    break
+                if dep_id not in visited:
+                    visited.add(dep_id)
+                    q.append((dep_id, chain + [dep_name]))
+            if found_chain:
+                break
+        if found_chain:
+            add_error(
+                "ARCH-02",
+                f"tokio is reachable from '{name}': {' -> '.join(found_chain)}",
+                manifest_rel,
+                "ARCHITECTURE.md §1.4–1.5 — core is synchronous; daemon uses std::thread + mio; tokio stays strictly in crates/ui.",
+                f"Remove or feature-gate the dependency introducing tokio in {manifest_rel}.",
+                "docs/ARCHITECTURE.md",
+            )
+
+    # ARCH-03 (Cargo targets): target_os restricted to sys (and ui for macOS rfd)
+    for pkg in sorted(ws_pkgs, key=lambda p: p["name"]):
+        name = pkg["name"]
+        if name in {"protoagent-sys", "protoagent-ui"}:
+            continue
+        manifest_rel = os.path.relpath(pkg["manifest_path"]).replace(os.sep, "/")
+        seen_targets = set()
+        for dep in pkg["dependencies"]:
+            target = dep.get("target") or ""
+            if "target_os" in target:
+                key = (dep["name"], target)
+                if key in seen_targets:
+                    continue
+                seen_targets.add(key)
+                add_error(
+                    "ARCH-03",
+                    f"target_os-gated dependency '{dep['name']}' ({target}) in '{name}'",
+                    manifest_rel,
+                    "ARCHITECTURE.md §1.3 — OS-specific dependencies belong in crates/sys (only ui allows macOS rfd).",
+                    f"Move the OS-specific dependency to crates/sys/Cargo.toml.",
+                    "docs/components/macos.md",
+                )
+
+# ARCH-03 (Rust sources): target_os restricted to crates/sys (+ per-file ratchet)
+TARGET_OS_MAX_COUNT = {
+    "crates/ui/src/main.rs": 5,
+    "crates/ui/src/shell_env.rs": 2,
+    "crates/ui/src/app/window.rs": 1,
+    "crates/ui/src/app/keys/dispatch.rs": 1,
+    "crates/ui/src/termw/metrics.rs": 1,
+    "crates/ui/src/views/feed/composer.rs": 1,
+}
+TARGET_OS_RE = re.compile(r"\btarget_os\b")
+
+rs_files = set()
+for pat in ("crates/*/src/**/*.rs", "crates/*/build.rs", "crates/*/examples/**/*.rs"):
+    for path in glob.glob(pat, recursive=True):
         norm = path.replace(os.sep, "/")
         parts = norm.split("/")
-        if exclude_sys and norm.startswith("crates/sys/"):
+        if norm.startswith("crates/sys/"):
             continue
         if "tests" in parts:
             continue
@@ -43,219 +366,83 @@ def iter_rs_files(pattern, exclude_sys=False):
             continue
         if norm.startswith("crates/ui/src/main_tests/"):
             continue
-        yield norm
+        rs_files.add(norm)
 
-
-def read_non_test_lines(path):
+for path in sorted(rs_files):
     with open(path, encoding="utf-8") as f:
-        lines = f.readlines()
-    out = []
-    for line in lines:
-        if re.match(r"^\s*#\[cfg\(test\)\]", line):
-            break
-        out.append(line)
-    return out
-
-
-# ARCH-01: Crate dependency direction
-ALLOWED_WORKSPACE_DEPS = {
-    "sys": set(),
-    "protocol": {"protoagent-sys"},
-    "core": {"protoagent-sys", "protoagent-protocol"},
-    "daemon": {"protoagent-sys", "protoagent-protocol", "protoagent-core"},
-    "cli": {"protoagent-sys", "protoagent-protocol", "protoagent-core"},
-    "ui": {"protoagent-sys", "protoagent-protocol", "protoagent-core"},
-}
-DEP_SECTION_RE = re.compile(
-    r"^\s*\[(?:(?:dev-|build-)?dependencies|target\.[^]]+\.(?:dev-|build-)?dependencies)\]\s*$"
-)
-ANY_SECTION_RE = re.compile(r"^\s*\[")
-DEP_KEY_RE = re.compile(r"^\s*([A-Za-z0-9_-]+)\s*=")
-
-for cargo_path in sorted(glob.glob("crates/*/Cargo.toml")):
-    norm = cargo_path.replace(os.sep, "/")
-    crate = norm.split("/")[1]
-    if crate not in ALLOWED_WORKSPACE_DEPS:
-        add_error(
-            "ARCH-01",
-            f"Unknown crate '{crate}' not in dependency allowlist",
-            norm,
-            "ARCHITECTURE.md §1 / docs/INDEX.md define explicit workspace crate layers.",
-            "Add the crate and its allowed dependencies to ALLOWED_WORKSPACE_DEPS in scripts/arch-check.sh and update docs/INDEX.md.",
-            "docs/INDEX.md",
-        )
+        src = f.read()
+    stripped = strip_cfg_test_items(strip_rust_comments_and_strings(src))
+    hits = []
+    for lineno, line in enumerate(stripped.splitlines(), 1):
+        for _ in TARGET_OS_RE.finditer(line):
+            hits.append(lineno)
+    if not hits:
         continue
-    allowed = ALLOWED_WORKSPACE_DEPS[crate]
-    in_deps = False
-    with open(norm, encoding="utf-8") as f:
-        for lineno, raw in enumerate(f, 1):
-            code = strip_toml_comment(raw)
-            if ANY_SECTION_RE.match(code):
-                in_deps = bool(DEP_SECTION_RE.match(code))
-                continue
-            if not in_deps:
-                continue
-            m = DEP_KEY_RE.match(code)
-            if not m:
-                continue
-            dep = m.group(1)
-            if dep.startswith("protoagent-") and dep not in allowed:
-                add_error(
-                    "ARCH-01",
-                    f"Disallowed workspace dependency '{dep}' in crate '{crate}'",
-                    f"{norm}:{lineno}",
-                    "ARCHITECTURE.md §1 — dependency direction is sys <- protocol <- core <- {daemon, cli, ui}; clients do not depend on daemon.",
-                    f"Remove '{dep}' from {norm} or move shared code to a lower layer crate.",
-                    "docs/ARCHITECTURE.md",
-                )
-
-# ARCH-02: No tokio outside crates/ui
-NO_TOKIO_CRATES = ["sys", "protocol", "core", "daemon", "cli"]
-TOKIO_DEP_RE = re.compile(r"^\s*tokio\s*=")
-for crate in NO_TOKIO_CRATES:
-    cargo_path = f"crates/{crate}/Cargo.toml"
-    if not os.path.exists(cargo_path):
-        continue
-    in_deps = False
-    with open(cargo_path, encoding="utf-8") as f:
-        for lineno, raw in enumerate(f, 1):
-            code = strip_toml_comment(raw)
-            if ANY_SECTION_RE.match(code):
-                in_deps = bool(DEP_SECTION_RE.match(code))
-                continue
-            if in_deps and TOKIO_DEP_RE.match(code):
-                add_error(
-                    "ARCH-02",
-                    f"tokio dependency in crates/{crate}",
-                    f"{cargo_path}:{lineno}",
-                    "ARCHITECTURE.md §1.4–1.5 — core is synchronous; daemon uses std::thread + mio; tokio stays strictly in crates/ui.",
-                    f"Remove tokio from {cargo_path} and use std::thread / blocking IO / mio instead.",
-                    "docs/ARCHITECTURE.md",
-                )
-
-# ARCH-03: target_os restricted to crates/sys (+ documented UI exceptions)
-TARGET_OS_ALLOWLIST = {
-    "crates/ui/src/main.rs",
-    "crates/ui/src/shell_env.rs",
-    "crates/ui/src/app/window.rs",
-    "crates/ui/src/app/keys/dispatch.rs",
-    "crates/ui/src/termw/metrics.rs",
-    "crates/ui/src/views/feed/composer.rs",
-}
-for path in iter_rs_files("crates/*/src/**/*.rs", exclude_sys=True):
-    if path in TARGET_OS_ALLOWLIST:
-        continue
-    for lineno, raw in enumerate(read_non_test_lines(path), 1):
-        if "target_os" in strip_rust_comment(raw):
+    cap = TARGET_OS_MAX_COUNT.get(path, 0)
+    if len(hits) > cap:
+        lines_str = ", ".join(str(x) for x in hits)
+        if cap == 0:
             add_error(
                 "ARCH-03",
-                "target_os outside crates/sys",
-                f"{path}:{lineno}",
+                f"target_os outside crates/sys ({len(hits)} hit(s) on line(s): {lines_str})",
+                f"{path}:{hits[0]}",
                 "ARCHITECTURE.md §1.3 — all OS-specific code lives in crates/sys.",
                 "Move the OS call into crates/sys/src/{linux,macos}.rs and re-export from crates/sys/src/lib.rs.",
                 "docs/components/macos.md",
             )
-
-for cargo_path in sorted(glob.glob("crates/*/Cargo.toml")):
-    norm = cargo_path.replace(os.sep, "/")
-    if norm in {"crates/sys/Cargo.toml", "crates/ui/Cargo.toml"}:
-        continue
-    with open(norm, encoding="utf-8") as f:
-        for lineno, raw in enumerate(f, 1):
-            if "target_os" in strip_toml_comment(raw):
-                add_error(
-                    "ARCH-03",
-                    "target_os in non-sys/non-ui Cargo.toml",
-                    f"{norm}:{lineno}",
-                    "ARCHITECTURE.md §1.3 — OS-specific dependencies belong in crates/sys (only ui allows macOS rfd).",
-                    f"Move the OS-specific dependency to crates/sys/Cargo.toml.",
-                    "docs/components/macos.md",
-                )
-
-# ARCH-04: Every unsafe block/item has a SAFETY comment
-UNSAFE_RE = re.compile(r"\bunsafe\b\s*(\{|fn\b|trait\b|impl\b)")
-for path in iter_rs_files("crates/*/src/**/*.rs", exclude_sys=False):
-    lines = read_non_test_lines(path)
-    for i, raw in enumerate(lines):
-        code = strip_rust_comment(raw)
-        m = UNSAFE_RE.search(code)
-        if not m:
-            continue
-        allow_heading = m.group(1) in {"trait", "fn"}
-        found = "SAFETY:" in raw or (allow_heading and "# Safety" in raw)
-        j = i - 1
-        while j >= 0 and not found:
-            s = lines[j].strip()
-            if "SAFETY:" in s or (allow_heading and "# Safety" in s):
-                found = True
-                break
-            if s.startswith("//") or s == "" or s.startswith("#["):
-                j -= 1
-            else:
-                break
-        if not found:
+        else:
             add_error(
-                "ARCH-04",
-                "unsafe block/item without safety comment",
-                f"{path}:{i + 1}",
-                "ARCHITECTURE.md §5.2 — every unsafe block/item requires a `// SAFETY:` comment (or `# Safety` doc section for unsafe fn/trait).",
-                "Add a concise `// SAFETY:` comment explaining why the invariants hold, or replace with safe std/nix API.",
-                "docs/ARCHITECTURE.md",
+                "ARCH-03",
+                f"New target_os usage in allowlisted file ({len(hits)} > cap {cap}; line(s): {lines_str})",
+                f"{path}:{hits[0]}",
+                "ARCHITECTURE.md §1.3 — documented UI exceptions in docs/components/macos.md are ratcheted and must not grow.",
+                "Move the new OS-specific code into crates/sys instead of adding target_os here.",
+                "docs/components/macos.md",
             )
 
-# ARCH-05: UI opens daemon connections only in crates/ui/src/daemon.rs
-UI_CONN_RE = re.compile(r"\b(connect_fresh|Client::connect|UnixStream::connect)\b")
-for path in iter_rs_files("crates/ui/src/**/*.rs", exclude_sys=False):
-    if path == "crates/ui/src/daemon.rs":
-        continue
-    for lineno, raw in enumerate(read_non_test_lines(path), 1):
-        m = UI_CONN_RE.search(strip_rust_comment(raw))
-        if m:
-            add_error(
-                "ARCH-05",
-                f"Direct daemon/socket connection '{m.group(1)}' outside crates/ui/src/daemon.rs",
-                f"{path}:{lineno}",
-                "ARCHITECTURE.md §1.6 — UI talks to the daemon only via crates/ui/src/daemon.rs (Daemon::for_node).",
-                "Route the connection through Daemon::for_node in crates/ui/src/daemon.rs.",
-                "docs/ARCHITECTURE.md",
-            )
-
-# ARCH-06: All docs/**/*.md registered in docs/INDEX.md
+# ARCH-04: All docs/**/*.md registered in docs/INDEX.md (exact relative path, no basename bypass)
 BRACE_RE = re.compile(r"([A-Za-z0-9_./-]*)\{([^{}]+)\}([A-Za-z0-9_./-]*)")
+MD_PATH_RE = re.compile(r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_./-]+\.md)(?![A-Za-z0-9_./-])")
 
 
-def expand_braces(text):
-    extra = []
-    for m in BRACE_RE.finditer(text):
-        prefix, inner, suffix = m.group(1), m.group(2), m.group(3)
-        for item in inner.split(","):
-            extra.append(f"{prefix}{item.strip()}{suffix}")
-    return text + "\n" + "\n".join(extra)
+def indexed_doc_paths(text):
+    expanded = BRACE_RE.sub(
+        lambda m: " ".join(
+            f"{m.group(1)}{item.strip()}{m.group(3)}" for item in m.group(2).split(",")
+        ),
+        text,
+    )
+    paths = set()
+    for m in MD_PATH_RE.finditer(expanded):
+        p = m.group(1)
+        if p.startswith("./"):
+            p = p[2:]
+        paths.add(p)
+    return paths
 
 
 with open("docs/INDEX.md", encoding="utf-8") as f:
-    index_text = expand_braces(f.read())
+    indexed_paths = indexed_doc_paths(f.read())
 
 for path in sorted(glob.glob("docs/**/*.md", recursive=True)):
     norm = path.replace(os.sep, "/")
     rel = norm[len("docs/"):]
     if rel == "INDEX.md":
         continue
-    base = os.path.basename(rel)
-    if rel not in index_text and base not in index_text:
+    if rel not in indexed_paths:
         add_error(
-            "ARCH-06",
-            f"Documentation file not listed in docs/INDEX.md",
+            "ARCH-04",
+            "Documentation file not listed by relative path in docs/INDEX.md",
             norm,
             "ARCHITECTURE.md §6.3 — every doc in docs/ must be indexed in docs/INDEX.md so agents can discover it.",
             f"Add '{rel}' to the Docs by Topic table in docs/INDEX.md.",
             "docs/INDEX.md",
         )
 
-# ARCH-07: No temporary change packs tracked in git
+# ARCH-05: No temporary change packs tracked in git (safe.directory for read-only Docker mounts)
 try:
     res = subprocess.run(
-        ["git", "ls-files", ".protoagent/changes", "docs/changes"],
+        ["git", "-c", "safe.directory=*", "ls-files", ".protoagent/changes", "docs/changes"],
         capture_output=True,
         text=True,
         check=False,
@@ -264,7 +451,7 @@ try:
         tracked = [line.strip() for line in res.stdout.splitlines() if line.strip()]
         for path in tracked:
             add_error(
-                "ARCH-07",
+                "ARCH-05",
                 "Temporary change pack tracked in git",
                 path,
                 "Temporary /epic-spec change packs stay local in gitignored .protoagent/changes/ so docs/ remains the single source of truth.",
@@ -279,5 +466,5 @@ if errors:
     print(f"\narch-check: FAILED ({len(errors)} violation(s))", file=sys.stderr)
     sys.exit(1)
 
-print("arch-check: OK (7 checks passed)")
+print("arch-check: OK (5 checks passed)")
 PY

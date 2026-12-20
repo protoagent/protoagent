@@ -18,11 +18,11 @@ as the single source of truth. Follow `CLAUDE.md` and `docs/ARCHITECTURE.md`.
 Resolve the shared repository root so every `git worktree` sees the same active pack:
 
 ```sh
-COMMON_ROOT="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)"
+COMMON_ROOT="$(cd "$(git rev-parse --path-format=absolute --git-common-dir)/.." && pwd)"
 PACK_DIR="$COMMON_ROOT/.protoagent/changes/<slug>"
 ```
 
-`.protoagent/changes/` is gitignored (never committed; enforced by `ARCH-07` in
+`.protoagent/changes/` is gitignored (never committed; enforced by `ARCH-05` in
 `scripts/arch-check.sh`). Each pack contains at most **2 files**:
 
 1. **`spec.md`** (<= 150 lines):
@@ -69,7 +69,10 @@ output) after actually running `verify`.
    snapshots) and `CLAUDE.md` engineering lessons. Wait for owner sign-off before coding.
 4. **Execute by Waves** — Implement one wave per worktree/PR in a fresh context:
    - Read `spec.md` and `contract.json` from `$PACK_DIR`.
-   - Run every wave criterion's `verify` command; update `passes` and `evidence` in `contract.json`.
+   - Run every wave criterion's `verify` command (`env -u CLAUDE_CODE_SESSION_ID` for Cargo tests;
+     wgpu tests with `--nocapture` and confirm no `"skipped"` line; if touching `crates/core`,
+     also run `cargo clippy -p protoagent-core --no-default-features --all-targets -- -D warnings`).
+   - Update `passes` and `evidence` in `contract.json`.
    - Run `./scripts/ci.sh` (includes `./scripts/arch-check.sh`).
    - Paste a short table of closed criteria (`id`, `description`, `verify`, `evidence`) into the PR
      description.

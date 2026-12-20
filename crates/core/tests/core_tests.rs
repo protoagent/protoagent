@@ -608,6 +608,7 @@ fn usage_by_session_counts_cpu() {
     while t.elapsed() < std::time::Duration::from_millis(300) {
         x = x.wrapping_add(std::hint::black_box(1));
     }
+    // SAFETY: getsid(0) reads this process's session id; no pointers involved.
     let sid = unsafe { libc::getsid(0) };
     let usage = protoagent_core::stats::usage_by_session(&[sid].into());
     let u = usage[&sid];

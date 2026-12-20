@@ -38,6 +38,7 @@ impl Drop for Cleanup {
             let _ = d.wait();
         }
         for &pid in &self.agents {
+            // SAFETY: plain integers; kills the test agent process group spawned above.
             unsafe { libc::kill(-pid, libc::SIGKILL) };
         }
     }
@@ -118,6 +119,7 @@ fn daemon_kill9_is_restarted_and_resumes_running_sessions() {
 
     // graceful stop takes the agents down with it
     let daemon = cleanup.daemon.as_mut().unwrap();
+    // SAFETY: plain integers; sends SIGTERM to the test daemon started above.
     unsafe { libc::kill(daemon.id() as i32, libc::SIGTERM) };
     let t = Instant::now();
     while daemon.try_wait().unwrap().is_none() {
