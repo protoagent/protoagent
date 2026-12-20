@@ -46,6 +46,8 @@ fn lagging_attach_client_gets_eof() {
     };
     write_json(&mut s, &hello).unwrap();
     let _: HelloAck = read_json(&mut s).unwrap();
+    // Set read timeout while connected: on macOS, SO_RCVTIMEO returns EINVAL after peer close.
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let req = serde_json::json!({"action": "attach", "name": "flood", "after_off": 0, "id": 1});
     write_frame(&mut s, req.to_string().as_bytes(), false).unwrap();
 
@@ -68,7 +70,6 @@ fn lagging_attach_client_gets_eof() {
     }
 
     // now read: EOF must arrive after the buffered data, not silence
-    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     let eof = loop {
         assert!(
