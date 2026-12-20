@@ -540,13 +540,16 @@ fn pipeline_worktree() {
         &["commit", "-q", "--allow-empty", "-m", "i"],
     ];
     for args in git_args {
-        let ok = std::process::Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
-            .arg(&s.proj)
-            .args(args)
-            .status()
-            .unwrap()
-            .success();
+        // via `output()`: the Manager's reaper runs in this process and would steal the child
+        let ok = protoagent_sys::output(
+            std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+                .arg(&s.proj)
+                .args(args),
+        )
+        .unwrap()
+        .status
+        .success();
         assert!(ok, "git {args:?}");
     }
     let _d = start(&s);
