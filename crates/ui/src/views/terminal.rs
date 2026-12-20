@@ -337,17 +337,15 @@ pub(crate) fn tab_strip<'a>(
     });
     let tabs = row![].extend(tabs).spacing(1.0).height(TAB_H);
     let body: El<'a> = if !lay.overflows() {
-        container(tabs)
+        container(crate::w::clip_x(tabs, 0.0))
             .width(Length::Fill)
             .height(TAB_H)
-            .clip(true)
             .into()
     } else {
         // the tabs slid left by the scroll, clipped by the strip; the counters over its ends
-        let slid = container(iced::widget::pin(tabs).x(-offset))
+        let slid = container(crate::w::clip_x(tabs, offset))
             .width(Length::Fill)
-            .height(TAB_H)
-            .clip(true);
+            .height(TAB_H);
         let (left, right) = (lay.hidden(offset, true), lay.hidden(offset, false));
         let ends = row![
             more(left.len(), true, left.end.saturating_sub(1)),

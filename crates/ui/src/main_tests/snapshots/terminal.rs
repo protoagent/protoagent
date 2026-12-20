@@ -835,3 +835,253 @@ fn tab_strip_tags() {
     let el = iced::widget::column![focused_bar, unfocused_bar].spacing(theme::SP2);
     check_el("tab-strip-tags", (1000.0, 80.0), el.into());
 }
+
+/// Overflowing colour-tagged tabs straddling both edges of a narrow strip (in normal, lifted,
+/// and departing drag states) and non-overflowing tabs must neither paint outside the strip
+/// bounds nor accept clicks over the margins, while keeping counters and visible tabs clickable.
+#[test]
+fn overflowing_colored_tabs_do_not_bleed_outside_strip() {
+    if std::env::var_os("ICED_TEST_BACKEND").is_none() {
+        std::env::set_var("ICED_TEST_BACKEND", "tiny-skia");
+    }
+    let strip_w = 360.0f32;
+    let margin_w = 200.0f32;
+    let bar_h = 34.0f32;
+    let total_w = margin_w + strip_w + margin_w;
+
+    fn build(
+        app: &App,
+        at: workspace::At,
+        strip_w: f32,
+        margin_w: f32,
+        bar_h: f32,
+    ) -> iced::Element<'_, Msg> {
+        let grp = app.ws.get(at).expect("group exists");
+        let margin = || {
+            iced::widget::container(iced::widget::space::horizontal())
+                .width(margin_w)
+                .height(bar_h)
+                .style(|_| iced::widget::container::Style {
+                    background: Some(theme::DEPTH.into()),
+                    ..Default::default()
+                })
+        };
+        let strip_box =
+            iced::widget::container(views::terminal::tab_strip(app, at, grp, true, strip_w))
+                .width(strip_w)
+                .height(bar_h);
+        iced::widget::row![margin(), strip_box, margin()].into()
+    }
+
+    let settings = || iced::Settings {
+        fonts: fonts(),
+        default_font: theme::SANS,
+        ..Default::default()
+    };
+
+    let assert_no_bleed = |tag: &str, app: &App, at: workspace::At| {
+        let mut ui = iced_test::Simulator::with_size(
+            settings(),
+            (total_w, bar_h),
+            build(app, at, strip_w, margin_w, bar_h),
+        );
+        let shot = ui.snapshot(&iced::Theme::Dark).expect("snapshot renders");
+        let tmp_dir =
+            std::env::temp_dir().join(format!("protoagent-tab-clip-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        shot.matches_image(tmp_dir.join("strip"))
+            .expect("clip check render is written");
+        let out_png = std::fs::read_dir(&tmp_dir)
+            .expect("read temp dir")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "png"))
+            .expect("rendered png exists");
+
+        let file = std::fs::File::open(&out_png).expect("rendered png opens");
+        let decoder = png::Decoder::new(std::io::BufReader::new(file));
+        let mut reader = decoder.read_info().expect("png header parses");
+        let mut buf = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).expect("png frame decodes");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let pixels = &buf[..info.buffer_size()];
+        let to_u8 = |c: f32| (c * 255.0).round() as u8;
+        let depth = [
+            to_u8(theme::DEPTH.r),
+            to_u8(theme::DEPTH.g),
+            to_u8(theme::DEPTH.b),
+            0xff,
+        ];
+        let width = info.width as usize;
+        let height = info.height as usize;
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+        assert_eq!(info.bit_depth, png::BitDepth::Eight);
+        assert_eq!(info.line_size, width * 4);
+        let scale = info.width as f32 / total_w;
+        assert!(scale >= 1.0 && scale.is_finite());
+
+        let pink_inactive = theme::tab_tag_bg(4, false).expect("pink tag");
+        let target_r = to_u8(pink_inactive.r);
+        let target_g = to_u8(pink_inactive.g);
+        let target_b = to_u8(pink_inactive.b);
+        let left_edge = (margin_w * scale).round() as usize;
+        let right_edge = ((margin_w + strip_w) * scale).round() as usize;
+        let mut saw_pink_inside = false;
+
+        for y in 0..height {
+            for x in 0..width {
+                let off = y * info.line_size + x * 4;
+                let px = [
+                    pixels[off],
+                    pixels[off + 1],
+                    pixels[off + 2],
+                    pixels[off + 3],
+                ];
+                if x < left_edge || x >= right_edge {
+                    assert_eq!(px, depth, "{tag}: tab bled outside strip at ({x}, {y})");
+                } else if px[0].abs_diff(target_r) <= 2
+                    && px[1].abs_diff(target_g) <= 2
+                    && px[2].abs_diff(target_b) <= 2
+                {
+                    saw_pink_inside = true;
+                }
+            }
+        }
+        assert!(
+            saw_pink_inside,
+            "{tag}: expected pink tinted tabs to render inside the strip"
+        );
+    };
+
+    let click_at = |app: &App, at: workspace::At, x: f32, y: f32| -> Vec<Msg> {
+        let mut sim = iced_test::Simulator::with_size(
+            settings(),
+            (total_w, bar_h),
+            build(app, at, strip_w, margin_w, bar_h),
+        );
+        sim.point_at(iced::Point::new(x, y));
+        let _ = sim.simulate(iced_test::simulator::click());
+        sim.into_messages().collect()
+    };
+    let has_tab_press = |msgs: &[Msg]| {
+        msgs.iter()
+            .any(|m| matches!(m, Msg::Pane(PaneMsg::TabPress(..))))
+    };
+    let has_activate_tab = |msgs: &[Msg]| {
+        msgs.iter()
+            .any(|m| matches!(m, Msg::Pane(PaneMsg::ActivateTab(..))))
+    };
+
+    // 1. Overflowing mid-scroll strip: tabs straddle both edges, counters stay clickable.
+    let mut app = live(Screen::Terminal);
+    let (p, _) = busiest(&app);
+    let keys: Vec<SessionKey> = (app.states[&p].assignments.iter())
+        .map(|a| p.session(&a.id))
+        .take(6)
+        .collect();
+    assert_eq!(keys.len(), 6, "fixture has at least 6 sessions");
+    for k in &keys {
+        let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
+            project: p.clone(),
+            session: k.clone(),
+        }));
+        app.rail.tab_colors.insert(k.id.clone(), 4);
+    }
+    let (at, _) = app.ws.locate(&keys[0]).expect("group is open");
+    let _ = app.handle(Msg::Pane(PaneMsg::ActivateTab(at, 0)));
+    let mid_lay = strip::Layout {
+        name: 48.0,
+        edges: (0..=6).map(|i| i as f32 * 130.0).collect(),
+        width: strip_w,
+    };
+    app.strips.scroll(at, &mid_lay, 0, 200.0, |_| true);
+
+    assert_no_bleed("overflow-normal", &app, at);
+    assert!(
+        !has_tab_press(&click_at(&app, at, 150.0, 17.0)),
+        "click in left margin must not hit scrolled-off tab"
+    );
+    assert!(
+        !has_tab_press(&click_at(&app, at, 610.0, 17.0)),
+        "click in right margin must not hit scrolled-off tab"
+    );
+    assert!(
+        has_activate_tab(&click_at(&app, at, margin_w + 14.0, 17.0)),
+        "left overflow counter must remain clickable (proves left overflow)"
+    );
+    assert!(
+        has_activate_tab(&click_at(&app, at, margin_w + strip_w - 14.0, 17.0)),
+        "right overflow counter must remain clickable (proves right overflow)"
+    );
+    assert!(
+        has_tab_press(&click_at(&app, at, 380.0, 17.0)),
+        "click inside strip must hit visible tab"
+    );
+
+    // 2. Drag visual states (`Lifted` and `Departing`) on the overflowing coloured strip.
+    let _ = app.handle(Msg::Pane(PaneMsg::TabPress(at, 2)));
+    app.strips.scroll(at, &mid_lay, 2, 200.0, |_| true);
+    let _ = app.handle(Msg::Pane(PaneMsg::StripDrag {
+        pane: at,
+        layout: std::sync::Arc::new(mid_lay.clone()),
+        offset: 200.0,
+        local_x: 120.0,
+        layout_gen: app.tab_drag.layout_gen,
+    }));
+    assert_eq!(app.tab_drag.in_strip(), Some(at));
+    assert_no_bleed("overflow-lifted", &app, at);
+
+    let extra = (app.states[&p].assignments.iter())
+        .map(|a| p.session(&a.id))
+        .nth(6);
+    if let Some(extra_key) = extra {
+        let _ = app.handle(Msg::Session(SessionMsg::OpenBeside {
+            project: p.clone(),
+            session: extra_key.clone(),
+            axis: pane_grid::Axis::Vertical,
+        }));
+        let (other_pane, _) = app.ws.locate(&extra_key).expect("second group is open");
+        let _ = app.handle(Msg::Pane(PaneMsg::TabPress(at, 2)));
+        app.strips.scroll(at, &mid_lay, 2, 200.0, |_| true);
+        let _ = app.handle(Msg::Pane(PaneMsg::StripDrag {
+            pane: other_pane,
+            layout: std::sync::Arc::new(strip::Layout {
+                name: 48.0,
+                edges: vec![0.0, 130.0],
+                width: strip_w,
+            }),
+            offset: 0.0,
+            local_x: 65.0,
+            layout_gen: app.tab_drag.layout_gen,
+        }));
+        assert_eq!(app.tab_drag.in_strip(), Some(other_pane));
+        assert_no_bleed("overflow-departing", &app, at);
+    }
+
+    // 3. Non-overflowing branch (`clip_x(tabs, 0.0)`): no bleed and proper click masking.
+    let mut short = live(Screen::Terminal);
+    for k in &keys[..2] {
+        let _ = short.handle(Msg::Session(SessionMsg::OpenTerminal {
+            project: p.clone(),
+            session: k.clone(),
+        }));
+        short.rail.tab_colors.insert(k.id.clone(), 4);
+    }
+    let (short_at, _) = short.ws.locate(&keys[0]).expect("group is open");
+    let _ = short.handle(Msg::Pane(PaneMsg::ActivateTab(short_at, 1)));
+    assert_no_bleed("non-overflow", &short, short_at);
+    assert!(
+        !has_tab_press(&click_at(&short, short_at, 150.0, 17.0)),
+        "click in left margin must not hit tab in non-overflowing strip"
+    );
+    assert!(
+        !has_tab_press(&click_at(&short, short_at, 610.0, 17.0)),
+        "click in right margin must not hit tab in non-overflowing strip"
+    );
+    assert!(
+        has_tab_press(&click_at(&short, short_at, margin_w + 40.0, 17.0)),
+        "click on visible tab 0 must emit TabPress"
+    );
+}
