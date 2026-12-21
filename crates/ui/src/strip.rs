@@ -99,6 +99,19 @@ impl Layout {
         }
     }
 
+    /// The contiguous range of tabs intersecting the viewport `[offset - 1, offset + width + 1]`.
+    pub fn visible(&self, offset: f32) -> Range<usize> {
+        let n = self.tab_count();
+        if n == 0 || !offset.is_finite() || !self.width.is_finite() {
+            return 0..0;
+        }
+        let lo = offset - 1.0;
+        let hi = offset + self.width + 1.0;
+        let start = self.edges[1..].partition_point(|&right| right <= lo);
+        let end = self.edges[..n].partition_point(|&left| left < hi);
+        start..end.max(start)
+    }
+
     /// The number of tabs in this layout.
     pub fn tab_count(&self) -> usize {
         self.edges.len().saturating_sub(1)
@@ -440,5 +453,25 @@ mod tests {
         assert_eq!(s.offset_with_slot(&1, &l, 4, 5), 150.0);
         // Stored scroll keyed on a different active tab: reveals `reveal_slot`.
         assert_eq!(s.offset_with_slot(&1, &l, 3, 5), 320.0);
+    }
+
+    #[test]
+    fn visible_returns_contiguous_slice_in_log_time() {
+        let empty = Layout {
+            name: 40.0,
+            edges: vec![0.0],
+            width: 300.0,
+        };
+        assert_eq!(empty.visible(0.0), 0..0);
+
+        let l = Layout::new(M, 400.0, &[(200.0, 40.0, 0.0); 100]);
+        assert_eq!(l.visible(f32::NAN), 0..0);
+        assert_eq!(l.visible(0.0), 0..4);
+        assert_eq!(l.visible(200.0), 1..6);
+        assert_eq!(l.visible(l.max_offset()), 96..100);
+        // Tab 1 spans 120..240; the 1px margin (`lo = 239`) keeps it in the slice at offset 240.
+        let r = l.visible(240.0);
+        assert!(r.contains(&1) && r.contains(&2) && r.contains(&4));
+        assert!(r.len() <= 6);
     }
 }

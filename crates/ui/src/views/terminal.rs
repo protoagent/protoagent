@@ -228,6 +228,14 @@ enum TabVisual {
     Departing,
 }
 
+struct TabMeta<'a> {
+    item: TabItem<'a>,
+    view: Option<SessionView>,
+    name: String,
+    font: iced::Font,
+    preview: bool,
+}
+
 /// A group's tabs in `width` (`strip::Layout`): the names shrink to fit (VS Code's "shrink");
 /// past the minimum the strip scrolls by the pixel (wheel, touchpad), the active tab kept in
 /// view; counters over the ends say how many are hidden (a click brings the next one forward).
@@ -253,19 +261,38 @@ pub(crate) fn tab_strip<'a>(
     if let Some((key, slot)) = external_preview {
         items.insert(slot, TabItem::Preview { key });
     }
-    let names: Vec<(f32, f32, f32)> = (items.iter())
+    let metas: Vec<TabMeta<'a>> = items
+        .into_iter()
         .map(|item| {
             let k = item.key();
-            let (name, font) = tab_label(app, k);
-            let cut = components::cut(&name, STRIP.name_min, T_BODY, font);
+            let view = view_of(app, k);
+            let preview = app.ws.is_preview(k);
+            let (name, font) = tab_label_from_view(app, k, view.as_ref(), preview);
+            TabMeta {
+                item,
+                view,
+                name,
+                font,
+                preview,
+            }
+        })
+        .collect();
+    let names: Vec<(f32, f32, f32)> = metas
+        .iter()
+        .map(|meta| {
+            let k = meta.item.key();
+            let cut = components::cut(&meta.name, STRIP.name_min, T_BODY, meta.font);
             let glyph = super::fleet::node_glyph_width(app, &k.node, theme::ICON_BTN_S);
             let mut extra = if glyph > 0.0 { SP2 + glyph } else { 0.0 };
+            if !(meta.view.is_some() || k.is_settings() || k.is_config()) {
+                extra -= theme::MARK + SP2;
+            }
             if let Some(w) = super::fleet::where_text(app, &k.node) {
                 extra += SP2 + components::text_width(w, T_META, SANS);
             }
             (
-                components::text_width(&name, T_BODY, font),
-                components::text_width(&cut, T_BODY, font),
+                components::text_width(&meta.name, T_BODY, meta.font),
+                components::text_width(&cut, T_BODY, meta.font),
                 extra,
             )
         })
@@ -275,15 +302,18 @@ pub(crate) fn tab_strip<'a>(
         Some((_, slot)) if slot <= grp.active => grp.active + 1,
         _ => grp.active,
     }
-    .min(items.len().saturating_sub(1));
+    .min(metas.len().saturating_sub(1));
     let offset = app
         .strips
         .offset_with_slot(&pane, &lay, grp.active, reveal_slot);
     let waits = |r: std::ops::Range<usize>| {
-        (items[r].iter())
-            .find_map(|item| view_of(app, item.key()).and_then(|v| components::wait_ring(v.state)))
+        metas[r].iter().find_map(|meta| {
+            meta.view
+                .as_ref()
+                .and_then(|v| components::wait_ring(v.state))
+        })
     };
-    let real_index = |slot: usize| match items.get(slot) {
+    let real_index = |slot: usize| match metas.get(slot).map(|m| &m.item) {
         Some(TabItem::Real { index, .. }) => *index,
         _ => slot.min(grp.tabs.len().saturating_sub(1)),
     };
@@ -311,41 +341,58 @@ pub(crate) fn tab_strip<'a>(
         .into()
     };
     let in_strip = app.tab_drag.in_strip();
-    let tabs = (items.iter()).map(|item| match item {
-        TabItem::Real { index, key } => {
-            let visual = if in_strip == Some(pane) && dragged == Some(*key) {
-                TabVisual::Lifted
-            } else if in_strip.is_some_and(|p| p != pane) && dragged == Some(*key) {
-                TabVisual::Departing
-            } else {
-                TabVisual::Normal
-            };
-            group_tab(
+    let build_tabs = |range: std::ops::Range<usize>| {
+        let iter = metas[range].iter().map(|meta| match meta.item {
+            TabItem::Real { index, key } => {
+                let visual = if in_strip == Some(pane) && dragged == Some(key) {
+                    TabVisual::Lifted
+                } else if in_strip.is_some_and(|p| p != pane) && dragged == Some(key) {
+                    TabVisual::Departing
+                } else {
+                    TabVisual::Normal
+                };
+                group_tab(
+                    app,
+                    pane,
+                    index,
+                    meta,
+                    index == grp.active,
+                    focused,
+                    lay.name,
+                    visual,
+                )
+            }
+            TabItem::Preview { .. } => tab_face(
                 app,
-                pane,
-                *index,
-                key,
-                *index == grp.active,
+                meta,
+                false,
                 focused,
                 lay.name,
-                visual,
-            )
-        }
-        TabItem::Preview { key } => {
-            tab_face(app, key, false, focused, lay.name, TabVisual::Lifted, false)
-        }
-    });
-    let tabs = row![].extend(tabs).spacing(1.0).height(TAB_H);
+                TabVisual::Lifted,
+                false,
+            ),
+        });
+        row![].extend(iter).spacing(1.0).height(TAB_H)
+    };
     let body: El<'a> = if !lay.overflows() {
-        container(crate::w::clip_x(tabs, 0.0))
+        let tabs = build_tabs(0..metas.len());
+        crate::w::clip(tabs)
             .width(Length::Fill)
             .height(TAB_H)
+            .offset_x(0.0)
             .into()
     } else {
-        // the tabs slid left by the scroll, clipped by the strip; the counters over its ends
-        let slid = container(crate::w::clip_x(tabs, offset))
+        // Render only the visible slice and shift by the remainder past its first edge.
+        let vis = lay.visible(offset);
+        let local_offset = lay
+            .edges
+            .get(vis.start)
+            .map_or(0.0, |edge| (offset - edge).max(0.0));
+        let tabs = build_tabs(vis);
+        let slid = crate::w::clip(tabs)
             .width(Length::Fill)
-            .height(TAB_H);
+            .height(TAB_H)
+            .offset_x(local_offset);
         let (left, right) = (lay.hidden(offset, true), lay.hidden(offset, false));
         let ends = row![
             more(left.len(), true, left.end.saturating_sub(1)),
@@ -408,8 +455,13 @@ fn config_pane<'a>(app: &'a App, key: &SessionKey) -> El<'a> {
     }
 }
 
-/// A tab's name and its font: a preview tab's is italic.
-fn tab_label(app: &App, key: &SessionKey) -> (String, iced::Font) {
+/// A tab's name and its font from a precomputed view: a preview tab's is italic.
+fn tab_label_from_view(
+    app: &App,
+    key: &SessionKey,
+    view: Option<&SessionView>,
+    preview: bool,
+) -> (String, iced::Font) {
     let name = if key.is_files() {
         let dot = if app.files.editor.is_any_dirty() {
             " ●"
@@ -437,13 +489,9 @@ fn tab_label(app: &App, key: &SessionKey) -> (String, iced::Font) {
             .get(&pr_key)
             .map_or_else(|| pr_key.short_label(), crate::app::PrTabState::tab_title)
     } else {
-        view_of(app, key).map_or_else(|| key.id.clone(), |v| v.name)
+        view.map_or_else(|| key.id.clone(), |v| v.name.clone())
     };
-    let font = if app.ws.is_preview(key) {
-        theme::SANS_ITALIC
-    } else {
-        SANS
-    };
+    let font = if preview { theme::SANS_ITALIC } else { SANS };
     (name, font)
 }
 
@@ -451,17 +499,17 @@ fn tab_label(app: &App, key: &SessionKey) -> (String, iced::Font) {
 /// layout widths match pixel-for-pixel).
 fn tab_face<'a>(
     app: &'a App,
-    key: &'a SessionKey,
+    meta: &TabMeta<'a>,
     on: bool,
     focused: bool,
     room: f32,
     visual: TabVisual,
     interactive_close: bool,
 ) -> El<'a> {
-    let v = view_of(app, key);
-    let preview = app.ws.is_preview(key);
-    let (name, font) = tab_label(app, key);
-    let name = components::cut(&name, room, T_BODY, font);
+    let key = meta.item.key();
+    let v = meta.view.as_ref();
+    let preview = meta.preview;
+    let name = components::cut(&meta.name, room, T_BODY, meta.font);
     // a preview tab (the next rail click replaces it): its name dimmed and italic (VS Code's)
     let fg = match visual {
         TabVisual::Lifted => FG,
@@ -472,7 +520,7 @@ fn tab_face<'a>(
             (false, _) => FG_3,
         },
     };
-    let mark: El = match &v {
+    let mark: El = match v {
         Some(v) => components::state_mark(v.state),
         None if key.is_settings() => components::icon(components::ICON_GEAR, theme::ICON_BTN_S, fg),
         None if key.is_config() => {
@@ -510,7 +558,7 @@ fn tab_face<'a>(
         .padding([0.0, SP3])
         .align_y(Alignment::Center);
     let accent = if focused { FG } else { FG_3 };
-    let waiting = v.as_ref().and_then(|v| components::wait_ring(v.state));
+    let waiting = v.and_then(|v| components::wait_ring(v.state));
     // VS Code's tabs: the shown one takes the terminal's ground and a top line, bright in the
     // focused group; a colour tag tints tabs opaquely so split-pane focus (`OVERLAY`) does not
     // wash it out and adjacent same-coloured tabs stay distinct; a lifted tab sits on RAISED
@@ -538,13 +586,7 @@ fn tab_face<'a>(
     };
     // keep the 2px left inset (`STRIP.chrome` counts it) while letting the top line span flush
     let content = row![space::horizontal().width(2), face];
-    let top = container(space::horizontal())
-        .width(Length::Fill)
-        .height(2)
-        .style(move |_| surface(line, iced::Color::TRANSPARENT, 0.0));
-    container(iced::widget::stack![content, top])
-        .style(move |_| surface(bg, iced::Color::TRANSPARENT, 0.0))
-        .into()
+    crate::w::tab_box(content, bg, line)
 }
 
 /// One tab: the session's state mark, its name, a close button on the shown one.
@@ -553,14 +595,15 @@ fn group_tab<'a>(
     app: &'a App,
     pane: At,
     i: usize,
-    key: &'a SessionKey,
+    meta: &TabMeta<'a>,
     on: bool,
     focused: bool,
     room: f32,
     visual: TabVisual,
 ) -> El<'a> {
-    let preview = app.ws.is_preview(key);
-    let body = tab_face(app, key, on, focused, room, visual, true);
+    let key = meta.item.key();
+    let preview = meta.preview;
+    let body = tab_face(app, meta, on, focused, room, visual, true);
     let mut tab = iced::widget::mouse_area(body)
         .on_press(Msg::Pane(PaneMsg::TabPress(pane, i)))
         .on_middle_press(Msg::Pane(PaneMsg::Close(Some(key.clone()))))
@@ -630,7 +673,7 @@ pub(crate) fn drag_ghost<'a>(app: &'a App, win: Win) -> El<'a> {
         return space::horizontal().width(0).into();
     }
     let v = view_of(app, key);
-    let (name, _) = tab_label(app, key);
+    let (name, _) = tab_label_from_view(app, key, v.as_ref(), false);
     let mark: El = match &v {
         Some(v) => components::state_mark(v.state),
         None if key.is_settings() => {

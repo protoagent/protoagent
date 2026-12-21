@@ -47,10 +47,11 @@ pub struct RailUi {
     pub collapsed: std::collections::BTreeSet<ProjectKey>,
     /// rail tree: nodes folded to their header (`UiState::folded_nodes`)
     pub folded_nodes: std::collections::BTreeSet<NodeId>,
-    /// session id → colour tag (`UiState::tab_colors`)
-    pub tab_colors: std::collections::BTreeMap<String, u8>,
-    /// session keys whose colour was cleared locally while waiting for the daemon's watch update
-    pub tab_colors_cleared: std::collections::HashSet<SessionKey>,
+    /// session key → colour tag (`UiState::tab_colors` stores local entries by bare id)
+    pub tab_colors: std::collections::BTreeMap<SessionKey, u8>,
+    /// session keys whose colour was cleared locally while waiting for confirmation; value is
+    /// `ready_to_clear` (true once a `color: None` watch update proves the clear completed)
+    pub tab_colors_cleared: HashMap<SessionKey, bool>,
     pub drag: RailDrag,
     /// assignment whose `⋯` row menu is open
     pub row_menu: Option<(SessionKey, super::MenuAt)>,

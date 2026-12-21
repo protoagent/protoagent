@@ -185,6 +185,7 @@ impl App {
             }
             PaneMsg::ActivateTab(pane, i) => {
                 let prev = self.ws.focused_key().cloned();
+                self.tab_drag.menu = None;
                 self.ws.activate(pane, i);
                 self.tab_drag.clear_drag();
                 self.unfocus_for_pane(prev.as_ref())
@@ -323,6 +324,8 @@ impl App {
                 self.after_close()
             }
             PaneMsg::TabScroll(pane, lay, active, px) => {
+                // Close any open tab menu so virtualization cannot strand it offscreen.
+                self.tab_drag.menu = None;
                 let alive = self.ws.all_panes();
                 (self.strips).scroll(pane, &lay, active, px, |p| alive.contains(p));
                 Task::none()
@@ -342,6 +345,7 @@ impl App {
             }
             PaneMsg::CycleTab(d) => {
                 let prev = self.ws.focused_key().cloned();
+                self.tab_drag.menu = None;
                 self.ws.cycle_tab(d);
                 self.unfocus_for_pane(prev.as_ref())
             }
