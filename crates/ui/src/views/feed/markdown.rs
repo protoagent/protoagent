@@ -7,7 +7,7 @@ use super::diff::markdown_diff_rows;
 use super::fs;
 use super::selectable::selectable_rich;
 use crate::views::El;
-use crate::{Msg, TermMsg, WindowMsg};
+use crate::{Msg, TermMsg};
 use iced::widget::text::{Span, Wrapping};
 use iced::widget::{column, container, row, scrollable, space, Column, Row};
 use iced::{Alignment, Background, Length, Padding};
@@ -158,7 +158,7 @@ fn render_inlines<'a>(
         .line_height(style::LINE_HEIGHT)
         .color(FG)
         .wrapping(Wrapping::Word)
-        .on_link_click(move |url: String| Msg::Window(WindowMsg::open_on(&node, url)))
+        .on_link_click(move |url: String| crate::app::open_url_msg(&node, &url))
         .into()
 }
 

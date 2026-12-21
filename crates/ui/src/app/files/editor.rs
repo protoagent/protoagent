@@ -46,7 +46,7 @@ use load::*;
 pub(crate) use view::split_link_path_and_line;
 
 /// Maximum open file tabs retained at once (oldest clean tab is evicted when exceeded).
-const MAX_OPEN_TABS: usize = 16;
+pub(in crate::app::files) const MAX_OPEN_TABS: usize = 16;
 
 /// Serializes unit tests that rely on `iced_code_editor`'s process-global focused editor ID.
 #[cfg(test)]
@@ -912,6 +912,40 @@ impl EditorTabs {
             self.remove_tab(victim);
         }
     }
+
+    /// Inserts `tab` immediately after the active tab (or at the end when none is active)
+    /// and activates it.
+    pub(in crate::app::files) fn insert_tab_after_active(&mut self, tab: OpenFileTab) {
+        let insert_at = self
+            .active
+            .map_or(self.tabs.len(), |i| (i + 1).min(self.tabs.len()));
+        self.tabs.insert(insert_at, tab);
+        self.active = Some(insert_at);
+    }
+}
+
+/// Parses a `#L<1-based>` (or `#L<start>-L<end>`) fragment into a 0-based editor line index.
+pub(in crate::app::files) fn parse_file_url_line(url: &str) -> Option<usize> {
+    let frag = url.split_once('#')?.1;
+    let rest = frag.strip_prefix('L').or_else(|| frag.strip_prefix('l'))?;
+    let end = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let one_based: usize = rest[..end].parse().ok()?;
+    one_based.checked_sub(1)
+}
+
+/// Routes text file links/artifacts (`file://...`) to the built-in editor tab; non-text
+/// files and web URLs open via the OS handler.
+pub(crate) fn open_url_msg(node: &NodeId, url: &str) -> Msg {
+    if let Some(path) = protoagent_core::extract::file_url_path(url) {
+        if protoagent_ui_lib::files_model::is_text_artifact_path(&path) {
+            return Msg::Files(FilesMsg::Editor(EditorMsg::OpenOn {
+                node: node.clone(),
+                path,
+                line: parse_file_url_line(url),
+            }));
+        }
+    }
+    Msg::Window(WindowMsg::open_on(node, url.to_string()))
 }
 
 /// Messages for the built-in file viewer & editor (`FilesMsg::Editor`).
@@ -922,14 +956,10 @@ pub enum EditorMsg {
         path: String,
         edit: bool,
     },
-    /// Opens `path` on `node` (Quick Open: the project's node, not the browser's).
+    /// Opens `path` on `node` in the `Files` workspace tab (inserted beside the selected
+    /// tab when newly opened in `Win::Main`, or activating/raising its existing tab or
+    /// auxiliary window), optionally jumping to 0-based `line`.
     OpenOn {
-        node: NodeId,
-        path: String,
-    },
-    /// Opens `path` on `node` in a reusable auxiliary editor OS window without leaving the
-    /// main window's active screen; optionally jumps to 0-based `line`.
-    OpenInWindow {
         node: NodeId,
         path: String,
         line: Option<usize>,
@@ -1083,7 +1113,6 @@ impl App {
         match msg {
             EditorMsg::Open { .. }
             | EditorMsg::OpenOn { .. }
-            | EditorMsg::OpenInWindow { .. }
             | EditorMsg::OpenPreview(..)
             | EditorMsg::OpenAtLine { .. }
             | EditorMsg::OpenExternal(..)

@@ -529,7 +529,7 @@ impl App {
             }
             TermWidgetMsg::OpenUrl(url) => Task::batch([
                 self.focus_session_pane(&session),
-                Task::done(Msg::Window(WindowMsg::open_on(&session.node, url))),
+                Task::done(crate::app::open_url_msg(&session.node, &url)),
             ]),
             TermWidgetMsg::Changed => Task::none(),
             TermWidgetMsg::Selected(text) => {

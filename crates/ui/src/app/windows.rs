@@ -4,15 +4,9 @@
 //! with it (`sync_windows`): a window whose groups are gone closes, a closed one gives its
 //! tabs back to the main window.
 
-use crate::workspace::{At, Group, Win};
+use crate::workspace::{At, Win};
 use crate::*;
 use iced::window;
-
-#[derive(Debug, Clone)]
-enum PendingWindow {
-    MoveGroup(At),
-    OpenTab(SessionKey),
-}
 
 #[derive(Debug, Default)]
 pub struct OsWindows {
@@ -22,8 +16,8 @@ pub struct OsWindows {
     pub open: std::collections::BTreeSet<window::Id>,
     /// the OS window that currently has keyboard focus
     pub focused: Win,
-    /// groups or tabs waiting for their window to open, by the window
-    pending: std::collections::BTreeMap<window::Id, PendingWindow>,
+    /// groups waiting for their window to open, by the window
+    pending: std::collections::BTreeMap<window::Id, At>,
 }
 
 impl OsWindows {
@@ -57,32 +51,7 @@ impl App {
     pub(crate) fn move_to_new_window(&mut self, at: At) -> Task<Msg> {
         self.tab_drag.menu = None;
         let (id, open) = window::open(settings());
-        self.os.pending.insert(id, PendingWindow::MoveGroup(at));
-        open.map(|id| Msg::Window(WindowMsg::Opened(id)))
-    }
-
-    /// Open `session` in a reusable auxiliary OS window without touching the main window's
-    /// active screen. If already open in an auxiliary window, focuses and raises that window.
-    /// If open in the main window, detaches only that tab into a new auxiliary window.
-    pub(crate) fn open_tab_in_window(&mut self, session: SessionKey) -> Task<Msg> {
-        if let Some((at, idx)) = self.ws.locate(&session) {
-            if let Win::Os(win_id) = at.win {
-                self.ws.activate(at, idx);
-                return window::gain_focus(win_id);
-            }
-            self.ws.close_session(&session);
-            self.screen_after_move();
-        }
-        if self
-            .os
-            .pending
-            .values()
-            .any(|p| matches!(p, PendingWindow::OpenTab(k) if k == &session))
-        {
-            return Task::none();
-        }
-        let (id, open) = window::open(settings());
-        self.os.pending.insert(id, PendingWindow::OpenTab(session));
+        self.os.pending.insert(id, at);
         open.map(|id| Msg::Window(WindowMsg::Opened(id)))
     }
 
@@ -90,7 +59,7 @@ impl App {
     #[cfg(test)]
     pub(crate) fn window_opened_for_test(&mut self, id: window::Id, at: At) -> Task<Msg> {
         self.os.pending.clear();
-        self.os.pending.insert(id, PendingWindow::MoveGroup(at));
+        self.os.pending.insert(id, at);
         self.window_opened(id)
     }
 
@@ -109,15 +78,18 @@ impl App {
             self.ws.close_session(&session);
             self.screen_after_move();
         }
-        self.os.pending.insert(id, PendingWindow::OpenTab(session));
-        self.window_opened(id)
+        self.os.open.insert(id);
+        self.ws
+            .adopt(Win::Os(id), crate::workspace::Group::new(session));
+        self.os.focused = Win::Os(id);
+        Task::none()
     }
 
-    /// A window opened: the group or tab waiting for it moves in; without one it closes again.
+    /// A window opened: the group waiting for it moves in; without one it closes again.
     pub(crate) fn window_opened(&mut self, id: window::Id) -> Task<Msg> {
         self.os.open.insert(id);
         match self.os.pending.remove(&id) {
-            Some(PendingWindow::MoveGroup(at)) => {
+            Some(at) => {
                 if let Some(grp) = self.ws.take_group(at) {
                     self.ws.adopt(Win::Os(id), grp);
                     self.os.focused = Win::Os(id);
@@ -126,11 +98,6 @@ impl App {
                 } else {
                     self.sync_windows()
                 }
-            }
-            Some(PendingWindow::OpenTab(session)) => {
-                self.ws.adopt(Win::Os(id), Group::new(session));
-                self.os.focused = Win::Os(id);
-                Task::none()
             }
             None => self.sync_windows(),
         }

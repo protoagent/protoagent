@@ -306,7 +306,11 @@ impl App {
                 let full = format!("{}/{}", st.workdir.trim_end_matches('/'), rel_path);
                 let node = key.node.clone();
                 return Task::done(Msg::Files(FilesMsg::Editor(
-                    crate::app::EditorMsg::OpenOn { node, path: full },
+                    crate::app::EditorMsg::OpenOn {
+                        node,
+                        path: full,
+                        line: None,
+                    },
                 )));
             }
             PrViewerMsg::SelectCheck(key, idx) => {

@@ -60,6 +60,7 @@ pub(super) fn tool<'a>(
                     crate::app::EditorMsg::OpenOn {
                         node: pane.session.node.clone(),
                         path: target,
+                        line: None,
                     },
                 ))
             });
@@ -146,6 +147,7 @@ pub(super) fn tool<'a>(
                 crate::app::EditorMsg::OpenOn {
                     node: pane.session.node.clone(),
                     path: target.clone(),
+                    line: None,
                 },
             )),
         )

@@ -190,6 +190,7 @@ impl App {
                 self.handle(Msg::Files(FilesMsg::Editor(app::EditorMsg::OpenOn {
                     node,
                     path,
+                    line: None,
                 })))
             }
             ConfigMsg::OpenFolder(node, path) => {

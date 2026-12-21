@@ -125,6 +125,7 @@ impl App {
                     msg: Msg::Files(FilesMsg::Editor(crate::app::EditorMsg::OpenOn {
                         node: index.node.clone(),
                         path: full,
+                        line: None,
                     })),
                 });
                 added += 1;
