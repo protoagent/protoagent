@@ -952,6 +952,100 @@ type Extras = (
     HashMap<String, u64>,
 );
 
+/// Fallback mapping from a path inside a worktree to the main project directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeFallback {
+    /// Corresponding path inside the main project directory.
+    pub path: String,
+    /// Root directory of the worktree `path` was stripped from; callers should only remap
+    /// when this root no longer exists.
+    pub worktree_root: String,
+}
+
+/// If `path` lies inside a worktree of `project_dir` (a nested `.worktrees/<name>/`,
+/// `.claude/worktrees/<name>/`, or `.protoagent/worktrees/<name>/`, the explicit `worktree`,
+/// or a sibling `<parent>/<project_name>[-_.]<suffix>/`), returns the corresponding path in
+/// `project_dir` alongside the `worktree_root` so callers can verify the worktree directory
+/// itself no longer exists before remapping.
+pub fn worktree_fallback_path(
+    path: &str,
+    project_dir: &str,
+    worktree: Option<&str>,
+) -> Option<WorktreeFallback> {
+    let proj = project_dir.trim_end_matches('/');
+    if proj.is_empty() {
+        return None;
+    }
+
+    // Nested worktree under `proj`.
+    if let Some(rel_in_proj) = path.strip_prefix(proj).and_then(|r| r.strip_prefix('/')) {
+        for mark in [
+            ".worktrees/",
+            ".claude/worktrees/",
+            ".protoagent/worktrees/",
+        ] {
+            if let Some(after) = rel_in_proj.strip_prefix(mark) {
+                if let Some((wt, rel)) = after.split_once('/') {
+                    if !wt.is_empty() && !rel.is_empty() {
+                        return Some(WorktreeFallback {
+                            path: format!("{proj}/{rel}"),
+                            worktree_root: format!("{proj}/{mark}{wt}"),
+                        });
+                    }
+                }
+            }
+        }
+        return None;
+    }
+
+    // Explicit `worktree`.
+    if let Some(wt) = worktree
+        .map(|w| w.trim_end_matches('/'))
+        .filter(|w| !w.is_empty() && *w != proj)
+    {
+        if let Some(rel) = path.strip_prefix(wt).and_then(|r| r.strip_prefix('/')) {
+            if !rel.is_empty() {
+                return Some(WorktreeFallback {
+                    path: format!("{proj}/{rel}"),
+                    worktree_root: wt.to_string(),
+                });
+            }
+        }
+    }
+
+    // Sibling worktree `<parent>/<project_name>[-_.]<suffix>/...`.
+    let proj_path = Path::new(proj);
+    let parent = proj_path.parent()?.to_str()?;
+    let proj_name = proj_path.file_name()?.to_str()?;
+    if parent.is_empty() || proj_name.is_empty() {
+        return None;
+    }
+    let after_parent = if parent == "/" {
+        path.strip_prefix('/')?
+    } else {
+        path.strip_prefix(parent)?.strip_prefix('/')?
+    };
+    let (sibling_name, rel) = after_parent.split_once('/')?;
+    if sibling_name == proj_name || rel.is_empty() {
+        return None;
+    }
+    if !sibling_name
+        .strip_prefix(proj_name)
+        .is_some_and(|rest| rest.starts_with(['-', '_', '.']))
+    {
+        return None;
+    }
+    let sibling_root = if parent == "/" {
+        format!("/{sibling_name}")
+    } else {
+        format!("{parent}/{sibling_name}")
+    };
+    Some(WorktreeFallback {
+        path: format!("{proj}/{rel}"),
+        worktree_root: sibling_root,
+    })
+}
+
 fn collect_extras(store: &Store, assignments: &[Assignment], profiles: &[Profile]) -> Extras {
     let mut artifacts = Vec::new();
     let mut peaks = HashMap::new();
@@ -980,7 +1074,56 @@ fn collect_extras(store: &Store, assignments: &[Assignment], profiles: &[Profile
         });
         // newest first
         arts.sort_by(|x, y| y.last_seen.cmp(&x.last_seen));
+        let mut seen_files: HashMap<String, usize> = HashMap::new();
+        let project_dir = if !a.workdir.is_empty() {
+            a.workdir.as_str()
+        } else {
+            store.workdir.to_str().unwrap_or("")
+        };
         for art in arts {
+            if art.kind == "file" {
+                if let Some(path) = crate::extract::file_url_path(&art.url) {
+                    let resolved = if Path::new(&path).exists() {
+                        path
+                    } else if let Some(fb) = worktree_fallback_path(
+                        &path,
+                        project_dir,
+                        (!a.worktree.is_empty()).then_some(a.worktree.as_str()),
+                    ) {
+                        if !Path::new(&fb.worktree_root).exists() && Path::new(&fb.path).exists() {
+                            fb.path
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    };
+                    let url = format!("file://{resolved}");
+                    if let Some(&idx) = seen_files.get(&url) {
+                        let existing: &mut ProjectArtifact = &mut artifacts[idx];
+                        existing.count += art.count;
+                        existing.created |= art.created;
+                        existing.proven |= art.proven;
+                        continue;
+                    }
+                    let proj_prefix = project_dir.trim_end_matches('/');
+                    let text = resolved
+                        .strip_prefix(proj_prefix)
+                        .and_then(|r| r.strip_prefix('/'))
+                        .map_or_else(|| resolved.clone(), str::to_string);
+                    artifacts.push(ProjectArtifact {
+                        assign: a.id.clone(),
+                        kind: art.kind,
+                        text,
+                        url: url.clone(),
+                        count: art.count,
+                        created: art.created,
+                        proven: art.proven,
+                    });
+                    seen_files.insert(url, artifacts.len() - 1);
+                    continue;
+                }
+            }
             // files: the path inside the project
             let text = match art.text.strip_prefix(&a.workdir) {
                 Some(rel) if art.kind == "file" => rel.trim_start_matches('/').to_string(),
@@ -1655,6 +1798,240 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(key(jobs), key(expected));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn worktree_fallback_path_matches_nested_explicit_and_sibling() {
+        let proj = "/home/mike/projects/protoagent";
+
+        // Sibling worktree
+        assert_eq!(
+            worktree_fallback_path(
+                "/home/mike/projects/protoagent-pr-merger-lessons/.claude/skills/pr-merger/SKILL.md",
+                proj,
+                None,
+            ),
+            Some(WorktreeFallback {
+                path: "/home/mike/projects/protoagent/.claude/skills/pr-merger/SKILL.md".into(),
+                worktree_root: "/home/mike/projects/protoagent-pr-merger-lessons".into(),
+            })
+        );
+
+        // Nested worktrees
+        for mark in [
+            ".worktrees/wt1",
+            ".claude/worktrees/wt2",
+            ".protoagent/worktrees/wt3",
+        ] {
+            assert_eq!(
+                worktree_fallback_path(&format!("{proj}/{mark}/src/lib.rs"), proj, None),
+                Some(WorktreeFallback {
+                    path: format!("{proj}/src/lib.rs"),
+                    worktree_root: format!("{proj}/{mark}"),
+                }),
+                "nested mark: {mark}"
+            );
+        }
+
+        // Explicit worktree outside project dir
+        assert_eq!(
+            worktree_fallback_path("/tmp/my-wt/docs/a.md", proj, Some("/tmp/my-wt")),
+            Some(WorktreeFallback {
+                path: format!("{proj}/docs/a.md"),
+                worktree_root: "/tmp/my-wt".into(),
+            })
+        );
+
+        // Already directly inside project dir -> None
+        assert_eq!(
+            worktree_fallback_path(&format!("{proj}/src/lib.rs"), proj, None),
+            None
+        );
+
+        // Unrelated sibling -> None
+        assert_eq!(
+            worktree_fallback_path("/home/mike/projects/other-repo/README.md", proj, None),
+            None
+        );
+        // Same prefix without delimiter -> None
+        assert_eq!(
+            worktree_fallback_path("/home/mike/projects/protoagent2/README.md", proj, None),
+            None
+        );
+    }
+
+    #[test]
+    fn collect_extras_filters_missing_and_remaps_deleted_worktree_artifacts() {
+        let root = std::env::temp_dir().join(format!("pa-collect-extras-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("protoagent");
+        let live_sibling = root.join("protoagent-plugins");
+        let live_nested_wt = proj.join(".worktrees/live-wt");
+        let live_explicit_wt = root.join("explicit-live-wt");
+        std::fs::create_dir_all(proj.join(".claude/skills/pr-merger")).unwrap();
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::create_dir_all(&live_sibling).unwrap();
+        std::fs::create_dir_all(&live_nested_wt).unwrap();
+        std::fs::create_dir_all(&live_explicit_wt).unwrap();
+
+        let skill = proj.join(".claude/skills/pr-merger/SKILL.md");
+        let main_rs = proj.join("src/main.rs");
+        std::fs::write(&skill, "# Skill\n").unwrap();
+        std::fs::write(&main_rs, "fn main() {}\n").unwrap();
+
+        let home = root.join("home");
+        let proj_str = proj.to_str().unwrap();
+        crate::store::project_init(proj_str, "protoagent", "").unwrap();
+        let store = Store::open_in(&home, proj_str).unwrap();
+        let a = Assignment {
+            id: "a1".into(),
+            workdir: proj.to_str().unwrap().into(),
+            worktree: live_explicit_wt.to_str().unwrap().into(),
+            ..Default::default()
+        };
+        store.save(&a).unwrap();
+
+        let wt1_skill = root
+            .join("protoagent-wt1/.claude/skills/pr-merger/SKILL.md")
+            .to_string_lossy()
+            .into_owned();
+        let wt2_skill = root
+            .join("protoagent-wt2/.claude/skills/pr-merger/SKILL.md")
+            .to_string_lossy()
+            .into_owned();
+        let live_sib_missing = live_sibling
+            .join("src/main.rs")
+            .to_string_lossy()
+            .into_owned();
+        let live_nested_missing = live_nested_wt
+            .join("src/main.rs")
+            .to_string_lossy()
+            .into_owned();
+        let live_explicit_missing = live_explicit_wt
+            .join("src/main.rs")
+            .to_string_lossy()
+            .into_owned();
+        let deleted_in_proj = proj.join("src/deleted.rs").to_string_lossy().into_owned();
+
+        let arts = vec![
+            crate::extract::Artifact {
+                kind: "file".into(),
+                text: wt1_skill.clone(),
+                url: format!("file://{wt1_skill}"),
+                first_seen: "2026-12-01T10:00:00Z".into(),
+                last_seen: "2026-12-01T12:00:00Z".into(),
+                count: 2,
+                hyper: true,
+                created: false,
+                proven: true,
+            },
+            crate::extract::Artifact {
+                kind: "file".into(),
+                text: wt2_skill.clone(),
+                url: format!("file://{wt2_skill}"),
+                first_seen: "2026-12-01T10:00:00Z".into(),
+                last_seen: "2026-12-01T11:00:00Z".into(),
+                count: 3,
+                hyper: true,
+                created: true,
+                proven: true,
+            },
+            crate::extract::Artifact {
+                kind: "file".into(),
+                text: main_rs.to_string_lossy().into_owned(),
+                url: format!("file://{}", main_rs.display()),
+                first_seen: "2026-12-01T10:00:00Z".into(),
+                last_seen: "2026-12-01T10:30:00Z".into(),
+                count: 1,
+                hyper: true,
+                created: false,
+                proven: true,
+            },
+            // Missing file inside a *live* sibling dir: must NOT remap onto proj/src/main.rs.
+            crate::extract::Artifact {
+                kind: "file".into(),
+                text: live_sib_missing.clone(),
+                url: format!("file://{live_sib_missing}"),
+                first_seen: "2026-12-01T10:00:00Z".into(),
+                last_seen: "2026-12-01T10:20:00Z".into(),
+                count: 5,
+                hyper: true,
+                created: true,
+                proven: true,
+            },
+            // Missing file inside a *live* nested worktree: must NOT remap onto proj/src/main.rs.
+            crate::extract::Artifact {
+                kind: "file".into(),
+                text: live_nested_missing.clone(),
+                url: format!("file://{live_nested_missing}"),
+                first_seen: "2026-12-01T10:00:00Z".into(),
+                last_seen: "2026-12-01T10:18:00Z".into(),
+                count: 4,
+                hyper: true,
+                created: true,
+                proven: true,
+            },
+            // Missing file inside a *live* explicit worktree: must NOT remap onto proj/src/main.rs.
+            crate::extract::Artifact {
+                kind: "file".into(),
+                text: live_explicit_missing.clone(),
+                url: format!("file://{live_explicit_missing}"),
+                first_seen: "2026-12-01T10:00:00Z".into(),
+                last_seen: "2026-12-01T10:15:00Z".into(),
+                count: 7,
+                hyper: true,
+                created: true,
+                proven: true,
+            },
+            crate::extract::Artifact {
+                kind: "file".into(),
+                text: deleted_in_proj.clone(),
+                url: format!("file://{deleted_in_proj}"),
+                first_seen: "2026-12-01T10:00:00Z".into(),
+                last_seen: "2026-12-01T10:10:00Z".into(),
+                count: 1,
+                hyper: true,
+                created: false,
+                proven: true,
+            },
+            crate::extract::Artifact {
+                kind: "link".into(),
+                text: "https://docs.rs/protoagent".into(),
+                url: "https://docs.rs/protoagent".into(),
+                first_seen: "2026-12-01T10:00:00Z".into(),
+                last_seen: "2026-12-01T10:05:00Z".into(),
+                count: 1,
+                hyper: true,
+                created: false,
+                proven: true,
+            },
+        ];
+        let ext_path = store
+            .workdir
+            .join(crate::store::ASSIGNMENTS_DIR)
+            .join("a1.extracted.json");
+        std::fs::write(&ext_path, serde_json::to_string(&arts).unwrap()).unwrap();
+
+        let (got, _, _) = collect_extras(&store, &[a], &[]);
+        assert_eq!(got.len(), 3, "got: {got:?}");
+
+        // Two deleted sibling worktrees pointing to SKILL.md remap and deduplicate.
+        assert_eq!(got[0].text, ".claude/skills/pr-merger/SKILL.md");
+        assert_eq!(got[0].url, format!("file://{}", skill.display()));
+        assert_eq!(got[0].count, 5);
+        assert!(got[0].created);
+
+        // Existing file kept; missing files in live sibling/nested/explicit worktrees did NOT merge.
+        assert_eq!(got[1].text, "src/main.rs");
+        assert_eq!(got[1].url, format!("file://{}", main_rs.display()));
+        assert_eq!(got[1].count, 1);
+        assert!(!got[1].created);
+
+        // Non-file artifact untouched.
+        assert_eq!(got[2].kind, "link");
+        assert_eq!(got[2].url, "https://docs.rs/protoagent");
 
         let _ = std::fs::remove_dir_all(&root);
     }

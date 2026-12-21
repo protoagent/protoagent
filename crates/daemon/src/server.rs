@@ -400,7 +400,7 @@ fn error_response(e: &anyhow::Error) -> ServerResponse {
     };
     ServerResponse {
         code,
-        ..err(0, &e.to_string())
+        ..err(0, &format!("{e:#}"))
     }
 }
 
@@ -1417,5 +1417,18 @@ mod tests {
         drop(client_end);
         server_thread.join().expect("server thread");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_response_preserves_full_anyhow_cause() {
+        let missing = "/nonexistent/protoagent-missing-file.md";
+        let err = crate::fs::stat_file(missing).expect_err("expected stat error");
+        let resp = error_response(&err);
+        let msg = resp.error.expect("error message");
+        assert!(msg.contains(&format!("stat {missing}")), "msg: {msg}");
+        assert!(
+            msg.to_ascii_lowercase().contains("no such file"),
+            "msg: {msg}"
+        );
     }
 }

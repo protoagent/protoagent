@@ -113,9 +113,10 @@ pub(in crate::views) fn file_toolbar<'a>(app: &'a App, tab: &'a OpenFileTab) -> 
     right = right.push(icon_btn_s(
         ICON_EXTERNAL,
         Kind::Quiet,
-        Msg::Files(FilesMsg::Editor(EditorMsg::OpenExternal(
-            tab.key.path.clone(),
-        ))),
+        Msg::Files(FilesMsg::Editor(EditorMsg::OpenExternal {
+            node: tab.key.node.clone(),
+            path: tab.key.path.clone(),
+        })),
     ));
 
     container(row![left, right].spacing(SP2).align_y(Alignment::Center))

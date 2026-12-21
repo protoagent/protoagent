@@ -1467,3 +1467,253 @@ fn open_on_when_files_is_in_os_window_keeps_main_screen_and_updates_title() {
         Some((3, 0))
     );
 }
+
+#[test]
+fn loaded_remapped_updates_tab_key_and_loads_text() {
+    let _focus_guard = lock_editor_focus();
+    let mut app = App::default();
+    let stale_path = "/home/mike/projects/protoagent-wt/.claude/skills/s/SKILL.md";
+    let real_path = "/home/mike/projects/protoagent/.claude/skills/s/SKILL.md";
+    let _ = app.open_file_tab(NodeId::local(), stale_path.into(), false, None);
+    let key = app.files.editor.tabs[0].key.clone();
+    let gen = app.files.editor.tabs[0].gen;
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Loaded {
+        key,
+        gen,
+        edit: false,
+        res: Ok(LoadedFile::Remapped {
+            path: real_path.into(),
+            file: Box::new(LoadedFile::Text {
+                text: "# Real skill\n".into(),
+                mtime_ms: Some(10),
+                size: 13,
+                can_write: true,
+            }),
+        }),
+    }));
+
+    assert_eq!(app.files.editor.tabs.len(), 1);
+    assert_eq!(app.files.editor.tabs[0].key.path, real_path);
+    assert_eq!(app.files.editor.tabs[0].name, "SKILL.md");
+    assert_eq!(
+        app.files.editor.tabs[0]
+            .text_doc()
+            .unwrap()
+            .editor
+            .content(),
+        "# Real skill\n"
+    );
+}
+
+#[test]
+fn loaded_remapped_deduplicates_existing_tab() {
+    let _focus_guard = lock_editor_focus();
+    let mut app = App::default();
+    let real_path = "/home/mike/projects/protoagent/.claude/skills/s/SKILL.md";
+    let stale_path = "/home/mike/projects/protoagent-wt/.claude/skills/s/SKILL.md";
+
+    load_text_tab(&_focus_guard, &mut app, real_path, "# Existing\n", false);
+    let _ = app.open_file_tab(NodeId::local(), stale_path.into(), false, Some((2, 0)));
+    assert_eq!(app.files.editor.tabs.len(), 2);
+    let stale_key = app.files.editor.tabs[1].key.clone();
+    let stale_gen = app.files.editor.tabs[1].gen;
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Loaded {
+        key: stale_key,
+        gen: stale_gen,
+        edit: false,
+        res: Ok(LoadedFile::Remapped {
+            path: real_path.into(),
+            file: Box::new(LoadedFile::Text {
+                text: "# Duplicate\n".into(),
+                mtime_ms: Some(10),
+                size: 12,
+                can_write: true,
+            }),
+        }),
+    }));
+
+    assert_eq!(app.files.editor.tabs.len(), 1);
+    assert_eq!(app.files.editor.active, Some(0));
+    assert_eq!(app.files.editor.tabs[0].key.path, real_path);
+    assert_eq!(
+        app.files.editor.tabs[0]
+            .text_doc()
+            .unwrap()
+            .editor
+            .content(),
+        "# Existing\n"
+    );
+}
+
+#[test]
+fn worktree_fallbacks_for_scopes_to_node_and_orders_deterministically() {
+    let mut app = App::default();
+    let remote = NodeId::new("alf");
+    let short_pk = ProjectKey {
+        node: remote.clone(),
+        path: "/home/mike/projects/proto".into(),
+    };
+    let long_pk = ProjectKey {
+        node: remote.clone(),
+        path: "/home/mike/projects/proto-app".into(),
+    };
+    app.states.insert(
+        short_pk.clone(),
+        ProjectState {
+            node: remote.clone(),
+            path: short_pk.path.clone(),
+            ..Default::default()
+        },
+    );
+    app.states.insert(
+        long_pk.clone(),
+        ProjectState {
+            node: remote.clone(),
+            path: long_pk.path.clone(),
+            ..Default::default()
+        },
+    );
+
+    let wt_skill = "/home/mike/projects/proto-app-wt/.claude/skills/pr-merger/SKILL.md";
+    let got_remote = app.worktree_fallbacks_for(&remote, wt_skill);
+    assert_eq!(
+        got_remote,
+        vec![
+            protoagent_core::project::WorktreeFallback {
+                path: "/home/mike/projects/proto-app/.claude/skills/pr-merger/SKILL.md".into(),
+                worktree_root: "/home/mike/projects/proto-app-wt".into(),
+            },
+            protoagent_core::project::WorktreeFallback {
+                path: "/home/mike/projects/proto/.claude/skills/pr-merger/SKILL.md".into(),
+                worktree_root: "/home/mike/projects/proto-app-wt".into(),
+            },
+        ]
+    );
+
+    let got_local = app.worktree_fallbacks_for(&NodeId::local(), wt_skill);
+    assert!(
+        got_local.is_empty(),
+        "must not match another node: {got_local:?}"
+    );
+}
+
+#[test]
+fn loaded_remapped_dedup_does_not_steal_active_tab_when_loading_in_background() {
+    let _focus_guard = lock_editor_focus();
+    let mut app = App::default();
+    let real_path = "/home/mike/projects/protoagent/.claude/skills/s/SKILL.md";
+    let stale_path = "/home/mike/projects/protoagent-wt/.claude/skills/s/SKILL.md";
+    let other_path = "/home/mike/projects/protoagent/src/main.rs";
+
+    load_text_tab(&_focus_guard, &mut app, real_path, "# Existing\n", false);
+    let _ = app.open_file_tab(NodeId::local(), stale_path.into(), false, Some((2, 0)));
+    let stale_key = app.files.editor.tabs[1].key.clone();
+    let stale_gen = app.files.editor.tabs[1].gen;
+    load_text_tab(&_focus_guard, &mut app, other_path, "fn main() {}\n", true);
+    assert_eq!(app.files.editor.tabs.len(), 3);
+    assert_eq!(app.files.editor.active, Some(2));
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Loaded {
+        key: stale_key,
+        gen: stale_gen,
+        edit: false,
+        res: Ok(LoadedFile::Remapped {
+            path: real_path.into(),
+            file: Box::new(LoadedFile::Text {
+                text: "# Duplicate\n".into(),
+                mtime_ms: Some(10),
+                size: 12,
+                can_write: true,
+            }),
+        }),
+    }));
+
+    assert_eq!(app.files.editor.tabs.len(), 2);
+    assert_eq!(app.files.editor.active, Some(1));
+    assert_eq!(app.files.editor.tabs[1].key.path, other_path);
+    assert_eq!(app.files.editor.tabs[0].pending_jump, Some((2, 0)));
+}
+
+#[test]
+fn loaded_remapped_dedup_pins_preview_and_honors_edit_mode() {
+    use protoagent_ui_lib::files_model::MdMode;
+    let _focus_guard = lock_editor_focus();
+    let mut app = App::default();
+    let real_path = "/home/mike/projects/protoagent/.claude/skills/s/SKILL.md";
+    let stale_path = "/home/mike/projects/protoagent-wt/.claude/skills/s/SKILL.md";
+
+    load_text_tab(&_focus_guard, &mut app, real_path, "# Existing\n", false);
+    app.files.editor.tabs[0].preview = true;
+    assert_eq!(
+        app.files.editor.tabs[0].text_doc().unwrap().md_mode,
+        MdMode::Preview
+    );
+
+    let _ = app.open_file_tab(NodeId::local(), stale_path.into(), true, None);
+    let stale_key = app.files.editor.tabs[1].key.clone();
+    let stale_gen = app.files.editor.tabs[1].gen;
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Loaded {
+        key: stale_key,
+        gen: stale_gen,
+        edit: true,
+        res: Ok(LoadedFile::Remapped {
+            path: real_path.into(),
+            file: Box::new(LoadedFile::Text {
+                text: "# Duplicate\n".into(),
+                mtime_ms: Some(10),
+                size: 12,
+                can_write: true,
+            }),
+        }),
+    }));
+
+    assert_eq!(app.files.editor.tabs.len(), 1);
+    assert_eq!(app.files.editor.active, Some(0));
+    assert!(!app.files.editor.tabs[0].preview);
+    assert_eq!(
+        app.files.editor.tabs[0].text_doc().unwrap().md_mode,
+        MdMode::Split
+    );
+}
+
+#[test]
+fn open_external_uses_message_node_instead_of_browser_node() {
+    let mut app = App::default();
+    app.files.node = NodeId::local();
+    let remote = NodeId::new("alf");
+    let path = "/home/mike/projects/protoagent/README.md".to_string();
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::OpenExternal {
+        node: remote.clone(),
+        path: path.clone(),
+    }));
+
+    assert!(
+        app.events
+            .iter()
+            .any(|e| e.text.contains(&format!("fetching {path} from {remote}"))),
+        "expected remote fetch event, got: {:?}",
+        app.events
+    );
+}
+
+#[test]
+fn should_try_worktree_fallback_distinguishes_stat_errors() {
+    use super::editor::should_try_worktree_fallback;
+
+    assert!(should_try_worktree_fallback(&anyhow::anyhow!(
+        "stat /proj-wt/README.md"
+    )));
+    assert!(should_try_worktree_fallback(&anyhow::anyhow!(
+        "stat /proj-wt/README.md: No such file or directory (os error 2)"
+    )));
+    assert!(!should_try_worktree_fallback(&anyhow::anyhow!(
+        "stat /proj-wt/README.md: Permission denied (os error 13)"
+    )));
+    assert!(!should_try_worktree_fallback(&anyhow::anyhow!(
+        "connection reset by peer"
+    )));
+}

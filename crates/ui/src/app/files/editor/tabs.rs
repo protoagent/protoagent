@@ -13,7 +13,7 @@ impl App {
             }
             EditorMsg::OpenPreview(path) => self.open_file_preview(path),
             EditorMsg::OpenAtLine { path, line, col } => self.open_file_at_line(path, line, col),
-            EditorMsg::OpenExternal(path) => self.open_file_externally(path),
+            EditorMsg::OpenExternal { node, path } => self.open_file_externally(node, path),
             EditorMsg::SelectTab(idx) => {
                 if idx < self.files.editor.tabs.len() {
                     let focus = self.focus_files_workspace_tab();
@@ -465,18 +465,15 @@ impl App {
         Task::batch([focus, load])
     }
 
-    pub(crate) fn open_file_externally(&mut self, path: String) -> Task<Msg> {
+    pub(crate) fn open_file_externally(&mut self, node: NodeId, path: String) -> Task<Msg> {
         self.files.menu = None;
-        if self.files.node.is_local() {
+        if node.is_local() {
             if let Err(e) = protoagent_sys::open_path(&path) {
                 self.push_event(&format!("open failed: {e}"), None);
             }
             Task::none()
         } else {
-            self.handle(Msg::Window(WindowMsg::OpenRemote(
-                self.files.node.clone(),
-                path,
-            )))
+            self.handle(Msg::Window(WindowMsg::OpenRemote(node, path)))
         }
     }
 }

@@ -39,9 +39,9 @@ mod tabs;
 mod view;
 // the areas share their helpers through here (`use super::*` in each)
 use edit::*;
-#[cfg(test)]
-pub(crate) use load::align_large_page;
 use load::*;
+#[cfg(test)]
+pub(crate) use load::{align_large_page, should_try_worktree_fallback};
 #[cfg(test)]
 pub(crate) use view::split_link_path_and_line;
 
@@ -508,6 +508,11 @@ pub enum LoadedFile {
     },
     /// Path turned out to be a directory (e.g. clicked from a Markdown link): navigate Explorer.
     Directory(String),
+    /// Original path was inside a deleted worktree; loaded from the fallback project path.
+    Remapped {
+        path: String,
+        file: Box<LoadedFile>,
+    },
 }
 
 /// Typed save failure distinguishing optimistic-lock conflicts from general daemon errors.
@@ -972,8 +977,11 @@ pub enum EditorMsg {
         line: usize,
         col: usize,
     },
-    /// Explicitly opens `path` with the OS default application (or remote download).
-    OpenExternal(String),
+    /// Explicitly opens `path` on `node` with the OS default application (or remote download).
+    OpenExternal {
+        node: NodeId,
+        path: String,
+    },
     SelectTab(usize),
     PinTab(usize),
     TabMenu(Option<usize>),
@@ -1115,7 +1123,7 @@ impl App {
             | EditorMsg::OpenOn { .. }
             | EditorMsg::OpenPreview(..)
             | EditorMsg::OpenAtLine { .. }
-            | EditorMsg::OpenExternal(..)
+            | EditorMsg::OpenExternal { .. }
             | EditorMsg::SelectTab(..)
             | EditorMsg::PinTab(..)
             | EditorMsg::TabMenu(..)
