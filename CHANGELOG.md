@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.25] - 2026-12-21
+
+### Highlights
+- **Synced TUI geometry on attach and resize:** eliminated corrupted/shifted frames in differential TUI renderers (such as Claude Code / Ink) by emitting `AttachEvent::Size` before snapshot/tail output, deferring unfocused pane resizes without mutating local grid geometry, and deferring skipped `TailEnd` redraws until focus.
+- **Deleted-worktree artifact remapping & clear file errors:** clicking file artifacts from sessions whose temporary worktree was removed now remaps cleanly to the main project checkout, and daemon responses preserve full OS error causes instead of truncating to `stat <path>`.
+- **Inline session resume error banner:** failed session resumes (e.g., when an agent conversation is already open elsewhere) now show an inline error bar in the terminal pane header and clear automatically once resume succeeds or the session runs again.
+
+### Upgrade Notes
+- Restart your local daemon (`protoagent daemon --restart`) and update remote SSH nodes (`curl -fsSL https://protoagent.app/install.sh | sh -s -- --node`) to apply the daemon-side `AttachEvent::Size`-before-tail ordering fix, deleted-worktree artifact filtering, and full OS error cause reporting. UI-side fallbacks and inline resume error banners work immediately.
+
+### Stability & Bug Fixes
+- Keep TUI geometry and snapshot cursor in sync across attach, reconnect, and unfocused resizes: emit `AttachEvent::Size` before snapshot/tail chunks in both daemon server paths, defer unfocused `TermShared::fit()` resizes without mutating `dim`, and defer skipped `TailEnd` SIGWINCH ping-pong redraws until focus ([#851](https://github.com/protoagent/protoagent/pull/851)).
+- Remap file artifacts from deleted nested/sibling/explicit worktrees back to the main project checkout in `core` and UI editor loads, preserve full `anyhow` error chains (`{e:#}`) in daemon `error_response()`, and route remote `EditorMsg::OpenExternal` through the tab's own node ([#850](https://github.com/protoagent/protoagent/pull/850)).
+- Surface `ensure_unless_failed` resume errors via `TermMsg::ResumeErr` in an inline `components::err_bar` under `pane_head`, preserve the banner across `TailEnd`/`Exited`, and clear it on successful resume or external restart across initial, `Recheck`, and `Timeout` worker exits ([#849](https://github.com/protoagent/protoagent/pull/849)).
+
 ## [0.8.24] - 2026-12-21
 
 ### Highlights
@@ -118,6 +133,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Address remaining post-audit follow-ups across core, daemon, and UI ([#806](https://github.com/protoagent/protoagent/pull/806)).
 - Resolve macOS CI failures: scope GitHub poller `Condvar` per `Poller`, avoid `setsockopt(SO_RCVTIMEO/SO_SNDTIMEO)` after peer close in `attach_lag` and `Connection::handshake`, and route remaining daemon test `git` helpers through `protoagent_sys::output` ([#807](https://github.com/protoagent/protoagent/pull/807)).
 
+[0.8.25]: https://github.com/protoagent/protoagent/compare/v0.8.24...v0.8.25
 [0.8.24]: https://github.com/protoagent/protoagent/compare/v0.8.23...v0.8.24
 [0.8.23]: https://github.com/protoagent/protoagent/compare/v0.8.22...v0.8.23
 [0.8.22]: https://github.com/protoagent/protoagent/compare/v0.8.21...v0.8.22
