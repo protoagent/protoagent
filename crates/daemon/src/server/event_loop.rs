@@ -791,11 +791,11 @@ fn process_incoming(
                         if replay == Replay::Gap {
                             let _ = conn.enqueue_json(&AttachEvent::Gap { dropped: after_off });
                         }
-                        for chunk in tail.chunks(32 * 1024) {
-                            conn.enqueue_frame(chunk, true);
-                        }
                         if let Some((cols, rows)) = size {
                             let _ = conn.enqueue_json(&AttachEvent::Size { cols, rows });
+                        }
+                        for chunk in tail.chunks(32 * 1024) {
+                            conn.enqueue_frame(chunk, true);
                         }
                         let _ = conn.enqueue_json(&AttachEvent::TailEnd { offset: total });
 

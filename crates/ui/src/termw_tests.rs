@@ -274,13 +274,88 @@ fn fit_reports_only_a_size_change() {
 fn unfocused_fit_updates_want_without_queueing_pending_pty() {
     let mut s = TermShared::new(10, 4);
     s.focused = false;
+    let gen0 = s.gen;
     let (w, h) = (40.0 * cell_w(), 20.0 * cell_h());
     assert!(s.fit(w, h));
-    assert_eq!(s.want(), (s.cols() as u16, s.rows() as u16));
+    assert_ne!(s.want(), (10, 4));
+    assert_eq!(
+        (s.cols(), s.rows()),
+        (10, 4),
+        "unfocused fit keeps the grid at the PTY size so output parses accurately"
+    );
     assert_eq!(
         s.pending_pty, None,
         "unfocused panes must not hijack the PTY on layout resize"
     );
+    assert_eq!(s.reclaim(), Some(s.want()));
+    assert_ne!(s.gen, gen0, "unfocused fit touches gen for crop redraw");
+
+    // Once focused, the deferred resize is promoted locally and queued for the PTY.
+    s.focused = true;
+    assert!(s.fit(w, h));
+    assert_eq!((s.cols() as u16, s.rows() as u16), s.want());
+    assert_eq!(s.pending_pty, Some(s.want()));
+    assert_eq!(s.reclaim(), None);
+    assert!(!s.fit(w, h), "no duplicate resize after promotion");
+}
+
+#[test]
+fn set_pty_matching_want_clears_deferred_resize() {
+    let mut s = TermShared::new(10, 4);
+    s.focused = false;
+    let (w, h) = (40.0 * cell_w(), 20.0 * cell_h());
+    assert!(s.fit(w, h));
+    let want = s.want();
+    assert_eq!(s.pending_pty, None);
+
+    // PTY already reached `want` from another client while this pane was unfocused.
+    s.set_pty(want.0, want.1);
+    assert_eq!(s.reclaim(), None);
+
+    s.focused = true;
+    assert!(!s.fit(w, h), "no redundant resize when PTY already matches");
+    assert_eq!(s.pending_pty, None);
+}
+
+#[test]
+fn focused_fit_matching_pty_preserves_pending_ping_pong_and_changing_dim_clears_it() {
+    let mut s = TermShared::new(10, 4);
+    let (w, h) = (40.0 * cell_w(), 20.0 * cell_h());
+    let cols = ((w - 2.0 * PAD_X) / cell_w()) as u16;
+    let rows = ((h - 2.0 * PAD_Y) / cell_h()) as u16;
+
+    // PTY already matches the pane's area (e.g., from AttachEvent::Size).
+    s.set_pty(cols, rows);
+    s.pending_ping_pong = true;
+    let gen0 = s.gen;
+    assert!(!s.fit(w, h));
+    assert_eq!(s.want(), (cols, rows));
+    assert_ne!(s.gen, gen0, "crop redraw still runs");
+    assert_eq!(s.pending_pty, None);
+    assert!(s.pending_ping_pong);
+
+    // Changing `dim` delivers SIGWINCH, so any deferred ping-pong is cleared.
+    let (w2, h2) = (50.0 * cell_w(), 24.0 * cell_h());
+    assert!(s.fit(w2, h2));
+    assert_eq!(s.pending_pty, Some(s.want()));
+    assert!(!s.pending_ping_pong);
+}
+
+#[test]
+fn take_reclaim_clears_deferred_resize_and_pending_ping_pong() {
+    let mut s = TermShared::new(10, 4);
+    s.focused = false;
+    let (w, h) = (40.0 * cell_w(), 20.0 * cell_h());
+    assert!(s.fit(w, h));
+    let want = s.want();
+    s.pending_ping_pong = true;
+
+    assert_eq!(s.take_reclaim(), Some(want));
+    assert!(!s.pending_ping_pong);
+    // `deferred_resize` was cleared too: focusing at the same `want` queues no duplicate resize.
+    s.focused = true;
+    assert!(!s.fit(w, h));
+    assert_eq!(s.pending_pty, None);
 }
 
 /// The grid follows the PTY whoever resized it, and the pane keeps the size it wants: a

@@ -223,18 +223,20 @@ client → binary frames = PTY input; JSON {"type":"resize","cols","rows"}
 - PTY size has one owner, the daemon. `Session::resize` updates the PTY (`TIOCSWINSZ`), the
   daemon's `Screen`, `last_size`, and broadcasts `size` atomically under `child` -> `screen` lock
   order so concurrent resizes never leave them out of sync. Clients adopt the initial `size`
-  emitted immediately before `tail_end` instead of unconditionally sending a resize on fresh attach
-  or reconnect. Every resize (from any interactive attach stream or `Request::Resize`) goes to
-  every live subscriber as `size`, in order with the output. A client's grid takes that size (UI
-  `TermShared::set_pty`), never its own, so output is parsed at the width the program wrote it for;
-  with several clients the last resize wins and the others show the PTY's grid padded, or cropped
-  from the top so the prompt stays in view (`TermShared::crop`). Unfocused panes do not push layout
-  resizes (`TermShared::fit` only queues `pending_pty` while focused), and a client whose own size
-  is not on the PTY sends it again when the user types into it (UI `TermShared::reclaim`, CLI
-  `attach_loop`) or its focused window gains focus. `TailEnd` ping-pong resizes are skipped for
-  headless sessions and unfocused or non-owning panes, and do not hold pooled connections across
-  the redraw sleep. An old client skips unknown events; against an old daemon no `size` comes and
-  the grid keeps its own size.
+  emitted immediately before the snapshot/tail frames (after `gap`, if any) so wrapped lines and
+  relative cursor moves in the snapshot parse at the PTY's geometry, instead of unconditionally
+  sending a resize on fresh attach or reconnect. Every resize (from any interactive attach stream or
+  `Request::Resize`) goes to every live subscriber as `size`, in order with the output. A client's
+  grid takes that size (UI `TermShared::set_pty`), never its own, so output is parsed at the width
+  the program wrote it for; with several clients the last resize wins and the others show the PTY's
+  grid padded, or cropped from the top so the prompt stays in view (`TermShared::crop`). Unfocused
+  panes keep `dim` at the PTY's size and defer pushing `want` (`TermShared::fit` only updates
+  `want` and marks `deferred_resize` while unfocused, preserving `reclaim()`) until focus or user
+  input (UI `TermShared::reclaim`, CLI `attach_loop`). `TailEnd` ping-pong resizes are skipped for
+  headless/exited sessions and deferred until an unfocused or non-owning pane gains focus with
+  matching PTY geometry (`TermShared::pending_ping_pong`), without holding pooled connections
+  across the redraw sleep. An old client skips unknown events; against an old daemon no `size`
+  comes and the grid keeps its own size.
 
 - Tail: `after_off = 0` or stale cursor → session screen snapshot (modes,
   history, cells, cursor — escape sequences); otherwise — missed

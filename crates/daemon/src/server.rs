@@ -753,9 +753,11 @@ fn replay_from(after_off: u64, total: u64) -> Replay {
     }
 }
 
-/// Sends `Gap` (if stale), the tail in frames of at most 32 KB, the snapshot's `Size` (for PTY
-/// sessions), and `tail_end`. A snapshot counts into the client's cursor like output; `tail_end`
-/// resets the cursor right after. False when the client is gone.
+/// Sends `Gap` (if stale), the snapshot's `Size` (for PTY sessions), the tail in frames of at
+/// most 32 KB, and `tail_end`. Emitting `Size` before the tail lets clients resize their grid
+/// before parsing wrapped lines and relative cursor moves in the snapshot. A snapshot counts into
+/// the client's cursor like output; `tail_end` resets the cursor right after. False when the
+/// client is gone.
 fn send_tail(
     w: &mut UnixStream,
     tail: &[u8],
@@ -767,13 +769,13 @@ fn send_tail(
     if replay == Replay::Gap && write_json(w, &AttachEvent::Gap { dropped: after_off }).is_err() {
         return false;
     }
-    for chunk in tail.chunks(32 * 1024) {
-        if write_frame(w, chunk, true).is_err() {
+    if let Some((cols, rows)) = size {
+        if write_json(w, &AttachEvent::Size { cols, rows }).is_err() {
             return false;
         }
     }
-    if let Some((cols, rows)) = size {
-        if write_json(w, &AttachEvent::Size { cols, rows }).is_err() {
+    for chunk in tail.chunks(32 * 1024) {
+        if write_frame(w, chunk, true).is_err() {
             return false;
         }
     }

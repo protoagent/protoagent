@@ -133,6 +133,28 @@ fn focus_resends_pane_sizes() {
     assert_eq!(shared.lock().unwrap().pending_pty, Some((80, 24)));
 }
 
+#[test]
+fn window_focus_coordinates_deferred_ping_pong() {
+    let mut app = App::default();
+    let pk = ProjectKey::local("/p");
+    let s = pk.session("s1");
+    app.ws.open(&pk, &s, None);
+    let shared = std::sync::Arc::clone(&app.ws.terms[&s].shared);
+
+    // Matching PTY size: skip redundant pending_pty and let flush_pending_ping_pong consume it.
+    shared.lock().unwrap().pending_ping_pong = true;
+    let _ = app.update(Msg::View(ViewMsg::WindowFocused(true)));
+    assert_eq!(shared.lock().unwrap().pending_pty, None);
+    assert!(!shared.lock().unwrap().pending_ping_pong);
+
+    // Mismatched PTY size: restoring want() delivers SIGWINCH, so clear pending_ping_pong.
+    shared.lock().unwrap().set_pty(120, 40);
+    shared.lock().unwrap().pending_ping_pong = true;
+    let _ = app.update(Msg::View(ViewMsg::WindowFocused(true)));
+    assert_eq!(shared.lock().unwrap().pending_pty, Some((80, 24)));
+    assert!(!shared.lock().unwrap().pending_ping_pong);
+}
+
 /// A tool call opened by hand closes on the second click.
 #[test]
 fn a_tool_call_folds_from_the_feed() {
