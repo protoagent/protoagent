@@ -177,6 +177,10 @@ One mechanism closes: fleet bypass (no keys or tunnel socket), G10 (no main sock
 G18 (no secrets). Sandboxing is a profile property: `sandbox = true` on `claude`, `opencode`,
 and run steps (a gate runs agent-written tests: that is untrusted code too); `sandbox = false`
 on `shell` and explicitly marked trusted steps (`pr.sh`, which needs a GitHub token).
+Agent profiles in `agents.d/*.toml` declare their own extra writable state directories via
+`sandbox_writable = [...]` (relative paths resolve under `$HOME`; absolute paths are used as-is)
+and extra host env vars via `sandbox_env = [...]`, so any agent client (`claude`, `codex`,
+`opencode`, `agy`, or custom profiles) works under `sandbox = true` without daemon code changes.
 
 ### 6.2. Origin-based permissions (O2)
 

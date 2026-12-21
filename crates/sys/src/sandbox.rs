@@ -51,6 +51,8 @@ pub struct SandboxPolicy {
     pub user_home: PathBuf,
     pub writable_paths: Vec<PathBuf>,
     pub readonly_paths: Vec<PathBuf>,
+    /// Extra host env var names permitted in addition to [`ENV_ALLOWLIST`] (e.g. from profile).
+    pub extra_env_allowlist: Vec<String>,
     /// Override `bwrap` binary path (used by tests to simulate a missing binary).
     pub bwrap_bin: Option<PathBuf>,
 }
@@ -68,9 +70,19 @@ pub fn sanitize_env(
     host_env: &[(String, String)],
     extra_env: &[(String, String)],
 ) -> Vec<(String, String)> {
+    sanitize_env_with_allowlist(host_env, extra_env, &[])
+}
+
+/// Filters `host_env` through [`ENV_ALLOWLIST`] plus `extra_allowlist`, then applies
+/// session-provided `extra_env` overrides.
+pub fn sanitize_env_with_allowlist(
+    host_env: &[(String, String)],
+    extra_env: &[(String, String)],
+    extra_allowlist: &[String],
+) -> Vec<(String, String)> {
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     for (k, v) in host_env {
-        if ENV_ALLOWLIST.contains(&k.as_str()) {
+        if ENV_ALLOWLIST.contains(&k.as_str()) || extra_allowlist.iter().any(|a| a == k) {
             out.insert(k.clone(), v.clone());
         }
     }
@@ -173,7 +185,7 @@ pub fn wrap_shell_command(
     let host_env: Vec<(String, String)> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect();
-    let env = sanitize_env(&host_env, extra_env);
+    let env = sanitize_env_with_allowlist(&host_env, extra_env, &policy.extra_env_allowlist);
     wrap_platform(policy, cmd_line, env)
 }
 
@@ -355,6 +367,7 @@ mod tests {
             user_home: user,
             writable_paths: Vec::new(),
             readonly_paths: Vec::new(),
+            extra_env_allowlist: Vec::new(),
             bwrap_bin: None,
         }
     }
@@ -394,6 +407,20 @@ mod tests {
         ] {
             assert!(!map.contains_key(forbidden), "{forbidden} leaked");
         }
+
+        let host_with_custom = vec![
+            ("CUSTOM_AGENT_KEY".into(), "custom-val".into()),
+            ("GH_TOKEN".into(), "ghp_secret".into()),
+        ];
+        let custom_map: BTreeMap<_, _> =
+            sanitize_env_with_allowlist(&host_with_custom, &[], &["CUSTOM_AGENT_KEY".to_string()])
+                .into_iter()
+                .collect();
+        assert_eq!(
+            custom_map.get("CUSTOM_AGENT_KEY").map(String::as_str),
+            Some("custom-val")
+        );
+        assert!(!custom_map.contains_key("GH_TOKEN"));
     }
 
     #[test]

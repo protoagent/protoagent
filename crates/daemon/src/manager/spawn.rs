@@ -134,8 +134,19 @@ impl Manager {
                 .unwrap_or_else(|| self.reg.home.clone());
             let mut writable_paths = Vec::new();
             let mut readonly_paths = Vec::new();
-            for cache in [".cargo", ".rustup", ".npm", ".cache", ".claude"] {
+            for cache in [".cargo", ".rustup", ".npm", ".cache"] {
                 let p = user_home.join(cache);
+                if p.exists() {
+                    writable_paths.push(p);
+                }
+            }
+            for entry in &profile.sandbox_writable {
+                let ep = std::path::Path::new(entry);
+                let p = if ep.is_absolute() {
+                    ep.to_path_buf()
+                } else {
+                    user_home.join(ep)
+                };
                 if p.exists() {
                     writable_paths.push(p);
                 }
@@ -161,6 +172,7 @@ impl Manager {
                 user_home,
                 writable_paths,
                 readonly_paths,
+                extra_env_allowlist: profile.sandbox_env.clone(),
                 bwrap_bin: None,
             }
         });
