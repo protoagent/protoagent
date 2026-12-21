@@ -483,6 +483,9 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for Clip<'_, M> {
 
 /// Tab container that paints its background and a 2px top accent bar in the current renderer
 /// layer without creating an extra `Stack` layer per tab.
+///
+/// Because `top_line` shares the renderer layer with `content`, iced paints it above child
+/// background quads but below child text and SVGs; callers must keep the top 2px clear of glyphs.
 pub(crate) fn tab_box<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
     bg: Color,
@@ -762,12 +765,11 @@ mod tests {
 
     #[test]
     fn clip_without_offset_clips_to_explicit_bounds() {
-        let inner = mouse_area(
-            container(row![space::horizontal().width(180), text("clipped")])
-                .width(180)
-                .height(34),
+        // Use `pin` so the inner widget's layout bounds truly overflow the 80px clip width.
+        let inner = iced::widget::pin(
+            mouse_area(container(text("clipped")).width(180).height(34)).on_press(9u32),
         )
-        .on_press(9u32);
+        .x(0);
         let el: Element<'_, u32> = clip(inner).width(80).height(34).into();
         let mut sim = iced_test::Simulator::with_size(Settings::default(), (200.0, 34.0), el);
         let _ = sim.snapshot(&iced::Theme::Dark).expect("snapshot renders");
@@ -888,7 +890,7 @@ mod tests {
         sim.find("tab").expect("inner text reachable");
         let shot = sim.snapshot(&iced::Theme::Dark).expect("snapshot renders");
         let tmp_dir =
-            std::env::temp_dir().join(format!("protoagent-tab-box-{}", std::process::id()));
+            std::env::temp_dir().join(format!("protoagent-tab-box-{}-top-bar", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
         shot.matches_image(tmp_dir.join("box"))

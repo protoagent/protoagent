@@ -148,8 +148,14 @@ pub(crate) fn send_color(session: SessionKey, c: Option<u8>) -> Task<Msg> {
         move || d.with_conn(|conn| conn.set_color(&id, c)),
         move |r| match r {
             Ok(()) => Msg::Session(SessionMsg::ColorSaved(session, c)),
-            // an old daemon: the local copy stays
-            Err(e) if protoagent_protocol::is_unknown_request(&e) => Msg::Noop,
+            // an old daemon keeps no colour: clearing is done; setting keeps the local copy
+            Err(e) if protoagent_protocol::is_unknown_request(&e) => {
+                if c.is_none() {
+                    Msg::Session(SessionMsg::ColorSaved(session, None))
+                } else {
+                    Msg::Noop
+                }
+            }
             Err(e) => done(Err(e), None),
         },
     )
@@ -178,7 +184,7 @@ impl App {
         if let Some(&c) = self.rail.tab_colors.get(session) {
             return Some(c);
         }
-        if self.rail.tab_colors_cleared.contains(session) {
+        if self.rail.tab_colors_cleared.contains_key(session) {
             return None;
         }
         let live = &self.node(&session.node).live;
@@ -513,6 +519,8 @@ impl App {
                 self.ws.close_session(&session);
                 self.activity.remove(&session);
                 self.activity_lru.retain(|k| *k != session);
+                self.rail.tab_colors.remove(&session);
+                self.rail.tab_colors_cleared.remove(&session);
                 if self.screen == Screen::Terminal && self.ws.is_empty() {
                     self.screen = Screen::Project(project.clone());
                 }
@@ -662,10 +670,13 @@ impl App {
                             .live
                             .info_of(&session.id)
                             .is_some_and(|i| i.color.is_some());
-                        // Also tombstone a cleared in-flight pick so a delayed watch update
-                        // carrying that pick cannot briefly resurrect it.
+                        // `ready_to_clear` is false when only an in-flight local pick was cleared,
+                        // so a pre-RPC `color: None` watch update cannot drop the tombstone before
+                        // the delayed `Some(c)` watch update arrives.
                         if daemon_has_color || had_local {
-                            self.rail.tab_colors_cleared.insert(session.clone());
+                            self.rail
+                                .tab_colors_cleared
+                                .insert(session.clone(), daemon_has_color);
                         }
                     }
                 }
@@ -675,15 +686,31 @@ impl App {
                 // Keep the optimistic colour until the watch confirms it to prevent a 1-frame
                 // flicker when `ColorSaved` arrives before `DaemonMsg::Sessions` (and for older
                 // daemons that never persist colour).
-                if let Some(c) = c {
-                    let confirmed = self
-                        .node(&session.node)
-                        .live
-                        .info_of(&session.id)
-                        .and_then(|i| i.color)
-                        == Some(c);
-                    if confirmed && self.rail.tab_colors.get(&session).copied() == Some(c) {
-                        self.rail.tab_colors.remove(&session);
+                match c {
+                    Some(c) => {
+                        let confirmed = self
+                            .node(&session.node)
+                            .live
+                            .info_of(&session.id)
+                            .and_then(|i| i.color)
+                            == Some(c);
+                        if confirmed && self.rail.tab_colors.get(&session).copied() == Some(c) {
+                            self.rail.tab_colors.remove(&session);
+                        }
+                    }
+                    None => {
+                        let cleared_on_node = self
+                            .node(&session.node)
+                            .live
+                            .info_of(&session.id)
+                            .is_none_or(|i| i.color.is_none());
+                        if let Some(ready) = self.rail.tab_colors_cleared.get_mut(&session) {
+                            if cleared_on_node {
+                                self.rail.tab_colors_cleared.remove(&session);
+                            } else {
+                                *ready = true;
+                            }
+                        }
                     }
                 }
                 Task::none()

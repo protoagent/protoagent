@@ -47,7 +47,7 @@ impl TokenKind {
     fn font_mono(self) -> Font {
         match self {
             Self::Keyword | Self::SlashCmd => MONO_SEMI,
-            Self::Comment => theme::ITALIC,
+            Self::Comment => theme::MONO_ITALIC,
             _ => MONO,
         }
     }

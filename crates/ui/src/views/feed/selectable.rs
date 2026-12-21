@@ -54,7 +54,7 @@ pub(crate) fn auto_scroll_delta(cursor_y: f32, viewport: Rectangle) -> f32 {
 /// Maximum interval between clicks to count as a double- or triple-click.
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(450);
 
-use crate::theme::SELECTION_BG;
+use crate::theme::{MD_LINK_UNDERLINE, SELECTION_BG};
 
 /// Active selection range in content coordinates (inside `scrollable`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -511,6 +511,56 @@ where
                             },
                             highlight.background,
                         );
+                    }
+                }
+                if span.underline || span.strikethrough || is_hovered {
+                    let size = span
+                        .size
+                        .or(self.size)
+                        .unwrap_or_else(|| renderer.default_size());
+                    let line_height = span
+                        .line_height
+                        .unwrap_or(self.line_height)
+                        .to_absolute(size);
+                    let span_color = span.color.or(self.color).unwrap_or(defaults.text_color);
+                    let baseline =
+                        translation + Vector::new(0.0, size.0 + (line_height.0 - size.0) / 2.0);
+                    if span.underline || is_hovered {
+                        let line_color = if is_hovered {
+                            span_color
+                        } else if span.link.is_some() {
+                            MD_LINK_UNDERLINE
+                        } else {
+                            span_color
+                        };
+                        for region in &regions {
+                            renderer.fill_quad(
+                                renderer::Quad {
+                                    bounds: Rectangle::new(
+                                        region.position() + baseline
+                                            - Vector::new(0.0, size.0 * 0.02),
+                                        Size::new(region.width, 1.0),
+                                    ),
+                                    ..Default::default()
+                                },
+                                line_color,
+                            );
+                        }
+                    }
+                    if span.strikethrough {
+                        for region in &regions {
+                            renderer.fill_quad(
+                                renderer::Quad {
+                                    bounds: Rectangle::new(
+                                        region.position() + baseline
+                                            - Vector::new(0.0, size.0 * 0.42),
+                                        Size::new(region.width, 1.0),
+                                    ),
+                                    ..Default::default()
+                                },
+                                span_color,
+                            );
+                        }
                     }
                 }
             }

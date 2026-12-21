@@ -350,8 +350,11 @@ The **first frame on every connection is always a v2 5-byte framed `Hello` JSON 
 
 ### 4. Connection Control Frames (`stream_id == 0`, `FLAG_CONTROL`, JSON)
 
-- `{"type":"ping","seq":N}` / `{"type":"pong","seq":N}` — connection-level keepalive and liveness
-  (replaces per-`WatchDelta` heartbeat timers on v3 connections).
+- `{"type":"ping","seq":N}` / `{"type":"pong","seq":N}` — connection-level keepalive and active
+  liveness / half-open TCP detection (replaces per-`WatchDelta` heartbeat timers on v3 connections):
+  clients emit `ping` after `PING_INTERVAL` (`5 s`) of silence and tear down the transport via
+  `Transport::shutdown()` if no inbound frame or `pong` arrives within `PING_TIMEOUT` (`15 s`);
+  daemons reply immediately on the high-priority lane and evict silent connections after `3 * PING_TIMEOUT`.
 - `{"type":"window_update","stream_id":S,"increment":N}` — replenishes per-stream flow-control
   send credit for stream `S`.
 - `{"type":"rst_stream","stream_id":S,"code":"cancelled"|"slow_consumer"|"protocol_error"|"denied","message"?: "..."}`
@@ -405,6 +408,9 @@ To prevent head-of-line (HoL) blocking when a noisy PTY floods output:
 
 - New cloneable `MuxClient` (`crates/protocol/src/mux.rs`) backed by 1 reader thread and 1 writer
   thread connected via `crossbeam-channel` (no `tokio`).
+- Runs an active `Ping`/`Pong` liveness watchdog in the writer thread (`5 s` idle probe, `15 s`
+  timeout) that calls `Transport::shutdown()` on half-open/silent links so the reader thread
+  unblocks deterministically and all pending RPC/Watch/Attach waiters fail fast for reconnect.
 - Multiplexes concurrent `call()`, `watch_delta()`, and any number of `attach()` handles over a
   single socket / single SSH channel per node.
 - Transparently falls back to legacy v2 mode when `HelloAck.proto == 2`.
@@ -413,10 +419,12 @@ To prevent head-of-line (HoL) blocking when a noisy PTY floods output:
 ### 7. `Transport` Abstraction, TCP+TLS (`rustls`), and Auth/ACL (`ERR_DENIED`)
 
 - **Client (`crates/protocol`):** `Transport` trait abstracting byte-stream I/O, reader/writer
-  splitting, timeouts, and `is_local_unix() -> bool`:
+  splitting, timeouts, `shutdown()` (to wake a blocked reader on drop or liveness timeout), and
+  `is_local_unix() -> bool`:
   - `UnixTransport(UnixStream)` (default, zero extra deps).
   - `TcpTlsTransport` using `rustls` with SHA-256 certificate fingerprint pinning / TOFU (no
-    system CA requirement for self-signed fleet nodes).
+    system CA requirement for self-signed fleet nodes), bounded connect + TLS handshake timeouts,
+    and `TcpStream::shutdown(Shutdown::Both)`.
   - Loopback / in-memory test transport for unit/integration tests without SSH or socket files.
 - **Daemon (`mio`):** static-dispatch `ListenerKind` / `PeerStream` enum (`Unix`, `TcpTls`) to keep
   zero-overhead `mio::event::Source` registration, plus optional `--listen-tls <addr>` with cert and

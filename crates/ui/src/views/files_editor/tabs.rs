@@ -29,7 +29,7 @@ pub(in crate::views) fn tab_strip(app: &App) -> El<'_> {
         };
         let ic = tab_icon(&tab.key.path);
         let title_font = if tab.preview {
-            theme::ITALIC
+            theme::SANS_ITALIC
         } else {
             theme::SANS
         };

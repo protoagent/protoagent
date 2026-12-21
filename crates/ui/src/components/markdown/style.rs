@@ -3,11 +3,12 @@
 
 use crate::components::{hline, oi, surface, t};
 use crate::theme::{
-    CANVAS, FG, FG_2, LINE_2, MONO, MONO_SEMI, OVERLAY, POS, R_S, SP1, SP2, SP3, SP_S,
+    CANVAS, FG_2, LINE_2, MD_CODE_BG, MD_CODE_FG, MD_LINK, MONO, POS, R_S, SANS, SANS_ITALIC,
+    SANS_SEMI, SANS_SEMI_ITALIC, SP1, SP2, SP3, SP_S,
 };
 use iced::widget::text::Span;
 use iced::widget::{container, space, Column};
-use iced::{Alignment, Border, Color, Element, Length, Padding};
+use iced::{Alignment, Border, Color, Element, Font, Length, Padding};
 
 /// Unified line height for Markdown paragraphs, lists, and headings.
 pub const LINE_HEIGHT: f32 = 1.5;
@@ -22,7 +23,7 @@ pub const LIST_ITEM_SPACING: f32 = SP_S;
 pub const LIST_SUBBLOCK_SPACING: f32 = SP1;
 
 /// Scale factor for inline code relative to the surrounding text size.
-pub const INLINE_CODE_SCALE: f32 = 0.85;
+pub const INLINE_CODE_SCALE: f32 = 0.90;
 
 /// Minimum font size for inline code spans.
 pub const INLINE_CODE_MIN_SIZE: f32 = 10.0;
@@ -42,18 +43,27 @@ pub const BULLET_MARKER_WIDTH: f32 = 14.0;
 /// Width reserved for an ordered list number marker (`1.`).
 pub const ORDERED_MARKER_WIDTH: f32 = 22.0;
 
+/// Chooses the matching Geist sans face for prose emphasis (never falls back to mono italic).
+pub fn prose_font(bold: bool, italic: bool) -> Font {
+    match (bold, italic) {
+        (true, true) => SANS_SEMI_ITALIC,
+        (true, false) => SANS_SEMI,
+        (false, true) => SANS_ITALIC,
+        (false, false) => SANS,
+    }
+}
+
 /// Styles an inline code `Span` consistently across all Markdown renderers.
-pub fn inline_code_span<L>(text: String, base_size: f32, bold: bool) -> Span<'static, L> {
-    let font = if bold { MONO_SEMI } else { MONO };
+pub fn inline_code_span<L>(text: String, base_size: f32, is_link: bool) -> Span<'static, L> {
+    let color = if is_link { MD_LINK } else { MD_CODE_FG };
     Span::new(text)
-        .font(font)
+        .font(MONO)
         .size((base_size * INLINE_CODE_SCALE).max(INLINE_CODE_MIN_SIZE))
-        .color(FG)
-        .background(OVERLAY)
+        .color(color)
+        .background(MD_CODE_BG)
         .border(Border {
-            color: LINE_2,
-            width: 1.0,
             radius: R_S.into(),
+            ..Default::default()
         })
         .padding(Padding::from([0.0, INLINE_CODE_PAD_X]))
 }

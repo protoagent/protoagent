@@ -1199,17 +1199,17 @@ fn tab_color_handles_tool_tabs_and_daemon_clear() {
     // clearing hides daemon's stale colour immediately until watch confirms color: None
     let _ = app.handle(Msg::Session(SessionMsg::SetColor(s1.clone(), None)));
     assert_eq!(app.tab_color(&s1), None);
-    assert!(app.rail.tab_colors_cleared.contains(&s1));
+    assert!(app.rail.tab_colors_cleared.contains_key(&s1));
 
     // re-picking clears the tombstone and overrides immediately
     let _ = app.handle(Msg::Session(SessionMsg::SetColor(s1.clone(), Some(5))));
     assert_eq!(app.tab_color(&s1), Some(5));
-    assert!(!app.rail.tab_colors_cleared.contains(&s1));
+    assert!(!app.rail.tab_colors_cleared.contains_key(&s1));
 
     // clear again and verify daemon watch confirmation removes the tombstone
     let _ = app.handle(Msg::Session(SessionMsg::SetColor(s1.clone(), None)));
     assert_eq!(app.tab_color(&s1), None);
-    assert!(app.rail.tab_colors_cleared.contains(&s1));
+    assert!(app.rail.tab_colors_cleared.contains_key(&s1));
     let _ = app.handle_daemon(DaemonMsg::Sessions(
         NodeId::local(),
         Some(vec![protoagent_protocol::SessionInfo {
@@ -1312,7 +1312,19 @@ fn tab_colors_are_scoped_per_node_and_color_saved_does_not_flicker() {
     ));
     let _ = app.handle(Msg::Session(SessionMsg::SetColor(s2.clone(), Some(5))));
     let _ = app.handle(Msg::Session(SessionMsg::SetColor(s2.clone(), None)));
-    assert!(app.rail.tab_colors_cleared.contains(&s2));
+    assert_eq!(app.rail.tab_colors_cleared.get(&s2), Some(&false));
+    // Pre-RPC watch still reporting None must NOT clear the tombstone early.
+    let _ = app.handle_daemon(DaemonMsg::Sessions(
+        NodeId::local(),
+        Some(vec![protoagent_protocol::SessionInfo {
+            name: "s2".into(),
+            assignment_id: Some("s2".into()),
+            color: None,
+            ..Default::default()
+        }]),
+    ));
+    assert_eq!(app.rail.tab_colors_cleared.get(&s2), Some(&false));
+    // Delayed watch from the first RPC (Some(5)) stays masked.
     let _ = app.handle_daemon(DaemonMsg::Sessions(
         NodeId::local(),
         Some(vec![protoagent_protocol::SessionInfo {
@@ -1323,6 +1335,10 @@ fn tab_colors_are_scoped_per_node_and_color_saved_does_not_flicker() {
         }]),
     ));
     assert_eq!(app.tab_color(&s2), None);
+    assert_eq!(app.rail.tab_colors_cleared.get(&s2), Some(&false));
+    // Clear RPC finishes while watch still shows Some(5): arms tombstone for cleanup.
+    let _ = app.handle(Msg::Session(SessionMsg::ColorSaved(s2.clone(), None)));
+    assert_eq!(app.rail.tab_colors_cleared.get(&s2), Some(&true));
     let _ = app.handle_daemon(DaemonMsg::Sessions(
         NodeId::local(),
         Some(vec![protoagent_protocol::SessionInfo {
@@ -1333,5 +1349,15 @@ fn tab_colors_are_scoped_per_node_and_color_saved_does_not_flicker() {
         }]),
     ));
     assert_eq!(app.tab_color(&s2), None);
-    assert!(!app.rail.tab_colors_cleared.contains(&s2));
+    assert!(!app.rail.tab_colors_cleared.contains_key(&s2));
+
+    // Delete prunes colour state for the deleted session.
+    let _ = app.handle(Msg::Session(SessionMsg::SetColor(s2.clone(), Some(2))));
+    assert!(app.rail.tab_colors.contains_key(&s2));
+    let _ = app.handle(Msg::Session(SessionMsg::Delete {
+        project: ProjectKey::local("/p"),
+        session: s2.clone(),
+    }));
+    assert!(!app.rail.tab_colors.contains_key(&s2));
+    assert!(!app.rail.tab_colors_cleared.contains_key(&s2));
 }

@@ -289,8 +289,10 @@ impl App {
                 }
                 if !self.rail.tab_colors_cleared.is_empty() {
                     let live = &n.live;
-                    self.rail.tab_colors_cleared.retain(|k| {
-                        k.node != node || live.info_of(&k.id).is_some_and(|i| i.color.is_some())
+                    self.rail.tab_colors_cleared.retain(|k, ready| {
+                        k.node != node
+                            || !*ready
+                            || live.info_of(&k.id).is_some_and(|i| i.color.is_some())
                     });
                 }
                 self.push_local_colors(&node)

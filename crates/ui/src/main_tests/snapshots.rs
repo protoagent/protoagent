@@ -96,6 +96,8 @@ fn fonts() -> Vec<std::borrow::Cow<'static, [u8]>> {
         theme::FONT_ITALIC.into(),
         theme::FONTS_SANS[0].into(),
         theme::FONTS_SANS[1].into(),
+        theme::FONTS_SANS[2].into(),
+        theme::FONTS_SANS[3].into(),
     ]
 }
 

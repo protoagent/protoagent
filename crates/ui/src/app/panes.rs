@@ -185,6 +185,7 @@ impl App {
             }
             PaneMsg::ActivateTab(pane, i) => {
                 let prev = self.ws.focused_key().cloned();
+                self.tab_drag.menu = None;
                 self.ws.activate(pane, i);
                 self.tab_drag.clear_drag();
                 self.unfocus_for_pane(prev.as_ref())
@@ -344,6 +345,7 @@ impl App {
             }
             PaneMsg::CycleTab(d) => {
                 let prev = self.ws.focused_key().cloned();
+                self.tab_drag.menu = None;
                 self.ws.cycle_tab(d);
                 self.unfocus_for_pane(prev.as_ref())
             }

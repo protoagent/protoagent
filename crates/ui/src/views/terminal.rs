@@ -285,7 +285,7 @@ pub(crate) fn tab_strip<'a>(
             let glyph = super::fleet::node_glyph_width(app, &k.node, theme::ICON_BTN_S);
             let mut extra = if glyph > 0.0 { SP2 + glyph } else { 0.0 };
             if !(meta.view.is_some() || k.is_settings() || k.is_config()) {
-                extra -= theme::MARK;
+                extra -= theme::MARK + SP2;
             }
             if let Some(w) = super::fleet::where_text(app, &k.node) {
                 extra += SP2 + components::text_width(w, T_META, SANS);
@@ -491,7 +491,7 @@ fn tab_label_from_view(
     } else {
         view.map_or_else(|| key.id.clone(), |v| v.name.clone())
     };
-    let font = if preview { theme::ITALIC } else { SANS };
+    let font = if preview { theme::SANS_ITALIC } else { SANS };
     (name, font)
 }
 
@@ -531,7 +531,7 @@ fn tab_face<'a>(
     let label: El = if preview {
         iced::widget::text(name)
             .size(T_BODY)
-            .font(theme::ITALIC)
+            .font(theme::SANS_ITALIC)
             .color(fg)
             .into()
     } else {
