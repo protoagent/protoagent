@@ -7,12 +7,12 @@
 
 use crate::components::{edge, hline, icon_btn_s, surface, t, Kind, ICON_COPY};
 use crate::theme::{
-    self, CANVAS, FG, FG_2, FG_3, HOVER, LINE, LINE_2, MD_LINK, MONO, NEG, POS, RAISED, R_L, R_M,
-    R_S, SANS, SANS_SEMI, SP1, SP2, SP3, SP4, T_BODY, T_CAP, T_HEAD, T_META, T_PAGE, T_TITLE,
+    CANVAS, FG, FG_2, FG_3, HOVER, LINE, LINE_2, MD_LINK, MONO, NEG, POS, RAISED, R_L, R_M, R_S,
+    SP1, SP2, SP3, SP4, T_BODY, T_CAP, T_HEAD, T_META, T_PAGE, T_TITLE,
 };
 use iced::widget::text::{Span, Wrapping};
 use iced::widget::{button, container, rich_text, row, rule, scrollable, space, Column, Row};
-use iced::{Alignment, Color, Element, Font, Length, Padding};
+use iced::{Alignment, Color, Element, Length, Padding};
 use pulldown_cmark::{
     Alignment as CmAlign, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
 };
