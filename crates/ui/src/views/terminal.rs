@@ -198,15 +198,7 @@ fn group_head<'a>(
     let head = container(pane_head(app, key)).padding([0.0, SP3]);
     let mut col = iced::widget::column![strip, head];
     if let Some(err) = app.ws.terms.get(key).and_then(|t| t.resume_err.as_deref()) {
-        let banner = container(t(err, T_META, theme::ERR_T))
-            .width(Length::Fill)
-            .padding([SP1, SP3])
-            .style(|_| container::Style {
-                background: Some(iced::Background::Color(theme::ERR_B)),
-                border: edge(theme::ERR, 0.0),
-                ..Default::default()
-            });
-        col = col.push(banner);
+        col = col.push(components::err_bar(err));
     }
     col.into()
 }

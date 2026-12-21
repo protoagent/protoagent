@@ -281,6 +281,18 @@ pub fn banner<'a, M: Clone + 'a>(title: &str, why: &str, action: &str, msg: M) -
     .into()
 }
 
+/// Compact inline error bar for a pane header (e.g. failed session resume).
+pub fn err_bar<'a, M: 'a>(msg: &'a str) -> Element<'a, M> {
+    container(t(msg, T_META, ERR_T))
+        .width(Length::Fill)
+        .padding([SP1, SP3])
+        .style(|_| container::Style {
+            background: Some(Background::Color(ERR_B)),
+            ..Default::default()
+        })
+        .into()
+}
+
 /// full-width banner of a state the user chose, not a failure ("All sessions stopped"):
 /// no hue, `RAISED` with a `LINE` edge
 pub fn banner_quiet<'a, M: Clone + 'a>(
