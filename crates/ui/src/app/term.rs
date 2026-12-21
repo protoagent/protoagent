@@ -309,18 +309,11 @@ impl App {
                 self.maybe_init_feed(&session)
             }
             TermMsg::ResumeErr(session, err) => {
-                match err {
-                    Some(msg) => {
-                        self.push_event(&format!("resume failed: {msg}"), Some(session.clone()));
-                        if let Some(t) = self.ws.terms.get_mut(&session) {
-                            t.resume_err = Some(msg);
-                        }
-                    }
-                    None => {
-                        if let Some(t) = self.ws.terms.get_mut(&session) {
-                            t.resume_err = None;
-                        }
-                    }
+                if let Some(msg) = &err {
+                    self.push_event(&format!("resume failed: {msg}"), Some(session.clone()));
+                }
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    t.resume_err = err;
                 }
                 Task::none()
             }

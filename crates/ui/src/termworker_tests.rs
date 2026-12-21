@@ -224,3 +224,89 @@ fn the_stream_sleeps_until_the_frame_or_the_sync_deadline() {
     assert_eq!(stream_wait(None, Some(ms(40))), ms(40));
     assert_eq!(stream_wait(Some(ms(3)), Some(ms(1))), ms(1));
 }
+
+fn test_worker() -> (
+    Worker,
+    crossbeam_channel::Sender<TermCmd>,
+    tokio::sync::mpsc::UnboundedReceiver<Msg>,
+) {
+    let node = crate::NodeId::new("box");
+    let shared = Arc::new(Mutex::new(TermShared::new(10, 4)));
+    let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let w = Worker {
+        daemon: Daemon::for_node(&node),
+        key: SessionKey {
+            node,
+            id: "s".into(),
+        },
+        workdir: String::new(),
+        shared,
+        cmd_rx,
+        tx,
+        cursor: 0,
+        restart_ok: false,
+        attached: true,
+        lost: false,
+        restoring: None,
+        opened: std::time::Instant::now(),
+        outbox: Vec::new(),
+    };
+    (w, cmd_tx, rx)
+}
+
+#[test]
+fn exited_clears_resume_err_when_already_running() {
+    let (mut w, _cmd_tx, mut rx) = test_worker();
+    let key = w.key.clone();
+    assert!(matches!(
+        w.exited_with("stopped", Duration::from_secs(1), || true),
+        Phase::Attach
+    ));
+    assert!(!w.restart_ok);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Msg::Term(TermMsg::ResumeErr(k, None))) if k == key
+    ));
+}
+
+#[test]
+fn exited_clears_resume_err_on_recheck_after_external_restart() {
+    let (mut w, cmd_tx, mut rx) = test_worker();
+    let key = w.key.clone();
+    let mut checks = 0;
+    cmd_tx.send(TermCmd::Recheck).unwrap();
+    assert!(matches!(
+        w.exited_with("stopped", Duration::from_secs(1), || {
+            checks += 1;
+            checks >= 2
+        }),
+        Phase::Attach
+    ));
+    assert_eq!(checks, 2);
+    assert!(!w.restart_ok);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Msg::Term(TermMsg::ResumeErr(k, None))) if k == key
+    ));
+}
+
+#[test]
+fn exited_clears_resume_err_on_timeout_poll_after_external_restart() {
+    let (mut w, _cmd_tx, mut rx) = test_worker();
+    let key = w.key.clone();
+    let mut checks = 0;
+    assert!(matches!(
+        w.exited_with("stopped", Duration::from_millis(1), || {
+            checks += 1;
+            checks >= 2
+        }),
+        Phase::Attach
+    ));
+    assert_eq!(checks, 2);
+    assert!(!w.restart_ok);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Msg::Term(TermMsg::ResumeErr(k, None))) if k == key
+    ));
+}

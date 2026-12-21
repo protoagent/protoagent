@@ -17,7 +17,7 @@ pub struct TermScreen {
     pub session: SessionKey,
     pub shared: Arc<Mutex<TermShared>>,
     pub conn: Conn,
-    /// last error from attempting to resume this session (cleared once connected)
+    /// last error from attempting to resume this session (cleared by `TermMsg::ResumeErr(_, None)`)
     pub resume_err: Option<String>,
     /// the next message of a headless session's feed, as typed (kept in sync with `draft_editor`)
     pub draft: String,
