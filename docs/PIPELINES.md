@@ -1,0 +1,249 @@
+# Pipelines: Usage Guide and Operational Nuances
+
+A practical guide for writing, running, and troubleshooting `protoagent` pipelines after
+`pipeline-hardening` (#853). For engine internals and design decisions, see:
+
+- [`components/pipeline.md`](components/pipeline.md) — state machine, trust, Claude worktree trust
+- [`components/verification.md`](components/verification.md) — tree fingerprint, `requires`, verdicts, metrics
+- [`components/orchestration.md`](components/orchestration.md) — `ctl.sock`, `ClientRole`, OS sandbox
+
+---
+
+## 1. Quickstart Example
+
+Create `.protoagent/pipelines/quick.toml` in your repository:
+
+```toml
+name = "quick"
+worktree = true
+
+[[step]]
+id = "code"
+agent = "claude"
+sandbox = true
+prompt = """
+Base commit: {base}.
+Implement the task. Write a short summary to {handoff} and run `protoagent handoff`.
+"""
+
+[[step]]
+id = "test"
+sandbox = true
+run = "cargo test"
+on_fail = "code"
+
+[[step]]
+id = "review"
+agent = "codex"
+sandbox = true
+verdict = true
+requires = ["test"]
+prompt = """
+Review git diff against {base}. Summary: {handoff}.
+If clean, run `protoagent handoff --verdict ok`.
+Otherwise run `protoagent handoff --verdict reject --finding "<file:line issue>"`.
+"""
+on_fail = "code"
+
+[[step]]
+id = "check"
+gate = "Tests and review passed. Inspect the branch and approve to finish."
+```
+
+Start a run:
+
+```sh
+protoagent run quick "add --json flag to status command" --trust
+```
+
+You can also start, trust, inspect, approve/reject/skip, pause/resume, retry, and abort runs
+directly in the UI **Pipelines** tab. There is no visual node-graph editor by design: TOML stays
+the single source of truth (edit it in the UI file editor or ask an agent session to author it).
+
+---
+
+## 2. Worktrees and Parallel Runs
+
+- **`worktree = true`** (recommended): each run gets its own branch and sibling worktree
+  (`<repo>-wt/<slug>`), leaving your main checkout untouched.
+- **`worktree = false`**: runs directly in the main checkout. Starting a second concurrent
+  non-worktree run emits a `warning` because runs can overwrite each other's edits.
+- **Claude Code trust inheritance:** sibling worktrees (`<repo>-wt/<slug>`) inherit the main
+  repository's `hasTrustDialogAccepted: true` entry in Claude Code config. Headless (`-p`) runs
+  skip the trust dialog altogether (verified on Claude Code `2.1.353`; details in
+  [`components/pipeline.md`](components/pipeline.md)).
+
+---
+
+## 3. Trust Snapshots
+
+The trust snapshot covers **four** inputs:
+
+1. `.protoagent/pipelines/<name>.toml`
+2. `.protoagent/steps/*`
+3. `.protoagent/agents.d/*.toml`
+4. `.protoagent/roles.json` (excluding UI-only `star` and `last_run_at` fields)
+
+Trust is re-verified **before every step**, not only at run start. Editing a profile, role,
+pipeline TOML, or step script mid-run pauses execution until a human re-approves trust.
+
+---
+
+## 4. Step Environment, `{base}`, `{handoff}`, and Reliable Handoff
+
+Every step receives:
+
+| Variable | Meaning |
+|---|---|
+| `PROTOAGENT_RUN_DIR` | Run artifact directory (`handoff-*.md`, findings JSON, step outputs) |
+| `PROTOAGENT_STEP` | Current step id |
+| `PROTOAGENT_ATTEMPT` | 1-based attempt counter for the current step |
+| `PROTOAGENT_TASK` | Run task text |
+| `PROTOAGENT_BRANCH` | Run branch name (when `worktree = true`) |
+| `PROTOAGENT_BASE` | Base commit SHA captured when the run starts |
+| `PROTOAGENT_TREE` | Current worktree git tree SHA-1 fingerprint |
+| `PROTOAGENT_CTL` | Per-session control socket (used automatically by `protoagent handoff`) |
+
+Key behaviors:
+
+- **`{base}`** expands to the run's base commit SHA.
+- **`{handoff}`** resolves to the most recent **existing** `handoff-<step>.md` on disk. Steps
+  that did not write a handoff file (for example a `test` run step) are skipped automatically.
+- **Handoff reliability:** `protoagent handoff` waits up to 5 seconds for daemon ack and exits
+  non-zero on failure. If an agent ends a turn without calling `handoff`, `IdleTrack` triggers
+  auto-handoff or sends at most one reminder per turn.
+
+---
+
+## 5. Tree Fingerprint (`PROTOAGENT_TREE`) and `requires`
+
+The engine computes a deterministic git tree SHA-1 over all tracked and non-ignored untracked
+files using a private temporary index (`0700` dir outside the worktree):
+
+- The worktree's real `.git/index` is never modified.
+- Files matched by `.gitignore` do not change the fingerprint.
+- Empty commits that keep identical file contents preserve the same fingerprint.
+
+When a step sets `requires = ["test", "review"]`:
+
+- Every listed step must be `done` **on the current tree fingerprint**.
+- If any tracked or non-ignored untracked file changes after `test` passed, `test` is treated as
+  **`stale`** and the dependent step will not start.
+- Only an explicit human `skip` can bypass `requires`.
+
+---
+
+## 6. Structured Verdicts (`verdict = true`)
+
+`verdict = true` is valid **only on agent/role steps** (setting it on `run` or `gate` is a parse
+error). The step must finish with an explicit `ok` or `reject` verdict (otherwise `no verdict`).
+
+CLI flags:
+
+```sh
+# Approve:
+protoagent handoff --verdict ok
+
+# Reject with findings:
+protoagent handoff --verdict reject \
+  --finding "crates/foo/src/lib.rs:42 missing bounds check" \
+  --finding "tests: cover empty input"
+```
+
+Or via a JSON findings file inside `$PROTOAGENT_RUN_DIR`:
+
+```sh
+cat > "$PROTOAGENT_RUN_DIR/findings.json" <<'EOF'
+{
+  "verdict": "reject",
+  "findings": ["crates/foo/src/lib.rs:42 missing bounds check"]
+}
+EOF
+protoagent handoff --findings-file "$PROTOAGENT_RUN_DIR/findings.json"
+```
+
+Validation rules:
+
+- `ok` **must not** include any findings.
+- `reject` **must** include at least one non-empty finding.
+- Limits: max **50** findings, max **2048 bytes** per finding, max **128 KiB** findings file.
+- Findings files are read via `File::open` + bounded `Read::take`, use `deny_unknown_fields`,
+  and must resolve inside `PROTOAGENT_RUN_DIR` after `canonicalize` (symlink escape rejected).
+- If both `--verdict` and JSON `verdict` are supplied, they must match.
+- On `reject` with `on_fail`, findings are appended to `{feedback}` for the target step.
+- Older daemons without `cap::HANDOFF_VERDICT` are rejected cleanly by the CLI so verdicts are
+  never silently dropped.
+
+---
+
+## 7. OS Sandbox (`sandbox = true`) and Per-Session `ctl.sock`
+
+### Control socket isolation
+
+- Inside a step session, the CLI routes automatically through `PROTOAGENT_CTL` instead of the
+  main `daemon.sock`.
+- `ClientRole::Step` allows only `handoff` and `notify` for its own session; other requests,
+  main-socket step `Handoff`, and `--node` inside a step session return `ERR_DENIED`.
+
+### Platform behavior
+
+- **Linux:** requires `bubblewrap` (`bwrap`). If `bwrap` is missing, `sandbox = true` fails
+  explicitly with `NotFound` — there is no unsandboxed fallback.
+  - Note: on Linux, `XDG_RUNTIME_DIR` stays in `ENV_ALLOWLIST` because `budgets::wrap_command`
+    runs `systemd-run --user --scope` inside the sandbox wrapper. Moving `budgets::wrap_command`
+    outside `bwrap` is a planned follow-up.
+- **macOS:** uses `/usr/bin/sandbox-exec` (Seatbelt) with canonicalized paths. Keychain remains
+  accessible for Claude Code login while blocking `~/.protoagent/gh-token`, `daemon.sock`,
+  `nodes/*.sock`, `~/.ssh`, `~/.config/gh`, `~/.aws`, `~/.kube`, `~/.gnupg`, and `~/.docker`.
+
+### GitHub token for trusted steps
+
+Keep the `gh` token in a separate file readable only by explicitly trusted `sandbox = false`
+steps (such as `pr.sh` or `merge.sh`):
+
+```sh
+printf '%s\n' "$YOUR_GH_TOKEN" > ~/.protoagent/gh-token
+chmod 600 ~/.protoagent/gh-token
+```
+
+### Multi-agent profile support
+
+Sandboxing is profile-driven via `agents.d/*.toml`:
+
+- `sandbox_writable = [...]` — extra writable state directories (relative paths resolve under
+  `$HOME`; absolute paths are used as-is).
+- `sandbox_env = [...]` — extra host environment variable names allowed through the sanitizer.
+
+Built-in defaults:
+
+| Profile | `sandbox_writable` | `sandbox_env` |
+|---|---|---|
+| `claude` | `[".claude"]` | `["ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR"]` |
+| `codex` | `[".codex"]` | `["OPENAI_API_KEY"]` |
+| `opencode` | `[".local/share/opencode", ".config/opencode"]` | `[]` |
+| `agy` | `[".gemini"]` | `["GEMINI_API_KEY"]` |
+
+For a custom agent profile:
+
+```toml
+name = "my-agent"
+launch = "my-agent"
+sandbox = true
+sandbox_writable = [".my-agent"]
+sandbox_env = ["MY_AGENT_API_KEY"]
+
+[detect]
+kind = "none"
+```
+
+---
+
+## 8. Timers, Cleanup, and Crash Recovery
+
+- **Waiting clock pause:** while a step is `waiting` on a human (for example a `gate` or
+  permission dialog), step and run clocks pause automatically without double-counting with manual
+  `Pause`.
+- **Terminal cleanup:** transitioning a run to `Done`, `Failed`, or `Aborted` calls `stop_all()`
+  to terminate all live step sessions belonging to that run.
+- **Orphan reuse:** if the daemon crashes after creating a step assignment but before recording
+  it in `run.json`, `CreateStep` reuses the orphan assignment instead of creating a duplicate.
