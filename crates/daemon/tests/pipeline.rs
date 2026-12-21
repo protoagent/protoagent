@@ -95,8 +95,17 @@ fn run(s: &Setup, id: &str) -> Value {
 }
 
 fn wait_run(s: &Setup, id: &str, what: &str, ok: impl Fn(&Value) -> bool) -> Value {
-    wait_for(what, T, || ok(&run(s, id)));
-    run(s, id)
+    let deadline = std::time::Instant::now() + T;
+    loop {
+        let cur = run(s, id);
+        if ok(&cur) {
+            return cur;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("timed out: {what}; last run state: {cur}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn step_state(r: &Value, i: usize) -> &str {
