@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.26] - 2026-12-21
+
+### Highlights
+- **Pipeline hardening — OS sandboxing & per-session `ctl.sock`:** agent step sessions now talk to the daemon through a per-session control socket (`PROTOAGENT_CTL`) with `ClientRole` / `ERR_DENIED` enforcement, and profiles/steps can opt into strict OS sandboxing (`bwrap` on Linux without silent fallback, Seatbelt on macOS with profile-driven writable paths and env allowlists).
+- **Structured verdicts & worktree tree freshness (`requires`):** agent/role steps can require structured `ok`/`reject` verdicts (`protoagent handoff --verdict`, `--finding`, `--findings-file`, `cap::HANDOFF_VERDICT`), deterministic worktree tree fingerprinting (`PROTOAGENT_TREE`) tracks changes across steps, and `Step.requires` enforces fresh upstream verification before starting or reopening downstream steps.
+- **Reliable handoffs, trust snapshots & verification metrics:** `protoagent handoff` now waits for durable on-disk ack (exiting non-zero on failure), idle auto-handoff / reminder tracking prevents stuck turns, trust snapshots cover `agents.d/*.toml` and `roles.json` before every step, terminal transitions stop stray sessions cleanly, and pipeline metrics track verdicts, staleness, skips, and prefix-grouped failures.
+
+### Upgrade Notes
+- Restart your local daemon (`protoagent daemon --restart`) and update remote SSH nodes (`curl -fsSL https://protoagent.app/install.sh | sh -s -- --node`) to enable `cap::HANDOFF_VERDICT`, per-session `ctl.sock` role enforcement, OS sandboxing, and trust snapshot verification.
+- On Linux, profiles or pipeline steps configured with `sandbox = true` require `bwrap` (`bubblewrap`) on `PATH` (there is no silent unsandboxed fallback); existing unsandboxed defaults remain unchanged.
+
+### Added
+- **Pipeline hardening (Waves 1–6):**
+  - Step environment variables (`PROTOAGENT_RUN_DIR`, `PROTOAGENT_STEP`, `PROTOAGENT_ATTEMPT`, `PROTOAGENT_TASK`, `PROTOAGENT_BRANCH`, `PROTOAGENT_BASE`, `PROTOAGENT_TREE`), `Assignment.step`, `Run.base`, `{base}` substitution, and disk-backed `{handoff}` file resolution.
+  - Reliable `protoagent handoff` (5 s ack + non-zero exit on error), `IdleTrack` auto-handoff and bounded turn reminders, `stop_all()` on terminal run outcomes, waiting clock pause without double-counting with `Pause`, orphan assignment reuse, and concurrent non-worktree run warnings.
+  - `Step.requires` and `Step.verdict` parsing/enforcement, deterministic worktree content fingerprinting (`core::pipeline::tree::fingerprint`), and trust snapshot coverage of `agents.d/*.toml` and `roles.json` (re-verified before every step).
+  - Per-session `ctl.sock` (`PROTOAGENT_CTL`) with `ClientRole` / `ERR_DENIED` on the `mio` event loop, main-socket step `Handoff`/`--node` denial, and profile-driven OS sandboxing (`crates/sys/src/sandbox.rs`: `SandboxPolicy`, `sanitize_env`, `env_clear()`, Linux `bwrap`, macOS Seatbelt isolating `~/.protoagent/gh-token`).
+  - Structured verdicts (`--verdict`, `--finding`, `--findings-file`, `cap::HANDOFF_VERDICT`, strict schema/size/`run_dir` validation) and verification metrics (`verdicts`, `stale`, `skips`, prefix-grouped `failures`) ([#853](https://github.com/protoagent/protoagent/pull/853)).
+- Add a practical pipeline usage and nuances guide in `docs/PIPELINES.md` covering quickstart TOML, worktrees and Claude Code trust inheritance, trust snapshots, reliable handoffs, tree fingerprints and `requires`, structured verdicts, OS sandboxing / `ctl.sock`, and timer/recovery semantics ([#854](https://github.com/protoagent/protoagent/pull/854)).
+
 ## [0.8.25] - 2026-12-21
 
 ### Highlights
@@ -133,6 +153,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Address remaining post-audit follow-ups across core, daemon, and UI ([#806](https://github.com/protoagent/protoagent/pull/806)).
 - Resolve macOS CI failures: scope GitHub poller `Condvar` per `Poller`, avoid `setsockopt(SO_RCVTIMEO/SO_SNDTIMEO)` after peer close in `attach_lag` and `Connection::handshake`, and route remaining daemon test `git` helpers through `protoagent_sys::output` ([#807](https://github.com/protoagent/protoagent/pull/807)).
 
+[0.8.26]: https://github.com/protoagent/protoagent/compare/v0.8.25...v0.8.26
 [0.8.25]: https://github.com/protoagent/protoagent/compare/v0.8.24...v0.8.25
 [0.8.24]: https://github.com/protoagent/protoagent/compare/v0.8.23...v0.8.24
 [0.8.23]: https://github.com/protoagent/protoagent/compare/v0.8.22...v0.8.23
