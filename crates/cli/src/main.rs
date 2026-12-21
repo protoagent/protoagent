@@ -117,11 +117,18 @@ enum Cmd {
     },
     /// runs of the project
     Runs,
-    /// from a pipeline step: the step is done (its handoff file is written), or blocked.
-    /// The session comes from PROTOAGENT_SESSION. Always exits 0 within ~1 s.
+    /// from a pipeline step: the step is done (its handoff file is written), blocked, or
+    /// carries a structured review verdict (`--verdict ok|reject`). Waits up to 5 s for daemon
+    /// ack and exits non-zero on failure.
     Handoff {
         #[arg(long)]
         blocked: Option<String>,
+        #[arg(long)]
+        verdict: Option<String>,
+        #[arg(long = "finding")]
+        findings: Vec<String>,
+        #[arg(long)]
+        findings_file: Option<std::path::PathBuf>,
     },
     /// move a session from node `--from` to this machine: its conversation, and the branch of
     /// its worktree (a dirty one is committed as WIP); the source stays stopped, marked moved
@@ -193,10 +200,6 @@ fn main() {
         Cmd::Hook { payload } => {
             let payload = payload.clone();
             Some(("hook", Box::new(move || hook_cmd(payload))))
-        }
-        Cmd::Handoff { blocked } => {
-            let blocked = blocked.clone();
-            Some(("handoff", Box::new(move || handoff(blocked))))
         }
         _ => None,
     };
@@ -296,11 +299,52 @@ fn notify_request(
     })
 }
 
-fn handoff(blocked: Option<String>) -> Result<()> {
-    let Ok(name) = std::env::var("PROTOAGENT_SESSION") else {
-        return Ok(()); // not started by protoagent
+const HANDOFF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn handoff(
+    blocked: Option<String>,
+    verdict: Option<String>,
+    findings: Vec<String>,
+    findings_file: Option<std::path::PathBuf>,
+) -> Result<()> {
+    let has_verdict_input = verdict.is_some() || !findings.is_empty() || findings_file.is_some();
+    if blocked.is_some() && has_verdict_input {
+        bail!("cannot combine --blocked with --verdict, --finding, or --findings-file");
+    }
+    let wire_verdict = if has_verdict_input {
+        let run_dir = std::env::var_os("PROTOAGENT_RUN_DIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from);
+        let file_arg = findings_file.as_deref().map(|p| (p, run_dir.as_deref()));
+        let v = protoagent_core::pipeline::verdict::from_inputs(
+            verdict.as_deref(),
+            &findings,
+            file_arg,
+        )?;
+        Some(protoagent_protocol::HandoffVerdict {
+            ok: v.ok,
+            findings: v.findings,
+        })
+    } else {
+        None
     };
-    Connection::connect()?.handoff(&name, blocked)
+    let name = std::env::var("PROTOAGENT_SESSION")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("PROTOAGENT_SESSION is not set (not running in a protoagent session)")
+        })?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(
+            Connection::connect()
+                .and_then(|mut c| c.handoff_with_verdict(&name, blocked, wire_verdict)),
+        );
+    });
+    match rx.recv_timeout(HANDOFF_TIMEOUT) {
+        Ok(res) => res,
+        Err(_) => anyhow::bail!("handoff timed out waiting for daemon ack (5s)"),
+    }
 }
 
 /// An old daemon cannot parse pipeline requests: say what to do instead of serde's text.
@@ -349,6 +393,15 @@ fn run_cmd(
     let r = conn
         .run_start(wd, verb, &task, trust, headless)
         .map_err(pipeline_err)?;
+    if let Some(items) = r["history"].as_array() {
+        for item in items {
+            if item["event"] == "warning" {
+                if let Some(detail) = item["detail"].as_str() {
+                    eprintln!("warning: {detail}");
+                }
+            }
+        }
+    }
     print_json(&r)
 }
 
@@ -482,6 +535,9 @@ fn cwd() -> String {
 
 fn connect_with_daemon_autostart() -> Result<Connection> {
     use protoagent_core::client::daemon::{connect_fresh, DaemonBuild};
+    if let Some(ctl) = protoagent_protocol::client::ctl_sock_path() {
+        return Connection::connect_to(&ctl);
+    }
     if let Some(t) = TUNNEL.lock().unwrap().as_ref() {
         return t.connect();
     }
@@ -730,6 +786,9 @@ fn run(cli: Cli) -> Result<()> {
     let home = protoagent_core::paths::home();
     let remote = cli.node.is_some();
     if let Some(id) = &cli.node {
+        if protoagent_protocol::client::ctl_sock_path().is_some() {
+            bail!("--node is not allowed from a step session");
+        }
         if !cli.command.takes_node() {
             bail!("this command does not take --node");
         }
@@ -768,7 +827,13 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Log { name } => log(connect()?, &wd, &name),
         Cmd::Signal { name, sig } => signal(&mut connect()?, &wd, &name, sig),
         Cmd::Halt { to } => halt(&mut connect()?, to.as_deref()),
-        Cmd::Notify { .. } | Cmd::Hook { .. } | Cmd::Handoff { .. } => Ok(()), // handled in main: always exit 0
+        Cmd::Notify { .. } | Cmd::Hook { .. } => Ok(()), // handled in main: always exit 0
+        Cmd::Handoff {
+            blocked,
+            verdict,
+            findings,
+            findings_file,
+        } => handoff(blocked, verdict, findings, findings_file),
         Cmd::Pipelines => print_json(&connect()?.pipelines(&wd).map_err(pipeline_err)?),
         Cmd::Runs => print_json(&connect()?.runs(&wd).map_err(pipeline_err)?),
         Cmd::Run {

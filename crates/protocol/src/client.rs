@@ -94,6 +94,13 @@ pub fn sock_path() -> PathBuf {
     sock_in(&home())
 }
 
+/// Per-session control socket passed to step sessions via `PROTOAGENT_CTL`.
+pub fn ctl_sock_path() -> Option<PathBuf> {
+    std::env::var_os("PROTOAGENT_CTL")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 fn daemon_pid_file() -> PathBuf {
     home().join("daemon.pid")
 }
@@ -260,8 +267,12 @@ impl Connection {
     }
 
     /// Connects to a running daemon and does the handshake; fails on a [`PROTO_VERSION`]
-    /// mismatch. Does not start the daemon (see [`connect_or_spawn`]).
+    /// mismatch. Routes through `PROTOAGENT_CTL` when set (step session socket).
+    /// Does not start the daemon (see [`connect_or_spawn`]).
     pub fn connect() -> Result<Self> {
+        if let Some(ctl) = ctl_sock_path() {
+            return Self::connect_to(&ctl);
+        }
         Self::connect_to(&sock_path())
     }
 
@@ -936,9 +947,26 @@ impl Connection {
 
     /// The step session `name` is done (or `blocked`).
     pub fn handoff(&mut self, name: &str, blocked: Option<String>) -> Result<()> {
+        self.handoff_with_verdict(name, blocked, None)
+    }
+
+    /// The step session `name` is done (or `blocked`), optionally with a structured review verdict.
+    /// Refuses to send a verdict to a daemon that does not advertise [`crate::cap::HANDOFF_VERDICT`].
+    pub fn handoff_with_verdict(
+        &mut self,
+        name: &str,
+        blocked: Option<String>,
+        verdict: Option<crate::HandoffVerdict>,
+    ) -> Result<()> {
+        if verdict.is_some() && (self.caps.is_none() || self.lacks(crate::cap::HANDOFF_VERDICT)) {
+            bail!(
+                "this daemon does not support handoff verdicts; update it with `protoagent daemon --restart`"
+            );
+        }
         self.call_ok(&Request::Handoff {
             name: name.into(),
             blocked,
+            verdict,
         })
     }
 

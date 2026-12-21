@@ -25,7 +25,7 @@ replies `HelloAck{proto, server}`. `proto != PROTO_VERSION` (2) → ack with
 
 `HelloAck.caps` (optional, since #614): which of the requests named in
 `protoagent_protocol::cap` this daemon knows — including `assignments`, `linear`, `hook`,
-`read_file`, `write_file`, `move_read_packed`, `watch_delta`, `project_secrets`, etc. (see `cap::ALL`). Absent (an older daemon) means "unknown": the client sends the request and falls
+`read_file`, `write_file`, `move_read_packed`, `watch_delta`, `project_secrets`, `node_config`, `handoff_verdict`, etc. (see `cap::ALL`). Absent (an older daemon) means "unknown": the client sends the request and falls
 back on `is_unknown_request`. Present, a missing `cap` name means the daemon lacks that request:
 `Connection::lacks(cap)` lets the client take its fallback without sending it. The list covers
 only names defined in `cap`; it says nothing about other requests. Other `is_unknown_request`
@@ -77,7 +77,7 @@ pipelines {workdir} | runs {workdir} // pipeline.md §6
 run_start {workdir, pipeline, task, trust?, headless?}
 run_action {workdir, run, verb, reason?}  // verb: approve|reject|retry|skip|pause|resume|abort
 run_delete {workdir, run}
-handoff {name, blocked?}             // `protoagent handoff` from a step session
+handoff {name, blocked?, verdict?}    // `protoagent handoff` from a step session; `verdict: {ok, findings?}` requires cap `handoff_verdict`
 notify {name, kind, message?}        // agent hook: kind wait|stop|clear (daemon.md, "Waiting for user")
 screen {name, lines}                 // last screen lines of session: [ScreenLine], segments {text, fg?, bold?…}
 activity {workdir, key}              // assignment transcript by turns: [core::activity::Turn] | null
@@ -463,6 +463,16 @@ To prevent head-of-line (HoL) blocking when a noisy PTY floods output:
 | **3** | `MuxClient` (1 reader + 1 writer thread, v2 fallback) and UI fleet migration to 1 multiplexed connection per node | `crates/protocol`, `crates/ui` |
 | **4** | `TcpTlsTransport` (`rustls` + cert pinning), `--listen-tls`, Auth/ACL (`ERR_DENIED`, `subtle`), typed Response DTOs + optional `schema` feature | `crates/protocol`, `crates/daemon`, `crates/core` |
 | **5** *(deferred)* | WebSocket transport (`ws://127.0.0.1` / `wss://`, binary WS frames carrying v3 frames 1:1) for Web UI / IDE extensions | future follow-up |
+
+## Per-session Control Socket (`ctl.sock`) and `ERR_DENIED`
+
+Pipeline step sessions receive a dedicated socket path in `PROTOAGENT_CTL`
+(`<home>/ctl/<session>.sock`, dir `0700`, socket `0600`), registered on the daemon's `mio` event
+loop (`crates/daemon/src/server/ctl.rs`). On `ctl.sock` (`ClientRole::Step`), only `handoff`,
+`notify`, and `hook` for that session's own name are accepted; every other request (including
+`watch`, `watch_delta`, `attach`, `run_action`, `run_start`, `github_merge`, and foreign `handoff`)
+returns `ERR_DENIED` (`protoagent_protocol::is_denied`). Over the main daemon socket
+(`ClientRole::Human`), `handoff` targeting a step session is likewise rejected with `ERR_DENIED`.
 
 ## Framing v2
 

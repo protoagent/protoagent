@@ -11,6 +11,8 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
 
+pub mod sandbox;
+
 /// One process as the OS reports it.
 #[derive(Debug, Clone, Default)]
 pub struct ProcInfo {

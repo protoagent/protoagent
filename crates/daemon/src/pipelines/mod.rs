@@ -124,10 +124,42 @@ impl Manager {
         } else if !trust::trusted(&self.reg.home, &snap) {
             return Err(Untrusted(untrusted_text(name, &spec, &snap)).into());
         }
+        let created_at = now_rfc3339();
+        let mut history = Vec::new();
+        if !spec.worktree {
+            let active_other = std::fs::read_dir(runs_dir(&wd))
+                .into_iter()
+                .flatten()
+                .filter_map(|e| read_run(&e.ok()?.path().join("run.json")))
+                .find(|other| {
+                    !other.pipeline.worktree
+                        && other.worktree.is_empty()
+                        && !matches!(
+                            other.state,
+                            RunState::Done | RunState::Failed | RunState::Aborted
+                        )
+                });
+            if let Some(other) = active_other {
+                let msg = format!(
+                    "concurrent run without worktree: run \"{}\" is already active in {}; both runs share the same checkout",
+                    other.id, wds
+                );
+                dwarn!("engine", "{msg}");
+                history.push(protoagent_core::pipeline::HistoryItem {
+                    at: created_at.clone(),
+                    step: String::new(),
+                    attempt: 0,
+                    event: "warning".into(),
+                    detail: msg,
+                });
+            }
+        }
         let id = new_id();
         let dir = runs_dir(&wd).join(&id);
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("task.md"), task)?;
+        let base = crate::assignments::git(&wd, &["rev-parse", "HEAD"]).unwrap_or_default();
+        let tree = pipeline::tree::fingerprint(&wd).unwrap_or_default();
         let run = Run {
             v: 1,
             id,
@@ -138,6 +170,11 @@ impl Manager {
                     state: StepState::Pending,
                     pending_input: None,
                     prev_assignment: None,
+                    has_handoff: None,
+                    waiting_since: String::new(),
+                    tree: String::new(),
+                    skipped: false,
+                    verdict: None,
                 };
                 spec.steps.len()
             ],
@@ -145,10 +182,12 @@ impl Manager {
             workdir: wds,
             worktree: String::new(),
             branch: String::new(),
+            base,
+            tree,
             state: RunState::Running,
             cursor: 0,
-            history: Vec::new(),
-            created_at: now_rfc3339(),
+            history,
+            created_at,
             now: String::new(),
             held_secs: 0,
             held_since: String::new(),
@@ -208,7 +247,27 @@ impl Manager {
 
     /// `protoagent handoff` of step session `name`: answered once the engine has written it (§4),
     /// before the next step starts: an acknowledged handoff survives `kill -9`.
-    pub fn handoff(&self, name: &str, blocked: Option<String>) -> anyhow::Result<()> {
+    pub fn handoff(
+        &self,
+        name: &str,
+        blocked: Option<String>,
+        verdict: Option<protoagent_protocol::HandoffVerdict>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !(blocked.is_some() && verdict.is_some()),
+            "cannot combine --blocked with --verdict"
+        );
+        let validated_verdict = match verdict {
+            Some(hv) => {
+                let v = protoagent_core::pipeline::verdict::Verdict {
+                    ok: hv.ok,
+                    findings: hv.findings,
+                };
+                protoagent_core::pipeline::verdict::validate(&v)?;
+                Some(v)
+            }
+            None => None,
+        };
         let s = self.reg.get(name)?;
         let a = Store::open_in(&self.reg.home, &s.workdir.to_string_lossy())?.get(name)?;
         anyhow::ensure!(
@@ -219,6 +278,15 @@ impl Manager {
             .join(&a.run)
             .join("run.json");
         let assignment = a.id;
+        if let Some(v) = validated_verdict {
+            self.engine.send(Msg::Event(
+                path.clone(),
+                Event::Verdict {
+                    assignment: assignment.clone(),
+                    verdict: v,
+                },
+            ))?;
+        }
         let ev = match blocked {
             Some(reason) => Event::Blocked { assignment, reason },
             None => Event::Handoff { assignment },
@@ -271,6 +339,23 @@ fn untrusted_text(name: &str, p: &pipeline::Pipeline, t: &trust::Trusted) -> Str
     for (path, text) in &t.scripts {
         let state = if text.is_some() { "" } else { " (missing)" };
         s += &format!("\n  script {path}{state}");
+    }
+    for (path, text) in &t.profiles {
+        let state = if text.is_some() { "" } else { " (missing)" };
+        s += &format!("\n  profile {path}{state}");
+    }
+    for (key, role) in &t.roles {
+        match role {
+            Some(r) => {
+                let args = if r.args.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", r.args.join(" "))
+                };
+                s += &format!("\n  role {key}: {}{args}", r.agent);
+            }
+            None => s += &format!("\n  role {key} (missing)"),
+        }
     }
     s
 }

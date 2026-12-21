@@ -49,6 +49,15 @@ pub struct Step {
     /// stream-json`) in a run whose client allowed it (`Run::headless`); else in its terminal
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub headless: bool,
+    /// ids of earlier steps that must be done and fresh on the current tree before this step starts
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
+    /// agent/role step must finish with an explicit structured verdict (`ok` or `reject`)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verdict: bool,
+    /// Override OS sandboxing for this step (`Some(true)` enforces sandbox; `Some(false)` marks a trusted unsandboxed step).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<bool>,
 }
 
 /// Exactly one of `role` / `agent` / `run` / `gate`; validated by `parse`.
@@ -96,6 +105,10 @@ pub enum SpecError {
     BadTimeout { step: String, value: String },
     #[error("step `{0}`: headless is only supported for agents with headless mode")]
     HeadlessNotClaude(String),
+    #[error("step `{step}`: requires `{target}` is not an earlier step")]
+    BadRequires { step: String, target: String },
+    #[error("step `{0}`: verdict is only supported on agent/role steps")]
+    VerdictNotAgent(String),
 }
 
 const KINDS: [&str; 4] = ["role", "agent", "run", "gate"];
@@ -179,6 +192,30 @@ pub fn parse(toml: &str, roles: &[Role]) -> Result<Pipeline, SpecError> {
                     target: target.into(),
                 });
             }
+        }
+        if let Some(req_val) = t.get("requires") {
+            let arr = req_val.as_array().ok_or_else(|| {
+                SpecError::Toml(format!(
+                    "step `{id}`: `requires` must be an array of strings"
+                ))
+            })?;
+            for item in arr {
+                let target = item.as_str().ok_or_else(|| {
+                    SpecError::Toml(format!("step `{id}`: `requires` entries must be strings"))
+                })?;
+                if !seen.contains(&target) {
+                    return Err(SpecError::BadRequires {
+                        step: id.into(),
+                        target: target.into(),
+                    });
+                }
+            }
+        }
+        if t.get("verdict").and_then(|v| v.as_bool()) == Some(true)
+            && !t.contains_key("role")
+            && !t.contains_key("agent")
+        {
+            return Err(SpecError::VerdictNotAgent(id.into()));
         }
         if let Some(v) = t.get("timeout") {
             let ok = v

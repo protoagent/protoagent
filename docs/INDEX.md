@@ -18,7 +18,7 @@ On top of that sit step pipelines (agent → check → human decision) and the "
 | `crates/core` | — | stores, profiles, session id detection, extraction, budgets, pipelines (pure logic), GitHub, daemon/node client | `components/core.md` |
 | `crates/daemon` | `protoagentd` | session supervisor: PTY, registry, reaper/watchdog, server, pipeline engine | `components/daemon.md` |
 | `crates/cli` | `protoagent` | clap client for scripts and terminal attach | `components/cli.md` |
-| `crates/sys` | — | all OS-specific code (`linux.rs`, `macos.rs`) | `components/macos.md` |
+| `crates/sys` | — | all OS-specific code (`linux.rs`, `macos.rs`, `sandbox.rs`) | `components/macos.md` |
 | `crates/ui` | `protoagent-ui` | iced dashboard + GPU terminal | `components/ui.md`, `components/terminal.md` |
 
 Dependency direction: `sys` ← `protocol` ← `core` ← {`daemon`, `cli`, `ui`}. Clients do not
@@ -35,7 +35,8 @@ depend on `daemon`.
 - `activity/` — Claude, `agy`, and Codex transcripts by turns and notable steps (Activity tab); `summary.rs` — session summaries
 - `budgets.rs` — cgroups/prlimit; `stats.rs` — resource accounting; `time.rs`, `paths.rs`, `menu.rs`
 - `pipeline/` — `spec.rs` (pipeline TOML), `run.rs` (`run.json`), `next.rs` (pure transition
-  function), `trust.rs` (command trust), `metrics.rs`
+  function), `tree.rs` (worktree content fingerprint), `trust.rs` (command/profile/role trust),
+  `verdict.rs` (validated review verdicts), `metrics.rs`
 - `github/` — `auth`, `query` (batched GraphQL + cache), `status`, `poller`, `actions` (merge, CI log), `target`
 - `favicon.rs` — site icons for link rows (cache `~/.protoagent/favicons/`)
 - `feed.rs` — Claude headless session feed: stream-json lines → `Item` (messages, tool calls, permission questions, end of turn); single function for live stream and re-read log
@@ -43,7 +44,7 @@ depend on `daemon`.
 - `client/` — `daemon.rs` (connecting to an up-to-date daemon), `nodes.rs` (`nodes.json`), `tunnel.rs` (SSH tunnel), `moves.rs` (moving a session between nodes)
 
 **daemon** (`crates/daemon/src/`)
-- `server.rs` — connections and requests; `server/dispatch.rs` — control request routing by domain (sessions, fs, assignments, projects, GitHub/Linear, pipelines, moves): each handler answers its own `Request` variants and returns others; `fs.rs` — file helpers for the file browser and project picker (`read_chunk`, `list_files`, `write_fs_file`, `find_files`, `search_files`, `replace_in_files`, `git_file_diff`, `git_repo_status`, `git_revert_file`, `list_dirs`, `create_project`, …); `registry.rs` — session registry (lock order in `Registry` doc comment; `Session` lock order checked in debug via `lock_order.rs`); `turn.rs` — busy / idle / waiting: single state owner, `SessionInfo` is its projection; `hooks.rs` — agent hook JSON → `turn.rs` events
+- `server.rs` — connections and requests; `server/ctl.rs` — per-session `ctl.sock` listeners and `ClientRole`; `server/dispatch.rs` — control request routing by domain (sessions, fs, assignments, projects, GitHub/Linear, pipelines, moves): each handler answers its own `Request` variants and returns others; `fs.rs` — file helpers for the file browser and project picker (`read_chunk`, `list_files`, `write_fs_file`, `find_files`, `search_files`, `replace_in_files`, `git_file_diff`, `git_repo_status`, `git_revert_file`, `list_dirs`, `create_project`, …); `registry.rs` — session registry (lock order in `Registry` doc comment; `Session` lock order checked in debug via `lock_order.rs`); `turn.rs` — busy / idle / waiting: single state owner, `SessionInfo` is its projection; `hooks.rs` — agent hook JSON → `turn.rs` events
 - `manager/` — `mod.rs` (create/ensure/fork/stop), `spawn.rs`, `reader.rs` (PTY → log/screen/hub), `watchdog.rs` (subreaper, metrics)
 - `assignments.rs` — sole writer of assignment files; `pipelines.rs` — pipeline engine; `moves.rs` — session move (bundle, unpack); `summarizer.rs` — session summary queue
 - `hub.rs` — subscriber fanout; `log.rs` — rotating log; `screen.rs` — screen mirror; `pty.rs` (PTY or headless session pipes)

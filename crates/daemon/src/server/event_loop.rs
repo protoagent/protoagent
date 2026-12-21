@@ -2,9 +2,10 @@
 //! per-attach threads. Blocking RPCs run on [`super::worker_pool::WorkerPool`] with cooperative
 //! cancellation when a client disconnects.
 
+use super::ctl::CtlCmd;
 use super::worker_pool::{RpcJob, WorkerPool};
 use super::{
-    batch, err, error_response, prepare_attach, PreparedAttach, Replay, ServerResponse,
+    batch, err, error_response, prepare_attach, ClientRole, PreparedAttach, Replay, ServerResponse,
     HANDSHAKE_TIMEOUT, MAX_CONNS, WRITE_TIMEOUT,
 };
 use crate::hub::{HubEvent, HubRx};
@@ -92,6 +93,7 @@ enum ConnState {
 
 struct Conn {
     stream: MioStream,
+    role: ClientRole,
     read_buf: Vec<u8>,
     write_queue: VecDeque<WriteChunk>,
     write_bytes: usize,
@@ -102,9 +104,10 @@ struct Conn {
 }
 
 impl Conn {
-    fn new(stream: MioStream, handshake_timeout: Duration) -> Self {
+    fn new(stream: MioStream, handshake_timeout: Duration, role: ClientRole) -> Self {
         Self {
             stream,
+            role,
             read_buf: Vec::new(),
             write_queue: VecDeque::new(),
             write_bytes: 0,
@@ -340,6 +343,7 @@ pub fn serve_listener_with_timeouts(
         let w = Arc::clone(&waker);
         Arc::new(move || w.wake())
     };
+    manager.ctl.attach(Arc::clone(&wake_fn));
     let pool = WorkerPool::new(Arc::clone(&wake_fn));
 
     let notifier_stop = Arc::clone(&stop);
@@ -363,12 +367,71 @@ pub fn serve_listener_with_timeouts(
         .max(Duration::from_millis(5));
     let mut events = Events::with_capacity(256);
     let mut conns: HashMap<Token, Conn> = HashMap::new();
+    let mut ctl_listeners: HashMap<Token, (String, std::path::PathBuf, MioListener)> =
+        HashMap::new();
+    let mut ctl_by_session: HashMap<String, Token> = HashMap::new();
     let mut next_token: usize = FIRST_CONN_TOKEN;
     let mut last_watch_gen = manager.reg.generation();
     let mut accept_paused_until: Option<Instant> = None;
     let ping_bytes: Arc<[u8]> = Arc::from(WATCH_DELTA_PING);
 
+    let alloc_token =
+        |next_token: &mut usize,
+         conns: &HashMap<Token, Conn>,
+         ctl_listeners: &HashMap<Token, (String, std::path::PathBuf, MioListener)>| {
+            let mut tok = Token(*next_token);
+            while tok.0 < FIRST_CONN_TOKEN
+                || conns.contains_key(&tok)
+                || ctl_listeners.contains_key(&tok)
+            {
+                *next_token = next_token.wrapping_add(1).max(FIRST_CONN_TOKEN);
+                tok = Token(*next_token);
+            }
+            *next_token = next_token.wrapping_add(1).max(FIRST_CONN_TOKEN);
+            tok
+        };
+
     while !stop.load(Ordering::Acquire) {
+        // Register/unregister any per-session ctl.sock listeners requested by Manager.
+        for cmd in manager.ctl.drain() {
+            match cmd {
+                CtlCmd::Register {
+                    session,
+                    path,
+                    listener,
+                } => {
+                    if let Some(old_tok) = ctl_by_session.remove(&session) {
+                        if let Some((_, old_path, mut old_l)) = ctl_listeners.remove(&old_tok) {
+                            let _ = poll.registry().deregister(&mut old_l);
+                            if old_path != path {
+                                let _ = std::fs::remove_file(old_path);
+                            }
+                        }
+                    }
+                    let mut mio_l = MioListener::from_std(listener);
+                    let ltok = alloc_token(&mut next_token, &conns, &ctl_listeners);
+                    if poll
+                        .registry()
+                        .register(&mut mio_l, ltok, Interest::READABLE)
+                        .is_ok()
+                    {
+                        ctl_by_session.insert(session.clone(), ltok);
+                        ctl_listeners.insert(ltok, (session, path, mio_l));
+                    } else {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+                CtlCmd::Unregister { session } => {
+                    if let Some(old_tok) = ctl_by_session.remove(&session) {
+                        if let Some((_, old_path, mut old_l)) = ctl_listeners.remove(&old_tok) {
+                            let _ = poll.registry().deregister(&mut old_l);
+                            let _ = std::fs::remove_file(old_path);
+                        }
+                    }
+                }
+            }
+        }
+
         if let Err(e) = poll.poll(&mut events, Some(poll_timeout)) {
             if e.kind() == ErrorKind::Interrupted {
                 continue;
@@ -379,6 +442,7 @@ pub fn serve_listener_with_timeouts(
 
         let mut wake_fired = false;
         let mut accept_ready = false;
+        let mut ctl_accept_ready = Vec::new();
         let mut readable = Vec::new();
         let mut writable = Vec::new();
 
@@ -386,6 +450,7 @@ pub fn serve_listener_with_timeouts(
             match ev.token() {
                 LISTENER_TOKEN => accept_ready = true,
                 WAKER_TOKEN => wake_fired = true,
+                tok if ctl_listeners.contains_key(&tok) => ctl_accept_ready.push(tok),
                 tok => {
                     if ev.is_readable() {
                         readable.push(tok);
@@ -408,18 +473,16 @@ pub fn serve_listener_with_timeouts(
                             );
                             continue;
                         }
-                        let mut tok = Token(next_token);
-                        while tok.0 < FIRST_CONN_TOKEN || conns.contains_key(&tok) {
-                            next_token = next_token.wrapping_add(1).max(FIRST_CONN_TOKEN);
-                            tok = Token(next_token);
-                        }
-                        next_token = next_token.wrapping_add(1).max(FIRST_CONN_TOKEN);
+                        let tok = alloc_token(&mut next_token, &conns, &ctl_listeners);
                         if poll
                             .registry()
                             .register(&mut stream, tok, Interest::READABLE)
                             .is_ok()
                         {
-                            conns.insert(tok, Conn::new(stream, handshake_timeout));
+                            conns.insert(
+                                tok,
+                                Conn::new(stream, handshake_timeout, ClientRole::Human),
+                            );
                         }
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -436,6 +499,46 @@ pub fn serve_listener_with_timeouts(
                     }
                     Err(e) => {
                         dwarn!("daemon", "accept: {e}");
+                        break;
+                    }
+                }
+            }
+        }
+
+        for ltok in ctl_accept_ready {
+            while let Some((session, _, l)) = ctl_listeners.get(&ltok) {
+                let accepted = (session.clone(), l.accept());
+                match accepted.1 {
+                    Ok((mut stream, _)) => {
+                        if conns.len() >= max_conns {
+                            dwarn!(
+                                "daemon",
+                                "connection limit ({max_conns}) reached, dropping ctl client"
+                            );
+                            continue;
+                        }
+                        let tok = alloc_token(&mut next_token, &conns, &ctl_listeners);
+                        if poll
+                            .registry()
+                            .register(&mut stream, tok, Interest::READABLE)
+                            .is_ok()
+                        {
+                            conns.insert(
+                                tok,
+                                Conn::new(
+                                    stream,
+                                    handshake_timeout,
+                                    ClientRole::Step {
+                                        session: accepted.0,
+                                    },
+                                ),
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        dwarn!("daemon", "ctl accept ({}): {e}", accepted.0);
                         break;
                     }
                 }
@@ -636,7 +739,12 @@ pub fn serve_listener_with_timeouts(
     }
 
     stop.store(true, Ordering::Release);
+    manager.ctl.detach();
     let _ = notifier.join();
+    for (_, (_, path, mut l)) in ctl_listeners.drain() {
+        let _ = poll.registry().deregister(&mut l);
+        let _ = std::fs::remove_file(path);
+    }
     drop(conns);
     drop(pool);
     Ok(())
@@ -729,7 +837,15 @@ fn process_incoming(
                     }
                 };
                 let req_id = wire.id;
-                match wire.action {
+                let action = match super::dispatch::check_role(manager, wire.action, &conn.role) {
+                    Ok(req) => req,
+                    Err(mut resp) => {
+                        resp.id = req_id;
+                        conn.enqueue_response(&resp);
+                        continue;
+                    }
+                };
+                match action {
                     Request::Watch => {
                         conn.enqueue_response(&ServerResponse {
                             id: req_id,
@@ -824,6 +940,7 @@ fn process_incoming(
                             token: tok,
                             req_id,
                             req,
+                            role: conn.role.clone(),
                             cancel: Arc::clone(&cancel),
                             manager: Arc::clone(manager),
                         };

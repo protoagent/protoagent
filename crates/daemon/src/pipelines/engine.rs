@@ -55,6 +55,33 @@ struct Flight {
     delete_after: Option<Sender<anyhow::Result<()>>>,
 }
 
+/// Per-run tracking for auto-handoff detection and one-reminder-per-turn throttling (`A2`).
+struct IdleTrack {
+    step: usize,
+    attempt: u32,
+    /// handoff file `(mtime, len)` when this step attempt began (so stale files from attempt 0
+    /// do not auto-close attempt 1)
+    initial_stamp: Option<(std::time::SystemTime, u64)>,
+    /// `turn_seq` for which we already reminded or delivered `pending_input`
+    handled_turn: Option<u64>,
+}
+
+fn file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let md = std::fs::metadata(path).ok()?;
+    Some((md.modified().ok()?, md.len()))
+}
+
+fn handoff_file_path(run: &Run, step: usize) -> PathBuf {
+    Path::new(&pipeline::run_dir(run)).join(format!("handoff-{}.md", run.pipeline.steps[step].id))
+}
+
+fn is_agent_step(run: &Run, step: usize) -> bool {
+    matches!(
+        run.pipeline.steps[step].kind,
+        StepKind::Role { .. } | StepKind::Agent { .. }
+    )
+}
+
 pub(super) struct Engine {
     m: Arc<Manager>,
     /// run.json path → state of every run that is not over
@@ -65,6 +92,8 @@ pub(super) struct Engine {
     deleting: HashSet<PathBuf>,
     /// bounded overflow of `Stop` jobs when the cleanup pool queue is temporarily full
     pending_stops: VecDeque<String>,
+    /// in-memory per-run auto-handoff / reminder tracking for the active agent step
+    idle_track: HashMap<PathBuf, IdleTrack>,
     next_gen: u64,
     runs_json: PathBuf,
     /// internal completion channel (unbounded: bounded by `active` + `deleting` workers)
@@ -85,6 +114,7 @@ impl Engine {
             in_flight: HashMap::new(),
             deleting: HashSet::new(),
             pending_stops: VecDeque::new(),
+            idle_track: HashMap::new(),
             next_gen: 1,
             runs_json,
             done_rx,
@@ -106,8 +136,16 @@ impl Engine {
                     Err(_) => return,
                 },
                 recv(rx) -> msg => match msg {
-                    Ok(Msg::Event(path, ev)) => self.feed(&path, ev),
+                    Ok(Msg::Event(path, ev)) => {
+                        if needs_tree_capture(&ev) {
+                            self.capture_tree(&path);
+                        }
+                        self.feed(&path, ev);
+                    }
                     Ok(Msg::Durable(path, ev, ack)) => {
+                        if needs_tree_capture(&ev) {
+                            self.capture_tree(&path);
+                        }
                         self.feed_ack(&path, ev, Some(&ack));
                         // an event for a run that is over changes nothing: still answered
                         let _ = ack.try_send(());
@@ -144,6 +182,7 @@ impl Engine {
                             dwarn!("engine", "reopen {a}: {e:#}");
                         }
                     }
+                    self.init_idle_track(&path, run.cursor);
                 }
             }
             self.feed(&path, Event::Recover);
@@ -191,29 +230,194 @@ impl Engine {
             let Some(run) = self.active.get(&path) else {
                 continue;
             };
-            let StepState::Running { assignment, .. } = &run.steps[run.cursor].state else {
+            let (StepState::Running { assignment, .. }, had_pending_input) = (
+                &run.steps[run.cursor].state,
+                run.steps[run.cursor].pending_input.is_some(),
+            ) else {
                 continue;
             };
+            let assignment = assignment.clone();
             // a few fields, not a clone of the whole `SessionInfo`
-            let state = self.m.reg.get(assignment).map(|s| s.step_state());
-            let ev = match state {
-                Ok((status, idle, waiting, exit_code)) => Event::Session {
-                    assignment: assignment.clone(),
-                    alive: matches!(status, Status::Running | Status::Restarting),
-                    idle,
-                    waiting,
-                    exit_code: Some(exit_code),
-                },
+            let (ev, alive, idle, waiting, turn_seq) = match self.m.reg.get(&assignment) {
+                Ok(s) => {
+                    let (status, idle, waiting, exit_code, turn_seq) = s.step_state();
+                    let alive = matches!(status, Status::Running | Status::Restarting);
+                    (
+                        Event::Session {
+                            assignment: assignment.clone(),
+                            alive,
+                            idle,
+                            waiting,
+                            exit_code: Some(exit_code),
+                        },
+                        alive,
+                        idle,
+                        waiting,
+                        turn_seq,
+                    )
+                }
                 // the session was deleted under the run
-                Err(_) => Event::Session {
-                    assignment: assignment.clone(),
-                    alive: false,
-                    idle: false,
-                    waiting: false,
-                    exit_code: None,
-                },
+                Err(_) => (
+                    Event::Session {
+                        assignment: assignment.clone(),
+                        alive: false,
+                        idle: false,
+                        waiting: false,
+                        exit_code: None,
+                    },
+                    false,
+                    false,
+                    false,
+                    0,
+                ),
             };
+            if !alive {
+                self.capture_tree(&path);
+            }
             self.feed(&path, ev);
+            self.check_idle_handoff(
+                &path,
+                &assignment,
+                alive,
+                idle,
+                waiting,
+                turn_seq,
+                had_pending_input,
+            );
+        }
+    }
+
+    fn init_idle_track(&mut self, path: &Path, step: usize) {
+        let Some(run) = self.active.get(path) else {
+            return;
+        };
+        if !is_agent_step(run, step) {
+            self.idle_track.remove(path);
+            return;
+        }
+        let attempt = run.steps[step].attempt;
+        let initial_stamp = if attempt == 0 {
+            None
+        } else {
+            file_stamp(&handoff_file_path(run, step))
+        };
+        self.idle_track.insert(
+            path.to_path_buf(),
+            IdleTrack {
+                step,
+                attempt,
+                initial_stamp,
+                handled_turn: None,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_idle_handoff(
+        &mut self,
+        path: &Path,
+        assignment: &str,
+        alive: bool,
+        idle: bool,
+        waiting: bool,
+        turn_seq: u64,
+        had_pending_input: bool,
+    ) {
+        if !(alive && idle && !waiting && turn_seq > 0) {
+            return;
+        }
+        let (step, attempt, requires_verdict, handoff_path) = {
+            let Some(run) = self.active.get(path) else {
+                return;
+            };
+            if run.state != RunState::Running {
+                return;
+            }
+            let i = run.cursor;
+            if !is_agent_step(run, i) {
+                return;
+            }
+            let running_same = matches!(
+                &run.steps[i].state,
+                StepState::Running { assignment: a, .. } if a == assignment
+            );
+            if !running_same || run.steps[i].pending_input.is_some() {
+                return;
+            }
+            (
+                i,
+                run.steps[i].attempt,
+                run.pipeline.steps[i].verdict,
+                handoff_file_path(run, i),
+            )
+        };
+        let needs_init = self
+            .idle_track
+            .get(path)
+            .is_none_or(|t| t.step != step || t.attempt != attempt);
+        if needs_init {
+            self.init_idle_track(path, step);
+        }
+        if had_pending_input {
+            if let Some(track) = self.idle_track.get_mut(path) {
+                track.handled_turn = Some(turn_seq);
+                track.initial_stamp = file_stamp(&handoff_path);
+            }
+            return;
+        }
+        let cur_stamp = file_stamp(&handoff_path);
+        let (is_fresh, already_handled) = match self.idle_track.get(path) {
+            Some(track) => (
+                !requires_verdict && cur_stamp.is_some() && cur_stamp != track.initial_stamp,
+                track.handled_turn == Some(turn_seq),
+            ),
+            None => return,
+        };
+        if is_fresh {
+            self.capture_tree(path);
+            self.feed(
+                path,
+                Event::Handoff {
+                    assignment: assignment.to_string(),
+                },
+            );
+        } else if !already_handled {
+            let reminder = if requires_verdict {
+                "Reminder: submit a verdict with `protoagent handoff --verdict ok` or `protoagent handoff --verdict reject --finding \"<issue>\"` (or `--findings-file` inside run_dir).".to_string()
+            } else {
+                format!(
+                    "Reminder: write your handoff summary to {} and run `protoagent handoff` (or `protoagent handoff --blocked \"<reason>\"`).",
+                    handoff_path.display()
+                )
+            };
+            if self.try_send_input(assignment, &reminder) {
+                if let Some(track) = self.idle_track.get_mut(path) {
+                    track.handled_turn = Some(turn_seq);
+                }
+            }
+        }
+    }
+
+    fn capture_tree(&mut self, path: &Path) {
+        if !self.load(path) {
+            return;
+        }
+        let Some(run) = self.active.get(path) else {
+            return;
+        };
+        if over(run) {
+            return;
+        }
+        let exec_dir = if run.worktree.is_empty() {
+            PathBuf::from(&run.workdir)
+        } else {
+            PathBuf::from(&run.worktree)
+        };
+        let Ok(hash) = pipeline::tree::fingerprint(&exec_dir) else {
+            return;
+        };
+        if !hash.is_empty() && hash != run.tree {
+            self.feed(path, Event::Tree(hash));
         }
     }
 
@@ -237,6 +441,7 @@ impl Engine {
         self.dispatch_actions(path, acts);
         if self.active.get(path).is_some_and(over) {
             self.active.remove(path);
+            self.idle_track.remove(path);
             self.save_index();
         }
     }
@@ -393,23 +598,26 @@ impl Engine {
         }
     }
 
-    fn exec_input(&mut self, path: &Path, assignment: String, text: String) {
-        let target = self.m.reg.get(&assignment).ok().filter(|s| {
+    fn try_send_input(&self, assignment: &str, text: &str) -> bool {
+        let target = self.m.reg.get(assignment).ok().filter(|s| {
             let i = s.snapshot();
             i.status == Status::Running && i.idle && i.waiting_since.is_empty()
         });
-        let sent = match target {
+        match target {
             Some(s) if s.headless => {
-                let line = s.kind.headless_user_message(&text);
-                self.m.session_write(&assignment, line.as_bytes()).is_ok()
+                let line = s.kind.headless_user_message(text);
+                self.m.session_write(assignment, line.as_bytes()).is_ok()
             }
             Some(_) => {
-                self.m.session_write(&assignment, text.as_bytes()).is_ok()
-                    && self.m.session_write(&assignment, b"\r").is_ok()
+                self.m.session_write(assignment, text.as_bytes()).is_ok()
+                    && self.m.session_write(assignment, b"\r").is_ok()
             }
             None => false,
-        };
-        if !sent {
+        }
+    }
+
+    fn exec_input(&mut self, path: &Path, assignment: String, text: String) {
+        if !self.try_send_input(&assignment, &text) {
             // not idle any more: keep it for the next idle Session
             self.update(path, |r| {
                 let i = r.cursor;
@@ -442,22 +650,61 @@ impl Engine {
                 },
                 String::new(),
             ),
-            Action::CreateStep { step, spec } => (
-                FlightKind::CreateStep(step),
-                StepJob::CreateStep(Box::new(CreateStepJob {
-                    path: path.to_path_buf(),
-                    gen,
-                    step,
-                    pipeline_name: run.pipeline.name.clone(),
-                    is_run: matches!(run.pipeline.steps[step].kind, StepKind::Run { .. }),
-                    workdir: run.workdir.clone(),
-                    run_id: run.id.clone(),
-                    worktree: run.worktree.clone(),
-                    branch: run.branch.clone(),
-                    spec,
-                })),
-                String::new(),
-            ),
+            Action::CreateStep { step, mut spec } => {
+                let dir = PathBuf::from(pipeline::run_dir(run));
+                let checks: Vec<(usize, bool)> = (0..step)
+                    .filter(|&j| {
+                        matches!(
+                            run.steps[j].state,
+                            StepState::Done {
+                                assignment: Some(_),
+                                ..
+                            }
+                        )
+                    })
+                    .map(|j| {
+                        let p = dir.join(format!("handoff-{}.md", run.pipeline.steps[j].id));
+                        (j, p.exists())
+                    })
+                    .collect();
+                let changed = checks
+                    .iter()
+                    .any(|&(j, exists)| run.steps[j].has_handoff != Some(exists));
+                if changed {
+                    self.update(path, |r| {
+                        for (j, exists) in checks {
+                            r.steps[j].has_handoff = Some(exists);
+                        }
+                    });
+                }
+                let Some(run) = self.active.get(path) else {
+                    return StartOutcome::Skipped;
+                };
+                if spec.agent != "sh"
+                    && protoagent_core::agent::AgentKind::from_name(&spec.agent)
+                        .caps()
+                        .user_prompt
+                {
+                    spec.prompt = pipeline::render_prompt(run, step);
+                }
+                (
+                    FlightKind::CreateStep(step),
+                    StepJob::CreateStep(Box::new(CreateStepJob {
+                        path: path.to_path_buf(),
+                        gen,
+                        step,
+                        step_id: run.pipeline.steps[step].id.clone(),
+                        pipeline_name: run.pipeline.name.clone(),
+                        workdir: run.workdir.clone(),
+                        run_id: run.id.clone(),
+                        worktree: run.worktree.clone(),
+                        branch: run.branch.clone(),
+                        sandbox: run.pipeline.steps[step].sandbox,
+                        spec,
+                    })),
+                    String::new(),
+                )
+            }
             Action::OpenStep { step, assignment } => {
                 let starting = matches!(
                     &run.steps[step].state,
@@ -565,12 +812,19 @@ impl Engine {
                     return;
                 };
                 match result {
-                    Ok((wt, br)) => {
+                    Ok((wt, br, base)) => {
                         if let Some(reply) = flight.delete_after.take() {
                             self.dispatch_delete(path, reply, None, Some((wt, br)));
                             return;
                         }
-                        self.update(&path, |r| (r.worktree, r.branch) = (wt, br));
+                        self.update(&path, |r| {
+                            r.worktree = wt;
+                            r.branch = br;
+                            if !base.is_empty() {
+                                r.base = base;
+                            }
+                        });
+                        self.capture_tree(&path);
                         self.continue_flight(&path, flight.queued);
                     }
                     Err(e) => {
@@ -661,6 +915,7 @@ impl Engine {
                                     since: now_rfc3339(),
                                 }
                             });
+                            self.init_idle_track(&path, step);
                             self.continue_flight(&path, flight.queued);
                         } else {
                             // the run aborted or moved past this step while OpenStep ran
@@ -738,7 +993,10 @@ impl Engine {
         extra_worktree: Option<(String, String)>,
     ) {
         let run = match self.active.remove(&path) {
-            Some(r) => r,
+            Some(r) => {
+                self.idle_track.remove(&path);
+                r
+            }
             None => match read_run(&path) {
                 Some(r) => r,
                 None => {
@@ -766,6 +1024,18 @@ impl Engine {
             }
         }
     }
+}
+
+fn needs_tree_capture(ev: &Event) -> bool {
+    matches!(
+        ev,
+        Event::Handoff { .. }
+            | Event::Approve
+            | Event::Skip
+            | Event::Resume
+            | Event::Retry
+            | Event::Recover
+    )
 }
 
 fn over(r: &Run) -> bool {

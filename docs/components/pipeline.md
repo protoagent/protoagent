@@ -114,13 +114,15 @@ Exactly one of `role` / `agent` / `run` / `gate` specifies the step kind.
 | `on_fail` | agent, run, gate | id of an **earlier** step to loop back to |
 | `max_attempts` | with `on_fail` | how many times execution can loop back to the `on_fail` target (target's `attempt` counter), default 3 |
 
-**Planned (verification.md P2, P3; tasks V1, V3, V4), not in code:**
-- `requires = ["gate", "review"]` — the step starts only if the listed earlier steps
-  are done and their output is not stale; a forward reference is a `BadRequires` error; human `Skip`
-  counts;
-- `verdict = true` — agent steps only: the step closes with `protoagent handoff --verdict ok|reject
-  --finding "…"`, `handoff` without a verdict fails with `no verdict`. The verdict arrives over the step's
-  `ctl.sock` (orchestration.md §6.1), so V4 waits on A2 and A5.
+- `requires = ["gate", "review"]` — **implemented** (V1, V3): the step starts only if the listed
+  earlier steps are done, fresh on the current worktree tree fingerprint, and (for `verdict = true`
+  steps unless human-skipped) passed review with `ok`; a forward/unknown reference is a `BadRequires`
+  error;
+- `verdict = true` — **implemented** (V1, V4): agent/role steps only; the step closes with
+  `protoagent handoff --verdict ok|reject --finding "…"` or `--findings-file <run_dir>/findings.json`
+  (strictly validated), `handoff` without a verdict fails with `no verdict`, and findings go into
+  back-edge feedback;
+- `sandbox = true|false` — **implemented** (O1b/A5): overrides the profile's `sandbox: Option<bool>`.
 
 **What counts as a step failure:**
 - agent: `protoagent handoff --blocked`, session exit without handoff, `timeout`;
@@ -157,10 +159,11 @@ needs `--mode auto` or `--dangerously-skip-permissions` to run `protoagent hando
 Both flags are variadic, so `cmd_suffix` places the prompt **before** args (for `agy`, `-i` or `-p`
 in a headless step). For other agents (opencode), the prompt and contract are not rendered (§11, question 1).
 
-**Run-step environment — planned (G2 → A1, V5), not in code:** `PROTOAGENT_RUN_DIR`, `PROTOAGENT_STEP`,
-`PROTOAGENT_ATTEMPT`, `PROTOAGENT_TASK`, `PROTOAGENT_BRANCH`, set in `manager/spawn.rs` from
-`Assignment.step` (decision #175). Until these exist, a script does not know the run directory: it cannot read
-`task.md` and feedback (G4) or write its own handoff.
+**Step environment (implemented: A1, V5, V2, O1):** `PROTOAGENT_CTL`, `PROTOAGENT_RUN_DIR`,
+`PROTOAGENT_STEP`, `PROTOAGENT_ATTEMPT`, `PROTOAGENT_TASK`, `PROTOAGENT_BRANCH`, `PROTOAGENT_BASE`,
+and `PROTOAGENT_TREE`, set in `manager/spawn.rs` from `Assignment.step` and `run.json`. `{base}` also
+renders in agent prompts, and `{handoff}` skips earlier `Done` steps whose `handoff-<id>.md` does
+not exist on disk (`StepRun::has_handoff`, populated by the engine before `CreateStep`).
 
 ### 3.3. Run on Disk
 
@@ -412,18 +415,20 @@ Code gaps (details — FACTORY §4, tasks — FACTORY §7):
 
 | G | What | Task |
 |---|---|---|
-| G2, G3, G4 | no run-step environment; `{handoff}` may point to a missing file; run step receives no feedback | A1 (verification.md V5) |
-| G5, G6 | no handoff-file check; CLI stays silent on handoff failure | A2 |
-| G9 | sessions of completed steps and finished runs are not stopped | A3 |
-| G11 | trust does not cover `agents.d` and role args | A4 |
-| G10, G18 | socket does not distinguish human from agent; agent inherits env secrets | A5 = orchestration.md §6.1 (O1, O1b, O2) |
-| G7 | `waiting` consumes the step `timeout` | A6 |
-| G17 | orphan assignment after crash in `CreateStep` | A7 |
-| G13 | Claude trust dialog for the worktree directory | A8 |
-| G12 | two runs in the same checkout without worktree | A10 |
+| G2, G3, G4 | no run-step environment; `{handoff}` may point to a missing file; run step receives no feedback | **done** (A1 / V5, `pipeline-hardening` Wave 1) |
+| G5, G6 | no handoff-file check; CLI stays silent on handoff failure | **done** (A2, `pipeline-hardening` Wave 2: auto-handoff + 1 reminder/turn, 5s ack + non-zero exit) |
+| G9 | sessions of completed steps and finished runs are not stopped | **done** (A3, `pipeline-hardening` Wave 2: `stop_all()` on `Done`/`Failed`/`Aborted`) |
+| G11 | trust does not cover `agents.d` and role args | **done** (A4, `pipeline-hardening` Wave 4: `Trusted.profiles` & `Trusted.roles`, reverified on every step) |
+| G10, G18 | socket does not distinguish human from agent; agent inherits env secrets | **done** (A5 = O0/O1/O1b/O2, `pipeline-hardening` Wave 5: `ctl.sock` + `crates/sys/src/sandbox.rs`) |
+| G7 | `waiting` consumes the step `timeout` | **done** (A6, `pipeline-hardening` Wave 2: `StepRun::waiting_since`) |
+| G17 | orphan assignment after crash in `CreateStep` | **done** (A7, `pipeline-hardening` Wave 2: orphan reuse in `CreateStep`) |
+| G13 | Claude trust dialog for the worktree directory | **done** (A8, `pipeline-hardening` Wave 4: documented in §12) |
+| G12 | two runs in the same checkout without worktree | **done** (A10, `pipeline-hardening` Wave 2: `warning` log & history item) |
 | G8 | re-running a run step after a crash | rule §3.4, not enforced in code |
 
-New step fields `requires`, `verdict`, and verdict metrics — verification.md V1–V6.
+Verification primitives `requires`, tree fingerprint (`core::pipeline::tree`), `verdict` (`core::pipeline::verdict`),
+and verification metrics (`verdicts`, `stale`, `skips`, prefix-grouped `failures`) are implemented
+(V1–V6, `pipeline-hardening` Waves 1, 3, 6).
 
 **Retro** is an agent step in the user's pipeline; there is no dedicated feature. `aggregate(runs)`
 reads only `run.json`, without touching the clock: `states` by state; `steps[id].attempts` /
@@ -486,6 +491,20 @@ in `Action::Input` (text, then separate `\r`), events captured via `Stop` / `Not
 | 5 | `Stop` after interrupting with Esc | **Does not fire** (for 12 s after Esc only `UserPromptSubmit`). Session stays non-`idle` until the next turn, and `pending_input` waits. That fails safe: a human at the terminal presses Esc, and their next turn ends with `Stop`. |
 | 6 | `--add-dir` before positional prompt | **Bug confirmed**: `claude -p --add-dir /r 'prompt'` → "Input must be provided…", prompt was parsed as directories. Putting the prompt before args fixes it. Fixed in `Assignment::cmd_suffix`: prompt goes before args in all sessions. |
 
-Not tested: the trust dialog for a new directory defaults to "No, exit", and `\r` closes
-Claude. Whether a run's worktree inherits repository trust is unknown; if not, an agent step will stall
-on that dialog (G13 → A8).
+### A8 Worktree Folder Trust (2026-12-20, Claude Code 2.1.353, Linux)
+
+Tested with an isolated `CLAUDE_CONFIG_DIR` (`hasCompletedOnboarding: true`, `theme: "dark"`) against a
+temporary git repo `<base>/repo` and sibling worktree `<base>/repo-wt/step1` (matching
+`assignments::add_worktree`'s `<repo>/../<repo>-wt/<slug>` layout), without modifying `~/.claude.json`.
+
+| # | Check | Result |
+|---|---|---|
+| 1 | Interactive PTY, **neither** `<repo>` nor `<wt>` trusted (control) | **Prompts:** `Trust this repository? <repo> Opened from <wt>` with default selection `No, exit` (plain non-worktree folder asks `Trust this folder? <plain>`). |
+| 2 | Interactive PTY, `<repo>` has `hasTrustDialogAccepted: true`, `<wt>` absent | **No prompt** — worktree inherits trust from the main repository root (same for default mode, `--permission-mode acceptEdits`, and `--dangerously-skip-permissions`, which shows its own bypass warning instead). |
+| 3 | Interactive PTY, both `<repo>` and `<wt>` have `hasTrustDialogAccepted: true` | **No prompt.** |
+| 4 | Headless `claude -p --output-format stream-json --verbose`, untrusted `<wt>` | **No trust prompt** — immediately emits `{"type":"system","subtype":"init",...}` (isolated config exited `rc=1` only for missing login). |
+
+**Takeaway for unattended runs:** no per-worktree pre-trust entry is needed. Trusting the main
+repository path once in `~/.claude.json` (`projects[<repo>].hasTrustDialogAccepted = true`) covers
+every fresh sibling worktree created by `add_worktree`; an untrusted repository will stall interactive
+agent steps on the `No, exit` dialog.

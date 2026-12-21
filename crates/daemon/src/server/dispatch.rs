@@ -23,17 +23,78 @@ const HANDLERS: [Handler; 7] = [
     moves,
 ];
 
-pub(super) fn dispatch(manager: &Arc<Manager>, req: Request) -> ServerResponse {
-    let cancel = AtomicBool::new(false);
-    dispatch_cancellable(manager, req, &cancel)
+pub(super) fn check_role(
+    manager: &Arc<Manager>,
+    req: Request,
+    role: &ClientRole,
+) -> Result<Request, ServerResponse> {
+    match role {
+        ClientRole::Step { session } => match req {
+            Request::Handoff {
+                name,
+                blocked,
+                verdict,
+            } if name.is_empty() || name == *session => Ok(Request::Handoff {
+                name: session.clone(),
+                blocked,
+                verdict,
+            }),
+            Request::Notify {
+                name,
+                kind,
+                message,
+                worker,
+            } if name.is_empty() || name == *session => Ok(Request::Notify {
+                name: session.clone(),
+                kind,
+                message,
+                worker,
+            }),
+            Request::Hook { name, raw } if name.is_empty() || name == *session => {
+                Ok(Request::Hook {
+                    name: session.clone(),
+                    raw,
+                })
+            }
+            _ => Err(error_response(&anyhow::Error::new(PermissionDenied(
+                "request not permitted on step session ctl socket".into(),
+            )))),
+        },
+        ClientRole::Human => {
+            if let Request::Handoff { ref name, .. } = req {
+                let is_step = manager.ctl.has(name)
+                    || manager.reg.get(name).ok().is_some_and(|s| {
+                        let wd = s.workdir.to_string_lossy();
+                        protoagent_core::store::read_assignment(std::path::Path::new(&*wd), name)
+                            .is_some_and(|a| !a.run.is_empty())
+                    });
+                if is_step {
+                    return Err(error_response(&anyhow::Error::new(PermissionDenied(
+                        "handoff from a step session is not allowed over the main daemon socket; use PROTOAGENT_CTL"
+                            .into(),
+                    ))));
+                }
+            }
+            Ok(req)
+        }
+    }
 }
 
-pub(super) fn dispatch_cancellable(
+pub(super) fn dispatch(manager: &Arc<Manager>, req: Request) -> ServerResponse {
+    let cancel = AtomicBool::new(false);
+    dispatch_cancellable_with_role(manager, req, &cancel, &ClientRole::Human)
+}
+
+pub(super) fn dispatch_cancellable_with_role(
     manager: &Arc<Manager>,
     req: Request,
     cancel: &AtomicBool,
+    role: &ClientRole,
 ) -> ServerResponse {
-    let mut req = req;
+    let mut req = match check_role(manager, req, role) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
     for handler in HANDLERS {
         match handler(manager, req, cancel) {
             ControlFlow::Break(resp) => return resp,
@@ -122,7 +183,11 @@ fn sessions(
         }
         Request::Delete { name } => wrap_ok(manager.delete(&name)),
         Request::Machine => json_ok(machine(manager)),
-        Request::Handoff { name, blocked } => wrap_ok(manager.handoff(&name, blocked)),
+        Request::Handoff {
+            name,
+            blocked,
+            verdict,
+        } => wrap_ok(manager.handoff(&name, blocked, verdict)),
         other => return ControlFlow::Continue(other),
     };
     ControlFlow::Break(resp)

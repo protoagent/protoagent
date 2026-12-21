@@ -50,6 +50,7 @@ pub fn render_prompt(run: &Run, step: usize) -> String {
     let dir = run_dir(run);
     let id = &run.pipeline.steps[step].id;
     // the nearest earlier step that ended with a session (a gate leaves no handoff)
+    // and whose handoff file exists (or was not yet checked on disk)
     let handoff = run.steps[..step]
         .iter()
         .zip(&run.pipeline.steps)
@@ -61,7 +62,7 @@ pub fn render_prompt(run: &Run, step: usize) -> String {
                     assignment: Some(_),
                     ..
                 }
-            )
+            ) && s.has_handoff != Some(false)
         })
         .map(|(_, p)| format!("{dir}/handoff-{}.md", p.id))
         .unwrap_or_default();
@@ -75,10 +76,18 @@ pub fn render_prompt(run: &Run, step: usize) -> String {
         .replace("{task}", &format!("{dir}/task.md"))
         .replace("{handoff}", &handoff)
         .replace("{feedback}", &feedback)
-        .replace("{run_dir}", &dir);
+        .replace("{run_dir}", &dir)
+        .replace("{base}", &run.base);
     let mut contract = STEP_CONTRACT
         .replace("{run_dir}", &dir)
         .replace("{step}", id);
+    if run.pipeline.steps[step].verdict {
+        contract = format!(
+            "{contract} This step requires a verdict: run `protoagent handoff --verdict ok` or \
+             `protoagent handoff --verdict reject --finding \"<issue>\"` \
+             (or `--findings-file {dir}/findings.json`)."
+        );
+    }
     if headless(run, step) {
         contract = format!("{contract} {HEADLESS_CONTRACT}");
     }
@@ -169,6 +178,40 @@ impl Step {
         }
     }
 
+    fn stop_all(&mut self) {
+        let mut seen = std::collections::BTreeSet::new();
+        for s in &self.r.steps {
+            if let Some(a) = s.state.assignment() {
+                if seen.insert(a.to_string()) {
+                    self.acts.push(Action::Stop {
+                        assignment: a.to_string(),
+                    });
+                }
+            }
+            if let Some(a) = s.prev_assignment.as_deref() {
+                if seen.insert(a.to_string()) {
+                    self.acts.push(Action::Stop {
+                        assignment: a.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn release_step_wait(&mut self, i: usize) {
+        let since = std::mem::take(&mut self.r.steps[i].waiting_since);
+        let (Some(from), Some(to)) = (secs(&since), secs(&self.now())) else {
+            return;
+        };
+        let d = (to - from).max(0);
+        self.r.held_secs += d;
+        if let StepState::Running { since, .. } = &mut self.r.steps[i].state {
+            if let Some(s) = secs(since) {
+                *since = rfc3339(s + d);
+            }
+        }
+    }
+
     fn apply(&mut self, ev: &Event) {
         use RunState::{Aborted, Done, Failed, Paused, Running};
         if matches!(self.r.state, Done | Failed | Aborted) || self.r.cursor >= self.r.steps.len() {
@@ -183,9 +226,34 @@ impl Step {
                     self.check_deadlines();
                 }
             }
+            Event::Tree(hash) => {
+                self.r.tree = hash.clone();
+            }
+            Event::Verdict {
+                assignment,
+                verdict,
+            } => {
+                if self.is_running(assignment) {
+                    self.r.steps[i].verdict = Some(verdict.clone());
+                    if verdict.ok {
+                        self.log(Some(i), "verdict_ok", "");
+                    } else {
+                        let detail = verdict.format_reason();
+                        self.log(Some(i), "verdict_reject", &detail);
+                    }
+                }
+            }
             Event::Handoff { assignment } => {
                 if self.is_running(assignment) {
-                    self.finish(Some(assignment.clone()), "handoff");
+                    let requires_verdict = self.r.pipeline.steps[i].verdict;
+                    match (requires_verdict, self.r.steps[i].verdict.clone()) {
+                        (true, None) => self.fail("no verdict"),
+                        (_, Some(v)) if !v.ok => {
+                            let reason = v.format_reason();
+                            self.fail(&reason);
+                        }
+                        _ => self.finish(Some(assignment.clone()), "handoff"),
+                    }
                 }
             }
             Event::Blocked { assignment, reason } => {
@@ -207,6 +275,13 @@ impl Step {
                     return;
                 }
                 if *alive {
+                    if *waiting {
+                        if running && self.r.steps[i].waiting_since.is_empty() {
+                            self.r.steps[i].waiting_since = self.now();
+                        }
+                    } else if !self.r.steps[i].waiting_since.is_empty() {
+                        self.release_step_wait(i);
+                    }
                     // feedback goes in only now, so it cannot land in a permission dialog
                     if running && *idle && !*waiting {
                         if let Some(text) = self.r.steps[i].pending_input.take() {
@@ -216,6 +291,7 @@ impl Step {
                     }
                     return;
                 }
+                self.release_step_wait(i);
                 let is_run = matches!(self.r.pipeline.steps[i].kind, StepKind::Run { .. });
                 match (is_run, exit_code) {
                     (true, Some(0)) => self.finish(Some(assignment.clone()), "exited"),
@@ -247,6 +323,7 @@ impl Step {
             }
             Event::Skip => {
                 if self.r.state == Paused {
+                    self.release_step_wait(i);
                     self.stop_live();
                     let assignment = match self.cur() {
                         StepState::Starting { assignment }
@@ -259,6 +336,8 @@ impl Step {
                         assignment,
                         ended_at: self.now(),
                     };
+                    self.r.steps[i].tree = self.r.tree.clone();
+                    self.r.steps[i].skipped = true;
                     self.r.state = Running;
                     self.release();
                     self.log(Some(i), "skipped", "");
@@ -267,6 +346,7 @@ impl Step {
             }
             Event::Pause => {
                 if running {
+                    self.release_step_wait(i);
                     self.r.state = Paused;
                     self.hold();
                     self.log(None, "paused", "");
@@ -285,7 +365,7 @@ impl Step {
                 }
             }
             Event::Abort => {
-                self.stop_live();
+                self.stop_all();
                 self.r.state = Aborted;
                 self.log(None, "aborted", "");
             }
@@ -315,10 +395,13 @@ impl Step {
     /// The current step succeeded. While paused the run holds; Resume advances it.
     fn finish(&mut self, assignment: Option<String>, event: &str) {
         let i = self.r.cursor;
+        self.release_step_wait(i);
         self.r.steps[i].state = StepState::Done {
             assignment,
             ended_at: self.now(),
         };
+        self.r.steps[i].tree = self.r.tree.clone();
+        self.r.steps[i].skipped = false;
         self.log(Some(i), event, "");
         if self.r.state == RunState::Running {
             self.advance();
@@ -332,6 +415,7 @@ impl Step {
         } else {
             self.r.state = RunState::Done;
             self.log(None, "done", "");
+            self.stop_all();
             self.notify("done".into());
         }
     }
@@ -343,9 +427,44 @@ impl Step {
         }
     }
 
+    fn check_requires(&self, i: usize) -> Option<String> {
+        fn short(h: &str) -> &str {
+            if h.is_empty() {
+                "none"
+            } else {
+                &h[..h.len().min(7)]
+            }
+        }
+        for req in &self.r.pipeline.steps[i].requires {
+            let Some(j) = self.r.pipeline.steps[..i].iter().position(|s| &s.id == req) else {
+                return Some(format!("missing: {req} is not done"));
+            };
+            if !matches!(self.r.steps[j].state, StepState::Done { .. }) {
+                return Some(format!("missing: {req} is not done"));
+            }
+            if self.r.steps[j].tree != self.r.tree {
+                return Some(format!(
+                    "stale: {req} was checked on {}, the tree is now {}",
+                    short(&self.r.steps[j].tree),
+                    short(&self.r.tree),
+                ));
+            }
+            if self.r.pipeline.steps[j].verdict
+                && !self.r.steps[j].skipped
+                && !self.r.steps[j].verdict.as_ref().is_some_and(|v| v.ok)
+            {
+                return Some(format!("verdict: {req} did not pass review"));
+            }
+        }
+        None
+    }
+
     /// Start step `i` from scratch.
     fn start(&mut self, i: usize) {
         self.r.cursor = i;
+        if let Some(reason) = self.check_requires(i) {
+            return self.fail(&reason);
+        }
         if matches!(self.r.pipeline.steps[i].kind, StepKind::Gate { .. }) {
             self.r.steps[i].state = StepState::Gate { since: self.now() };
             self.hold();
@@ -387,6 +506,9 @@ impl Step {
     /// Make `assignment` the session of step `i` again.
     fn reopen(&mut self, i: usize, assignment: String) {
         self.r.cursor = i;
+        if let Some(reason) = self.check_requires(i) {
+            return self.fail(&reason);
+        }
         self.r.steps[i].state = StepState::Starting {
             assignment: assignment.clone(),
         };
@@ -470,6 +592,7 @@ impl Step {
     /// The current step failed: return via `on_fail` while attempts last, else pause.
     fn fail(&mut self, reason: &str) {
         let i = self.r.cursor;
+        self.release_step_wait(i);
         let assignment = match self.cur() {
             StepState::Starting { assignment } | StepState::Running { assignment, .. } => {
                 Some(assignment.clone())
@@ -527,7 +650,13 @@ impl Step {
                 s.prev_assignment = Some(a.clone());
             }
             s.state = StepState::Pending;
+            s.has_handoff = None;
+            s.waiting_since.clear();
+            s.tree.clear();
+            s.skipped = false;
+            s.verdict = None;
         }
+        self.r.steps[t].verdict = None;
         self.log(Some(t), "returned", &from);
         self.restart(t);
         let is_agent = matches!(
@@ -551,12 +680,14 @@ impl Step {
         let Some(now) = secs(&self.now()) else {
             return;
         };
+        let waiting_held =
+            secs(&self.r.steps[self.r.cursor].waiting_since).map_or(0, |w| (now - w).max(0));
         if let Some(created) = secs(&self.r.created_at) {
             // an open gate holds the clock too
             let holding = secs(&self.r.held_since).map_or(0, |h| (now - h).max(0));
-            let held = self.r.held_secs + holding;
+            let held = self.r.held_secs + holding + waiting_held;
             if now >= created + i64::from(self.r.pipeline.max_minutes) * 60 + held {
-                self.stop_live();
+                self.stop_all();
                 self.r.state = RunState::Failed;
                 let reason = format!("run exceeded {} min", self.r.pipeline.max_minutes);
                 self.log(None, "failed", &reason);
@@ -573,7 +704,8 @@ impl Step {
             (None, StepKind::Run { .. }) => RUN_TIMEOUT.as_secs() as i64,
             (None, _) => AGENT_TIMEOUT.as_secs() as i64,
         };
-        if secs(&since).is_some_and(|s| now >= s.saturating_add(limit)) {
+        if secs(&since).is_some_and(|s| now >= s.saturating_add(limit).saturating_add(waiting_held))
+        {
             self.acts.push(Action::Stop { assignment });
             self.fail(&format!("timeout after {} min", limit / 60));
         }

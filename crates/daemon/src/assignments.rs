@@ -45,24 +45,31 @@ impl Manager {
     /// A pipeline step: an assignment of run `run_id` in the run's `worktree`/`branch`.
     /// Unlike `assignment_new` it ignores the one-live-session-per-role rule, creates no
     /// worktree of its own and does not start; the engine opens it.
+    #[allow(clippy::too_many_arguments)]
     pub fn assignment_new_step(
         &self,
         workdir: &str,
         spec: NewAssignment,
         run_id: &str,
+        step_id: &str,
         worktree: &str,
         branch: &str,
+        sandbox: Option<bool>,
     ) -> anyhow::Result<Assignment> {
         anyhow::ensure!(!run_id.is_empty(), "step assignment without a run id");
-        self.assignment_create(workdir, spec, Some((run_id, worktree, branch)))
+        self.assignment_create(
+            workdir,
+            spec,
+            Some((run_id, step_id, worktree, branch, sandbox)),
+        )
     }
 
-    /// Writes a new assignment file; `step` is (run id, worktree, branch) of a pipeline run.
+    /// Writes a new assignment file; `step` is (run id, step id, worktree, branch, sandbox) of a pipeline run.
     fn assignment_create(
         &self,
         workdir: &str,
         spec: NewAssignment,
-        step: Option<(&str, &str, &str)>,
+        step: Option<(&str, &str, &str, &str, Option<bool>)>,
     ) -> anyhow::Result<Assignment> {
         self.resolve_profile(workdir, &spec.agent)?; // unknown agent fails before anything is written
         let store = Store::open_in(&self.reg.home, workdir)?;
@@ -111,10 +118,16 @@ impl Manager {
         // the slug comes from the unique name; nothing is saved on failure
         let added = add_worktree_for.then(|| add_worktree(&store.workdir, &unique, &id));
         let mut creating = proj_lock.lock().unwrap();
-        let (run, worktree, branch) = match (step, added) {
-            (Some((run, wt, br)), _) => (run.to_string(), wt.to_string(), br.to_string()),
+        let (run, step_id, worktree, branch, sandbox) = match (step, added) {
+            (Some((run, step_id, wt, br, sandbox)), _) => (
+                run.to_string(),
+                step_id.to_string(),
+                wt.to_string(),
+                br.to_string(),
+                sandbox,
+            ),
             (None, Some(added)) => match added {
-                Ok((wt, br)) => (String::new(), wt, br),
+                Ok((wt, br)) => (String::new(), String::new(), wt, br, None),
                 Err(e) => {
                     creating.remove(&unique);
                     return Err(e);
@@ -126,8 +139,10 @@ impl Manager {
         let a = Assignment {
             id,
             run,
+            step: step_id,
             worktree,
             branch,
+            sandbox,
             name: unique.clone(),
             agent: spec.agent,
             agent_session_id: spec.agent_session_id,

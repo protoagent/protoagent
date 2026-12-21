@@ -1,8 +1,8 @@
 //! Bounded worker pool for blocking daemon RPCs (`fs`, `git`, `github`, `control`, etc.)
 //! dispatched from the non-blocking `mio` event loop, with cooperative cancellation on disconnect.
 
-use super::dispatch::dispatch_cancellable;
-use super::ServerResponse;
+use super::dispatch::dispatch_cancellable_with_role;
+use super::{ClientRole, ServerResponse};
 use crate::manager::Manager;
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use protoagent_protocol::Request;
@@ -16,6 +16,7 @@ pub(super) struct RpcJob {
     pub(super) token: mio::Token,
     pub(super) req_id: u64,
     pub(super) req: Request,
+    pub(super) role: ClientRole,
     pub(super) cancel: Arc<AtomicBool>,
     pub(super) manager: Arc<Manager>,
 }
@@ -48,7 +49,12 @@ impl WorkerPool {
                         if job.cancel.load(Ordering::Acquire) {
                             continue;
                         }
-                        let mut resp = dispatch_cancellable(&job.manager, job.req, &job.cancel);
+                        let mut resp = dispatch_cancellable_with_role(
+                            &job.manager,
+                            job.req,
+                            &job.cancel,
+                            &job.role,
+                        );
                         resp.id = job.req_id;
                         if job.cancel.load(Ordering::Acquire) {
                             continue;

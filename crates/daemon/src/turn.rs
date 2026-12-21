@@ -51,6 +51,8 @@ pub struct Turn {
     /// the question the last turn ended on
     question: Option<String>,
     waiting_since: String,
+    /// incremented on every `TurnEnd`, reset on `Start`
+    turn_seq: u64,
 }
 
 /// What clients see: the projected fields, compared without allocating `SessionInfo::default()`.
@@ -63,6 +65,10 @@ impl Turn {
 
     pub fn waiting(&self) -> bool {
         !self.waits.is_empty() || self.question.is_some()
+    }
+
+    pub fn turn_seq(&self) -> u64 {
+        self.turn_seq
     }
 
     /// What the user is asked: a prompt on screen first (the main agent's, then subagents'),
@@ -128,6 +134,7 @@ impl Turn {
                 self.idle_since = now.to_string();
                 self.waits.remove(&Asker::Main);
                 self.question = closing_question(reply).map(one_line);
+                self.turn_seq = self.turn_seq.saturating_add(1);
             }
             // shortcut: a submit or a keystroke cannot say which prompt it answers, so it ends
             // them all; narrow it when a hook reports the answered prompt

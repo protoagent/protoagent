@@ -1,6 +1,6 @@
 # Plan: Agent Orchestration and Human Attention
 
-Version: 0.1 (2026-11-07) · Status: plan, no code
+Version: 0.2 (2026-12-20) · Status: O0/O1/O1b/O2 implemented (`pipeline-hardening` Wave 5); O3–O12 planned
 Links: [`pipeline.md`](pipeline.md) (pipeline engine), [`../FACTORY.md`](../FACTORY.md) 0.3 (factory,
 gaps G1–G19, stages A/B, `pr-merge`), [`../ui/SYSTEM.md`](../ui/SYSTEM.md) §5 (needs-me), [`verification.md`](verification.md)
 (fingerprint, `requires`, verdicts — §8).
@@ -177,6 +177,10 @@ One mechanism closes: fleet bypass (no keys or tunnel socket), G10 (no main sock
 G18 (no secrets). Sandboxing is a profile property: `sandbox = true` on `claude`, `opencode`,
 and run steps (a gate runs agent-written tests: that is untrusted code too); `sandbox = false`
 on `shell` and explicitly marked trusted steps (`pr.sh`, which needs a GitHub token).
+Agent profiles in `agents.d/*.toml` declare their own extra writable state directories via
+`sandbox_writable = [...]` (relative paths resolve under `$HOME`; absolute paths are used as-is)
+and extra host env vars via `sandbox_env = [...]`, so any agent client (`claude`, `codex`,
+`opencode`, `agy`, or custom profiles) works under `sandbox = true` without daemon code changes.
 
 ### 6.2. Origin-based permissions (O2)
 
@@ -289,10 +293,10 @@ Each item is a separate issue, branch, PR, `./scripts/ci.sh`. A/B references are
 
 | # | What | Depends on | Test |
 |---|---|---|---|
-| O0 | Manual sandbox verification on macOS and Linux: Claude Code (login, API, hooks), `cargo test`, git in worktree inside profile; see what breaks | — | profile allowlist in §6.1; answer to §11 item 5 |
-| O1 | Per-session `ctl.sock`, `PROTOAGENT_CTL`, per-role request set; CLI uses it when set | — | `run approve` over step's `ctl.sock` → denied; `handoff` via main socket from a step disallowed |
-| O1b | Session sandbox (Seatbelt / bubblewrap), `sandbox` on profile and step, env allowlist | O0, O1 | from step session `connect` to main socket, `~/.ssh`, `nodes/*.sock` → denied; `--node B run approve` → denied |
-| O2 | Permissions per table §6.2 — `ctl.sock` request sets by role; together with O1b closes G10 and G18 (this is FACTORY A5) | O1 | `run approve` from a step session → error |
+| O0 | Sandbox policy & verification: Linux `bwrap` required (explicit error if missing, no fallback); macOS Seatbelt allows Keychain while `gh` token lives in `~/.protoagent/gh-token` (`0600`) | **done** (Wave 5) |
+| O1 | Per-session `<home>/ctl/<session>.sock`, `PROTOAGENT_CTL`, dynamic `mio` registration (`server/ctl.rs`), CLI routes through `PROTOAGENT_CTL` | **done** (Wave 5) |
+| O1b | Session sandbox (`crates/sys/src/sandbox.rs`), `sandbox: Option<bool>` on `Profile`/`Step`/`Assignment`, secret-free env allowlist | **done** (Wave 5) |
+| O2 | Role-scoped permissions (`ClientRole::Human` vs `Step`): `Approve`/`Skip`/`RunStart(trust)`/`GithubMerge`/`Watch`/`Attach`/foreign `Handoff` return `ERR_DENIED` on `ctl.sock`; step `Handoff` denied on main socket | **done** (Wave 5) |
 | O3 | `pipelines check`; diff in trust dialog; A4 | A4 | broken TOML → `SpecError` with step; role edit invalidates trust |
 | O4 | `NeedItem` in daemon, fleet-wide, with id; engine Notify writes to it; reply by id | — | gate on unloaded project is visible; stale id rejected |
 | O5 | Notifications and ordering §7.2; `gate_timeout` | O4, A6 | gate → notification; expired → outcome `timeout` |
@@ -333,5 +337,8 @@ O9; O10 after B4. Verification: V1 → V2 → V3 do not wait on O-stages (yield 
    a session; revisit after O9.
 4. Where is the boundary of "risky" for gates: `critical.sh` only, or also a risk class on the ticket
    (FACTORY §9 item 3)?
-5. macOS: Claude Code stores its login in Keychain, and the `gh` token may live there too. Can
-   Seatbelt allow access to one while blocking the other, or should the `gh` token be moved out of Keychain? (O0)
+5. ~~macOS Keychain vs `gh` token~~ Decided (`pipeline-hardening` Wave 5): keep the `gh` token in a
+   dedicated separate file (`~/.protoagent/gh-token`, mode `0600`), exposed only to trusted
+   unsandboxed steps (`sandbox = false`, e.g. `pr.sh`/`merge.sh`). Seatbelt keeps Keychain reachable
+   for Claude Code login while explicitly denying `~/.protoagent/gh-token`. On Linux, `bwrap` is
+   mandatory for `sandbox = true` and fails explicitly if missing (no unsandboxed fallback).

@@ -48,6 +48,9 @@ pub struct Assignment {
     /// its resume after a daemon restart
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub run: String,
+    /// step id of the pipeline run (`Step::id`); empty for non-pipeline assignments
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub step: String,
     /// title set by the user (Rename); shown instead of the conversation's title
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
@@ -65,6 +68,9 @@ pub struct Assignment {
     /// (`--resume-session-at`); "" forks the whole conversation. Read on the fork's first start
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub fork_at: String,
+    /// OS sandbox override for this assignment (`Some(true)` enforces sandbox; `Some(false)` disables it)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<bool>,
 }
 
 impl Assignment {
