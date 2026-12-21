@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.24] - 2026-12-21
+
+### Highlights
+- **Unified Markdown typography (`Geist` Italic & calm slate links):** embedded `Geist` italic and semibold-italic faces (Latin + Cyrillic) for prose emphasis and preview tabs, introduced desaturated slate links with resting/hover underlines, borderless translucent inline code, and `~~strikethrough~~` rendering in the headless feed.
+- **Virtualized tab strips & flicker-free tab colour tags:** overflowing terminal tab strips now render only visible tabs using zero-layer `w::tab_box` and generalized `w::clip`, eliminating transparent border seams, multi-node colour leaks, and 1-frame save flicker.
+- **In-tab file links:** clicking text `file://` artifacts, Markdown links, or terminal OSC-8 links now opens them directly in the `Files` workspace tab beside your active tab instead of spawning a separate OS window.
+
+### Changed
+- Unify Markdown typography across Headless Feed, PR Viewer, and Files Preview with embedded `Geist-Italic`/`Geist-SemiBoldItalic` (plus `GeistUi` symbol merges), unified `MD_LINK`/`MD_LINK_UNDERLINE`/`MD_CODE_BG`/`SELECTION_BG` tokens, and underline/strikethrough drawing in `SelectableRich` ([#844](https://github.com/protoagent/protoagent/pull/844)).
+
+### Performance & Scalability
+- Virtualize overflowing terminal tab strips (`strip::Layout::visible`), generalize `w::clip`, replace per-tab `Stack` layers with zero-layer `w::tab_box`, fix 1 px transparent border cutouts in `components::edge`, and scope `RailUi::tab_colors` by `SessionKey` with optimistic/tombstone tracking to prevent cross-node colour leaks and flicker ([#846](https://github.com/protoagent/protoagent/pull/846)).
+
+### Stability & Bug Fixes
+- Route text `file://` artifacts, feed Markdown links, and terminal OSC-8 links through a shared `open_url_msg` helper into the main `Files` workspace tab (inserting new inner tabs right after the active tab), drop the legacy `OpenInWindow` path, and fix focus/`return_to` handling when `Files` is already detached in an auxiliary OS window ([#847](https://github.com/protoagent/protoagent/pull/847)).
+
 ## [0.8.23] - 2026-12-20
 
 ### Highlights
@@ -102,6 +118,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Address remaining post-audit follow-ups across core, daemon, and UI ([#806](https://github.com/protoagent/protoagent/pull/806)).
 - Resolve macOS CI failures: scope GitHub poller `Condvar` per `Poller`, avoid `setsockopt(SO_RCVTIMEO/SO_SNDTIMEO)` after peer close in `attach_lag` and `Connection::handshake`, and route remaining daemon test `git` helpers through `protoagent_sys::output` ([#807](https://github.com/protoagent/protoagent/pull/807)).
 
+[0.8.24]: https://github.com/protoagent/protoagent/compare/v0.8.23...v0.8.24
 [0.8.23]: https://github.com/protoagent/protoagent/compare/v0.8.22...v0.8.23
 [0.8.22]: https://github.com/protoagent/protoagent/compare/v0.8.21...v0.8.22
 [0.8.21]: https://github.com/protoagent/protoagent/compare/v0.8.20...v0.8.21
