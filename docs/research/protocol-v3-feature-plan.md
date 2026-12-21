@@ -23,6 +23,7 @@
 - **Compression:** `zstd` (`FLAG_COMPRESSED`, `bit 1`) applied only when payload `>= 4 KiB` **and** compressed output is strictly smaller than the input. Receivers enforce a `16 MiB` streaming decompression cap.
 - **Request names:** Keep existing `snake_case` `Request` action names (zero dual-parser churn between v2 and v3).
 - **Multiplexing & anti-HoL:** 2-lane outbound scheduler (high-priority control/RPC/`WatchDelta`/`Attach` JSON events over round-robin `Attach` binary chunks `<= 32 KiB`) + per-stream credit flow control (`512 KiB` initial window) with isolated `RstStream("slow_consumer")`.
+- **Half-open TCP & liveness detection:** Host sleep or network drops leave established TCP sockets half-open with no OS `EOF`. Every layer enforces bounded liveness: `Transport::shutdown()` unblocks stalled readers; `MuxClient` runs an active `Ping`/`Pong` watchdog (`5 s` interval, `15 s` timeout); daemon `ConnState::MuxV3` answers `Ping` immediately on `high_tx` and evicts silent dead peers; `TcpTlsTransport` bounds connect + TLS handshake; and SSH `nodes::ssh()` / `nodes::probe()` enforce `ServerAliveInterval`/`ServerAliveCountMax`, wall-clock timeout, and `Cmd::Retry`/`Cmd::Stop` cancellation.
 - **Transport & Security:** Pluggable client `Transport` trait, daemon `mio` static-dispatch `PeerStream`, TCP+TLS (`rustls` + SHA-256 cert fingerprint pinning / TOFU), mandatory Bearer token (`subtle`, `~/.protoagent/auth.token` mode `0600`), centralized ACL (`ERR_DENIED`), plaintext TCP forbidden off-loopback.
 - **Typed DTOs & Schema:** Move remaining response DTOs into `protoagent-protocol::types` (no `protocol → core` dependency) with an optional `schema` feature (`schemars`).
 - **Explicitly deferred (Phase 5):** WebSocket transport (`ws://127.0.0.1` / `wss://`) and Web UI clients are out of scope for `#774` Phases 1–4.
@@ -56,6 +57,8 @@
     - `MAX_UNCOMPRESSED_FRAME: usize = 16 * 1024 * 1024`
     - `DEFAULT_INITIAL_WINDOW: u32 = 512 * 1024`
     - `DEFAULT_MAX_STREAMS: u32 = 128`
+    - `PING_INTERVAL: Duration = Duration::from_secs(5)`
+    - `PING_TIMEOUT: Duration = Duration::from_secs(15)`
   - 9-byte header layout: `[u32 LE len][u8 flags][u32 LE stream_id][payload[len]]`.
   - Header validation:
     - Reject any unknown reserved bits (`flags & !FLAGS_KNOWN_V3 != 0`).
@@ -92,11 +95,14 @@
       fn split(self: Box<Self>) -> io::Result<(Box<dyn Read + Send>, Box<dyn Write + Send>)>;
       fn set_read_timeout(&self, t: Option<Duration>) -> io::Result<()>;
       fn set_write_timeout(&self, t: Option<Duration>) -> io::Result<()>;
+      /// Half-closes / aborts both directions so a blocked reader thread wakes up
+      /// deterministically on `MuxClient` drop or liveness timeout (half-open TCP).
+      fn shutdown(&self) -> io::Result<()>;
       fn is_local_unix(&self) -> bool;
   }
   ```
-  - Default implementation: `UnixTransport(std::os::unix::net::UnixStream)` (`try_clone()` for `split`, `is_local_unix() == true`).
-  - Loopback / in-memory test transport helper under `#[cfg(test)]` (or `test-util` feature) for Phases 2–4.
+  - Default implementation: `UnixTransport(std::os::unix::net::UnixStream)` (`try_clone()` for `split`, `shutdown(Shutdown::Both)` for `shutdown`, `is_local_unix() == true`).
+  - Loopback / in-memory test transport helper under `#[cfg(test)]` (or `test-util` feature) for Phases 2–4 (including a "blackhole / silent peer" mode to simulate half-open TCP).
 
 #### Test matrix (`crates/protocol/tests/protocol_v3_tests.rs`)
 - 9-byte frame roundtrip for binary, JSON, `FLAG_FIN`, `FLAG_CONTROL`, and partial-read incremental decoding.
@@ -157,6 +163,9 @@ enum MuxStream {
 - **Stream IDs & limits:** Enforce odd client-initiated `stream_id`s (monotonic; emit `GoAway { code: StreamExhausted }` before `u32::MAX` wraps). Cap at `MAX_CONCURRENT_STREAMS = 128` and `MAX_IN_FLIGHT_RPCS = 32`.
 - **`WorkerPool` routing:** Add `stream_id: u32` to `RpcJob` / `RpcResult` (`0` for v2) so responses route to the exact `stream_id` and decrement `in_flight_rpcs`.
 - **Cooperative RPC cancel:** `RstStream { stream_id, code: Cancelled }` sets `cancel.store(true, Release)`, removes the stream from `streams`, and discards any late worker result.
+- **Liveness & half-open peer eviction:**
+  - Reply to `ControlFrame::Ping { seq }` immediately by enqueueing `ControlFrame::Pong { seq }` on `high_tx`.
+  - Update `last_rx` on every received frame; if a connection goes completely silent past `3 * PING_TIMEOUT` (e.g., `45 s`) with no inbound frames or pongs, close it and clean up its `Attach` subscriptions so half-open clients after sleep/network drop do not leak daemon state.
 - **2-lane outbound scheduler (anti-HoL):**
   - Drain `high_tx` first whenever the socket is `WRITABLE` (`stream_id == 0` control frames, RPC responses, `WatchDelta`, `AttachEvent::{Gap, Size, TailEnd, Status}`).
   - Only when `high_tx` is empty, pop one stream from `attach_rr`, dequeue `<= 32 KiB` of binary PTY output (if `send_credit > 0`), decrement `send_credit`, and push `stream_id` back to the tail of `attach_rr`.
@@ -175,24 +184,32 @@ enum MuxStream {
 
 ---
 
-### Phase 3 (`#811`) — `MuxClient` and UI Single-Connection-Per-Node
+### Phase 3 (`#811`) — `MuxClient`, Liveness Watchdog, SSH Probe Hardening, and UI Single-Connection-Per-Node
 
-**Crates touched:** `crates/protocol/`, `crates/ui/`.
+**Crates touched:** `crates/protocol/`, `crates/core/`, `crates/ui/`.
 
 #### Files to add / edit
 - `crates/protocol/src/mux.rs` *(new)*:
   - Cloneable `MuxClient` backed by `Arc<MuxInner>` with **1 reader thread + 1 writer thread** on `crossbeam-channel` (**no `tokio`**).
   - `next_stream: AtomicU32` (starts at `1`, step `+2`).
   - `tx: crossbeam_channel::Sender<OutboundFrame>` for writer thread.
+  - `last_rx_ms: AtomicU64` updated by the reader thread on every valid frame (including `Pong`).
   - `streams: Mutex<HashMap<u32, StreamSink>>`:
     - `StreamSink::Rpc(Sender<Result<Response>>)` — bounded(1)
     - `StreamSink::WatchDelta(Sender<WatchDeltaFrame>)` — bounded(64)
     - `StreamSink::Attach(Sender<AttachChunk>)` — bounded(128)
-  - Reader thread handles `stream_id == 0` (`Ping` → immediate `Pong` on `tx`, `RstStream` → drop sink, `GoAway` → mark draining) and dispatches stream frames.
+  - Reader thread handles `stream_id == 0` (`Ping` → immediate `Pong` on `tx`, `Pong` → updates `last_rx_ms`, `RstStream` → drop sink, `GoAway` → mark draining) and dispatches stream frames.
+  - **Active `Ping` / `Pong` liveness watchdog (half-open TCP detection):**
+    - Writer thread uses `rx.recv_timeout(PING_INTERVAL)` (e.g., `5 s`) instead of an unbounded blocking `recv()`.
+    - When `now - last_rx_ms >= PING_INTERVAL`, writer emits `ControlFrame::Ping { seq }` (monotonic `seq`).
+    - When `now - last_rx_ms >= PING_TIMEOUT` (e.g., `15 s`) with no inbound frame or `Pong`, writer treats the link as half-open/dead, calls `Transport::shutdown()` (deterministically unblocking the reader thread without leaking it), marks the client closed, and drains `streams` with an I/O timeout error so callers / UI trigger reconnect immediately.
   - Automatic `WindowUpdate`: `MuxAttachStream` tracks consumed bytes and sends `WindowUpdate` whenever `>= initial_window / 2` (`256 KiB`) is consumed.
-  - Clean `Drop`: dropping `MuxAttachStream`, `MuxWatchStream`, or a timed-out/cancelled RPC handle sends `RstStream(S, Cancelled)` and removes the sink.
-  - Disconnect handling: on EOF/error, clear `streams` so every waiting RPC returns `Err` and every stream handle sees EOF immediately.
+  - Clean `Drop`: dropping `MuxAttachStream`, `MuxWatchStream`, or a timed-out/cancelled RPC handle sends `RstStream(S, Cancelled)` and removes the sink. Dropping the last `Arc<MuxInner>` closes `tx` and calls `Transport::shutdown()` so both threads exit cleanly.
+  - Disconnect handling: on EOF/error/liveness timeout, clear `streams` so every waiting RPC returns `Err` and every stream handle sees EOF immediately.
   - Transparent v2 fallback when `HelloAck.proto == 2`.
+- `crates/core/src/client/nodes.rs` & `crates/core/src/client/tunnel.rs` *(SSH half-open hang fix — can also land independently ahead of `#811`)*:
+  - Add `-o ServerAliveInterval=5 -o ServerAliveCountMax=3` to `nodes::ssh()` (currently only set on `ssh -N` in `tunnel.rs`), covering `probe()`, `upload()`, and remote daemon restarts (`crates/ui/src/daemon.rs` should also share this helper or flags).
+  - Replace the unbounded blocking `ssh().output()` in `nodes::probe()` with a bounded, cancellable child wait (wall-clock deadline + polling `Cmd::Retry` / `Cmd::Stop` in `Supervisor::attempt()`), calling `kill` + `wait` on timeout or cancellation so a half-open `ssh ... protoagent node-info` after host sleep can never wedge `tunnel-<id>` or leave zombie processes.
 - `crates/ui/src/daemon.rs`:
   - Add `static MUX: Mutex<BTreeMap<NodeId, Arc<MuxClient>>>` alongside existing `POOL` (`POOL_MAX_PER_NODE = 4`).
   - Route v3 nodes through the shared `Arc<MuxClient>` (1 socket / 1 SSH channel per node).
@@ -201,12 +218,14 @@ enum MuxStream {
 - `crates/ui/src/termworker.rs`:
   - Attach through `MuxClient::attach(...)` on v3 nodes while keeping existing reconnect-by-cursor and `TermCmd` semantics.
 
-#### Test matrix (`crates/protocol/tests/mux_client.rs`)
+#### Test matrix (`crates/protocol/tests/mux_client.rs`, `crates/daemon/tests/node_tunnel.rs`)
 - Multi-threaded concurrent RPCs + `WatchDelta` + multiple `Attach` handles share 1 connection.
 - Cancelled/dropped RPC emits `RstStream` without disturbing siblings.
 - `WindowUpdate` replenishment streams `> 4 * initial_window` bytes without stalling.
 - Seamless fallback when connecting to a mock v2 daemon.
 - Server disconnect wakes all waiters cleanly with no hung threads.
+- **Half-open / silent peer test:** blackhole transport stops replying (without closing the socket) → `MuxClient` sends `Ping`, hits `PING_TIMEOUT`, calls `Transport::shutdown()`, wakes all blocked RPC/Watch/Attach waiters with `Err`/EOF, and joins reader + writer threads cleanly.
+- **Stalled `node-info` probe test:** fake `ssh` that hangs on `node-info` times out cleanly and is immediately killed/reaped on `Cmd::Retry` / `Cmd::Stop`.
 
 ---
 
@@ -217,7 +236,9 @@ enum MuxStream {
 
 #### 4.1. TCP+TLS with SHA-256 cert fingerprint pinning (`rustls`)
 - Reuse `rustls` (already in `Cargo.lock` via `ureq`); add cert generation crate (e.g. `rcgen`) only after checking `deny.toml`.
-- **Client (`crates/protocol/src/transport.rs`):** `TcpTlsTransport` with custom constant-time SHA-256 `ServerCertVerifier` (TOFU / pinned fingerprint, no system CA requirement), `is_local_unix() -> false`.
+- **Client (`crates/protocol/src/transport.rs`):** `TcpTlsTransport` with custom constant-time SHA-256 `ServerCertVerifier` (TOFU / pinned fingerprint, no system CA requirement), `is_local_unix() -> false`:
+  - Enforce a strict connect + TLS handshake timeout (`TcpStream::connect_timeout` + bounded read/write timeout during `complete_io`, cleared after handshake) so a dead/blackholed peer can never hang connection setup.
+  - Implement `Transport::shutdown()` via `TcpStream::shutdown(Shutdown::Both)` so `MuxClient`'s `Ping`/`Pong` watchdog recovers deterministically from half-open TCP after host sleep or Wi-Fi roaming (without needing OS-specific `#[cfg(target_os)]` TCP keepalive tuning outside `crates/sys`).
 - **Daemon (`crates/daemon/src/server/event_loop.rs`):** replace bare `MioListener` / `MioStream` with static-dispatch enums `ListenerKind` / `PeerStream` (`Unix`, `TcpTls`):
   - `PeerStream::TcpTls { tcp: mio::net::TcpStream, tls: Box<rustls::ServerConnection> }` drives `read_tls` / `process_new_packets` / `write_tls` non-blockingly inside `mio::Poll`.
 - Add optional `--listen-tls <addr>` flag/config on `protoagentd`:
@@ -246,6 +267,7 @@ enum MuxStream {
 - `project:<path>` token allows scoped project and denies other paths.
 - Non-loopback plaintext TCP bind is rejected at startup.
 - `TcpTlsTransport` accepts matching SHA-256 fingerprint and rejects mismatched fingerprint.
+- `TcpTlsTransport` enforces connect/handshake timeout against a silent TCP listener and recovers from half-open silence via `MuxClient` `Ping`/`Pong` + `Transport::shutdown()`.
 - End-to-end multiplexed v3 session (`RPC + WatchDelta + Attach`) over `TcpTlsTransport` with Bearer auth.
 - `cargo test -p protoagent-protocol --features schema` emits valid JSON Schema without depending on `protoagent-core`.
 
@@ -263,6 +285,7 @@ Out of scope until a Web UI / browser / IDE extension is planned. v3 frames map 
 - **Head-of-line blocking:** Always drain `high_tx` before slicing `<= 32 KiB` round-robin chunks from `attach_rr`.
 - **`WindowUpdate` overflow:** Use `checked_add` and cap credit to avoid wraparound.
 - **`rustls` inside `mio`:** Handle `wants_write()`, partial TLS writes, and `WouldBlock` cleanly on every event tick without busy-spinning.
+- **Half-open TCP after sleep / network drop:** Never rely on OS `EOF` or TCP `ConnectTimeout` alone. `nodes::ssh()` must carry `ServerAliveInterval`/`ServerAliveCountMax`, `nodes::probe()` must have a wall-clock timeout and `Cmd::Retry`/`Cmd::Stop` cancellation (with `kill` + `wait`, no zombies), `MuxClient` must drive active `Ping`/`Pong` liveness timeouts and unblock its reader via `Transport::shutdown()`, and `TcpTlsTransport` must bound connect + TLS handshake.
 - **macOS `SO_RCVTIMEO` / `SO_SNDTIMEO`:** Never call `set_*_timeout` after peer close (`EINVAL` on macOS; see PR `#807`).
 - **Daemon reaper `ECHILD` in tests:** Route any test `git` / subprocess helpers executed after `Manager::start_background_tasks()` through `protoagent_sys::output(...)` (see PR `#807`).
 - **Crate dependency direction:** Keep `sys ← protocol ← core ← {daemon, cli, ui}` strictly acyclic.
