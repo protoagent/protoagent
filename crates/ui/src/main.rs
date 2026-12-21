@@ -687,6 +687,7 @@ impl App {
         }
         self.sync_overlay();
         self.sync_visible();
+        task = Task::batch([task, self.flush_pending_ping_pong()]);
         // ui.json is fsynced off the UI thread: at most once a Tick, not on every drag event or keystroke
         if tick {
             task = Task::batch([task, self.save_ui()]);

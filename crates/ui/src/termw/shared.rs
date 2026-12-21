@@ -73,8 +73,12 @@ pub struct TermShared {
     pub dim: Dim,
     /// the size this pane's area holds; differs from `dim` while another client owns the PTY
     want: (u16, u16),
+    /// an unfocused layout change recorded in `want` that has not yet been applied locally or pushed
+    deferred_resize: bool,
     /// size computed by the view from widget bounds; the worker sends it to the PTY
     pub pending_pty: Option<(u16, u16)>,
+    /// deferred `TailEnd` SIGWINCH ping-pong owed once this PTY pane becomes focused and owns the PTY
+    pub pending_ping_pong: bool,
     /// content generation: when it changes, the grid cache is redrawn
     pub gen: u64,
     /// pane is focused: solid cursor (otherwise hollow outline)
@@ -430,7 +434,9 @@ impl TermShared {
             parser: Processor::new(),
             dim,
             want: (cols as u16, rows as u16),
+            deferred_resize: false,
             pending_pty: None,
+            pending_ping_pong: false,
             gen: 0,
             focused: true,
             hover_link: None,
@@ -456,6 +462,8 @@ impl TermShared {
         self.term = Self::fresh_term(&self.dim, &self.clip);
         self.parser = Processor::new();
         self.hover_link = None;
+        // A fresh `TailEnd` follows the Gap snapshot replay.
+        self.pending_ping_pong = false;
         self.touch();
     }
 
@@ -474,15 +482,37 @@ impl TermShared {
         let changed = want != self.want;
         if changed {
             self.want = want;
-            // the daemon echoes the size back (`set_pty`); resizing now saves a frame at the old one
-            self.resize(cols, rows);
-            // Only a focused pane pushes its size to the PTY; unfocused layout changes wait
-            // for focus or user input so background panes do not hijack a shared session.
             if self.focused {
+                self.deferred_resize = false;
+                if (cols, rows) != (self.dim.cols, self.dim.rows) {
+                    // the daemon echoes the size back (`set_pty`); resizing now saves a frame at the old one
+                    self.resize(cols, rows);
+                    self.pending_pty = Some(want);
+                    // A real size change delivers SIGWINCH; avoid a redundant delayed ping-pong.
+                    self.pending_ping_pong = false;
+                    return true;
+                }
+                // PTY already matches `want` (e.g., newly shown tab catching up to `AttachEvent::Size`):
+                // refresh `crop()` without queuing a redundant same-size resize or clearing `pending_ping_pong`.
+                self.touch();
+                return false;
+            }
+            // Keep `dim` at the PTY's size so incoming output parses at the geometry the
+            // program wrote it for and `reclaim()` stays accurate until focus or input.
+            self.deferred_resize = (cols, rows) != (self.dim.cols, self.dim.rows);
+            self.touch();
+            return true;
+        }
+        if self.focused && self.deferred_resize {
+            self.deferred_resize = false;
+            if (cols, rows) != (self.dim.cols, self.dim.rows) {
+                self.resize(cols, rows);
                 self.pending_pty = Some(want);
+                self.pending_ping_pong = false;
+                return true;
             }
         }
-        changed
+        false
     }
 
     /// The size this pane's area holds: what it asks the PTY for.
@@ -496,6 +526,9 @@ impl TermShared {
         if (cols, rows) != (self.dim.cols, self.dim.rows) {
             self.resize(cols, rows);
         }
+        if (cols as u16, rows as u16) == self.want {
+            self.deferred_resize = false;
+        }
     }
 
     /// Top rows of a PTY taller than the pane, left out: the bottom (a TUI's prompt and
@@ -508,6 +541,15 @@ impl TermShared {
     pub fn reclaim(&self) -> Option<(u16, u16)> {
         let dim = (self.dim.cols as u16, self.dim.rows as u16);
         (dim != self.want).then_some(self.want)
+    }
+
+    /// Like [`Self::reclaim`], clearing deferred resize/redraw flags because the caller is
+    /// about to push a genuine PTY size change (which delivers `SIGWINCH`).
+    pub fn take_reclaim(&mut self) -> Option<(u16, u16)> {
+        let want = self.reclaim()?;
+        self.deferred_resize = false;
+        self.pending_ping_pong = false;
+        Some(want)
     }
 
     /// When a synchronized update must be shown even without its ESU (150 ms after BSU).

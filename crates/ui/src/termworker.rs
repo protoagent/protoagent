@@ -366,7 +366,7 @@ impl Worker {
                     Ok(TermCmd::Input(d)) => {
                         self.restart_ok = true;
                         // another client's size is on the PTY: the pane typed into takes it back
-                        if let Some((c, r)) = shared.lock().unwrap().reclaim() {
+                        if let Some((c, r)) = shared.lock().unwrap().take_reclaim() {
                             let _ = stream.send_resize(c, r);
                         }
                         let _ = stream.send_input(&d);

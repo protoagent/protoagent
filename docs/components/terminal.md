@@ -37,10 +37,12 @@ Synchronized output (DEC 2026): BSU…ESU applied atomically; without ESU — di
 
 ## Redraw and Reconnect (Fixing Garbled Layout)
 
-1. attach (cursor 0) → daemon sends screen snapshot (`daemon/screen.rs`: modes, history,
-   cells, cursor — as escape sequences) → `feed`; current size is sent immediately
+1. attach (cursor 0) → daemon sends initial `Size` (after `Gap`, if any), then the screen
+   snapshot (`daemon/screen.rs`: modes, history, cells, cursor — as escape sequences) → `feed`,
+   so the client grid resizes before parsing wrapped lines and relative cursor moves
 2. `tail_end` → **SIGWINCH ping-pong**: resize(cols, rows-1) → 120ms → resize(cols, rows)
-   → TUI redraws for the current size
+   → TUI redraws for the current size (deferred until the pane gains focus with matching PTY
+   geometry when `TailEnd` arrives unfocused or non-owning)
 3. next — live stream. Disconnect → reconnect after 1.5s with cursor (catch-up tail); `Gap`
    (fell behind / log rotated) → `TermShared` is recreated, snapshot arrives
 4. agent exited → header "press any key to resume": key → ensure → resume;
@@ -75,9 +77,11 @@ Synchronized output (DEC 2026): BSU…ESU applied atomically; without ESU — di
 
 ## Resize
 
-- `fit` to widget area size → cols/rows by cell metrics → `term.resize` +
-  `pending_pty`; worker sends `Resize` to PTY on the next cycle (no separate
-  debounce). Tiny intermediate sizes (< 240×120) are ignored — avoids truncating history.
+- `fit` to widget area size → cols/rows by cell metrics. While focused, `term.resize` +
+  `pending_pty` push the new size on the next worker cycle (no separate debounce). While
+  unfocused, `fit` records `want` and keeps the grid at the PTY's size (`deferred_resize`), so
+  incoming output parses accurately and `reclaim()` stays valid until focus or input. Tiny
+  intermediate sizes (< 240×120) are ignored — avoids truncating history.
 
 ## Scrollback
 

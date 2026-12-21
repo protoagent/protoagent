@@ -126,6 +126,15 @@ impl App {
                         if !s.focused {
                             continue;
                         }
+                        if s.pending_ping_pong && s.reclaim().is_none() {
+                            // Let `flush_pending_ping_pong` run the redraw without a redundant
+                            // same-size `pending_pty` racing its 120 ms sleep.
+                            continue;
+                        }
+                        if s.reclaim().is_some() {
+                            // Restoring our size already delivers SIGWINCH.
+                            s.pending_ping_pong = false;
+                        }
                         s.pending_pty = Some(s.want());
                         drop(s);
                         crate::term_cmd(key, crate::TermCmd::Wake);

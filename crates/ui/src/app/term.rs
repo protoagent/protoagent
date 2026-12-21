@@ -243,59 +243,26 @@ impl App {
         match msg {
             TermMsg::Output(_) => Task::none(),
             TermMsg::TailEnd(session) => {
-                if !self.should_ping_pong_tail_end(&session) {
+                if self.shows_feed(&session) {
                     return Task::none();
                 }
-                let Some(t) = self.ws.terms.get(&session) else {
-                    return Task::none();
-                };
-                let shared = std::sync::Arc::clone(&t.shared);
-                let (id, d) = (t.session.id.clone(), Daemon::for_node(&t.session.node));
-                // SIGWINCH ping-pong: forces the TUI to redraw for the current size without
-                // holding a pooled daemon connection across the sleep.
-                perform(
-                    move || {
-                        let (c0, r0) = {
-                            let s = shared.lock().unwrap();
-                            if !s.focused {
-                                return;
-                            }
-                            s.want()
-                        };
-                        if r0 <= 1 {
-                            return;
-                        }
-                        let shrunk = (c0, r0 - 1);
-                        if d.with_conn(|conn| conn.resize(&id, shrunk.0, shrunk.1))
-                            .is_err()
-                        {
-                            return;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(120));
-                        // Re-read: a fit during the sleep updates the restored size. If focus
-                        // moved away during the sleep, still restore when the PTY is still at
-                        // our shrunk size so we never leave it 1 row short — without overwriting
-                        // another client's resize.
-                        let target = {
-                            let s = shared.lock().unwrap();
-                            if s.focused {
-                                Some(s.want())
-                            } else if (s.cols() as u16, s.rows() as u16) == shrunk {
-                                Some((c0, r0))
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some((c, r)) = target {
-                            let _ = d.with_conn(|conn| conn.resize(&id, c, r));
-                        }
-                    },
-                    |_| Msg::Noop,
-                )
+                if self.should_ping_pong_tail_end(&session) {
+                    if let Some(t) = self.ws.terms.get(&session) {
+                        t.shared.lock().unwrap().pending_ping_pong = false;
+                    }
+                    return self.spawn_ping_pong(&session);
+                }
+                if let Some(t) = self.ws.terms.get(&session) {
+                    t.shared.lock().unwrap().pending_ping_pong = true;
+                }
+                Task::none()
             }
             TermMsg::Widget(session, m) => self.on_term_widget(session, m),
             TermMsg::Conn(session, c) => {
                 if let Some(t) = self.ws.terms.get_mut(&session) {
+                    if matches!(c, Conn::Exited { .. } | Conn::Lost) {
+                        t.shared.lock().unwrap().pending_ping_pong = false;
+                    }
                     if let Conn::Exited { status, code } = &c {
                         let text = format!("session {status} (code {code})");
                         t.conn = c.clone();
@@ -566,16 +533,88 @@ impl App {
     }
 
     /// Returns `true` when `TailEnd` should trigger the TUI SIGWINCH ping-pong resize.
-    /// Skipped for headless sessions, unfocused windows/panes, and panes that do not currently
-    /// own the PTY geometry.
+    /// Skipped for headless sessions, exited sessions, unfocused windows/panes, and panes that
+    /// do not currently own the PTY geometry.
     pub(crate) fn should_ping_pong_tail_end(&self, session: &SessionKey) -> bool {
         if self.shows_feed(session) || !self.window_focused {
             return false;
         }
         self.ws.terms.get(session).is_some_and(|t| {
+            if matches!(t.conn, Conn::Exited { .. }) {
+                return false;
+            }
             let s = t.shared.lock().unwrap();
             s.focused && s.reclaim().is_none()
         })
+    }
+
+    /// Spawns a SIGWINCH ping-pong resize for `session` so TUIs repaint their scroll region
+    /// and screen after attach without holding a pooled daemon connection across the sleep.
+    fn spawn_ping_pong(&self, session: &SessionKey) -> Task<Msg> {
+        let Some(t) = self.ws.terms.get(session) else {
+            return Task::none();
+        };
+        let shared = std::sync::Arc::clone(&t.shared);
+        let (id, d) = (t.session.id.clone(), Daemon::for_node(&t.session.node));
+        perform(
+            move || {
+                let (c0, r0) = {
+                    let s = shared.lock().unwrap();
+                    if !s.focused || s.reclaim().is_some() {
+                        return;
+                    }
+                    s.want()
+                };
+                if r0 <= 1 {
+                    return;
+                }
+                let shrunk = (c0, r0 - 1);
+                if d.with_conn(|conn| conn.resize(&id, shrunk.0, shrunk.1))
+                    .is_err()
+                {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                // Re-read: a fit during the sleep updates the restored size. If focus
+                // moved away during the sleep, still restore when the PTY is still at
+                // our shrunk size so we never leave it 1 row short — without overwriting
+                // another client's resize.
+                let target = {
+                    let s = shared.lock().unwrap();
+                    if s.focused {
+                        Some(s.want())
+                    } else if (s.cols() as u16, s.rows() as u16) == shrunk {
+                        Some((c0, r0))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((c, r)) = target {
+                    let _ = d.with_conn(|conn| conn.resize(&id, c, r));
+                }
+            },
+            |_| Msg::Noop,
+        )
+    }
+
+    /// Runs a deferred `TailEnd` ping-pong once the focused pane is eligible again.
+    pub(crate) fn flush_pending_ping_pong(&mut self) -> Task<Msg> {
+        let Some(key) = self.ws.focused_key().cloned() else {
+            return Task::none();
+        };
+        if self
+            .ws
+            .terms
+            .get(&key)
+            .is_some_and(|t| t.shared.lock().unwrap().pending_ping_pong)
+            && self.should_ping_pong_tail_end(&key)
+        {
+            if let Some(t) = self.ws.terms.get(&key) {
+                t.shared.lock().unwrap().pending_ping_pong = false;
+            }
+            return self.spawn_ping_pong(&key);
+        }
+        Task::none()
     }
 
     /// Purely derives composer model catalog and CLI defaults (`--model`, `--effort`) from
@@ -1073,6 +1112,167 @@ mod tests {
             .unwrap()
             .set_pty(120, 40);
         assert!(!app.should_ping_pong_tail_end(&pty_sk));
+
+        // Restore matching PTY size, then mark the session exited.
+        app.ws.terms[&pty_sk].shared.lock().unwrap().set_pty(80, 24);
+        assert!(app.should_ping_pong_tail_end(&pty_sk));
+        app.ws.terms.get_mut(&pty_sk).unwrap().conn = crate::Conn::Exited {
+            status: "stopped".into(),
+            code: 0,
+        };
+        assert!(!app.should_ping_pong_tail_end(&pty_sk));
+    }
+
+    #[test]
+    fn skipped_tail_end_defers_ping_pong_until_focus() {
+        use crate::{workspace::TermScreen, App, NodeId, ProjectKey, ProjectState, TermMsg};
+        use protoagent_core::store::Assignment;
+
+        let mut app = App::default();
+        let pk = ProjectKey::local("/proj");
+        let headless_sk = pk.session("h1");
+        let pty_sk = pk.session("p1");
+        app.states.insert(
+            pk.clone(),
+            ProjectState {
+                node: NodeId::local(),
+                path: "/proj".into(),
+                assignments: vec![
+                    Assignment {
+                        id: "h1".into(),
+                        agent: "claude".into(),
+                        headless: true,
+                        ..Default::default()
+                    },
+                    Assignment {
+                        id: "p1".into(),
+                        agent: "claude".into(),
+                        headless: false,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        app.ws.open(&pk, &pty_sk, None);
+        app.ws.terms.insert(
+            headless_sk.clone(),
+            TermScreen::new(pk.clone(), headless_sk.clone()),
+        );
+
+        // Headless feed never defers a ping-pong.
+        let _ = app.handle_term(TermMsg::TailEnd(headless_sk.clone()));
+        assert!(
+            !app.ws.terms[&headless_sk]
+                .shared
+                .lock()
+                .unwrap()
+                .pending_ping_pong
+        );
+
+        // Unfocused window: TailEnd defers ping-pong.
+        app.window_focused = false;
+        let _ = app.handle_term(TermMsg::TailEnd(pty_sk.clone()));
+        assert!(
+            app.ws.terms[&pty_sk]
+                .shared
+                .lock()
+                .unwrap()
+                .pending_ping_pong
+        );
+
+        // Still unfocused: flush leaves it pending.
+        let _ = app.flush_pending_ping_pong();
+        assert!(
+            app.ws.terms[&pty_sk]
+                .shared
+                .lock()
+                .unwrap()
+                .pending_ping_pong
+        );
+
+        // Unfocused pane inside a focused window: still deferred.
+        app.window_focused = true;
+        app.ws.terms[&pty_sk].shared.lock().unwrap().focused = false;
+        let _ = app.flush_pending_ping_pong();
+        assert!(
+            app.ws.terms[&pty_sk]
+                .shared
+                .lock()
+                .unwrap()
+                .pending_ping_pong
+        );
+
+        // Non-owning PTY geometry: still deferred.
+        app.ws.terms[&pty_sk].shared.lock().unwrap().focused = true;
+        app.ws.terms[&pty_sk]
+            .shared
+            .lock()
+            .unwrap()
+            .set_pty(120, 40);
+        let _ = app.flush_pending_ping_pong();
+        assert!(
+            app.ws.terms[&pty_sk]
+                .shared
+                .lock()
+                .unwrap()
+                .pending_ping_pong
+        );
+
+        // Once focused with matching PTY size, flush consumes the flag.
+        app.ws.terms[&pty_sk].shared.lock().unwrap().set_pty(80, 24);
+        let _ = app.flush_pending_ping_pong();
+        assert!(
+            !app.ws.terms[&pty_sk]
+                .shared
+                .lock()
+                .unwrap()
+                .pending_ping_pong
+        );
+        // Second call is a no-op.
+        let _ = app.flush_pending_ping_pong();
+        assert!(
+            !app.ws.terms[&pty_sk]
+                .shared
+                .lock()
+                .unwrap()
+                .pending_ping_pong
+        );
+
+        // Conn::Lost and Conn::Exited clear any stale deferred ping-pong.
+        app.ws.terms[&pty_sk]
+            .shared
+            .lock()
+            .unwrap()
+            .pending_ping_pong = true;
+        let _ = app.handle_term(TermMsg::Conn(pty_sk.clone(), crate::Conn::Lost));
+        assert!(
+            !app.ws.terms[&pty_sk]
+                .shared
+                .lock()
+                .unwrap()
+                .pending_ping_pong
+        );
+
+        app.ws.terms[&pty_sk]
+            .shared
+            .lock()
+            .unwrap()
+            .pending_ping_pong = true;
+        let _ = app.handle_term(TermMsg::Conn(
+            pty_sk.clone(),
+            crate::Conn::Exited {
+                status: "stopped".into(),
+                code: 0,
+            },
+        ));
+        assert!(
+            !app.ws.terms[&pty_sk]
+                .shared
+                .lock()
+                .unwrap()
+                .pending_ping_pong
+        );
     }
 
     #[test]
