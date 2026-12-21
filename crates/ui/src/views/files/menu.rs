@@ -55,7 +55,10 @@ pub(in crate::views) fn entry_menu<'a>(app: &'a App, e: &'a FileEntry) -> El<'a>
         ));
         c = c.push(item(
             "Open externally",
-            Msg::Files(FilesMsg::Editor(EditorMsg::OpenExternal(e.path.clone()))),
+            Msg::Files(FilesMsg::Editor(EditorMsg::OpenExternal {
+                node: app.files.node.clone(),
+                path: e.path.clone(),
+            })),
         ));
     }
     c = c.push(item(

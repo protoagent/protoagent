@@ -19,6 +19,73 @@ impl App {
                 if self.files.editor.tabs[idx].gen != gen {
                     return Task::none();
                 }
+                let (key, res) = match res {
+                    Ok(LoadedFile::Remapped { path, file }) => {
+                        let new_key = FileTabKey {
+                            node: key.node.clone(),
+                            path: path.clone(),
+                        };
+                        if let Some(existing) = self.files.editor.find_tab(&new_key) {
+                            if existing != idx {
+                                let was_active = self.files.editor.active == Some(idx);
+                                let was_preview = self.files.editor.tabs[idx].preview;
+                                let jump = self.files.editor.tabs[idx].pending_jump.take();
+                                self.files.editor.remove_tab(idx);
+                                let Some(target) = self.files.editor.find_tab(&new_key) else {
+                                    return Task::none();
+                                };
+                                if !was_preview {
+                                    self.files.editor.tabs[target].preview = false;
+                                }
+                                if !was_active {
+                                    if let Some(pos) = jump {
+                                        self.files.editor.tabs[target].pending_jump = Some(pos);
+                                    }
+                                    return Task::none();
+                                }
+                                self.files.editor.blur_active();
+                                self.files.editor.active = Some(target);
+                                let mut jump_task = Task::none();
+                                if let Some((line, col)) = jump {
+                                    if let TabBody::Text(doc) =
+                                        &mut self.files.editor.tabs[target].body
+                                    {
+                                        if doc.is_markdown && doc.md_mode == MdMode::Preview {
+                                            doc.md_mode = MdMode::Split;
+                                        }
+                                        doc.focus_editor();
+                                        jump_task = doc
+                                            .editor
+                                            .update(&CodeMsg::GotoPosition(line, col))
+                                            .map(|m| {
+                                                Msg::Files(FilesMsg::Editor(EditorMsg::Event(m)))
+                                            });
+                                    } else {
+                                        self.files.editor.tabs[target].pending_jump =
+                                            Some((line, col));
+                                    }
+                                } else if let TabBody::Text(doc) =
+                                    &mut self.files.editor.tabs[target].body
+                                {
+                                    if edit && doc.is_markdown && doc.md_mode == MdMode::Preview {
+                                        doc.md_mode = MdMode::Split;
+                                    }
+                                    if !doc.is_markdown || doc.md_mode != MdMode::Preview {
+                                        doc.focus_editor();
+                                    }
+                                }
+                                return Task::batch([self.check_active_tab_external(), jump_task]);
+                            }
+                        }
+                        self.files.editor.tabs[idx].key = new_key.clone();
+                        self.files.editor.tabs[idx].name = std::path::Path::new(&path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or(path);
+                        (new_key, Ok(*file))
+                    }
+                    other => (key, other),
+                };
                 match res {
                     Ok(LoadedFile::Text {
                         text,
@@ -112,6 +179,9 @@ impl App {
                         self.files.editor.sidebar_open = true;
                         self.files.search.open = false;
                         return self.handle_files(FilesMsg::Navigate(dir_path));
+                    }
+                    Ok(LoadedFile::Remapped { .. }) => {
+                        unreachable!("Remapped is unwrapped before body dispatch")
                     }
                     Err(e) => {
                         self.files.editor.tabs[idx].body = TabBody::Error(e.to_string());
@@ -310,6 +380,57 @@ impl App {
         self.fetch_file_for_tab(key, gen, edit)
     }
 
+    pub(in crate::app::files) fn worktree_fallbacks_for(
+        &self,
+        node: &NodeId,
+        path: &str,
+    ) -> Vec<protoagent_core::project::WorktreeFallback> {
+        let mut projects: std::collections::BTreeMap<&str, Vec<&str>> =
+            std::collections::BTreeMap::new();
+        for (pk, state) in &self.states {
+            if pk.node != *node {
+                continue;
+            }
+            let entry = projects.entry(pk.path.as_str()).or_default();
+            for a in &state.assignments {
+                if !a.worktree.is_empty() {
+                    entry.push(a.worktree.as_str());
+                }
+            }
+        }
+        if let Some(nv) = self.nodes.get(node) {
+            for p in &nv.home.cards {
+                projects.entry(p.path.as_str()).or_default();
+            }
+        }
+        let mut ordered: Vec<(&str, Vec<&str>)> = projects.into_iter().collect();
+        ordered.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+        let mut out: Vec<protoagent_core::project::WorktreeFallback> = Vec::new();
+        let mut push_unique = |cand: Option<protoagent_core::project::WorktreeFallback>| {
+            if let Some(fb) = cand {
+                if !out.iter().any(|existing| existing.path == fb.path) {
+                    out.push(fb);
+                }
+            }
+        };
+        for (proj_path, mut worktrees) in ordered {
+            push_unique(protoagent_core::project::worktree_fallback_path(
+                path, proj_path, None,
+            ));
+            worktrees.sort_unstable();
+            worktrees.dedup();
+            for wt in worktrees {
+                push_unique(protoagent_core::project::worktree_fallback_path(
+                    path,
+                    proj_path,
+                    Some(wt),
+                ));
+            }
+        }
+        out
+    }
+
     pub(in crate::app::files) fn fetch_file_for_tab(
         &self,
         key: FileTabKey,
@@ -317,16 +438,12 @@ impl App {
         edit: bool,
     ) -> Task<Msg> {
         let d = Daemon::for_node(&key.node);
-        let req_path = key.path.clone();
-        let ext = std::path::Path::new(&req_path)
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        let image_candidate = is_image_ext(&ext);
-        let svg_candidate = !edit && ext == "svg";
+        let mut req_path = key.path.clone();
+        let fallbacks = self.worktree_fallbacks_for(&key.node, &req_path);
 
         perform(
             move || {
+                let mut remapped: Option<String> = None;
                 let (meta, can_write) = match d.with_conn(|c| {
                     let can_write = c.supports_write_file();
                     match c.stat_file(&req_path) {
@@ -334,28 +451,59 @@ impl App {
                         Err(e) if protoagent_protocol::is_unknown_request(&e) => {
                             Ok((None, can_write))
                         }
-                        Err(e) => Err(e),
+                        Err(orig_err) => {
+                            if should_try_worktree_fallback(&orig_err) {
+                                for fb in &fallbacks {
+                                    if worktree_root_exists_or_unreadable(c, &fb.worktree_root) {
+                                        continue;
+                                    }
+                                    if let Ok(m) = c.stat_file(&fb.path) {
+                                        remapped = Some(fb.path.clone());
+                                        return Ok((Some(m), can_write));
+                                    }
+                                }
+                            }
+                            Err(orig_err)
+                        }
                     }
                 }) {
                     Ok(pair) => pair,
                     Err(e) => return Err(FilesError::Daemon(e.to_string())),
                 };
+                if let Some(ref fb) = remapped {
+                    req_path = fb.clone();
+                }
+                let ext = std::path::Path::new(&req_path)
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let image_candidate = is_image_ext(&ext);
+                let svg_candidate = !edit && ext == "svg";
+                let wrap = |file: LoadedFile| -> LoadedFile {
+                    match remapped.as_ref() {
+                        Some(path) => LoadedFile::Remapped {
+                            path: path.clone(),
+                            file: Box::new(file),
+                        },
+                        None => file,
+                    }
+                };
                 if let Some(m) = meta.as_ref() {
                     if m.is_dir_like() {
-                        return Ok(LoadedFile::Directory(req_path));
+                        return Ok(wrap(LoadedFile::Directory(req_path)));
                     }
                     if image_candidate && m.size > MAX_IMAGE_VIEW_BYTES {
-                        return Ok(LoadedFile::Unsupported {
+                        return Ok(wrap(LoadedFile::Unsupported {
                             reason: format!(
                                 "Image is too large for the built-in viewer ({})",
                                 protoagent_protocol::format_size(m.size)
                             ),
                             size: m.size,
-                        });
+                        }));
                     }
                     // Large text files (> 2 MiB): open in read-only paged mode (64 KiB pages)
                     if !image_candidate && m.size > MAX_EDIT_FILE_BYTES {
-                        return open_large_or_binary(&d, &req_path, m.size);
+                        return open_large_or_binary(&d, &req_path, m.size).map(wrap);
                     }
                 }
 
@@ -369,15 +517,15 @@ impl App {
                     Ok(None) => {
                         let size = meta.as_ref().map_or(max_bytes + 1, |m| m.size);
                         if !image_candidate {
-                            return open_large_or_binary(&d, &req_path, size);
+                            return open_large_or_binary(&d, &req_path, size).map(wrap);
                         }
-                        return Ok(LoadedFile::Unsupported {
+                        return Ok(wrap(LoadedFile::Unsupported {
                             reason: format!(
                                 "File exceeds built-in viewer limit ({})",
                                 protoagent_protocol::format_size(max_bytes)
                             ),
                             size,
-                        });
+                        }));
                     }
                     Err(e) if protoagent_protocol::is_unknown_request(&e) => {
                         return Err(FilesError::UnsupportedDaemon);
@@ -387,28 +535,28 @@ impl App {
 
                 let size = meta.as_ref().map_or(bytes.len() as u64, |m| m.size);
                 if image_candidate {
-                    return Ok(LoadedFile::Image { bytes, size });
+                    return Ok(wrap(LoadedFile::Image { bytes, size }));
                 }
                 if svg_candidate {
-                    return Ok(LoadedFile::Svg { bytes, size });
+                    return Ok(wrap(LoadedFile::Svg { bytes, size }));
                 }
                 if looks_binary(&bytes) {
-                    return Ok(LoadedFile::Unsupported {
+                    return Ok(wrap(LoadedFile::Unsupported {
                         reason: "Binary file — cannot edit as text".into(),
                         size,
-                    });
+                    }));
                 }
                 match String::from_utf8(bytes) {
-                    Ok(text) => Ok(LoadedFile::Text {
+                    Ok(text) => Ok(wrap(LoadedFile::Text {
                         text,
                         mtime_ms: meta.map(|m| m.mtime_ms),
                         size,
                         can_write,
-                    }),
-                    Err(_) => Ok(LoadedFile::Unsupported {
+                    })),
+                    Err(_) => Ok(wrap(LoadedFile::Unsupported {
                         reason: "Non-UTF-8 file — cannot edit safely as UTF-8 text".into(),
                         size,
-                    }),
+                    })),
                 }
             },
             move |res| {
@@ -600,4 +748,27 @@ pub(in crate::app::files) fn decode_full_image(raw: &[u8]) -> Option<(ImageHandl
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     Some((ImageHandle::from_rgba(w, h, rgba.into_raw()), w, h))
+}
+
+/// Returns `true` when a `stat_file` failure looks like a missing path rather than a
+/// permission error or transport failure. Matches `"stat "` so both older daemons (which drop
+/// the OS cause) and newer daemons (which send the full chain) are handled.
+pub(crate) fn should_try_worktree_fallback(err: &anyhow::Error) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("stat ") && !msg.contains("permission denied")
+}
+
+/// Returns `true` when `root` still exists, is unreadable (`permission denied`), or cannot be
+/// checked due to a transport error — preventing false remaps onto `main`.
+fn worktree_root_exists_or_unreadable(
+    c: &mut protoagent_protocol::client::Connection,
+    root: &str,
+) -> bool {
+    match c.stat_file(root) {
+        Ok(_) => true,
+        Err(e) => {
+            let msg = e.to_string().to_ascii_lowercase();
+            msg.contains("permission denied") || !msg.contains("stat ")
+        }
+    }
 }

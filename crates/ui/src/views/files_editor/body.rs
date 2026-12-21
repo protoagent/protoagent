@@ -28,9 +28,10 @@ pub(in crate::views) fn tab_body<'a>(app: &'a App, tab: &'a OpenFileTab) -> El<'
                         Kind::Quiet,
                         false,
                         None,
-                        Msg::Files(FilesMsg::Editor(EditorMsg::OpenExternal(
-                            tab.key.path.clone(),
-                        ))),
+                        Msg::Files(FilesMsg::Editor(EditorMsg::OpenExternal {
+                            node: tab.key.node.clone(),
+                            path: tab.key.path.clone(),
+                        })),
                     ),
                 ]
                 .spacing(SP2),
@@ -57,9 +58,10 @@ pub(in crate::views) fn tab_body<'a>(app: &'a App, tab: &'a OpenFileTab) -> El<'
                         Kind::Primary,
                         false,
                         None,
-                        Msg::Files(FilesMsg::Editor(EditorMsg::OpenExternal(
-                            tab.key.path.clone(),
-                        ))),
+                        Msg::Files(FilesMsg::Editor(EditorMsg::OpenExternal {
+                            node: tab.key.node.clone(),
+                            path: tab.key.path.clone(),
+                        })),
                     ),
                 ]
                 .spacing(SP2),
