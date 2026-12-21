@@ -273,6 +273,7 @@ fn files_editor_tabs_dirty_guard_and_markdown_split() {
 fn files_open_skill_viewer() {
     use crate::app::{ConfigMsg, EditorMsg};
     use protoagent_ui_lib::files_model::MdMode;
+    let _focus = crate::app::lock_editor_focus();
 
     let mut app = live(Screen::Home);
     let (proj_key, _) = busiest(&app);

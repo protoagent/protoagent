@@ -37,8 +37,8 @@ pub(crate) use config::{ConfigMsg, ConfigSection, ConfigUi, NewTemplateKind};
 pub(crate) use daemon::{DaemonMsg, NodeView, BG_TICKS};
 pub(crate) use drag::{DragMsg, RailUi};
 pub(crate) use files::{
-    can_format_config, DiffOverlay, DiffViewMode, EditorDivider, EditorMsg, FileDrag, FilesMsg,
-    FilesUi, InlineAction, OpenFileTab, ReturnDest, TabBody, TextDoc, ThumbKey,
+    can_format_config, open_url_msg, DiffOverlay, DiffViewMode, EditorDivider, EditorMsg, FileDrag,
+    FilesMsg, FilesUi, InlineAction, OpenFileTab, ReturnDest, TabBody, TextDoc, ThumbKey,
 };
 #[cfg(test)]
 pub(crate) use files::{lock_editor_focus, LoadedFile};

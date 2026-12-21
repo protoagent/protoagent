@@ -380,6 +380,7 @@ fn git_diff_markers_conflict_diff_and_readonly_daemon_guard() {
 #[test]
 fn project_quick_open_and_global_search_jump_to_line() {
     use protoagent_protocol::{FileSearchMatch, FindFilesResult, SearchFilesResult};
+    let _focus = lock_editor_focus();
 
     let mut app = App::default();
     let _ = app.ensure_project_files(NodeId::local(), "/proj".into());
@@ -692,100 +693,6 @@ fn typing_during_a_save_keeps_the_tab_dirty() {
     let _ = app.handle_files(FilesMsg::Editor(EditorMsg::Save { force: false }));
     let _ = app.handle_files(saved(false));
     assert!(!app.files.editor.tabs[0].is_dirty());
-}
-
-#[test]
-fn open_file_in_window_reuses_auxiliary_window_without_hijacking_main() {
-    let mut app = App::default();
-    let proj = ProjectKey::local("/proj");
-    let term = SessionKey::local("s1");
-    app.ws.open(&proj, &term, None);
-    app.screen = Screen::Home;
-
-    let _ = app.open_file_tab(NodeId::local(), "/proj/a.rs".into(), false, Some((9, 0)));
-    let win_id = iced::window::Id::unique();
-    let _ = app.open_tab_window_for_test(win_id, SessionKey::files());
-
-    assert_eq!(
-        app.screen,
-        Screen::Home,
-        "main window screen stays untouched"
-    );
-    assert_eq!(
-        app.ws.locate(&term).map(|(at, _)| at.win),
-        Some(workspace::Win::Main),
-        "terminal tab stays in main window"
-    );
-    assert_eq!(
-        app.ws.locate(&SessionKey::files()).map(|(at, _)| at.win),
-        Some(workspace::Win::Os(win_id)),
-        "Files tab opens in auxiliary OS window"
-    );
-    assert_eq!(app.files.editor.tabs[0].pending_jump, Some((9, 0)));
-    assert_eq!(app.window_title(win_id), "a.rs — protoagent");
-
-    // Second file reuses the same auxiliary window and updates its title
-    let _ = app.open_file_tab(NodeId::local(), "/proj/b.md".into(), false, None);
-    let _ = app.open_tab_window_for_test(iced::window::Id::unique(), SessionKey::files());
-    assert_eq!(app.files.editor.tabs.len(), 2);
-    assert_eq!(
-        app.ws.locate(&SessionKey::files()).map(|(at, _)| at.win),
-        Some(workspace::Win::Os(win_id)),
-        "reuses existing auxiliary window"
-    );
-    assert_eq!(app.window_title(win_id), "b.md — protoagent");
-
-    // Focusing Files while it lives in Win::Os does not switch Win::Main's screen
-    app.focus_files_workspace_tab();
-    assert_eq!(app.screen, Screen::Home);
-}
-
-#[test]
-fn open_file_in_window_detaches_only_files_tab_from_main_group() {
-    let mut app = App::default();
-    let proj = ProjectKey::local("/proj");
-    let term = SessionKey::local("s1");
-    app.ws.open(&proj, &term, None);
-    app.ws.open(&proj, &SessionKey::files(), None);
-    app.screen = Screen::Terminal;
-
-    let _ = app.open_file_tab(NodeId::local(), "/proj/lib.rs".into(), false, None);
-    let win_id = iced::window::Id::unique();
-    let _ = app.open_tab_window_for_test(win_id, SessionKey::files());
-
-    assert_eq!(
-        app.ws.locate(&term).map(|(at, _)| at.win),
-        Some(workspace::Win::Main),
-        "sibling terminal tab remains in main window"
-    );
-    assert_eq!(
-        app.ws.locate(&SessionKey::files()).map(|(at, _)| at.win),
-        Some(workspace::Win::Os(win_id)),
-        "Files tab moved to auxiliary window"
-    );
-    assert_eq!(
-        app.files.editor.tabs.len(),
-        1,
-        "editor tabs preserved across detach"
-    );
-}
-
-#[test]
-fn open_file_in_window_falls_back_to_home_when_main_loses_last_tab() {
-    let mut app = App::default();
-    let proj = ProjectKey::local("/proj");
-    app.ws.open(&proj, &SessionKey::files(), None);
-    app.screen = Screen::Terminal;
-
-    let win_id = iced::window::Id::unique();
-    let _ = app.open_tab_window_for_test(win_id, SessionKey::files());
-
-    assert_eq!(
-        app.screen,
-        Screen::Home,
-        "main window falls back from empty Terminal to Home"
-    );
-    assert!(app.ws.area(workspace::Win::Main).is_none());
 }
 
 #[test]
@@ -1161,6 +1068,7 @@ fn open_on_sidebar_visibility_depends_on_origin() {
     let _ = app.handle_files(FilesMsg::Editor(EditorMsg::OpenOn {
         node: NodeId::local(),
         path: "/proj/a.rs".into(),
+        line: None,
     }));
     assert!(!app.files.editor.sidebar_open);
     assert!(!app.files.search.open);
@@ -1173,16 +1081,9 @@ fn open_on_sidebar_visibility_depends_on_origin() {
     let _ = app.handle_files(FilesMsg::Editor(EditorMsg::OpenOn {
         node: NodeId::local(),
         path: "/proj/b.rs".into(),
-    }));
-    assert!(app.files.editor.sidebar_open);
-
-    // OpenInWindow hides the sidebar so auxiliary editor windows focus on the file.
-    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::OpenInWindow {
-        node: NodeId::local(),
-        path: "/proj/c.rs".into(),
         line: None,
     }));
-    assert!(!app.files.editor.sidebar_open);
+    assert!(app.files.editor.sidebar_open);
 }
 
 #[test]
@@ -1302,6 +1203,7 @@ fn go_back_returns_to_origin() {
     let _ = app.handle_files(FilesMsg::Editor(EditorMsg::OpenOn {
         node: NodeId::local(),
         path: "/proj/Cargo.toml".into(),
+        line: None,
     }));
     assert_eq!(app.ws.focused_key(), Some(&SessionKey::files()));
     assert_eq!(
@@ -1370,10 +1272,6 @@ fn return_to_handles_os_window_and_stale_targets() {
     let _ = app.open_file_on(NodeId::local(), "/proj/a.rs".into(), false);
     assert!(app.valid_return_target().is_some());
 
-    // open_file_in_window clears return_to so an auxiliary OS window never hijacks Win::Main.
-    let _ = app.open_file_in_window(NodeId::local(), "/proj/b.rs".into(), None);
-    assert!(app.files.editor.return_to.is_none());
-
     // While Files lives in Win::Os(_), open_file_on must not record a stale return_to.
     let win_id = iced::window::Id::unique();
     let _ = app.open_tab_window_for_test(win_id, SessionKey::files());
@@ -1401,4 +1299,171 @@ fn return_to_handles_os_window_and_stale_targets() {
     assert!(app.valid_return_target().is_some());
     let _ = app.handle_nav(NavMsg::Forget(p));
     assert!(app.files.editor.return_to.is_none());
+}
+
+#[test]
+fn open_on_opens_files_tab_beside_selected_tab_in_main_window() {
+    let mut app = App::default();
+    let p = ProjectKey::local("/proj");
+    let s1 = p.session("s1");
+    let s2 = p.session("s2");
+    app.ws.open(&p, &s1, None);
+    app.ws.open(&p, &s2, None);
+    app.screen = Screen::Terminal;
+    let (at, _) = app.ws.locate(&s1).expect("s1 open");
+    app.ws.activate(at, 0);
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::OpenOn {
+        node: NodeId::local(),
+        path: "/proj/SPEC.md".into(),
+        line: Some(11),
+    }));
+
+    assert!(
+        app.os.open.is_empty(),
+        "must not spawn an auxiliary OS window"
+    );
+    let (files_at, files_idx) = app.ws.locate(&SessionKey::files()).expect("files open");
+    assert_eq!(files_at.win, workspace::Win::Main);
+    assert_eq!(files_idx, 1);
+    let grp_tabs = &app.ws.get(files_at).expect("group exists").tabs;
+    assert_eq!(grp_tabs, &[s1, SessionKey::files(), s2]);
+    assert!(!app.files.editor.sidebar_open);
+    assert_eq!(
+        app.valid_return_target().map(|r| r.label.as_str()),
+        Some("Session")
+    );
+    assert_eq!(
+        app.files.editor.active_tab().and_then(|t| t.pending_jump),
+        Some((11, 0))
+    );
+
+    // Inner file tabs also open immediately after the currently active file tab.
+    let _ = app.open_file_tab(NodeId::local(), "/proj/b.rs".into(), false, None);
+    app.files.editor.active = Some(0); // /proj/SPEC.md
+    let _ = app.open_file_tab(NodeId::local(), "/proj/c.rs".into(), false, None);
+    let paths: Vec<&str> = app
+        .files
+        .editor
+        .tabs
+        .iter()
+        .map(|t| t.key.path.as_str())
+        .collect();
+    assert_eq!(paths, ["/proj/SPEC.md", "/proj/c.rs", "/proj/b.rs"]);
+    assert_eq!(app.files.editor.active, Some(1));
+
+    // Preview tabs also insert immediately after the currently active file tab.
+    app.files.editor.active = Some(0); // /proj/SPEC.md
+    let _ = app.open_file_preview("/proj/d.md".into());
+    let paths: Vec<&str> = app
+        .files
+        .editor
+        .tabs
+        .iter()
+        .map(|t| t.key.path.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        ["/proj/SPEC.md", "/proj/d.md", "/proj/c.rs", "/proj/b.rs"]
+    );
+    assert_eq!(app.files.editor.active, Some(1));
+    assert!(app.files.editor.tabs[1].preview);
+}
+
+#[test]
+fn parse_file_url_line_extracts_zero_based_line() {
+    use super::editor::parse_file_url_line;
+    assert_eq!(parse_file_url_line("file:///a/b.rs#L1"), Some(0));
+    assert_eq!(parse_file_url_line("file:///a/b.rs#L42"), Some(41));
+    assert_eq!(parse_file_url_line("file:///a/b.rs#L15-L20"), Some(14));
+    assert_eq!(parse_file_url_line("file:///a/b.rs#L0"), None);
+    assert_eq!(parse_file_url_line("file:///a/b.rs"), None);
+}
+
+#[test]
+fn open_url_msg_routes_text_files_to_editor_tab() {
+    let local = NodeId::local();
+    let remote = NodeId::new("gpu");
+
+    assert!(matches!(
+        open_url_msg(&local, "file:///work/src/main.rs#L12"),
+        Msg::Files(FilesMsg::Editor(EditorMsg::OpenOn {
+            node,
+            path,
+            line: Some(11),
+        })) if node.is_local() && path == "/work/src/main.rs"
+    ));
+
+    assert!(matches!(
+        open_url_msg(&remote, "file:///srv/docs/README.md"),
+        Msg::Files(FilesMsg::Editor(EditorMsg::OpenOn {
+            node,
+            path,
+            line: None,
+        })) if node == remote && path == "/srv/docs/README.md"
+    ));
+
+    assert!(matches!(
+        open_url_msg(&local, "file:///work/report.pdf"),
+        Msg::Window(WindowMsg::OpenUrl(p)) if p == "/work/report.pdf"
+    ));
+
+    assert!(matches!(
+        open_url_msg(&remote, "file:///srv/shot.png"),
+        Msg::Window(WindowMsg::OpenRemote(n, p)) if n == remote && p == "/srv/shot.png"
+    ));
+
+    assert!(matches!(
+        open_url_msg(&local, "https://github.com/o/r"),
+        Msg::Window(WindowMsg::OpenUrl(u)) if u == "https://github.com/o/r"
+    ));
+}
+
+#[test]
+fn open_file_tab_inserts_beside_active_after_eviction_at_capacity() {
+    use super::editor::MAX_OPEN_TABS;
+    let mut app = App::default();
+    for i in 0..MAX_OPEN_TABS {
+        let _ = app.open_file_tab(NodeId::local(), format!("/proj/f{i}.rs"), false, None);
+    }
+    assert_eq!(app.files.editor.tabs.len(), MAX_OPEN_TABS);
+
+    app.files.editor.active = Some(2); // /proj/f2.rs
+    let _ = app.open_file_tab(NodeId::local(), "/proj/new.rs".into(), false, None);
+
+    assert_eq!(app.files.editor.tabs.len(), MAX_OPEN_TABS);
+    assert_eq!(app.files.editor.tabs[0].key.path, "/proj/f1.rs");
+    assert_eq!(app.files.editor.tabs[1].key.path, "/proj/f2.rs");
+    assert_eq!(app.files.editor.tabs[2].key.path, "/proj/new.rs");
+    assert_eq!(app.files.editor.active, Some(2));
+}
+
+#[test]
+fn open_on_when_files_is_in_os_window_keeps_main_screen_and_updates_title() {
+    let mut app = App::default();
+    let proj = ProjectKey::local("/proj");
+    let term = SessionKey::local("s1");
+    app.ws.open(&proj, &term, None);
+    let _ = app.open_file_tab(NodeId::local(), "/proj/a.rs".into(), false, None);
+    let win_id = iced::window::Id::unique();
+    let _ = app.open_tab_window_for_test(win_id, SessionKey::files());
+    app.screen = Screen::Home;
+
+    let _ = app.handle_files(FilesMsg::Editor(EditorMsg::OpenOn {
+        node: NodeId::local(),
+        path: "/proj/b.md".into(),
+        line: Some(3),
+    }));
+
+    assert_eq!(app.screen, Screen::Home);
+    assert!(app.files.editor.return_to.is_none());
+    assert_eq!(
+        app.ws.locate(&SessionKey::files()).map(|(at, _)| at.win),
+        Some(workspace::Win::Os(win_id))
+    );
+    assert_eq!(app.window_title(win_id), "b.md — protoagent");
+    assert_eq!(
+        app.files.editor.active_tab().and_then(|t| t.pending_jump),
+        Some((3, 0))
+    );
 }
