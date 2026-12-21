@@ -85,7 +85,8 @@ depend on `daemon`.
 | Remote nodes (fleet) | `components/fleet.md`, `ui/FLEET-DESIGN.md` |
 | macOS, `sys` crate | `components/macos.md` |
 | GitHub | `components/github.md`, `components/pr-viewer.md` |
-| Pipelines | `components/pipeline.md` |
+| Pipelines (usage & nuances) | `PIPELINES.md` |
+| Pipelines (engine internals) | `components/pipeline.md` |
 | Built-in agent skill & CLI ergonomics (plan) | `components/agent-skill.md` |
 | Verification, orchestration (plans) | `components/verification.md`, `components/orchestration.md` |
 | Research (signals, UI, output) | `research/agent-signals.md` (signals & hooks), `research/context-permissions.md` (scoped permissions), `research/structured-output.md` (structured JSON output), `research/ghostty-1.4-render.md` (GPU renderer), `research/feed-text-selection.md` (feed text selection) |
