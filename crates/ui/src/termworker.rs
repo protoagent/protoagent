@@ -327,7 +327,12 @@ impl Worker {
             return Phase::Backoff(RECONNECT);
         };
         if self.restart_ok {
-            let _ = ensure_unless_failed(&self.daemon, &self.workdir, &self.key.id);
+            if let Err(e) = ensure_unless_failed(&self.daemon, &self.workdir, &self.key.id) {
+                let _ = self.tx.send(Msg::Term(TermMsg::ResumeErr(
+                    self.key.clone(),
+                    format!("{e:#}"),
+                )));
+            }
         }
         let t_attach = std::time::Instant::now();
         match conn.attach_with(&self.key.id, self.cursor, true) {

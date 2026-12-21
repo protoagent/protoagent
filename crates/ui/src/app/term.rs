@@ -23,6 +23,8 @@ pub enum TermMsg {
     Output(SessionKey),
     TailEnd(SessionKey),
     Conn(SessionKey, Conn),
+    /// worker failed to resume an exited session (e.g. already open in another terminal)
+    ResumeErr(SessionKey, String),
     Widget(SessionKey, TermWidgetMsg),
     Key(Vec<u8>),
     Paste,
@@ -296,6 +298,9 @@ impl App {
             TermMsg::Widget(session, m) => self.on_term_widget(session, m),
             TermMsg::Conn(session, c) => {
                 if let Some(t) = self.ws.terms.get_mut(&session) {
+                    if matches!(c, Conn::Connected) {
+                        t.resume_err = None;
+                    }
                     if let Conn::Exited { status, code } = &c {
                         let text = format!("session {status} (code {code})");
                         t.conn = c.clone();
@@ -305,6 +310,13 @@ impl App {
                     t.conn = c;
                 }
                 self.maybe_init_feed(&session)
+            }
+            TermMsg::ResumeErr(session, err) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    t.resume_err = Some(err.clone());
+                }
+                self.push_event(&format!("resume failed: {err}"), Some(session));
+                Task::none()
             }
             TermMsg::Key(bytes) => {
                 if let Some(t) = self.ws.focused() {
@@ -1518,5 +1530,42 @@ mod tests {
         ));
         assert_eq!(app.events.len(), ev_before + 1);
         assert_eq!(app.events.last().unwrap().text, "Added notes.txt (2 KB)");
+    }
+
+    #[test]
+    fn resume_err_persists_across_exited_and_clears_on_connected() {
+        use super::*;
+
+        let mut app = App::default();
+        let pk = ProjectKey::local("/tmp/p");
+        let sk = pk.session("s1");
+        app.ws.open(&pk, &sk, None);
+
+        let _ = app.handle_term(TermMsg::ResumeErr(
+            sk.clone(),
+            "agent session 123 is already open in another terminal".into(),
+        ));
+        assert_eq!(
+            app.ws.terms[&sk].resume_err.as_deref(),
+            Some("agent session 123 is already open in another terminal")
+        );
+        assert!(app
+            .events
+            .last()
+            .is_some_and(|e| e.text.contains("resume failed: agent session 123")));
+
+        // Worker immediately re-attaches after a failed ensure and receives Exited: keep error.
+        let _ = app.handle_term(TermMsg::Conn(
+            sk.clone(),
+            Conn::Exited {
+                status: "stopped".into(),
+                code: -1,
+            },
+        ));
+        assert!(app.ws.terms[&sk].resume_err.is_some());
+
+        // Once the session actually connects, clear the error banner.
+        let _ = app.handle_term(TermMsg::Conn(sk.clone(), Conn::Connected));
+        assert!(app.ws.terms[&sk].resume_err.is_none());
     }
 }

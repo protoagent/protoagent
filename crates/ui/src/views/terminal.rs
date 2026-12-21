@@ -196,7 +196,19 @@ fn group_head<'a>(
     }
     // the strip starts at the group's edge; the header keeps its inset
     let head = container(pane_head(app, key)).padding([0.0, SP3]);
-    iced::widget::column![strip, head].into()
+    let mut col = iced::widget::column![strip, head];
+    if let Some(err) = app.ws.terms.get(key).and_then(|t| t.resume_err.as_deref()) {
+        let banner = container(t(err, T_META, theme::ERR_T))
+            .width(Length::Fill)
+            .padding([SP1, SP3])
+            .style(|_| container::Style {
+                background: Some(iced::Background::Color(theme::ERR_B)),
+                border: edge(theme::ERR, 0.0),
+                ..Default::default()
+            });
+        col = col.push(banner);
+    }
+    col.into()
 }
 
 /// The strip's sizes: a tab's chrome (the drop bar, padding, state mark, gaps, close button),

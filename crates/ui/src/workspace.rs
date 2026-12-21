@@ -17,6 +17,8 @@ pub struct TermScreen {
     pub session: SessionKey,
     pub shared: Arc<Mutex<TermShared>>,
     pub conn: Conn,
+    /// last error from attempting to resume this session (cleared once connected)
+    pub resume_err: Option<String>,
     /// the next message of a headless session's feed, as typed (kept in sync with `draft_editor`)
     pub draft: String,
     /// multiline composer content for a headless session's feed
@@ -179,6 +181,7 @@ impl TermScreen {
             session,
             shared,
             conn: Conn::Connecting,
+            resume_err: None,
             draft: String::new(),
             draft_editor: iced::widget::text_editor::Content::new(),
             answered: Default::default(),
