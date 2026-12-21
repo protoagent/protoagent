@@ -135,7 +135,10 @@ pub fn load_findings_file(
             )));
         }
     }
-    let meta = std::fs::metadata(&canon_path)
+    let f = std::fs::File::open(&canon_path)
+        .map_err(|e| VerdictError::BadFilePath(format!("{}: {e}", canon_path.display())))?;
+    let meta = f
+        .metadata()
         .map_err(|e| VerdictError::BadFilePath(format!("{}: {e}", canon_path.display())))?;
     if !meta.is_file() {
         return Err(VerdictError::BadFilePath(format!(
@@ -143,14 +146,18 @@ pub fn load_findings_file(
             canon_path.display()
         )));
     }
-    if meta.len() > MAX_FINDINGS_FILE_BYTES {
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(f, MAX_FINDINGS_FILE_BYTES + 1),
+        &mut bytes,
+    )
+    .map_err(|e| VerdictError::BadFilePath(format!("{}: {e}", canon_path.display())))?;
+    if bytes.len() as u64 > MAX_FINDINGS_FILE_BYTES {
         return Err(VerdictError::FileTooLarge {
-            bytes: meta.len(),
+            bytes: bytes.len() as u64,
             max: MAX_FINDINGS_FILE_BYTES,
         });
     }
-    let bytes = std::fs::read(&canon_path)
-        .map_err(|e| VerdictError::BadFilePath(format!("{}: {e}", canon_path.display())))?;
     let file: FindingsFile =
         serde_json::from_slice(&bytes).map_err(|e| VerdictError::InvalidSchema(e.to_string()))?;
     if let Some(ref v) = file.verdict {

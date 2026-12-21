@@ -28,6 +28,8 @@ const ENV_ALLOWLIST: &[&str] = &[
     "XDG_CACHE_HOME",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
+    // Needed by Linux `systemd-run --user --scope` when `budgets::wrap_command` runs inside the
+    // sandboxed shell wrapper. Moving the budget wrapper outside `bwrap` can drop this later.
     "XDG_RUNTIME_DIR",
     "CARGO_HOME",
     "RUSTUP_HOME",
@@ -78,6 +80,10 @@ pub fn sanitize_env(
     out.into_iter().collect()
 }
 
+fn canonical_or_orig(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
 fn sbpl_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -113,18 +119,19 @@ pub fn macos_seatbelt_profile(policy: &SandboxPolicy) -> String {
         deny_dirs.push(policy.user_home.join(rel));
     }
     for dir in &deny_dirs {
-        let p = sbpl_escape(&dir.to_string_lossy());
+        let p = sbpl_escape(&canonical_or_orig(dir).to_string_lossy());
         lines.push(format!("(deny file-read* file-write* (subpath \"{p}\"))"));
         lines.push(format!(
             "(deny network-outbound (remote unix-socket (subpath \"{p}\")))"
         ));
     }
     // Explicitly deny the separate gh token file even if protoagent_home is overridden elsewhere.
-    let gh_tok = sbpl_escape(&default_pa.join("gh-token").to_string_lossy());
+    let gh_tok = sbpl_escape(&canonical_or_orig(&default_pa.join("gh-token")).to_string_lossy());
     lines.push(format!(
         "(deny file-read* file-write* (literal \"{gh_tok}\"))"
     ));
-    let home_gh_tok = sbpl_escape(&policy.protoagent_home.join("gh-token").to_string_lossy());
+    let home_gh_tok =
+        sbpl_escape(&canonical_or_orig(&policy.protoagent_home.join("gh-token")).to_string_lossy());
     if home_gh_tok != gh_tok {
         lines.push(format!(
             "(deny file-read* file-write* (literal \"{home_gh_tok}\"))"
@@ -134,24 +141,24 @@ pub fn macos_seatbelt_profile(policy: &SandboxPolicy) -> String {
     lines.push(String::new());
     lines.push("; Re-allow session control socket, workdir, run_dir, and caches".to_string());
     if let Some(ctl) = &policy.ctl_sock {
-        let p = sbpl_escape(&ctl.to_string_lossy());
+        let p = sbpl_escape(&canonical_or_orig(ctl).to_string_lossy());
         lines.push(format!("(allow file-read* file-write* (literal \"{p}\"))"));
         lines.push(format!(
             "(allow network-outbound (remote unix-socket (literal \"{p}\")))"
         ));
     }
-    let wd = sbpl_escape(&policy.workdir.to_string_lossy());
+    let wd = sbpl_escape(&canonical_or_orig(&policy.workdir).to_string_lossy());
     lines.push(format!("(allow file-read* file-write* (subpath \"{wd}\"))"));
     if let Some(rd) = &policy.run_dir {
-        let p = sbpl_escape(&rd.to_string_lossy());
+        let p = sbpl_escape(&canonical_or_orig(rd).to_string_lossy());
         lines.push(format!("(allow file-read* file-write* (subpath \"{p}\"))"));
     }
     for wp in &policy.writable_paths {
-        let p = sbpl_escape(&wp.to_string_lossy());
+        let p = sbpl_escape(&canonical_or_orig(wp).to_string_lossy());
         lines.push(format!("(allow file-read* file-write* (subpath \"{p}\"))"));
     }
     for rp in &policy.readonly_paths {
-        let p = sbpl_escape(&rp.to_string_lossy());
+        let p = sbpl_escape(&canonical_or_orig(rp).to_string_lossy());
         lines.push(format!("(allow file-read* (subpath \"{p}\"))"));
     }
     lines.join("\n")
@@ -222,7 +229,7 @@ fn wrap_platform(
 
     let mask_if_present = |args: &mut Vec<String>, p: &Path| {
         if p.exists() {
-            let s = p.to_string_lossy().into_owned();
+            let s = canonical_or_orig(p).to_string_lossy().into_owned();
             args.push("--tmpfs".into());
             args.push(s);
         }
@@ -242,7 +249,7 @@ fn wrap_platform(
     // Re-expose only this session's ctl.sock from inside protoagent_home.
     if let Some(ctl) = &policy.ctl_sock {
         if ctl.exists() {
-            let s = ctl.to_string_lossy().into_owned();
+            let s = canonical_or_orig(ctl).to_string_lossy().into_owned();
             args.push("--bind".into());
             args.push(s.clone());
             args.push(s);
@@ -252,7 +259,7 @@ fn wrap_platform(
     // Re-expose read-only paths (e.g. shared git common dir for worktrees).
     for rp in &policy.readonly_paths {
         if rp.exists() {
-            let s = rp.to_string_lossy().into_owned();
+            let s = canonical_or_orig(rp).to_string_lossy().into_owned();
             args.push("--ro-bind".into());
             args.push(s.clone());
             args.push(s);
@@ -262,7 +269,7 @@ fn wrap_platform(
     // Re-expose writable paths AFTER all tmpfs masks so tests/projects under /tmp or home work.
     let bind_rw = |args: &mut Vec<String>, p: &Path| {
         if p.exists() {
-            let s = p.to_string_lossy().into_owned();
+            let s = canonical_or_orig(p).to_string_lossy().into_owned();
             args.push("--bind".into());
             args.push(s.clone());
             args.push(s);

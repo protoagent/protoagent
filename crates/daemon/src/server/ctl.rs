@@ -1,6 +1,6 @@
 //! Per-session control sockets (`<home>/ctl/<session>.sock`, `O1`/`O2` in
 //! `docs/components/orchestration.md`). Listeners are registered dynamically on the daemon's
-//! single `mio` event loop via a bounded command queue — zero per-session threads.
+//! single `mio` event loop via an in-memory command queue — zero per-session threads.
 
 use std::collections::{HashMap, VecDeque};
 use std::os::unix::net::UnixListener;
@@ -86,7 +86,10 @@ impl CtlHub {
     pub fn open(&self, home: &Path, session: &str) -> anyhow::Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         anyhow::ensure!(
-            !session.is_empty() && !session.contains(['/', '\\']) && session != "..",
+            !session.is_empty()
+                && !session.contains(['/', '\\'])
+                && session != "."
+                && session != "..",
             "invalid session name for ctl socket: \"{session}\""
         );
         let dir = home.join("ctl");

@@ -9,21 +9,34 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_IDX: AtomicU64 = AtomicU64::new(1);
 
-struct TempIndex(PathBuf);
+struct TempIndex {
+    dir: PathBuf,
+    path: PathBuf,
+}
 
 impl Drop for TempIndex {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
 /// Computes the git tree SHA-1 representing `worktree`'s tracked and non-ignored untracked files
 /// without modifying the worktree's real git index.
 pub fn fingerprint(worktree: &Path) -> Result<String> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
     let seq = NEXT_IDX.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("pa-tree-idx-{}-{seq}.idx", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    let tmp = TempIndex(path);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("pa-tree-{}-{nanos}-{seq}", std::process::id()));
+    std::fs::create_dir(&dir).with_context(|| format!("create temp dir {}", dir.display()))?;
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    let tmp = TempIndex {
+        path: dir.join("index"),
+        dir,
+    };
 
     // Populate the temporary index; git leaves the file absent when the tree has zero entries.
     let add = protoagent_sys::output(
@@ -31,7 +44,7 @@ pub fn fingerprint(worktree: &Path) -> Result<String> {
             .arg("-C")
             .arg(worktree)
             .args(["add", "-A"])
-            .env("GIT_INDEX_FILE", &tmp.0),
+            .env("GIT_INDEX_FILE", &tmp.path),
     )
     .with_context(|| format!("git add -A in {}", worktree.display()))?;
     ensure!(
@@ -46,7 +59,7 @@ pub fn fingerprint(worktree: &Path) -> Result<String> {
             .arg("-C")
             .arg(worktree)
             .arg("write-tree")
-            .env("GIT_INDEX_FILE", &tmp.0),
+            .env("GIT_INDEX_FILE", &tmp.path),
     )
     .with_context(|| format!("git write-tree in {}", worktree.display()))?;
     ensure!(
