@@ -23,8 +23,8 @@ pub enum TermMsg {
     Output(SessionKey),
     TailEnd(SessionKey),
     Conn(SessionKey, Conn),
-    /// worker failed to resume an exited session (e.g. already open in another terminal)
-    ResumeErr(SessionKey, String),
+    /// worker failed to resume an exited session (`None` clears the error)
+    ResumeErr(SessionKey, Option<String>),
     Widget(SessionKey, TermWidgetMsg),
     Key(Vec<u8>),
     Paste,
@@ -298,9 +298,6 @@ impl App {
             TermMsg::Widget(session, m) => self.on_term_widget(session, m),
             TermMsg::Conn(session, c) => {
                 if let Some(t) = self.ws.terms.get_mut(&session) {
-                    if matches!(c, Conn::Connected) {
-                        t.resume_err = None;
-                    }
                     if let Conn::Exited { status, code } = &c {
                         let text = format!("session {status} (code {code})");
                         t.conn = c.clone();
@@ -312,10 +309,19 @@ impl App {
                 self.maybe_init_feed(&session)
             }
             TermMsg::ResumeErr(session, err) => {
-                if let Some(t) = self.ws.terms.get_mut(&session) {
-                    t.resume_err = Some(err.clone());
+                match err {
+                    Some(msg) => {
+                        self.push_event(&format!("resume failed: {msg}"), Some(session.clone()));
+                        if let Some(t) = self.ws.terms.get_mut(&session) {
+                            t.resume_err = Some(msg);
+                        }
+                    }
+                    None => {
+                        if let Some(t) = self.ws.terms.get_mut(&session) {
+                            t.resume_err = None;
+                        }
+                    }
                 }
-                self.push_event(&format!("resume failed: {err}"), Some(session));
                 Task::none()
             }
             TermMsg::Key(bytes) => {
@@ -1533,7 +1539,7 @@ mod tests {
     }
 
     #[test]
-    fn resume_err_persists_across_exited_and_clears_on_connected() {
+    fn resume_err_persists_across_tail_end_and_exited_and_clears_on_none() {
         use super::*;
 
         let mut app = App::default();
@@ -1543,7 +1549,7 @@ mod tests {
 
         let _ = app.handle_term(TermMsg::ResumeErr(
             sk.clone(),
-            "agent session 123 is already open in another terminal".into(),
+            Some("agent session 123 is already open in another terminal".into()),
         ));
         assert_eq!(
             app.ws.terms[&sk].resume_err.as_deref(),
@@ -1554,7 +1560,9 @@ mod tests {
             .last()
             .is_some_and(|e| e.text.contains("resume failed: agent session 123")));
 
-        // Worker immediately re-attaches after a failed ensure and receives Exited: keep error.
+        // After a failed ensure, attach replays TailEnd (Conn::Connected) then Status (Exited):
+        // neither may wipe the banner.
+        let _ = app.handle_term(TermMsg::Conn(sk.clone(), Conn::Connected));
         let _ = app.handle_term(TermMsg::Conn(
             sk.clone(),
             Conn::Exited {
@@ -1564,8 +1572,8 @@ mod tests {
         ));
         assert!(app.ws.terms[&sk].resume_err.is_some());
 
-        // Once the session actually connects, clear the error banner.
-        let _ = app.handle_term(TermMsg::Conn(sk.clone(), Conn::Connected));
+        // Clearing happens explicitly once resume succeeds or the session is running again.
+        let _ = app.handle_term(TermMsg::ResumeErr(sk.clone(), None));
         assert!(app.ws.terms[&sk].resume_err.is_none());
     }
 }

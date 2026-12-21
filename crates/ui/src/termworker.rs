@@ -327,11 +327,19 @@ impl Worker {
             return Phase::Backoff(RECONNECT);
         };
         if self.restart_ok {
-            if let Err(e) = ensure_unless_failed(&self.daemon, &self.workdir, &self.key.id) {
-                let _ = self.tx.send(Msg::Term(TermMsg::ResumeErr(
-                    self.key.clone(),
-                    format!("{e:#}"),
-                )));
+            match ensure_unless_failed(&self.daemon, &self.workdir, &self.key.id) {
+                Ok(()) => {
+                    let _ = self
+                        .tx
+                        .send(Msg::Term(TermMsg::ResumeErr(self.key.clone(), None)));
+                }
+                Err(e) => {
+                    self.restart_ok = false;
+                    let _ = self.tx.send(Msg::Term(TermMsg::ResumeErr(
+                        self.key.clone(),
+                        Some(format!("{e:#}")),
+                    )));
+                }
             }
         }
         let t_attach = std::time::Instant::now();
@@ -494,6 +502,9 @@ impl Worker {
     fn exited(&mut self, status: &str) -> Phase {
         // a push that came while still streaming, or one that merged Running→Stopped→Running
         if self.running() {
+            let _ = self
+                .tx
+                .send(Msg::Term(TermMsg::ResumeErr(self.key.clone(), None)));
             return Phase::Attach;
         }
         loop {
