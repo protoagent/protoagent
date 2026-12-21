@@ -840,8 +840,12 @@ agent = "claude"
 prompt = "Base={base} Handoff={handoff}"
 "#;
     let s = setup("pa-pipe-hoff", "hoffskip", toml_skip);
+    // Built-in `claude` launch cannot be overridden from the project layer (security rule in
+    // `profiles::load_all`), so place the test stub in the home `agents.d` layer.
+    let home_agents = s.home.join("agents.d");
+    std::fs::create_dir_all(&home_agents).unwrap();
     std::fs::write(
-        s.proj.join(".protoagent/agents.d/claude.toml"),
+        home_agents.join("claude.toml"),
         "name = \"claude\"\nlaunch = \"sh -c 'sleep 100' --\"\n\n[detect]\nkind = \"none\"\n",
     )
     .unwrap();
