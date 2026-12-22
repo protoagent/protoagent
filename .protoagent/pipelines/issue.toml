@@ -1,0 +1,53 @@
+name = "issue"
+description = "implement -> gate (CI) -> review (verdict) -> critical paths -> PR"
+worktree = true
+max_minutes = 150
+
+[[step]]
+id = "implement"
+agent = "claude"
+args = ["--model", "opus", "--permission-mode", "acceptEdits"]
+sandbox = true
+timeout = "90m"
+prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md.
+Read the task in {task}. If {feedback} is non-empty, fix every reported issue.
+Implement the smallest complete fix with a regression test and updated docs, but do not commit or push.
+Summarize what changed and how it was verified in {run_dir}/handoff-implement.md."""
+
+[[step]]
+id = "gate"
+run = ".protoagent/steps/gate.sh"
+sandbox = true
+timeout = "40m"
+on_fail = "implement"
+max_attempts = 3
+
+[[step]]
+id = "review"
+agent = "claude"
+args = ["--model", "opus", "--permission-mode", "plan"]
+sandbox = true
+verdict = true
+requires = ["gate"]
+timeout = "30m"
+on_fail = "implement"
+max_attempts = 2
+prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md.
+Review `git diff {base}` against {task} and {handoff} in two passes:
+Pass 1 (spec & scope): task solved, no scope creep, affected docs updated, no dead code.
+Pass 2 (invariants & lessons): lock order, turn.rs single owner, protocol wire tests / is_unknown_request / serde(default), non-lock unwrap(), unsafe soundness (not just comment presence), regression tests, UI tokens/snapshots.
+Write concise notes to {run_dir}/handoff-review.md, then finish with `protoagent handoff --verdict ok` or `protoagent handoff --verdict reject --finding "..."`."""
+
+[[step]]
+id = "critical"
+run = ".protoagent/steps/critical.sh"
+sandbox = true
+requires = ["gate", "review"]
+timeout = "2m"
+
+[[step]]
+id = "pr"
+run = ".protoagent/steps/pr.sh"
+sandbox = false
+requires = ["gate", "review", "critical"]
+timeout = "5m"
