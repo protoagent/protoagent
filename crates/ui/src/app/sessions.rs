@@ -442,7 +442,7 @@ impl App {
                                 c.call_stop(&i2)?;
                             }
                         }
-                        ensure_and_record(&d, &path, &i2).map(|_| "running".to_string())
+                        ensure_and_record(&d, &path, &i2)
                     },
                     move |r| restart_result(r, session),
                 )
@@ -746,7 +746,7 @@ impl App {
     }
 }
 
-fn restart_result(r: anyhow::Result<String>, session: SessionKey) -> Msg {
+fn restart_result(r: anyhow::Result<()>, session: SessionKey) -> Msg {
     match r {
         Ok(_) => Msg::Term(TermMsg::ResumeErr(session, None)),
         Err(e) => Msg::Term(TermMsg::ResumeErr(session, Some(format!("{e:#}")))),

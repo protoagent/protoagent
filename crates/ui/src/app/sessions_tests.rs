@@ -130,7 +130,7 @@ fn restart_result_maps_to_resume_err() {
         other => panic!("expected ResumeErr(Some(..)), got {other:?}"),
     }
 
-    match restart_result(Ok("running".into()), sk.clone()) {
+    match restart_result(Ok(()), sk.clone()) {
         Msg::Term(TermMsg::ResumeErr(got_sk, got_err)) => {
             assert_eq!(got_sk, sk);
             assert_eq!(got_err, None);
