@@ -185,11 +185,14 @@ fn merged_findings_card<'a>(app: &'a App, r: &'a Run) -> Option<El<'a>> {
             Msg::Run(RunMsg::SetFindingsFilter(FindingsFilter::ByClient(c))),
         ));
     }
-    let visible = ps::filter_merged_findings(
-        &merged,
-        &app.runs.findings_filter,
-        &app.runs.dismissed_findings,
-    );
+    let dismissed: std::collections::BTreeSet<usize> = app
+        .runs
+        .dismissed_findings
+        .iter()
+        .filter(|(rid, _)| rid == &r.id)
+        .map(|(_, idx)| *idx)
+        .collect();
+    let visible = ps::filter_merged_findings(&merged, &app.runs.findings_filter, &dismissed);
     let mut rows = column![].spacing(SP1);
     if visible.is_empty() {
         rows = rows.push(t("No findings match the current filter.", T_META, FG_3));
@@ -234,7 +237,7 @@ fn merged_findings_card<'a>(app: &'a App, r: &'a Run) -> Option<El<'a>> {
                     Kind::Quiet,
                     false,
                     None,
-                    Msg::Run(RunMsg::ToggleDismissFinding(idx)),
+                    Msg::Run(RunMsg::ToggleDismissFinding(r.id.clone(), idx)),
                 ));
             rows = rows.push(line);
         }

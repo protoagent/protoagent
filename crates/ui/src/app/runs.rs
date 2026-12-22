@@ -66,7 +66,7 @@ pub enum RunMsg {
     PickPreviewStep(Option<usize>),
     /// Pipeline Studio `3B`: filter or dismiss findings in the run screen's Merged Findings card
     SetFindingsFilter(FindingsFilter),
-    ToggleDismissFinding(usize),
+    ToggleDismissFinding(String, usize),
 }
 
 /// Run screen and Pipelines tab state of the window.
@@ -91,9 +91,9 @@ pub struct RunsUi {
     pub preview_sel: Option<usize>,
     /// Cached preflight diagnostics for `preview_sel` (computed on selection, never in `view()`).
     pub preview_issues: Vec<String>,
-    /// Pipeline Studio `3B`: active filter and dismissed indices in Merged Findings
+    /// Pipeline Studio `3B`: active filter and dismissed `(run_id, idx)` pairs in Merged Findings
     pub findings_filter: FindingsFilter,
-    pub dismissed_findings: BTreeSet<usize>,
+    pub dismissed_findings: BTreeSet<(String, usize)>,
 }
 
 impl Default for RunsUi {
@@ -347,9 +347,10 @@ impl App {
                 self.runs.findings_filter = f;
                 Task::none()
             }
-            RunMsg::ToggleDismissFinding(idx) => {
-                if !self.runs.dismissed_findings.remove(&idx) {
-                    self.runs.dismissed_findings.insert(idx);
+            RunMsg::ToggleDismissFinding(run_id, idx) => {
+                let key = (run_id, idx);
+                if !self.runs.dismissed_findings.remove(&key) {
+                    self.runs.dismissed_findings.insert(key);
                 }
                 Task::none()
             }
