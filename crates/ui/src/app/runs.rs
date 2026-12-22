@@ -2,7 +2,8 @@
 
 use crate::*;
 use protoagent_protocol::{DaemonError, RunVerb, ERR_UNTRUSTED};
-use protoagent_ui_lib::pipeline_studio::PipelinePreset;
+use protoagent_ui_lib::pipeline_studio::{FindingsFilter, PipelinePreset};
+use std::collections::BTreeSet;
 
 /// Run screen and Pipelines tab messages, `Msg::Run`.
 #[derive(Debug, Clone)]
@@ -63,6 +64,9 @@ pub enum RunMsg {
     },
     /// Pipeline Studio `2B`: select a node in the preview graph to inspect
     PickPreviewStep(Option<usize>),
+    /// Pipeline Studio `3B`: filter or dismiss findings in the run screen's Merged Findings card
+    SetFindingsFilter(FindingsFilter),
+    ToggleDismissFinding(String, usize),
 }
 
 /// Run screen and Pipelines tab state of the window.
@@ -87,6 +91,9 @@ pub struct RunsUi {
     pub preview_sel: Option<usize>,
     /// Cached preflight diagnostics for `preview_sel` (computed on selection, never in `view()`).
     pub preview_issues: Vec<String>,
+    /// Pipeline Studio `3B`: active filter and dismissed `(run_id, idx)` pairs in Merged Findings
+    pub findings_filter: FindingsFilter,
+    pub dismissed_findings: BTreeSet<(String, usize)>,
 }
 
 impl Default for RunsUi {
@@ -103,6 +110,8 @@ impl Default for RunsUi {
             new_preset: PipelinePreset::ParallelAuditAndFix,
             preview_sel: None,
             preview_issues: Vec::new(),
+            findings_filter: FindingsFilter::default(),
+            dismissed_findings: BTreeSet::new(),
         }
     }
 }
@@ -331,6 +340,17 @@ impl App {
                             }
                         }
                     }
+                }
+                Task::none()
+            }
+            RunMsg::SetFindingsFilter(f) => {
+                self.runs.findings_filter = f;
+                Task::none()
+            }
+            RunMsg::ToggleDismissFinding(run_id, idx) => {
+                let key = (run_id, idx);
+                if !self.runs.dismissed_findings.remove(&key) {
+                    self.runs.dismissed_findings.insert(key);
                 }
                 Task::none()
             }
