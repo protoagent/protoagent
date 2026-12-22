@@ -616,7 +616,7 @@ fn shortcuts(app: &App) -> El<'_> {
 const AUTHOR_HANDLE: &str = "@mikeshukshin";
 const AUTHOR_URL: &str = "https://github.com/mikeshukshin";
 
-fn app_icon() -> iced::widget::image::Handle {
+pub(super) fn app_icon() -> iced::widget::image::Handle {
     static ICON: std::sync::OnceLock<iced::widget::image::Handle> = std::sync::OnceLock::new();
     ICON.get_or_init(|| {
         iced::widget::image::Handle::from_bytes(include_bytes!("../../assets/icon.png").as_slice())
