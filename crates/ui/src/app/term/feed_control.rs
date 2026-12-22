@@ -94,6 +94,9 @@ impl App {
             TermMsg::FeedStopped(session, r) => {
                 if let Some(t) = self.ws.terms.get_mut(&session) {
                     t.stopping = false;
+                    if r.is_ok() {
+                        t.queued.clear();
+                    }
                 }
                 if let Err(e) = r {
                     self.push_event(&format!("error: stop: {e}"), Some(session));

@@ -79,6 +79,8 @@ pub enum TermMsg {
     FeedCycleMode(SessionKey),
     /// the feed's input line goes to the agent as its next message
     FeedSend(SessionKey),
+    /// dismiss a stuck queued message bubble from the feed by index in `TermPane::queued`
+    FeedDismissQueued(SessionKey, usize),
     /// a permission question answered from the feed: request id, the CLI's answer object
     FeedAnswer(SessionKey, String, protoagent_core::feed::Answer),
     /// deny a question with the message line's text as what Claude should do instead
@@ -264,6 +266,7 @@ impl App {
                 if let Some(t) = self.ws.terms.get_mut(&session) {
                     if matches!(c, Conn::Exited { .. } | Conn::Lost) {
                         t.shared.lock().unwrap().pending_ping_pong = false;
+                        t.queued.clear();
                     }
                     if let Conn::Exited { status, code } = &c {
                         let text = format!("session {status} (code {code})");
@@ -462,7 +465,8 @@ impl App {
             | TermMsg::FeedRemoveAttachment(..)
             | TermMsg::FeedAttachmentReady { .. }
             | TermMsg::FeedHistory(..)
-            | TermMsg::FeedSend(..)) => self.handle_feed_compose(msg),
+            | TermMsg::FeedSend(..)
+            | TermMsg::FeedDismissQueued(..)) => self.handle_feed_compose(msg),
             msg @ (TermMsg::FeedSetModel(..)
             | TermMsg::FeedSetEffort(..)
             | TermMsg::FeedSetSubModel(..)
