@@ -2,8 +2,8 @@ use super::rail::tally;
 use super::*;
 use crate::data::SessionState;
 use components::{
-    boxed, btn, edge, icon, icon_btn, mark, semi, state_mark, surface, t, Kind, MarkKind,
-    ICON_BRAND, ICON_FOLDER, ICON_GEAR, ICON_PANEL_L, ICON_PANEL_R, ICON_RESTART, ICON_SEARCH,
+    boxed, btn, edge, icon, icon_btn, mark, semi, state_mark, t, Kind, MarkKind, ICON_FOLDER,
+    ICON_GEAR, ICON_PANEL_L, ICON_PANEL_R, ICON_RESTART, ICON_SEARCH,
 };
 use iced::widget::{button, mouse_area};
 use iced::{Background, Color};
@@ -15,9 +15,9 @@ use theme::{
 // ═══ header (docs/ui/mockup/b4.html) ═══
 
 pub(super) fn header<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
-    let badge: El = container(icon(ICON_BRAND, 15.0, FG))
-        .center(22)
-        .style(|_| surface(RAISED, LINE_2, R_M))
+    let badge: El = iced::widget::image(super::app_icon())
+        .width(22)
+        .height(22)
         .into();
     let brand = row![badge, semi("protoagent", T_BODY, FG)]
         .spacing(SP2)

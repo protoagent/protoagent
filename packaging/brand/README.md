@@ -5,7 +5,7 @@ Unified geometric `|>` / `P` icon set derived from a single vector master (`pack
 ## System & In-App (wired into build & installers)
 
 - `packaging/protoagent.svg` — System app icon (Linux `hicolor/scalable/apps`, Homebrew Formula, and `scripts/bundle-macos.sh` → `protoagent.icns`).
-- `crates/ui/assets/icon.png` — 256×256 transparent RGBA PNG embedded in `protoagent-ui` (window icon and Settings → About).
+- `crates/ui/assets/icon.png` — 256×256 transparent RGBA PNG embedded in `protoagent-ui` (window icon, top header, and Settings → About).
 
 ## Brand SVGs (`packaging/brand/`)
 

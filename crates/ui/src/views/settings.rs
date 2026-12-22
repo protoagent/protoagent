@@ -616,14 +616,6 @@ fn shortcuts(app: &App) -> El<'_> {
 const AUTHOR_HANDLE: &str = "@mikeshukshin";
 const AUTHOR_URL: &str = "https://github.com/mikeshukshin";
 
-fn app_icon() -> iced::widget::image::Handle {
-    static ICON: std::sync::OnceLock<iced::widget::image::Handle> = std::sync::OnceLock::new();
-    ICON.get_or_init(|| {
-        iced::widget::image::Handle::from_bytes(include_bytes!("../../assets/icon.png").as_slice())
-    })
-    .clone()
-}
-
 fn about<'a>(app: &'a App) -> El<'a> {
     // snapshots pin the screen: the version changes on every commit and release
     let version = if cfg!(test) {
