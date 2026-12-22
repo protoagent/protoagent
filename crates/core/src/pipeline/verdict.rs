@@ -35,6 +35,151 @@ impl Verdict {
     }
 }
 
+/// Severity level of a structured finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Critical,
+    #[default]
+    Warning,
+    Info,
+}
+
+/// Structured review finding accepted in `findings.json` and used for consensus clustering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Finding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    #[serde(default)]
+    pub severity: Severity,
+    pub message: String,
+}
+
+impl Finding {
+    /// Parses a plain finding line such as `"crates/foo.rs:42 missing check"` into a structured
+    /// [`Finding`], preserving the original text as `message` when no `file:line` prefix matches.
+    pub fn parse_plain(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if let Some((head, rest)) = trimmed.split_once(' ') {
+            let head = head.trim_end_matches(':');
+            if let Some((file, line_s)) = head.rsplit_once(':') {
+                if !file.is_empty() && !file.contains(' ') {
+                    if let Ok(line) = line_s.parse::<u32>() {
+                        return Self {
+                            file: Some(file.to_string()),
+                            line: Some(line),
+                            severity: Severity::Warning,
+                            message: rest.trim().to_string(),
+                        };
+                    }
+                }
+            }
+        }
+        Self {
+            file: None,
+            line: None,
+            severity: Severity::Warning,
+            message: trimmed.to_string(),
+        }
+    }
+
+    /// Formats this finding as a compact single-line string for `Verdict.findings` and feedback.
+    pub fn to_line(&self) -> String {
+        match (&self.file, self.line) {
+            (Some(f), Some(l)) => format!("{f}:{l} {}", self.message),
+            (Some(f), None) => format!("{f} {}", self.message),
+            _ => self.message.clone(),
+        }
+    }
+}
+
+/// Back-compatible entry inside [`FindingsFile::findings`]: accepts either a plain string or a
+/// structured [`Finding`] object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RawFinding {
+    Plain(String),
+    Structured(Finding),
+}
+
+impl RawFinding {
+    pub fn to_line(&self) -> String {
+        match self {
+            RawFinding::Plain(s) => s.clone(),
+            RawFinding::Structured(f) => f.to_line(),
+        }
+    }
+}
+
+/// Attribution tag identifying which step/client/model emitted a finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingSource {
+    pub step: String,
+    pub client: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+}
+
+/// Deduplicated finding cluster with attribution ("Found By") and consensus flag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergedFinding {
+    pub canonical: Finding,
+    pub found_by: Vec<FindingSource>,
+    pub consensus: bool,
+}
+
+fn findings_match(a: &Finding, b: &Finding) -> bool {
+    match (&a.file, a.line, &b.file, b.line) {
+        (Some(fa), Some(la), Some(fb), Some(lb)) if fa == fb && la.abs_diff(lb) <= 3 => true,
+        _ => {
+            let na = a.message.trim().to_ascii_lowercase();
+            let nb = b.message.trim().to_ascii_lowercase();
+            !na.is_empty() && na == nb
+        }
+    }
+}
+
+/// Deterministically clusters findings across parallel auditors.
+/// Two findings merge when they reference the same file within `±3` lines or have identical
+/// normalized messages. Output is sorted with consensus items first, then severity, then `file:line`.
+pub fn cluster_findings(sources: &[(FindingSource, &[Finding])]) -> Vec<MergedFinding> {
+    let mut clusters: Vec<MergedFinding> = Vec::new();
+    for (src, items) in sources {
+        for item in *items {
+            if let Some(existing) = clusters
+                .iter_mut()
+                .find(|c| findings_match(&c.canonical, item))
+            {
+                if item.severity < existing.canonical.severity {
+                    existing.canonical.severity = item.severity;
+                }
+                if !existing.found_by.contains(src) {
+                    existing.found_by.push(src.clone());
+                }
+                existing.consensus = existing.found_by.len() >= 2;
+            } else {
+                clusters.push(MergedFinding {
+                    canonical: item.clone(),
+                    found_by: vec![src.clone()],
+                    consensus: false,
+                });
+            }
+        }
+    }
+    clusters.sort_by(|a, b| {
+        b.consensus
+            .cmp(&a.consensus)
+            .then_with(|| a.canonical.severity.cmp(&b.canonical.severity))
+            .then_with(|| a.canonical.file.cmp(&b.canonical.file))
+            .then_with(|| a.canonical.line.cmp(&b.canonical.line))
+            .then_with(|| a.canonical.message.cmp(&b.canonical.message))
+    });
+    clusters
+}
+
 /// Structured findings JSON file schema accepted via `--findings-file`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,7 +187,7 @@ pub struct FindingsFile {
     #[serde(default)]
     pub verdict: Option<String>,
     #[serde(default)]
-    pub findings: Vec<String>,
+    pub findings: Vec<RawFinding>,
 }
 
 /// Why a verdict input was rejected.
@@ -196,7 +341,9 @@ pub fn from_inputs(
         (None, Some(b)) => b,
         (None, None) => return Err(VerdictError::MissingVerdict),
     };
-    let mut findings = file.map(|f| f.findings).unwrap_or_default();
+    let mut findings: Vec<String> = file
+        .map(|f| f.findings.into_iter().map(|r| r.to_line()).collect())
+        .unwrap_or_default();
     findings.extend(cli_findings.iter().cloned());
     let verdict = Verdict { ok, findings };
     validate(&verdict)?;
@@ -316,5 +463,49 @@ mod tests {
             from_inputs(None, &[], Some((&outside, Some(&rd)))),
             Err(VerdictError::BadFilePath(_))
         ));
+
+        // Structured finding objects accepted alongside plain strings
+        let mixed = rd.join("mixed.json");
+        std::fs::write(
+            &mixed,
+            r#"{"verdict":"reject","findings":[{"file":"x.rs","line":10,"severity":"critical","message":"oom"},"y.rs:5 typo"]}"#,
+        )
+        .expect("write mixed");
+        let mv = from_inputs(None, &[], Some((&mixed, Some(&rd)))).expect("mixed ok");
+        assert_eq!(mv.findings, ["x.rs:10 oom", "y.rs:5 typo"]);
+    }
+
+    #[test]
+    fn clusters_consensus_findings_within_three_lines() {
+        let s1 = FindingSource {
+            step: "audit-claude".into(),
+            client: "claude".into(),
+            model: "opus".into(),
+        };
+        let s2 = FindingSource {
+            step: "audit-codex".into(),
+            client: "codex".into(),
+            model: "gpt-5.4".into(),
+        };
+        let f1 = [
+            Finding::parse_plain("src/lib.rs:42 missing bounds check"),
+            Finding::parse_plain("src/only_claude.rs:10 style nit"),
+        ];
+        let f2 = [
+            Finding {
+                file: Some("src/lib.rs".into()),
+                line: Some(44),
+                severity: Severity::Critical,
+                message: "possible out-of-bounds panic".into(),
+            },
+            Finding::parse_plain("src/only_codex.rs:20 unused var"),
+        ];
+        let merged = cluster_findings(&[(s1.clone(), &f1), (s2.clone(), &f2)]);
+        assert_eq!(merged.len(), 3);
+        assert!(merged[0].consensus);
+        assert_eq!(merged[0].canonical.severity, Severity::Critical);
+        assert_eq!(merged[0].found_by.len(), 2);
+        assert!(!merged[1].consensus);
+        assert!(!merged[2].consensus);
     }
 }

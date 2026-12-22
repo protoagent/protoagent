@@ -91,6 +91,15 @@ impl CliAdapter for AgyCli {
         })
     }
 
+    fn model_args(&self, model: &str) -> Vec<String> {
+        let m = model.trim();
+        if m.is_empty() {
+            Vec::new()
+        } else {
+            vec!["--model".into(), m.to_string()]
+        }
+    }
+
     fn headless_interactive_args(&self) -> &'static [&'static str] {
         AgentKind::Agy.headless_interactive_args()
     }

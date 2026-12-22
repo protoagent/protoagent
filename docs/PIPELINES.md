@@ -247,3 +247,57 @@ kind = "none"
   to terminate all live step sessions belonging to that run.
 - **Orphan reuse:** if the daemon crashes after creating a step assignment but before recording
   it in `run.json`, `CreateStep` reuses the orphan assignment instead of creating a duplicate.
+
+---
+
+## 9. Parallel Multi-Client Audits (`parallel`, `join`, `model`)
+
+Adjacent steps sharing the same `parallel = "<group>"` run **concurrently** on the same worktree
+tree and join before advancing:
+
+```toml
+[[step]]
+id = "audit-claude"
+agent = "claude"
+model = "opus"
+parallel = "audit"
+join = "collect"
+sandbox = true
+verdict = true
+
+[[step]]
+id = "audit-codex"
+agent = "codex"
+model = "gpt-5.4"
+parallel = "audit"
+join = "collect"
+sandbox = true
+verdict = true
+
+[[step]]
+id = "synthesize-fix"
+agent = "claude"
+model = "opus"
+sandbox = true
+prompt = "Handoffs:\n{handoffs}\n\nFindings:\n{findings}"
+```
+
+Key rules:
+
+- **Contiguous groups only:** reusing a closed `parallel` group name later in the pipeline is
+  rejected by `spec::parse` (`SpecError::BadParallel`).
+- **Read-only workdir for `sandbox = true`:** parallel members automatically receive
+  `read_only_workdir = true` (`--ro-bind` on Linux `bwrap`, `deny file-write*` on macOS Seatbelt)
+  so they cannot overwrite each other while still writing `handoff-*.md` and `findings.json` to
+  `run_dir`.
+- **Join policies:** `collect` (default — always advance with merged artifacts), `all_ok`
+  (require every member to pass), `majority` (`ok * 2 > total`).
+- **Fan-in placeholders:** `{handoffs}` lists existing handoff files from the preceding group;
+  `{findings}` merges findings in deterministic step order (regardless of completion order).
+- **Per-step model override:** `model = "..."` is forwarded through `CliAdapter::model_args`
+  (`claude`, `codex`, `opencode`, `agy`); rejected on `run`/`gate` (`SpecError::ModelNotAgent`).
+- **Structured findings & consensus:** `findings.json` accepts both plain strings and
+  `{ file, line, severity, message }` objects; `cluster_findings` merges entries on the same file
+  within `±3` lines and marks multi-client hits as `consensus`.
+- **Preflight:** `core::pipeline::preflight::check_pipeline` validates profiles, roles, client
+  binaries in `PATH`, and OS sandbox runtime availability before starting a run.

@@ -16,6 +16,12 @@ Basis: `main` code at `90a4ebd` — `core/src/pipeline/{spec,run,next,trust,metr
 
 ## 1. Why
 
+**Update (`pipeline-parallel-studio`):** `verdict.rs` now accepts both plain strings and structured
+`{ file, line, severity, message }` entries in `findings.json` via `RawFinding`, parses `file:line`
+prefixes with `Finding::parse_plain`, and provides deterministic cross-client clustering via
+`cluster_findings` (`±3` lines on the same file or matching normalized message → `consensus: true`
+with `found_by` attribution).
+
 Today "verified" means: the agent ran `ci.sh` itself and wrote about it. The engine decides based
 on a run step's **exit code**, the agent's **handoff**, and human **approve** — and that is all.
 What it cannot do:

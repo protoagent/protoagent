@@ -52,6 +52,15 @@ impl CliAdapter for CodexCli {
         format_default_cmd_suffix(AgentKind::Codex, assignment, fresh, |flag, _| flag)
     }
 
+    fn model_args(&self, model: &str) -> Vec<String> {
+        let m = model.trim();
+        if m.is_empty() {
+            Vec::new()
+        } else {
+            vec!["--model".into(), m.to_string()]
+        }
+    }
+
     fn validate_session_id(&self, session_id: &str) -> Result<()> {
         // `codex resume <id>`: an id like `--last` would be read as a flag.
         anyhow::ensure!(

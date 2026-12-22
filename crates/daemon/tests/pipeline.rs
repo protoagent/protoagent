@@ -1529,3 +1529,92 @@ requires = ["review"]
     assert_eq!(r["steps"][1]["verdict"]["ok"], true);
     assert!(s.proj.join("MERGED").exists());
 }
+
+/// E2E: two parallel audit steps run concurrently and pass combined `{handoffs}` and `{findings}`
+/// to the fan-in step in deterministic step order.
+#[test]
+fn parallel_group_runs_two_clients_and_aggregates_handoffs_and_findings() {
+    let toml = r#"
+name = "parflow"
+
+[[step]]
+id = "audit-a"
+agent = "fake"
+parallel = "audit"
+join = "collect"
+verdict = true
+prompt = "Audit A"
+
+[[step]]
+id = "audit-b"
+agent = "fake"
+parallel = "audit"
+join = "collect"
+verdict = true
+prompt = "Audit B"
+
+[[step]]
+id = "synth"
+agent = "claude"
+prompt = "Handoffs:\n{handoffs}\nFindings:\n{findings}"
+"#;
+    let s = setup("pa-pipe-par", "parflow", toml);
+    std::fs::write(
+        s.proj.join(".protoagent/agents.d/claude.toml"),
+        "name = \"claude\"\nlaunch = \"sh -c 'sleep 100' --\"\n\n[detect]\nkind = \"none\"\n",
+    )
+    .unwrap();
+    let _d = start(&s);
+
+    let r = conn(&s)
+        .run_start(&s.wd, "parflow", "parallel audit", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let rd = s.proj.join(".protoagent/runs").join(&id);
+
+    let r = wait_run(&s, &id, "both parallel running", |r| {
+        step_state(r, 0) == "running" && step_state(r, 1) == "running"
+    });
+    let a0 = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+    let a1 = r["steps"][1]["assignment"].as_str().unwrap().to_string();
+    assert_ne!(a0, a1);
+
+    // Finish step 1 first with reject -> step 2 must NOT start yet.
+    std::fs::write(rd.join("handoff-audit-b.md"), "b summary\n").unwrap();
+    ctl_conn(&s, &a1)
+        .handoff_with_verdict(
+            &a1,
+            None,
+            Some(protoagent_protocol::HandoffVerdict {
+                ok: false,
+                findings: vec!["b.rs:20 issue B".into()],
+            }),
+        )
+        .unwrap();
+    let r = wait_run(&s, &id, "audit-b failed", |r| step_state(r, 1) == "failed");
+    assert_eq!(step_state(&r, 2), "pending");
+
+    // Finish step 0 second with reject -> fan-in step 2 starts with both handoffs & findings.
+    std::fs::write(rd.join("handoff-audit-a.md"), "a summary\n").unwrap();
+    ctl_conn(&s, &a0)
+        .handoff_with_verdict(
+            &a0,
+            None,
+            Some(protoagent_protocol::HandoffVerdict {
+                ok: false,
+                findings: vec!["a.rs:10 issue A".into()],
+            }),
+        )
+        .unwrap();
+    let r = wait_run(&s, &id, "synth running", |r| step_state(r, 2) == "running");
+    let synth_a = r["steps"][2]["assignment"].as_str().unwrap().to_string();
+    let synth_saved = protoagent_core::store::read_assignment(&s.proj, &synth_a).unwrap();
+    assert!(synth_saved.prompt.contains("handoff-audit-a.md"));
+    assert!(synth_saved.prompt.contains("handoff-audit-b.md"));
+    let pos_a = synth_saved.prompt.find("a.rs:10 issue A").unwrap();
+    let pos_b = synth_saved.prompt.find("b.rs:20 issue B").unwrap();
+    assert!(pos_a < pos_b, "deterministic step order required");
+
+    ctl_conn(&s, &synth_a).handoff(&synth_a, None).unwrap();
+    wait_run(&s, &id, "parflow done", |r| r["state"] == "done");
+}

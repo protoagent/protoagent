@@ -51,6 +51,16 @@ pub struct NodeView {
     /// (pass, max_attempts) once the step was returned into, as the mockup's `2/3`
     pub attempt: Option<(u32, u32)>,
     pub look: Look,
+    /// Optional parallel fan-out group name (`Step.parallel`).
+    pub parallel: Option<String>,
+    /// Optional model override (`Step.model`).
+    pub model: Option<String>,
+    /// Recorded verdict summary `(ok, finding_count)`.
+    pub verdict_label: Option<(bool, usize)>,
+    /// True when a `Done` step was checked on a different `PROTOAGENT_TREE`.
+    pub stale: bool,
+    /// Explicit sandbox flag from the step spec.
+    pub sandbox: Option<bool>,
 }
 
 /// A loop-back below the row: step `from` failed and the run went back to `to`.
@@ -93,6 +103,11 @@ fn base(step: &Step, roles: &[Role]) -> NodeView {
         line3,
         attempt: None,
         look: Look::Pending,
+        parallel: step.parallel.clone(),
+        model: step.model.clone(),
+        verdict_label: None,
+        stale: false,
+        sandbox: step.sandbox,
     }
 }
 
@@ -149,6 +164,11 @@ pub fn nodes(run: &Run, now: i64) -> Vec<NodeView> {
                 let pass = sr.attempt + 1;
                 n.attempt = Some((if max > 0 { pass.min(max) } else { pass }, max));
             }
+            n.verdict_label = sr.verdict.as_ref().map(|v| (v.ok, v.findings.len()));
+            n.stale = matches!(sr.state, StepState::Done { .. })
+                && !run.tree.is_empty()
+                && !sr.tree.is_empty()
+                && sr.tree != run.tree;
             n
         })
         .collect()

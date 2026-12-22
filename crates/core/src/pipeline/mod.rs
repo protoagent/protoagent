@@ -6,17 +6,22 @@
 
 pub mod metrics;
 mod next;
+pub mod preflight;
 pub mod run;
 pub mod spec;
 pub mod tree;
 pub mod trust;
 pub mod verdict;
 
-pub use next::{headless, next, render_prompt, run_dir, HEADLESS_CONTRACT, STEP_CONTRACT};
+pub use next::{
+    group_range, headless, next, render_prompt, run_dir, HEADLESS_CONTRACT, STEP_CONTRACT,
+};
 pub use run::{
     step_result, step_results, HistoryItem, Run, RunState, StepResult, StepRun, StepState,
 };
-pub use spec::{duration_opt, list, parse, resolve_roles, Pipeline, SpecError, Step, StepKind};
+pub use spec::{
+    duration_opt, list, parse, resolve_roles, JoinPolicy, Pipeline, SpecError, Step, StepKind,
+};
 
 use protoagent_protocol::NewAssignment;
 
