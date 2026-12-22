@@ -1479,3 +1479,75 @@ fn parallel_group_fans_out_waits_for_join_and_aggregates_handoffs_and_findings()
         "findings order must follow step indices, not completion order"
     );
 }
+
+#[test]
+fn parallel_group_dedups_create_worktree_and_handles_retry_skip_pause_mutation() {
+    let mut a0 = agent("a0");
+    a0.parallel = Some("audit".into());
+    a0.join = protoagent_core::pipeline::JoinPolicy::AllOk;
+    let mut a1 = agent("a1");
+    a1.parallel = Some("audit".into());
+    a1.join = protoagent_core::pipeline::JoinPolicy::AllOk;
+    let next_step = cmd("after", "echo ok");
+
+    // 1. CreateWorktree emitted exactly once for a parallel group at step 0.
+    let mut r = new_run(vec![a0, a1, next_step]);
+    r.pipeline.worktree = true;
+    let (r, acts) = next(&r, &Event::Recover);
+    let wt_count = acts
+        .iter()
+        .filter(|x| matches!(x, Action::CreateWorktree))
+        .count();
+    assert_eq!(wt_count, 1, "{acts:?}");
+
+    // 2. Retry on Paused restarts ONLY the Failed member (idx 1), keeping Done member (idx 0).
+    let mut paused = r.clone();
+    paused.steps[0].state = StepState::Done {
+        assignment: Some(a(0)),
+        ended_at: T0.into(),
+    };
+    paused.steps[1].state = StepState::Failed {
+        assignment: Some(a(1)),
+        reason: "boom".into(),
+    };
+    paused.state = RunState::Paused;
+    let (retried, acts) = next(&paused, &Event::Retry);
+    assert_eq!(retried.state, RunState::Running);
+    assert_eq!(acts.len(), 1, "{acts:?}");
+    assert!(matches!(&acts[0], Action::OpenStep { step: 1, .. }));
+
+    // Resume must be ignored while a non-cursor group member is Failed.
+    let (still_paused, acts) = next(&paused, &Event::Resume);
+    assert_eq!(still_paused.state, RunState::Paused);
+    assert!(acts.is_empty());
+
+    // 3. Skip marks all non-Done members of the group as skipped before advancing.
+    let (skipped, acts) = next(&paused, &Event::Skip);
+    assert_eq!(skipped.cursor, 2);
+    assert!(!skipped.steps[0].skipped);
+    assert!(skipped.steps[1].skipped);
+    assert!(acts
+        .iter()
+        .any(|x| matches!(x, Action::CreateStep { step: 2, .. })));
+
+    // 4. Worktree mutation detected at join barrier pauses the run.
+    let mut mut_r = r;
+    mut_r.tree = "tree-before".into();
+    mut_r.steps[0].state = StepState::Done {
+        assignment: Some(a(0)),
+        ended_at: T0.into(),
+    };
+    mut_r.steps[0].tree = "tree-before".into();
+    mut_r.steps[1].state = StepState::Running {
+        assignment: a(1),
+        since: T0.into(),
+    };
+    let (mut_r, _) = next(&mut_r, &Event::Tree("tree-after".into()));
+    let (mut_r, acts) = next(&mut_r, &handoff(1));
+    assert_eq!(mut_r.state, RunState::Paused);
+    assert!(
+        acts.iter()
+            .any(|x| matches!(x, Action::Notify(s) if s.contains("mutated worktree"))),
+        "{acts:?}"
+    );
+}

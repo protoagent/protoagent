@@ -409,39 +409,58 @@ impl Step {
                 }
             }
             Event::Retry => {
-                if self.r.state == Paused && matches!(self.cur(), StepState::Failed { .. }) {
-                    self.r.state = Running;
-                    self.release();
-                    self.log(Some(i), "retry", "");
-                    self.restart(i);
+                if self.r.state == Paused {
+                    let failed: Vec<usize> = self
+                        .group()
+                        .filter(|&idx| matches!(self.r.steps[idx].state, StepState::Failed { .. }))
+                        .collect();
+                    if !failed.is_empty() {
+                        self.r.state = Running;
+                        self.release();
+                        for idx in failed {
+                            self.log(Some(idx), "retry", "");
+                            self.restart_single(idx);
+                        }
+                    }
                 }
             }
             Event::Skip => {
                 if self.r.state == Paused {
-                    self.release_step_wait(i);
+                    let g = self.group();
+                    for idx in g.clone() {
+                        self.release_step_wait(idx);
+                    }
                     self.stop_live();
-                    let assignment = match self.cur() {
-                        StepState::Starting { assignment }
-                        | StepState::Running { assignment, .. } => Some(assignment.clone()),
-                        StepState::Done { assignment, .. }
-                        | StepState::Failed { assignment, .. } => assignment.clone(),
-                        StepState::Pending | StepState::Gate { .. } => None,
-                    };
-                    self.r.steps[i].state = StepState::Done {
-                        assignment,
-                        ended_at: self.now(),
-                    };
-                    self.r.steps[i].tree = self.r.tree.clone();
-                    self.r.steps[i].skipped = true;
+                    let now = self.now();
+                    for idx in g {
+                        if matches!(self.r.steps[idx].state, StepState::Done { .. }) {
+                            continue;
+                        }
+                        let assignment = match &self.r.steps[idx].state {
+                            StepState::Starting { assignment }
+                            | StepState::Running { assignment, .. } => Some(assignment.clone()),
+                            StepState::Done { assignment, .. }
+                            | StepState::Failed { assignment, .. } => assignment.clone(),
+                            StepState::Pending | StepState::Gate { .. } => None,
+                        };
+                        self.r.steps[idx].state = StepState::Done {
+                            assignment,
+                            ended_at: now.clone(),
+                        };
+                        self.r.steps[idx].tree = self.r.tree.clone();
+                        self.r.steps[idx].skipped = true;
+                        self.log(Some(idx), "skipped", "");
+                    }
                     self.r.state = Running;
                     self.release();
-                    self.log(Some(i), "skipped", "");
                     self.advance();
                 }
             }
             Event::Pause => {
                 if running {
-                    self.release_step_wait(i);
+                    for idx in self.group() {
+                        self.release_step_wait(idx);
+                    }
                     self.r.state = Paused;
                     self.hold();
                     self.log(None, "paused", "");
@@ -449,7 +468,10 @@ impl Step {
             }
             Event::Resume => {
                 // a failed step waits for Retry or Skip
-                if self.r.state == Paused && !matches!(self.cur(), StepState::Failed { .. }) {
+                let any_failed = self
+                    .group()
+                    .any(|idx| matches!(self.r.steps[idx].state, StepState::Failed { .. }));
+                if self.r.state == Paused && !any_failed {
                     self.r.state = Running;
                     // an open gate stays held until Approve / Reject
                     if !matches!(self.cur(), StepState::Gate { .. }) {
@@ -562,6 +584,23 @@ impl Step {
             return;
         }
         let policy = self.r.pipeline.steps[g.start].join;
+        let trees: Vec<&str> = g
+            .clone()
+            .filter_map(|idx| {
+                let t = self.r.steps[idx].tree.as_str();
+                (!t.is_empty()).then_some(t)
+            })
+            .collect();
+        let mutated = trees.windows(2).any(|w| w[0] != w[1])
+            || (!self.r.tree.is_empty() && trees.iter().any(|&t| t != self.r.tree));
+        if mutated {
+            let reason = "parallel group mutated worktree";
+            self.r.state = RunState::Paused;
+            self.hold();
+            self.log(None, "paused", reason);
+            self.notify(reason.into());
+            return;
+        }
         let total = g.len();
         let ok_count = g
             .clone()
@@ -681,7 +720,10 @@ impl Step {
         self.r.steps[i].state = StepState::Pending;
         match self.spec(i) {
             Some(spec) => {
-                if self.r.pipeline.worktree && self.r.worktree.is_empty() {
+                if self.r.pipeline.worktree
+                    && self.r.worktree.is_empty()
+                    && !self.acts.contains(&Action::CreateWorktree)
+                {
                     self.acts.push(Action::CreateWorktree);
                 }
                 self.acts.push(Action::CreateStep { step: i, spec });
@@ -694,6 +736,11 @@ impl Step {
 
     /// Start step `i` again, reusing its session when it had one.
     fn restart(&mut self, i: usize) {
+        self.r.cursor = i;
+        self.restart_single(i);
+    }
+
+    fn restart_single(&mut self, i: usize) {
         let assignment = match &self.r.steps[i].state {
             StepState::Done { assignment, .. } | StepState::Failed { assignment, .. } => {
                 assignment.clone()
@@ -701,15 +748,9 @@ impl Step {
             _ => None,
         };
         match assignment {
-            Some(assignment) => self.reopen(i, assignment),
-            None => self.start(i),
+            Some(assignment) => self.reopen_at(i, assignment),
+            None => self.start_single(i),
         }
-    }
-
-    /// Make `assignment` the session of step `i` again.
-    fn reopen(&mut self, i: usize, assignment: String) {
-        self.r.cursor = i;
-        self.reopen_at(i, assignment);
     }
 
     fn reopen_at(&mut self, i: usize, assignment: String) {

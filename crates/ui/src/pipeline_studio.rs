@@ -38,7 +38,7 @@ impl PipelinePreset {
         match self {
             Self::QuickFix => "code → test → gate",
             Self::FullShip => "code → test → review (verdict) → pr",
-            Self::ParallelAuditAndFix => "code → (claude ‖ codex) → synthesize & fix → test",
+            Self::ParallelAuditAndFix => "code → (claude + codex) → synthesize & fix → test",
             Self::Blank => "Single shell step",
         }
     }
