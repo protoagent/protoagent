@@ -231,7 +231,10 @@ impl App {
                             t.rewind = Some((uuid, Some(v)));
                         }
                     }
-                    Ok(_) => self.push_event("files restored", Some(session)),
+                    Ok(_) => {
+                        t.queued.clear();
+                        self.push_event("files restored", Some(session));
+                    }
                     Err(e) => {
                         t.rewind = None;
                         self.push_event(&format!("error: rewind: {e}"), Some(session));

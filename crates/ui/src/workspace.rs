@@ -62,9 +62,10 @@ pub struct TermScreen {
     pub effort: Option<String>,
     /// Sub-model overrides (e.g. planner / worker for composite models) set from this pane
     pub sub_models: HashMap<SubModelRole, String>,
-    /// messages sent from this pane the agent has not taken yet: the text and the feed's
-    /// length when it was sent (its echo comes after that)
-    pub queued: Vec<(String, usize)>,
+    /// messages sent from this pane the agent has not taken yet
+    pub queued: Vec<QueuedMessage>,
+    /// monotonic id counter for `queued` entries so dismiss clicks are idempotent
+    pub next_queued_id: u64,
     /// a file tool's proposed text edited before Allow, by request id
     pub editing: HashMap<String, iced::widget::text_editor::Content>,
     /// "undo file changes from here": the user message's uuid and, once the CLI's dry run
@@ -82,6 +83,14 @@ pub struct TermScreen {
     pub(crate) composer_defaults_cache: Mutex<Option<CachedComposerDefaults>>,
     /// AskUserQuestion options picked so far: request id -> question text -> labels
     pub picks: HashMap<String, HashMap<String, Vec<String>>>,
+}
+
+/// A user message sent from a headless feed pane that has not been echoed yet.
+#[derive(Debug, Clone)]
+pub struct QueuedMessage {
+    pub id: u64,
+    pub text: String,
+    pub at: usize,
 }
 
 /// Cached [`crate::views::feed::ComposerDefaults`] for a pane so `view()` avoids rebuilding
@@ -205,6 +214,7 @@ impl TermScreen {
             effort: None,
             sub_models: HashMap::new(),
             queued: Vec::new(),
+            next_queued_id: 0,
             editing: HashMap::new(),
             rewind: None,
             stopping: false,

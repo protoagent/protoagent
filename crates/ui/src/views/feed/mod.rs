@@ -239,12 +239,11 @@ pub(crate) fn feed_pane<'a>(
             }
         }
         let start = pending_queued_start(&f.feed().items, &pane.queued);
-        let queued_items: Vec<(usize, String)> = pane
+        let queued_items: Vec<(u64, String)> = pane
             .queued
             .iter()
-            .enumerate()
             .skip(start)
-            .map(|(i, (q, _))| (i, q.clone()))
+            .map(|m| (m.id, m.text.clone()))
             .collect();
 
         for (offset, it) in visible.iter().enumerate() {
@@ -518,14 +517,14 @@ pub(crate) fn feed_pane<'a>(
             rendered.push(live_line);
         }
     }
-    for (idx, q) in &queued_items {
+    for (id, q) in &queued_items {
         let footer = row![
             t("queued", fs(T_CAP), FG_3),
             space::horizontal(),
             icon_btn_s(
                 ICON_CLOSE,
                 Kind::Quiet,
-                Msg::Term(TermMsg::FeedDismissQueued(pane.session.clone(), *idx)),
+                Msg::Term(TermMsg::FeedDismissQueued(pane.session.clone(), *id)),
             ),
         ]
         .align_y(Alignment::Center)
@@ -659,12 +658,15 @@ pub(crate) fn echoed(items: &[Item], text: &str, at: usize) -> bool {
 /// First index into `queued` that has not been resolved yet.
 /// Once a later queued message is echoed by the agent, any earlier entry is treated as
 /// superseded/dropped and is no longer shown.
-pub(crate) fn pending_queued_start(items: &[Item], queued: &[(String, usize)]) -> usize {
+pub(crate) fn pending_queued_start(
+    items: &[Item],
+    queued: &[crate::workspace::QueuedMessage],
+) -> usize {
     queued
         .iter()
         .enumerate()
         .rev()
-        .find(|(_, (q, at))| echoed(items, q, *at))
+        .find(|(_, m)| echoed(items, &m.text, m.at))
         .map_or(0, |(i, _)| i + 1)
 }
 
@@ -878,18 +880,23 @@ mod tests {
             uuid: String::new(),
             attachments: Vec::new(),
         };
+        let msg = |id, text: &str, at| crate::workspace::QueuedMessage {
+            id,
+            text: text.into(),
+            at,
+        };
         let items = [user("merge PR #3187")];
-        let queued = vec![("continue".into(), 0), ("merge PR #3187".into(), 0)];
+        let queued = vec![msg(1, "continue", 0), msg(2, "merge PR #3187", 0)];
         assert_eq!(pending_queued_start(&items, &queued), queued.len());
 
         let queued_with_newer = vec![
-            ("continue".into(), 0),
-            ("merge PR #3187".into(), 0),
-            ("one more".into(), 1),
+            msg(1, "continue", 0),
+            msg(2, "merge PR #3187", 0),
+            msg(3, "one more", 1),
         ];
         assert_eq!(pending_queued_start(&items, &queued_with_newer), 2);
 
-        let snapshot_queued = vec![("Then run the tests.".into(), usize::MAX)];
+        let snapshot_queued = vec![msg(1, "Then run the tests.", usize::MAX)];
         assert_eq!(pending_queued_start(&items, &snapshot_queued), 0);
     }
 

@@ -382,18 +382,21 @@ impl App {
                     } else {
                         format!("[{total_count} files]")
                     };
-                    t.queued.push((queued_label, f.feed().items.len()));
+                    t.next_queued_id += 1;
+                    t.queued.push(crate::workspace::QueuedMessage {
+                        id: t.next_queued_id,
+                        text: queued_label,
+                        at: f.feed().items.len(),
+                    });
                     drop(f);
                     let line = kind.headless_user_message_with_images(&send_text, &inline_imgs);
                     term_cmd(&session, TermCmd::Send(line.into_bytes()));
                 }
                 Task::none()
             }
-            TermMsg::FeedDismissQueued(session, idx) => {
+            TermMsg::FeedDismissQueued(session, id) => {
                 if let Some(t) = self.ws.terms.get_mut(&session) {
-                    if idx < t.queued.len() {
-                        t.queued.remove(idx);
-                    }
+                    t.queued.retain(|m| m.id != id);
                 }
                 Task::none()
             }

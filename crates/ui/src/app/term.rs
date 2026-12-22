@@ -79,8 +79,8 @@ pub enum TermMsg {
     FeedCycleMode(SessionKey),
     /// the feed's input line goes to the agent as its next message
     FeedSend(SessionKey),
-    /// dismiss a stuck queued message bubble from the feed by index in `TermPane::queued`
-    FeedDismissQueued(SessionKey, usize),
+    /// dismiss a stuck queued message bubble from the feed by its id
+    FeedDismissQueued(SessionKey, u64),
     /// a permission question answered from the feed: request id, the CLI's answer object
     FeedAnswer(SessionKey, String, protoagent_core::feed::Answer),
     /// deny a question with the message line's text as what Claude should do instead

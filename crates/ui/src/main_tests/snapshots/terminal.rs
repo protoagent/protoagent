@@ -38,7 +38,11 @@ fn rich_feed_screen() -> workspace::TermScreen {
     protoagent_ui_lib::termw::feed_chunks(&t.shared, writing.as_bytes());
     t.toggled.insert("t8".into());
     t.toggled.insert("t9".into());
-    t.queued.push(("Then run the tests.".into(), usize::MAX));
+    t.queued.push(crate::workspace::QueuedMessage {
+        id: 1,
+        text: "Then run the tests.".into(),
+        at: usize::MAX,
+    });
     t.rewind = Some((
         "u1".into(),
         Some(
