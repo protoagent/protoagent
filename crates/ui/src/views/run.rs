@@ -8,6 +8,7 @@ use components::{boxed, btn, id, label, semi, state_block, t, Block, Kind};
 use iced::widget::{column, text_input};
 use protoagent_core::pipeline::{Pipeline, Run, RunState, StepKind};
 use protoagent_protocol::RunVerb;
+use protoagent_ui_lib::pipeline_studio::{self as ps, FindingsFilter, PipelinePreset, StepPill};
 use protoagent_ui_lib::pipeline_view::{self as pv, Panel};
 use theme::{
     FG, FG_2, FG_3, RAISED, R_L, SP1, SP2, SP3, SP4, SP5, SP_S, T_BODY, T_META, T_PAGE, T_TITLE,
@@ -87,6 +88,16 @@ pub(super) fn run_screen<'a>(app: &'a App, p: &'a ProjectState, run: &str) -> El
     if !v.branch.is_empty() {
         meta = meta.push(id(v.branch, FG_2));
     }
+    if !r.tree.is_empty() {
+        let base_s: String = r.base.chars().take(7).collect();
+        let tree_s: String = r.tree.chars().take(7).collect();
+        let label = if base_s.is_empty() {
+            format!("tree {tree_s}")
+        } else {
+            format!("{base_s} -> {tree_s}")
+        };
+        meta = meta.push(id(label, FG_3));
+    }
     meta = meta.push(id(format!("run {}", v.id), FG_3));
     // run-level actions only in the header: none once the run is over
     let mut acts = Row::new().spacing(SP2);
@@ -126,11 +137,130 @@ pub(super) fn run_screen<'a>(app: &'a App, p: &'a ProjectState, run: &str) -> El
         container(history(p, r)).width(SIDE_W),
     ]
     .spacing(SP5);
-    components::scroll(
-        column![crumb, head, components::scroll_x(graph), now_row]
-            .spacing(SP4)
-            .padding(SP5)
-            .width(Length::Fill),
+    let mut col = column![crumb, head, components::scroll_x(graph)].spacing(SP4);
+    if let Some(mf) = merged_findings_card(app, r) {
+        col = col.push(mf);
+    }
+    components::scroll(col.push(now_row).padding(SP5).width(Length::Fill))
+}
+
+/// Pipeline Studio `3B`: Merged Findings panel with consensus/client filter chips and triage.
+fn merged_findings_card<'a>(app: &'a App, r: &'a Run) -> Option<El<'a>> {
+    let merged = ps::merged_findings_for_run(r);
+    if merged.is_empty() {
+        return None;
+    }
+    let consensus_count = merged.iter().filter(|f| f.consensus).count();
+    let mut clients: Vec<String> = Vec::new();
+    for f in &merged {
+        for src in &f.found_by {
+            if !clients.iter().any(|c| c == &src.client) {
+                clients.push(src.client.clone());
+            }
+        }
+    }
+    let mut filters = Row::new().spacing(SP1).align_y(Alignment::Center);
+    filters = filters.push(components::chip(
+        &format!("All ({})", merged.len()),
+        None,
+        app.runs.findings_filter == FindingsFilter::All,
+        Msg::Run(RunMsg::SetFindingsFilter(FindingsFilter::All)),
+    ));
+    filters = filters.push(components::chip(
+        &format!("Consensus ({consensus_count})"),
+        None,
+        app.runs.findings_filter == FindingsFilter::ConsensusOnly,
+        Msg::Run(RunMsg::SetFindingsFilter(FindingsFilter::ConsensusOnly)),
+    ));
+    for c in clients {
+        let active = app.runs.findings_filter == FindingsFilter::ByClient(c.clone());
+        let cnt = merged
+            .iter()
+            .filter(|f| f.found_by.iter().any(|s| s.client == c))
+            .count();
+        filters = filters.push(components::chip(
+            &format!("{c} ({cnt})"),
+            None,
+            active,
+            Msg::Run(RunMsg::SetFindingsFilter(FindingsFilter::ByClient(c))),
+        ));
+    }
+    let dismissed: std::collections::BTreeSet<usize> = app
+        .runs
+        .dismissed_findings
+        .iter()
+        .filter(|(rid, _)| rid == &r.id)
+        .map(|(_, idx)| *idx)
+        .collect();
+    let visible = ps::filter_merged_findings(&merged, &app.runs.findings_filter, &dismissed);
+    let mut rows = column![].spacing(SP1);
+    if visible.is_empty() {
+        rows = rows.push(t("No findings match the current filter.", T_META, FG_3));
+    } else {
+        for (idx, f) in visible {
+            let (mark, badge) = if f.consensus {
+                (Some(SessionState::Error), "consensus")
+            } else {
+                (None, "solo")
+            };
+            let mut badge_inner = Row::new().spacing(SP_S).align_y(Alignment::Center);
+            if let Some(m) = mark {
+                badge_inner = badge_inner.push(components::state_mark(m));
+            }
+            badge_inner = badge_inner.push(t(badge, T_META, if f.consensus { FG } else { FG_2 }));
+            let mut line = Row::new().spacing(SP2).align_y(Alignment::Center);
+            line = line.push(
+                boxed(badge_inner, theme::OVERLAY, iced::Color::TRANSPARENT, R_L)
+                    .padding([SP1, SP2]),
+            );
+            for src in &f.found_by {
+                let tag = if src.model.is_empty() {
+                    src.client.clone()
+                } else {
+                    format!("{} · {}", src.client, src.model)
+                };
+                line = line.push(
+                    boxed(
+                        t(tag, T_META, FG_2),
+                        theme::OVERLAY,
+                        iced::Color::TRANSPARENT,
+                        R_L,
+                    )
+                    .padding([SP1, SP2]),
+                );
+            }
+            let text = f.canonical.to_line();
+            line = line
+                .push(container(t(text, T_META, FG).font(theme::MONO)).width(Length::Fill))
+                .push(btn(
+                    "Dismiss",
+                    Kind::Quiet,
+                    false,
+                    None,
+                    Msg::Run(RunMsg::ToggleDismissFinding(r.id.clone(), idx)),
+                ));
+            rows = rows.push(line);
+        }
+    }
+    Some(
+        boxed(
+            column![
+                row![
+                    semi("Merged findings", T_TITLE, FG),
+                    container(filters).width(Length::Fill),
+                ]
+                .spacing(SP3)
+                .align_y(Alignment::Center),
+                rows,
+            ]
+            .spacing(SP2),
+            RAISED,
+            theme::LINE_2,
+            R_L,
+        )
+        .padding(SP3)
+        .width(Length::Fill)
+        .into(),
     )
 }
 
@@ -419,10 +549,13 @@ fn toml_path(p: &ProjectState, name: &str) -> String {
 /// The project's Pipelines tab: a chip per pipeline, the picked one's graph, runs and commands.
 pub(super) fn pipelines<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     if p.pipelines.is_empty() {
+        if app.runs.creating {
+            return create_pipeline_panel(app, p);
+        }
         return state_block(Block::Empty {
             title: "No pipelines yet".into(),
             why: "A pipeline is a TOML file in .protoagent/pipelines/: agent steps, commands and gates that run one after another.".into(),
-            action: None,
+            action: Some(("New pipeline", Msg::Run(RunMsg::OpenCreate))),
         });
     }
     let sel = app
@@ -448,8 +581,19 @@ pub(super) fn pipelines<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         None,
         Msg::Window(WindowMsg::OpenUrl(toml_path(p, sel))),
     );
+    let new_btn = btn(
+        "+ New",
+        Kind::Quiet,
+        false,
+        None,
+        Msg::Run(RunMsg::OpenCreate),
+    );
+    let mut out = column![chips].spacing(SP4);
+    if app.runs.creating {
+        out = out.push(create_pipeline_panel(app, p));
+    }
     let body: El = match p.pipelines.iter().find(|(n, _)| n == sel).map(|(_, s)| s) {
-        Some(Ok(spec)) => pipeline(app, p, sel, spec, edit.into()),
+        Some(Ok(spec)) => pipeline(app, p, sel, spec, row![new_btn, edit].spacing(SP2).into()),
         Some(Err(e)) => state_block(Block::Failed {
             title: format!("{sel}.toml is not a valid pipeline"),
             why: "Fix the file; the list reads it again on the next refresh.".into(),
@@ -461,7 +605,170 @@ pub(super) fn pipelines<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         }),
         None => column![].into(),
     };
-    column![chips, body].spacing(SP4).into()
+    out.push(body).into()
+}
+
+/// Pipeline Studio `1B`: preset creator with live graph preview.
+fn create_pipeline_panel<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
+    let name_in = text_input("pipeline-name", &app.runs.new_name)
+        .on_input(|s| Msg::Run(RunMsg::SetNewName(s)))
+        .size(T_BODY)
+        .padding([SP1, SP3])
+        .width(240)
+        .style(|_, s| components::input_style(s));
+    let presets = Row::with_children(PipelinePreset::ALL.into_iter().map(|preset| {
+        components::chip(
+            preset.label(),
+            None,
+            app.runs.new_preset == preset,
+            Msg::Run(RunMsg::PickPreset(preset)),
+        )
+    }))
+    .spacing(SP1);
+    let preview_name = if app.runs.new_name.trim().is_empty() {
+        "pipeline"
+    } else {
+        app.runs.new_name.trim()
+    };
+    let preview_toml = app.runs.new_preset.to_toml(preview_name);
+    let preview_el: El<'a> = match protoagent_core::pipeline::parse(&preview_toml, &p.roles) {
+        Ok(spec) => components::scroll_x(components::pipeline_graph(
+            &pv::preview_nodes(&spec, &p.roles),
+            &pv::preview_arcs(&spec),
+            None,
+            |_| Msg::Noop,
+        )),
+        Err(e) => t(format!("{e}"), T_META, FG_2).into(),
+    };
+    let create_msg = Msg::Run(RunMsg::CreatePipeline { project: p.key() });
+    let actions = row![
+        btn(
+            "Cancel",
+            Kind::Quiet,
+            false,
+            None,
+            Msg::Run(RunMsg::CloseCreate)
+        ),
+        btn("Create", Kind::Normal, false, None, create_msg),
+    ]
+    .spacing(SP2)
+    .align_y(Alignment::Center);
+    boxed(
+        column![
+            row![
+                semi("New pipeline", T_TITLE, FG),
+                container(name_in).width(Length::Fill),
+                actions,
+            ]
+            .spacing(SP3)
+            .align_y(Alignment::Center),
+            row![
+                presets,
+                t(app.runs.new_preset.description().to_string(), T_META, FG_3),
+            ]
+            .spacing(SP3)
+            .align_y(Alignment::Center),
+            preview_el,
+        ]
+        .spacing(SP3),
+        RAISED,
+        theme::LINE_2,
+        R_L,
+    )
+    .padding(SP4)
+    .width(Length::Fill)
+    .into()
+}
+
+/// Pipeline Studio `2B`: Step Inspector card for the selected preview node.
+fn preview_inspector<'a>(
+    app: &'a App,
+    p: &'a ProjectState,
+    spec: &Pipeline,
+    idx: usize,
+) -> Option<El<'a>> {
+    let step = spec.steps.get(idx)?;
+    let profiles: Vec<protoagent_core::profiles::Profile> = p
+        .profiles
+        .iter()
+        .map(|info| {
+            protoagent_core::profiles::Profile::builtin(&info.name).unwrap_or_else(|| {
+                protoagent_core::profiles::Profile {
+                    name: info.name.clone(),
+                    ..Default::default()
+                }
+            })
+        })
+        .collect();
+    let pills = ps::step_pills(step, &p.roles, &profiles);
+    let mut pill_row = Row::new().spacing(SP1).align_y(Alignment::Center);
+    for pill in pills {
+        let (mark, lbl, bg, fg) = match pill {
+            StepPill::Client(c) => (None, format!("client: {c}"), theme::OVERLAY, FG),
+            StepPill::Model(m) => (None, format!("model: {m}"), theme::OVERLAY, FG_2),
+            StepPill::Role(r) => (None, format!("role: {r}"), theme::OVERLAY, FG),
+            StepPill::Skill(s) => (Some(SessionState::Running), s, theme::OVERLAY, FG),
+            StepPill::Broken(b) => (
+                Some(SessionState::Error),
+                format!("missing {b}"),
+                theme::OVERLAY,
+                FG,
+            ),
+        };
+        let mut inner = Row::new().spacing(SP_S).align_y(Alignment::Center);
+        if let Some(m) = mark {
+            inner = inner.push(components::state_mark(m));
+        }
+        inner = inner.push(t(lbl, T_META, fg));
+        pill_row =
+            pill_row.push(boxed(inner, bg, iced::Color::TRANSPARENT, R_L).padding([SP1, SP2]));
+    }
+    let mut meta = vec![];
+    if let Some(g) = &step.parallel {
+        meta.push(format!("parallel: {g}"));
+    }
+    if let Some(sb) = step.sandbox {
+        meta.push(if sb {
+            "sandbox: on".into()
+        } else {
+            "sandbox: off (trusted)".into()
+        });
+    }
+    if step.verdict {
+        meta.push("verdict: required".into());
+    }
+    if !step.requires.is_empty() {
+        meta.push(format!("requires: {}", step.requires.join(", ")));
+    }
+    if let Some(on_fail) = &step.on_fail {
+        meta.push(format!("on_fail: {on_fail}"));
+    }
+    let mut body = column![
+        row![
+            semi(format!("Step: {}", step.id), T_TITLE, FG),
+            t(meta.join(" · "), T_META, FG_3),
+        ]
+        .spacing(SP3)
+        .align_y(Alignment::Center),
+        pill_row,
+    ]
+    .spacing(SP2);
+    for msg in &app.runs.preview_issues {
+        body = body.push(
+            row![
+                components::state_mark(SessionState::Waiting),
+                t(msg.clone(), T_META, FG_2),
+            ]
+            .spacing(SP_S)
+            .align_y(Alignment::Center),
+        );
+    }
+    Some(
+        boxed(body, RAISED, theme::LINE_2, R_L)
+            .padding(SP3)
+            .width(Length::Fill)
+            .into(),
+    )
 }
 
 fn pipeline<'a>(
@@ -539,8 +846,12 @@ fn pipeline<'a>(
     let graph = components::pipeline_graph(
         &pv::preview_nodes(spec, &p.roles),
         &pv::preview_arcs(spec),
-        None,
-        |_| Msg::Noop,
+        app.runs.preview_sel,
+        |i| {
+            Msg::Run(RunMsg::PickPreviewStep(
+                (app.runs.preview_sel != Some(i)).then_some(i),
+            ))
+        },
     );
     let runs: Vec<El> = p
         .runs
@@ -606,9 +917,15 @@ fn pipeline<'a>(
                 .align_y(Alignment::Center),
         );
     }
+    out = out.push(bar).push(components::scroll_x(graph));
+    if let Some(inspector) = app
+        .runs
+        .preview_sel
+        .and_then(|idx| preview_inspector(app, p, spec, idx))
+    {
+        out = out.push(inspector);
+    }
     out = out
-        .push(bar)
-        .push(components::scroll_x(graph))
         .push(column![label("Runs"), runs].spacing(SP2))
         .push(side);
     if let Some(entities) = super::project::config::project_entities_card(p) {

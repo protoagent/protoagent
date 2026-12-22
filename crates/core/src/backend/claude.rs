@@ -58,6 +58,15 @@ impl CliAdapter for ClaudeCli {
         format_default_cmd_suffix(AgentKind::Claude, assignment, fresh, |flag, _| flag)
     }
 
+    fn model_args(&self, model: &str) -> Vec<String> {
+        let m = model.trim();
+        if m.is_empty() {
+            Vec::new()
+        } else {
+            vec!["--model".into(), m.to_string()]
+        }
+    }
+
     fn headless_env(&self) -> &'static [(&'static str, &'static str)] {
         &[
             ("CLAUDE_CODE_ENTRYPOINT", "sdk-protoagent"),

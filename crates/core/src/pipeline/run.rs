@@ -38,6 +38,12 @@ pub struct Run {
     pub worktree: String,
     #[serde(default)]
     pub branch: String,
+    /// git commit SHA the run started from (HEAD at run start / worktree creation); empty if not a git repo
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base: String,
+    /// latest worktree content fingerprint fed via `Event::Tree`; empty when unavailable
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tree: String,
     pub state: RunState,
     /// index into `pipeline.steps`
     pub cursor: usize,
@@ -89,6 +95,21 @@ pub struct StepRun {
     /// starting the step again reopens it instead of creating a new one
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev_assignment: Option<String>,
+    /// whether `<run_dir>/handoff-<step>.md` existed on disk; `None` when unchecked (pure tests / legacy runs)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_handoff: Option<bool>,
+    /// RFC 3339 start of the current `waiting` hold on this step's session; empty while not waiting
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub waiting_since: String,
+    /// worktree content fingerprint recorded when this step closed (`finish` / `Skip`)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tree: String,
+    /// step was closed by human `Skip` (counts as satisfied for `requires`)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
+    /// structured verdict recorded for a `verdict = true` step
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<super::verdict::Verdict>,
 }
 
 /// Times are RFC 3339.

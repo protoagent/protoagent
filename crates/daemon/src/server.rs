@@ -38,9 +38,11 @@ fn shrink_buf(buf: &mut Vec<u8>) {
     }
 }
 
+mod ctl;
 mod dispatch;
 mod event_loop;
 mod worker_pool;
+pub use ctl::{ClientRole, CtlHub, PermissionDenied};
 use dispatch::dispatch;
 pub use event_loop::serve_listener;
 pub use event_loop::serve_listener_with_timeouts;
@@ -132,6 +134,7 @@ pub fn run() -> anyhow::Result<()> {
                 manager.reg.persist_now();
                 manager.shutdown.store(true, Ordering::SeqCst);
                 manager.stop_all_running();
+                manager.ctl.close_all();
                 let _ = std::fs::remove_file(&sock);
                 std::process::exit(0);
             }
@@ -395,6 +398,8 @@ fn error_response(e: &anyhow::Error) -> ServerResponse {
         Some(protoagent_protocol::ERR_UNTRUSTED.to_string())
     } else if e.is::<crate::fs::FileConflict>() {
         Some(protoagent_protocol::ERR_CONFLICT.to_string())
+    } else if e.is::<PermissionDenied>() {
+        Some(protoagent_protocol::ERR_DENIED.to_string())
     } else {
         None
     };

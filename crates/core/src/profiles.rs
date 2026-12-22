@@ -30,6 +30,16 @@ pub struct Profile {
     pub budgets: Budgets,
     #[serde(default)]
     pub extract: ExtractCfg,
+    /// Run sessions of this profile in the OS sandbox (`None` = inherit / unsandboxed default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<bool>,
+    /// Extra writable paths when `sandbox = true` (relative paths resolve under `$HOME`;
+    /// absolute paths are used as-is).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_writable: Vec<String>,
+    /// Extra host env var names permitted through the sandbox allowlist.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_env: Vec<String>,
 }
 
 /// How the agent's session id is found. An unknown value fails the profile parse,
@@ -91,6 +101,8 @@ description = "Claude Code"
 launch = "claude --session-id {session_id} {hooks}"
 resume = "claude --resume {session_id} {hooks}"
 fork = "claude --resume {session_id} --fork-session {hooks}"
+sandbox_writable = [".claude"]
+sandbox_env = ["ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR"]
 
 [detect]
 kind = "file-glob"
@@ -102,6 +114,7 @@ name = "opencode"
 description = "OpenCode TUI"
 launch = "opencode"
 resume = "opencode --session {session_id}"
+sandbox_writable = [".local/share/opencode", ".config/opencode"]
 
 [detect]
 kind = "sqlite"
@@ -113,6 +126,8 @@ name = "agy"
 description = "Antigravity CLI"
 launch = "agy"
 resume = "agy --resume {session_id}"
+sandbox_writable = [".gemini"]
+sandbox_env = ["GEMINI_API_KEY"]
 
 [env]
 AGY_CLI_OSC7501 = "on"
@@ -129,6 +144,8 @@ name = "codex"
 description = "OpenAI Codex CLI"
 launch = "codex --no-alt-screen {codex_hooks}"
 resume = "codex resume {session_id} --no-alt-screen {codex_hooks}"
+sandbox_writable = [".codex"]
+sandbox_env = ["OPENAI_API_KEY"]
 
 [detect]
 kind = "codex"
@@ -141,6 +158,7 @@ pub const SHELL_TOML: &str = r#"
 name = "shell"
 description = "Login shell ($SHELL)"
 launch = 'exec "${SHELL:-/bin/sh}" -l'
+sandbox = false
 
 [detect]
 kind = "none"
@@ -532,5 +550,49 @@ kind = "none"
             toml::from_str::<Profile>(invalid).is_err(),
             "typo in Profile::family must be rejected"
         );
+    }
+
+    #[test]
+    fn builtin_and_custom_profiles_carry_sandbox_fields() {
+        let claude = Profile::builtin("claude").expect("claude");
+        assert_eq!(claude.sandbox_writable, vec![".claude"]);
+        assert_eq!(
+            claude.sandbox_env,
+            vec!["ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR"]
+        );
+
+        let codex = Profile::builtin("codex").expect("codex");
+        assert_eq!(codex.sandbox_writable, vec![".codex"]);
+        assert_eq!(codex.sandbox_env, vec!["OPENAI_API_KEY"]);
+
+        let opencode = Profile::builtin("opencode").expect("opencode");
+        assert_eq!(
+            opencode.sandbox_writable,
+            vec![".local/share/opencode", ".config/opencode"]
+        );
+        assert!(opencode.sandbox_env.is_empty());
+
+        let agy = Profile::builtin("agy").expect("agy");
+        assert_eq!(agy.sandbox_writable, vec![".gemini"]);
+        assert_eq!(agy.sandbox_env, vec!["GEMINI_API_KEY"]);
+
+        let custom: Profile = toml::from_str(
+            r#"
+name = "custom-agent"
+launch = "custom-agent"
+sandbox = true
+sandbox_writable = [".custom", "/opt/custom-cache"]
+sandbox_env = ["CUSTOM_AGENT_KEY"]
+
+[detect]
+kind = "none"
+"#,
+        )
+        .expect("custom profile with sandbox fields");
+        assert_eq!(
+            custom.sandbox_writable,
+            vec![".custom", "/opt/custom-cache"]
+        );
+        assert_eq!(custom.sandbox_env, vec!["CUSTOM_AGENT_KEY"]);
     }
 }

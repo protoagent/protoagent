@@ -65,6 +65,19 @@ impl PtyChild {
         cols: u16,
         rows: u16,
     ) -> anyhow::Result<Arc<Self>> {
+        Self::spawn_with_sandbox(cmd_line, workdir, env, cols, rows, None)
+    }
+
+    /// Launches `sh -c <cmd_line>` in a PTY, optionally wrapped in `sandbox` with a secret-free
+    /// environment allowlist.
+    pub fn spawn_with_sandbox(
+        cmd_line: &str,
+        workdir: &str,
+        env: &BTreeMap<String, String>,
+        cols: u16,
+        rows: u16,
+        sandbox: Option<&protoagent_sys::sandbox::SandboxPolicy>,
+    ) -> anyhow::Result<Arc<Self>> {
         let system = native_pty_system();
         let pair = system.openpty(PtySize {
             rows,
@@ -73,21 +86,39 @@ impl PtyChild {
             pixel_height: 0,
         })?;
 
-        let mut cmd = CommandBuilder::new("sh");
-        cmd.arg("-c");
-        cmd.arg(cmd_line);
-        cmd.cwd(workdir);
-        // the agent is an independent session, not a child of the one that started the daemon
-        for k in protoagent_protocol::foreign_session_vars() {
-            cmd.env_remove(k);
-        }
-        // the agent's terminal is protoagent's widget (xterm, true colour), not whatever the
-        // daemon was started from; a Finder launch has no TERM at all and agents drop colour
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
-        for (k, v) in env {
-            cmd.env(k, v);
-        }
+        let mut cmd = if let Some(policy) = sandbox {
+            let mut extra: Vec<(String, String)> =
+                env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            extra.push(("TERM".into(), "xterm-256color".into()));
+            extra.push(("COLORTERM".into(), "truecolor".into()));
+            let wrapped = protoagent_sys::sandbox::wrap_shell_command(policy, cmd_line, &extra)?;
+            let mut c = CommandBuilder::new(&wrapped.program);
+            c.args(&wrapped.args);
+            c.cwd(workdir);
+            c.env_clear();
+            for (k, v) in &wrapped.env {
+                c.env(k, v);
+            }
+            c
+        } else {
+            let mut c = CommandBuilder::new("sh");
+            c.arg("-c");
+            c.arg(cmd_line);
+            c.cwd(workdir);
+            // the agent is an independent session, not a child of the one that started the daemon
+            for k in protoagent_protocol::foreign_session_vars() {
+                c.env_remove(k);
+            }
+            // the agent's terminal is protoagent's widget (xterm, true colour), not whatever the
+            // daemon was started from; a Finder launch has no TERM at all and agents drop colour
+            c.env("TERM", "xterm-256color");
+            c.env("COLORTERM", "truecolor");
+            for (k, v) in env {
+                c.env(k, v);
+            }
+            c
+        };
+        let _ = &mut cmd;
 
         let child = pair.slave.spawn_command(cmd)?;
         let pid = child.process_id().unwrap_or(0) as i32;
@@ -113,20 +144,48 @@ impl PtyChild {
         cmd_line: &str,
         workdir: &str,
         env: &BTreeMap<String, String>,
+        on_stderr: impl FnMut(&[u8]) + Send + 'static,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::spawn_pipes_with_sandbox(cmd_line, workdir, env, None, on_stderr)
+    }
+
+    pub fn spawn_pipes_with_sandbox(
+        cmd_line: &str,
+        workdir: &str,
+        env: &BTreeMap<String, String>,
+        sandbox: Option<&protoagent_sys::sandbox::SandboxPolicy>,
         mut on_stderr: impl FnMut(&[u8]) + Send + 'static,
     ) -> anyhow::Result<Arc<Self>> {
         use std::os::unix::process::CommandExt;
-        let mut cmd = std::process::Command::new("sh");
-        cmd.arg("-c")
-            .arg(cmd_line)
-            .current_dir(workdir)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        for k in protoagent_protocol::foreign_session_vars() {
-            cmd.env_remove(k);
-        }
-        cmd.envs(env);
+        let mut cmd = if let Some(policy) = sandbox {
+            let extra: Vec<(String, String)> =
+                env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let wrapped = protoagent_sys::sandbox::wrap_shell_command(policy, cmd_line, &extra)?;
+            let mut c = std::process::Command::new(&wrapped.program);
+            c.args(&wrapped.args)
+                .current_dir(workdir)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .env_clear();
+            for (k, v) in &wrapped.env {
+                c.env(k, v);
+            }
+            c
+        } else {
+            let mut c = std::process::Command::new("sh");
+            c.arg("-c")
+                .arg(cmd_line)
+                .current_dir(workdir)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            for k in protoagent_protocol::foreign_session_vars() {
+                c.env_remove(k);
+            }
+            c.envs(env);
+            c
+        };
         // SAFETY: setsid is async-signal-safe and the closure touches no other state; it runs
         // in the forked child before exec. Without it the child shares the daemon's session
         // and `session_members` in `signals` would reach the daemon.

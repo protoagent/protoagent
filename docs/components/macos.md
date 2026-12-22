@@ -37,8 +37,20 @@ in `.app` that is `Contents/MacOS/`).
 
 ### Crate `crates/sys` (`protoagent-sys`)
 
-All OS-dependent process and syscall code: `src/linux.rs`, `src/macos.rs`, `src/lib.rs`
-re-exports the active one. `#[cfg(target_os)]` outside `sys` appears only in UI (Wayland
+All OS-dependent process, syscall, and session-sandbox code: `src/linux.rs`, `src/macos.rs`,
+`src/sandbox.rs`, `src/lib.rs` re-exports the active platform module.
+
+- **`sandbox.rs` (`SandboxPolicy`, `sanitize_env`, `wrap_shell_command`, `macos_seatbelt_profile`):**
+  - Linux requires `bubblewrap` (`bwrap`); if missing, `wrap_shell_command` returns an explicit
+    `NotFound` error (no silent unsandboxed fallback). Masks `protoagent_home`, `~/.protoagent`,
+    `~/.ssh`, `~/.config/gh`, and cloud credential dirs with `--tmpfs`, then re-binds only
+    `ctl_sock`, `workdir`, `run_dir`, cache dirs, and read-only git common dir.
+  - macOS wraps with `/usr/bin/sandbox-exec` using `(allow default)` so Claude Code login in
+    Keychain stays usable, while denying `protoagent_home`, `~/.protoagent/gh-token` (separate
+    `0600` file for trusted unsandboxed steps), `~/.ssh`, `~/.config/gh`, and cloud credential dirs,
+    and re-allowing `ctl_sock`, `workdir`, `run_dir`, and caches.
+  - Environment passes through a secret-free allowlist (`GH_TOKEN`, `GITHUB_TOKEN`,
+    `SSH_AUTH_SOCK`, and cloud keys are stripped). `#[cfg(target_os)]` outside `sys` appears only in UI (Wayland
 `application_id` and `shell_env` in `main.rs`, `rfd` and the folder dialog, keys/font) and one test
 `core_tests.rs`. A separate crate rather than a `core` module because `protocol` also needs it, and
 `protocol` sits below `core` in the dependency graph (`protocol` ← `core` ← `daemon`/`cli`/`ui`). No

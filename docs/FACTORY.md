@@ -339,16 +339,16 @@ ready for unattended operation and is useful on its own; B builds the factory.
 
 | # | What | Closes | Depends on | Tests |
 |---|---|---|---|---|
-| A1 | Step environment (`PROTOAGENT_RUN_DIR/STEP/ATTEMPT/TASK/BRANCH`) in `spawn.rs` + `Assignment.step`; `{handoff}` — nearest step whose `handoff-<id>.md` exists (resolved by engine on `CreateStep`, `next` stays pure: path passed via event or `StepRun` field) | G2, G3, G4 | — | run step writes `$PROTOAGENT_RUN_DIR` to a file; agent after a run step does not receive a non-existent path |
-| A2 | Reliable handoff: on `Session{alive, idle, !waiting}` the engine checks `handoff-<step>.md` → `Handoff`; if file is missing — one `Input` reminder per turn; CLI `handoff` prints error on failure and waits up to 5 s for ack | G5, G6 | A1 | agent wrote file without calling handoff → step completes; full queue → CLI reports error |
-| A3 | Run sessions: `Stop` all step assignments on run `Done`/`Failed`/`Aborted` | G9 | — | after `Done`, zero live processes remain from the run |
-| A4 | Trust: snapshot includes project profiles referenced by `agent` steps and roles of `role` steps (their args) | G11 | — | editing `agents.d` or role args invalidates trust |
-| A5 | Human and agent: per-session `ctl.sock` with role-scoped request set, OS sandbox, secret-free environment (§5.6) — this covers O0, O1, O2, O1b from orchestration.md §9 | G10, G18 | — | `protoagent run approve` from a step session → error; `--node B run approve` from a session → error |
-| A6 | Pause step clock while session is `waiting` | G7 | — | 5 h in a permissions dialog → step does not time out |
-| A7 | `CreateStep` reuses an unrecorded step assignment after a crash | G17 | — | crash between file write and `Starting` → single assignment |
-| A8 | T0 follow-up: Claude in a fresh worktree — whether a folder trust dialog appears; if so, how to suppress it (`settings`/pre-trust) | G13 | — | manual check, documented in §12 `pipeline.md` |
-| A9 | **done** (2026-11-07, ahead of A1–A8: remaining plan is in §9 `pipeline.md`). `pipeline.md` v0.3: status, durable ack, `Notify`, decisions #175/#177, links to A1–A8 | G14 | A1–A8 | — |
-| A10 | Warn when a second live run starts in the same checkout without a worktree | G12 | — | — |
+| A1 | Step environment (`PROTOAGENT_RUN_DIR/STEP/ATTEMPT/TASK/BRANCH/BASE/TREE`) in `spawn.rs` + `Assignment.step` + `Run.base`; `{base}` substitution; `{handoff}` resolved by engine to nearest step with existing `handoff-<id>.md` | G2, G3, G4 | **done** (Waves 1, 3) | `run_step_env_and_assignment_step`, `agent_prompt_resolves_base_and_existing_handoff` |
+| A2 | Reliable handoff: on `idle && !waiting && turn_seq > 0` the engine auto-closes when `handoff-<step>.md` exists or sends at most 1 reminder per turn; CLI `handoff` waits up to 5 s and exits non-zero on error | G5, G6 | **done** (Wave 2) | `auto_handoff_on_idle_and_single_reminder_per_turn`, `handoff_waits_for_ack_and_exits_nonzero_on_failure` |
+| A3 | Run sessions: `Stop` all step assignments on run `Done`/`Failed`/`Aborted` | G9 | **done** (Wave 2) | `terminal_states_stop_all_step_assignments`, `run_terminal_states_stop_all_step_sessions` |
+| A4 | Trust: snapshot includes project `agents.d` profiles and `roles.json` entries referenced by the pipeline, reverified before every step | G11 | **done** (Wave 4) | `pipeline::trust::tests`, `editing_agent_profile_or_role_invalidates_trust` |
+| A5 | Human and agent: per-session `ctl.sock` with role-scoped request set, OS sandbox (`bwrap` required on Linux; Seatbelt + separate `~/.protoagent/gh-token` on macOS), secret-free env allowlist (O0, O1, O2, O1b) | G10, G18 | **done** (Wave 5) | `protoagent-sys` sandbox tests, `ctl_sock_enforces_step_role_and_blocks_main_socket_handoff`, `sandboxed_step_blocks_secrets_and_main_socket_while_allowing_writes_and_ctl` |
+| A6 | Pause step clock and run deadline while session is `waiting` | G7 | **done** (Wave 2) | `waiting_pauses_step_timeout_and_run_deadline` |
+| A7 | `CreateStep` reuses an unrecorded step assignment after a crash | G17 | **done** (Wave 2) | `create_step_reuses_orphan_assignment_after_crash` |
+| A8 | T0 follow-up: Claude Code 2.1.353 sibling worktree inherits main repo `hasTrustDialogAccepted` | G13 | **done** (Wave 4) | documented in §12 `pipeline.md` |
+| A9 | `pipeline.md` updated with shipped engine behavior | G14 | **done** | — |
+| A10 | Warn when a second live run starts in the same checkout without a worktree | G12 | **done** (Wave 2) | `concurrent_non_worktree_run_emits_warning` |
 
 G8 (re-running a run step after a crash) is not closed in code: the rule "run scripts must be idempotent"
 is written into `pipeline.md` (A9) and followed in the factory's `steps/*.sh`.

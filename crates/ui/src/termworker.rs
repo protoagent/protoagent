@@ -327,7 +327,16 @@ impl Worker {
             return Phase::Backoff(RECONNECT);
         };
         if self.restart_ok {
-            let _ = ensure_unless_failed(&self.daemon, &self.workdir, &self.key.id);
+            match ensure_unless_failed(&self.daemon, &self.workdir, &self.key.id) {
+                Ok(()) => self.clear_resume_err(),
+                Err(e) => {
+                    self.restart_ok = false;
+                    let _ = self.tx.send(Msg::Term(TermMsg::ResumeErr(
+                        self.key.clone(),
+                        Some(format!("{e:#}")),
+                    )));
+                }
+            }
         }
         let t_attach = std::time::Instant::now();
         match conn.attach_with(&self.key.id, self.cursor, true) {
@@ -484,25 +493,48 @@ impl Worker {
         next
     }
 
+    /// Clears any displayed resume error in the UI.
+    fn clear_resume_err(&self) {
+        let _ = self
+            .tx
+            .send(Msg::Term(TermMsg::ResumeErr(self.key.clone(), None)));
+    }
+
     /// The agent exited: a key resumes it unless it failed; an outside Restart makes it
     /// running again.
     fn exited(&mut self, status: &str) -> Phase {
+        let daemon = self.daemon.clone();
+        let id = self.key.id.clone();
+        self.exited_with(status, IDLE, || is_running(&daemon, &id))
+    }
+
+    fn exited_with<F>(
+        &mut self,
+        status: &str,
+        poll: std::time::Duration,
+        mut check_running: F,
+    ) -> Phase
+    where
+        F: FnMut() -> bool,
+    {
         // a push that came while still streaming, or one that merged Running→Stopped→Running
-        if self.running() {
+        if check_running() {
+            self.clear_resume_err();
             return Phase::Attach;
         }
         loop {
             // the app sends Recheck on the node's session push (`newly_running`); the poll
             // every `IDLE` is the fallback for a node whose watch is down; a closed pane
             // disconnects the channel
-            match self.cmd_rx.recv_timeout(IDLE) {
+            match self.cmd_rx.recv_timeout(poll) {
                 Ok(TermCmd::Wake) => {
                     // a resize while exited: the next attach sends the size, and the view stops
                     // waking us on every layout
                     self.shared.lock().unwrap().pending_pty = None;
                 }
                 Ok(TermCmd::Recheck) => {
-                    if self.running() {
+                    if check_running() {
+                        self.clear_resume_err();
                         return Phase::Attach;
                     }
                 }
@@ -525,7 +557,8 @@ impl Worker {
                     if self.tx.is_closed() {
                         return Phase::Done;
                     }
-                    if self.running() {
+                    if check_running() {
+                        self.clear_resume_err();
                         return Phase::Attach;
                     }
                 }
@@ -533,17 +566,16 @@ impl Worker {
             }
         }
     }
+}
 
-    fn running(&self) -> bool {
-        self.daemon
-            .with_conn_retry(|c| c.list())
-            .map(|l| {
-                l.iter().any(|i| {
-                    i.name == self.key.id && i.status == protoagent_protocol::Status::Running
-                })
-            })
-            .unwrap_or(false)
-    }
+fn is_running(daemon: &Daemon, id: &str) -> bool {
+    daemon
+        .with_conn_retry(|c| c.list())
+        .map(|l| {
+            l.iter()
+                .any(|i| i.name == id && i.status == protoagent_protocol::Status::Running)
+        })
+        .unwrap_or(false)
 }
 
 /// Subscription that runs the worker of one pane; dropped by iced when the pane closes,

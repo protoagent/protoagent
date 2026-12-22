@@ -164,3 +164,148 @@ fn list_sorted_with_errors() {
     assert!(got[0].1.is_ok());
     assert_eq!(got[1].1, Err(SpecError::NoSteps));
 }
+
+#[test]
+fn requires_and_verdict_parse_and_validate() {
+    let valid = r#"
+name = "v"
+[[step]]
+id = "plan"
+role = "planner"
+verdict = true
+[[step]]
+id = "check"
+agent = "claude"
+verdict = true
+requires = ["plan"]
+[[step]]
+id = "merge"
+run = "echo ok"
+requires = ["plan", "check"]
+"#;
+    let p = parse(valid, &roles()).expect("valid requires and verdict");
+    assert!(p.steps[0].verdict);
+    assert!(p.steps[0].requires.is_empty());
+    assert!(p.steps[1].verdict);
+    assert_eq!(p.steps[1].requires, ["plan"]);
+    assert!(!p.steps[2].verdict);
+    assert_eq!(p.steps[2].requires, ["plan", "check"]);
+
+    let s = String::from;
+    let head = "name = \"v\"\n";
+    let cases = vec![
+        // self reference
+        (
+            format!("{head}[[step]]\nid = \"a\"\nrun = \"x\"\nrequires = [\"a\"]\n"),
+            SpecError::BadRequires {
+                step: s("a"),
+                target: s("a"),
+            },
+        ),
+        // forward reference
+        (
+            format!("{head}[[step]]\nid = \"a\"\nrun = \"x\"\nrequires = [\"b\"]\n[[step]]\nid = \"b\"\nrun = \"x\"\n"),
+            SpecError::BadRequires {
+                step: s("a"),
+                target: s("b"),
+            },
+        ),
+        // unknown reference
+        (
+            format!("{head}[[step]]\nid = \"a\"\nrun = \"x\"\nrequires = [\"ghost\"]\n"),
+            SpecError::BadRequires {
+                step: s("a"),
+                target: s("ghost"),
+            },
+        ),
+        // non-array requires
+        (
+            format!("{head}[[step]]\nid = \"a\"\nrun = \"x\"\nrequires = \"x\"\n"),
+            SpecError::Toml(String::new()),
+        ),
+        // verdict on run step
+        (
+            format!("{head}[[step]]\nid = \"a\"\nrun = \"x\"\nverdict = true\n"),
+            SpecError::VerdictNotAgent(s("a")),
+        ),
+        // verdict on gate step
+        (
+            format!("{head}[[step]]\nid = \"a\"\ngate = \"ok?\"\nverdict = true\n"),
+            SpecError::VerdictNotAgent(s("a")),
+        ),
+        // model on run step
+        (
+            format!("{head}[[step]]\nid = \"a\"\nrun = \"exit 0\"\nmodel = \"opus\"\n"),
+            SpecError::ModelNotAgent(s("a")),
+        ),
+        // invalid parallel group name
+        (
+            format!("{head}[[step]]\nid = \"a\"\nrun = \"exit 0\"\nparallel = \"Bad_Name\"\n"),
+            SpecError::BadParallel {
+                step: s("a"),
+                group: s("Bad_Name"),
+                reason: s("expected [a-z0-9-]+"),
+            },
+        ),
+        // non-contiguous reuse of parallel group name
+        (
+            format!(
+                "{head}[[step]]\nid = \"a\"\nrun = \"exit 0\"\nparallel = \"audit\"\n\n\
+                 [[step]]\nid = \"mid\"\nrun = \"exit 0\"\n\n\
+                 [[step]]\nid = \"b\"\nrun = \"exit 0\"\nparallel = \"audit\"\n"
+            ),
+            SpecError::BadParallel {
+                step: s("b"),
+                group: s("audit"),
+                reason: s("group steps must be contiguous"),
+            },
+        ),
+    ];
+    for (toml, want) in cases {
+        let got = parse(&toml, &roles()).expect_err(&toml);
+        match (&got, &want) {
+            (SpecError::Toml(_), SpecError::Toml(_)) => {}
+            _ => assert_eq!(got, want, "{toml}"),
+        }
+    }
+}
+
+#[test]
+fn parses_contiguous_parallel_group_join_and_model() {
+    let toml = r#"
+name = "par"
+[[step]]
+id = "a"
+agent = "claude"
+model = "opus"
+parallel = "audit"
+join = "all_ok"
+verdict = true
+
+[[step]]
+id = "b"
+agent = "codex"
+model = "gpt-5.4"
+parallel = "audit"
+join = "all_ok"
+verdict = true
+
+[[step]]
+id = "fix"
+agent = "claude"
+"#;
+    let p = parse(toml, &roles()).expect("valid parallel pipeline");
+    assert_eq!(p.steps[0].parallel.as_deref(), Some("audit"));
+    assert_eq!(
+        p.steps[0].join,
+        protoagent_core::pipeline::JoinPolicy::AllOk
+    );
+    assert_eq!(p.steps[0].model.as_deref(), Some("opus"));
+    assert_eq!(p.steps[1].parallel.as_deref(), Some("audit"));
+    assert_eq!(p.steps[1].model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(p.steps[2].parallel, None);
+    assert_eq!(
+        p.steps[2].join,
+        protoagent_core::pipeline::JoinPolicy::Collect
+    );
+}

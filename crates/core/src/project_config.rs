@@ -2568,6 +2568,12 @@ mod tests {
                 on_fail: None,
                 max_attempts: None,
                 headless: false,
+                requires: Vec::new(),
+                verdict: false,
+                sandbox: None,
+                parallel: None,
+                join: crate::pipeline::JoinPolicy::Collect,
+                model: None,
             }],
         };
 

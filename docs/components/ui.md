@@ -7,6 +7,12 @@ tokio, core, protocol, sys (links, notifications); folder dialog on Linux — `z
 
 ## Purpose
 
+**Pipeline Studio models (`pipeline-parallel-studio`):** pure helpers in `crates/ui/src/pipeline_studio.rs`
+provide creation presets (`QuickFix`, `FullShip`, `ParallelAuditAndFix`, `Blank`), step entity pills
+(`Client`, `Model`, `Role`, `Skill`, `Broken`), and merged parallel-audit findings with consensus
+filtering and triage. `pipeline_view::NodeView` carries optional `parallel`, `model`, `verdict_label`,
+`stale`, and `sandbox` metadata rendered compactly in `components/pipeline.rs`.
+
 Warp-level native window: no DOM, GPU rendering, keyboard-first. One process
 per window (isolation 4.5.1) — a UI crash does not affect sessions.
 

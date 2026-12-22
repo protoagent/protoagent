@@ -18,7 +18,7 @@ On top of that sit step pipelines (agent → check → human decision) and the "
 | `crates/core` | — | stores, profiles, session id detection, extraction, budgets, pipelines (pure logic), GitHub, daemon/node client | `components/core.md` |
 | `crates/daemon` | `protoagentd` | session supervisor: PTY, registry, reaper/watchdog, server, pipeline engine | `components/daemon.md` |
 | `crates/cli` | `protoagent` | clap client for scripts and terminal attach | `components/cli.md` |
-| `crates/sys` | — | all OS-specific code (`linux.rs`, `macos.rs`) | `components/macos.md` |
+| `crates/sys` | — | all OS-specific code (`linux.rs`, `macos.rs`, `sandbox.rs`) | `components/macos.md` |
 | `crates/ui` | `protoagent-ui` | iced dashboard + GPU terminal | `components/ui.md`, `components/terminal.md` |
 
 Dependency direction: `sys` ← `protocol` ← `core` ← {`daemon`, `cli`, `ui`}. Clients do not
@@ -35,7 +35,9 @@ depend on `daemon`.
 - `activity/` — Claude, `agy`, and Codex transcripts by turns and notable steps (Activity tab); `summary.rs` — session summaries
 - `budgets.rs` — cgroups/prlimit; `stats.rs` — resource accounting; `time.rs`, `paths.rs`, `menu.rs`
 - `pipeline/` — `spec.rs` (pipeline TOML), `run.rs` (`run.json`), `next.rs` (pure transition
-  function), `trust.rs` (command trust), `metrics.rs`
+  function, parallel fan-out/fan-in), `tree.rs` (worktree content fingerprint), `trust.rs`
+  (command/profile/role trust), `verdict.rs` (validated review verdicts & consensus clustering),
+  `preflight.rs` (pre-run profile/binary/sandbox checks), `metrics.rs`
 - `github/` — `auth`, `query` (batched GraphQL + cache), `status`, `poller`, `actions` (merge, CI log), `target`
 - `favicon.rs` — site icons for link rows (cache `~/.protoagent/favicons/`)
 - `feed.rs` — Claude headless session feed: stream-json lines → `Item` (messages, tool calls, permission questions, end of turn); single function for live stream and re-read log
@@ -43,7 +45,7 @@ depend on `daemon`.
 - `client/` — `daemon.rs` (connecting to an up-to-date daemon), `nodes.rs` (`nodes.json`), `tunnel.rs` (SSH tunnel), `moves.rs` (moving a session between nodes)
 
 **daemon** (`crates/daemon/src/`)
-- `server.rs` — connections and requests; `server/dispatch.rs` — control request routing by domain (sessions, fs, assignments, projects, GitHub/Linear, pipelines, moves): each handler answers its own `Request` variants and returns others; `fs.rs` — file helpers for the file browser and project picker (`read_chunk`, `list_files`, `write_fs_file`, `find_files`, `search_files`, `replace_in_files`, `git_file_diff`, `git_repo_status`, `git_revert_file`, `list_dirs`, `create_project`, …); `registry.rs` — session registry (lock order in `Registry` doc comment; `Session` lock order checked in debug via `lock_order.rs`); `turn.rs` — busy / idle / waiting: single state owner, `SessionInfo` is its projection; `hooks.rs` — agent hook JSON → `turn.rs` events
+- `server.rs` — connections and requests; `server/ctl.rs` — per-session `ctl.sock` listeners and `ClientRole`; `server/dispatch.rs` — control request routing by domain (sessions, fs, assignments, projects, GitHub/Linear, pipelines, moves): each handler answers its own `Request` variants and returns others; `fs.rs` — file helpers for the file browser and project picker (`read_chunk`, `list_files`, `write_fs_file`, `find_files`, `search_files`, `replace_in_files`, `git_file_diff`, `git_repo_status`, `git_revert_file`, `list_dirs`, `create_project`, …); `registry.rs` — session registry (lock order in `Registry` doc comment; `Session` lock order checked in debug via `lock_order.rs`); `turn.rs` — busy / idle / waiting: single state owner, `SessionInfo` is its projection; `hooks.rs` — agent hook JSON → `turn.rs` events
 - `manager/` — `mod.rs` (create/ensure/fork/stop), `spawn.rs`, `reader.rs` (PTY → log/screen/hub), `watchdog.rs` (subreaper, metrics)
 - `assignments.rs` — sole writer of assignment files; `pipelines.rs` — pipeline engine; `moves.rs` — session move (bundle, unpack); `summarizer.rs` — session summary queue
 - `hub.rs` — subscriber fanout; `log.rs` — rotating log; `screen.rs` — screen mirror; `pty.rs` (PTY or headless session pipes)
@@ -53,6 +55,7 @@ depend on `daemon`.
 - `views/` — screens (`home`, `project` + `project/config` (Variant B `Config` tab, skill bundles, R2 entity pills) + `project/runs` (runs in the sessions table), `rail`, `files` + `files/` (`chrome`, `listing`, `menu`, `search`), `files_editor` + `files_editor/` (`tabs`, `toolbar`, `body`, `status`), `inspector/`, `prs`, `run`, `queue` + `queue/state` (`QueueMsg`, `QueueUi`, handler), `settings`, `fleet` + `fleet/` (`node`, `dialogs`, `new_session`, `projects`), `terminal`); `views/adapt.rs` — data → view models (no iced)
 - `files_model.rs` — pure file browser model (no iced): LRU directory cache, load generations, sort/filter, multi-select, flat tree, Miller-column chain, and syntax / binary / relative Markdown path utilities
 - `diff_model.rs` — pure diff model (no iced): unified/split pairing, word-level emphasis, `git diff` parsing, and line diff computation (reused by headless feed and file editor)
+- `pipeline_studio.rs` — pure Pipeline Studio view model (no iced): creation presets (`1B`), step Client/Model/Role/Skill & broken-ref pills (`2B`), and merged parallel-audit findings with consensus filtering and triage (`3B`)
 - `components/` — B4 library (StateMark, SessionRow, PrRow, PipelineGraph, `diff` — shared Unified/Split diff renderer with syntax highlighting and word-level emphasis, `markdown` + `markdown/` (`highlight`, `parse`, `render`) — GFM renderer with tables, interactive checkboxes, outline, diff blocks, SVG images, and `syntect`/`two-face` highlighting, primitives, text — labels, `fit`, `count` "N file/files")
 - `theme.rs` — design-system tokens; `model.rs` — B4 state model; `keys_table.rs` + `keys_table/` (`action` — actions and contexts, `chord` — chords, `keymap` — active table and config) — key table
 - `daemon.rs` — the only place where UI opens a connection to the daemon (`Daemon::for_node`)
@@ -84,7 +87,8 @@ depend on `daemon`.
 | Remote nodes (fleet) | `components/fleet.md`, `ui/FLEET-DESIGN.md` |
 | macOS, `sys` crate | `components/macos.md` |
 | GitHub | `components/github.md`, `components/pr-viewer.md` |
-| Pipelines | `components/pipeline.md` |
+| Pipelines (usage & nuances) | `PIPELINES.md` |
+| Pipelines (engine internals) | `components/pipeline.md` |
 | Built-in agent skill & CLI ergonomics (plan) | `components/agent-skill.md` |
 | Verification, orchestration (plans) | `components/verification.md`, `components/orchestration.md` |
 | Research (signals, UI, output) | `research/agent-signals.md` (signals & hooks), `research/context-permissions.md` (scoped permissions), `research/structured-output.md` (structured JSON output), `research/ghostty-1.4-render.md` (GPU renderer), `research/feed-text-selection.md` (feed text selection) |

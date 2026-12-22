@@ -5,6 +5,59 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.27] - 2026-12-22
+
+### Highlights
+- **Parallel multi-client pipelines (`parallel` / `join` / `model`):** contiguous agent steps sharing a `parallel` group now run concurrently on a read-only workdir (`bwrap --ro-bind` on Linux, Seatbelt `deny file-write*` on macOS), support per-step `model` overrides across Claude, Codex, OpenCode, and Agy, and join via `collect`, `all_ok`, or `majority` before passing aggregated `{handoffs}` and `{findings}` to downstream steps.
+- **Structured findings & consensus clustering:** `findings.json` now accepts structured `Finding` objects (`file`, `line`, `severity`, `message`) alongside plain strings, clusters overlapping findings across clients within ±3 lines (`consensus: true`), and pairs with synchronous `preflight::check_pipeline` validation.
+- **Pipeline Studio view models & built-in dogfooding pipelines:** added pure UI view models for pipeline creation presets (including `ParallelAuditAndFix`), entity/broken-ref pills, compact step badges (`model`, `stale`, `ok`/`rej(N)`), and triaged merged findings, plus live `.protoagent/pipelines/` workflows for `feature-wave`, `issue`, and `pr-merge`.
+
+### Upgrade Notes
+- Restart your local daemon (`protoagent daemon --restart`) and update remote SSH nodes (`curl -fsSL https://protoagent.app/install.sh | sh -s -- --node`) to enable parallel step fan-out/fan-in, read-only workdir sandboxing for parallel groups, and per-step `model` flag forwarding.
+
+### Added
+- **Parallel fan-out/fan-in, `Step.model`, structured findings & preflight:**
+  - `Step.parallel` (contiguous group validation), `JoinPolicy::{Collect, AllOk, Majority}`, `Step.model` with `CliAdapter::model_args` (`claude`, `codex`, `opencode`, `agy`), join barrier & deterministic `{handoffs}`/`{findings}` aggregation in `core::pipeline::next`, and hardened group `Retry`/`Skip`/`Pause`/worktree-mutation lifecycle handling.
+  - `SandboxPolicy::read_only_workdir` (`bwrap --ro-bind` on Linux, Seatbelt `deny file-write*` on macOS) and `sandbox_runtime_available()`, wired into daemon step spawning and live multi-member polling.
+  - Structured `Finding` / `RawFinding` parsing, deterministic ±3-line `cluster_findings`, and synchronous `core::pipeline::preflight::check_pipeline`.
+  - Pure UI Pipeline Studio view models (`crates/ui/src/pipeline_studio.rs`), `NodeView` extensions, compact optional step badges in `components/pipeline.rs`, and updated documentation across `docs/PIPELINES.md` and `docs/components/{pipeline,verification,ui}.md` ([#859](https://github.com/protoagent/protoagent/pull/859)).
+- Add native project pipelines and step scripts in `.protoagent/pipelines/` and `.protoagent/steps/` for `feature-wave` (`implement` -> `gate` -> `review` -> `approve` -> `pr`), `issue`, and `pr-merge` with a critical-path guardrail gate (`critical.sh`) ([#857](https://github.com/protoagent/protoagent/pull/857), [#858](https://github.com/protoagent/protoagent/pull/858)).
+
+## [0.8.26] - 2026-12-21
+
+### Highlights
+- **Pipeline hardening — OS sandboxing & per-session `ctl.sock`:** agent step sessions now talk to the daemon through a per-session control socket (`PROTOAGENT_CTL`) with `ClientRole` / `ERR_DENIED` enforcement, and profiles/steps can opt into strict OS sandboxing (`bwrap` on Linux without silent fallback, Seatbelt on macOS with profile-driven writable paths and env allowlists).
+- **Structured verdicts & worktree tree freshness (`requires`):** agent/role steps can require structured `ok`/`reject` verdicts (`protoagent handoff --verdict`, `--finding`, `--findings-file`, `cap::HANDOFF_VERDICT`), deterministic worktree tree fingerprinting (`PROTOAGENT_TREE`) tracks changes across steps, and `Step.requires` enforces fresh upstream verification before starting or reopening downstream steps.
+- **Reliable handoffs, trust snapshots & verification metrics:** `protoagent handoff` now waits for durable on-disk ack (exiting non-zero on failure), idle auto-handoff / reminder tracking prevents stuck turns, trust snapshots cover `agents.d/*.toml` and `roles.json` before every step, terminal transitions stop stray sessions cleanly, and pipeline metrics track verdicts, staleness, skips, and prefix-grouped failures.
+
+### Upgrade Notes
+- Restart your local daemon (`protoagent daemon --restart`) and update remote SSH nodes (`curl -fsSL https://protoagent.app/install.sh | sh -s -- --node`) to enable `cap::HANDOFF_VERDICT`, per-session `ctl.sock` role enforcement, OS sandboxing, and trust snapshot verification.
+- On Linux, profiles or pipeline steps configured with `sandbox = true` require `bwrap` (`bubblewrap`) on `PATH` (there is no silent unsandboxed fallback); existing unsandboxed defaults remain unchanged.
+
+### Added
+- **Pipeline hardening (Waves 1–6):**
+  - Step environment variables (`PROTOAGENT_RUN_DIR`, `PROTOAGENT_STEP`, `PROTOAGENT_ATTEMPT`, `PROTOAGENT_TASK`, `PROTOAGENT_BRANCH`, `PROTOAGENT_BASE`, `PROTOAGENT_TREE`), `Assignment.step`, `Run.base`, `{base}` substitution, and disk-backed `{handoff}` file resolution.
+  - Reliable `protoagent handoff` (5 s ack + non-zero exit on error), `IdleTrack` auto-handoff and bounded turn reminders, `stop_all()` on terminal run outcomes, waiting clock pause without double-counting with `Pause`, orphan assignment reuse, and concurrent non-worktree run warnings.
+  - `Step.requires` and `Step.verdict` parsing/enforcement, deterministic worktree content fingerprinting (`core::pipeline::tree::fingerprint`), and trust snapshot coverage of `agents.d/*.toml` and `roles.json` (re-verified before every step).
+  - Per-session `ctl.sock` (`PROTOAGENT_CTL`) with `ClientRole` / `ERR_DENIED` on the `mio` event loop, main-socket step `Handoff`/`--node` denial, and profile-driven OS sandboxing (`crates/sys/src/sandbox.rs`: `SandboxPolicy`, `sanitize_env`, `env_clear()`, Linux `bwrap`, macOS Seatbelt isolating `~/.protoagent/gh-token`).
+  - Structured verdicts (`--verdict`, `--finding`, `--findings-file`, `cap::HANDOFF_VERDICT`, strict schema/size/`run_dir` validation) and verification metrics (`verdicts`, `stale`, `skips`, prefix-grouped `failures`) ([#853](https://github.com/protoagent/protoagent/pull/853)).
+- Add a practical pipeline usage and nuances guide in `docs/PIPELINES.md` covering quickstart TOML, worktrees and Claude Code trust inheritance, trust snapshots, reliable handoffs, tree fingerprints and `requires`, structured verdicts, OS sandboxing / `ctl.sock`, and timer/recovery semantics ([#854](https://github.com/protoagent/protoagent/pull/854)).
+
+## [0.8.25] - 2026-12-21
+
+### Highlights
+- **Synced TUI geometry on attach and resize:** eliminated corrupted/shifted frames in differential TUI renderers (such as Claude Code / Ink) by emitting `AttachEvent::Size` before snapshot/tail output, deferring unfocused pane resizes without mutating local grid geometry, and deferring skipped `TailEnd` redraws until focus.
+- **Deleted-worktree artifact remapping & clear file errors:** clicking file artifacts from sessions whose temporary worktree was removed now remaps cleanly to the main project checkout, and daemon responses preserve full OS error causes instead of truncating to `stat <path>`.
+- **Inline session resume error banner:** failed session resumes (e.g., when an agent conversation is already open elsewhere) now show an inline error bar in the terminal pane header and clear automatically once resume succeeds or the session runs again.
+
+### Upgrade Notes
+- Restart your local daemon (`protoagent daemon --restart`) and update remote SSH nodes (`curl -fsSL https://protoagent.app/install.sh | sh -s -- --node`) to apply the daemon-side `AttachEvent::Size`-before-tail ordering fix, deleted-worktree artifact filtering, and full OS error cause reporting. UI-side fallbacks and inline resume error banners work immediately.
+
+### Stability & Bug Fixes
+- Keep TUI geometry and snapshot cursor in sync across attach, reconnect, and unfocused resizes: emit `AttachEvent::Size` before snapshot/tail chunks in both daemon server paths, defer unfocused `TermShared::fit()` resizes without mutating `dim`, and defer skipped `TailEnd` SIGWINCH ping-pong redraws until focus ([#851](https://github.com/protoagent/protoagent/pull/851)).
+- Remap file artifacts from deleted nested/sibling/explicit worktrees back to the main project checkout in `core` and UI editor loads, preserve full `anyhow` error chains (`{e:#}`) in daemon `error_response()`, and route remote `EditorMsg::OpenExternal` through the tab's own node ([#850](https://github.com/protoagent/protoagent/pull/850)).
+- Surface `ensure_unless_failed` resume errors via `TermMsg::ResumeErr` in an inline `components::err_bar` under `pane_head`, preserve the banner across `TailEnd`/`Exited`, and clear it on successful resume or external restart across initial, `Recheck`, and `Timeout` worker exits ([#849](https://github.com/protoagent/protoagent/pull/849)).
+
 ## [0.8.24] - 2026-12-21
 
 ### Highlights
@@ -118,6 +171,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Address remaining post-audit follow-ups across core, daemon, and UI ([#806](https://github.com/protoagent/protoagent/pull/806)).
 - Resolve macOS CI failures: scope GitHub poller `Condvar` per `Poller`, avoid `setsockopt(SO_RCVTIMEO/SO_SNDTIMEO)` after peer close in `attach_lag` and `Connection::handshake`, and route remaining daemon test `git` helpers through `protoagent_sys::output` ([#807](https://github.com/protoagent/protoagent/pull/807)).
 
+[0.8.27]: https://github.com/protoagent/protoagent/compare/v0.8.26...v0.8.27
+[0.8.26]: https://github.com/protoagent/protoagent/compare/v0.8.25...v0.8.26
+[0.8.25]: https://github.com/protoagent/protoagent/compare/v0.8.24...v0.8.25
 [0.8.24]: https://github.com/protoagent/protoagent/compare/v0.8.23...v0.8.24
 [0.8.23]: https://github.com/protoagent/protoagent/compare/v0.8.22...v0.8.23
 [0.8.22]: https://github.com/protoagent/protoagent/compare/v0.8.21...v0.8.22

@@ -151,6 +151,9 @@ pub mod cap {
     pub const PROJECT_SECRETS: &str = "project_secrets";
     /// `Request::NodeConfig`; node-level installed CLI clients and user (`~`) agent configs.
     pub const NODE_CONFIG: &str = "node_config";
+    /// `Request::Handoff` structured `verdict` field; without it the CLI refuses to send a
+    /// verdict so older daemons do not silently drop it.
+    pub const HANDOFF_VERDICT: &str = "handoff_verdict";
 
     /// Everything this build's daemon reports.
     pub const ALL: &[&str] = &[
@@ -178,7 +181,16 @@ pub mod cap {
         WATCH_DELTA,
         PROJECT_SECRETS,
         NODE_CONFIG,
+        HANDOFF_VERDICT,
     ];
+}
+
+/// Structured review verdict carried on [`Request::Handoff`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffVerdict {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<String>,
 }
 
 fn default_diff_context() -> u32 {
@@ -1057,20 +1069,25 @@ pub enum Request {
         workdir: String,
         run: String,
     },
-    /// `protoagent handoff` from the step session `name`: the step is done, or `blocked` with
-    /// a reason. The daemon only queues it and answers at once.
+    /// `protoagent handoff` from the step session `name`: the step is done, `blocked` with
+    /// a reason, or carrying a structured `verdict`. The daemon only queues it and answers once
+    /// recorded on disk.
     ///
     /// ```
-    /// # use protoagent_protocol::Request;
-    /// let v = serde_json::to_value(Request::Handoff { name: "s1".into(), blocked: None }).unwrap();
+    /// # use protoagent_protocol::{HandoffVerdict, Request};
+    /// let v = serde_json::to_value(Request::Handoff { name: "s1".into(), blocked: None, verdict: None }).unwrap();
     /// assert_eq!(v, serde_json::json!({"action": "handoff", "name": "s1"}));
-    /// let v = serde_json::to_value(Request::Handoff { name: "s1".into(), blocked: Some("no access".into()) }).unwrap();
+    /// let v = serde_json::to_value(Request::Handoff { name: "s1".into(), blocked: Some("no access".into()), verdict: None }).unwrap();
     /// assert_eq!(v, serde_json::json!({"action": "handoff", "name": "s1", "blocked": "no access"}));
+    /// let v = serde_json::to_value(Request::Handoff { name: "s1".into(), blocked: None, verdict: Some(HandoffVerdict { ok: true, findings: vec![] }) }).unwrap();
+    /// assert_eq!(v, serde_json::json!({"action": "handoff", "name": "s1", "verdict": {"ok": true}}));
     /// ```
     Handoff {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         blocked: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verdict: Option<HandoffVerdict>,
     },
     /// Move, step 1 on the source node: what moving assignment `key` would carry
     /// ([`MovePlan`]). Changes nothing. An old daemon rejects it, as it does every move request.
@@ -1648,6 +1665,12 @@ pub fn is_too_large(e: &anyhow::Error) -> bool {
         .is_some_and(|d| d.code.as_deref() == Some(ERR_TOO_LARGE))
 }
 
+/// The daemon refused the request for the caller's role (`ERR_DENIED`).
+pub fn is_denied(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<DaemonError>()
+        .is_some_and(|d| d.code.as_deref() == Some(ERR_DENIED))
+}
+
 /// The daemon could not parse the request: an older build that does not know this action.
 pub fn is_unknown_request(e: &anyhow::Error) -> bool {
     e.downcast_ref::<DaemonError>()
@@ -1821,6 +1844,7 @@ pub fn is_foreign_session_var(name: &str) -> bool {
     matches!(
         name,
         "CLAUDECODE"
+            | "PROTOAGENT_CTL"
             | "AI_AGENT"
             | "CLAUDE_PID"
             | "CLAUDE_EFFORT"
@@ -2243,7 +2267,8 @@ mod frame_tests {
                     "screen",
                     "watch_delta",
                     "project_secrets",
-                    "node_config"
+                    "node_config",
+                    "handoff_verdict"
                 ]
             })
         );
@@ -2669,5 +2694,49 @@ mod frame_tests {
         let raw = serde_json::to_string(&listing).unwrap();
         let parsed: DirListing = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed, listing);
+    }
+
+    #[test]
+    fn handoff_verdict_wire_shape_and_capability() {
+        assert!(cap::ALL.contains(&cap::HANDOFF_VERDICT));
+
+        let plain = Request::Handoff {
+            name: "s1".into(),
+            blocked: None,
+            verdict: None,
+        };
+        let v = serde_json::to_value(&plain).unwrap();
+        assert_eq!(v, serde_json::json!({"action": "handoff", "name": "s1"}));
+        assert!(v.get("verdict").is_none());
+
+        let legacy: Request =
+            serde_json::from_value(serde_json::json!({"action": "handoff", "name": "s1"})).unwrap();
+        assert!(matches!(legacy, Request::Handoff { verdict: None, .. }));
+
+        let rej = Request::Handoff {
+            name: "s1".into(),
+            blocked: None,
+            verdict: Some(HandoffVerdict {
+                ok: false,
+                findings: vec!["bug at x.rs:4".into()],
+            }),
+        };
+        let rv = serde_json::to_value(&rej).unwrap();
+        assert_eq!(
+            rv,
+            serde_json::json!({
+                "action": "handoff",
+                "name": "s1",
+                "verdict": {"ok": false, "findings": ["bug at x.rs:4"]}
+            })
+        );
+        let back: Request = serde_json::from_value(rv).unwrap();
+        assert!(matches!(
+            back,
+            Request::Handoff {
+                verdict: Some(HandoffVerdict { ok: false, ref findings }),
+                ..
+            } if findings == &["bug at x.rs:4"]
+        ));
     }
 }

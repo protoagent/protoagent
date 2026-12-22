@@ -9,6 +9,23 @@ fn default_max_minutes() -> u32 {
     240
 }
 
+fn is_default_join(j: &JoinPolicy) -> bool {
+    *j == JoinPolicy::Collect
+}
+
+/// How a contiguous `parallel` step group evaluates member outcomes at the join barrier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinPolicy {
+    /// Wait for all members, merge handoffs/findings, and always advance to the fan-in step.
+    #[default]
+    Collect,
+    /// Wait for all members; any failure/reject triggers `on_fail` with merged feedback.
+    AllOk,
+    /// Wait for all members; succeeds when strictly more than half passed (`ok * 2 > total`).
+    Majority,
+}
+
 /// A pipeline: an ordered list of steps.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Pipeline {
@@ -49,6 +66,25 @@ pub struct Step {
     /// stream-json`) in a run whose client allowed it (`Run::headless`); else in its terminal
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub headless: bool,
+    /// ids of earlier steps that must be done and fresh on the current tree before this step starts
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
+    /// agent/role step must finish with an explicit structured verdict (`ok` or `reject`)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verdict: bool,
+    /// Override OS sandboxing for this step (`Some(true)` enforces sandbox; `Some(false)` marks a trusted unsandboxed step).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<bool>,
+    /// Optional parallel fan-out group name (`[a-z0-9-]+`). Contiguous steps sharing the same
+    /// group name run concurrently on the same worktree tree and join before advancing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel: Option<String>,
+    /// Join barrier policy for a `parallel` group (defaults to `collect`).
+    #[serde(default, skip_serializing_if = "is_default_join")]
+    pub join: JoinPolicy,
+    /// Optional model override passed to the agent backend's `CliAdapter::model_args`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// Exactly one of `role` / `agent` / `run` / `gate`; validated by `parse`.
@@ -96,6 +132,18 @@ pub enum SpecError {
     BadTimeout { step: String, value: String },
     #[error("step `{0}`: headless is only supported for agents with headless mode")]
     HeadlessNotClaude(String),
+    #[error("step `{step}`: requires `{target}` is not an earlier step")]
+    BadRequires { step: String, target: String },
+    #[error("step `{0}`: verdict is only supported on agent/role steps")]
+    VerdictNotAgent(String),
+    #[error("step `{step}`: invalid parallel group `{group}`: {reason}")]
+    BadParallel {
+        step: String,
+        group: String,
+        reason: String,
+    },
+    #[error("step `{0}`: model is only valid on agent/role steps")]
+    ModelNotAgent(String),
 }
 
 const KINDS: [&str; 4] = ["role", "agent", "run", "gate"];
@@ -137,6 +185,8 @@ pub fn parse(toml: &str, roles: &[Role]) -> Result<Pipeline, SpecError> {
         Some(_) => return Err(SpecError::Toml("`step` must be an array of tables".into())),
     };
     let mut seen: Vec<&str> = Vec::new();
+    let mut closed_groups: Vec<&str> = Vec::new();
+    let mut cur_group: Option<&str> = None;
     for (i, raw) in raw_steps.iter().enumerate() {
         let t = raw
             .as_table()
@@ -180,6 +230,64 @@ pub fn parse(toml: &str, roles: &[Role]) -> Result<Pipeline, SpecError> {
                 });
             }
         }
+        if let Some(req_val) = t.get("requires") {
+            let arr = req_val.as_array().ok_or_else(|| {
+                SpecError::Toml(format!(
+                    "step `{id}`: `requires` must be an array of strings"
+                ))
+            })?;
+            for item in arr {
+                let target = item.as_str().ok_or_else(|| {
+                    SpecError::Toml(format!("step `{id}`: `requires` entries must be strings"))
+                })?;
+                if !seen.contains(&target) {
+                    return Err(SpecError::BadRequires {
+                        step: id.into(),
+                        target: target.into(),
+                    });
+                }
+            }
+        }
+        if t.get("verdict").and_then(|v| v.as_bool()) == Some(true)
+            && !t.contains_key("role")
+            && !t.contains_key("agent")
+        {
+            return Err(SpecError::VerdictNotAgent(id.into()));
+        }
+        if t.contains_key("model") && !t.contains_key("role") && !t.contains_key("agent") {
+            return Err(SpecError::ModelNotAgent(id.into()));
+        }
+        let step_group = match t.get("parallel") {
+            Some(v) => {
+                let g = v.as_str().ok_or_else(|| SpecError::BadParallel {
+                    step: id.into(),
+                    group: v.to_string(),
+                    reason: "must be a string".into(),
+                })?;
+                if !valid_id(g) {
+                    return Err(SpecError::BadParallel {
+                        step: id.into(),
+                        group: g.into(),
+                        reason: "expected [a-z0-9-]+".into(),
+                    });
+                }
+                if closed_groups.contains(&g) {
+                    return Err(SpecError::BadParallel {
+                        step: id.into(),
+                        group: g.into(),
+                        reason: "group steps must be contiguous".into(),
+                    });
+                }
+                Some(g)
+            }
+            None => None,
+        };
+        if let Some(prev) = cur_group {
+            if step_group != Some(prev) {
+                closed_groups.push(prev);
+            }
+        }
+        cur_group = step_group;
         if let Some(v) = t.get("timeout") {
             let ok = v
                 .as_str()

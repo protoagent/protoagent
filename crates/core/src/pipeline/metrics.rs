@@ -1,5 +1,6 @@
-//! Run metrics for retro steps (§9 T11): what a retro agent or the pipeline inspector reads
-//! about past runs. Everything is derived from `run.json` alone; nothing here reads a clock.
+//! Run metrics for retro steps (§9 T11, `V6` in `docs/components/verification.md`): what a
+//! retro agent or the pipeline inspector reads about past runs. Everything is derived from
+//! `run.json` alone; nothing here reads a clock.
 
 use super::run::Run;
 use crate::time::secs;
@@ -13,12 +14,26 @@ pub struct Metrics {
     pub states: BTreeMap<String, usize>,
     /// step id → figures for that step over all runs
     pub steps: BTreeMap<String, StepMetrics>,
-    /// failure / rejection reason (`detail` of a `failed` history entry) → count
+    /// step id → verdict outcomes (`ok` / `rejected`)
+    pub verdicts: BTreeMap<String, VerdictMetrics>,
+    /// times `requires` failed because a prerequisite was stale
+    pub stale: usize,
+    /// step id → times a human closed the step via `skip`
+    pub skips: BTreeMap<String, usize>,
+    /// failure / rejection reason grouped by prefix (`stale`, `missing`, `verdict`, `exit code`,
+    /// `timeout`, `no verdict`, or full text when unprefixed) → count
     pub failures: BTreeMap<String, usize>,
     /// times a run went to `paused` (waiting for the human)
     pub pauses: usize,
     /// seconds spent paused: `paused` → `resumed` / `aborted`, or → `Run::now` if still paused
     pub paused_secs: i64,
+}
+
+/// Counts of review verdict outcomes for one step.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VerdictMetrics {
+    pub ok: usize,
+    pub rejected: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -39,6 +54,27 @@ pub struct StepMetrics {
 const CLOSE: &[&str] = &[
     "handoff", "exited", "approved", "rejected", "failed", "skipped",
 ];
+
+/// Groups a failure detail by its prefix before `:` (or normalized `exit code` / `timeout` /
+/// `no verdict` buckets) so metrics do not grow unboundedly with per-run details.
+fn failure_group(detail: &str) -> String {
+    if let Some((prefix, _)) = detail.split_once(':') {
+        let p = prefix.trim();
+        if !p.is_empty() {
+            return p.to_string();
+        }
+    }
+    if detail.starts_with("exit code ") {
+        return "exit code".into();
+    }
+    if detail.starts_with("timeout ") {
+        return "timeout".into();
+    }
+    if detail == "no verdict" {
+        return "no verdict".into();
+    }
+    detail.to_string()
+}
 
 pub fn aggregate(runs: &[Run]) -> Metrics {
     let mut m = Metrics {
@@ -79,11 +115,27 @@ pub fn aggregate(runs: &[Run]) -> Metrics {
             if h.step.is_empty() {
                 continue;
             }
-            if h.event == "failed" {
-                m.steps.entry(h.step.clone()).or_default().failures += 1;
-                if !h.detail.is_empty() {
-                    *m.failures.entry(h.detail.clone()).or_default() += 1;
+            match h.event.as_str() {
+                "verdict_ok" => {
+                    m.verdicts.entry(h.step.clone()).or_default().ok += 1;
                 }
+                "verdict_reject" => {
+                    m.verdicts.entry(h.step.clone()).or_default().rejected += 1;
+                }
+                "skipped" => {
+                    *m.skips.entry(h.step.clone()).or_default() += 1;
+                }
+                "failed" => {
+                    m.steps.entry(h.step.clone()).or_default().failures += 1;
+                    if !h.detail.is_empty() {
+                        let group = failure_group(&h.detail);
+                        if group == "stale" {
+                            m.stale += 1;
+                        }
+                        *m.failures.entry(group).or_default() += 1;
+                    }
+                }
+                _ => {}
             }
             if matches!(h.event.as_str(), "started" | "gate") {
                 if let Some(a) = at {

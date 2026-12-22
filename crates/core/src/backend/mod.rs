@@ -95,6 +95,11 @@ pub trait CliAdapter: Sync {
     fn headless_interactive_args(&self) -> &'static [&'static str] {
         &[]
     }
+
+    /// CLI arguments to override the model for a single pipeline step.
+    fn model_args(&self, _model: &str) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// On-disk conversation store discovery, listing, deletion, and metadata lookup.

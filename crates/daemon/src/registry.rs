@@ -493,11 +493,11 @@ impl Session {
         changed
     }
 
-    /// `(status, idle, waiting, exit_code)` under one `turn → info` hold.
-    pub fn step_state(&self) -> (Status, bool, bool, i32) {
+    /// `(status, idle, waiting, exit_code, turn_seq)` under one `turn → info` hold.
+    pub fn step_state(&self) -> (Status, bool, bool, i32, u64) {
         let t = self.turn.lock().unwrap();
         let i = self.info.lock().unwrap();
-        (i.status, t.idle(), t.waiting(), i.exit_code)
+        (i.status, t.idle(), t.waiting(), i.exit_code, t.turn_seq())
     }
 
     pub fn set_status(&self, s: Status, exit_code: i32) {

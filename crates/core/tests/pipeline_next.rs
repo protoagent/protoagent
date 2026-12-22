@@ -19,6 +19,12 @@ fn step(id: &str, kind: StepKind) -> Step {
         on_fail: None,
         max_attempts: None,
         headless: false,
+        requires: Vec::new(),
+        verdict: false,
+        sandbox: None,
+        parallel: None,
+        join: protoagent_core::pipeline::JoinPolicy::Collect,
+        model: None,
     }
 }
 
@@ -69,6 +75,8 @@ fn new_run(steps: Vec<Step>) -> Run {
         workdir: "/w".into(),
         worktree: String::new(),
         branch: String::new(),
+        base: String::new(),
+        tree: String::new(),
         state: RunState::Running,
         cursor: 0,
         steps: vec![
@@ -77,6 +85,11 @@ fn new_run(steps: Vec<Step>) -> Run {
                 state: StepState::Pending,
                 pending_input: None,
                 prev_assignment: None,
+                has_handoff: None,
+                waiting_since: String::new(),
+                tree: String::new(),
+                skipped: false,
+                verdict: None,
             };
             n
         ],
@@ -251,7 +264,15 @@ fn linear_agent_gate_run_to_done() {
     seen.push((r.clone(), exited(2, 0)));
     let (r, acts) = drive(&r, exited(2, 0));
     assert_eq!(r.state, RunState::Done);
-    assert_eq!(kinds(&acts), ["notify"]);
+    assert_eq!(kinds(&acts), ["stop", "stop", "notify"]);
+    assert_eq!(
+        acts,
+        [
+            Action::Stop { assignment: a(0) },
+            Action::Stop { assignment: a(2) },
+            Action::Notify("p: done".into())
+        ]
+    );
     assert_eq!(
         events(&r),
         [
@@ -433,7 +454,11 @@ fn waiting_session_leaves_run_alone() {
         waiting: true,
         exit_code: None,
     };
-    assert_eq!(next(&r, &ev), (r.clone(), vec![]));
+    let (r2, acts) = next(&r, &ev);
+    assert!(acts.is_empty());
+    assert_eq!(r2.state, RunState::Running);
+    assert_eq!(r2.steps[0].waiting_since, T0);
+    replay_check(&[(r, ev)]);
 }
 
 #[test]
@@ -827,9 +852,13 @@ fn feedback_input_waits_for_an_idle_session() {
         waiting,
         exit_code: None,
     };
-    for ev in [session(false, false), session(true, true)] {
-        assert_eq!(next(&r, &ev), (r.clone(), vec![]), "{ev:?}");
-    }
+    let (busy_r, acts) = next(&r, &session(false, false));
+    assert!(acts.is_empty());
+    assert_eq!(busy_r, r);
+    let (wait_r, acts) = next(&r, &session(true, true));
+    assert!(acts.is_empty());
+    assert_eq!(wait_r.steps[0].pending_input, r.steps[0].pending_input);
+    assert_eq!(wait_r.steps[0].waiting_since, T0);
     let (r2, acts) = next(&r, &idle(0));
     assert_eq!(kinds(&acts), ["input"]);
     assert_eq!(r2.steps[0].pending_input, None);
@@ -949,4 +978,576 @@ fn a_headless_step_needs_the_runs_consent() {
     assert!(on.headless);
     assert_eq!(on.args[..2], ["--model", "opus"]);
     assert!(on.prompt.ends_with(HEADLESS_CONTRACT), "{}", on.prompt);
+}
+
+#[test]
+fn render_prompt_substitutes_base_and_respects_has_handoff() {
+    let mut s2 = agent("code");
+    if let StepKind::Agent { prompt, .. } = &mut s2.kind {
+        *prompt = "Base={base}; prev={handoff}".into();
+    }
+    let mut r = new_run(vec![
+        agent("plan"),
+        cmd("test", "cargo test"),
+        on_fail(s2, "plan", 3),
+    ]);
+    r.base = "deadbeef1234".into();
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, _) = drive(&r, handoff(0));
+    let (mut r, _) = drive(&r, exited(1, 0));
+
+    // When `test` has no handoff file, `{handoff}` skips back to `plan`.
+    r.steps[0].has_handoff = Some(true);
+    r.steps[1].has_handoff = Some(false);
+    let p = render_prompt(&r, 2);
+    assert!(
+        p.starts_with("Base=deadbeef1234; prev=/w/.protoagent/runs/r1/handoff-plan.md\n\n"),
+        "{p}"
+    );
+
+    // When a run step wrote a handoff file, it is picked as the nearest handoff.
+    r.steps[1].has_handoff = Some(true);
+    let p = render_prompt(&r, 2);
+    assert!(
+        p.starts_with("Base=deadbeef1234; prev=/w/.protoagent/runs/r1/handoff-test.md\n\n"),
+        "{p}"
+    );
+
+    // When no earlier step has a handoff file, `{handoff}` is empty.
+    r.steps[0].has_handoff = Some(false);
+    r.steps[1].has_handoff = Some(false);
+    let p = render_prompt(&r, 2);
+    assert!(p.starts_with("Base=deadbeef1234; prev=\n\n"), "{p}");
+
+    // Empty base substitutes empty string.
+    r.base.clear();
+    let p = render_prompt(&r, 2);
+    assert!(p.starts_with("Base=; prev=\n\n"), "{p}");
+
+    // Loop-back resets `has_handoff` to `None` on cleared steps.
+    r.steps[1].has_handoff = Some(true);
+    r.steps[2].has_handoff = Some(false);
+    let (back, _) = drive(
+        &r,
+        Event::Blocked {
+            assignment: a(2),
+            reason: "retry".into(),
+        },
+    );
+    assert_eq!(back.cursor, 0);
+    assert_eq!(back.steps[1].has_handoff, None);
+    assert_eq!(back.steps[2].has_handoff, None);
+}
+
+#[test]
+fn terminal_states_stop_all_step_assignments() {
+    let base = new_run(vec![agent("plan"), agent("code"), agent("review")]);
+    let (r, _) = drive(&base, Event::Recover);
+    let (r, _) = drive(&r, handoff(0));
+    let (r, _) = drive(&r, handoff(1));
+
+    // Done stops all 3 step assignments.
+    let (done, acts) = next(&r, &handoff(2));
+    assert_eq!(done.state, RunState::Done);
+    assert_eq!(
+        acts,
+        [
+            Action::Stop { assignment: a(0) },
+            Action::Stop { assignment: a(1) },
+            Action::Stop { assignment: a(2) },
+            Action::Notify("p: done".into()),
+        ]
+    );
+
+    // Abort stops all 3 step assignments.
+    let (aborted, acts) = next(&r, &Event::Abort);
+    assert_eq!(aborted.state, RunState::Aborted);
+    assert_eq!(
+        acts,
+        [
+            Action::Stop { assignment: a(0) },
+            Action::Stop { assignment: a(1) },
+            Action::Stop { assignment: a(2) },
+        ]
+    );
+
+    // Run deadline Failed stops all 3 step assignments.
+    let mut short = r.clone();
+    short.pipeline.max_minutes = 60;
+    let (failed, acts) = next(&short, &at(60));
+    assert_eq!(failed.state, RunState::Failed);
+    assert_eq!(kinds(&acts), ["stop", "stop", "stop", "notify"]);
+    assert_eq!(
+        &acts[..3],
+        &[
+            Action::Stop { assignment: a(0) },
+            Action::Stop { assignment: a(1) },
+            Action::Stop { assignment: a(2) },
+        ]
+    );
+
+    // Duplicate assignment across state and prev_assignment is emitted only once.
+    let mut dup = r;
+    dup.steps[0].prev_assignment = Some(a(0));
+    let (_, acts) = next(&dup, &Event::Abort);
+    assert_eq!(acts.len(), 3, "{acts:?}");
+}
+
+#[test]
+fn waiting_pauses_step_timeout_and_run_deadline() {
+    let mut r = new_run(vec![agent("a")]);
+    r.pipeline.max_minutes = 240;
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, _) = next(&r, &at(10));
+    let wait_ev = Event::Session {
+        assignment: a(0),
+        alive: true,
+        idle: true,
+        waiting: true,
+        exit_code: None,
+    };
+    let (r, acts) = next(&r, &wait_ev);
+    assert!(acts.is_empty());
+    assert_eq!(r.steps[0].waiting_since, "2026-11-05T10:10:00Z");
+
+    // 5 hours in a permission prompt: neither step timeout (120m) nor run deadline (240m) fires.
+    let (r, acts) = next(&r, &at(310));
+    assert_eq!(r.state, RunState::Running);
+    assert!(acts.is_empty(), "{acts:?}");
+
+    // Leaving waiting shifts step `since` and adds held_secs once.
+    let (r, acts) = next(&r, &idle(0));
+    assert!(acts.is_empty());
+    assert!(r.steps[0].waiting_since.is_empty());
+    assert_eq!(r.held_secs, 300 * 60);
+    assert_eq!(
+        r.steps[0].state,
+        StepState::Running {
+            assignment: a(0),
+            since: "2026-11-05T15:00:00Z".into(),
+        }
+    );
+
+    // 119m after shifted since: still running; at 120m: times out.
+    let (r, acts) = next(&r, &at(419));
+    assert_eq!(r.state, RunState::Running);
+    assert!(acts.is_empty());
+    let (r, acts) = next(&r, &at(420));
+    assert_eq!(r.state, RunState::Paused);
+    assert_eq!(kinds(&acts), ["stop", "notify"]);
+
+    // Pausing while waiting does not double-count held time.
+    let mut pw = new_run(vec![agent("b")]);
+    pw.pipeline.max_minutes = 240;
+    let (pw, _) = drive(&pw, Event::Recover);
+    let (pw, _) = next(&pw, &at(10));
+    let (pw, _) = next(&pw, &wait_ev);
+    let (pw, _) = next(&pw, &at(40)); // 30m waiting
+    let (pw, _) = next(&pw, &Event::Pause);
+    assert!(pw.steps[0].waiting_since.is_empty());
+    assert_eq!(pw.held_secs, 30 * 60);
+    let (pw, _) = next(&pw, &at(60)); // 20m paused
+    let (pw, _) = next(&pw, &Event::Resume);
+    assert_eq!(pw.held_secs, 50 * 60);
+}
+
+#[test]
+fn requires_blocks_stale_and_missing_and_accepts_fresh_or_skipped() {
+    let mut merge = on_fail(cmd("merge", "m"), "code", 2);
+    merge.requires = vec!["gate".into()];
+    let r = new_run(vec![agent("code"), cmd("gate", "g"), merge]);
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, _) = drive(&r, handoff(0));
+    let (r, _) = next(&r, &Event::Tree("aaaaaaa111".into()));
+    let (r, _) = next(&r, &exited(1, 0));
+    // Wait — exited(1,0) already advanced into merge (step 2) on the same tree; verify fresh start.
+    assert_eq!(r.cursor, 2);
+    assert_eq!(r.steps[1].tree, "aaaaaaa111");
+    assert!(!r.steps[1].skipped);
+    assert_eq!(r.state, RunState::Running);
+
+    // Stale with on_fail routes back to code and resets gate.
+    let mut merge_s = on_fail(cmd("merge", "m"), "code", 2);
+    merge_s.requires = vec!["gate".into()];
+    let mut rs = new_run(vec![agent("code"), cmd("gate", "g"), merge_s]);
+    let (rs2, _) = drive(&rs, Event::Recover);
+    let (rs2, _) = drive(&rs2, handoff(0));
+    let (mut rs2, _) = next(&rs2, &Event::Tree("aaaaaaa111".into()));
+    rs2.steps[1].state = StepState::Done {
+        assignment: Some(a(1)),
+        ended_at: T0.into(),
+    };
+    rs2.steps[1].tree = "aaaaaaa111".into();
+    rs2.cursor = 2;
+    rs2.steps[2].state = StepState::Pending;
+    let ev_tree = Event::Tree("bbbbbbb222".into());
+    let (rs2, _) = next(&rs2, &ev_tree);
+    let (rs_back, acts) = drive(&rs2, Event::Recover);
+    assert_eq!(rs_back.cursor, 0);
+    assert_eq!(rs_back.steps[0].attempt, 1);
+    assert_eq!(rs_back.steps[1].state, StepState::Pending);
+    assert!(rs_back.steps[1].tree.is_empty());
+    assert!(
+        matches!(
+            &acts[0],
+            Action::WriteFeedback { reason, .. }
+            if reason == "stale: gate was checked on aaaaaaa, the tree is now bbbbbbb"
+        ),
+        "{acts:?}"
+    );
+    // Same fresh tree succeeds.
+    rs.steps[0].state = StepState::Done {
+        assignment: Some(a(0)),
+        ended_at: T0.into(),
+    };
+    rs.steps[1].state = StepState::Done {
+        assignment: Some(a(1)),
+        ended_at: T0.into(),
+    };
+    rs.steps[1].tree = "bbbbbbb222".into();
+    rs.tree = "bbbbbbb222".into();
+    rs.cursor = 2;
+    let (ok, acts) = drive(&rs, Event::Recover);
+    assert_eq!(ok.state, RunState::Running);
+    assert_eq!(kinds(&acts), ["create"]);
+
+    // Stale without on_fail pauses the run.
+    let mut merge_p = cmd("merge", "m");
+    merge_p.requires = vec!["gate".into()];
+    let mut rp = new_run(vec![cmd("gate", "g"), merge_p]);
+    rp.steps[0].state = StepState::Done {
+        assignment: Some(a(0)),
+        ended_at: T0.into(),
+    };
+    rp.steps[0].tree = "aaaaaaa111".into();
+    rp.tree = "bbbbbbb222".into();
+    rp.cursor = 1;
+    let (paused, _) = next(&rp, &Event::Recover);
+    assert_eq!(paused.state, RunState::Paused);
+    assert!(matches!(
+        &paused.steps[1].state,
+        StepState::Failed { reason, .. }
+        if reason == "stale: gate was checked on aaaaaaa, the tree is now bbbbbbb"
+    ));
+
+    // Retry cannot bypass stale requires even when the step had an assignment.
+    let mut rp_retry = paused.clone();
+    rp_retry.steps[1].state = StepState::Failed {
+        assignment: Some(a(1)),
+        reason: "old".into(),
+    };
+    let (still_paused, _) = next(&rp_retry, &Event::Retry);
+    assert_eq!(still_paused.state, RunState::Paused);
+    assert!(matches!(
+        &still_paused.steps[1].state,
+        StepState::Failed { reason, .. }
+        if reason.starts_with("stale: gate was checked on ")
+    ));
+    replay_check(&[(rs2, ev_tree), (paused, Event::Recover)]);
+
+    // Missing: required step is not done.
+    let mut rm = new_run(vec![cmd("gate", "g"), {
+        let mut m = cmd("merge", "m");
+        m.requires = vec!["gate".into()];
+        m
+    }]);
+    rm.cursor = 1;
+    let (missing, _) = next(&rm, &Event::Recover);
+    assert_eq!(missing.state, RunState::Paused);
+    assert!(matches!(
+        &missing.steps[1].state,
+        StepState::Failed { reason, .. } if reason == "missing: gate is not done"
+    ));
+
+    // Human Skip counts as satisfied for requires.
+    let mut rsk = new_run(vec![cmd("gate", "g"), {
+        let mut m = cmd("merge", "m");
+        m.requires = vec!["gate".into()];
+        m
+    }]);
+    rsk.tree = "ccccccc333".into();
+    let (rsk, _) = drive(&rsk, Event::Recover);
+    let (rsk, _) = drive(&rsk, exited(0, 1));
+    assert_eq!(rsk.state, RunState::Paused);
+    let (rsk, acts) = drive(&rsk, Event::Skip);
+    assert_eq!(rsk.state, RunState::Running);
+    assert!(rsk.steps[0].skipped);
+    assert_eq!(rsk.steps[0].tree, "ccccccc333");
+    assert_eq!(rsk.cursor, 1);
+    assert_eq!(kinds(&acts), ["create"]);
+}
+
+#[test]
+fn verdict_step_enforces_verdict_and_routes_findings_to_feedback() {
+    use protoagent_core::pipeline::verdict::Verdict;
+
+    let mut review = on_fail(agent("review"), "code", 3);
+    review.verdict = true;
+    let mut merge = cmd("merge", "m");
+    merge.requires = vec!["review".into()];
+    let r = new_run(vec![agent("code"), review, merge]);
+    let (r, _) = drive(&r, Event::Recover);
+    assert!(render_prompt(&r, 1).contains("--verdict ok"));
+    let (r, _) = drive(&r, handoff(0));
+
+    // Handoff without verdict fails with `no verdict` and returns to code.
+    let (no_v, acts) = drive(&r, handoff(1));
+    assert_eq!(no_v.cursor, 0);
+    assert_eq!(no_v.steps[0].attempt, 1);
+    assert!(
+        matches!(&acts[0], Action::WriteFeedback { reason, .. } if reason == "no verdict"),
+        "{acts:?}"
+    );
+
+    // Reject verdict carries findings into WriteFeedback and clears verdict on loop-back.
+    let (r2, _) = drive(&no_v, handoff(0));
+    let rej_ev = Event::Verdict {
+        assignment: a(1),
+        verdict: Verdict {
+            ok: false,
+            findings: vec!["x.rs:10 unwrap".into(), "missing test".into()],
+        },
+    };
+    let (r2, _) = next(&r2, &rej_ev);
+    let (back, acts) = drive(&r2, handoff(1));
+    assert_eq!(back.cursor, 0);
+    assert_eq!(back.steps[1].verdict, None);
+    assert!(
+        matches!(
+            &acts[0],
+            Action::WriteFeedback { reason, .. }
+            if reason == "verdict: rejected\n- x.rs:10 unwrap\n- missing test"
+        ),
+        "{acts:?}"
+    );
+
+    // Ok verdict closes review and lets merge (`requires = ["review"]`) start.
+    let (r3, _) = drive(&back, handoff(0));
+    let ok_ev = Event::Verdict {
+        assignment: a(1),
+        verdict: Verdict {
+            ok: true,
+            findings: vec![],
+        },
+    };
+    let (r3, _) = next(&r3, &ok_ev);
+    let (r3, acts) = drive(&r3, handoff(1));
+    assert_eq!(r3.cursor, 2);
+    assert_eq!(kinds(&acts), ["create"]);
+    replay_check(&[(r3, ok_ev)]);
+
+    // `requires` rejects a Done verdict step whose verdict is not ok unless skipped.
+    let mut bad_req = new_run(vec![
+        {
+            let mut rv = agent("review");
+            rv.verdict = true;
+            rv
+        },
+        {
+            let mut m = cmd("merge", "m");
+            m.requires = vec!["review".into()];
+            m
+        },
+    ]);
+    bad_req.steps[0].state = StepState::Done {
+        assignment: Some(a(0)),
+        ended_at: T0.into(),
+    };
+    bad_req.steps[0].verdict = None;
+    bad_req.cursor = 1;
+    let (paused, _) = next(&bad_req, &Event::Recover);
+    assert_eq!(paused.state, RunState::Paused);
+    assert!(matches!(
+        &paused.steps[1].state,
+        StepState::Failed { reason, .. } if reason == "verdict: review did not pass review"
+    ));
+
+    // Human Skip bypasses verdict check on `requires`.
+    bad_req.steps[0].skipped = true;
+    let (ok_skip, acts) = next(&bad_req, &Event::Recover);
+    assert_eq!(ok_skip.state, RunState::Running);
+    assert_eq!(kinds(&acts), ["create"]);
+}
+
+#[test]
+fn parallel_group_fans_out_waits_for_join_and_aggregates_handoffs_and_findings() {
+    let mut a0 = agent("audit-claude");
+    a0.parallel = Some("audit".into());
+    a0.join = protoagent_core::pipeline::JoinPolicy::Collect;
+    a0.verdict = true;
+    a0.model = Some("opus".into());
+    let mut a1 = agent("audit-codex");
+    a1.parallel = Some("audit".into());
+    a1.join = protoagent_core::pipeline::JoinPolicy::Collect;
+    a1.verdict = true;
+    a1.model = Some("gpt-5.4".into());
+    let fix = Step {
+        id: "fix".into(),
+        kind: StepKind::Agent {
+            agent: "claude".into(),
+            args: vec![],
+            prompt: "Handoffs:\n{handoffs}\nFindings:\n{findings}".into(),
+            mem_max: String::new(),
+        },
+        timeout: None,
+        on_fail: None,
+        max_attempts: None,
+        headless: false,
+        requires: vec![],
+        verdict: false,
+        sandbox: None,
+        parallel: None,
+        join: protoagent_core::pipeline::JoinPolicy::Collect,
+        model: Some("opus".into()),
+    };
+    let r = new_run(vec![a0, a1, fix]);
+    let (r, acts) = next(&r, &Event::Recover);
+    let creates: Vec<_> = acts
+        .iter()
+        .filter_map(|x| match x {
+            Action::CreateStep { step, spec } => Some((*step, spec)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        creates.len(),
+        2,
+        "both parallel members must start together"
+    );
+    assert_eq!(creates[0].0, 0);
+    assert_eq!(creates[1].0, 1);
+    assert!(creates[0]
+        .1
+        .args
+        .windows(2)
+        .any(|w| w == ["--model", "opus"]));
+    assert!(creates[1]
+        .1
+        .args
+        .windows(2)
+        .any(|w| w == ["--model", "gpt-5.4"]));
+
+    // Move both into Running.
+    let mut r = r;
+    for idx in [0usize, 1] {
+        r.steps[idx].state = StepState::Running {
+            assignment: a(idx),
+            since: T0.into(),
+        };
+    }
+
+    // audit-codex (idx 1) finishes first with reject -> must WAIT for audit-claude (idx 0)!
+    let (r, _) = next(
+        &r,
+        &Event::Verdict {
+            assignment: a(1),
+            verdict: protoagent_core::pipeline::verdict::Verdict {
+                ok: false,
+                findings: vec!["b.rs:20 codex issue".into()],
+            },
+        },
+    );
+    let (r, acts) = next(&r, &handoff(1));
+    assert_eq!(
+        r.cursor, 0,
+        "group must not advance until all members finish"
+    );
+    assert!(acts.is_empty(), "{acts:?}");
+
+    // audit-claude (idx 0) finishes second -> join advances to `fix` (idx 2) with deterministic order!
+    let (r, _) = next(
+        &r,
+        &Event::Verdict {
+            assignment: a(0),
+            verdict: protoagent_core::pipeline::verdict::Verdict {
+                ok: false,
+                findings: vec!["a.rs:10 claude issue".into()],
+            },
+        },
+    );
+    let (r, acts) = next(&r, &handoff(0));
+    assert_eq!(r.cursor, 2);
+    let Action::CreateStep { step: 2, spec } = &acts[0] else {
+        panic!("expected CreateStep for fix, got {acts:?}");
+    };
+    assert!(spec.prompt.contains("handoff-audit-claude.md"));
+    assert!(spec.prompt.contains("handoff-audit-codex.md"));
+    let pos_claude = spec.prompt.find("a.rs:10 claude issue").unwrap();
+    let pos_codex = spec.prompt.find("b.rs:20 codex issue").unwrap();
+    assert!(
+        pos_claude < pos_codex,
+        "findings order must follow step indices, not completion order"
+    );
+}
+
+#[test]
+fn parallel_group_dedups_create_worktree_and_handles_retry_skip_pause_mutation() {
+    let mut a0 = agent("a0");
+    a0.parallel = Some("audit".into());
+    a0.join = protoagent_core::pipeline::JoinPolicy::AllOk;
+    let mut a1 = agent("a1");
+    a1.parallel = Some("audit".into());
+    a1.join = protoagent_core::pipeline::JoinPolicy::AllOk;
+    let next_step = cmd("after", "echo ok");
+
+    // 1. CreateWorktree emitted exactly once for a parallel group at step 0.
+    let mut r = new_run(vec![a0, a1, next_step]);
+    r.pipeline.worktree = true;
+    let (r, acts) = next(&r, &Event::Recover);
+    let wt_count = acts
+        .iter()
+        .filter(|x| matches!(x, Action::CreateWorktree))
+        .count();
+    assert_eq!(wt_count, 1, "{acts:?}");
+
+    // 2. Retry on Paused restarts ONLY the Failed member (idx 1), keeping Done member (idx 0).
+    let mut paused = r.clone();
+    paused.steps[0].state = StepState::Done {
+        assignment: Some(a(0)),
+        ended_at: T0.into(),
+    };
+    paused.steps[1].state = StepState::Failed {
+        assignment: Some(a(1)),
+        reason: "boom".into(),
+    };
+    paused.state = RunState::Paused;
+    let (retried, acts) = next(&paused, &Event::Retry);
+    assert_eq!(retried.state, RunState::Running);
+    assert_eq!(acts.len(), 1, "{acts:?}");
+    assert!(matches!(&acts[0], Action::OpenStep { step: 1, .. }));
+
+    // Resume must be ignored while a non-cursor group member is Failed.
+    let (still_paused, acts) = next(&paused, &Event::Resume);
+    assert_eq!(still_paused.state, RunState::Paused);
+    assert!(acts.is_empty());
+
+    // 3. Skip marks all non-Done members of the group as skipped before advancing.
+    let (skipped, acts) = next(&paused, &Event::Skip);
+    assert_eq!(skipped.cursor, 2);
+    assert!(!skipped.steps[0].skipped);
+    assert!(skipped.steps[1].skipped);
+    assert!(acts
+        .iter()
+        .any(|x| matches!(x, Action::CreateStep { step: 2, .. })));
+
+    // 4. Worktree mutation detected at join barrier pauses the run.
+    let mut mut_r = r;
+    mut_r.tree = "tree-before".into();
+    mut_r.steps[0].state = StepState::Done {
+        assignment: Some(a(0)),
+        ended_at: T0.into(),
+    };
+    mut_r.steps[0].tree = "tree-before".into();
+    mut_r.steps[1].state = StepState::Running {
+        assignment: a(1),
+        since: T0.into(),
+    };
+    let (mut_r, _) = next(&mut_r, &Event::Tree("tree-after".into()));
+    let (mut_r, acts) = next(&mut_r, &handoff(1));
+    assert_eq!(mut_r.state, RunState::Paused);
+    assert!(
+        acts.iter()
+            .any(|x| matches!(x, Action::Notify(s) if s.contains("mutated worktree"))),
+        "{acts:?}"
+    );
 }

@@ -312,9 +312,9 @@ fn run_of_a_missing_pipeline_names_its_file() {
     );
 }
 
-/// `handoff` runs from an agent's shell: it never fails and never hangs the agent.
+/// `handoff` waits up to 5 s for a daemon ack and exits non-zero with an error on failure.
 #[test]
-fn handoff_always_exits_zero() {
+fn handoff_waits_for_ack_and_exits_nonzero_on_failure() {
     let mut t = Cleanup::new("handoff");
     let handoff = |t: &Cleanup, session: Option<&str>| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_protoagent"));
@@ -329,23 +329,122 @@ fn handoff_always_exits_zero() {
         }
         let t0 = Instant::now();
         let out = cmd.output().unwrap();
-        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
-        (t0.elapsed(), text(&out.stderr))
+        (out.status.code(), t0.elapsed(), text(&out.stderr))
     };
 
-    // daemon down: gives up fast and does not start one
-    let (took, _) = handoff(&t, Some("s1"));
+    // daemon down: fails non-zero quickly and does not start a daemon
+    let (code, took, err) = handoff(&t, Some("s1"));
+    assert_ne!(code, Some(0), "expected non-zero when daemon is down");
+    assert!(!err.is_empty(), "expected error message on stderr");
     assert!(took < Duration::from_millis(1500), "{took:?}");
     assert!(!t.home().join("daemon.sock").exists());
 
-    t.start_daemon();
-    // not a protoagent session: nothing is sent, so no daemon answer is printed
-    assert_eq!(handoff(&t, None).1, "");
-    // a session: the request reaches the daemon, which does not know it
-    assert_eq!(
-        handoff(&t, Some("s1")).1,
-        "protoagent handoff: session \"s1\" not found\n"
+    // not a protoagent session: exits non-zero with an explanation
+    let (code, _, err) = handoff(&t, None);
+    assert_ne!(code, Some(0));
+    assert!(err.contains("PROTOAGENT_SESSION"), "{err}");
+
+    // stuck daemon socket: accepts connection and never replies -> times out at ~5 s
+    std::fs::create_dir_all(t.home()).unwrap();
+    let sock = t.home().join("daemon.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        let Ok((stream, _)) = listener.accept() else {
+            return;
+        };
+        std::thread::sleep(Duration::from_secs(7));
+        drop(stream);
+    });
+    let (code, took, err) = handoff(&t, Some("s1"));
+    assert_ne!(code, Some(0), "expected non-zero on timeout");
+    assert!(
+        took >= Duration::from_millis(4500) && took < Duration::from_secs(8),
+        "unexpected timeout elapsed: {took:?}"
     );
+    assert!(err.contains("timed out"), "{err}");
+    let _ = std::fs::remove_file(&sock);
+    let _ = server.join();
+
+    // real daemon up, unknown session: exits non-zero with daemon's error
+    t.start_daemon();
+    let (code, _, err) = handoff(&t, Some("s1"));
+    assert_ne!(code, Some(0));
+    assert!(err.contains("session \"s1\" not found"), "{err}");
+}
+
+#[test]
+fn handoff_verdict_validation_and_old_daemon_cap_check() {
+    let t = Cleanup::new("handoff-verdict");
+    let rd = t.proj().join(".protoagent/runs/r1");
+    std::fs::create_dir_all(&rd).unwrap();
+    let run_cli = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_protoagent"));
+        cmd.args(args)
+            .current_dir(t.proj())
+            .env("PROTOAGENT_HOME", t.home())
+            .env("HOME", &t.root)
+            .env("PROTOAGENT_SESSION", "s1")
+            .env("PROTOAGENT_RUN_DIR", &rd)
+            .stdin(Stdio::null());
+        let out = cmd.output().unwrap();
+        (out.status.code(), text(&out.stderr))
+    };
+
+    // Invalid verdict string
+    let (code, err) = run_cli(&["handoff", "--verdict", "maybe"]);
+    assert_ne!(code, Some(0));
+    assert!(err.contains("invalid verdict"), "{err}");
+
+    // Empty reject without findings
+    let (code, err) = run_cli(&["handoff", "--verdict", "reject"]);
+    assert_ne!(code, Some(0));
+    assert!(err.contains("at least one finding"), "{err}");
+
+    // Unknown schema field in findings file
+    let bad_file = rd.join("bad.json");
+    std::fs::write(&bad_file, r#"{"verdict":"ok","unexpected":1}"#).unwrap();
+    let (code, err) = run_cli(&["handoff", "--findings-file", bad_file.to_str().unwrap()]);
+    assert_ne!(code, Some(0));
+    assert!(err.contains("invalid findings file schema"), "{err}");
+
+    // Findings file outside run_dir
+    let outside = t.root.join("outside.json");
+    std::fs::write(&outside, r#"{"verdict":"ok","findings":[]}"#).unwrap();
+    let (code, err) = run_cli(&["handoff", "--findings-file", outside.to_str().unwrap()]);
+    assert_ne!(code, Some(0));
+    assert!(err.contains("outside run_dir"), "{err}");
+
+    // Old daemon lacking `handoff_verdict` cap -> CLI refuses to send verdict.
+    std::fs::create_dir_all(t.home()).unwrap();
+    let sock = t.home().join("daemon.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut r = std::io::BufReader::new(stream.try_clone().unwrap());
+        let _hello: protoagent_protocol::Hello = protoagent_protocol::read_json(&mut r).unwrap();
+        protoagent_protocol::write_json(
+            &mut stream,
+            &protoagent_protocol::HelloAck {
+                proto: protoagent_protocol::PROTO_VERSION,
+                server: "protoagentd/old".into(),
+                caps: Some(vec![protoagent_protocol::cap::PIPELINES.into()]),
+            },
+        )
+        .unwrap();
+    });
+    let valid_file = rd.join("findings.json");
+    std::fs::write(
+        &valid_file,
+        r#"{"verdict":"reject","findings":["real issue"]}"#,
+    )
+    .unwrap();
+    let (code, err) = run_cli(&["handoff", "--findings-file", valid_file.to_str().unwrap()]);
+    assert_ne!(code, Some(0));
+    assert!(err.contains("does not support handoff verdicts"), "{err}");
+    let _ = std::fs::remove_file(&sock);
+    let _ = server.join();
 }
 
 #[test]

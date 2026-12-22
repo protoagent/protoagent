@@ -196,7 +196,11 @@ fn group_head<'a>(
     }
     // the strip starts at the group's edge; the header keeps its inset
     let head = container(pane_head(app, key)).padding([0.0, SP3]);
-    iced::widget::column![strip, head].into()
+    let mut col = iced::widget::column![strip, head];
+    if let Some(err) = app.ws.terms.get(key).and_then(|t| t.resume_err.as_deref()) {
+        col = col.push(components::err_bar(err));
+    }
+    col.into()
 }
 
 /// The strip's sizes: a tab's chrome (the drop bar, padding, state mark, gaps, close button),

@@ -1,6 +1,6 @@
 # Plan: Verification in Pipelines (Tool Primitives)
 
-Version: 0.3 (2026-11-07) · Status: plan, no code yet
+Version: 0.4 (2026-12-20) · Status: V1–V6 implemented (`pipeline-hardening` Waves 1, 3, 6); V7–V9 planned
 Changes vs. 0.2: client identity — session `ctl.sock` and sandbox (orchestration.md §6.1),
 not peer pid (P3, P9, V4); automerge — `pr-merge` pipeline (FACTORY §5.3), §6.2 and §6.4 aligned
 with it; answers to §9 items 3 and 5.
@@ -15,6 +15,12 @@ Basis: `main` code at `90a4ebd` — `core/src/pipeline/{spec,run,next,trust,metr
 ---
 
 ## 1. Why
+
+**Update (`pipeline-parallel-studio`):** `verdict.rs` now accepts both plain strings and structured
+`{ file, line, severity, message }` entries in `findings.json` via `RawFinding`, parses `file:line`
+prefixes with `Finding::parse_plain`, and provides deterministic cross-client clustering via
+`cluster_findings` (`±3` lines on the same file or matching normalized message → `consensus: true`
+with `found_by` attribution).
 
 Today "verified" means: the agent ran `ci.sh` itself and wrote about it. The engine decides based
 on a run step's **exit code**, the agent's **handoff**, and human **approve** — and that is all.
@@ -240,12 +246,12 @@ cannot be considered verified by its own gate (the "self-modification" risk from
 
 | # | What | Files | Depends on | Tests |
 |---|---|---|---|---|
-| V1 | `requires`, `verdict` fields in `Step`; `BadRequires`; validation; examples in `pipeline.md` §3.1 | `core/pipeline/spec.rs` | — | `requires` pointing to a later step or unknown id; `verdict` on run/gate |
-| V2 | Fingerprint: `core/pipeline/tree.rs::fingerprint(worktree)`; `Run.base`, `Run.tree`, `StepRun.tree`; `Event::Tree`; copied in `finish`; daemon captures at closure points | `core/pipeline/{tree,run,mod,next}.rs`, `daemon/pipelines.rs` | — | temp git repo: edit, commit with same content, ignored file, empty tree; `next` preserves step fingerprint |
-| V3 | `requires` enforcement in `start`: `stale`/`missing`; failure goes to `fail` | `core/pipeline/next.rs` | V1, V2 | gate `Done`, tree changed → `merge` does not start and returns to `code`; no changes → starts; `Skip` counts as satisfied |
-| V4 | Verdict: `Verdict`, `Event::Verdict`, `Request::Handoff{verdict}` via step `ctl.sock`, CLI flags `--verdict/--finding`; `no verdict`; findings in feedback | `core/pipeline/{verdict,next,mod}.rs`, `protocol/lib.rs`, `cli/main.rs`, `daemon/pipelines.rs` | V1, **A2, A5** (= O1, O1b orchestration.md) | `ok` and `reject`; `handoff` without verdict; size limits; old daemon does not crash |
-| V5 | Environment and substitutions: `PROTOAGENT_RUN_DIR/STEP/ATTEMPT/TASK/BRANCH/BASE/TREE`, `{base}` (this is A1 plus two items) | `daemon/manager/spawn.rs`, `core/pipeline/next.rs` | A1 | run step writes env to file; `{base}` in prompt |
-| V6 | Metrics: `verdicts`, `stale`, `skips`, failure grouping by prefix | `core/pipeline/metrics.rs` | V3, V4 | `run.json` fixtures |
+| V1 | `requires`, `verdict` fields in `Step`; `BadRequires`, `VerdictNotAgent`; validation | **done** (Wave 3) |
+| V2 | Fingerprint: `core/pipeline/tree.rs::fingerprint(worktree)`; `Run.base`, `Run.tree`, `StepRun.tree`; `Event::Tree`; `PROTOAGENT_TREE` | **done** (Waves 1, 3) |
+| V3 | `requires` enforcement in `start`/`reopen`: `stale:`/`missing:`; human `Skip` counts as satisfied | **done** (Wave 3) |
+| V4 | Verdict: `core/pipeline/verdict.rs`, `Event::Verdict`, `Request::Handoff{verdict}` + `cap::HANDOFF_VERDICT`, CLI `--verdict/--finding/--findings-file` over `ctl.sock`; `no verdict`; findings in feedback | **done** (Wave 6) |
+| V5 | Environment and substitutions: `PROTOAGENT_RUN_DIR/STEP/ATTEMPT/TASK/BRANCH/BASE/TREE`, `{base}` | **done** (Waves 1, 3) |
+| V6 | Metrics: `verdicts`, `stale`, `skips`, failure grouping by prefix | **done** (Wave 6) |
 | V7 | Ticket → PR → merge chain: `Run.ticket`, `Run.links`, `run link`, display in `runs` | `core/pipeline/run.rs`, `protocol`, `cli` | V5 | run with PR link, daemon restart |
 | V8 | Revert metric: query in `github.rs`, `runs --stats` | `core/github.rs`, `cli` | V7, data | — |
 | V9 | UI: verdict, `stale`, and `skip` in the run graph | `ui/views/…` | V3, V4 | — |
@@ -362,8 +368,11 @@ Not added to the engine; lives in the repository's `.protoagent/steps/` and `pip
 ## 9. Open Questions
 
 1. Do we need a separate `StepState` for "skipped by human", or is a history entry sufficient?
-2. Should the verdict be passed via CLI flags (as in §P3) or a validated file in `run_dir`
-   (easier for long findings, but the file is writable by the author)?
+2. ~~Should the verdict be passed via CLI flags (as in §P3) or a validated file in `run_dir`?~~
+   Decided (`pipeline-hardening` Wave 6): support **both** CLI flags (`--verdict`/`--finding`) and a
+   structured JSON `--findings-file` constrained to `run_dir`, strictly validating schema
+   (`deny_unknown_fields`), allowed values (`ok`|`reject`), finding count (`<= 50`), finding byte
+   length (`<= 2048`), and file size (`<= 128 KiB`).
 3. ~~Which ticket classes are eligible for automerge at all?~~ Decided 2026-11-07: everything that
    passes `pr-merge`; narrowed based on reverts (V8). Open: whether an exclusion list is needed from
    day one.

@@ -78,6 +78,12 @@ fn conn(s: &Setup) -> Connection {
     Connection::connect_to(&s.sock).unwrap()
 }
 
+fn ctl_conn(s: &Setup, session: &str) -> Connection {
+    let sock = s.home.join("ctl").join(format!("{session}.sock"));
+    wait_for("ctl.sock up", T, || Connection::available_at(&sock));
+    Connection::connect_to(&sock).unwrap()
+}
+
 fn run(s: &Setup, id: &str) -> Value {
     let runs = conn(s).runs(&s.wd).unwrap();
     runs.as_array()
@@ -89,8 +95,17 @@ fn run(s: &Setup, id: &str) -> Value {
 }
 
 fn wait_run(s: &Setup, id: &str, what: &str, ok: impl Fn(&Value) -> bool) -> Value {
-    wait_for(what, T, || ok(&run(s, id)));
-    run(s, id)
+    let deadline = std::time::Instant::now() + T;
+    loop {
+        let cur = run(s, id);
+        if ok(&cur) {
+            return cur;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("timed out: {what}; last run state: {cur}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn step_state(r: &Value, i: usize) -> &str {
@@ -176,8 +191,8 @@ fn pipeline_flow() {
     assert!(session_running(&s, &plan));
     let runs_json = std::fs::read_to_string(s.home.join("runs.json")).unwrap();
     assert!(runs_json.contains(&id), "{runs_json}");
-    conn(&s).handoff(&plan, None).unwrap();
-    conn(&s).handoff(&plan, None).unwrap();
+    ctl_conn(&s, &plan).handoff(&plan, None).unwrap();
+    ctl_conn(&s, &plan).handoff(&plan, None).unwrap();
 
     // fix → check fails (one line) → back to fix → check passes → gate
     let r = wait_run(&s, &id, "gate", |r| step_state(r, 3) == "gate");
@@ -225,7 +240,9 @@ fn pipeline_flow() {
     let id2 = r2["id"].as_str().unwrap().to_string();
     let r2 = wait_run(&s, &id2, "plan running", |r| step_state(r, 0) == "running");
     let plan2 = r2["steps"][0]["assignment"].as_str().unwrap().to_string();
-    conn(&s).handoff(&plan2, Some("no access".into())).unwrap();
+    ctl_conn(&s, &plan2)
+        .handoff(&plan2, Some("no access".into()))
+        .unwrap();
     let r2 = wait_run(&s, &id2, "paused", |r| r["state"] == "paused");
     assert_eq!(step_state(&r2, 0), "failed");
     conn(&s)
@@ -376,7 +393,7 @@ fn e2e_flow(s: &Setup, d: &mut Daemon, kill_at: &[&str]) {
     let r = wait_run(s, &id, "plan running", |r| step_state(r, 0) == "running");
     let plan = r["steps"][0]["assignment"].as_str().unwrap().to_string();
     wait_for("plan session up", T, || session_running(s, &plan));
-    conn(s).handoff(&plan, None).unwrap();
+    ctl_conn(s, &plan).handoff(&plan, None).unwrap();
 
     wait_run(s, &id, "gate", |r| step_state(r, 1) == "gate");
     kill(d, "gate", &id);
@@ -387,7 +404,7 @@ fn e2e_flow(s: &Setup, d: &mut Daemon, kill_at: &[&str]) {
     let r = wait_run(s, &id, "code running", |r| step_state(r, 2) == "running");
     let code = r["steps"][2]["assignment"].as_str().unwrap().to_string();
     wait_for("code session up", T, || session_running(s, &code));
-    conn(s).handoff(&code, None).unwrap();
+    ctl_conn(s, &code).handoff(&code, None).unwrap();
     kill(d, "handoff", &id);
 
     // test fails (no FIXED) → feedback → back to code with the text pending
@@ -411,7 +428,7 @@ fn e2e_flow(s: &Setup, d: &mut Daemon, kill_at: &[&str]) {
         .proj
         .join(format!(".protoagent/runs/{id}/feedback-code-1.md"))
         .exists());
-    conn(s).handoff(&code, None).unwrap();
+    ctl_conn(s, &code).handoff(&code, None).unwrap();
 
     let r = wait_run(s, &id, "done", |r| r["state"] == "done");
     assert_eq!(started(&r, "plan"), 1, "{r}");
@@ -641,7 +658,7 @@ agent = "stubborn"
 
     // run 2's handoff must acknowledge well under the 1 s CLI hook budget while run 1 deletes
     let t0 = std::time::Instant::now();
-    conn(&s).handoff(&a2, None).unwrap();
+    ctl_conn(&s, &a2).handoff(&a2, None).unwrap();
     let elapsed = t0.elapsed();
     assert!(
         elapsed < Duration::from_secs(1),
@@ -691,7 +708,7 @@ run = "sh .protoagent/steps/check.sh"
     )
     .unwrap();
 
-    conn(&s).handoff(&a, None).unwrap();
+    ctl_conn(&s, &a).handoff(&a, None).unwrap();
     let r = wait_run(&s, &id, "blocked by trust recheck", |r| {
         step_state(r, 1) == "failed"
     });
@@ -706,4 +723,902 @@ run = "sh .protoagent/steps/check.sh"
         !marker.exists(),
         "tampered step script must not have executed"
     );
+}
+
+fn init_git_repo(dir: &std::path::Path) -> String {
+    let run_git = |args: &[&str]| -> String {
+        let out = protoagent_sys::output(
+            std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-C",
+                ])
+                .arg(dir)
+                .args(args),
+        )
+        .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(&["init", "-q", "-b", "main"]);
+    run_git(&["commit", "-q", "--allow-empty", "-m", "init"]);
+    run_git(&["rev-parse", "HEAD"])
+}
+
+/// A1/V5: run steps receive `PROTOAGENT_RUN_DIR/STEP/ATTEMPT/TASK/BRANCH/BASE` and persist
+/// `Assignment.step` and `Run.base`, updating `PROTOAGENT_ATTEMPT` on `on_fail` loop-back.
+#[test]
+fn run_step_env_and_assignment_step() {
+    let toml = r#"
+name = "envtest"
+worktree = true
+
+[[step]]
+id = "prep"
+run = "printf '%s\n%s\n%s\n%s\n%s\n%s\n' \"$PROTOAGENT_RUN_DIR\" \"$PROTOAGENT_STEP\" \"$PROTOAGENT_ATTEMPT\" \"$PROTOAGENT_TASK\" \"$PROTOAGENT_BRANCH\" \"$PROTOAGENT_BASE\" > \"$PROTOAGENT_RUN_DIR/prep-$PROTOAGENT_ATTEMPT.env\""
+
+[[step]]
+id = "check"
+run = "printf '%s\n%s\n%s\n%s\n%s\n%s\n' \"$PROTOAGENT_RUN_DIR\" \"$PROTOAGENT_STEP\" \"$PROTOAGENT_ATTEMPT\" \"$PROTOAGENT_TASK\" \"$PROTOAGENT_BRANCH\" \"$PROTOAGENT_BASE\" > \"$PROTOAGENT_RUN_DIR/check-$PROTOAGENT_ATTEMPT.env\"; if [ ! -f \"$PROTOAGENT_RUN_DIR/fail-once\" ]; then touch \"$PROTOAGENT_RUN_DIR/fail-once\"; exit 1; fi"
+on_fail = "prep"
+max_attempts = 2
+"#;
+    let s = setup("pa-pipe-env", "envtest", toml);
+    let head = init_git_repo(&s.proj);
+    let _d = start(&s);
+
+    let r = conn(&s)
+        .run_start(&s.wd, "envtest", "check env task", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let r = wait_run(&s, &id, "envtest done", |r| r["state"] == "done");
+
+    let run_dir = s.proj.join(".protoagent/runs").join(&id);
+    let run_dir_s = run_dir.to_string_lossy().to_string();
+    let task_s = run_dir.join("task.md").to_string_lossy().to_string();
+    let branch = r["branch"].as_str().unwrap();
+    assert!(!branch.is_empty(), "{r}");
+    assert_eq!(r["base"].as_str(), Some(head.as_str()), "{r}");
+
+    let check_lines = |file: &str, step: &str, attempt: &str| {
+        let text = std::fs::read_to_string(run_dir.join(file)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                run_dir_s.as_str(),
+                step,
+                attempt,
+                task_s.as_str(),
+                branch,
+                head.as_str()
+            ],
+            "{file}: {text}"
+        );
+    };
+    check_lines("prep-0.env", "prep", "0");
+    check_lines("prep-1.env", "prep", "1");
+    check_lines("check-0.env", "check", "0");
+    assert_eq!(
+        std::fs::read_to_string(run_dir.join("task.md")).unwrap(),
+        "check env task"
+    );
+
+    let check_assign = r["steps"][1]["assignment"].as_str().unwrap();
+    let saved = protoagent_core::store::read_assignment(&s.proj, check_assign).unwrap();
+    assert_eq!(saved.step, "check");
+    let prep_assign = r["steps"][0]["assignment"].as_str().unwrap();
+    let saved_prep = protoagent_core::store::read_assignment(&s.proj, prep_assign).unwrap();
+    assert_eq!(saved_prep.step, "prep");
+}
+
+/// A1/V5: `{base}` renders in agent prompts (including step 0 with `worktree = true`) and
+/// `{handoff}` resolves to the nearest done step with an existing `handoff-<id>.md`.
+#[test]
+fn agent_prompt_resolves_base_and_existing_handoff() {
+    let toml_skip = r#"
+name = "hoffskip"
+worktree = true
+
+[[step]]
+id = "plan"
+agent = "claude"
+prompt = "Base={base}"
+
+[[step]]
+id = "test"
+run = "exit 0"
+
+[[step]]
+id = "code"
+agent = "claude"
+prompt = "Base={base} Handoff={handoff}"
+"#;
+    let s = setup("pa-pipe-hoff", "hoffskip", toml_skip);
+    // Built-in `claude` launch cannot be overridden from the project layer (security rule in
+    // `profiles::load_all`), so place the test stub in the home `agents.d` layer.
+    let home_agents = s.home.join("agents.d");
+    std::fs::create_dir_all(&home_agents).unwrap();
+    std::fs::write(
+        home_agents.join("claude.toml"),
+        "name = \"claude\"\nlaunch = \"sh -c 'sleep 100' --\"\n\n[detect]\nkind = \"none\"\n",
+    )
+    .unwrap();
+    let toml_run_handoff = r#"
+name = "hoffrun"
+worktree = true
+
+[[step]]
+id = "gen"
+run = "printf 'generated' > \"$PROTOAGENT_RUN_DIR/handoff-gen.md\""
+
+[[step]]
+id = "code"
+agent = "claude"
+prompt = "Base={base} Handoff={handoff}"
+"#;
+    std::fs::write(
+        s.proj.join(".protoagent/pipelines/hoffrun.toml"),
+        toml_run_handoff,
+    )
+    .unwrap();
+    let head = init_git_repo(&s.proj);
+    let _d = start(&s);
+
+    // Run 1: `test` writes no handoff file -> `code` receives `handoff-plan.md`.
+    let r = conn(&s)
+        .run_start(&s.wd, "hoffskip", "t1", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let run_dir = s.proj.join(".protoagent/runs").join(&id);
+    let r = wait_run(&s, &id, "plan running", |r| step_state(r, 0) == "running");
+    let plan_a = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+    let plan_saved = protoagent_core::store::read_assignment(&s.proj, &plan_a).unwrap();
+    assert_eq!(plan_saved.step, "plan");
+    assert!(
+        plan_saved.prompt.starts_with(&format!("Base={head}\n\n")),
+        "{}",
+        plan_saved.prompt
+    );
+
+    std::fs::write(run_dir.join("handoff-plan.md"), "plan summary\n").unwrap();
+    ctl_conn(&s, &plan_a).handoff(&plan_a, None).unwrap();
+
+    let r = wait_run(&s, &id, "code running", |r| step_state(r, 2) == "running");
+    let code_a = r["steps"][2]["assignment"].as_str().unwrap().to_string();
+    let code_saved = protoagent_core::store::read_assignment(&s.proj, &code_a).unwrap();
+    assert_eq!(code_saved.step, "code");
+    let expected = format!(
+        "Base={head} Handoff={}\n\n",
+        run_dir.join("handoff-plan.md").display()
+    );
+    assert!(
+        code_saved.prompt.starts_with(&expected),
+        "expected prefix {expected:?}, got {:?}",
+        code_saved.prompt
+    );
+    assert!(
+        !code_saved.prompt.contains("handoff-test.md"),
+        "{}",
+        code_saved.prompt
+    );
+    ctl_conn(&s, &code_a).handoff(&code_a, None).unwrap();
+    wait_run(&s, &id, "hoffskip done", |r| r["state"] == "done");
+
+    // Run 2: `gen` (a run step) writes `handoff-gen.md` -> `code` receives it.
+    let r2 = conn(&s)
+        .run_start(&s.wd, "hoffrun", "t2", true, false)
+        .unwrap();
+    let id2 = r2["id"].as_str().unwrap().to_string();
+    let run_dir2 = s.proj.join(".protoagent/runs").join(&id2);
+    let r2 = wait_run(&s, &id2, "hoffrun code running", |r| {
+        step_state(r, 1) == "running"
+    });
+    let code2_a = r2["steps"][1]["assignment"].as_str().unwrap().to_string();
+    let code2_saved = protoagent_core::store::read_assignment(&s.proj, &code2_a).unwrap();
+    let expected2 = format!(
+        "Base={head} Handoff={}\n\n",
+        run_dir2.join("handoff-gen.md").display()
+    );
+    assert!(
+        code2_saved.prompt.starts_with(&expected2),
+        "expected prefix {expected2:?}, got {:?}",
+        code2_saved.prompt
+    );
+    ctl_conn(&s, &code2_a).handoff(&code2_a, None).unwrap();
+    wait_run(&s, &id2, "hoffrun done", |r| r["state"] == "done");
+}
+
+/// A2: on `idle && !waiting`, an existing `handoff-<step>.md` auto-closes the step; if missing,
+/// the engine sends at most one reminder per turn.
+#[test]
+fn auto_handoff_on_idle_and_single_reminder_per_turn() {
+    // Case 1: auto-handoff when handoff-<step>.md exists on Stop (idle && !waiting).
+    let toml_auto = "name = \"autohoff\"\n\n[[step]]\nid = \"plan\"\nagent = \"fake\"\n";
+    let s1 = setup("pa-pipe-autoh", "autohoff", toml_auto);
+    let _d1 = start(&s1);
+    let r = conn(&s1)
+        .run_start(&s1.wd, "autohoff", "t", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let r = wait_run(&s1, &id, "plan running", |r| step_state(r, 0) == "running");
+    let a = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+    std::fs::write(
+        s1.proj
+            .join(format!(".protoagent/runs/{id}/handoff-plan.md")),
+        "done without calling cli\n",
+    )
+    .unwrap();
+    conn(&s1)
+        .call(&protoagent_protocol::Request::Notify {
+            name: a,
+            kind: protoagent_protocol::NotifyKind::Stop,
+            message: String::new(),
+            worker: false,
+        })
+        .unwrap();
+    wait_run(&s1, &id, "auto-handoff closes run", |r| {
+        r["state"] == "done"
+    });
+
+    // Case 2: missing handoff file -> at most one reminder per turn; new turn gets a new one.
+    let toml_rem = "name = \"remtest\"\n\n[[step]]\nid = \"work\"\nagent = \"reader\"\n";
+    let s2 = setup("pa-pipe-rem", "remtest", toml_rem);
+    std::fs::write(
+        s2.proj.join(".protoagent/agents.d/reader.toml"),
+        "name = \"reader\"\nlaunch = \"while read l; do echo \\\"$l\\\" >> \\\"$PROTOAGENT_RUN_DIR/in.log\\\"; done\"\n\n[detect]\nkind = \"none\"\n",
+    )
+    .unwrap();
+    let _d2 = start(&s2);
+    let r = conn(&s2)
+        .run_start(&s2.wd, "remtest", "t", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let r = wait_run(&s2, &id, "work running", |r| step_state(r, 0) == "running");
+    let a = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+    let in_log = s2.proj.join(format!(".protoagent/runs/{id}/in.log"));
+    let stop = || {
+        conn(&s2)
+            .call(&protoagent_protocol::Request::Notify {
+                name: a.clone(),
+                kind: protoagent_protocol::NotifyKind::Stop,
+                message: String::new(),
+                worker: false,
+            })
+            .unwrap();
+    };
+    let line_count = || {
+        std::fs::read_to_string(&in_log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("Reminder:"))
+            .count()
+    };
+
+    stop();
+    wait_for("first reminder", T, || line_count() == 1);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(line_count(), 1, "must send at most one reminder per turn");
+
+    stop();
+    wait_for("second reminder on new turn", T, || line_count() == 2);
+
+    std::fs::write(
+        s2.proj
+            .join(format!(".protoagent/runs/{id}/handoff-work.md")),
+        "finished\n",
+    )
+    .unwrap();
+    wait_run(&s2, &id, "auto-handoff after reminder", |r| {
+        r["state"] == "done"
+    });
+}
+
+/// A3: all step sessions of a run are stopped when it reaches `Done` or `Aborted`.
+#[test]
+fn run_terminal_states_stop_all_step_sessions() {
+    let toml = r#"
+name = "cleanup"
+
+[[step]]
+id = "s0"
+agent = "fake"
+
+[[step]]
+id = "s1"
+agent = "fake"
+"#;
+    let s = setup("pa-pipe-cleanup", "cleanup", toml);
+    let _d = start(&s);
+
+    // Run 1 -> Done
+    let r1 = conn(&s)
+        .run_start(&s.wd, "cleanup", "t1", true, false)
+        .unwrap();
+    let id1 = r1["id"].as_str().unwrap().to_string();
+    let r1 = wait_run(&s, &id1, "s0 running", |r| step_state(r, 0) == "running");
+    let a0 = r1["steps"][0]["assignment"].as_str().unwrap().to_string();
+    ctl_conn(&s, &a0).handoff(&a0, None).unwrap();
+    let r1 = wait_run(&s, &id1, "s1 running", |r| step_state(r, 1) == "running");
+    let a1 = r1["steps"][1]["assignment"].as_str().unwrap().to_string();
+    assert!(session_running(&s, &a0), "s0 stays alive during s1");
+    ctl_conn(&s, &a1).handoff(&a1, None).unwrap();
+    wait_run(&s, &id1, "r1 done", |r| r["state"] == "done");
+    wait_for("r1 s0 stopped", T, || !session_running(&s, &a0));
+    wait_for("r1 s1 stopped", T, || !session_running(&s, &a1));
+
+    // Run 2 -> Aborted
+    let r2 = conn(&s)
+        .run_start(&s.wd, "cleanup", "t2", false, false)
+        .unwrap();
+    let id2 = r2["id"].as_str().unwrap().to_string();
+    let r2 = wait_run(&s, &id2, "r2 s0 running", |r| step_state(r, 0) == "running");
+    let b0 = r2["steps"][0]["assignment"].as_str().unwrap().to_string();
+    ctl_conn(&s, &b0).handoff(&b0, None).unwrap();
+    let r2 = wait_run(&s, &id2, "r2 s1 running", |r| step_state(r, 1) == "running");
+    let b1 = r2["steps"][1]["assignment"].as_str().unwrap().to_string();
+    assert!(session_running(&s, &b0));
+    conn(&s)
+        .run_action(&s.wd, &id2, RunVerb::Abort, "")
+        .unwrap();
+    wait_run(&s, &id2, "r2 aborted", |r| r["state"] == "aborted");
+    wait_for("r2 s0 stopped", T, || !session_running(&s, &b0));
+    wait_for("r2 s1 stopped", T, || !session_running(&s, &b1));
+}
+
+/// A7: crashing between writing the step assignment file and recording `Starting` reuses the
+/// orphan assignment on recovery instead of creating a duplicate.
+#[test]
+fn create_step_reuses_orphan_assignment_after_crash() {
+    let toml = "name = \"orphan\"\n\n[[step]]\nid = \"plan\"\nagent = \"fake\"\n";
+    let s = setup("pa-pipe-orphan", "orphan", toml);
+    let mut d = start(&s);
+    let r = conn(&s)
+        .run_start(&s.wd, "orphan", "t", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let r = wait_run(&s, &id, "plan running", |r| step_state(r, 0) == "running");
+    let plan_a = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+
+    d.kill9();
+    let path = run_json(&s, &id);
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    v["steps"][0] = serde_json::json!({ "attempt": 0, "state": "pending" });
+    std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+
+    let _d = start(&s);
+    let r = wait_run(&s, &id, "plan running again", |r| {
+        step_state(r, 0) == "running"
+    });
+    assert_eq!(r["steps"][0]["assignment"].as_str(), Some(plan_a.as_str()));
+    let prefix = format!("orphan·{}: plan", &id[..4]);
+    assert_eq!(sessions_named(&s, &id, &prefix).0, 1);
+}
+
+/// A10: starting a second concurrent run without `worktree = true` records a warning.
+#[test]
+fn concurrent_non_worktree_run_emits_warning() {
+    let toml = "name = \"nowt\"\nworktree = false\n\n[[step]]\nid = \"a\"\nagent = \"fake\"\n";
+    let s = setup("pa-pipe-nowt", "nowt", toml);
+    let _d = start(&s);
+    let r1 = conn(&s)
+        .run_start(&s.wd, "nowt", "t1", true, false)
+        .unwrap();
+    let id1 = r1["id"].as_str().unwrap().to_string();
+    assert!(
+        !r1["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["event"] == "warning"),
+        "first run must not warn: {r1}"
+    );
+    let r2 = conn(&s)
+        .run_start(&s.wd, "nowt", "t2", false, false)
+        .unwrap();
+    let has_warn =
+        |v: &Value| {
+            v["history"].as_array().unwrap().iter().any(|h| {
+                h["event"] == "warning" && h["detail"].as_str().unwrap_or("").contains(&id1)
+            })
+        };
+    assert!(has_warn(&r2), "expected warning in response: {r2}");
+    let id2 = r2["id"].as_str().unwrap().to_string();
+    let disk: Value = serde_json::from_slice(&std::fs::read(run_json(&s, &id2)).unwrap()).unwrap();
+    assert!(has_warn(&disk), "expected warning in run.json: {disk}");
+}
+
+/// V2/V3: `PROTOAGENT_TREE` is populated from `Run.tree`, and `requires` pauses the next step
+/// with `stale:` when an intervening step changes the worktree content fingerprint.
+#[test]
+fn requires_detects_stale_tree_and_sets_protoagent_tree() {
+    let toml = r#"
+name = "stale"
+worktree = true
+
+[[step]]
+id = "gate"
+run = "printf '%s' \"$PROTOAGENT_TREE\" > \"$PROTOAGENT_RUN_DIR/gate.tree\""
+
+[[step]]
+id = "toucher"
+run = "echo changed > dirty.txt"
+
+[[step]]
+id = "merge"
+run = "touch MERGED"
+requires = ["gate"]
+"#;
+    let s = setup("pa-pipe-stale", "stale", toml);
+    let _head = init_git_repo(&s.proj);
+    let _d = start(&s);
+
+    let r = conn(&s)
+        .run_start(&s.wd, "stale", "check stale", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let r = wait_run(&s, &id, "paused on stale merge", |r| {
+        r["state"] == "paused" && step_state(r, 2) == "failed"
+    });
+
+    let gate_tree =
+        std::fs::read_to_string(s.proj.join(format!(".protoagent/runs/{id}/gate.tree"))).unwrap();
+    assert_eq!(
+        gate_tree.len(),
+        40,
+        "expected 40-char tree SHA: {gate_tree}"
+    );
+    assert!(
+        gate_tree.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{gate_tree}"
+    );
+    assert_eq!(r["steps"][0]["tree"].as_str(), Some(gate_tree.as_str()));
+
+    let wt = PathBuf::from(r["worktree"].as_str().unwrap());
+    let actual_after = protoagent_core::pipeline::tree::fingerprint(&wt).unwrap();
+    assert_ne!(actual_after, gate_tree);
+    assert_eq!(r["tree"].as_str(), Some(actual_after.as_str()));
+
+    let reason = r["steps"][2]["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.starts_with(&format!(
+            "stale: gate was checked on {}, the tree is now {}",
+            &gate_tree[..7],
+            &actual_after[..7]
+        )),
+        "unexpected reason: {reason}"
+    );
+    assert!(
+        !wt.join("MERGED").exists(),
+        "merge step must not run when gate is stale"
+    );
+}
+
+/// A4: editing a referenced project `agents.d` profile or `roles.json` entry invalidates trust.
+#[test]
+fn editing_agent_profile_or_role_invalidates_trust() {
+    let toml = r#"
+name = "trustroles"
+
+[[step]]
+id = "rstep"
+role = "worker"
+
+[[step]]
+id = "astep"
+agent = "custom"
+"#;
+    let s = setup("pa-pipe-tr", "trustroles", toml);
+    std::fs::write(
+        s.proj.join(".protoagent/agents.d/custom.toml"),
+        "name = \"custom\"\nlaunch = \"sleep 100\"\n\n[detect]\nkind = \"none\"\n",
+    )
+    .unwrap();
+    let roles = serde_json::json!([{
+        "id": "w1",
+        "name": "worker",
+        "agent": "custom",
+        "args": ["--safe"],
+    }]);
+    std::fs::write(
+        s.proj.join(".protoagent/roles.json"),
+        serde_json::to_vec(&roles).unwrap(),
+    )
+    .unwrap();
+    let _d = start(&s);
+
+    // Trust once: succeeds.
+    let r = conn(&s)
+        .run_start(&s.wd, "trustroles", "t1", true, false)
+        .unwrap();
+    let id1 = r["id"].as_str().unwrap().to_string();
+    conn(&s)
+        .run_action(&s.wd, &id1, RunVerb::Abort, "")
+        .unwrap();
+
+    // Edit referenced agents.d profile -> ERR_UNTRUSTED.
+    std::fs::write(
+        s.proj.join(".protoagent/agents.d/custom.toml"),
+        "name = \"custom\"\nlaunch = \"sleep 200\"\n\n[detect]\nkind = \"none\"\n",
+    )
+    .unwrap();
+    let err = conn(&s)
+        .run_start(&s.wd, "trustroles", "t2", false, false)
+        .unwrap_err();
+    let de = err.downcast_ref::<DaemonError>().expect("DaemonError");
+    assert_eq!(de.code.as_deref(), Some(ERR_UNTRUSTED));
+    assert!(
+        de.message.contains("agents.d/custom.toml"),
+        "{}",
+        de.message
+    );
+
+    // Re-trust -> succeeds; then edit role args -> ERR_UNTRUSTED.
+    let r2 = conn(&s)
+        .run_start(&s.wd, "trustroles", "t3", true, false)
+        .unwrap();
+    let id2 = r2["id"].as_str().unwrap().to_string();
+    conn(&s)
+        .run_action(&s.wd, &id2, RunVerb::Abort, "")
+        .unwrap();
+
+    let escalated = serde_json::json!([{
+        "id": "w1",
+        "name": "worker",
+        "agent": "custom",
+        "args": ["--dangerously-skip-permissions"],
+    }]);
+    std::fs::write(
+        s.proj.join(".protoagent/roles.json"),
+        serde_json::to_vec(&escalated).unwrap(),
+    )
+    .unwrap();
+    let err = conn(&s)
+        .run_start(&s.wd, "trustroles", "t4", false, false)
+        .unwrap_err();
+    let de = err.downcast_ref::<DaemonError>().expect("DaemonError");
+    assert_eq!(de.code.as_deref(), Some(ERR_UNTRUSTED));
+    assert!(de.message.contains("role worker"), "{}", de.message);
+}
+
+/// O1/O2: step sessions connect via per-session `ctl.sock` (`PROTOAGENT_CTL`); privileged
+/// requests return `ERR_DENIED`, and `Handoff` for a step session is denied over the main socket.
+#[test]
+fn ctl_sock_enforces_step_role_and_blocks_main_socket_handoff() {
+    let toml = r#"
+name = "ctlrole"
+
+[[step]]
+id = "s0"
+agent = "fake"
+
+[[step]]
+id = "g"
+gate = "Approve?"
+"#;
+    let s = setup("pa-pipe-ctl", "ctlrole", toml);
+    let _d = start(&s);
+    let r = conn(&s)
+        .run_start(&s.wd, "ctlrole", "t", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let r = wait_run(&s, &id, "s0 running", |r| step_state(r, 0) == "running");
+    let a0 = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+
+    let assert_denied = |res: anyhow::Result<protoagent_protocol::Response>, what: &str| {
+        let e = res.expect_err(&format!("{what} must be denied"));
+        assert!(
+            protoagent_protocol::is_denied(&e),
+            "expected ERR_DENIED for {what}, got: {e:#}"
+        );
+    };
+
+    // Main daemon socket rejects Handoff for a live step session.
+    let e = conn(&s)
+        .handoff(&a0, None)
+        .expect_err("main socket handoff must be denied");
+    assert!(protoagent_protocol::is_denied(&e), "got: {e:#}");
+
+    let mut ctl = ctl_conn(&s, &a0);
+    // Privileged requests over ctl.sock return ERR_DENIED.
+    assert_denied(
+        ctl.call(&protoagent_protocol::Request::RunAction {
+            workdir: s.wd.clone(),
+            run: id.clone(),
+            verb: RunVerb::Approve,
+            reason: String::new(),
+        }),
+        "Approve",
+    );
+    assert_denied(
+        ctl.call(&protoagent_protocol::Request::RunAction {
+            workdir: s.wd.clone(),
+            run: id.clone(),
+            verb: RunVerb::Skip,
+            reason: String::new(),
+        }),
+        "Skip",
+    );
+    assert_denied(
+        ctl.call(&protoagent_protocol::Request::RunStart {
+            workdir: s.wd.clone(),
+            pipeline: "ctlrole".into(),
+            task: "x".into(),
+            trust: true,
+            headless: false,
+        }),
+        "RunStart(trust=true)",
+    );
+    assert_denied(
+        ctl.call(&protoagent_protocol::Request::GithubMerge {
+            url: "https://github.com/o/r/pull/1".into(),
+            head_oid: "deadbeef".into(),
+        }),
+        "GithubMerge",
+    );
+    assert_denied(ctl.call(&protoagent_protocol::Request::Watch), "Watch");
+    assert_denied(
+        ctl.call(&protoagent_protocol::Request::Attach {
+            name: a0.clone(),
+            after_off: 0,
+            feed: false,
+            mode: protoagent_protocol::AttachMode::Interactive,
+        }),
+        "Attach",
+    );
+    // Handoff for another session name over this step's ctl.sock is denied.
+    let e = ctl
+        .handoff("other-session", None)
+        .expect_err("foreign handoff must be denied");
+    assert!(protoagent_protocol::is_denied(&e), "got: {e:#}");
+
+    // Own handoff over ctl.sock succeeds and advances to gate.
+    ctl.handoff(&a0, None).unwrap();
+    wait_run(&s, &id, "gate reached", |r| step_state(r, 1) == "gate");
+}
+
+/// O1b/A5: sandboxed step cannot access daemon.sock, nodes/*.sock, gh-token, or host GH_TOKEN,
+/// while worktree, run_dir, and PROTOAGENT_CTL remain accessible; trusted `sandbox = false` step
+/// can read the separate gh-token file.
+#[test]
+fn sandboxed_step_blocks_secrets_and_main_socket_while_allowing_writes_and_ctl() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let toml = r#"
+name = "sbtest"
+worktree = true
+
+[[step]]
+id = "check"
+sandbox = true
+run = "set -e; echo ok > wt.out; echo ok > \"$PROTOAGENT_RUN_DIR/run.out\"; test ! -e \"$PROTOAGENT_HOME/daemon.sock\"; test ! -e \"$PROTOAGENT_HOME/nodes/n1.sock\"; test ! -e \"$PROTOAGENT_HOME/gh-token\"; test -S \"$PROTOAGENT_CTL\"; test -z \"${GH_TOKEN:-}\""
+
+[[step]]
+id = "trusted"
+sandbox = false
+run = "set -e; test -f \"$PROTOAGENT_HOME/gh-token\"; cat \"$PROTOAGENT_HOME/gh-token\" > \"$PROTOAGENT_RUN_DIR/tok.out\""
+"#;
+    let s = setup("pa-pipe-sb", "sbtest", toml);
+    let _head = init_git_repo(&s.proj);
+    let nodes = s.home.join("nodes");
+    std::fs::create_dir_all(&nodes).unwrap();
+    let _node_l = UnixListener::bind(nodes.join("n1.sock")).unwrap();
+    let gh_tok = s.home.join("gh-token");
+    std::fs::write(&gh_tok, "ghp_separate_token\n").unwrap();
+    std::fs::set_permissions(&gh_tok, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Start daemon with GH_TOKEN in its env so we prove the sandbox strips it.
+    let bin = env!("CARGO_BIN_EXE_protoagentd");
+    let mut cmd = std::process::Command::new(bin);
+    cmd.env("PROTOAGENT_HOME", &s.home)
+        .env("GH_TOKEN", "ghp_host_env_secret")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit());
+    let _d = Daemon(Some(cmd.spawn().unwrap()));
+    wait_for("daemon up", T, || Connection::available_at(&s.sock));
+
+    let r = conn(&s)
+        .run_start(&s.wd, "sbtest", "verify sandbox", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let r = wait_run(&s, &id, "sbtest done", |r| r["state"] == "done");
+    let wt = PathBuf::from(r["worktree"].as_str().unwrap());
+    assert!(wt.join("wt.out").exists());
+    let rd = s.proj.join(".protoagent/runs").join(&id);
+    assert!(rd.join("run.out").exists());
+    assert_eq!(
+        std::fs::read_to_string(rd.join("tok.out")).unwrap(),
+        "ghp_separate_token\n"
+    );
+}
+
+/// V4: `verdict = true` steps reject missing verdicts (`no verdict`), record `ok`/`reject`
+/// verdicts over `ctl.sock`, feed findings into back-edge feedback, and satisfy `requires`.
+#[test]
+fn verdict_handoff_and_feedback_loop_over_ctl_sock() {
+    let toml = r#"
+name = "verdictflow"
+
+[[step]]
+id = "code"
+agent = "fake"
+
+[[step]]
+id = "review"
+agent = "fake"
+verdict = true
+on_fail = "code"
+max_attempts = 2
+
+[[step]]
+id = "merge"
+run = "touch MERGED"
+requires = ["review"]
+"#;
+    let s = setup("pa-pipe-verdict", "verdictflow", toml);
+    let _d = start(&s);
+    let r = conn(&s)
+        .run_start(&s.wd, "verdictflow", "vtask", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let rd = s.proj.join(".protoagent/runs").join(&id);
+
+    // Attempt 0: code -> review; plain handoff without verdict fails with `no verdict`.
+    let r = wait_run(&s, &id, "code running", |r| step_state(r, 0) == "running");
+    let code_a = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+    ctl_conn(&s, &code_a).handoff(&code_a, None).unwrap();
+
+    let r = wait_run(&s, &id, "review running", |r| step_state(r, 1) == "running");
+    let rev_a = r["steps"][1]["assignment"].as_str().unwrap().to_string();
+    ctl_conn(&s, &rev_a).handoff(&rev_a, None).unwrap();
+
+    wait_run(&s, &id, "back to code attempt 1", |r| {
+        r["steps"][0]["attempt"] == 1 && step_state(r, 0) == "running"
+    });
+    let fb1 = std::fs::read_to_string(rd.join("feedback-code-1.md")).unwrap();
+    assert!(fb1.contains("no verdict"), "{fb1}");
+
+    // Attempt 1: code -> review; reject verdict writes findings into feedback-code-2.md.
+    ctl_conn(&s, &code_a).handoff(&code_a, None).unwrap();
+    wait_run(&s, &id, "review running again", |r| {
+        step_state(r, 1) == "running"
+    });
+    ctl_conn(&s, &rev_a)
+        .handoff_with_verdict(
+            &rev_a,
+            None,
+            Some(protoagent_protocol::HandoffVerdict {
+                ok: false,
+                findings: vec!["bug at line 10".into(), "missing test".into()],
+            }),
+        )
+        .unwrap();
+
+    wait_run(&s, &id, "back to code attempt 2", |r| {
+        r["steps"][0]["attempt"] == 2 && step_state(r, 0) == "running"
+    });
+    let fb2 = std::fs::read_to_string(rd.join("feedback-code-2.md")).unwrap();
+    assert!(fb2.contains("verdict: rejected"), "{fb2}");
+    assert!(fb2.contains("bug at line 10"), "{fb2}");
+    assert!(fb2.contains("missing test"), "{fb2}");
+
+    // Attempt 2: code -> review; ok verdict closes review and lets merge run.
+    ctl_conn(&s, &code_a).handoff(&code_a, None).unwrap();
+    wait_run(&s, &id, "review running third time", |r| {
+        step_state(r, 1) == "running"
+    });
+    ctl_conn(&s, &rev_a)
+        .handoff_with_verdict(
+            &rev_a,
+            None,
+            Some(protoagent_protocol::HandoffVerdict {
+                ok: true,
+                findings: vec![],
+            }),
+        )
+        .unwrap();
+
+    let r = wait_run(&s, &id, "verdictflow done", |r| r["state"] == "done");
+    assert_eq!(r["steps"][1]["verdict"]["ok"], true);
+    assert!(s.proj.join("MERGED").exists());
+}
+
+/// E2E: two parallel audit steps run concurrently and pass combined `{handoffs}` and `{findings}`
+/// to the fan-in step in deterministic step order.
+#[test]
+fn parallel_group_runs_two_clients_and_aggregates_handoffs_and_findings() {
+    let toml = r#"
+name = "parflow"
+
+[[step]]
+id = "audit-a"
+agent = "fake"
+parallel = "audit"
+join = "collect"
+verdict = true
+prompt = "Audit A"
+
+[[step]]
+id = "audit-b"
+agent = "fake"
+parallel = "audit"
+join = "collect"
+verdict = true
+prompt = "Audit B"
+
+[[step]]
+id = "synth"
+agent = "claude"
+prompt = "Handoffs:\n{handoffs}\nFindings:\n{findings}"
+"#;
+    let s = setup("pa-pipe-par", "parflow", toml);
+    // Built-in `claude` launch cannot be overridden from the project layer (security rule in
+    // `profiles::load_all`), so place the test stub in the home `agents.d` layer.
+    let home_agents = s.home.join("agents.d");
+    std::fs::create_dir_all(&home_agents).unwrap();
+    std::fs::write(
+        home_agents.join("claude.toml"),
+        "name = \"claude\"\nlaunch = \"sh -c 'sleep 100' --\"\n\n[detect]\nkind = \"none\"\n",
+    )
+    .unwrap();
+    let _d = start(&s);
+
+    let r = conn(&s)
+        .run_start(&s.wd, "parflow", "parallel audit", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let rd = s.proj.join(".protoagent/runs").join(&id);
+
+    let r = wait_run(&s, &id, "both parallel running", |r| {
+        step_state(r, 0) == "running" && step_state(r, 1) == "running"
+    });
+    let a0 = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+    let a1 = r["steps"][1]["assignment"].as_str().unwrap().to_string();
+    assert_ne!(a0, a1);
+
+    // Finish step 1 first with reject -> step 2 must NOT start yet.
+    std::fs::write(rd.join("handoff-audit-b.md"), "b summary\n").unwrap();
+    ctl_conn(&s, &a1)
+        .handoff_with_verdict(
+            &a1,
+            None,
+            Some(protoagent_protocol::HandoffVerdict {
+                ok: false,
+                findings: vec!["b.rs:20 issue B".into()],
+            }),
+        )
+        .unwrap();
+    let r = wait_run(&s, &id, "audit-b failed", |r| step_state(r, 1) == "failed");
+    assert_eq!(step_state(&r, 2), "pending");
+
+    // Finish step 0 second with reject -> fan-in step 2 starts with both handoffs & findings.
+    std::fs::write(rd.join("handoff-audit-a.md"), "a summary\n").unwrap();
+    ctl_conn(&s, &a0)
+        .handoff_with_verdict(
+            &a0,
+            None,
+            Some(protoagent_protocol::HandoffVerdict {
+                ok: false,
+                findings: vec!["a.rs:10 issue A".into()],
+            }),
+        )
+        .unwrap();
+    let r = wait_run(&s, &id, "synth running", |r| step_state(r, 2) == "running");
+    let synth_a = r["steps"][2]["assignment"].as_str().unwrap().to_string();
+    let synth_saved = protoagent_core::store::read_assignment(&s.proj, &synth_a).unwrap();
+    assert!(synth_saved.prompt.contains("handoff-audit-a.md"));
+    assert!(synth_saved.prompt.contains("handoff-audit-b.md"));
+    let pos_a = synth_saved.prompt.find("a.rs:10 issue A").unwrap();
+    let pos_b = synth_saved.prompt.find("b.rs:20 issue B").unwrap();
+    assert!(pos_a < pos_b, "deterministic step order required");
+
+    ctl_conn(&s, &synth_a).handoff(&synth_a, None).unwrap();
+    wait_run(&s, &id, "parflow done", |r| r["state"] == "done");
 }

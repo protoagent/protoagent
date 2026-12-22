@@ -6,15 +6,22 @@
 
 pub mod metrics;
 mod next;
+pub mod preflight;
 pub mod run;
 pub mod spec;
+pub mod tree;
 pub mod trust;
+pub mod verdict;
 
-pub use next::{headless, next, render_prompt, run_dir, HEADLESS_CONTRACT, STEP_CONTRACT};
+pub use next::{
+    group_range, headless, next, render_prompt, run_dir, HEADLESS_CONTRACT, STEP_CONTRACT,
+};
 pub use run::{
     step_result, step_results, HistoryItem, Run, RunState, StepResult, StepRun, StepState,
 };
-pub use spec::{duration_opt, list, parse, resolve_roles, Pipeline, SpecError, Step, StepKind};
+pub use spec::{
+    duration_opt, list, parse, resolve_roles, JoinPolicy, Pipeline, SpecError, Step, StepKind,
+};
 
 use protoagent_protocol::NewAssignment;
 
@@ -24,6 +31,11 @@ pub enum Event {
     /// `protoagent handoff` from the session of `assignment`
     Handoff {
         assignment: String,
+    },
+    /// structured verdict reported before `Handoff`
+    Verdict {
+        assignment: String,
+        verdict: verdict::Verdict,
     },
     /// `protoagent handoff --blocked`, or an action of this step that failed
     Blocked {
@@ -51,6 +63,8 @@ pub enum Event {
     Abort,
     /// the current time, RFC 3339; timeouts are decided against it
     Now(String),
+    /// latest worktree content fingerprint captured by the engine
+    Tree(String),
     /// the daemon restarted; re-issue what a crash may have lost
     Recover,
 }

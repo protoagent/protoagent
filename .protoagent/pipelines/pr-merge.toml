@@ -1,0 +1,44 @@
+name = "pr-merge"
+description = "checkout PR -> gate (CI) -> review (verdict) -> critical paths -> merge"
+worktree = true
+max_minutes = 90
+
+[[step]]
+id = "checkout"
+run = ".protoagent/steps/pr-checkout.sh"
+sandbox = false
+timeout = "5m"
+
+[[step]]
+id = "gate"
+run = ".protoagent/steps/gate.sh"
+sandbox = true
+timeout = "40m"
+
+[[step]]
+id = "review"
+agent = "claude"
+args = ["--model", "opus", "--permission-mode", "plan"]
+sandbox = true
+verdict = true
+requires = ["gate"]
+timeout = "30m"
+prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md.
+Review `git diff origin/main...HEAD` against {task} in two passes:
+Pass 1 (spec & scope): PR solves the linked issue/contract, no scope creep, affected docs updated, no dead code.
+Pass 2 (invariants & lessons): lock order, turn.rs single owner, protocol wire tests / is_unknown_request / serde(default), non-lock unwrap(), unsafe soundness (not just comment presence), regression tests, UI tokens/snapshots.
+Write concise notes to {run_dir}/handoff-review.md, then finish with `protoagent handoff --verdict ok` or `protoagent handoff --verdict reject --finding "..."`."""
+
+[[step]]
+id = "critical"
+run = ".protoagent/steps/critical.sh"
+sandbox = true
+requires = ["gate", "review"]
+timeout = "2m"
+
+[[step]]
+id = "merge"
+run = ".protoagent/steps/merge.sh"
+sandbox = false
+requires = ["gate", "review", "critical"]
+timeout = "5m"

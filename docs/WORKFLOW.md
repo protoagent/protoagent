@@ -40,7 +40,7 @@ Lifecycle:
 1. **Clarify** — Read relevant `docs/components/*.md`, `docs/ARCHITECTURE.md`, and code; ask 3–5 concrete questions with recommended defaults.
 2. **Draft** — Write `$PACK_DIR/spec.md` (Goal/Non-goals, Clarified Decisions, Architecture & Boundaries, Docs to Update, Waves) and `$PACK_DIR/contract.json` (`criteria` with exact `verify` commands and `passes: false`).
 3. **Analyze** — Cross-check the draft against `ARCHITECTURE.md` and `CLAUDE.md`; get owner sign-off before coding.
-4. **Execute by Waves** — One wave per worktree/PR in a fresh context (prevents context rot). Do not rewrite or drop approved `description`/`verify` fields without owner approval — only flip `passes: true` with real `evidence` after running `verify`. Run `./scripts/ci.sh` and include the closed criteria table in the PR body.
+4. **Execute by Waves** — One wave per worktree/PR in a fresh context (prevents context rot). You can run a wave manually or via the project pipeline `.protoagent/pipelines/feature-wave.toml` (`implement -> gate -> review [verdict] -> approve -> pr`; see [`PIPELINES.md`](PIPELINES.md)). Do not rewrite or drop approved `description`/`verify` fields without owner approval — only flip `passes: true` with real `evidence` after running `verify`. Run `./scripts/ci.sh` and include the closed criteria table in the PR body.
 5. **Close-out** — When all criteria pass, update every file in `docs_targets` (`docs/components/*.md`, `docs/INDEX.md`) in the final PR and delete `$PACK_DIR`. `docs/` stays the single source of truth.
 
 ### Track C — UI & Design
