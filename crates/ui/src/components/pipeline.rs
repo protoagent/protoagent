@@ -102,10 +102,26 @@ fn node<'a, M: Clone + 'a>(n: &NodeView, sel: bool, msg: M) -> Element<'a, M> {
         .into(),
     };
     let font = if n.kind == NodeKind::Run { MONO } else { SANS };
+    let mut line3 = row![fit(n.line3.clone(), T_META, FG_3, font)]
+        .spacing(SP_S)
+        .align_y(Alignment::Center);
+    if let Some(model) = &n.model {
+        line3 = line3.push(t(format!("· {model}"), T_META, FG_2));
+    }
+    if n.stale {
+        line3 = line3.push(t("stale", T_META, WAIT));
+    } else if let Some((ok, count)) = n.verdict_label {
+        let (lbl, col) = if ok {
+            ("ok".to_string(), FG_2)
+        } else {
+            (format!("rej({count})"), ERR)
+        };
+        line3 = line3.push(t(lbl, T_META, col));
+    }
     let body = column![
         head,
         container(status).height(16).align_y(Alignment::Center),
-        container(fit(n.line3.clone(), T_META, FG_3, font)).height(16),
+        container(line3).height(16).align_y(Alignment::Center),
     ]
     .spacing(SP1);
 
@@ -271,6 +287,11 @@ mod tests {
             line3: String::new(),
             attempt,
             look: Look::Done,
+            parallel: None,
+            model: None,
+            verdict_label: None,
+            stale: false,
+            sandbox: None,
         }
     }
 
