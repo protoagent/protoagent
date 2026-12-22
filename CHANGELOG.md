@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.27] - 2026-12-22
+
+### Highlights
+- **Parallel multi-client pipelines (`parallel` / `join` / `model`):** contiguous agent steps sharing a `parallel` group now run concurrently on a read-only workdir (`bwrap --ro-bind` on Linux, Seatbelt `deny file-write*` on macOS), support per-step `model` overrides across Claude, Codex, OpenCode, and Agy, and join via `collect`, `all_ok`, or `majority` before passing aggregated `{handoffs}` and `{findings}` to downstream steps.
+- **Structured findings & consensus clustering:** `findings.json` now accepts structured `Finding` objects (`file`, `line`, `severity`, `message`) alongside plain strings, clusters overlapping findings across clients within ±3 lines (`consensus: true`), and pairs with synchronous `preflight::check_pipeline` validation.
+- **Pipeline Studio view models & built-in dogfooding pipelines:** added pure UI view models for pipeline creation presets (including `ParallelAuditAndFix`), entity/broken-ref pills, compact step badges (`model`, `stale`, `ok`/`rej(N)`), and triaged merged findings, plus live `.protoagent/pipelines/` workflows for `feature-wave`, `issue`, and `pr-merge`.
+
+### Upgrade Notes
+- Restart your local daemon (`protoagent daemon --restart`) and update remote SSH nodes (`curl -fsSL https://protoagent.app/install.sh | sh -s -- --node`) to enable parallel step fan-out/fan-in, read-only workdir sandboxing for parallel groups, and per-step `model` flag forwarding.
+
+### Added
+- **Parallel fan-out/fan-in, `Step.model`, structured findings & preflight:**
+  - `Step.parallel` (contiguous group validation), `JoinPolicy::{Collect, AllOk, Majority}`, `Step.model` with `CliAdapter::model_args` (`claude`, `codex`, `opencode`, `agy`), join barrier & deterministic `{handoffs}`/`{findings}` aggregation in `core::pipeline::next`, and hardened group `Retry`/`Skip`/`Pause`/worktree-mutation lifecycle handling.
+  - `SandboxPolicy::read_only_workdir` (`bwrap --ro-bind` on Linux, Seatbelt `deny file-write*` on macOS) and `sandbox_runtime_available()`, wired into daemon step spawning and live multi-member polling.
+  - Structured `Finding` / `RawFinding` parsing, deterministic ±3-line `cluster_findings`, and synchronous `core::pipeline::preflight::check_pipeline`.
+  - Pure UI Pipeline Studio view models (`crates/ui/src/pipeline_studio.rs`), `NodeView` extensions, compact optional step badges in `components/pipeline.rs`, and updated documentation across `docs/PIPELINES.md` and `docs/components/{pipeline,verification,ui}.md` ([#859](https://github.com/protoagent/protoagent/pull/859)).
+- Add native project pipelines and step scripts in `.protoagent/pipelines/` and `.protoagent/steps/` for `feature-wave` (`implement` -> `gate` -> `review` -> `approve` -> `pr`), `issue`, and `pr-merge` with a critical-path guardrail gate (`critical.sh`) ([#857](https://github.com/protoagent/protoagent/pull/857), [#858](https://github.com/protoagent/protoagent/pull/858)).
+
 ## [0.8.26] - 2026-12-21
 
 ### Highlights
@@ -153,6 +171,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Address remaining post-audit follow-ups across core, daemon, and UI ([#806](https://github.com/protoagent/protoagent/pull/806)).
 - Resolve macOS CI failures: scope GitHub poller `Condvar` per `Poller`, avoid `setsockopt(SO_RCVTIMEO/SO_SNDTIMEO)` after peer close in `attach_lag` and `Connection::handshake`, and route remaining daemon test `git` helpers through `protoagent_sys::output` ([#807](https://github.com/protoagent/protoagent/pull/807)).
 
+[0.8.27]: https://github.com/protoagent/protoagent/compare/v0.8.26...v0.8.27
 [0.8.26]: https://github.com/protoagent/protoagent/compare/v0.8.25...v0.8.26
 [0.8.25]: https://github.com/protoagent/protoagent/compare/v0.8.24...v0.8.25
 [0.8.24]: https://github.com/protoagent/protoagent/compare/v0.8.23...v0.8.24
