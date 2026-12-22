@@ -6,8 +6,9 @@ use crate::app::RunMsg;
 use crate::data::SessionState;
 use components::{boxed, btn, id, label, semi, state_block, t, Block, Kind};
 use iced::widget::{column, text_input};
-use protoagent_core::pipeline::{Pipeline, Run, RunState, StepKind};
+use protoagent_core::pipeline::{preflight, Pipeline, Run, RunState, StepKind};
 use protoagent_protocol::RunVerb;
+use protoagent_ui_lib::pipeline_studio::{self as ps, PipelinePreset, StepPill};
 use protoagent_ui_lib::pipeline_view::{self as pv, Panel};
 use theme::{
     FG, FG_2, FG_3, RAISED, R_L, SP1, SP2, SP3, SP4, SP5, SP_S, T_BODY, T_META, T_PAGE, T_TITLE,
@@ -448,8 +449,19 @@ pub(super) fn pipelines<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         None,
         Msg::Window(WindowMsg::OpenUrl(toml_path(p, sel))),
     );
+    let new_btn = btn(
+        "+ New",
+        Kind::Quiet,
+        false,
+        None,
+        Msg::Run(RunMsg::OpenCreate),
+    );
+    let mut out = column![chips].spacing(SP4);
+    if app.runs.creating {
+        out = out.push(create_pipeline_panel(app, p));
+    }
     let body: El = match p.pipelines.iter().find(|(n, _)| n == sel).map(|(_, s)| s) {
-        Some(Ok(spec)) => pipeline(app, p, sel, spec, edit.into()),
+        Some(Ok(spec)) => pipeline(app, p, sel, spec, row![new_btn, edit].spacing(SP2).into()),
         Some(Err(e)) => state_block(Block::Failed {
             title: format!("{sel}.toml is not a valid pipeline"),
             why: "Fix the file; the list reads it again on the next refresh.".into(),
@@ -461,7 +473,170 @@ pub(super) fn pipelines<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         }),
         None => column![].into(),
     };
-    column![chips, body].spacing(SP4).into()
+    out.push(body).into()
+}
+
+/// Pipeline Studio `1B`: preset creator with live graph preview.
+fn create_pipeline_panel<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
+    let name_in = text_input("pipeline-name", &app.runs.new_name)
+        .on_input(|s| Msg::Run(RunMsg::SetNewName(s)))
+        .size(T_BODY)
+        .padding([SP1, SP3])
+        .width(240)
+        .style(|_, s| components::input_style(s));
+    let presets = Row::with_children(PipelinePreset::ALL.into_iter().map(|preset| {
+        components::chip(
+            preset.label(),
+            None,
+            app.runs.new_preset == preset,
+            Msg::Run(RunMsg::PickPreset(preset)),
+        )
+    }))
+    .spacing(SP1);
+    let preview_name = if app.runs.new_name.trim().is_empty() {
+        "pipeline"
+    } else {
+        app.runs.new_name.trim()
+    };
+    let preview_toml = app.runs.new_preset.to_toml(preview_name);
+    let preview_el: El<'a> = match protoagent_core::pipeline::parse(&preview_toml, &p.roles) {
+        Ok(spec) => components::scroll_x(components::pipeline_graph(
+            &pv::preview_nodes(&spec, &p.roles),
+            &pv::preview_arcs(&spec),
+            None,
+            |_| Msg::Noop,
+        )),
+        Err(e) => t(format!("{e}"), T_META, FG_2).into(),
+    };
+    let create_msg = Msg::Run(RunMsg::CreatePipeline { project: p.key() });
+    let actions = row![
+        btn(
+            "Cancel",
+            Kind::Quiet,
+            false,
+            None,
+            Msg::Run(RunMsg::CloseCreate)
+        ),
+        btn("Create", Kind::Normal, false, None, create_msg),
+    ]
+    .spacing(SP2)
+    .align_y(Alignment::Center);
+    boxed(
+        column![
+            row![
+                semi("New pipeline", T_TITLE, FG),
+                container(name_in).width(Length::Fill),
+                actions,
+            ]
+            .spacing(SP3)
+            .align_y(Alignment::Center),
+            row![
+                presets,
+                t(app.runs.new_preset.description().to_string(), T_META, FG_3),
+            ]
+            .spacing(SP3)
+            .align_y(Alignment::Center),
+            preview_el,
+        ]
+        .spacing(SP3),
+        RAISED,
+        theme::LINE_2,
+        R_L,
+    )
+    .padding(SP4)
+    .width(Length::Fill)
+    .into()
+}
+
+/// Pipeline Studio `2B`: Step Inspector card for the selected preview node.
+fn preview_inspector<'a>(p: &'a ProjectState, spec: &Pipeline, idx: usize) -> Option<El<'a>> {
+    let step = spec.steps.get(idx)?;
+    let profiles: Vec<protoagent_core::profiles::Profile> = p
+        .profiles
+        .iter()
+        .map(|info| {
+            protoagent_core::profiles::Profile::builtin(&info.name).unwrap_or_else(|| {
+                protoagent_core::profiles::Profile {
+                    name: info.name.clone(),
+                    ..Default::default()
+                }
+            })
+        })
+        .collect();
+    let pills = ps::step_pills(step, &p.roles, &profiles);
+    let mut pill_row = Row::new().spacing(SP1).align_y(Alignment::Center);
+    for pill in pills {
+        let (mark, lbl, bg, fg) = match pill {
+            StepPill::Client(c) => (None, format!("client: {c}"), theme::OVERLAY, FG),
+            StepPill::Model(m) => (None, format!("model: {m}"), theme::OVERLAY, FG_2),
+            StepPill::Role(r) => (None, format!("role: {r}"), theme::OVERLAY, FG),
+            StepPill::Skill(s) => (Some(SessionState::Running), s, theme::OVERLAY, FG),
+            StepPill::Broken(b) => (
+                Some(SessionState::Error),
+                format!("missing {b}"),
+                theme::OVERLAY,
+                FG,
+            ),
+        };
+        let mut inner = Row::new().spacing(SP_S).align_y(Alignment::Center);
+        if let Some(m) = mark {
+            inner = inner.push(components::state_mark(m));
+        }
+        inner = inner.push(t(lbl, T_META, fg));
+        pill_row =
+            pill_row.push(boxed(inner, bg, iced::Color::TRANSPARENT, R_L).padding([SP1, SP2]));
+    }
+    let mut meta = vec![];
+    if let Some(g) = &step.parallel {
+        meta.push(format!("parallel: {g}"));
+    }
+    if let Some(sb) = step.sandbox {
+        meta.push(if sb {
+            "sandbox: on".into()
+        } else {
+            "sandbox: off (trusted)".into()
+        });
+    }
+    if step.verdict {
+        meta.push("verdict: required".into());
+    }
+    if !step.requires.is_empty() {
+        meta.push(format!("requires: {}", step.requires.join(", ")));
+    }
+    if let Some(on_fail) = &step.on_fail {
+        meta.push(format!("on_fail: {on_fail}"));
+    }
+    let issues: Vec<String> = preflight::check_pipeline(spec, &p.roles, &profiles)
+        .into_iter()
+        .filter(|i| i.step == step.id)
+        .map(|i| i.message)
+        .collect();
+    let mut body = column![
+        row![
+            semi(format!("Step: {}", step.id), T_TITLE, FG),
+            t(meta.join(" · "), T_META, FG_3),
+        ]
+        .spacing(SP3)
+        .align_y(Alignment::Center),
+        pill_row,
+    ]
+    .spacing(SP2);
+    for msg in issues {
+        body = body.push(
+            row![
+                components::state_mark(SessionState::Waiting),
+                t(msg, T_META, FG_2),
+            ]
+            .spacing(SP_S)
+            .align_y(Alignment::Center),
+        );
+    }
+    Some(
+        boxed(body, RAISED, theme::LINE_2, R_L)
+            .padding(SP3)
+            .width(Length::Fill)
+            .into(),
+    )
 }
 
 fn pipeline<'a>(
@@ -539,8 +714,12 @@ fn pipeline<'a>(
     let graph = components::pipeline_graph(
         &pv::preview_nodes(spec, &p.roles),
         &pv::preview_arcs(spec),
-        None,
-        |_| Msg::Noop,
+        app.runs.preview_sel,
+        |i| {
+            Msg::Run(RunMsg::PickPreviewStep(
+                (app.runs.preview_sel != Some(i)).then_some(i),
+            ))
+        },
     );
     let runs: Vec<El> = p
         .runs
@@ -606,9 +785,15 @@ fn pipeline<'a>(
                 .align_y(Alignment::Center),
         );
     }
+    out = out.push(bar).push(components::scroll_x(graph));
+    if let Some(inspector) = app
+        .runs
+        .preview_sel
+        .and_then(|idx| preview_inspector(p, spec, idx))
+    {
+        out = out.push(inspector);
+    }
     out = out
-        .push(bar)
-        .push(components::scroll_x(graph))
         .push(column![label("Runs"), runs].spacing(SP2))
         .push(side);
     if let Some(entities) = super::project::config::project_entities_card(p) {

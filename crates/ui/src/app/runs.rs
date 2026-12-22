@@ -2,6 +2,7 @@
 
 use crate::*;
 use protoagent_protocol::{DaemonError, RunVerb, ERR_UNTRUSTED};
+use protoagent_ui_lib::pipeline_studio::PipelinePreset;
 
 /// Run screen and Pipelines tab messages, `Msg::Run`.
 #[derive(Debug, Clone)]
@@ -52,10 +53,19 @@ pub enum RunMsg {
     },
     /// the last lines of a step session: (session id, lines)
     Tail(String, Vec<(String, bool)>),
+    /// Pipeline Studio `1B`: open/close preset creator panel
+    OpenCreate,
+    CloseCreate,
+    SetNewName(String),
+    PickPreset(PipelinePreset),
+    CreatePipeline {
+        project: ProjectKey,
+    },
+    /// Pipeline Studio `2B`: select a node in the preview graph to inspect
+    PickPreviewStep(Option<usize>),
 }
 
 /// Run screen and Pipelines tab state of the window.
-#[derive(Default)]
 pub struct RunsUi {
     /// the step the user picked on the run screen
     pub sel: Option<usize>,
@@ -69,6 +79,29 @@ pub struct RunsUi {
     /// reads of `tail`'s session so far: a session that is over and answers empty (gone, an old
     /// daemon) is asked `TAIL_TRIES` times, not on every tick
     pub tail_tries: u8,
+    /// Pipeline Studio `1B`: whether the Create Pipeline panel is open
+    pub creating: bool,
+    pub new_name: String,
+    pub new_preset: PipelinePreset,
+    /// Pipeline Studio `2B`: selected step index in the pipeline preview graph
+    pub preview_sel: Option<usize>,
+}
+
+impl Default for RunsUi {
+    fn default() -> Self {
+        Self {
+            sel: None,
+            pipeline: None,
+            task: String::new(),
+            starting: false,
+            tail: (String::new(), Vec::new()),
+            tail_tries: 0,
+            creating: false,
+            new_name: String::new(),
+            new_preset: PipelinePreset::ParallelAuditAndFix,
+            preview_sel: None,
+        }
+    }
 }
 
 /// Lines of a step session's tail on the run screen.
@@ -132,6 +165,8 @@ impl App {
             }
             RunMsg::Select(p) => {
                 self.runs.pipeline = Some(p);
+                self.runs.preview_sel = None;
+                self.runs.creating = false;
                 Task::none()
             }
             RunMsg::Task(t) => {
@@ -200,6 +235,57 @@ impl App {
                 if self.runs.tail.0 == id {
                     self.runs.tail.1 = lines;
                 }
+                Task::none()
+            }
+            RunMsg::OpenCreate => {
+                self.runs.creating = true;
+                self.runs.preview_sel = None;
+                if self.runs.new_name.is_empty() {
+                    self.runs.new_name = "parallel-audit".into();
+                }
+                Task::none()
+            }
+            RunMsg::CloseCreate => {
+                self.runs.creating = false;
+                Task::none()
+            }
+            RunMsg::SetNewName(name) => {
+                self.runs.new_name = name;
+                Task::none()
+            }
+            RunMsg::PickPreset(preset) => {
+                self.runs.new_preset = preset;
+                Task::none()
+            }
+            RunMsg::CreatePipeline { project } => {
+                let raw = self.runs.new_name.trim().trim_end_matches(".toml");
+                let slug: String = raw
+                    .chars()
+                    .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+                    .collect();
+                if slug.is_empty() {
+                    self.push_event("pipeline name must match [a-z0-9-]+", None);
+                    return Task::none();
+                }
+                let content = self.runs.new_preset.to_toml(&slug);
+                let file_path = format!("{}/.protoagent/pipelines/{slug}.toml", project.path);
+                let d = Daemon::for_node(&project.node);
+                self.runs.creating = false;
+                self.runs.pipeline = Some(slug.clone());
+                self.runs.preview_sel = None;
+                let refresh = self.refresh(&project);
+                let msg = format!("created pipeline {slug}.toml");
+                perform(
+                    move || {
+                        d.with_conn(|c| c.write_file(&file_path, content.as_bytes(), None))
+                            .map(|_| msg)
+                    },
+                    |r| done(r, None),
+                )
+                .chain(refresh)
+            }
+            RunMsg::PickPreviewStep(idx) => {
+                self.runs.preview_sel = idx;
                 Task::none()
             }
         }
