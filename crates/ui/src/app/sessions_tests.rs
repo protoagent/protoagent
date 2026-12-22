@@ -117,3 +117,24 @@ fn move_dialog_takes_the_plan_and_the_failure() {
     assert!(plan.is_some());
     assert_eq!((step, error.as_deref()), (&None, Some("busy")));
 }
+
+#[test]
+fn restart_result_maps_to_resume_err() {
+    let sk = ProjectKey::local("/p").session("s1");
+
+    match restart_result(Err(anyhow::anyhow!("No space left on device")), sk.clone()) {
+        Msg::Term(TermMsg::ResumeErr(got_sk, got_err)) => {
+            assert_eq!(got_sk, sk);
+            assert_eq!(got_err.as_deref(), Some("No space left on device"));
+        }
+        other => panic!("expected ResumeErr(Some(..)), got {other:?}"),
+    }
+
+    match restart_result(Ok("running".into()), sk.clone()) {
+        Msg::Term(TermMsg::ResumeErr(got_sk, got_err)) => {
+            assert_eq!(got_sk, sk);
+            assert_eq!(got_err, None);
+        }
+        other => panic!("expected ResumeErr(None), got {other:?}"),
+    }
+}

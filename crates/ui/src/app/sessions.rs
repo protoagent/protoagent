@@ -426,6 +426,9 @@ impl App {
                     &format!("resume {name}: same agent session id"),
                     Some(session.clone()),
                 );
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    t.resume_err = None;
+                }
                 let refresh = self.refresh_unpushed(&project);
                 let d = Daemon::for_node(&session.node);
                 let (path, i2) = (project.path, session.id.clone());
@@ -441,7 +444,7 @@ impl App {
                         }
                         ensure_and_record(&d, &path, &i2).map(|_| "running".to_string())
                     },
-                    move |r| done(r, Some(session)),
+                    move |r| restart_result(r, session),
                 )
                 .chain(refresh)
             }
@@ -740,6 +743,13 @@ impl App {
                 self.handle(Msg::Session(SessionMsg::Select { project, session }))
             }
         }
+    }
+}
+
+fn restart_result(r: anyhow::Result<String>, session: SessionKey) -> Msg {
+    match r {
+        Ok(_) => Msg::Term(TermMsg::ResumeErr(session, None)),
+        Err(e) => Msg::Term(TermMsg::ResumeErr(session, Some(format!("{e:#}")))),
     }
 }
 
