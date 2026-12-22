@@ -250,6 +250,67 @@ fn undo_files_waits_for_its_dry_run() {
     assert!(app.ws.terms[&s].rewind.is_none());
 }
 
+/// Queued messages are dismissed idempotently by id and cleared on stop, rewind, or exit.
+#[test]
+fn queued_messages_dismiss_and_clear_on_lifecycle_events() {
+    let mut app = App::default();
+    let s = SessionKey::local("s1");
+    let seed = |t: &mut workspace::TermScreen| {
+        t.queued = vec![
+            workspace::QueuedMessage {
+                id: 1,
+                text: "first".into(),
+                at: 0,
+            },
+            workspace::QueuedMessage {
+                id: 2,
+                text: "second".into(),
+                at: 1,
+            },
+        ];
+    };
+    let mut t = workspace::TermScreen::new(ProjectKey::local("/p"), s.clone());
+    seed(&mut t);
+    app.ws.terms.insert(s.clone(), t);
+
+    // Dismissing id=1 twice must only remove id=1, leaving id=2 intact.
+    let _ = app.update(Msg::Term(TermMsg::FeedDismissQueued(s.clone(), 1)));
+    let _ = app.update(Msg::Term(TermMsg::FeedDismissQueued(s.clone(), 1)));
+    assert_eq!(app.ws.terms[&s].queued.len(), 1);
+    assert_eq!(app.ws.terms[&s].queued[0].id, 2);
+
+    // Failed stop keeps queued messages; successful stop clears them.
+    let _ = app.update(Msg::Term(TermMsg::FeedStopped(s.clone(), Err("x".into()))));
+    assert_eq!(app.ws.terms[&s].queued.len(), 1);
+    let _ = app.update(Msg::Term(TermMsg::FeedStopped(s.clone(), Ok(()))));
+    assert!(app.ws.terms[&s].queued.is_empty());
+
+    // Rewind (non-dry-run) clears queued messages.
+    seed(app.ws.terms.get_mut(&s).unwrap());
+    let _ = app.update(Msg::Term(TermMsg::FeedRewound(
+        s.clone(),
+        "u1".into(),
+        false,
+        Ok(serde_json::json!({})),
+    )));
+    assert!(app.ws.terms[&s].queued.is_empty());
+
+    // Exited and Lost connections clear queued messages.
+    seed(app.ws.terms.get_mut(&s).unwrap());
+    let _ = app.update(Msg::Term(TermMsg::Conn(
+        s.clone(),
+        Conn::Exited {
+            status: "exited".into(),
+            code: 0,
+        },
+    )));
+    assert!(app.ws.terms[&s].queued.is_empty());
+
+    seed(app.ws.terms.get_mut(&s).unwrap());
+    let _ = app.update(Msg::Term(TermMsg::Conn(s.clone(), Conn::Lost)));
+    assert!(app.ws.terms[&s].queued.is_empty());
+}
+
 /// A permission answer goes out once: a second click on the same question sends nothing,
 /// and a refused answer brings the buttons back.
 #[test]

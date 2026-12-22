@@ -28,8 +28,8 @@ use super::*;
 use crate::data::SessionState;
 use components::{
     btn, chevron, edge, icon, icon_btn_s, semi, state_mark, state_word_at, surface, t, wait_ring,
-    Kind, ICON_COPY, ICON_EDIT, ICON_EXTERNAL, ICON_FILE, ICON_IMAGE, ICON_SEARCH, ICON_SPARK,
-    ICON_STOP, ICON_SYMLINK, ICON_TERM,
+    Kind, ICON_CLOSE, ICON_COPY, ICON_EDIT, ICON_EXTERNAL, ICON_FILE, ICON_IMAGE, ICON_SEARCH,
+    ICON_SPARK, ICON_STOP, ICON_SYMLINK, ICON_TERM,
 };
 pub(crate) use diff::tool_diff_copy_text;
 use diff::{
@@ -209,7 +209,7 @@ pub(crate) fn feed_pane<'a>(
     let mut partial_cached: Option<Arc<CachedMd>> = None;
     let mut partial_miss: Option<String> = None;
 
-    let (gen, skip, visible, facts, feed_cmds, feed_mcps, suggestion, live, queued_texts) = {
+    let (gen, skip, visible, facts, feed_cmds, feed_mcps, suggestion, live, queued_items) = {
         let mut f = feed.lock().unwrap();
         let (skip, visible) = f.visible_items(DRAWN);
         f.evict_before(skip);
@@ -238,11 +238,12 @@ pub(crate) fn feed_pane<'a>(
                 partial_miss = Some(f.feed().partial.clone());
             }
         }
-        let queued_texts: Vec<String> = pane
+        let start = pending_queued_start(&f.feed().items, &pane.queued);
+        let queued_items: Vec<(u64, String)> = pane
             .queued
             .iter()
-            .filter(|(q, at)| !echoed(&f.feed().items, q, *at))
-            .map(|(q, _)| q.clone())
+            .skip(start)
+            .map(|m| (m.id, m.text.clone()))
             .collect();
 
         for (offset, it) in visible.iter().enumerate() {
@@ -336,7 +337,7 @@ pub(crate) fn feed_pane<'a>(
             feed_mcps,
             suggestion,
             live,
-            queued_texts,
+            queued_items,
         )
     };
 
@@ -516,14 +517,25 @@ pub(crate) fn feed_pane<'a>(
             rendered.push(live_line);
         }
     }
-    for q in &queued_texts {
+    for (id, q) in &queued_items {
+        let footer = row![
+            t("queued", fs(T_CAP), FG_3),
+            space::horizontal(),
+            icon_btn_s(
+                ICON_CLOSE,
+                Kind::Quiet,
+                Msg::Term(TermMsg::FeedDismissQueued(pane.session.clone(), *id)),
+            ),
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
         let bubble = container(
             column![
                 selectable::selectable_rich(user_message_spans(q))
                     .selection(current_selection())
                     .size(fs(T_BODY))
                     .wrapping(Wrapping::Word),
-                t("queued", fs(T_CAP), FG_3),
+                footer,
             ]
             .spacing(SP1),
         )
@@ -632,14 +644,30 @@ fn assistant_text<'a>(pane: &'a TermScreen, _idx: usize, cached: &CachedMd, raw:
 
 /// Whether the agent took a message sent when the feed had `at` items: its echo came since.
 pub(crate) fn echoed(items: &[Item], text: &str, at: usize) -> bool {
+    let text = text.trim();
     (items.get(at..).into_iter().flatten()).any(|i| match i {
         Item::User {
             text: t,
             attachments,
             ..
-        } => t == text || (t.is_empty() && !attachments.is_empty() && text.starts_with('[')),
+        } => t.trim() == text || (t.is_empty() && !attachments.is_empty() && text.starts_with('[')),
         _ => false,
     })
+}
+
+/// First index into `queued` that has not been resolved yet.
+/// Once a later queued message is echoed by the agent, any earlier entry is treated as
+/// superseded/dropped and is no longer shown.
+pub(crate) fn pending_queued_start(
+    items: &[Item],
+    queued: &[crate::workspace::QueuedMessage],
+) -> usize {
+    queued
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, m)| echoed(items, &m.text, m.at))
+        .map_or(0, |(i, _)| i + 1)
 }
 
 /// A token count as people say it: 950, 17.8k, 1M.
@@ -837,11 +865,39 @@ mod tests {
         };
         let items = [user("hi"), user("go")];
         assert!(echoed(&items, "go", 1));
+        assert!(echoed(&items, " go \n", 1), "trimmed echo matches");
         assert!(
             !echoed(&items, "hi", 1),
             "an earlier same text is not its echo"
         );
         assert!(!echoed(&items, "go", 2));
+    }
+
+    #[test]
+    fn pending_queued_drops_earlier_entries_when_later_is_echoed() {
+        let user = |s: &str| Item::User {
+            text: s.into(),
+            uuid: String::new(),
+            attachments: Vec::new(),
+        };
+        let msg = |id, text: &str, at| crate::workspace::QueuedMessage {
+            id,
+            text: text.into(),
+            at,
+        };
+        let items = [user("merge PR #3187")];
+        let queued = vec![msg(1, "continue", 0), msg(2, "merge PR #3187", 0)];
+        assert_eq!(pending_queued_start(&items, &queued), queued.len());
+
+        let queued_with_newer = vec![
+            msg(1, "continue", 0),
+            msg(2, "merge PR #3187", 0),
+            msg(3, "one more", 1),
+        ];
+        assert_eq!(pending_queued_start(&items, &queued_with_newer), 2);
+
+        let snapshot_queued = vec![msg(1, "Then run the tests.", usize::MAX)];
+        assert_eq!(pending_queued_start(&items, &snapshot_queued), 0);
     }
 
     #[test]

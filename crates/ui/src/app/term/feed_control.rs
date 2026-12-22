@@ -94,6 +94,9 @@ impl App {
             TermMsg::FeedStopped(session, r) => {
                 if let Some(t) = self.ws.terms.get_mut(&session) {
                     t.stopping = false;
+                    if r.is_ok() {
+                        t.queued.clear();
+                    }
                 }
                 if let Err(e) = r {
                     self.push_event(&format!("error: stop: {e}"), Some(session));
@@ -228,7 +231,10 @@ impl App {
                             t.rewind = Some((uuid, Some(v)));
                         }
                     }
-                    Ok(_) => self.push_event("files restored", Some(session)),
+                    Ok(_) => {
+                        t.queued.clear();
+                        self.push_event("files restored", Some(session));
+                    }
                     Err(e) => {
                         t.rewind = None;
                         self.push_event(&format!("error: rewind: {e}"), Some(session));

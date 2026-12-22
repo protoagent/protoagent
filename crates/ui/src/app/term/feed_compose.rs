@@ -369,8 +369,9 @@ impl App {
                     }
                     let feed = std::sync::Arc::clone(&t.shared.lock().unwrap().feed);
                     let f = feed.lock().unwrap();
-                    t.queued
-                        .retain(|(q, at)| !crate::views::feed::echoed(&f.feed().items, q, *at));
+                    let start =
+                        crate::views::feed::pending_queued_start(&f.feed().items, &t.queued);
+                    t.queued.drain(..start);
                     let queued_label = if !text.trim().is_empty() {
                         text.clone()
                     } else if let (1, Some((label, size_bytes))) = (total_count, first_meta) {
@@ -381,10 +382,21 @@ impl App {
                     } else {
                         format!("[{total_count} files]")
                     };
-                    t.queued.push((queued_label, f.feed().items.len()));
+                    t.next_queued_id += 1;
+                    t.queued.push(crate::workspace::QueuedMessage {
+                        id: t.next_queued_id,
+                        text: queued_label,
+                        at: f.feed().items.len(),
+                    });
                     drop(f);
                     let line = kind.headless_user_message_with_images(&send_text, &inline_imgs);
                     term_cmd(&session, TermCmd::Send(line.into_bytes()));
+                }
+                Task::none()
+            }
+            TermMsg::FeedDismissQueued(session, id) => {
+                if let Some(t) = self.ws.terms.get_mut(&session) {
+                    t.queued.retain(|m| m.id != id);
                 }
                 Task::none()
             }
