@@ -24,9 +24,15 @@ crossbeam-channel = "0.5"
 base64 = "0.22"
 imara-diff = "0.2"
 
-# Dependencies (iced/wgpu/cosmic-text/alacritty) are much slower in debug; optimize them while our crates compile fast.
+[profile.dev]
+# Line tables keep file:line backtraces in our crates without multi-GB full DWARF.
+debug = "line-tables-only"
+
+# Dependencies (iced/wgpu/cosmic-text/alacritty) are much slower in debug; optimize them while
+# our crates compile fast, and omit their DWARF debuginfo so dev/test target dirs stay small.
 [profile.dev.package."*"]
 opt-level = 3
+debug = 0
 
 [profile.release]
 lto = "thin"
