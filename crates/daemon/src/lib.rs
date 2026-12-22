@@ -5,6 +5,7 @@ pub mod fs;
 pub mod git_diff;
 pub mod hooks;
 pub mod hub;
+pub mod input;
 pub mod lock_order;
 pub mod log;
 pub mod manager;

@@ -669,15 +669,15 @@ pub const HEADLESS_TAIL: usize = 16 * 1024 * 1024;
 ///   generation).
 /// - `Session::child` → `PtyChild::done` (`finish` sets it while taking the child).
 /// - `pid_index`, `exits`, `changes`, `PersistWorker::state`, `PtyChild::done` and the
-///   `PtyChild` writer/master locks are leaves.
+///   `PtyChild` input queue and master locks are leaves.
 ///
 /// These locks are `lock_order::Ranked` / `RankedRwLock`: debug builds panic on an acquire
 /// against this order, as the total order `spawn_lock` → `persist_lock` → `sessions` → turn →
 /// info → child → log → screen → feed → echo → the leaves (`asks`, `replies`, `scope`,
 /// `loop_scan`, `pid_index`) → the condvar leaves (`exits`, `changes`, `PtyChild::done`). A
 /// condvar wait (`RankedGuard::wait_timeout_while`) lets go of the rank while the lock is
-/// released. `assign_lock`, `watch_cache`, `PersistWorker` and the `PtyChild` writer/master
-/// are not ranked.
+/// released. `assign_lock`, `watch_cache`, `PersistWorker` and the `PtyChild` input queue and
+/// master are not ranked.
 #[derive(Clone)]
 pub struct Registry {
     pub sessions: Arc<RankedRwLock<HashMap<String, Arc<Session>>, { lock_order::SESSIONS }>>,
