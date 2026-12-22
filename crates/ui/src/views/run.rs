@@ -6,7 +6,7 @@ use crate::app::RunMsg;
 use crate::data::SessionState;
 use components::{boxed, btn, id, label, semi, state_block, t, Block, Kind};
 use iced::widget::{column, text_input};
-use protoagent_core::pipeline::{preflight, Pipeline, Run, RunState, StepKind};
+use protoagent_core::pipeline::{Pipeline, Run, RunState, StepKind};
 use protoagent_protocol::RunVerb;
 use protoagent_ui_lib::pipeline_studio::{self as ps, PipelinePreset, StepPill};
 use protoagent_ui_lib::pipeline_view::{self as pv, Panel};
@@ -420,10 +420,13 @@ fn toml_path(p: &ProjectState, name: &str) -> String {
 /// The project's Pipelines tab: a chip per pipeline, the picked one's graph, runs and commands.
 pub(super) fn pipelines<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     if p.pipelines.is_empty() {
+        if app.runs.creating {
+            return create_pipeline_panel(app, p);
+        }
         return state_block(Block::Empty {
             title: "No pipelines yet".into(),
             why: "A pipeline is a TOML file in .protoagent/pipelines/: agent steps, commands and gates that run one after another.".into(),
-            action: None,
+            action: Some(("New pipeline", Msg::Run(RunMsg::OpenCreate))),
         });
     }
     let sel = app
@@ -549,7 +552,12 @@ fn create_pipeline_panel<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
 }
 
 /// Pipeline Studio `2B`: Step Inspector card for the selected preview node.
-fn preview_inspector<'a>(p: &'a ProjectState, spec: &Pipeline, idx: usize) -> Option<El<'a>> {
+fn preview_inspector<'a>(
+    app: &'a App,
+    p: &'a ProjectState,
+    spec: &Pipeline,
+    idx: usize,
+) -> Option<El<'a>> {
     let step = spec.steps.get(idx)?;
     let profiles: Vec<protoagent_core::profiles::Profile> = p
         .profiles
@@ -606,11 +614,6 @@ fn preview_inspector<'a>(p: &'a ProjectState, spec: &Pipeline, idx: usize) -> Op
     if let Some(on_fail) = &step.on_fail {
         meta.push(format!("on_fail: {on_fail}"));
     }
-    let issues: Vec<String> = preflight::check_pipeline(spec, &p.roles, &profiles)
-        .into_iter()
-        .filter(|i| i.step == step.id)
-        .map(|i| i.message)
-        .collect();
     let mut body = column![
         row![
             semi(format!("Step: {}", step.id), T_TITLE, FG),
@@ -621,11 +624,11 @@ fn preview_inspector<'a>(p: &'a ProjectState, spec: &Pipeline, idx: usize) -> Op
         pill_row,
     ]
     .spacing(SP2);
-    for msg in issues {
+    for msg in &app.runs.preview_issues {
         body = body.push(
             row![
                 components::state_mark(SessionState::Waiting),
-                t(msg, T_META, FG_2),
+                t(msg.clone(), T_META, FG_2),
             ]
             .spacing(SP_S)
             .align_y(Alignment::Center),
@@ -789,7 +792,7 @@ fn pipeline<'a>(
     if let Some(inspector) = app
         .runs
         .preview_sel
-        .and_then(|idx| preview_inspector(p, spec, idx))
+        .and_then(|idx| preview_inspector(app, p, spec, idx))
     {
         out = out.push(inspector);
     }

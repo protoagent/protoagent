@@ -85,6 +85,8 @@ pub struct RunsUi {
     pub new_preset: PipelinePreset,
     /// Pipeline Studio `2B`: selected step index in the pipeline preview graph
     pub preview_sel: Option<usize>,
+    /// Cached preflight diagnostics for `preview_sel` (computed on selection, never in `view()`).
+    pub preview_issues: Vec<String>,
 }
 
 impl Default for RunsUi {
@@ -100,6 +102,7 @@ impl Default for RunsUi {
             new_name: String::new(),
             new_preset: PipelinePreset::ParallelAuditAndFix,
             preview_sel: None,
+            preview_issues: Vec::new(),
         }
     }
 }
@@ -166,6 +169,7 @@ impl App {
             RunMsg::Select(p) => {
                 self.runs.pipeline = Some(p);
                 self.runs.preview_sel = None;
+                self.runs.preview_issues.clear();
                 self.runs.creating = false;
                 Task::none()
             }
@@ -240,6 +244,7 @@ impl App {
             RunMsg::OpenCreate => {
                 self.runs.creating = true;
                 self.runs.preview_sel = None;
+                self.runs.preview_issues.clear();
                 if self.runs.new_name.is_empty() {
                     self.runs.new_name = "parallel-audit".into();
                 }
@@ -286,6 +291,47 @@ impl App {
             }
             RunMsg::PickPreviewStep(idx) => {
                 self.runs.preview_sel = idx;
+                self.runs.preview_issues.clear();
+                let pk = match &self.screen {
+                    Screen::Project(pk) => Some(pk),
+                    _ => None,
+                };
+                if let (Some(i), Some(pk)) = (idx, pk) {
+                    if let Some(p) = self.states.get(pk) {
+                        let sel_name = self
+                            .runs
+                            .pipeline
+                            .as_deref()
+                            .filter(|s| p.pipelines.iter().any(|(n, _)| n == s))
+                            .or_else(|| p.pipelines.first().map(|(n, _)| n.as_str()));
+                        if let Some(Ok(spec)) = sel_name
+                            .and_then(|n| p.pipelines.iter().find(|(k, _)| k == n))
+                            .map(|(_, s)| s)
+                        {
+                            if let Some(step) = spec.steps.get(i) {
+                                let profiles: Vec<protoagent_core::profiles::Profile> = p
+                                    .profiles
+                                    .iter()
+                                    .map(|info| {
+                                        protoagent_core::profiles::Profile::builtin(&info.name)
+                                            .unwrap_or_else(|| protoagent_core::profiles::Profile {
+                                                name: info.name.clone(),
+                                                ..Default::default()
+                                            })
+                                    })
+                                    .collect();
+                                self.runs.preview_issues =
+                                    protoagent_core::pipeline::preflight::check_pipeline(
+                                        spec, &p.roles, &profiles,
+                                    )
+                                    .into_iter()
+                                    .filter(|issue| issue.step == step.id)
+                                    .map(|issue| issue.message)
+                                    .collect();
+                            }
+                        }
+                    }
+                }
                 Task::none()
             }
         }
