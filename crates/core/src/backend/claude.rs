@@ -8,7 +8,9 @@ use crate::activity::{self, Activity, Subagent};
 use crate::agent::{AgentCaps, AgentKind};
 use crate::command_tracker::CommandTracker;
 use crate::detect::{self, AgentSession, Marker};
-use crate::extract::{is_image_path, transcript_files, ArtifactSink, TranscriptParser};
+use crate::extract::{
+    is_image_path, transcript_files, ArtifactSink, McpGithubCall, TranscriptParser,
+};
 use crate::feed::{self, Feed};
 use crate::pipeline::StepResult;
 use crate::profiles::{DetectKind, Profile};
@@ -256,18 +258,9 @@ fn read_tail_256k(path: &str) -> Option<String> {
 
 #[derive(Clone)]
 enum ClaudeCallKind {
-    Shell {
-        command: String,
-    },
-    McpPr {
-        name: String,
-        owner: Option<String>,
-        repo: Option<String>,
-        number: Option<u64>,
-    },
-    TaskRead {
-        task_id: String,
-    },
+    Shell { command: String },
+    McpGithub(McpGithubCall),
+    TaskRead { task_id: String },
 }
 
 #[derive(Clone)]
@@ -361,15 +354,8 @@ impl TranscriptParser for ClaudeArtifactParser {
                                 Some(ClaudeCallKind::Shell {
                                     command: command.to_string(),
                                 })
-                            } else if name.contains("pull_request") {
-                                Some(ClaudeCallKind::McpPr {
-                                    name: name.to_string(),
-                                    owner: input["owner"].as_str().map(str::to_string),
-                                    repo: input["repo"].as_str().map(str::to_string),
-                                    number: ["pull_number", "pullNumber", "number"]
-                                        .iter()
-                                        .find_map(|k| input[*k].as_u64()),
-                                })
+                            } else if let Some(call) = McpGithubCall::parse(name, input) {
+                                Some(ClaudeCallKind::McpGithub(call))
                             } else if matches!(name, "TaskOutput" | "BashOutput") {
                                 input["task_id"]
                                     .as_str()
@@ -404,21 +390,8 @@ impl TranscriptParser for ClaudeArtifactParser {
                             ClaudeCallKind::Shell { command } => {
                                 sink.record_shell_result(&command, &call.cwd, &res, failed, ts);
                             }
-                            ClaudeCallKind::McpPr {
-                                name,
-                                owner,
-                                repo,
-                                number,
-                            } => {
-                                sink.record_mcp_pr(
-                                    &name,
-                                    owner.as_deref(),
-                                    repo.as_deref(),
-                                    number,
-                                    &res,
-                                    failed,
-                                    ts,
-                                );
+                            ClaudeCallKind::McpGithub(call) => {
+                                sink.record_mcp_github(&call, &res, failed, ts);
                             }
                             ClaudeCallKind::TaskRead { task_id } => {
                                 if let Some(bg) = self.cmds.peek_deferred(&task_id) {

@@ -8,7 +8,9 @@ use crate::activity::{self, Activity, Subagent};
 use crate::agent::{AgentCaps, AgentKind};
 use crate::command_tracker::CommandTracker;
 use crate::detect::{self, AgentSession, Marker};
-use crate::extract::{agy_artifact_files, is_image_path, ArtifactSink, TranscriptParser};
+use crate::extract::{
+    agy_artifact_files, is_image_path, ArtifactSink, McpGithubCall, TranscriptParser,
+};
 use crate::feed::{self, Feed};
 use crate::pipeline::StepResult;
 use crate::profiles::{DetectKind, Profile};
@@ -294,9 +296,12 @@ impl MoveBundle for AgyMoveBundle {
     }
 }
 
+const AGY_NON_SHELL_MAX: usize = 64;
+
 #[derive(Clone, Default)]
 struct AgyArtifactParser {
     cmds: CommandTracker<String>,
+    non_shell: std::collections::VecDeque<Option<McpGithubCall>>,
 }
 
 impl TranscriptParser for AgyArtifactParser {
@@ -338,6 +343,12 @@ impl TranscriptParser for AgyArtifactParser {
                                 if !cmd.is_empty() {
                                     self.cmds.push_fifo(cmd);
                                 }
+                            } else {
+                                if self.non_shell.len() >= AGY_NON_SHELL_MAX {
+                                    self.non_shell.pop_front();
+                                }
+                                self.non_shell
+                                    .push_back(McpGithubCall::parse_agy(name, args));
                             }
                         }
                     }
@@ -349,7 +360,11 @@ impl TranscriptParser for AgyArtifactParser {
                 }
                 Some("GENERIC") => {
                     if let Some(content) = v["content"].as_str() {
-                        if let Some(code) = parse_exit_code(content) {
+                        let exit_code = v["exit_code"]
+                            .as_i64()
+                            .and_then(|c| i32::try_from(c).ok())
+                            .or_else(|| parse_exit_code(content));
+                        if let Some(code) = exit_code {
                             if let Some(cmd) = self.cmds.complete_fifo() {
                                 sink.record_shell_result(&cmd, "", content, code != 0, ts);
                                 continue;
@@ -360,8 +375,23 @@ impl TranscriptParser for AgyArtifactParser {
                             } else {
                                 self.cmds.drop_fifo();
                             }
+                            sink.record_command_output(content, ts);
+                            continue;
                         } else if content.contains("Encountered error in tool execution") {
+                            if let Some(entry) = self.non_shell.pop_front() {
+                                if let Some(call) = entry {
+                                    sink.record_mcp_github(&call, content, true, ts);
+                                }
+                                continue;
+                            }
                             self.cmds.drop_fifo();
+                            sink.record_command_output(content, ts);
+                            continue;
+                        } else if let Some(entry) = self.non_shell.pop_front() {
+                            if let Some(call) = entry {
+                                sink.record_mcp_github(&call, content, false, ts);
+                            }
+                            continue;
                         }
                         sink.record_command_output(content, ts);
                     }
@@ -380,6 +410,7 @@ impl TranscriptParser for AgyArtifactParser {
                     }
                 }
                 Some("USER_INPUT") => {
+                    self.non_shell.clear();
                     sink.end_turn();
                 }
                 _ => {}
@@ -409,8 +440,13 @@ impl TranscriptAdapter for AgyTranscript {
 
     fn artifact_watch_files(&self, path: &Path) -> Vec<PathBuf> {
         let mut v = vec![path.to_path_buf()];
+        v.extend(activity::agy::subagent_transcript_paths(path));
         v.extend(agy_artifact_files(path));
         v
+    }
+
+    fn subagent_artifact_files(&self, path: &Path) -> Vec<PathBuf> {
+        activity::agy::subagent_transcript_paths(path)
     }
 
     fn extra_artifact_files(&self, path: &Path) -> Vec<PathBuf> {

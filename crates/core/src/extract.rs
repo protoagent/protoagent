@@ -1088,6 +1088,515 @@ fn gh_act(words: &[&str]) -> Option<GhAct> {
     (create || merge || act.number.is_some() || act.url.is_some()).then_some(act)
 }
 
+/// GitHub item kind recognized by transcript extraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GhKind {
+    Pr,
+    Issue,
+}
+
+impl GhKind {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pr => "pr",
+            Self::Issue => "issue",
+        }
+    }
+
+    pub(crate) const fn url_segment(self) -> &'static str {
+        match self {
+            Self::Pr => "pull",
+            Self::Issue => "issues",
+        }
+    }
+
+    fn from_kind_str(s: &str) -> Option<Self> {
+        match s {
+            "pr" => Some(Self::Pr),
+            "issue" => Some(Self::Issue),
+            _ => None,
+        }
+    }
+}
+
+/// Bitmask-like scope describing which GitHub item kinds were listed/searched in a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct GhListScope {
+    pub(crate) prs: bool,
+    pub(crate) issues: bool,
+}
+
+impl GhListScope {
+    pub(crate) const PR: Self = Self {
+        prs: true,
+        issues: false,
+    };
+    pub(crate) const ISSUE: Self = Self {
+        prs: false,
+        issues: true,
+    };
+    pub(crate) const BOTH: Self = Self {
+        prs: true,
+        issues: true,
+    };
+
+    pub(crate) fn union(&mut self, other: Self) {
+        self.prs |= other.prs;
+        self.issues |= other.issues;
+    }
+
+    pub(crate) const fn allows(self, kind: GhKind) -> bool {
+        match kind {
+            GhKind::Pr => self.prs,
+            GhKind::Issue => self.issues,
+        }
+    }
+
+    pub(crate) const fn single_kind(self) -> Option<GhKind> {
+        match (self.prs, self.issues) {
+            (true, false) => Some(GhKind::Pr),
+            (false, true) => Some(GhKind::Issue),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct GhListAct {
+    scope: GhListScope,
+    repo: Option<String>,
+}
+
+/// Scans `words` for any `-R <val>`, `-R<val>`, `--repo <val>`, or `--repo=<val>` override.
+fn scan_repo_flag(words: &[&str], repo: &mut Option<String>) {
+    let mut i = 0;
+    while let Some(&w) = words.get(i) {
+        if w == "-R" || w == "--repo" {
+            if let Some(&val) = words.get(i + 1) {
+                if !val.is_empty() && !val.starts_with('-') {
+                    *repo = Some(val.to_string());
+                }
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if let Some(val) = w
+            .strip_prefix("--repo=")
+            .or_else(|| w.strip_prefix("-R").filter(|v| !v.is_empty()))
+        {
+            if !val.is_empty() && !val.starts_with('-') {
+                *repo = Some(val.to_string());
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Parses read-only `gh api` list/search endpoints (`search/issues`, `repos/o/r/pulls`,
+/// `repos/o/r/issues`). Rejects explicit write methods and body fields without explicit GET.
+fn gh_api_list_act(words: &[&str]) -> Option<GhListAct> {
+    static SEARCH_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static REPO_LIST_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let search_re = SEARCH_RE
+        .get_or_init(|| regex::Regex::new(r"^/?search/issues(?:\?.*)?$").expect("static regex"));
+    let repo_list_re = REPO_LIST_RE.get_or_init(|| {
+        regex::Regex::new(r"^/?repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(pulls|issues)(?:\?.*)?$")
+            .expect("static regex")
+    });
+
+    let mut explicit_get = false;
+    let mut has_body_field = false;
+    let mut endpoint: Option<&str> = None;
+    let mut i = 0;
+    while let Some(&w) = words.get(i) {
+        if w == "-X" || w == "--method" {
+            let method = words.get(i + 1)?.to_ascii_uppercase();
+            match method.as_str() {
+                "GET" => explicit_get = true,
+                "POST" | "PUT" | "PATCH" | "DELETE" => return None,
+                _ => return None,
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(method) = w
+            .strip_prefix("--method=")
+            .or_else(|| w.strip_prefix("-X").filter(|v| !v.is_empty()))
+        {
+            match method.to_ascii_uppercase().as_str() {
+                "GET" => explicit_get = true,
+                _ => return None,
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(w, "-f" | "-F" | "--field" | "--raw-field" | "--input") {
+            has_body_field = true;
+            i += 2;
+            continue;
+        }
+        if w.starts_with("--field=")
+            || w.starts_with("--raw-field=")
+            || w.starts_with("--input=")
+            || (w.len() > 2 && (w.starts_with("-f") || w.starts_with("-F")))
+        {
+            has_body_field = true;
+            i += 1;
+            continue;
+        }
+        if matches!(
+            w,
+            "-H" | "--header"
+                | "-q"
+                | "--jq"
+                | "-t"
+                | "--template"
+                | "--cache"
+                | "--hostname"
+                | "--preview"
+                | "-p"
+        ) {
+            i += 2;
+            continue;
+        }
+        if w.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if endpoint.is_none() {
+            endpoint = Some(w);
+        }
+        i += 1;
+    }
+    if has_body_field && !explicit_get {
+        return None;
+    }
+    let ep = endpoint?;
+    if search_re.is_match(ep) {
+        return Some(GhListAct {
+            scope: GhListScope::BOTH,
+            repo: None,
+        });
+    }
+    let caps = repo_list_re.captures(ep)?;
+    let repo = caps[1].to_string();
+    if !is_valid_gh_repo(&repo) {
+        return None;
+    }
+    let scope = if &caps[2] == "pulls" {
+        GhListScope::PR
+    } else {
+        GhListScope::ISSUE
+    };
+    Some(GhListAct {
+        scope,
+        repo: Some(repo),
+    })
+}
+
+/// Recognizes GitHub list/search CLI commands whose results the agent may summarize in the
+/// turn's final answer (`gh search prs|issues`, `gh pr|issue list|ls|status`, and read-only
+/// `gh api` list/search endpoints).
+fn gh_list_act(words: &[&str]) -> Option<GhListAct> {
+    let at = words.iter().position(|w| !is_prefix_word(w))?;
+    let words = &words[at..];
+    if words.first() != Some(&"gh") {
+        return None;
+    }
+    if words[1..].iter().any(|w| matches!(*w, "-h" | "--help")) {
+        return None;
+    }
+    let mut i = 1;
+    let mut repo: Option<String> = None;
+    consume_repo_flags(words, &mut i, &mut repo);
+    let sub = *words.get(i)?;
+    i += 1;
+    if sub == "api" {
+        return gh_api_list_act(&words[i..]);
+    }
+    consume_repo_flags(words, &mut i, &mut repo);
+    let verb = *words.get(i)?;
+    let scope = match (sub, verb) {
+        ("search", "prs") | ("pr", "list" | "ls" | "status") => GhListScope::PR,
+        ("search", "issues") | ("issue", "list" | "ls" | "status") => GhListScope::ISSUE,
+        _ => return None,
+    };
+    scan_repo_flag(&words[i + 1..], &mut repo);
+    Some(GhListAct { scope, repo })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum McpGithubKind {
+    Create(GhKind),
+    Item {
+        kind: GhKind,
+        owner: String,
+        repo: String,
+        number: u64,
+    },
+    List {
+        scope: GhListScope,
+        repo: Option<String>,
+    },
+}
+
+/// Semantic representation of a GitHub MCP tool call shared across all agent backends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpGithubCall {
+    kind: McpGithubKind,
+}
+
+impl McpGithubCall {
+    /// Classifies a standard MCP tool call whose `args` is a JSON object (Claude, Codex).
+    pub fn parse(name: &str, args: &serde_json::Value) -> Option<Self> {
+        let str_field = |k: &str| {
+            args[k]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let num_field = |keys: &[&str]| {
+            keys.iter().find_map(|k| {
+                args[*k]
+                    .as_u64()
+                    .or_else(|| args[*k].as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                    .filter(|&n| n > 0)
+            })
+        };
+        Self::classify(name, str_field, num_field)
+    }
+
+    /// Classifies an `agy` MCP tool call whose `args` values are double-encoded JSON strings.
+    pub fn parse_agy(name: &str, args: &serde_json::Value) -> Option<Self> {
+        let str_field = |k: &str| {
+            let decoded = crate::activity::agy::unquote_arg(&args[k]);
+            let trimmed = decoded.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let num_field = |keys: &[&str]| {
+            keys.iter().find_map(|k| {
+                args[*k]
+                    .as_u64()
+                    .or_else(|| {
+                        let decoded = crate::activity::agy::unquote_arg(&args[k]);
+                        decoded.trim().parse::<u64>().ok()
+                    })
+                    .filter(|&n| n > 0)
+            })
+        };
+        Self::classify(name, str_field, num_field)
+    }
+
+    fn classify(
+        name: &str,
+        str_field: impl Fn(&str) -> Option<String>,
+        num_field: impl Fn(&[&str]) -> Option<u64>,
+    ) -> Option<Self> {
+        let after_dunder = name.rsplit_once("__").map_or(name, |(_, tail)| tail);
+        let action = after_dunder
+            .rsplit(['.', ':', '/'])
+            .next()
+            .unwrap_or(after_dunder)
+            .to_ascii_lowercase();
+        let has_pr = action.contains("pull_request");
+        let has_issue = action.contains("issue");
+        if !has_pr && !has_issue {
+            return None;
+        }
+        let owner = str_field("owner");
+        let repo = str_field("repo");
+        let repo_slug = match (&owner, &repo) {
+            (Some(o), Some(r)) => Some(format!("{o}/{r}")),
+            _ => None,
+        };
+        // Guard issue tools against non-GitHub trackers (Linear, Jira, etc.).
+        let is_github_issue_tool =
+            name.to_ascii_lowercase().contains("github") || (owner.is_some() && repo.is_some());
+
+        if action.ends_with("create_pull_request") {
+            return Some(Self {
+                kind: McpGithubKind::Create(GhKind::Pr),
+            });
+        }
+        if has_issue && is_github_issue_tool && action.ends_with("create_issue") {
+            return Some(Self {
+                kind: McpGithubKind::Create(GhKind::Issue),
+            });
+        }
+        if has_pr {
+            let number = num_field(&["pull_number", "pullNumber", "number"]);
+            if let (Some(owner), Some(repo), Some(number)) = (owner.clone(), repo.clone(), number) {
+                return Some(Self {
+                    kind: McpGithubKind::Item {
+                        kind: GhKind::Pr,
+                        owner,
+                        repo,
+                        number,
+                    },
+                });
+            }
+            if action.contains("list_") || action.contains("search_") {
+                return Some(Self {
+                    kind: McpGithubKind::List {
+                        scope: GhListScope::PR,
+                        repo: repo_slug,
+                    },
+                });
+            }
+            return None;
+        }
+        if !is_github_issue_tool {
+            return None;
+        }
+        if action.contains("search_issues") {
+            return Some(Self {
+                kind: McpGithubKind::List {
+                    scope: GhListScope::BOTH,
+                    repo: repo_slug,
+                },
+            });
+        }
+        let number = num_field(&["issue_number", "issueNumber", "number"]);
+        if let (Some(owner), Some(repo), Some(number)) = (owner, repo, number) {
+            return Some(Self {
+                kind: McpGithubKind::Item {
+                    kind: GhKind::Issue,
+                    owner,
+                    repo,
+                    number,
+                },
+            });
+        }
+        if action.contains("list_") || action.contains("search_") {
+            return Some(Self {
+                kind: McpGithubKind::List {
+                    scope: GhListScope::ISSUE,
+                    repo: repo_slug,
+                },
+            });
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GhCandidate {
+    kind: GhKind,
+    repo: String,
+    number: u64,
+    url: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TurnGhListing {
+    scope: GhListScope,
+    candidates: Vec<GhCandidate>,
+}
+
+impl TurnGhListing {
+    fn push(&mut self, kind: GhKind, repo: &str, number: u64) {
+        if self.candidates.len() >= MAX_TURN_CANDIDATES || !is_valid_gh_repo(repo) || number == 0 {
+            return;
+        }
+        let url = format!("https://github.com/{repo}/{}/{number}", kind.url_segment());
+        if self.candidates.iter().any(|c| c.url == url) {
+            return;
+        }
+        self.candidates.push(GhCandidate {
+            kind,
+            repo: repo.to_string(),
+            number,
+            url,
+        });
+    }
+
+    fn harvest(&mut self, scope: GhListScope, repo: Option<&str>, output: &str) {
+        static URL_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let url_re = URL_RE.get_or_init(|| {
+            regex::Regex::new(
+                r"https://github\.com/([A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]*[A-Za-z0-9_-])/(pull|issues)/([1-9]\d*)",
+            )
+            .expect("static regex")
+        });
+        self.scope.union(scope);
+        let clean = strip_ansi_if_present(output);
+        let bytes = clean.as_bytes();
+        // 1. Explicit GitHub PR/issue URLs anywhere in output (plain text or compact JSON).
+        for caps in url_re.captures_iter(&clean) {
+            let Some(m) = caps.get(0) else { continue };
+            if bytes.get(m.end()).is_some_and(u8::is_ascii_alphanumeric) {
+                continue;
+            }
+            let kind = if &caps[2] == "pull" {
+                GhKind::Pr
+            } else {
+                GhKind::Issue
+            };
+            if !scope.allows(kind) {
+                continue;
+            }
+            if let Ok(number) = caps[3].parse::<u64>() {
+                self.push(kind, &caps[1], number);
+            }
+        }
+        let Some(kind) = scope.single_kind() else {
+            return;
+        };
+        let default_repo = repo.filter(|r| is_valid_gh_repo(r));
+        for line in clean.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            // 2. Tabular `gh search prs|issues` line: `<owner>/<repo>\t[#]<num>\t...`.
+            if let Some((col0, rest)) = trimmed.split_once('\t') {
+                let r = col0.trim();
+                let col1 = rest.split('\t').next().unwrap_or("").trim();
+                let num_tok = col1.strip_prefix('#').unwrap_or(col1);
+                if is_valid_gh_repo(r)
+                    && !num_tok.is_empty()
+                    && num_tok.bytes().all(|b| b.is_ascii_digit())
+                {
+                    if let Ok(number) = num_tok.parse::<u64>() {
+                        self.push(kind, r, number);
+                        continue;
+                    }
+                }
+                // 3a. Tabular `gh pr|issue list` line: `[#]<num>\t...`.
+                if let Some(r) = default_repo {
+                    let col0_trimmed = col0.trim();
+                    let num_tok = col0_trimmed.strip_prefix('#').unwrap_or(col0_trimmed);
+                    if !num_tok.is_empty() && num_tok.bytes().all(|b| b.is_ascii_digit()) {
+                        if let Ok(number) = num_tok.parse::<u64>() {
+                            self.push(kind, r, number);
+                            continue;
+                        }
+                    }
+                }
+            }
+            // 3b. `gh pr|issue status` line: `#<num> ...`.
+            if let Some(r) = default_repo {
+                if let Some(after_hash) = trimmed.strip_prefix('#') {
+                    let digits_len = after_hash
+                        .bytes()
+                        .take_while(|b| b.is_ascii_digit())
+                        .count();
+                    let next_ok = after_hash.as_bytes().get(digits_len).is_none_or(|b| {
+                        b.is_ascii_whitespace() || matches!(*b, b':' | b'.' | b',' | b')')
+                    });
+                    if digits_len > 0 && next_ok {
+                        if let Ok(number) = after_hash[..digits_len].parse::<u64>() {
+                            self.push(kind, r, number);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A `gh` answer that names no PR even if the exit code got lost in a pipe.
 fn gh_failed(text: &str) -> bool {
     [
@@ -1099,16 +1608,24 @@ fn gh_failed(text: &str) -> bool {
     .any(|m| text.contains(m))
 }
 
+/// Maximum number of new PR/issue URLs collected from a single turn's final answer.
+const MAX_ANSWER_GH_ITEMS: usize = 50;
+/// Maximum number of GitHub PR/issue candidates kept from list/search outputs within one turn.
+const MAX_TURN_CANDIDATES: usize = 200;
+
 /// Client-agnostic artifact accumulator and proof engine fed by a [`TranscriptParser`].
 ///
 /// Owns deduplication, per-directory `git remote` caching, final-answer link/file extraction,
-/// shown-image tracking, shell `gh` / `git push` proof extraction, and command-output banner
-/// recognition so new agent clients only translate their transcript format into semantic calls.
+/// shown-image tracking, shell `gh` / MCP proof extraction, turn-scoped list/search candidate
+/// correlation, and command-output banner recognition so new agent clients only translate their
+/// transcript format into semantic calls.
 #[derive(Clone)]
 pub struct ArtifactSink {
     out: Vec<Artifact>,
     /// `owner/repo` by directory: `git remote` once per checkout
     repos: HashMap<String, Option<String>>,
+    /// fallback cwd when a transcript format omits per-command cwd (e.g. `agy`)
+    default_cwd: String,
     /// the repo of the last action, for a `gh pr view 7` in a worktree that is gone
     last_repo: Option<String>,
     /// the agent's last text so far, ts: the answer if no tool call follows
@@ -1119,6 +1636,8 @@ pub struct ArtifactSink {
     shown_last: bool,
     /// whether final turn answers and shown images are recorded (false for subagents)
     collect_answers: bool,
+    /// GitHub list/search scope and output candidates gathered during the current turn
+    turn_listing: TurnGhListing,
 }
 
 impl Default for ArtifactSink {
@@ -1133,12 +1652,19 @@ impl ArtifactSink {
         Self {
             out: Vec::new(),
             repos: HashMap::new(),
+            default_cwd: String::new(),
             last_repo: None,
             last_text: None,
             shown: Vec::new(),
             shown_last: false,
             collect_answers,
+            turn_listing: TurnGhListing::default(),
         }
+    }
+
+    /// Sets the fallback working directory used when a command event omits its own `cwd`.
+    pub fn set_default_cwd(&mut self, cwd: &str) {
+        self.default_cwd = cwd.to_string();
     }
 
     fn add(&mut self, kind: &str, url: String, text: &str, ts: &str, created: bool) {
@@ -1207,7 +1733,11 @@ impl ArtifactSink {
         failed: bool,
         ts: &str,
     ) {
-        let mut dir = cwd.to_string();
+        let mut dir = if cwd.is_empty() {
+            self.default_cwd.clone()
+        } else {
+            cwd.to_string()
+        };
         let cleaned = strip_ansi_if_present(output);
         let res_text = cleaned.as_ref();
         // a failed `gh pr create` still names the PR it hit: "already exists:\n<url>"
@@ -1224,6 +1754,17 @@ impl ArtifactSink {
             if words.first() == Some(&"cd") && words.get(1).is_some_and(|d| d.starts_with('/')) {
                 dir = words[1].to_string();
                 continue;
+            }
+            if !failed && !gh_failed(res_text) {
+                if let Some(list) = gh_list_act(&words) {
+                    let repo = list
+                        .repo
+                        .or_else(|| self.repo_at(&dir))
+                        .or_else(|| self.last_repo.clone());
+                    self.turn_listing
+                        .harvest(list.scope, repo.as_deref(), res_text);
+                    continue;
+                }
             }
             let Some(act) = gh_act(&words) else { continue };
             if act.create {
@@ -1281,14 +1822,10 @@ impl ArtifactSink {
         }
     }
 
-    /// Records evidence from a completed MCP pull-request tool call.
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_mcp_pr(
+    /// Records evidence from a completed MCP GitHub PR/issue tool call.
+    pub fn record_mcp_github(
         &mut self,
-        name: &str,
-        owner: Option<&str>,
-        repo: Option<&str>,
-        number: Option<u64>,
+        call: &McpGithubCall,
         output: &str,
         failed: bool,
         ts: &str,
@@ -1296,19 +1833,45 @@ impl ArtifactSink {
         if failed {
             return;
         }
-        if name.ends_with("create_pull_request") {
-            let url = output
-                .split(['"', ' ', '\n'])
-                .filter_map(gh_target)
-                .find(|(k, _)| *k == "pr");
-            if let Some((k, u)) = url {
-                self.proof(k, u, ts, true);
+        match &call.kind {
+            McpGithubKind::Create(kind) => {
+                let want = kind.as_str();
+                let url = output
+                    .split(['"', ' ', '\n'])
+                    .filter_map(gh_target)
+                    .find(|(k, _)| *k == want);
+                if let Some((k, u)) = url {
+                    self.proof(k, u, ts, true);
+                }
             }
-            return;
-        }
-        if let (Some(o), Some(r), Some(n)) = (owner, repo, number) {
-            if let Some((k, u)) = gh_target(&format!("https://github.com/{o}/{r}/pull/{n}")) {
-                self.proof(k, u, ts, false);
+            McpGithubKind::Item {
+                kind,
+                owner,
+                repo,
+                number,
+            } => {
+                let url = format!(
+                    "https://github.com/{owner}/{repo}/{}/{number}",
+                    kind.url_segment()
+                );
+                if let Some((k, u)) = gh_target(&url) {
+                    self.proof(k, u, ts, false);
+                }
+            }
+            McpGithubKind::List { scope, repo } => {
+                let resolved_repo = repo
+                    .clone()
+                    .or_else(|| {
+                        if self.default_cwd.is_empty() {
+                            None
+                        } else {
+                            let dir = self.default_cwd.clone();
+                            self.repo_at(&dir)
+                        }
+                    })
+                    .or_else(|| self.last_repo.clone());
+                self.turn_listing
+                    .harvest(*scope, resolved_repo.as_deref(), output);
             }
         }
     }
@@ -1326,6 +1889,7 @@ impl ArtifactSink {
         }
         self.shown.clear();
         self.shown_last = false;
+        self.turn_listing = TurnGhListing::default();
     }
 
     /// Flushes the pending answer and shown images at end-of-file.
@@ -1348,27 +1912,138 @@ impl ArtifactSink {
         self.out
     }
 
-    /// The agent's answer of a turn: its last text with no tool call after it. A PR named
-    /// there proves nothing (prose quotes PRs); plain links and existing files are what it handed
-    /// over.
+    /// The agent's answer of a turn: its last text with no tool call after it. A PR or issue
+    /// named there counts only when a successful list/search command of the same kind ran in
+    /// the turn (capped at `MAX_ANSWER_GH_ITEMS`); plain links and existing files are what it
+    /// handed over.
     fn answer(&mut self, text: &str, ts: &str) {
         let home = std::env::var("HOME").ok();
         self.answer_with_home(text, ts, home.as_deref());
     }
 
+    fn record_answer_gh(
+        &mut self,
+        kind: GhKind,
+        canonical: String,
+        ts: &str,
+        seen: &mut Vec<String>,
+        gh_added: &mut usize,
+    ) {
+        if seen.iter().any(|u| u == &canonical) || !link_ok(&canonical) {
+            return;
+        }
+        let already = self.out.iter().any(|a| a.url == canonical);
+        if already || *gh_added < MAX_ANSWER_GH_ITEMS {
+            self.add(kind.as_str(), canonical.clone(), &canonical, ts, false);
+            if !already {
+                *gh_added += 1;
+            }
+            seen.push(canonical);
+        }
+    }
+
     fn answer_with_home(&mut self, text: &str, ts: &str, home: Option<&str>) {
         static URL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        static REPO_REF: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        static BARE_REF: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
         let url = URL.get_or_init(|| {
             regex::Regex::new(r#"https?://[^\s"'<>()\[\]{}`|\\]+"#).expect("static regex")
         });
+        let mut seen_in_answer: Vec<String> = Vec::new();
+        let mut gh_added = 0usize;
         for m in url.find_iter(text) {
             let u = m
                 .as_str()
                 .trim_end_matches(['.', ',', ';', ':', '!', '?', '*']);
             let gh_item = u.starts_with("https://github.com/")
                 && (u.contains("/pull/") || u.contains("/issues/"));
-            if !gh_item && link_ok(u) {
+            if gh_item {
+                if let Some((k, canonical)) = gh_target(u) {
+                    if let Some(kind) = GhKind::from_kind_str(k) {
+                        if self.turn_listing.scope.allows(kind) {
+                            self.record_answer_gh(
+                                kind,
+                                canonical,
+                                ts,
+                                &mut seen_in_answer,
+                                &mut gh_added,
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+            if link_ok(u) {
                 self.add("link", u.into(), u, ts, false);
+            }
+        }
+        // Correlate `owner/repo#N` and unambiguous bare `#N` refs in the answer against
+        // candidates harvested from list/search outputs in this same turn.
+        if !self.turn_listing.candidates.is_empty() {
+            let repo_ref = REPO_REF.get_or_init(|| {
+                regex::Regex::new(
+                    r"([A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]*[A-Za-z0-9_-])#([1-9]\d*)",
+                )
+                .expect("static regex")
+            });
+            let bare_ref =
+                BARE_REF.get_or_init(|| regex::Regex::new(r"#([1-9]\d*)").expect("static regex"));
+            let mut matched: Vec<(GhKind, String)> = Vec::new();
+            for caps in repo_ref.captures_iter(text) {
+                let Some(m) = caps.get(0) else { continue };
+                let prev_bad = text[..m.start()]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || matches!(c, '/' | '_' | '-' | '.'));
+                let next_bad = text[m.end()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                if prev_bad || next_bad {
+                    continue;
+                }
+                let repo = &caps[1];
+                let Ok(number) = caps[2].parse::<u64>() else {
+                    continue;
+                };
+                for c in &self.turn_listing.candidates {
+                    if c.number == number && c.repo.eq_ignore_ascii_case(repo) {
+                        matched.push((c.kind, c.url.clone()));
+                    }
+                }
+            }
+            for caps in bare_ref.captures_iter(text) {
+                let Some(m) = caps.get(0) else { continue };
+                let prev_bad = text[..m.start()].chars().next_back().is_some_and(|c| {
+                    c.is_alphanumeric() || matches!(c, '/' | '_' | '-' | '.' | '&')
+                });
+                let next_bad = text[m.end()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                if prev_bad || next_bad {
+                    continue;
+                }
+                let Ok(number) = caps[1].parse::<u64>() else {
+                    continue;
+                };
+                let mut hit: Option<&GhCandidate> = None;
+                let mut unique = true;
+                for c in &self.turn_listing.candidates {
+                    if c.number == number {
+                        if hit.is_some() {
+                            unique = false;
+                            break;
+                        }
+                        hit = Some(c);
+                    }
+                }
+                if let Some(c) = hit.filter(|_| unique) {
+                    matched.push((c.kind, c.url.clone()));
+                }
+            }
+            for (kind, canonical) in matched {
+                self.record_answer_gh(kind, canonical, ts, &mut seen_in_answer, &mut gh_added);
             }
         }
         // files it handed over by path (`/...` or `~/...`) or `file://` link (made by a shell command, not Write)
@@ -1516,10 +2191,15 @@ struct SubagentScanState {
 }
 
 impl SubagentScanState {
-    fn for_adapter(adapter: &'static dyn crate::backend::TranscriptAdapter) -> Self {
+    fn for_adapter_in(
+        adapter: &'static dyn crate::backend::TranscriptAdapter,
+        default_cwd: &str,
+    ) -> Self {
+        let mut sink = ArtifactSink::new(false);
+        sink.set_default_cwd(default_cwd);
         Self {
             parser: adapter.new_artifact_parser(),
-            sink: ArtifactSink::new(false),
+            sink,
             offset: 0,
             ino: 0,
             head: Vec::new(),
@@ -1601,10 +2281,21 @@ const REPOS_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 impl Transcript {
     /// Creates an incremental scanner driven by any backend [`TranscriptAdapter`].
     pub fn for_adapter(adapter: &'static dyn crate::backend::TranscriptAdapter) -> Self {
+        Self::with_default_cwd(adapter, "")
+    }
+
+    /// Creates an incremental scanner with a session-level fallback `cwd` for backends whose
+    /// transcript lines omit per-command working directories.
+    pub fn with_default_cwd(
+        adapter: &'static dyn crate::backend::TranscriptAdapter,
+        default_cwd: &str,
+    ) -> Self {
+        let mut sink = ArtifactSink::new(true);
+        sink.set_default_cwd(default_cwd);
         Self {
             adapter,
             parser: adapter.new_artifact_parser(),
-            sink: ArtifactSink::new(true),
+            sink,
             offset: 0,
             ino: 0,
             head: Vec::new(),
@@ -1640,7 +2331,8 @@ impl Transcript {
             if md.len() < self.offset || md.ino() != self.ino || head_changed {
                 let repos_at = self.repos_at;
                 let adapter = self.adapter;
-                *self = Self::for_adapter(adapter); // rewritten, not appended to
+                let default_cwd = self.sink.default_cwd.clone();
+                *self = Self::with_default_cwd(adapter, &default_cwd); // rewritten, not appended to
                 self.repos_at = repos_at;
                 self.ino = md.ino();
             }
@@ -1649,7 +2341,8 @@ impl Transcript {
         });
         if read.is_err() {
             let adapter = self.adapter;
-            *self = Self::for_adapter(adapter);
+            let default_cwd = self.sink.default_cwd.clone();
+            *self = Self::with_default_cwd(adapter, &default_cwd);
             tail.clear();
         }
         // a line still being written waits for its newline before it joins the checkpoint
@@ -1708,10 +2401,14 @@ impl Transcript {
         use std::os::unix::fs::{FileExt, MetadataExt};
 
         let adapter = self.adapter;
+        let default_cwd = self.sink.default_cwd.clone();
         let st = self
             .subagents
             .entry(path.to_path_buf())
-            .or_insert_with(|| SubagentScanState::for_adapter(adapter));
+            .or_insert_with(|| SubagentScanState::for_adapter_in(adapter, &default_cwd));
+        if st.sink.default_cwd.is_empty() && !default_cwd.is_empty() {
+            st.sink.set_default_cwd(&default_cwd);
+        }
         let mut tail = Vec::new();
         let read = std::fs::File::open(path).and_then(|mut f| {
             let md = f.metadata()?;
@@ -1720,14 +2417,14 @@ impl Transcript {
                 f.read_exact_at(&mut h, 0).is_err() || h != st.head
             };
             if md.len() < st.offset || md.ino() != st.ino || head_changed {
-                *st = SubagentScanState::for_adapter(adapter);
+                *st = SubagentScanState::for_adapter_in(adapter, &default_cwd);
                 st.ino = md.ino();
             }
             f.seek(std::io::SeekFrom::Start(st.offset))?;
             f.read_to_end(&mut tail)
         });
         if read.is_err() {
-            *st = SubagentScanState::for_adapter(adapter);
+            *st = SubagentScanState::for_adapter_in(adapter, &default_cwd);
             return Vec::new();
         }
         let done = tail.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
@@ -2867,6 +3564,658 @@ mod transcript_tests {
         assert!(
             !urls.contains(&format!("file://{}", scratch_png.display())),
             "{urls:?}"
+        );
+    }
+
+    #[test]
+    fn gh_list_act_matches_cli_and_read_only_api_endpoints() {
+        assert_eq!(
+            gh_list_act(&["gh", "search", "prs", "--owner", "Cancore-io"]),
+            Some(GhListAct {
+                scope: GhListScope::PR,
+                repo: None,
+            })
+        );
+        assert_eq!(
+            gh_list_act(&["gh", "search", "issues", "--state", "open"]),
+            Some(GhListAct {
+                scope: GhListScope::ISSUE,
+                repo: None,
+            })
+        );
+        assert_eq!(
+            gh_list_act(&["gh", "pr", "list", "--repo", "acme/app"]),
+            Some(GhListAct {
+                scope: GhListScope::PR,
+                repo: Some("acme/app".into()),
+            })
+        );
+        assert_eq!(
+            gh_list_act(&["gh", "-R", "acme/app", "pr", "ls"]),
+            Some(GhListAct {
+                scope: GhListScope::PR,
+                repo: Some("acme/app".into()),
+            })
+        );
+        assert_eq!(
+            gh_list_act(&["gh", "pr", "-R", "acme/app", "status"]),
+            Some(GhListAct {
+                scope: GhListScope::PR,
+                repo: Some("acme/app".into()),
+            })
+        );
+        assert_eq!(
+            gh_list_act(&["gh", "issue", "list", "-Racme/app"]),
+            Some(GhListAct {
+                scope: GhListScope::ISSUE,
+                repo: Some("acme/app".into()),
+            })
+        );
+        assert_eq!(
+            gh_list_act(&["FOO=1", "gh", "search", "prs", "--author", "@me"]),
+            Some(GhListAct {
+                scope: GhListScope::PR,
+                repo: None,
+            })
+        );
+        assert_eq!(
+            gh_list_act(&["gh", "api", "search/issues?q=author:@me"]),
+            Some(GhListAct {
+                scope: GhListScope::BOTH,
+                repo: None,
+            })
+        );
+        assert_eq!(
+            gh_list_act(&[
+                "gh",
+                "api",
+                "-X",
+                "GET",
+                "repos/acme/app/pulls",
+                "-f",
+                "state=open"
+            ]),
+            Some(GhListAct {
+                scope: GhListScope::PR,
+                repo: Some("acme/app".into()),
+            })
+        );
+        assert_eq!(
+            gh_list_act(&["gh", "api", "repos/acme/app/issues?state=open"]),
+            Some(GhListAct {
+                scope: GhListScope::ISSUE,
+                repo: Some("acme/app".into()),
+            })
+        );
+
+        // Negative cases: non-list commands, help flags, write methods, implicit POST fields.
+        assert_eq!(gh_list_act(&["gh", "search", "repos"]), None);
+        assert_eq!(gh_list_act(&["gh", "pr", "view", "1"]), None);
+        assert_eq!(gh_list_act(&["gh", "pr", "create", "--title", "x"]), None);
+        assert_eq!(gh_list_act(&["gh", "search", "prs", "--help"]), None);
+        assert_eq!(gh_list_act(&["gh", "pr", "list", "-h"]), None);
+        assert_eq!(gh_list_act(&["echo", "gh", "search", "prs"]), None);
+        assert_eq!(
+            gh_list_act(&["gh", "api", "-X", "POST", "repos/acme/app/issues"]),
+            None
+        );
+        assert_eq!(
+            gh_list_act(&["gh", "api", "--method=DELETE", "repos/acme/app/pulls"]),
+            None
+        );
+        assert_eq!(
+            gh_list_act(&["gh", "api", "repos/acme/app/issues", "-f", "title=x"]),
+            None
+        );
+        assert_eq!(
+            gh_list_act(&["gh", "api", "repos/acme/app/pulls/123"]),
+            None
+        );
+    }
+
+    #[test]
+    fn mcp_github_call_classifies_claude_codex_agy_and_rejects_other_trackers() {
+        assert_eq!(
+            McpGithubCall::parse(
+                "mcp__github__create_pull_request",
+                &serde_json::json!({"owner":"acme","repo":"app"})
+            ),
+            Some(McpGithubCall {
+                kind: McpGithubKind::Create(GhKind::Pr),
+            })
+        );
+        assert_eq!(
+            McpGithubCall::parse(
+                "mcp__github__create_issue",
+                &serde_json::json!({"owner":"acme","repo":"app"})
+            ),
+            Some(McpGithubCall {
+                kind: McpGithubKind::Create(GhKind::Issue),
+            })
+        );
+        assert_eq!(
+            McpGithubCall::parse(
+                "mcp__github__get_pull_request",
+                &serde_json::json!({"owner":"acme","repo":"app","pull_number":8})
+            ),
+            Some(McpGithubCall {
+                kind: McpGithubKind::Item {
+                    kind: GhKind::Pr,
+                    owner: "acme".into(),
+                    repo: "app".into(),
+                    number: 8,
+                },
+            })
+        );
+        assert_eq!(
+            McpGithubCall::parse(
+                "mcp__github__get_issue",
+                &serde_json::json!({"owner":"acme","repo":"app","issue_number":9})
+            ),
+            Some(McpGithubCall {
+                kind: McpGithubKind::Item {
+                    kind: GhKind::Issue,
+                    owner: "acme".into(),
+                    repo: "app".into(),
+                    number: 9,
+                },
+            })
+        );
+        assert_eq!(
+            McpGithubCall::parse(
+                "mcp__github__list_pull_requests",
+                &serde_json::json!({"owner":"acme","repo":"app"})
+            ),
+            Some(McpGithubCall {
+                kind: McpGithubKind::List {
+                    scope: GhListScope::PR,
+                    repo: Some("acme/app".into()),
+                },
+            })
+        );
+        assert_eq!(
+            McpGithubCall::parse(
+                "mcp__github__search_issues",
+                &serde_json::json!({"q":"author:@me"})
+            ),
+            Some(McpGithubCall {
+                kind: McpGithubKind::List {
+                    scope: GhListScope::BOTH,
+                    repo: None,
+                },
+            })
+        );
+        // Agy double-encoded JSON string arguments.
+        assert_eq!(
+            McpGithubCall::parse_agy(
+                "mcp__github__get_issue",
+                &serde_json::json!({"owner":"\"acme\"","repo":"\"app\"","issue_number":"\"42\""})
+            ),
+            Some(McpGithubCall {
+                kind: McpGithubKind::Item {
+                    kind: GhKind::Issue,
+                    owner: "acme".into(),
+                    repo: "app".into(),
+                    number: 42,
+                },
+            })
+        );
+        // Non-GitHub issue trackers must be ignored.
+        assert_eq!(
+            McpGithubCall::parse(
+                "mcp__linear__list_issues",
+                &serde_json::json!({"team":"ENG"})
+            ),
+            None
+        );
+        assert_eq!(
+            McpGithubCall::parse(
+                "mcp__jira__get_issue",
+                &serde_json::json!({"project":"APP","key":"APP-12"})
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn listing_output_correlates_short_refs_and_ignores_ambiguous_or_unmentioned() {
+        // Default tabular `gh search prs` output + answer mentioning only `#3178`.
+        let mut sink = ArtifactSink::default();
+        sink.record_shell_result(
+            "gh search prs --owner Cancore-io --author @me --state open",
+            "",
+            "Cancore-io/backend\t3178\topen\tfeat(a)\nCancore-io/backend\t12\topen\tfeat(b)\nCancore-io/gitops\t12\topen\tchore(c)\nCancore-io/gitops\t99\topen\tunmentioned\n",
+            false,
+            "t1",
+        );
+        sink.record_assistant_text(
+            "Open:\n• #3178 — feat(a)\n• #3178 again and https://github.com/Cancore-io/backend/pull/3178\n• #12 ambiguous\n• Cancore-io/gitops#12 explicit\n",
+            "t2",
+        );
+        sink.end_turn();
+
+        let got: Vec<_> = sink
+            .out
+            .iter()
+            .map(|a| {
+                (
+                    a.kind.as_str(),
+                    a.url.as_str(),
+                    a.count,
+                    a.created,
+                    a.proven,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "pr",
+                    "https://github.com/Cancore-io/backend/pull/3178",
+                    1,
+                    false,
+                    true,
+                ),
+                (
+                    "pr",
+                    "https://github.com/Cancore-io/gitops/pull/12",
+                    1,
+                    false,
+                    true,
+                ),
+            ]
+        );
+
+        // Unmentioned items in `gh pr list` stdout produce zero artifacts.
+        let mut quiet = ArtifactSink::default();
+        quiet.record_shell_result(
+            "gh pr list --repo acme/app",
+            "",
+            "101\tfeat one\n102\tfeat two\n",
+            false,
+            "t1",
+        );
+        quiet.record_assistant_text("Checked the repo; nothing relevant.", "t2");
+        quiet.end_turn();
+        assert!(quiet.out.is_empty());
+
+        // An issue URL embedded in `gh pr list` output must not be harvested or correlate with `#99`.
+        let mut scoped = ArtifactSink::default();
+        scoped.record_shell_result(
+            "gh pr list --repo acme/app --json url,body",
+            "",
+            r#"[{"url":"https://github.com/acme/app/pull/50","body":"Fixes https://github.com/acme/app/issues/99"}]"#,
+            false,
+            "t1",
+        );
+        scoped.record_assistant_text("See #50 (related #99)", "t2");
+        scoped.end_turn();
+        let scoped_got: Vec<_> = scoped
+            .out
+            .iter()
+            .map(|a| (a.kind.as_str(), a.url.as_str()))
+            .collect();
+        assert_eq!(
+            scoped_got,
+            vec![("pr", "https://github.com/acme/app/pull/50")]
+        );
+    }
+
+    #[test]
+    fn agy_default_cwd_mcp_interleaving_exit_code_field_and_subagent_prs() {
+        let root = std::env::temp_dir().join(format!("pa-agy-sys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(
+            repo.join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:acme/widget.git\n",
+        )
+        .unwrap();
+
+        let logs = root.join("brain/parent-1/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let tr_path = logs.join("transcript.jsonl");
+        let lines = [
+            // Truncated command output with top-level JSON `"exit_code": 0` (no text banner).
+            r#"{"step_index":0,"type":"PLANNER_RESPONSE","created_at":"2026-12-21T10:00:00Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"gh pr view 42\""}}]}"#,
+            r#"{"step_index":1,"type":"GENERIC","exit_code":0,"created_at":"2026-12-21T10:00:01Z","content":"truncated output"}"#,
+            // Non-shell calls interleaved: read_file + mcp__github__list_pull_requests + mcp__github__get_issue.
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-12-21T10:00:02Z","tool_calls":[{"name":"read_file","args":{"Path":"\"/w/foo.rs\""}},{"name":"mcp__github__list_pull_requests","args":{"owner":"\"acme\"","repo":"\"widget\""}},{"name":"mcp__github__get_issue","args":{"owner":"\"acme\"","repo":"\"widget\"","issue_number":"\"7\""}}]}"#,
+            r#"{"step_index":3,"type":"GENERIC","created_at":"2026-12-21T10:00:03Z","content":"remote: https://github.com/quoted/noise/pull/999\n"}"#,
+            r#"{"step_index":4,"type":"GENERIC","created_at":"2026-12-21T10:00:04Z","content":"[{\"url\":\"https://github.com/acme/widget/pull/55\"}]"}"#,
+            r#"{"step_index":5,"type":"GENERIC","created_at":"2026-12-21T10:00:05Z","content":"{\"number\":7}"}"#,
+            r##"{"step_index":6,"type":"PLANNER_RESPONSE","created_at":"2026-12-21T10:00:06Z","content":"See #55"}"##,
+        ]
+        .join("\n");
+        std::fs::write(&tr_path, lines).unwrap();
+
+        let adapter = TranscriptFormat::Agy.adapter();
+        let mut tr = Transcript::with_default_cwd(adapter, repo.to_str().unwrap());
+        let got = tr.update(&tr_path);
+        let items: Vec<_> = got
+            .iter()
+            .map(|a| (a.kind.as_str(), a.url.as_str(), a.created, a.proven))
+            .collect();
+        assert_eq!(
+            items,
+            vec![
+                ("pr", "https://github.com/acme/widget/pull/42", false, true),
+                (
+                    "issue",
+                    "https://github.com/acme/widget/issues/7",
+                    false,
+                    true
+                ),
+                ("pr", "https://github.com/acme/widget/pull/55", false, true),
+            ]
+        );
+
+        #[cfg(feature = "sqlite")]
+        {
+            let child_logs = root.join("brain/child-1/.system_generated/logs");
+            std::fs::create_dir_all(&child_logs).unwrap();
+            let child_tr = child_logs.join("transcript.jsonl");
+            std::fs::write(
+                &child_tr,
+                [
+                    r#"{"step_index":0,"type":"PLANNER_RESPONSE","created_at":"2026-12-21T10:05:00Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"gh pr view 88\""}}]}"#,
+                    r#"{"step_index":1,"type":"GENERIC","exit_code":0,"created_at":"2026-12-21T10:05:01Z","content":"ok"}"#,
+                ]
+                .join("\n"),
+            )
+            .unwrap();
+            let db = root.join("conversation_summaries.db");
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    preview TEXT,
+                    last_modified_time TEXT,
+                    workspace_uris TEXT,
+                    status TEXT,
+                    parent_conversation_id TEXT,
+                    nesting_depth INTEGER,
+                    killed INTEGER
+                );
+                INSERT INTO conversation_summaries VALUES (
+                    'child-1', 'Sub', '', '2026-12-21 10:05:01+00:00',
+                    '[]', 'CASCADE_RUN_STATUS_IDLE', 'parent-1', 1, 0
+                );",
+            )
+            .unwrap();
+            drop(conn);
+
+            let with_sub = tr.update(&tr_path);
+            assert!(
+                with_sub
+                    .iter()
+                    .any(|a| a.kind == "pr" && a.url == "https://github.com/acme/widget/pull/88"),
+                "expected subagent PR #88 in {with_sub:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn codex_search_prs_and_mcp_github_calls_extract_artifacts() {
+        let dir = std::env::temp_dir().join(format!("pa-codex-gh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tr_path = dir.join("rollout.jsonl");
+
+        let data = [
+            r#"{"type":"session_meta","timestamp":"2026-12-21T10:00:00Z","payload":{"cwd":"/w"}}"#,
+            r#"{"type":"response_item","timestamp":"2026-12-21T10:00:01Z","payload":{"type":"function_call","name":"exec_command","call_id":"c1","arguments":"{\"cmd\":\"gh search prs --owner acme\"}"}}"#,
+            r#"{"type":"response_item","timestamp":"2026-12-21T10:00:02Z","payload":{"type":"function_call_output","call_id":"c1","output":"acme/web\t21\topen\tfix nav\n"}}"#,
+            r##"{"type":"response_item","timestamp":"2026-12-21T10:00:03Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Open: #21"}]}}"##,
+            r#"{"type":"event_msg","timestamp":"2026-12-21T10:01:00Z","payload":{"type":"user_message","message":"next"}}"#,
+            r#"{"type":"response_item","timestamp":"2026-12-21T10:01:01Z","payload":{"type":"function_call","name":"mcp__github__create_pull_request","call_id":"c2","arguments":"{\"owner\":\"acme\",\"repo\":\"web\"}"}}"#,
+            r#"{"type":"response_item","timestamp":"2026-12-21T10:01:02Z","payload":{"type":"function_call_output","call_id":"c2","output":"{\"html_url\":\"https://github.com/acme/web/pull/22\"}"}}"#,
+            r#"{"type":"response_item","timestamp":"2026-12-21T10:01:03Z","payload":{"type":"function_call","name":"mcp__github__list_pull_requests","call_id":"c3","arguments":"{\"owner\":\"acme\",\"repo\":\"web\"}"}}"#,
+            r#"{"type":"response_item","timestamp":"2026-12-21T10:01:04Z","payload":{"type":"function_call_output","call_id":"c3","output":"[{\"html_url\":\"https://github.com/acme/web/pull/23\"}]"}}"#,
+            r#"{"type":"response_item","timestamp":"2026-12-21T10:01:05Z","payload":{"type":"function_call","name":"mcp__github__get_issue","call_id":"c4","arguments":"{\"owner\":\"acme\",\"repo\":\"web\",\"issue_number\":24}"}}"#,
+            r#"{"type":"response_item","timestamp":"2026-12-21T10:01:06Z","payload":{"type":"function_call_output","call_id":"c4","output":"{\"number\":24}"}}"#,
+            r##"{"type":"response_item","timestamp":"2026-12-21T10:01:07Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Also #23"}]}}"##,
+        ]
+        .join("\n");
+        std::fs::write(&tr_path, data).unwrap();
+
+        let got = Transcript::for_format(TranscriptFormat::Codex).update(&tr_path);
+        let _ = std::fs::remove_dir_all(&dir);
+        let items: Vec<_> = got
+            .iter()
+            .map(|a| (a.kind.as_str(), a.url.as_str(), a.created, a.proven))
+            .collect();
+        assert_eq!(
+            items,
+            vec![
+                ("pr", "https://github.com/acme/web/pull/21", false, true),
+                ("pr", "https://github.com/acme/web/pull/22", true, true),
+                (
+                    "issue",
+                    "https://github.com/acme/web/issues/24",
+                    false,
+                    true
+                ),
+                ("pr", "https://github.com/acme/web/pull/23", false, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn claude_api_search_and_mcp_issue_calls_extract_artifacts() {
+        let dir = std::env::temp_dir().join(format!("pa-claude-gh-api-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tr_path = dir.join("s.jsonl");
+
+        let data = [
+            r#"{"type":"assistant","timestamp":"2026-12-21T10:00:00Z","cwd":"/w","message":{"content":[{"type":"tool_use","id":"c1","name":"Bash","input":{"command":"gh api search/issues?q=author:@me"}}]}}"#,
+            r#"{"type":"user","timestamp":"2026-12-21T10:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"c1","content":"{\"items\":[{\"html_url\":\"https://github.com/acme/app/pull/31\"},{\"html_url\":\"https://github.com/acme/app/issues/32\"}]}"}]}}"#,
+            r##"{"type":"assistant","timestamp":"2026-12-21T10:00:02Z","cwd":"/w","message":{"content":[{"type":"text","text":"Results: #31 and #32"}]}}"##,
+            r#"{"type":"user","timestamp":"2026-12-21T10:01:00Z","message":{"content":"issues via mcp"}}"#,
+            r#"{"type":"assistant","timestamp":"2026-12-21T10:01:01Z","cwd":"/w","message":{"content":[{"type":"tool_use","id":"c2","name":"mcp__github__create_issue","input":{"owner":"acme","repo":"app"}}]}}"#,
+            r#"{"type":"user","timestamp":"2026-12-21T10:01:02Z","message":{"content":[{"type":"tool_result","tool_use_id":"c2","content":"{\"html_url\":\"https://github.com/acme/app/issues/33\"}"}]}}"#,
+            r#"{"type":"assistant","timestamp":"2026-12-21T10:01:03Z","cwd":"/w","message":{"content":[{"type":"tool_use","id":"c3","name":"mcp__github__get_issue","input":{"owner":"acme","repo":"app","issue_number":34}}]}}"#,
+            r#"{"type":"user","timestamp":"2026-12-21T10:01:04Z","message":{"content":[{"type":"tool_result","tool_use_id":"c3","content":"{}"}]}}"#,
+            r#"{"type":"assistant","timestamp":"2026-12-21T10:01:05Z","cwd":"/w","message":{"content":[{"type":"tool_use","id":"c4","name":"mcp__github__search_issues","input":{"q":"repo:acme/app"}}]}}"#,
+            r#"{"type":"user","timestamp":"2026-12-21T10:01:06Z","message":{"content":[{"type":"tool_result","tool_use_id":"c4","content":"{\"items\":[{\"html_url\":\"https://github.com/acme/app/pull/35\"}]}"}]}}"#,
+            r##"{"type":"assistant","timestamp":"2026-12-21T10:01:07Z","cwd":"/w","message":{"content":[{"type":"text","text":"Also #35"}]}}"##,
+        ]
+        .join("\n");
+        std::fs::write(&tr_path, data).unwrap();
+
+        let got = Transcript::for_format(TranscriptFormat::Claude).update(&tr_path);
+        let _ = std::fs::remove_dir_all(&dir);
+        let items: Vec<_> = got
+            .iter()
+            .map(|a| (a.kind.as_str(), a.url.as_str(), a.created, a.proven))
+            .collect();
+        assert_eq!(
+            items,
+            vec![
+                ("pr", "https://github.com/acme/app/pull/31", false, true),
+                (
+                    "issue",
+                    "https://github.com/acme/app/issues/32",
+                    false,
+                    true
+                ),
+                ("issue", "https://github.com/acme/app/issues/33", true, true),
+                (
+                    "issue",
+                    "https://github.com/acme/app/issues/34",
+                    false,
+                    true
+                ),
+                ("pr", "https://github.com/acme/app/pull/35", false, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn agy_search_prs_turn_extracts_answer_prs_and_isolates_turns() {
+        let dir = std::env::temp_dir().join(format!("pa-agy-search-prs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tr_path = dir.join("transcript.jsonl");
+
+        let lines = [
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-21T10:00:00Z","content":"<USER_REQUEST>\nкакие у меня открытые пр?\n</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-21T10:00:01Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"gh search prs --owner Cancore-io --author @me --state open\""}}]}"#,
+            r#"{"step_index":2,"type":"GENERIC","created_at":"2026-12-21T10:00:02Z","content":"Command exited with code 0.\n\nCancore-io/backend\t3178\topen\n"}"#,
+            r#"{"step_index":3,"type":"PLANNER_RESPONSE","created_at":"2026-12-21T10:00:03Z","content":"6 open PRs:\n- [#3178](https://github.com/Cancore-io/backend/pull/3178/files)\n- https://github.com/Cancore-io/backend/pull/3147\n- https://github.com/Cancore-io/frontend-swap/pull/1416\n- https://github.com/Cancore-io/frontend-swap/pull/1405\n- https://github.com/Cancore-io/gitops/pull/729\n- https://github.com/Cancore-io/gitops/pull/726\n- https://github.com/Cancore-io/backend/pull/new/foo\n- https://github.com/Cancore-io/backend/issues/12\n"}"#,
+            r#"{"step_index":4,"type":"USER_INPUT","created_at":"2026-12-21T10:01:00Z","content":"<USER_REQUEST>\nдругой вопрос\n</USER_REQUEST>"}"#,
+            r#"{"step_index":5,"type":"PLANNER_RESPONSE","created_at":"2026-12-21T10:01:01Z","content":"BTW remember https://github.com/Cancore-io/backend/pull/9999\n"}"#,
+        ]
+        .join("\n");
+
+        let expected = vec![
+            "https://github.com/Cancore-io/backend/pull/3178",
+            "https://github.com/Cancore-io/backend/pull/3147",
+            "https://github.com/Cancore-io/frontend-swap/pull/1416",
+            "https://github.com/Cancore-io/frontend-swap/pull/1405",
+            "https://github.com/Cancore-io/gitops/pull/729",
+            "https://github.com/Cancore-io/gitops/pull/726",
+        ];
+
+        // Incremental read matches full read across line cuts.
+        let mut inc = Transcript::for_format(TranscriptFormat::Agy);
+        let bytes = lines.as_bytes();
+        for cut in [
+            bytes.len() / 3,
+            bytes.len() / 2,
+            bytes.len() * 2 / 3,
+            bytes.len(),
+        ] {
+            std::fs::write(&tr_path, &bytes[..cut]).unwrap();
+            let got = inc.update(&tr_path);
+            let mut full = Transcript::for_format(TranscriptFormat::Agy);
+            let exp = full.update(&tr_path);
+            let norm = |v: Vec<Artifact>| {
+                v.into_iter()
+                    .map(|a| (a.kind, a.url, a.count, a.created, a.proven))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(norm(got), norm(exp), "mismatch at cut {cut}");
+        }
+
+        let got = inc.update(&tr_path);
+        assert!(
+            inc.sink.last_repo.is_none(),
+            "search must not pollute last_repo"
+        );
+        let got_prs: Vec<_> = got
+            .iter()
+            .filter(|a| a.kind == "pr")
+            .map(|a| a.url.as_str())
+            .collect();
+        assert_eq!(got_prs, expected);
+        assert!(got.iter().all(|a| a.kind == "pr" && !a.created && a.proven));
+        assert_eq!(got.len(), 6, "unexpected extras: {got:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn answer_gh_items_gate_on_success_kind_and_cap() {
+        // Failed command does not unlock PR extraction.
+        let mut failed_sink = ArtifactSink::default();
+        failed_sink.record_shell_result("gh search prs", "", "HTTP 500", true, "t1");
+        failed_sink.record_assistant_text("https://github.com/acme/app/pull/1", "t2");
+        failed_sink.end_turn();
+        assert!(failed_sink.out.is_empty());
+
+        let mut gh_err_sink = ArtifactSink::default();
+        gh_err_sink.record_shell_result("gh pr list", "", "no pull requests found", false, "t1");
+        gh_err_sink.record_assistant_text("https://github.com/acme/app/pull/2", "t2");
+        gh_err_sink.end_turn();
+        assert!(gh_err_sink.out.is_empty());
+
+        // `gh issue list` unlocks only issues, not PRs.
+        let mut issue_sink = ArtifactSink::default();
+        issue_sink.record_shell_result("gh issue list", "", "#10 bug", false, "t1");
+        issue_sink.record_assistant_text(
+            "https://github.com/acme/app/issues/10 https://github.com/acme/app/pull/10",
+            "t2",
+        );
+        issue_sink.end_turn();
+        assert_eq!(
+            issue_sink
+                .out
+                .iter()
+                .map(|a| (a.kind.as_str(), a.url.as_str(), a.created, a.proven))
+                .collect::<Vec<_>>(),
+            vec![(
+                "issue",
+                "https://github.com/acme/app/issues/10",
+                false,
+                true
+            )]
+        );
+
+        // Cap at MAX_ANSWER_GH_ITEMS; duplicates increment count without consuming cap;
+        // pre-existing `created: true` stays `created: true`.
+        let mut cap_sink = ArtifactSink::default();
+        cap_sink.record_shell_result(
+            "gh pr create --title x",
+            "",
+            "https://github.com/acme/app/pull/1\n",
+            false,
+            "t0",
+        );
+        cap_sink.record_shell_result("gh search prs", "", "ok", false, "t1");
+        let mut text = String::from("https://github.com/acme/app/pull/1 ");
+        for n in 2..=65 {
+            text.push_str(&format!("https://github.com/acme/app/pull/{n} "));
+        }
+        cap_sink.record_assistant_text(&text, "t2");
+        cap_sink.end_turn();
+        assert_eq!(cap_sink.out.len(), 1 + MAX_ANSWER_GH_ITEMS);
+        let first = cap_sink
+            .out
+            .iter()
+            .find(|a| a.url == "https://github.com/acme/app/pull/1")
+            .unwrap();
+        assert!(first.created);
+        assert_eq!(first.count, 2);
+    }
+
+    #[test]
+    fn claude_list_prs_and_mcp_list_extract_answer_prs() {
+        let dir = std::env::temp_dir().join(format!("pa-claude-list-prs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tr_path = dir.join("s.jsonl");
+
+        let data = [
+            r#"{"type":"assistant","timestamp":"2026-12-21T10:00:00Z","cwd":"/w","message":{"content":[{"type":"tool_use","id":"c1","name":"Bash","input":{"command":"gh pr list --repo acme/app"}}]}}"#,
+            r##"{"type":"user","timestamp":"2026-12-21T10:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"c1","content":"#11 feat"}]}}"##,
+            r#"{"type":"assistant","timestamp":"2026-12-21T10:00:02Z","cwd":"/w","message":{"content":[{"type":"text","text":"Open: https://github.com/acme/app/pull/11"}]}}"#,
+            r#"{"type":"user","timestamp":"2026-12-21T10:01:00Z","message":{"content":"now via mcp"}}"#,
+            r#"{"type":"assistant","timestamp":"2026-12-21T10:01:01Z","cwd":"/w","message":{"content":[{"type":"tool_use","id":"c2","name":"mcp__github__list_pull_requests","input":{"owner":"acme","repo":"app"}}]}}"#,
+            r#"{"type":"user","timestamp":"2026-12-21T10:01:02Z","message":{"content":[{"type":"tool_result","tool_use_id":"c2","content":"[]"}]}}"#,
+            r#"{"type":"assistant","timestamp":"2026-12-21T10:01:03Z","cwd":"/w","message":{"content":[{"type":"text","text":"Found https://github.com/acme/app/pull/12"}]}}"#,
+        ]
+        .join("\n");
+        std::fs::write(&tr_path, data).unwrap();
+
+        let got = Transcript::for_format(TranscriptFormat::Claude).update(&tr_path);
+        let _ = std::fs::remove_dir_all(&dir);
+        let urls: Vec<_> = got
+            .iter()
+            .map(|a| (a.kind.as_str(), a.url.as_str(), a.created, a.proven))
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                ("pr", "https://github.com/acme/app/pull/11", false, true),
+                ("pr", "https://github.com/acme/app/pull/12", false, true),
+            ]
         );
     }
 }
