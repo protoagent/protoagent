@@ -707,7 +707,7 @@ fn transcript_artifacts(
         || crate::agent::AgentKind::from_name(&a.agent),
         crate::agent::for_profile,
     );
-    cached_artifacts_for_kind(&path, kind)
+    cached_artifacts_for_kind_in(&path, kind, a.cwd())
 }
 
 /// A transcript `cached_artifacts` has not been asked for in this long is dropped when another
@@ -736,6 +736,16 @@ pub fn cached_artifacts_for_kind(
     path: &std::path::Path,
     kind: crate::agent::AgentKind,
 ) -> Option<Vec<crate::extract::Artifact>> {
+    cached_artifacts_for_kind_in(path, kind, "")
+}
+
+/// Like [`cached_artifacts_for_kind`], with a session-level fallback `default_cwd` for
+/// transcript formats that omit per-command working directories.
+pub fn cached_artifacts_for_kind_in(
+    path: &std::path::Path,
+    kind: crate::agent::AgentKind,
+    default_cwd: &str,
+) -> Option<Vec<crate::extract::Artifact>> {
     use crate::extract::{Artifact, Transcript};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
@@ -744,6 +754,7 @@ pub fn cached_artifacts_for_kind(
     type Stamps = Vec<Option<(std::time::SystemTime, u64)>>;
     struct Entry {
         seen: Stamps,
+        default_cwd: String,
         transcript: Transcript,
         arts: Vec<Artifact>,
         used: Instant,
@@ -774,7 +785,8 @@ pub fn cached_artifacts_for_kind(
         Arc::clone(cache.entry(key).or_insert_with(|| {
             Arc::new(Mutex::new(Entry {
                 seen: Stamps::new(),
-                transcript: Transcript::for_adapter(adapter),
+                default_cwd: default_cwd.to_string(),
+                transcript: Transcript::with_default_cwd(adapter, default_cwd),
                 arts: Vec::new(),
                 used: Instant::now(),
             }))
@@ -782,6 +794,11 @@ pub fn cached_artifacts_for_kind(
     };
     let mut e = entry.lock().unwrap();
     e.used = Instant::now();
+    if !default_cwd.is_empty() && e.default_cwd != default_cwd {
+        e.default_cwd = default_cwd.to_string();
+        e.transcript = Transcript::with_default_cwd(adapter, default_cwd);
+        e.seen.clear();
+    }
     if e.seen != stamps {
         e.arts = e.transcript.update(path);
         e.seen = stamps;

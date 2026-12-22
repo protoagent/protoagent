@@ -135,8 +135,14 @@ client-agnostic `ArtifactSink` driven by each backend's `TranscriptAdapter::new_
 (`TranscriptParser` in `backend/{claude,agy,codex}.rs`), with `artifact_watch_files`,
 `subagent_artifact_files`, and `extra_artifact_files` hooks so adding a new client requires no
 changes to `extract.rs`, `project.rs`, or the daemon watchdog. `ArtifactSink` owns deduplication,
-`git remote` caching, final-answer links/files (`file://`, `/...`, `~/...`), shown images, shell
-`gh` / MCP proof extraction (including `-R`/`--repo` before the subcommand or verb), and
+`git remote` caching (with session `default_cwd` fallback for backends whose transcripts omit per-command
+`cwd`, and `AgyTranscript` subagent transcript scanning), final-answer links/files (`file://`,
+`/...`, `~/...`), shown images, unified `McpGithubCall` classification (PRs and issues across
+Claude, `agy`, and Codex, guarded against non-GitHub issue trackers), shell `gh` / MCP proof
+extraction (including `-R`/`--repo` before the subcommand or verb), turn-scoped list/search
+output-to-answer correlation (CLI `gh search prs|issues`, `gh pr|issue list|ls|status`, read-only
+`gh api` list/search endpoints, and MCP list/search calls, matching both full URLs and `#N` /
+`owner/repo#N` refs, capped per turn), and
 command-output PR banner recognition (`remote:`, `gh pr create`'s `Creating pull request for ...`
 and `already exists:` banners with ANSI/spinner stripping) so PRs surface even when a command line
 is truncated or wrapped in a script. `pr_step_from_shell` shares PR `"created"`/`"merged"` step

@@ -82,9 +82,14 @@ struct SlowBatch {
     wt_jobs: Vec<(Arc<Session>, PathBuf)>,
     sub_jobs: Vec<(Arc<Session>, PathBuf)>,
     sub_agy_jobs: Vec<(Arc<Session>, PathBuf, String)>,
-    codex_jobs: Vec<(Arc<Session>, String, String)>,
+    codex_jobs: Vec<(Arc<Session>, String, String, String)>,
     loop_jobs: Vec<(Arc<Session>, PathBuf)>,
-    art_jobs: Vec<(Arc<Session>, PathBuf, protoagent_core::agent::AgentKind)>,
+    art_jobs: Vec<(
+        Arc<Session>,
+        PathBuf,
+        protoagent_core::agent::AgentKind,
+        String,
+    )>,
 }
 
 impl SlowBatch {
@@ -207,7 +212,7 @@ impl Manager {
                             s.info.lock().unwrap().worktree_bytes = n;
                         }
                     }
-                    for (s, detect_dir, sid) in batch.codex_jobs {
+                    for (s, detect_dir, sid, cwd) in batch.codex_jobs {
                         if let Some(t) =
                             protoagent_core::detect::codex_transcript_in(&detect_dir, &sid)
                         {
@@ -215,6 +220,7 @@ impl Manager {
                                 Arc::clone(&s),
                                 t.clone(),
                                 protoagent_core::agent::AgentKind::Codex,
+                                cwd,
                             ));
                             if batch.tick % 10 == 0 {
                                 loop_jobs.push((s, t));
@@ -260,8 +266,8 @@ impl Manager {
                     // links and PRs come from the transcript, which no PTY read announces: the
                     // clients reload projects when a live session's set changes
                     let mut changed = false;
-                    for (s, t, kind) in art_jobs {
-                        changed |= artifacts_changed(&s.arts_sig, &t, kind);
+                    for (s, t, kind, cwd) in art_jobs {
+                        changed |= artifacts_changed(&s.arts_sig, &t, kind, &cwd);
                     }
                     if changed {
                         slow_reg.projects_changed();
@@ -376,7 +382,12 @@ impl Manager {
                                         subagents_dir,
                                     } => {
                                         sub_jobs.push((Arc::clone(s), subagents_dir));
-                                        art_jobs.push((Arc::clone(s), t.clone(), kind));
+                                        art_jobs.push((
+                                            Arc::clone(s),
+                                            t.clone(),
+                                            kind,
+                                            info.cwd().to_string(),
+                                        ));
                                         if tick % 10 == 0 {
                                             loop_jobs.push((Arc::clone(s), t));
                                         }
@@ -391,7 +402,12 @@ impl Manager {
                                             summaries_db,
                                             session_id,
                                         ));
-                                        art_jobs.push((Arc::clone(s), t.clone(), kind));
+                                        art_jobs.push((
+                                            Arc::clone(s),
+                                            t.clone(),
+                                            kind,
+                                            info.cwd().to_string(),
+                                        ));
                                         if tick % 10 == 0 {
                                             loop_jobs.push((Arc::clone(s), t));
                                         }
@@ -400,7 +416,12 @@ impl Manager {
                                         detect_dir,
                                         session_id,
                                     } => {
-                                        codex_jobs.push((Arc::clone(s), detect_dir, session_id));
+                                        codex_jobs.push((
+                                            Arc::clone(s),
+                                            detect_dir,
+                                            session_id,
+                                            info.cwd().to_string(),
+                                        ));
                                     }
                                     WatchdogTranscriptSpec::None => {}
                                 }
@@ -587,9 +608,11 @@ fn artifacts_changed(
     sig: &AtomicU64,
     t: &std::path::Path,
     kind: protoagent_core::agent::AgentKind,
+    default_cwd: &str,
 ) -> bool {
     use std::hash::{Hash, Hasher};
-    let arts = protoagent_core::project::cached_artifacts_for_kind(t, kind).unwrap_or_default();
+    let arts = protoagent_core::project::cached_artifacts_for_kind_in(t, kind, default_cwd)
+        .unwrap_or_default();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     arts.hash(&mut h);
     let now = h.finish().max(1);
@@ -625,12 +648,15 @@ mod tests {
         std::fs::write(&t, write("/w/a.md")).unwrap();
         let sig = AtomicU64::default();
         let kind = protoagent_core::agent::AgentKind::Claude;
-        assert!(!artifacts_changed(&sig, &t, kind), "the first look records");
-        assert!(!artifacts_changed(&sig, &t, kind), "nothing new");
+        assert!(
+            !artifacts_changed(&sig, &t, kind, ""),
+            "the first look records"
+        );
+        assert!(!artifacts_changed(&sig, &t, kind, ""), "nothing new");
         let mut f = std::fs::OpenOptions::new().append(true).open(&t).unwrap();
         std::io::Write::write_all(&mut f, write("/w/b.md").as_bytes()).unwrap();
-        assert!(artifacts_changed(&sig, &t, kind), "a new file artifact");
-        assert!(!artifacts_changed(&sig, &t, kind), "said once");
+        assert!(artifacts_changed(&sig, &t, kind, ""), "a new file artifact");
+        assert!(!artifacts_changed(&sig, &t, kind, ""), "said once");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

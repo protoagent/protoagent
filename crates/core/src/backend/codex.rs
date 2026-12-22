@@ -8,7 +8,7 @@ use crate::activity::{self, Activity, Subagent};
 use crate::agent::{AgentCaps, AgentKind};
 use crate::command_tracker::CommandTracker;
 use crate::detect::{self, AgentSession, Marker, TitlesAndTurns};
-use crate::extract::{ArtifactSink, TranscriptParser};
+use crate::extract::{ArtifactSink, McpGithubCall, TranscriptParser};
 use crate::profiles::Profile;
 use crate::storage::{ClientStorage, CodexStorage};
 use crate::store::Assignment;
@@ -123,6 +123,7 @@ impl ConversationStore for CodexStore {
 enum CodexCall {
     Shell(String),
     SessionStdin(String),
+    McpGithub(McpGithubCall),
 }
 
 #[derive(Clone, Default)]
@@ -209,6 +210,20 @@ impl TranscriptParser for CodexArtifactParser {
                             if let Some(sid) = codex_session_id(raw_args, &p["arguments"]) {
                                 self.cmds.insert(call_id, CodexCall::SessionStdin(sid));
                             }
+                        } else if !call_id.is_empty() {
+                            let parsed_args;
+                            let args_val = if p["arguments"].is_object() {
+                                Some(&p["arguments"])
+                            } else {
+                                parsed_args =
+                                    serde_json::from_str::<serde_json::Value>(raw_args).ok();
+                                parsed_args.as_ref()
+                            };
+                            if let Some(args) = args_val {
+                                if let Some(call) = McpGithubCall::parse(name, args) {
+                                    self.cmds.insert(call_id, CodexCall::McpGithub(call));
+                                }
+                            }
                         }
                     }
                     Some("function_call_output" | "custom_tool_call_output") => {
@@ -238,6 +253,10 @@ impl TranscriptParser for CodexArtifactParser {
                                     } else {
                                         sink.record_command_output(output, ts);
                                     }
+                                }
+                                CodexCall::McpGithub(call) => {
+                                    let is_err = codex_output_failed(output);
+                                    sink.record_mcp_github(&call, output, is_err, ts);
                                 }
                             }
                         } else {
