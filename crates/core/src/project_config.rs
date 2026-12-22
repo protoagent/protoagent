@@ -2571,6 +2571,9 @@ mod tests {
                 requires: Vec::new(),
                 verdict: false,
                 sandbox: None,
+                parallel: None,
+                join: crate::pipeline::JoinPolicy::Collect,
+                model: None,
             }],
         };
 

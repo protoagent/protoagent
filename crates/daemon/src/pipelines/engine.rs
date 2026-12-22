@@ -230,60 +230,64 @@ impl Engine {
             let Some(run) = self.active.get(&path) else {
                 continue;
             };
-            let (StepState::Running { assignment, .. }, had_pending_input) = (
-                &run.steps[run.cursor].state,
-                run.steps[run.cursor].pending_input.is_some(),
-            ) else {
-                continue;
-            };
-            let assignment = assignment.clone();
-            // a few fields, not a clone of the whole `SessionInfo`
-            let (ev, alive, idle, waiting, turn_seq) = match self.m.reg.get(&assignment) {
-                Ok(s) => {
-                    let (status, idle, waiting, exit_code, turn_seq) = s.step_state();
-                    let alive = matches!(status, Status::Running | Status::Restarting);
-                    (
-                        Event::Session {
-                            assignment: assignment.clone(),
+            let g = protoagent_core::pipeline::group_range(&run.pipeline.steps, run.cursor);
+            let running_members: Vec<(String, bool)> = g
+                .filter_map(|idx| match &run.steps[idx].state {
+                    StepState::Running { assignment, .. } => {
+                        Some((assignment.clone(), run.steps[idx].pending_input.is_some()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for (assignment, had_pending_input) in running_members {
+                // a few fields, not a clone of the whole `SessionInfo`
+                let (ev, alive, idle, waiting, turn_seq) = match self.m.reg.get(&assignment) {
+                    Ok(s) => {
+                        let (status, idle, waiting, exit_code, turn_seq) = s.step_state();
+                        let alive = matches!(status, Status::Running | Status::Restarting);
+                        (
+                            Event::Session {
+                                assignment: assignment.clone(),
+                                alive,
+                                idle,
+                                waiting,
+                                exit_code: Some(exit_code),
+                            },
                             alive,
                             idle,
                             waiting,
-                            exit_code: Some(exit_code),
+                            turn_seq,
+                        )
+                    }
+                    // the session was deleted under the run
+                    Err(_) => (
+                        Event::Session {
+                            assignment: assignment.clone(),
+                            alive: false,
+                            idle: false,
+                            waiting: false,
+                            exit_code: None,
                         },
-                        alive,
-                        idle,
-                        waiting,
-                        turn_seq,
-                    )
+                        false,
+                        false,
+                        false,
+                        0,
+                    ),
+                };
+                if !alive {
+                    self.capture_tree(&path);
                 }
-                // the session was deleted under the run
-                Err(_) => (
-                    Event::Session {
-                        assignment: assignment.clone(),
-                        alive: false,
-                        idle: false,
-                        waiting: false,
-                        exit_code: None,
-                    },
-                    false,
-                    false,
-                    false,
-                    0,
-                ),
-            };
-            if !alive {
-                self.capture_tree(&path);
+                self.feed(&path, ev);
+                self.check_idle_handoff(
+                    &path,
+                    &assignment,
+                    alive,
+                    idle,
+                    waiting,
+                    turn_seq,
+                    had_pending_input,
+                );
             }
-            self.feed(&path, ev);
-            self.check_idle_handoff(
-                &path,
-                &assignment,
-                alive,
-                idle,
-                waiting,
-                turn_seq,
-                had_pending_input,
-            );
         }
     }
 

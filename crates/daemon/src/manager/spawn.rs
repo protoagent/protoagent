@@ -63,6 +63,7 @@ impl Manager {
         );
         let mut step_run_dir: Option<std::path::PathBuf> = None;
         let mut ctl_sock: Option<std::path::PathBuf> = None;
+        let mut read_only_workdir = false;
         if let Some(a) = assignment.as_ref().filter(|a| !a.run.is_empty()) {
             let run_dir = std::path::Path::new(&a.workdir)
                 .join(".protoagent/runs")
@@ -94,6 +95,7 @@ impl Manager {
                             .iter()
                             .position(|s| s.state.assignment() == Some(a.id.as_str()))
                     }?;
+                    read_only_workdir = r.pipeline.steps[idx].parallel.is_some();
                     r.steps.get(idx).map(|s| s.attempt)
                 })
                 .unwrap_or(0);
@@ -173,6 +175,7 @@ impl Manager {
                 writable_paths,
                 readonly_paths,
                 extra_env_allowlist: profile.sandbox_env.clone(),
+                read_only_workdir,
                 bwrap_bin: None,
             }
         });

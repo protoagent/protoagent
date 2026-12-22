@@ -53,6 +53,9 @@ pub struct SandboxPolicy {
     pub readonly_paths: Vec<PathBuf>,
     /// Extra host env var names permitted in addition to [`ENV_ALLOWLIST`] (e.g. from profile).
     pub extra_env_allowlist: Vec<String>,
+    /// Mount `workdir` read-only (used for parallel fan-out audit/review steps so members cannot
+    /// overwrite each other). `run_dir` and `ctl_sock` remain writable.
+    pub read_only_workdir: bool,
     /// Override `bwrap` binary path (used by tests to simulate a missing binary).
     pub bwrap_bin: Option<PathBuf>,
 }
@@ -160,7 +163,12 @@ pub fn macos_seatbelt_profile(policy: &SandboxPolicy) -> String {
         ));
     }
     let wd = sbpl_escape(&canonical_or_orig(&policy.workdir).to_string_lossy());
-    lines.push(format!("(allow file-read* file-write* (subpath \"{wd}\"))"));
+    if policy.read_only_workdir {
+        lines.push(format!("(allow file-read* (subpath \"{wd}\"))"));
+        lines.push(format!("(deny file-write* (subpath \"{wd}\"))"));
+    } else {
+        lines.push(format!("(allow file-read* file-write* (subpath \"{wd}\"))"));
+    }
     if let Some(rd) = &policy.run_dir {
         let p = sbpl_escape(&canonical_or_orig(rd).to_string_lossy());
         lines.push(format!("(allow file-read* file-write* (subpath \"{p}\"))"));
@@ -174,6 +182,34 @@ pub fn macos_seatbelt_profile(policy: &SandboxPolicy) -> String {
         lines.push(format!("(allow file-read* (subpath \"{p}\"))"));
     }
     lines.join("\n")
+}
+
+/// Checks whether the platform OS sandbox runtime (`bwrap` on Linux, `/usr/bin/sandbox-exec` on
+/// macOS) is installed and available.
+pub fn sandbox_runtime_available() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        if crate::find_in_path("bwrap").is_some() {
+            Ok(())
+        } else {
+            Err("sandbox = true requires bubblewrap (`bwrap`) on Linux, but `bwrap` was not found in PATH".into())
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if Path::new("/usr/bin/sandbox-exec").is_file() {
+            Ok(())
+        } else {
+            Err(
+                "sandbox = true requires `/usr/bin/sandbox-exec` on macOS, but it was not found"
+                    .into(),
+            )
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Err("OS sandbox is not supported on this platform".into())
+    }
 }
 
 /// Wraps `sh -c <cmd_line>` inside the platform OS sandbox with a secret-free environment.
@@ -287,7 +323,19 @@ fn wrap_platform(
             args.push(s);
         }
     };
-    bind_rw(&mut args, &policy.workdir);
+    let bind_ro = |args: &mut Vec<String>, p: &Path| {
+        if p.exists() {
+            let s = canonical_or_orig(p).to_string_lossy().into_owned();
+            args.push("--ro-bind".into());
+            args.push(s.clone());
+            args.push(s);
+        }
+    };
+    if policy.read_only_workdir {
+        bind_ro(&mut args, &policy.workdir);
+    } else {
+        bind_rw(&mut args, &policy.workdir);
+    }
     if let Some(rd) = &policy.run_dir {
         bind_rw(&mut args, rd);
     }
@@ -368,6 +416,7 @@ mod tests {
             writable_paths: Vec::new(),
             readonly_paths: Vec::new(),
             extra_env_allowlist: Vec::new(),
+            read_only_workdir: false,
             bwrap_bin: None,
         }
     }
@@ -509,5 +558,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         assert!(ok, "bwrap script failed: {stderr}");
         assert!(work_ok && run_ok);
+    }
+
+    #[test]
+    fn macos_seatbelt_profile_supports_read_only_workdir() {
+        let mut p = sample_policy(Path::new("/tmp/sb-ro"));
+        p.read_only_workdir = true;
+        let sbpl = macos_seatbelt_profile(&p);
+        assert!(sbpl.contains("(allow file-read* (subpath \"/tmp/sb-ro/proj\"))"));
+        assert!(sbpl.contains("(deny file-write* (subpath \"/tmp/sb-ro/proj\"))"));
+        assert!(sbpl.contains(
+            "(allow file-read* file-write* (subpath \"/tmp/sb-ro/proj/.protoagent/runs/r1\"))"
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bwrap_read_only_workdir_blocks_repo_writes_but_allows_run_dir() {
+        let base = std::env::temp_dir().join(format!("pa-sb-ro-linux-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut p = sample_policy(&base);
+        p.read_only_workdir = true;
+        std::fs::create_dir_all(&p.protoagent_home).expect("mkdir home");
+        std::fs::create_dir_all(&p.user_home).expect("mkdir user");
+        std::fs::create_dir_all(p.run_dir.as_ref().unwrap()).expect("mkdir run_dir");
+        std::fs::write(p.workdir.join("tracked.txt"), "hello\n").expect("write tracked");
+
+        let script = format!(
+            concat!(
+                "set -e; ",
+                "test -f tracked.txt; ",
+                "! (echo bad > work.out 2>/dev/null); ",
+                "echo ok > \"{rd}/handoff.md\""
+            ),
+            rd = p.run_dir.as_ref().unwrap().display(),
+        );
+        let wrapped = wrap_shell_command(&p, &script, &[]).expect("wrap");
+        let mut cmd = std::process::Command::new(&wrapped.program);
+        cmd.args(&wrapped.args).env_clear();
+        for (k, v) in &wrapped.env {
+            cmd.env(k, v);
+        }
+        let out = crate::output(&mut cmd).expect("run bwrap");
+        let ok = out.status.success();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let work_blocked = !p.workdir.join("work.out").exists();
+        let run_ok = p.run_dir.as_ref().unwrap().join("handoff.md").exists();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(ok, "bwrap ro script failed: {stderr}");
+        assert!(work_blocked && run_ok);
     }
 }

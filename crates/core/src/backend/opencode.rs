@@ -36,6 +36,15 @@ impl CliAdapter for OpencodeCli {
     fn format_cmd_suffix(&self, assignment: &Assignment, fresh: bool) -> String {
         format_default_cmd_suffix(AgentKind::Opencode, assignment, fresh, |flag, _| flag)
     }
+
+    fn model_args(&self, model: &str) -> Vec<String> {
+        let m = model.trim();
+        if m.is_empty() {
+            Vec::new()
+        } else {
+            vec!["--model".into(), m.to_string()]
+        }
+    }
 }
 
 struct OpencodeStore;

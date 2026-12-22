@@ -22,6 +22,9 @@ fn step(id: &str, kind: StepKind) -> Step {
         requires: Vec::new(),
         verdict: false,
         sandbox: None,
+        parallel: None,
+        join: protoagent_core::pipeline::JoinPolicy::Collect,
+        model: None,
     }
 }
 
@@ -1364,4 +1367,115 @@ fn verdict_step_enforces_verdict_and_routes_findings_to_feedback() {
     let (ok_skip, acts) = next(&bad_req, &Event::Recover);
     assert_eq!(ok_skip.state, RunState::Running);
     assert_eq!(kinds(&acts), ["create"]);
+}
+
+#[test]
+fn parallel_group_fans_out_waits_for_join_and_aggregates_handoffs_and_findings() {
+    let mut a0 = agent("audit-claude");
+    a0.parallel = Some("audit".into());
+    a0.join = protoagent_core::pipeline::JoinPolicy::Collect;
+    a0.verdict = true;
+    a0.model = Some("opus".into());
+    let mut a1 = agent("audit-codex");
+    a1.parallel = Some("audit".into());
+    a1.join = protoagent_core::pipeline::JoinPolicy::Collect;
+    a1.verdict = true;
+    a1.model = Some("gpt-5.4".into());
+    let fix = Step {
+        id: "fix".into(),
+        kind: StepKind::Agent {
+            agent: "claude".into(),
+            args: vec![],
+            prompt: "Handoffs:\n{handoffs}\nFindings:\n{findings}".into(),
+            mem_max: String::new(),
+        },
+        timeout: None,
+        on_fail: None,
+        max_attempts: None,
+        headless: false,
+        requires: vec![],
+        verdict: false,
+        sandbox: None,
+        parallel: None,
+        join: protoagent_core::pipeline::JoinPolicy::Collect,
+        model: Some("opus".into()),
+    };
+    let r = new_run(vec![a0, a1, fix]);
+    let (r, acts) = next(&r, &Event::Recover);
+    let creates: Vec<_> = acts
+        .iter()
+        .filter_map(|x| match x {
+            Action::CreateStep { step, spec } => Some((*step, spec)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        creates.len(),
+        2,
+        "both parallel members must start together"
+    );
+    assert_eq!(creates[0].0, 0);
+    assert_eq!(creates[1].0, 1);
+    assert!(creates[0]
+        .1
+        .args
+        .windows(2)
+        .any(|w| w == ["--model", "opus"]));
+    assert!(creates[1]
+        .1
+        .args
+        .windows(2)
+        .any(|w| w == ["--model", "gpt-5.4"]));
+
+    // Move both into Running.
+    let mut r = r;
+    for idx in [0usize, 1] {
+        r.steps[idx].state = StepState::Running {
+            assignment: a(idx),
+            since: T0.into(),
+        };
+    }
+
+    // audit-codex (idx 1) finishes first with reject -> must WAIT for audit-claude (idx 0)!
+    let (r, _) = next(
+        &r,
+        &Event::Verdict {
+            assignment: a(1),
+            verdict: protoagent_core::pipeline::verdict::Verdict {
+                ok: false,
+                findings: vec!["b.rs:20 codex issue".into()],
+            },
+        },
+    );
+    let (r, acts) = next(&r, &handoff(1));
+    assert_eq!(
+        r.cursor, 0,
+        "group must not advance until all members finish"
+    );
+    assert!(acts.is_empty(), "{acts:?}");
+
+    // audit-claude (idx 0) finishes second -> join advances to `fix` (idx 2) with deterministic order!
+    let (r, _) = next(
+        &r,
+        &Event::Verdict {
+            assignment: a(0),
+            verdict: protoagent_core::pipeline::verdict::Verdict {
+                ok: false,
+                findings: vec!["a.rs:10 claude issue".into()],
+            },
+        },
+    );
+    let (r, acts) = next(&r, &handoff(0));
+    assert_eq!(r.cursor, 2);
+    let Action::CreateStep { step: 2, spec } = &acts[0] else {
+        panic!("expected CreateStep for fix, got {acts:?}");
+    };
+    assert!(spec.prompt.contains("handoff-audit-claude.md"));
+    assert!(spec.prompt.contains("handoff-audit-codex.md"));
+    let pos_claude = spec.prompt.find("a.rs:10 claude issue").unwrap();
+    let pos_codex = spec.prompt.find("b.rs:20 codex issue").unwrap();
+    assert!(
+        pos_claude < pos_codex,
+        "findings order must follow step indices, not completion order"
+    );
 }
