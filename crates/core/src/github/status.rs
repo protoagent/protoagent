@@ -325,7 +325,7 @@ pub fn classify(pr: &Status, me: &str, branch: &str, since: &str, created: bool)
         || (by_me && (created || (branch.is_empty() && opened_since)))
     {
         Relation::Authored
-    } else if mine.is_some() {
+    } else if !by_me && mine.is_some() {
         Relation::Reviewed
     } else {
         Relation::Viewed
@@ -621,6 +621,13 @@ pub(super) mod tests {
             classify(&pr(pending), "me", "x", "", false).relation,
             Relation::Viewed
         );
+        // commenting on own pre-existing PR does not make us a reviewer
+        let own_comment = r#"{"state":"OPEN","headRefName":"other","author":{"login":"me"},
+            "createdAt":"2026-10-26T09:00:00Z",
+            "reviews":{"nodes":[{"author":{"login":"me"},"state":"COMMENTED","submittedAt":"2026-10-27T09:00:00Z"}]},
+            "commits":{"nodes":[{"commit":{"committedDate":"2026-10-27T11:00:00Z"}}]}}"#;
+        let oc = classify(&pr(own_comment), "me", "", since, false);
+        assert_eq!((oc.relation, oc.re_review), (Relation::Viewed, false));
     }
 
     #[test]
