@@ -5,6 +5,12 @@ Related: [`../FACTORY.md`](../FACTORY.md) (§3.1 current state, §4 gaps G1–G1
 [`verification.md`](verification.md) (`requires`, `verdict`, tasks V1–V6),
 [`orchestration.md`](orchestration.md) (§6.1 session `ctl.sock` and sandbox: O1, O1b, O2).
 
+**Update (`pipeline-parallel-studio`):** contiguous parallel fan-out/fan-in groups are now supported
+via `Step.parallel` (`[a-z0-9-]+`, validated contiguous by `spec::parse`), `Step.join`
+(`collect` | `all_ok` | `majority`), and per-step `Step.model` (via `CliAdapter::model_args`),
+with `{handoffs}` and `{findings}` fan-in placeholders, `read_only_workdir` on sandboxed parallel
+steps, and synchronous pre-run validation in `core::pipeline::preflight`.
+
 **Changes since 0.2:**
 - document describes the code rather than a plan; tasks T0–T11 are summarized in a table (§9);
 - `Handoff` is a durable ack after `run.json` is written, rather than `try_send` with an immediate reply (§4);
