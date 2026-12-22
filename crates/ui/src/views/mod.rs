@@ -243,6 +243,16 @@ fn loading<'a>() -> El<'a> {
 
 // ═══ helpers ═══
 
+/// Cached handle for the embedded app icon (`crates/ui/assets/icon.png`), shared by
+/// the top header and Settings -> About.
+fn app_icon() -> iced::widget::image::Handle {
+    static ICON: std::sync::OnceLock<iced::widget::image::Handle> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        iced::widget::image::Handle::from_bytes(include_bytes!("../../assets/icon.png").as_slice())
+    })
+    .clone()
+}
+
 pub fn short(s: &str, n: usize) -> String {
     if s.chars().count() > n {
         format!(

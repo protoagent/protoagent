@@ -15,7 +15,7 @@ use theme::{
 // ═══ header (docs/ui/mockup/b4.html) ═══
 
 pub(super) fn header<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
-    let badge: El = iced::widget::image(super::settings::app_icon())
+    let badge: El = iced::widget::image(super::app_icon())
         .width(22)
         .height(22)
         .into();
