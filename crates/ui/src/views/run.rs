@@ -8,7 +8,7 @@ use components::{boxed, btn, id, label, semi, state_block, t, Block, Kind};
 use iced::widget::{column, text_input};
 use protoagent_core::pipeline::{Pipeline, Run, RunState, StepKind};
 use protoagent_protocol::RunVerb;
-use protoagent_ui_lib::pipeline_studio::{self as ps, PipelinePreset, StepPill};
+use protoagent_ui_lib::pipeline_studio::{self as ps, FindingsFilter, PipelinePreset, StepPill};
 use protoagent_ui_lib::pipeline_view::{self as pv, Panel};
 use theme::{
     FG, FG_2, FG_3, RAISED, R_L, SP1, SP2, SP3, SP4, SP5, SP_S, T_BODY, T_META, T_PAGE, T_TITLE,
@@ -88,6 +88,16 @@ pub(super) fn run_screen<'a>(app: &'a App, p: &'a ProjectState, run: &str) -> El
     if !v.branch.is_empty() {
         meta = meta.push(id(v.branch, FG_2));
     }
+    if !r.tree.is_empty() {
+        let base_s: String = r.base.chars().take(7).collect();
+        let tree_s: String = r.tree.chars().take(7).collect();
+        let label = if base_s.is_empty() {
+            format!("tree {tree_s}")
+        } else {
+            format!("{base_s} -> {tree_s}")
+        };
+        meta = meta.push(id(label, FG_3));
+    }
     meta = meta.push(id(format!("run {}", v.id), FG_3));
     // run-level actions only in the header: none once the run is over
     let mut acts = Row::new().spacing(SP2);
@@ -127,11 +137,127 @@ pub(super) fn run_screen<'a>(app: &'a App, p: &'a ProjectState, run: &str) -> El
         container(history(p, r)).width(SIDE_W),
     ]
     .spacing(SP5);
-    components::scroll(
-        column![crumb, head, components::scroll_x(graph), now_row]
-            .spacing(SP4)
-            .padding(SP5)
-            .width(Length::Fill),
+    let mut col = column![crumb, head, components::scroll_x(graph)].spacing(SP4);
+    if let Some(mf) = merged_findings_card(app, r) {
+        col = col.push(mf);
+    }
+    components::scroll(col.push(now_row).padding(SP5).width(Length::Fill))
+}
+
+/// Pipeline Studio `3B`: Merged Findings panel with consensus/client filter chips and triage.
+fn merged_findings_card<'a>(app: &'a App, r: &'a Run) -> Option<El<'a>> {
+    let merged = ps::merged_findings_for_run(r);
+    if merged.is_empty() {
+        return None;
+    }
+    let consensus_count = merged.iter().filter(|f| f.consensus).count();
+    let mut clients: Vec<String> = Vec::new();
+    for f in &merged {
+        for src in &f.found_by {
+            if !clients.iter().any(|c| c == &src.client) {
+                clients.push(src.client.clone());
+            }
+        }
+    }
+    let mut filters = Row::new().spacing(SP1).align_y(Alignment::Center);
+    filters = filters.push(components::chip(
+        &format!("All ({})", merged.len()),
+        None,
+        app.runs.findings_filter == FindingsFilter::All,
+        Msg::Run(RunMsg::SetFindingsFilter(FindingsFilter::All)),
+    ));
+    filters = filters.push(components::chip(
+        &format!("Consensus ({consensus_count})"),
+        None,
+        app.runs.findings_filter == FindingsFilter::ConsensusOnly,
+        Msg::Run(RunMsg::SetFindingsFilter(FindingsFilter::ConsensusOnly)),
+    ));
+    for c in clients {
+        let active = app.runs.findings_filter == FindingsFilter::ByClient(c.clone());
+        let cnt = merged
+            .iter()
+            .filter(|f| f.found_by.iter().any(|s| s.client == c))
+            .count();
+        filters = filters.push(components::chip(
+            &format!("{c} ({cnt})"),
+            None,
+            active,
+            Msg::Run(RunMsg::SetFindingsFilter(FindingsFilter::ByClient(c))),
+        ));
+    }
+    let visible = ps::filter_merged_findings(
+        &merged,
+        &app.runs.findings_filter,
+        &app.runs.dismissed_findings,
+    );
+    let mut rows = column![].spacing(SP1);
+    if visible.is_empty() {
+        rows = rows.push(t("No findings match the current filter.", T_META, FG_3));
+    } else {
+        for (idx, f) in visible {
+            let (mark, badge) = if f.consensus {
+                (Some(SessionState::Error), "consensus")
+            } else {
+                (None, "solo")
+            };
+            let mut badge_inner = Row::new().spacing(SP_S).align_y(Alignment::Center);
+            if let Some(m) = mark {
+                badge_inner = badge_inner.push(components::state_mark(m));
+            }
+            badge_inner = badge_inner.push(t(badge, T_META, if f.consensus { FG } else { FG_2 }));
+            let mut line = Row::new().spacing(SP2).align_y(Alignment::Center);
+            line = line.push(
+                boxed(badge_inner, theme::OVERLAY, iced::Color::TRANSPARENT, R_L)
+                    .padding([SP1, SP2]),
+            );
+            for src in &f.found_by {
+                let tag = if src.model.is_empty() {
+                    src.client.clone()
+                } else {
+                    format!("{} · {}", src.client, src.model)
+                };
+                line = line.push(
+                    boxed(
+                        t(tag, T_META, FG_2),
+                        theme::OVERLAY,
+                        iced::Color::TRANSPARENT,
+                        R_L,
+                    )
+                    .padding([SP1, SP2]),
+                );
+            }
+            let text = f.canonical.to_line();
+            line = line
+                .push(container(t(text, T_META, FG).font(theme::MONO)).width(Length::Fill))
+                .push(btn(
+                    "Dismiss",
+                    Kind::Quiet,
+                    false,
+                    None,
+                    Msg::Run(RunMsg::ToggleDismissFinding(idx)),
+                ));
+            rows = rows.push(line);
+        }
+    }
+    Some(
+        boxed(
+            column![
+                row![
+                    semi("Merged findings", T_TITLE, FG),
+                    container(filters).width(Length::Fill),
+                ]
+                .spacing(SP3)
+                .align_y(Alignment::Center),
+                rows,
+            ]
+            .spacing(SP2),
+            RAISED,
+            theme::LINE_2,
+            R_L,
+        )
+        .padding(SP3)
+        .width(Length::Fill)
+        .into(),
     )
 }
 
