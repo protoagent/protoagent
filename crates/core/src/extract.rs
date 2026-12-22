@@ -1534,6 +1534,9 @@ impl TurnGhListing {
             } else {
                 GhKind::Issue
             };
+            if !scope.allows(kind) {
+                continue;
+            }
             if let Ok(number) = caps[3].parse::<u64>() {
                 self.push(kind, &caps[1], number);
             }
@@ -1563,7 +1566,8 @@ impl TurnGhListing {
                 }
                 // 3a. Tabular `gh pr|issue list` line: `[#]<num>\t...`.
                 if let Some(r) = default_repo {
-                    let num_tok = r_trim_hash(r_trim_ws(col0));
+                    let col0_trimmed = col0.trim();
+                    let num_tok = col0_trimmed.strip_prefix('#').unwrap_or(col0_trimmed);
                     if !num_tok.is_empty() && num_tok.bytes().all(|b| b.is_ascii_digit()) {
                         if let Ok(number) = num_tok.parse::<u64>() {
                             self.push(kind, r, number);
@@ -1591,14 +1595,6 @@ impl TurnGhListing {
             }
         }
     }
-}
-
-fn r_trim_ws(s: &str) -> &str {
-    s.trim()
-}
-
-fn r_trim_hash(s: &str) -> &str {
-    s.strip_prefix('#').unwrap_or(s)
 }
 
 /// A `gh` answer that names no PR even if the exit code got lost in a pipe.
@@ -3843,6 +3839,27 @@ mod transcript_tests {
         quiet.record_assistant_text("Checked the repo; nothing relevant.", "t2");
         quiet.end_turn();
         assert!(quiet.out.is_empty());
+
+        // An issue URL embedded in `gh pr list` output must not be harvested or correlate with `#99`.
+        let mut scoped = ArtifactSink::default();
+        scoped.record_shell_result(
+            "gh pr list --repo acme/app --json url,body",
+            "",
+            r#"[{"url":"https://github.com/acme/app/pull/50","body":"Fixes https://github.com/acme/app/issues/99"}]"#,
+            false,
+            "t1",
+        );
+        scoped.record_assistant_text("See #50 (related #99)", "t2");
+        scoped.end_turn();
+        let scoped_got: Vec<_> = scoped
+            .out
+            .iter()
+            .map(|a| (a.kind.as_str(), a.url.as_str()))
+            .collect();
+        assert_eq!(
+            scoped_got,
+            vec![("pr", "https://github.com/acme/app/pull/50")]
+        );
     }
 
     #[test]
