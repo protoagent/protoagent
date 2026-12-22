@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.28] - 2026-12-22
+
+### Highlights
+- **Pipeline Studio — Create preset panel, Step Inspector & Merged Findings:** create `.protoagent/pipelines/<name>.toml` directly from the Pipelines screen (`+ New`) with starter presets and live graph preview, click any step node to inspect pills and cached preflight warnings, and triage rejecting verdicts on the Run screen via the **Merged findings** panel (`All`/`Consensus`/per-client filters, attribution badges, run-scoped `Dismiss`, and `base -> tree` SHA badge).
+- **GitHub list/search & MCP PR/issue artifact extraction:** PRs and issues returned by `gh search`, `gh pr|issue list|status`, read-only `gh api`, and GitHub MCP tools are now harvested and correlated into the Inspector's Artifacts tab across Claude Code, `agy` (including subagent transcripts), and Codex.
+- **Colored header app icon & inline restart error reporting:** replaced the monochrome brand badge in the top header with the full-color ProtoAgent icon, and routed `SessionMsg::Restart` failures into the inline terminal pane header error banner.
+
+### Upgrade Notes
+- Restart your local daemon (`protoagent daemon --restart`) and update remote SSH nodes (`curl -fsSL https://protoagent.app/install.sh | sh -s -- --node`) to pick up daemon-side transcript `default_cwd` propagation and `agy` subagent artifact watching (`#864`).
+
+### Added
+- Wire interactive Pipeline Studio `1B` preset creator (`+ New`, 4 starter presets, live `pipeline_graph` preview, daemon `WriteFile` save + refresh, including creating a project's first pipeline) and `2B` clickable Step Inspector with entity/broken-ref pills and off-`view()` cached `preflight` warnings ([#862](https://github.com/protoagent/protoagent/pull/862)).
+- Wire `3B` **Merged findings** panel into the pipeline run view with `All`/`Consensus`/per-client filter chips, attribution and consensus badges, run-scoped `Dismiss` triage, and short `base -> tree` SHA header badge ([#863](https://github.com/protoagent/protoagent/pull/863)).
+
+### Changed
+- Use the official colored `icon.png` (22×22) in the top header via a shared `views::app_icon()` cached handle, update `packaging/brand/README.md`, and refresh affected UI snapshot baselines ([#865](https://github.com/protoagent/protoagent/pull/865)).
+- Trim dev/test build artifact sizes by setting `debug = "line-tables-only"` in `[profile.dev]` and `debug = 0` for third-party dependencies in `[profile.dev.package."*"]` ([#866](https://github.com/protoagent/protoagent/pull/866)).
+
+### Stability & Bug Fixes
+- Extract GitHub CLI list/search (`gh search`, `gh pr|issue list|status`, read-only `gh api`) and GitHub MCP PR/issue artifacts via turn-scoped output-to-answer correlation (`TurnGhListing`, `McpGithubCall`, `GhListScope`) across Claude Code, `agy` (including subagents), and Codex, and propagate session `default_cwd` through daemon transcript polling ([#864](https://github.com/protoagent/protoagent/pull/864)).
+- Clear stale `resume_err` on `SessionMsg::Restart` and surface restart failures inline in the terminal pane header via `TermMsg::ResumeErr` ([#867](https://github.com/protoagent/protoagent/pull/867)).
+
 ## [0.8.27] - 2026-12-22
 
 ### Highlights
@@ -171,6 +193,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Address remaining post-audit follow-ups across core, daemon, and UI ([#806](https://github.com/protoagent/protoagent/pull/806)).
 - Resolve macOS CI failures: scope GitHub poller `Condvar` per `Poller`, avoid `setsockopt(SO_RCVTIMEO/SO_SNDTIMEO)` after peer close in `attach_lag` and `Connection::handshake`, and route remaining daemon test `git` helpers through `protoagent_sys::output` ([#807](https://github.com/protoagent/protoagent/pull/807)).
 
+[0.8.28]: https://github.com/protoagent/protoagent/compare/v0.8.27...v0.8.28
 [0.8.27]: https://github.com/protoagent/protoagent/compare/v0.8.26...v0.8.27
 [0.8.26]: https://github.com/protoagent/protoagent/compare/v0.8.25...v0.8.26
 [0.8.25]: https://github.com/protoagent/protoagent/compare/v0.8.24...v0.8.25
