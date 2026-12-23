@@ -448,7 +448,7 @@ frame at 120 Hz) or 4K / multiple large panes hit an upload bottleneck.
 Open (#317):
 - [x] same `frame_lock_bench` on Mac (Metal), with hardware in the table header;
 - [x] alternate screen with in-place redraw (opencode): fraction of rows in damage per frame and
-      `prepare` under full rebuild — below, on Linux; not yet measured on Mac.
+      `prepare` under full rebuild — below, on Linux and Mac (Apple M1, Metal).
 
 #### Alternate screen, in-place redraw (2026-12-13)
 
@@ -475,12 +475,17 @@ The full rebuild of the pane on every frame, all scenarios and runs: `draw` p50 
 p99 0.15–0.44 ms; `prepare` (encode + upload) p50 0.39–0.70 ms, p99 0.42–0.94 ms. The spread
 follows the machine's load, not the scenario.
 
+Same bench on Mac (2026-12-23): `main`, release, Apple M1 (Metal), headless wgpu, three runs.
+Damage counts were identical. Across all scenarios and runs: `draw` p50 0.23–0.24 ms, p99
+0.24–0.31 ms; `prepare` (encode + upload) p50 0.43–0.44 ms, p99 0.46–0.61 ms (total at most
+~0.9 ms at p99, ~11% of a frame at 120 Hz).
+
 So the alt-screen case is the one where damage tracking would apply: most frames damage 1 of
 63 lines, and only a frame that moves the text damages the whole area (60 lines by `diff`, full
 damage by `decstbm`). The full rebuild + upload costs at most ~1.4 ms at p99 (`draw` +
 `prepare`, 17% of a frame at 120 Hz) on this machine, under the 4 ms threshold above, so the
 decision stands.
 
-Still open (#317): the same bench on the Mac (Apple M1, Metal); the M1 table above is for
-`frame_lock_bench` only. A recording of a real opencode session would replace the synthetic
-streams.
+Both Linux and Mac (Apple M1, Metal) measurements are now recorded (#317) and confirm the
+decision not to implement damage tracking. A recording of a real opencode session can replace
+the synthetic streams if this is ever revisited.

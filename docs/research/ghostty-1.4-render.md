@@ -6,6 +6,10 @@ Date: 2026-10-31. Comparison baseline: `crates/ui/src/termw/gpu.rs` at `ca96c22`
 instance encoding — `termw/gpu/encode.rs`, atlas — `termw/gpu/atlas.rs`, shader and
 pipeline — `termw/gpu/pipeline.rs`.
 
+> **Status:** Recommendations #1 (moving `build_frame` out of the `TermShared` lock, zero-alloc
+> `Run`, and `prof` metrics) and #6 (`terminal-render.md` §8 libghostty timeline) were implemented
+> on 2026-10-31; see `docs/components/terminal-render.md` §9 for before/after benchmarks.
+
 **Release exists:** Ghostty 1.4.0 shipped on 2026-10-27
 ([release notes](https://ghostty.org/docs/install/release-notes/1-4-0), tag `v1.4.0`,
 milestone 1.4.0: 1299 closed issues). Ghostty numbers below are taken from these notes and PRs.
