@@ -165,8 +165,7 @@ impl App {
                 }
                 if was_focused {
                     let proj_tab = SessionKey::project(&project);
-                    self.ws.open(&project, &proj_tab, None);
-                    self.screen = Screen::Terminal;
+                    self.open_tool_tab(&project, &proj_tab);
                 } else if matches!(&self.screen, Screen::Run(p, r) if *p == project && *r == run) {
                     self.screen = Screen::Project(project.clone());
                 }
