@@ -45,6 +45,8 @@ pub struct RailUi {
     pub project_order: Vec<ProjectKey>,
     pub pinned: std::collections::BTreeSet<ProjectKey>,
     pub collapsed: std::collections::BTreeSet<ProjectKey>,
+    /// rail / history: pipeline runs expanded to show their step sessions (collapsed by default)
+    pub expanded_runs: std::collections::BTreeSet<(ProjectKey, String)>,
     /// rail tree: nodes folded to their header (`UiState::folded_nodes`)
     pub folded_nodes: std::collections::BTreeSet<NodeId>,
     /// session key → colour tag (`UiState::tab_colors` stores local entries by bare id)

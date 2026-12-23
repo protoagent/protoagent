@@ -127,14 +127,71 @@ pub(super) fn rail<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
                 &open_map,
                 focused_term,
             ));
-            for a in sessions {
-                if open {
-                    let s = key.session(&a.id);
-                    let presence =
-                        row_presence(&s, active, app.rail.drag.sess.as_ref(), &shown_set);
-                    group = group.push(rail_row(app, c, a, n, presence, &open_map, focused_term));
+            for entry in rail_entries(app, &key, sessions) {
+                match entry {
+                    RailEntry::Session(a) => {
+                        if open {
+                            let s = key.session(&a.id);
+                            let presence =
+                                row_presence(&s, active, app.rail.drag.sess.as_ref(), &shown_set);
+                            group = group.push(rail_row(
+                                app,
+                                c,
+                                a,
+                                n,
+                                presence,
+                                &open_map,
+                                focused_term,
+                            ));
+                        }
+                        n += 1;
+                    }
+                    RailEntry::Run(run, run_id, steps) => {
+                        if open {
+                            let expanded = app
+                                .rail
+                                .expanded_runs
+                                .contains(&(key.clone(), run_id.to_string()));
+                            let step_rows: Vec<El<'a>> = if expanded {
+                                let start_n = n;
+                                steps
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, a)| {
+                                        let s = key.session(&a.id);
+                                        let presence = row_presence(
+                                            &s,
+                                            active,
+                                            app.rail.drag.sess.as_ref(),
+                                            &shown_set,
+                                        );
+                                        rail_row(
+                                            app,
+                                            c,
+                                            a,
+                                            start_n + i,
+                                            presence,
+                                            &open_map,
+                                            focused_term,
+                                        )
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            group = group.push(run_group(
+                                app.states.get(&key),
+                                &key,
+                                run,
+                                run_id,
+                                steps.len(),
+                                expanded,
+                                step_rows,
+                            ));
+                        }
+                        n += steps.len();
+                    }
                 }
-                n += 1;
             }
             if open && c.assignments.is_empty() {
                 group = group.push(
@@ -398,6 +455,142 @@ fn project_header<'a>(
         head,
     ]
     .into()
+}
+
+enum RailEntry<'a> {
+    Session(&'a Assignment),
+    Run(
+        Option<&'a protoagent_core::pipeline::Run>,
+        &'a str,
+        Vec<&'a Assignment>,
+    ),
+}
+
+fn rail_entries<'a>(
+    app: &'a App,
+    key: &ProjectKey,
+    sessions: Vec<&'a Assignment>,
+) -> Vec<RailEntry<'a>> {
+    let runs: &[protoagent_core::pipeline::Run] =
+        app.states.get(key).map_or(&[], |p| p.runs.as_slice());
+    let mut out = Vec::with_capacity(sessions.len());
+    let mut seen: Vec<&str> = Vec::new();
+    for a in &sessions {
+        if a.run.is_empty() {
+            out.push(RailEntry::Session(a));
+            continue;
+        }
+        if seen.contains(&a.run.as_str()) {
+            continue;
+        }
+        seen.push(&a.run);
+        let run = runs.iter().find(|r| r.id == a.run);
+        let steps: Vec<&'a Assignment> = sessions
+            .iter()
+            .copied()
+            .filter(|x| x.run == a.run)
+            .collect();
+        out.push(RailEntry::Run(run, &a.run, steps));
+    }
+    out
+}
+
+fn run_group<'a>(
+    p: Option<&'a ProjectState>,
+    key: &ProjectKey,
+    run: Option<&'a protoagent_core::pipeline::Run>,
+    run_id: &'a str,
+    step_count: usize,
+    expanded: bool,
+    step_rows: Vec<El<'a>>,
+) -> El<'a> {
+    let now = data::now_secs();
+    let (st, title, meta) = match run {
+        Some(run) => {
+            let v = protoagent_ui_lib::pipeline_view::run_view(run, now);
+            let st = super::project::run_state(v.state);
+            let title = p.map_or_else(
+                || {
+                    if run.branch.is_empty() {
+                        run.id.as_str()
+                    } else {
+                        run.branch.as_str()
+                    }
+                },
+                |ps| super::project::run_title(ps, run),
+            );
+            let total = run.steps.len().max(1);
+            let step_num = (run.cursor + 1).min(total);
+            let cur_step = run
+                .pipeline
+                .steps
+                .get(run.cursor)
+                .map_or("", |s| s.id.as_str());
+            let meta = if cur_step.is_empty() {
+                format!("{} · {step_num}/{total}", run.pipeline.name)
+            } else {
+                format!("{cur_step} · {step_num}/{total}")
+            };
+            (st, title, meta)
+        }
+        None => {
+            let meta = if step_count == 1 {
+                "1 step".to_string()
+            } else {
+                format!("{step_count} steps")
+            };
+            (SessionState::Done, run_id, meta)
+        }
+    };
+    let toggle = Msg::Session(SessionMsg::ToggleRun(key.clone(), run_id.to_string()));
+    let open = match run {
+        Some(_) => Msg::View(ViewMsg::OpenRun(key.clone(), run_id.to_string())),
+        None => toggle.clone(),
+    };
+    let chevron = area(
+        container(components::chevron(expanded))
+            .center_x(12)
+            .height(H_ROW_C)
+            .align_y(Alignment::Center),
+        false,
+        toggle,
+    );
+    let main = area(
+        row![
+            state_mark(st),
+            container(
+                column![
+                    fit(title, T_BODY, FG, SANS_SEMI),
+                    fit(meta, T_META, FG_3, theme::SANS),
+                ]
+                .spacing(1),
+            )
+            .width(Length::Fill),
+        ]
+        .spacing(SP2)
+        .align_y(Alignment::Center)
+        .padding(Padding::from([SP1, 0.0]))
+        .width(Length::Fill),
+        false,
+        open,
+    )
+    .width(Length::Fill);
+    let head = container(
+        row![chevron, main]
+            .spacing(SP1)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding(Padding::from([0.0, SP2]));
+    if !expanded {
+        return head.into();
+    }
+    let mut col = Column::new().spacing(ROW_GAP).push(head);
+    for sr in step_rows {
+        col = col.push(container(sr).padding(Padding::ZERO.left(SP4)));
+    }
+    col.into()
 }
 
 /// Space between rail rows: a tinted row never touches its neighbour.
@@ -747,5 +940,71 @@ mod tests {
         assert_eq!(row_presence(&a, active, None, &shown), RowPresence::Focused);
         assert_eq!(row_presence(&aux, active, None, &shown), RowPresence::Shown);
         assert_eq!(row_presence(&b, active, None, &shown), RowPresence::Idle);
+    }
+
+    #[test]
+    fn rail_entries_groups_runs_with_and_without_loaded_metadata() {
+        let mut app = App::default();
+        let p = ProjectKey::local("/p");
+        let a_standalone = Assignment {
+            id: "s1".into(),
+            ..Default::default()
+        };
+        let a_loaded_1 = Assignment {
+            id: "l1".into(),
+            run: "run-loaded".into(),
+            ..Default::default()
+        };
+        let a_loaded_2 = Assignment {
+            id: "l2".into(),
+            run: "run-loaded".into(),
+            ..Default::default()
+        };
+        let a_unloaded_1 = Assignment {
+            id: "u1".into(),
+            run: "run-unloaded".into(),
+            ..Default::default()
+        };
+        let a_unloaded_2 = Assignment {
+            id: "u2".into(),
+            run: "run-unloaded".into(),
+            ..Default::default()
+        };
+        let mut run: protoagent_core::pipeline::Run = serde_json::from_str(include_str!(
+            "../../../core/tests/fixtures/pipeline/run-step-gate.json"
+        ))
+        .expect("run-step-gate fixture parses");
+        run.id = "run-loaded".into();
+        let st = ProjectState {
+            node: NodeId::local(),
+            path: "/p".into(),
+            runs: vec![run],
+            ..Default::default()
+        };
+        app.states.insert(p.clone(), st);
+
+        let sessions = vec![
+            &a_standalone,
+            &a_loaded_1,
+            &a_unloaded_1,
+            &a_loaded_2,
+            &a_unloaded_2,
+        ];
+        let entries = rail_entries(&app, &p, sessions);
+        assert_eq!(entries.len(), 3);
+        assert!(matches!(entries[0], RailEntry::Session(a) if a.id == "s1"));
+        assert!(matches!(
+            &entries[1],
+            RailEntry::Run(Some(r), id, steps)
+                if r.id == "run-loaded"
+                    && *id == "run-loaded"
+                    && steps.iter().map(|a| a.id.as_str()).collect::<Vec<_>>() == ["l1", "l2"]
+        ));
+        assert!(matches!(
+            &entries[2],
+            RailEntry::Run(None, id, steps)
+                if *id == "run-unloaded"
+                    && steps.iter().map(|a| a.id.as_str()).collect::<Vec<_>>() == ["u1", "u2"]
+        ));
     }
 }
