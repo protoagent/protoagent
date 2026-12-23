@@ -1551,3 +1551,57 @@ fn parallel_group_dedups_create_worktree_and_handles_retry_skip_pause_mutation()
         "{acts:?}"
     );
 }
+
+#[test]
+fn render_prompt_expands_conditional_feedback_block() {
+    let mut s = agent("implement");
+    if let StepKind::Agent { prompt, .. } = &mut s.kind {
+        *prompt =
+            "Read {task}.{?feedback} Fix every reported issue in {feedback}.{/feedback}".into();
+    }
+    let mut r = new_run(vec![s]);
+    let p0 = render_prompt(&r, 0);
+    assert!(
+        p0.starts_with("Read /w/.protoagent/runs/r1/task.md.\n\n"),
+        "{p0}"
+    );
+    assert!(!p0.contains("{?feedback}") && !p0.contains("{/feedback}"));
+    assert!(!p0.contains("Fix every reported issue"));
+
+    r.steps[0].attempt = 1;
+    let p1 = render_prompt(&r, 0);
+    assert!(
+        p1.starts_with(
+            "Read /w/.protoagent/runs/r1/task.md. Fix every reported issue in /w/.protoagent/runs/r1/feedback-implement-1.md.\n\n"
+        ),
+        "{p1}"
+    );
+    assert!(!p1.contains("{?feedback}") && !p1.contains("{/feedback}"));
+}
+
+#[test]
+fn render_prompt_instructs_staying_in_worktree_before_headless_contract() {
+    use protoagent_core::pipeline::HEADLESS_CONTRACT;
+    let mut s = agent("implement");
+    s.headless = true;
+    let mut r = new_run(vec![s]);
+    r.headless = true;
+    r.pipeline.worktree = false;
+
+    let without_wt = render_prompt(&r, 0);
+    assert!(
+        !without_wt.contains("Stay in the worktree directory"),
+        "{without_wt}"
+    );
+    assert!(without_wt.ends_with(HEADLESS_CONTRACT), "{without_wt}");
+
+    r.pipeline.worktree = true;
+    let with_wt = render_prompt(&r, 0);
+    assert!(
+        with_wt.contains(
+            "Stay in the worktree directory; read and write files in `/w/.protoagent/runs/r1` by path without changing the shell working directory."
+        ),
+        "{with_wt}"
+    );
+    assert!(with_wt.ends_with(HEADLESS_CONTRACT), "{with_wt}");
+}

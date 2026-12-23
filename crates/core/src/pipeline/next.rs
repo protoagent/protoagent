@@ -69,6 +69,29 @@ pub fn run_dir(run: &Run) -> String {
     format!("{}/.protoagent/runs/{}", run.workdir, run.id)
 }
 
+/// Expands `{?name}...{/name}` blocks: keeps the inner text when `value` is non-empty,
+/// removes the entire block when `value` is empty. Stops on an unclosed `{?name}`.
+fn expand_conditional(template: &str, name: &str, value: &str) -> String {
+    let open = format!("{{?{name}}}");
+    let close = format!("{{/{name}}}");
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find(&open) {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + open.len()..];
+        let Some(end) = after_open.find(&close) else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        if !value.is_empty() {
+            out.push_str(&after_open[..end]);
+        }
+        rest = &after_open[end + close.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The prompt of agent step `step` (§3.2): its template with paths substituted, plus
 /// [`STEP_CONTRACT`]. Empty for run and gate steps.
 pub fn render_prompt(run: &Run, step: usize) -> String {
@@ -144,7 +167,11 @@ pub fn render_prompt(run: &Run, step: usize) -> String {
         }
         lines.join("\n")
     };
-    let body = template
+    let body = expand_conditional(template, "feedback", &feedback);
+    let body = expand_conditional(&body, "handoff", &handoff);
+    let body = expand_conditional(&body, "handoffs", &handoffs);
+    let body = expand_conditional(&body, "findings", &findings);
+    let body = body
         .replace("{task}", &format!("{dir}/task.md"))
         .replace("{handoffs}", &handoffs)
         .replace("{handoff}", &handoff)
@@ -160,6 +187,11 @@ pub fn render_prompt(run: &Run, step: usize) -> String {
             "{contract} This step requires a verdict: run `protoagent handoff --verdict ok` or \
              `protoagent handoff --verdict reject --finding \"<issue>\"` \
              (or `--findings-file {dir}/findings.json`)."
+        );
+    }
+    if run.pipeline.worktree {
+        contract = format!(
+            "{contract} Stay in the worktree directory; read and write files in `{dir}` by path without changing the shell working directory."
         );
     }
     if headless(run, step) {

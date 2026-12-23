@@ -6,11 +6,11 @@ max_minutes = 150
 [[step]]
 id = "implement"
 agent = "claude"
-args = ["--model", "opus", "--permission-mode", "acceptEdits"]
+args = ["--model", "opus", "--permission-mode", "bypassPermissions"]
 sandbox = true
 timeout = "90m"
 prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md.
-Read the task in {task}. If {feedback} is non-empty, fix every reported issue.
+Read the task in {task}.{?feedback} Fix every reported issue in {feedback}.{/feedback}
 Implement the smallest complete fix with a regression test and updated docs, but do not commit or push.
 Summarize what changed and how it was verified in {run_dir}/handoff-implement.md."""
 
