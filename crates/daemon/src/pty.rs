@@ -477,6 +477,9 @@ mod tests {
         ] {
             let mut r = child.take_reader().expect("reader");
             r.read_exact(&mut [0; 5]).expect("ready");
+            // as in the daemon, someone always reads the output: macOS waits up to 60 s for
+            // that before it closes the PTY of a dead process
+            let output = std::thread::spawn(move || std::io::copy(&mut r, &mut std::io::sink()));
             let t0 = Instant::now();
             child.write(&vec![b'x'; 1 << 20]).unwrap();
             child.write(b"queued behind it").unwrap();
@@ -488,6 +491,10 @@ mod tests {
             // the thread holds the other reference to the queue until it ends
             while child.input.writer_running() {
                 assert!(t0.elapsed() < Duration::from_secs(5), "the writer leaked");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            while !output.is_finished() {
+                assert!(t0.elapsed() < Duration::from_secs(5), "the reader leaked");
                 std::thread::sleep(Duration::from_millis(5));
             }
             let late = child.write(b"x").unwrap_err();
