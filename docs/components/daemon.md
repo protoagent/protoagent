@@ -54,6 +54,7 @@ in create/ensure/fork is under `Manager::spawn_lock`.
 | Thread | Responsibility | Budget |
 |---|---|---|
 | `out-<name>` (per session) | read(pty) → log + screen + hub (under log lock) → extractor | 8KB buffer; one `Arc<[u8]>` per read, shared across subscribers |
+| `in-<pid>` (per session, from its first input) | writes queued input to the PTY / stdin pipe (`input.rs`); the only thread an agent that does not read its input can block | queue `MAX_QUEUED_INPUT` (4 MB) |
 | `discover-<name>` (per session without id) | discover agent session id → sessions.json + assignment file | while running (500ms/2s/5s backoff) |
 | `reaper` (single) | blocking `waitpid(-1)`; ECHILD → sleep 500ms | exit code → `exits`; leader exited → SIGTERM to group, after 1s SIGKILL; ZOMBIES=0 |
 | `watchdog` (single) | RSS/pids/CPU/disk/shmem by session's own cgroup or by sid (`sys::processes`); agent tmp dir every 10s; prune `exits`; notify watchers | 1 sec tick |
@@ -168,6 +169,18 @@ move). The file survives daemon restarts. `off` — the file is deleted. Clients
 - Lagging subscriber: queue > `LAG_LIMIT` (4MB) → evicted with a lag flag so `stream_live` stops
   immediately without draining stale queued frames, socket closed; client reconnects with cursor
   (Gap + tail). Producer never waits.
+- Session that does not read its input (`input.rs`, `inv_deaf_session.rs`): callers reserve room and
+  queue, they never write to the agent themselves. Queue full → an attached client's input is parked
+  and its socket is not read until there is room (backpressure, nothing is lost; a hangup is still
+  noticed); `Input`, `SessionPermission`, `Control` and the like fail at once with "the agent is not
+  reading its input". A refused message leaves no trace: no turn event, a permission question stays
+  open. Success means "queued": an agent that dies with input queued loses it.
+  The PTY master is non-blocking and waited on with `poll` (`pty.rs` `PolledIo`; a stdin
+  pipe too): a blocked write to it is not woken on Linux when the agent dies, and would keep the
+  writer thread forever. The writer ends with the session even if a process that left it still
+  holds the other end.
+- One client gets at most `ATTACH_READ_PASS` bytes and `ATTACH_FRAMES_PASS` frames of its attach
+  input processed per turn of the event loop, then the others have theirs.
 - Post-handshake socket writes (control replies, `Watch` updates, `Attach` tail/live frames) are
   bounded by `WRITE_TIMEOUT` (10 s) so a stalled client cannot pin connection threads or `ConnSlot`s
   forever; idle readers keep read timeouts disabled.
@@ -219,7 +232,7 @@ Displayed in the UI.
   `github_no_token.rs`, `node_tunnel.rs`, `pipeline.rs`, and `run_steps.rs` (pipelines),
   `throughput.rs` (ignored).
 - 4.5.7 invariants: `inv_flood.rs` (1GB output → RSS within budget), `inv_slow_client.rs`,
-  `inv_kill9.rs` (0 zombies), `inv_daemon_kill9.rs` (restart + resume),
+  `inv_deaf_session.rs` (agent not reading its input), `inv_kill9.rs` (0 zombies), `inv_daemon_kill9.rs` (restart + resume),
   `inv_many_sessions.rs` (100 sessions), `inv_runaway_cpu.rs`.
   `inv_flood`, `inv_many_sessions`, and `inv_slow_client` are heavy — `#[ignore]`, excluded from
   regular `cargo test --workspace`; they are run by `scripts/ci.sh` / `scripts/ci-linux.sh` or

@@ -327,7 +327,7 @@ impl Manager {
                                 match ev {
                                     protoagent_core::extract::Osc7501::Query => {
                                         // Clone the Arc and drop the Session::child lock in a
-                                        // separate statement before the blocking PTY write (in
+                                        // separate statement before the PTY write (in
                                         // Rust 2021, a temporary guard inside `if let` lives for
                                         // the whole block).
                                         let child = session.child.lock().unwrap().clone();

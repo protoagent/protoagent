@@ -36,6 +36,21 @@ const MAX_READ_BUF_KEEP: usize = 64 * 1024;
 const MAX_READ_BUF_BYTES: usize = (MAX_FRAME as usize) + 5 + 8192;
 const ACCEPT_FD_BACKOFF: Duration = Duration::from_millis(100);
 
+/// Attach input taken from one client per turn of the loop: a client that never stops sending
+/// must not keep the others waiting, nor run a large paste into `MAX_READ_BUF_BYTES`.
+const ATTACH_READ_PASS: usize = 64 * 1024;
+/// The same in frames, for a client that sends tiny ones: each has its own cost.
+const ATTACH_FRAMES_PASS: usize = 256;
+
+/// How `Conn::read_available` ended.
+enum ReadPass {
+    /// the socket is empty; mio reports the next bytes
+    Drained,
+    /// enough complete input to process first; the socket may hold more
+    Partial,
+    Closed,
+}
+
 /// Coalesced wakeup handle shared with `Hub` subscribers, the RPC worker pool, and the
 /// single `watch-notifier` thread.
 struct LoopWaker {
@@ -87,6 +102,8 @@ enum ConnState {
         sub_id: u64,
         rx: HubRx,
         mode: AttachMode,
+        /// input the agent has no room for yet; the client is not read until it is taken
+        parked: Option<Vec<u8>>,
         close_after_flush: bool,
     },
 }
@@ -95,10 +112,17 @@ struct Conn {
     stream: MioStream,
     role: ClientRole,
     read_buf: Vec<u8>,
+    /// bytes of `read_buf` already handed out as frames; 0 outside `process_incoming`
+    read_off: usize,
     write_queue: VecDeque<WriteChunk>,
     write_bytes: usize,
     write_since: Option<Instant>,
     interest: Interest,
+    /// the socket, or `read_buf`, may hold input nobody took: mio is edge-triggered and will
+    /// not report it again
+    unread: bool,
+    /// the client closed its side, also reported once
+    hung_up: bool,
     close_after_flush: bool,
     state: ConnState,
 }
@@ -109,10 +133,13 @@ impl Conn {
             stream,
             role,
             read_buf: Vec::new(),
+            read_off: 0,
             write_queue: VecDeque::new(),
             write_bytes: 0,
             write_since: None,
             interest: Interest::READABLE,
+            unread: false,
+            hung_up: false,
             close_after_flush: false,
             state: ConnState::Handshake {
                 deadline: Instant::now() + handshake_timeout,
@@ -200,52 +227,69 @@ impl Conn {
         self.write_queue.push_back(WriteChunk { bytes, off: 0 });
     }
 
-    /// Reads until `WouldBlock`. Returns `false` if the connection closed, errored, or
-    /// buffered more than [`MAX_READ_BUF_BYTES`] without completing a valid frame.
-    fn read_available(&mut self) -> bool {
+    /// Reads until `WouldBlock`, or for an attach that sends input until `ATTACH_READ_PASS`
+    /// with a complete frame in it. `Closed` if the connection closed, errored, or buffered
+    /// more than [`MAX_READ_BUF_BYTES`].
+    fn read_available(&mut self) -> ReadPass {
+        let in_passes =
+            matches!(&self.state, ConnState::Attach { mode, .. } if *mode != AttachMode::ReadOnly);
+        if in_passes && self.has_frame() {
+            return ReadPass::Partial; // left over from the last pass
+        }
         let mut tmp = [0u8; 8192];
         loop {
+            if in_passes && self.read_buf.len() >= ATTACH_READ_PASS && self.has_frame() {
+                return ReadPass::Partial;
+            }
             match self.stream.read(&mut tmp) {
-                Ok(0) => return false,
+                Ok(0) => return ReadPass::Closed,
                 Ok(n) => {
                     if self.read_buf.len().saturating_add(n) > MAX_READ_BUF_BYTES {
-                        return false;
+                        return ReadPass::Closed;
                     }
                     self.read_buf.extend_from_slice(&tmp[..n]);
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => return true,
-                Err(_) => return false,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return ReadPass::Drained,
+                Err(_) => return ReadPass::Closed,
             }
         }
+    }
+
+    /// Whether `next_frame` has something to say: a complete frame, or an oversized header.
+    fn has_frame(&self) -> bool {
+        self.read_buf.first_chunk::<4>().is_some_and(|h| {
+            let len = u32::from_le_bytes(*h);
+            len > MAX_FRAME || self.read_buf.len() >= 5 + len as usize
+        })
     }
 
     /// Attempts to extract one complete wire frame from `read_buf`.
     /// Returns `Err(())` if the frame header exceeds `MAX_FRAME`.
     fn next_frame(&mut self) -> Result<Option<(bool, Vec<u8>)>, ()> {
-        if self.read_buf.len() < 5 {
+        let buf = &self.read_buf[self.read_off..];
+        let Some((head, body)) = buf.split_first_chunk::<5>() else {
             return Ok(None);
-        }
-        let len = u32::from_le_bytes([
-            self.read_buf[0],
-            self.read_buf[1],
-            self.read_buf[2],
-            self.read_buf[3],
-        ]);
+        };
+        let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
         if len > MAX_FRAME {
             return Err(());
         }
-        let total = 5usize.saturating_add(len as usize);
-        if self.read_buf.len() < total {
+        let Some(payload) = body.get(..len as usize) else {
             return Ok(None);
-        }
-        let binary = (self.read_buf[4] & FLAG_BINARY) != 0;
-        let payload = self.read_buf[5..total].to_vec();
-        self.read_buf.drain(..total);
+        };
+        let frame = ((head[4] & FLAG_BINARY) != 0, payload.to_vec());
+        self.read_off += head.len() + payload.len();
+        Ok(Some(frame))
+    }
+
+    /// Drops the frames already handed out: once for all of them, since moving the rest of the
+    /// buffer after each of many tiny frames would be quadratic.
+    fn compact_read_buf(&mut self) {
+        self.read_buf.drain(..std::mem::take(&mut self.read_off));
         if self.read_buf.is_empty() && self.read_buf.capacity() > MAX_READ_BUF_KEEP {
             self.read_buf.shrink_to(0);
         }
-        Ok(Some((binary, payload)))
     }
 
     /// Drains queued writes until empty or `WouldBlock`. Returns `false` on error or stall timeout.
@@ -277,6 +321,17 @@ impl Conn {
         }
         self.write_since = None;
         true
+    }
+
+    fn input_parked(&self) -> bool {
+        matches!(
+            self.state,
+            ConnState::Attach {
+                parked: Some(_),
+                close_after_flush: false,
+                ..
+            }
+        )
     }
 
     fn desired_interest(&self) -> Interest {
@@ -432,7 +487,10 @@ pub fn serve_listener_with_timeouts(
             }
         }
 
-        if let Err(e) = poll.poll(&mut events, Some(poll_timeout)) {
+        // a client read only in part has its turn again right after everyone else's
+        let unread = conns.values().any(|c| c.unread && !c.input_parked());
+        let timeout = if unread { Duration::ZERO } else { poll_timeout };
+        if let Err(e) = poll.poll(&mut events, Some(timeout)) {
             if e.kind() == ErrorKind::Interrupted {
                 continue;
             }
@@ -443,7 +501,6 @@ pub fn serve_listener_with_timeouts(
         let mut wake_fired = false;
         let mut accept_ready = false;
         let mut ctl_accept_ready = Vec::new();
-        let mut readable = Vec::new();
         let mut writable = Vec::new();
 
         for ev in &events {
@@ -452,8 +509,9 @@ pub fn serve_listener_with_timeouts(
                 WAKER_TOKEN => wake_fired = true,
                 tok if ctl_listeners.contains_key(&tok) => ctl_accept_ready.push(tok),
                 tok => {
-                    if ev.is_readable() {
-                        readable.push(tok);
+                    if let Some(conn) = conns.get_mut(&tok) {
+                        conn.unread |= ev.is_readable();
+                        conn.hung_up |= ev.is_read_closed();
                     }
                     if ev.is_writable() {
                         writable.push(tok);
@@ -562,15 +620,11 @@ pub fn serve_listener_with_timeouts(
 
         let mut to_close: HashSet<Token> = HashSet::new();
 
-        for tok in readable {
-            let Some(conn) = conns.get_mut(&tok) else {
-                continue;
-            };
-            if !conn.read_available() {
-                to_close.insert(tok);
-                continue;
-            }
-            if !process_incoming(tok, conn, &manager, &pool, &wake_fn) {
+        for (&tok, conn) in &mut conns {
+            if conn.unread
+                && !conn.input_parked()
+                && !read_incoming(tok, conn, &manager, &pool, &wake_fn)
+            {
                 to_close.insert(tok);
             }
         }
@@ -607,6 +661,15 @@ pub fn serve_listener_with_timeouts(
                 && !conn.read_buf.is_empty()
                 && !process_incoming(tok, conn, &manager, &pool, &wake_fn)
             {
+                to_close.insert(tok);
+                continue;
+            }
+            if conn.input_parked() && !resume_input(tok, conn, &manager, &pool, &wake_fn) {
+                to_close.insert(tok);
+                continue;
+            }
+            // not reading pushes back on the client, but its hangup still counts
+            if conn.input_parked() && conn.hung_up {
                 to_close.insert(tok);
                 continue;
             }
@@ -750,6 +813,32 @@ pub fn serve_listener_with_timeouts(
     Ok(())
 }
 
+/// Reads and processes what the client sent: all of it, or one pass of an attach (`unread` then
+/// stays set). Returns `false` if the connection should be closed immediately.
+fn read_incoming(
+    tok: Token,
+    conn: &mut Conn,
+    manager: &Arc<Manager>,
+    pool: &WorkerPool,
+    wake_fn: &Arc<dyn Fn() + Send + Sync>,
+) -> bool {
+    let more = match conn.read_available() {
+        ReadPass::Drained => false,
+        ReadPass::Partial => true,
+        ReadPass::Closed => return false,
+    };
+    // once the session is over nothing the client sends matters, only the flush to it
+    let closing = matches!(
+        conn.state,
+        ConnState::Attach {
+            close_after_flush: true,
+            ..
+        }
+    );
+    conn.unread = more && !closing;
+    process_incoming(tok, conn, manager, pool, wake_fn)
+}
+
 /// Processes complete incoming frames from `conn.read_buf` according to its current phase.
 /// Returns `false` if the connection should be closed immediately.
 fn process_incoming(
@@ -759,6 +848,19 @@ fn process_incoming(
     pool: &WorkerPool,
     wake_fn: &Arc<dyn Fn() + Send + Sync>,
 ) -> bool {
+    let keep = process_frames(tok, conn, manager, pool, wake_fn);
+    conn.compact_read_buf();
+    keep
+}
+
+fn process_frames(
+    tok: Token,
+    conn: &mut Conn,
+    manager: &Arc<Manager>,
+    pool: &WorkerPool,
+    wake_fn: &Arc<dyn Fn() + Send + Sync>,
+) -> bool {
+    let mut attach_frames = 0;
     loop {
         if conn.close_after_flush {
             return true;
@@ -771,6 +873,9 @@ fn process_incoming(
             ConnState::Attach {
                 close_after_flush: true,
                 ..
+            }
+            | ConnState::Attach {
+                parked: Some(_), ..
             } => return true,
             ConnState::Handshake { .. }
             | ConnState::Control { in_flight: None }
@@ -780,6 +885,13 @@ fn process_incoming(
             } => {}
         }
 
+        if matches!(conn.state, ConnState::Attach { .. }) {
+            if attach_frames == ATTACH_FRAMES_PASS {
+                conn.unread = true;
+                return true;
+            }
+            attach_frames += 1;
+        }
         let Ok(opt) = conn.next_frame() else {
             return false;
         };
@@ -931,6 +1043,7 @@ fn process_incoming(
                             sub_id,
                             rx,
                             mode,
+                            parked: None,
                             close_after_flush: false,
                         };
                     }
@@ -959,26 +1072,21 @@ fn process_incoming(
             ConnState::Attach {
                 session,
                 mode,
-                close_after_flush,
+                parked,
                 ..
             } => {
                 if *mode == AttachMode::ReadOnly {
                     continue;
                 }
                 if binary {
-                    let child = session.child.lock().unwrap().clone();
-                    let Some(child) = child else {
-                        *close_after_flush = true;
-                        return true;
-                    };
-                    let turn_changed = session.user_input(&payload);
-                    if child.write(&payload).is_err() {
-                        *close_after_flush = true;
-                        return true;
-                    }
-                    session.queue_echo(&payload);
-                    if turn_changed {
-                        manager.reg.notify();
+                    match attach_input(manager, session, &payload) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            *parked = Some(payload);
+                            return true;
+                        }
+                        // the agent is gone: the hub still brings its last output and status
+                        Err(_) => {}
                     }
                 } else if *mode == AttachMode::Interactive {
                     if let Ok(ev) = serde_json::from_slice::<super::ResizeMsg>(&payload) {
@@ -989,6 +1097,49 @@ fn process_incoming(
             ConnState::Watch { .. } | ConnState::WatchDelta { .. } => return true,
         }
     }
+}
+
+/// Queues a client's input for the agent; `WouldBlock` (and no effect) while there is no room.
+fn attach_input(manager: &Manager, session: &Session, data: &[u8]) -> std::io::Result<()> {
+    let child = session.child.lock().unwrap().clone();
+    let child = child.ok_or(ErrorKind::BrokenPipe)?;
+    let room = child.reserve_input(data.len())?;
+    let turn_changed = session.user_input(data);
+    room.send(data)?;
+    session.queue_echo(data);
+    if turn_changed {
+        manager.reg.notify();
+    }
+    Ok(())
+}
+
+/// Retries the parked input of an attached client and, once it is taken, what came after it.
+/// Returns `false` if the connection should be closed.
+fn resume_input(
+    tok: Token,
+    conn: &mut Conn,
+    manager: &Arc<Manager>,
+    pool: &WorkerPool,
+    wake_fn: &Arc<dyn Fn() + Send + Sync>,
+) -> bool {
+    let ConnState::Attach {
+        session, parked, ..
+    } = &mut conn.state
+    else {
+        return true;
+    };
+    let Some(data) = parked.take() else {
+        return true;
+    };
+    match attach_input(manager, session, &data) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+            *parked = Some(data);
+            return true;
+        }
+        Err(_) => {} // as in `process_incoming`
+    }
+    process_incoming(tok, conn, manager, pool, wake_fn)
 }
 
 /// Drains live `Hub` events for an attached client without blocking, respecting write backpressure

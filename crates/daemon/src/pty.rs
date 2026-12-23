@@ -1,7 +1,89 @@
+use crate::input::{InputPermit, InputQueue};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::{Arc, Mutex};
+
+/// How long a write waits for room before it returns `WouldBlock`, for the writer thread to
+/// check that the session still runs.
+const WRITE_WAIT_MS: u16 = 1000;
+
+/// The daemon's end of a PTY or of a stdin pipe. Non-blocking underneath, waiting in `poll`:
+/// on Linux a write blocked on a full PTY is not woken when the last process on the other side
+/// goes away, and a process that outlives its session may hold either end open, so the writer
+/// thread of an agent that never read its input would stay forever. The flag belongs to the
+/// open file, which the reader and the writer of a PTY share: both go through here.
+struct PolledIo(std::fs::File);
+
+impl PolledIo {
+    fn new(fd: OwnedFd) -> anyhow::Result<Self> {
+        use nix::fcntl::{fcntl, FcntlArg, OFlag};
+        let flags = OFlag::from_bits_retain(fcntl(fd.as_raw_fd(), FcntlArg::F_GETFL)?);
+        fcntl(fd.as_raw_fd(), FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+        Ok(Self(fd.into()))
+    }
+
+    fn of_pty(master: &(dyn MasterPty + Send)) -> anyhow::Result<Self> {
+        let fd = (master.as_raw_fd()).ok_or_else(|| anyhow::anyhow!("the PTY has no fd"))?;
+        // SAFETY: `master` owns `fd` and is borrowed for this whole function, so the fd is open
+        // while it is duplicated.
+        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+        Self::new(fd.try_clone_to_owned()?)
+    }
+
+    /// Waits until the file is ready for `event`, or for `timeout`; true if the other side is
+    /// closed.
+    fn wait(
+        &self,
+        event: nix::poll::PollFlags,
+        timeout: nix::poll::PollTimeout,
+    ) -> std::io::Result<bool> {
+        use nix::poll::{poll, PollFd, PollFlags};
+        let mut fds = [PollFd::new(self.0.as_fd(), event)];
+        match poll(&mut fds, timeout) {
+            Ok(_) | Err(nix::errno::Errno::EINTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+        let got = fds[0].revents().unwrap_or(PollFlags::empty());
+        if got.contains(PollFlags::POLLNVAL) {
+            // the fd is open, so this `poll` does not take a PTY: retry at a pace, do not spin
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Ok(got.intersects(PollFlags::POLLHUP | PollFlags::POLLERR))
+    }
+}
+
+impl Read for PolledIo {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            match self.0.read(buf) {
+                // after a hangup the read itself reports the end, once the output is drained
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    self.wait(nix::poll::PollFlags::POLLIN, nix::poll::PollTimeout::NONE)?
+                }
+                res => return res,
+            };
+        }
+    }
+}
+
+impl Write for PolledIo {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.0.write(buf) {
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            res => return res,
+        }
+        if self.wait(nix::poll::PollFlags::POLLOUT, WRITE_WAIT_MS.into())? {
+            return Err(ErrorKind::BrokenPipe.into());
+        }
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// A signal sender of the session's processes.
 type Signal = Box<dyn Fn() + Send + Sync>;
@@ -16,8 +98,7 @@ pub struct PtyChild {
         crate::lock_order::Ranked<bool, { crate::lock_order::SIGNAL }>,
         std::sync::Condvar,
     ),
-    /// None once `close_input` dropped a pipe stdin
-    writer: Mutex<Option<Box<dyn Write + Send>>>,
+    input: InputQueue,
     io: Io,
 }
 
@@ -124,14 +205,14 @@ impl PtyChild {
         let pid = child.process_id().unwrap_or(0) as i32;
         drop(pair.slave);
 
-        let writer = pair.master.take_writer()?;
+        let writer = Box::new(PolledIo::of_pty(&*pair.master)?);
         let (terminate, force_kill) = signals(pid);
         Ok(Arc::new(Self {
             pid,
             terminate,
             force_kill,
             done: Default::default(),
-            writer: Mutex::new(Some(writer)),
+            input: InputQueue::new(writer, format!("in-{pid}")),
             io: Io::Pty(Mutex::new(pair.master)),
         }))
     }
@@ -199,6 +280,7 @@ impl PtyChild {
         let mut child = cmd.spawn()?;
         let pid = child.id() as i32;
         let stdin = child.stdin.take().expect("stdin is piped");
+        let stdin = Box::new(PolledIo::new(stdin.into())?);
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
         std::thread::Builder::new()
@@ -214,18 +296,19 @@ impl PtyChild {
             terminate,
             force_kill,
             done: Default::default(),
-            writer: Mutex::new(Some(Box::new(stdin))),
+            input: InputQueue::new(stdin, format!("in-{pid}")),
             io: Io::Pipe(Mutex::new(Some(stdout))),
         }))
     }
 
     /// Closes a pipe stdin: end of input is how a headless agent exits cleanly (it flushes
-    /// its transcript first). False for a PTY, which keeps its input.
+    /// its transcript first). What is queued is written first. False for a PTY, which keeps
+    /// its input.
     pub fn close_input(&self) -> bool {
         match self.io {
             Io::Pty(_) => false,
             Io::Pipe(_) => {
-                self.writer.lock().unwrap().take();
+                self.input.close();
                 true
             }
         }
@@ -249,11 +332,16 @@ impl PtyChild {
         *self.done.0.lock().unwrap()
     }
 
+    /// Room for `len` bytes of input, see [`InputQueue::reserve`]: for a caller that records
+    /// the input before the agent can react to it.
+    pub fn reserve_input(&self, len: usize) -> std::io::Result<InputPermit<'_>> {
+        self.input.reserve(len)
+    }
+
+    /// Queues `data` for the agent without waiting for it to read: `WouldBlock` if it is too
+    /// far behind. An agent that died is reported by a later call, not by this one.
     pub fn write(&self, data: &[u8]) -> std::io::Result<()> {
-        match self.writer.lock().unwrap().as_mut() {
-            Some(w) => w.write_all(data),
-            None => Err(std::io::ErrorKind::BrokenPipe.into()),
-        }
+        self.reserve_input(data.len())?.send(data)
     }
 
     /// A pipe has no window size: a no-op there.
@@ -272,11 +360,10 @@ impl PtyChild {
     /// The output stream; a pipe's is given out once.
     pub fn take_reader(&self) -> std::io::Result<Box<dyn Read + Send>> {
         match &self.io {
-            Io::Pty(m) => m
-                .lock()
-                .unwrap()
-                .try_clone_reader()
-                .map_err(std::io::Error::other),
+            Io::Pty(m) => match PolledIo::of_pty(&**m.lock().unwrap()) {
+                Ok(io) => Ok(Box::new(io)),
+                Err(e) => Err(std::io::Error::other(e)),
+            },
             Io::Pipe(p) => match p.lock().unwrap().take() {
                 Some(out) => Ok(Box::new(out)),
                 None => Err(std::io::Error::other("the stdout pipe is already taken")),
@@ -388,6 +475,70 @@ mod tests {
         let mut out = String::new();
         r.read_to_string(&mut out).unwrap();
         assert_eq!(out, "{\"type\":\"user\"}\n");
+    }
+
+    /// An agent that never reads: neither the write nor closing the input waits for it, and
+    /// its death ends the writer thread (which is what turns later writes into `BrokenPipe`).
+    #[test]
+    fn a_deaf_child_blocks_no_caller_and_its_death_ends_the_writer() {
+        use std::time::{Duration, Instant};
+        let cmd = "stty raw -echo 2>/dev/null; echo ready; exec sleep 600";
+        let env = BTreeMap::new();
+        for child in [
+            PtyChild::spawn(cmd, "/", &env, 80, 24).expect("pty child"),
+            PtyChild::spawn_pipes(cmd, "/", &env, |_| {}).expect("pipe child"),
+        ] {
+            let mut r = child.take_reader().expect("reader");
+            r.read_exact(&mut [0; 5]).expect("ready");
+            // as in the daemon, someone always reads the output: macOS waits up to 60 s for
+            // that before it closes the PTY of a dead process
+            let output = std::thread::spawn(move || std::io::copy(&mut r, &mut std::io::sink()));
+            let t0 = Instant::now();
+            child.write(&vec![b'x'; 1 << 20]).unwrap();
+            child.write(b"queued behind it").unwrap();
+            child.close_input();
+            assert!(t0.elapsed() < Duration::from_secs(1), "a caller waited");
+
+            child.kill();
+            let t0 = Instant::now();
+            // the thread holds the other reference to the queue until it ends
+            while child.input.alive()() > 1 {
+                assert!(t0.elapsed() < Duration::from_secs(5), "the writer leaked");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            while !output.is_finished() {
+                assert!(t0.elapsed() < Duration::from_secs(5), "the reader leaked");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let late = child.write(b"x").unwrap_err();
+            assert_eq!(late.kind(), std::io::ErrorKind::BrokenPipe);
+        }
+    }
+
+    /// Processes can outlive their session and keep the other end open: the writer that waits
+    /// for them to read ends with the session all the same.
+    #[test]
+    fn the_writer_ends_with_the_session_even_if_a_process_stays() {
+        use std::time::{Duration, Instant};
+        let cmd = "stty raw -echo 2>/dev/null; echo ready; exec sleep 600";
+        let env = BTreeMap::new();
+        for child in [
+            PtyChild::spawn(cmd, "/", &env, 80, 24).expect("pty child"),
+            PtyChild::spawn_pipes(cmd, "/", &env, |_| {}).expect("pipe child"),
+        ] {
+            let mut r = child.take_reader().expect("reader");
+            r.read_exact(&mut [0; 5]).expect("ready");
+            child.write(&vec![b'x'; 1 << 20]).unwrap();
+            let (pid, alive) = (child.pid, child.input.alive());
+            drop(child);
+            let t0 = Instant::now();
+            while alive() > 0 {
+                assert!(t0.elapsed() < Duration::from_secs(5), "the writer leaked");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let pid = nix::unistd::Pid::from_raw(pid);
+            nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).expect("still runs");
+        }
     }
 
     #[test]

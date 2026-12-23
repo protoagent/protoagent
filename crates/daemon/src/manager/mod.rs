@@ -823,8 +823,9 @@ impl Manager {
 
     pub fn session_write(&self, name: &str, data: &[u8]) -> anyhow::Result<()> {
         let (s, child) = self.running_child(name)?;
+        let room = child.reserve_input(data.len())?;
         let turn_changed = s.user_input(data);
-        child.write(data)?;
+        room.send(data)?;
         s.queue_echo(data);
         if turn_changed {
             self.reg.notify();
@@ -913,15 +914,18 @@ impl Manager {
         request_id: &str,
         response: serde_json::Value,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            s.asks.lock().unwrap().remove(request_id),
-            "no pending question {request_id} in \"{name}\""
-        );
         let line = serde_json::json!({
             "type": "control_response",
             "response": {"subtype": "success", "request_id": request_id, "response": response},
         });
-        child.write(format!("{line}\n").as_bytes())?;
+        let line = format!("{line}\n");
+        // room first: a refused reply leaves the question open for another try
+        let room = child.reserve_input(line.len())?;
+        anyhow::ensure!(
+            s.asks.lock().unwrap().remove(request_id),
+            "no pending question {request_id} in \"{name}\""
+        );
+        room.send(line.as_bytes())?;
         if s.on_turn(Event::Input) {
             self.reg.notify();
         }
