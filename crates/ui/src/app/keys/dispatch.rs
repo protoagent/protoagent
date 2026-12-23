@@ -288,11 +288,20 @@ impl App {
                 _ => {}
             }
         }
-        // the run screen: Enter is its panel's primary action, Esc goes back to the project
-        if let (Ctx::Screen, Screen::Run(path, _)) = (ctx, &self.screen) {
+        // the run screen (or a run tab): Enter is its panel's primary action, Esc goes back to the project
+        let run_project = match (ctx, &self.screen) {
+            (Ctx::Screen, Screen::Run(path, _)) => Some(path.clone()),
+            (Ctx::Terminal, Screen::Terminal) => self
+                .ws
+                .focused_key()
+                .and_then(SessionKey::run_key)
+                .map(|(p, _)| p),
+            _ => None,
+        };
+        if let Some(path) = run_project {
             match key {
                 Key::Named(Named::Escape) => {
-                    return Task::done(Msg::Nav(NavMsg::OpenProject(path.clone())));
+                    return Task::done(Msg::Nav(NavMsg::OpenProject(path)));
                 }
                 Key::Named(Named::Enter) if m.is_empty() => {
                     return self.run_primary().map_or(Task::none(), Task::done);

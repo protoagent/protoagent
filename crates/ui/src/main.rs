@@ -430,7 +430,13 @@ impl App {
                 .ws
                 .focused()
                 .map(|t| t.project.clone())
-                .or_else(|| self.ws.focused_key().and_then(SessionKey::config_project)),
+                .or_else(|| self.ws.focused_key().and_then(SessionKey::config_project))
+                .or_else(|| self.ws.focused_key().and_then(SessionKey::project_key))
+                .or_else(|| {
+                    self.ws
+                        .focused_key()
+                        .and_then(|k| k.run_key().map(|(p, _)| p))
+                }),
             Screen::Home | Screen::Node(_) => None,
         }
     }
@@ -456,6 +462,18 @@ impl App {
     /// True when `:settings` is focused on the Keyboard shortcuts section.
     pub(crate) fn settings_shortcuts_active(&self) -> bool {
         self.settings_focused() && self.settings_page == SettingsPage::Shortcuts
+    }
+
+    /// Open or focus a non-terminal workspace tool tab (`:config:`, `:project:`, `:run:`).
+    pub(crate) fn open_tool_tab(&mut self, project: &ProjectKey, key: &SessionKey) {
+        if let Some((at, idx)) = self.ws.locate(key) {
+            if matches!(at.win, crate::workspace::Win::Os(_)) {
+                self.ws.activate(at, idx);
+                return;
+            }
+        }
+        self.ws.open(project, key, None);
+        self.screen = Screen::Terminal;
     }
 
     /// Target for "New terminal": current project or General.

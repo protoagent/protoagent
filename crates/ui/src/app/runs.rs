@@ -156,7 +156,18 @@ impl App {
             }
             RunMsg::Delete { project, run } => {
                 self.modal = None;
-                if matches!(&self.screen, Screen::Run(p, r) if *p == project && *r == run) {
+                let run_tab = SessionKey::run(&project, &run);
+                let was_focused =
+                    self.screen == Screen::Terminal && self.ws.focused_key() == Some(&run_tab);
+                if self.ws.locate(&run_tab).is_some() {
+                    self.ws.close_session(&run_tab);
+                    let _ = self.after_close();
+                }
+                if was_focused {
+                    let proj_tab = SessionKey::project(&project);
+                    self.ws.open(&project, &proj_tab, None);
+                    self.screen = Screen::Terminal;
+                } else if matches!(&self.screen, Screen::Run(p, r) if *p == project && *r == run) {
                     self.screen = Screen::Project(project.clone());
                 }
                 let refresh = self.refresh(&project);
@@ -359,11 +370,16 @@ impl App {
 
     /// The run on the screen with the step its panel shows.
     pub(crate) fn run_on_screen(&self) -> Option<(&ProjectState, &protoagent_core::pipeline::Run)> {
-        let Screen::Run(key, id) = &self.screen else {
-            return None;
-        };
-        let p = self.states.get(key)?;
-        Some((p, p.runs.iter().find(|r| r.id == *id)?))
+        if let Screen::Run(key, id) = &self.screen {
+            let p = self.states.get(key)?;
+            return Some((p, p.runs.iter().find(|r| r.id == *id)?));
+        }
+        if self.screen == Screen::Terminal {
+            let (key, id) = self.ws.focused_key()?.run_key()?;
+            let p = self.states.get(&key)?;
+            return Some((p, p.runs.iter().find(|r| r.id == id)?));
+        }
+        None
     }
 
     /// The run whose step panel is up: the queue's run card over the screen, else the run

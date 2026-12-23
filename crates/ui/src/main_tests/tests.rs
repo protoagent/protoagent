@@ -583,11 +583,18 @@ fn settings_is_a_screen_over_the_last_one() {
     assert_eq!(app.settings_page, SettingsPage::Shortcuts);
     assert_eq!(
         app.ui_state().screen,
-        SavedScreen::Project { path: "/p".into() },
+        SavedScreen::Terminal {
+            path: String::new(),
+            id: String::new(),
+        },
         "ui.json keeps the screen under Settings"
     );
     let _ = app.update(Msg::Modal(ModalMsg::CloseSettings));
-    assert_eq!(app.screen, Screen::Project(ProjectKey::local("/p")));
+    assert_eq!(app.screen, Screen::Terminal);
+    assert_eq!(
+        app.ws.focused_key(),
+        Some(&SessionKey::project(&ProjectKey::local("/p")))
+    );
 }
 
 #[test]
@@ -638,7 +645,10 @@ fn navigation_home_project_terminal() {
         state("/p", vec![adhoc("a1")]),
         true,
     )));
-    assert_eq!(app.screen, Screen::Project(ProjectKey::local("/p")));
+    let p = ProjectKey::local("/p");
+    assert_eq!(app.screen, Screen::Terminal);
+    assert_eq!(app.ws.focused_key(), Some(&SessionKey::project(&p)));
+    assert_eq!(app.current_project(), Some(p.clone()));
     // background refresh does not leave the current screen
     let _ = app.update(Msg::Nav(NavMsg::Home));
     let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(
@@ -647,17 +657,71 @@ fn navigation_home_project_terminal() {
     )));
     assert_eq!(app.screen, Screen::Home);
     let _ = app.update(Msg::Session(SessionMsg::OpenTerminal {
-        project: ProjectKey::local("/p"),
+        project: p.clone(),
         session: SessionKey::local("a1"),
     }));
     assert_eq!(app.screen, Screen::Terminal);
-    assert_eq!(app.current_project(), Some(ProjectKey::local("/p")));
+    assert_eq!(app.current_project(), Some(p));
     assert_eq!(app.inspected().map(|(_, a)| a.id.as_str()), Some("a1"));
     assert_eq!(app.ui_state().tabs.len(), 1, "tab is persisted in ui.json");
     let _ = app.update(Msg::Nav(NavMsg::Home));
     assert!(!app.ws.is_empty(), "terminals live in tabs");
     let _ = app.update(Msg::Pane(PaneMsg::Close(None)));
+    assert!(!app.ws.is_empty(), "project tab remains open");
+    let _ = app.update(Msg::Pane(PaneMsg::Close(None)));
     assert!(app.ws.is_empty());
+}
+
+#[test]
+fn project_and_run_open_as_workspace_tabs() {
+    let p = ProjectKey::local("/proj");
+    let proj_tab = SessionKey::project(&p);
+    let run_tab = SessionKey::run(&p, "ddce93d4");
+
+    assert!(proj_tab.is_tool_tab());
+    assert!(proj_tab.is_project());
+    assert_eq!(proj_tab.project_key(), Some(p.clone()));
+    assert!(run_tab.is_tool_tab());
+    assert!(run_tab.is_run());
+    assert_eq!(run_tab.run_key(), Some((p.clone(), "ddce93d4".into())));
+
+    let mut app = App {
+        restore: None,
+        ..App::default()
+    };
+    app.layout.inspector_open = true;
+
+    let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(
+        state("/proj", vec![]),
+        true,
+    )));
+    assert_eq!(app.screen, Screen::Terminal);
+    assert_eq!(app.ws.focused_key(), Some(&proj_tab));
+    assert_eq!(app.current_project(), Some(p.clone()));
+    // Project tab on Sessions keeps inspector visible.
+    assert!(views::show_inspector(&app));
+    app.project_tab = ProjectTab::Pipelines;
+    assert!(!views::show_inspector(&app));
+
+    let _ = app.update(Msg::View(ViewMsg::OpenRun(p.clone(), "ddce93d4".into())));
+    assert_eq!(app.screen, Screen::Terminal);
+    assert_eq!(app.ws.focused_key(), Some(&run_tab));
+    assert_eq!(app.current_project(), Some(p.clone()));
+    assert!(!views::show_inspector(&app));
+
+    // Background refresh keeps the run tab focused.
+    let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(
+        state("/proj", vec![]),
+        false,
+    )));
+    assert_eq!(app.ws.focused_key(), Some(&run_tab));
+
+    // Explicit navigation (Esc, Pipelines breadcrumb, rail click) switches back to the project tab.
+    let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(
+        state("/proj", vec![]),
+        true,
+    )));
+    assert_eq!(app.ws.focused_key(), Some(&proj_tab));
 }
 
 /// A push reloads only the open projects, so a tab of another project reads its own again.

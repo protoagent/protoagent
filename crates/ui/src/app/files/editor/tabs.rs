@@ -287,6 +287,15 @@ impl App {
                     "Config"
                 } else if k.is_settings() {
                     "Settings"
+                } else if k.is_project() {
+                    match self.project_tab {
+                        ProjectTab::Roles => "Roles",
+                        ProjectTab::Pipelines => "Pipelines",
+                        ProjectTab::History => "History",
+                        ProjectTab::Sessions => "Sessions",
+                    }
+                } else if k.is_run() {
+                    "Run"
                 } else if k.is_pr() {
                     "PR"
                 } else {

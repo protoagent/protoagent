@@ -149,9 +149,15 @@ impl SessionKey {
         self.id.starts_with(PR_TAB_PREFIX)
     }
 
-    /// Any non-terminal workspace tool tab (`Files`, PR viewer, `Settings`, or project `Config`).
+    /// Any non-terminal workspace tool tab (`Files`, PR viewer, `Settings`, project `Config`,
+    /// `Project`, or pipeline `Run`).
     pub fn is_tool_tab(&self) -> bool {
-        self.is_files() || self.is_pr() || self.is_settings() || self.is_config()
+        self.is_files()
+            || self.is_pr()
+            || self.is_settings()
+            || self.is_config()
+            || self.is_project()
+            || self.is_run()
     }
 
     /// The app settings workspace tab (`:settings`).
@@ -186,6 +192,54 @@ impl SessionKey {
         })
     }
 
+    /// A project's workspace tab (`:project:<path>`).
+    pub fn project(project: &ProjectKey) -> Self {
+        SessionKey {
+            node: project.node.clone(),
+            id: format!("{PROJECT_TAB_PREFIX}{}", project.path),
+        }
+    }
+
+    /// This key is a project workspace tab (`:project:<path>`).
+    pub fn is_project(&self) -> bool {
+        self.id.starts_with(PROJECT_TAB_PREFIX)
+    }
+
+    /// Extracts the [`ProjectKey`] if this is a project workspace tab.
+    pub fn project_key(&self) -> Option<ProjectKey> {
+        let path = self.id.strip_prefix(PROJECT_TAB_PREFIX)?;
+        Some(ProjectKey {
+            node: self.node.clone(),
+            path: path.to_string(),
+        })
+    }
+
+    /// A pipeline run's workspace tab (`:run:<run_id>::<path>`).
+    pub fn run(project: &ProjectKey, run_id: &str) -> Self {
+        SessionKey {
+            node: project.node.clone(),
+            id: format!("{RUN_TAB_PREFIX}{run_id}::{}", project.path),
+        }
+    }
+
+    /// This key is a pipeline run workspace tab (`:run:<run_id>::<path>`).
+    pub fn is_run(&self) -> bool {
+        self.id.starts_with(RUN_TAB_PREFIX)
+    }
+
+    /// Extracts `(ProjectKey, run_id)` if this is a pipeline run workspace tab.
+    pub fn run_key(&self) -> Option<(ProjectKey, String)> {
+        let rest = self.id.strip_prefix(RUN_TAB_PREFIX)?;
+        let (run_id, path) = rest.split_once("::")?;
+        Some((
+            ProjectKey {
+                node: self.node.clone(),
+                path: path.to_string(),
+            },
+            run_id.to_string(),
+        ))
+    }
+
     /// Extracts the [`PrKey`] if this is a PR viewer tab.
     pub fn pr_key(&self) -> Option<PrKey> {
         let rest = self.id.strip_prefix(PR_TAB_PREFIX)?;
@@ -212,3 +266,9 @@ pub const SETTINGS_TAB: &str = ":settings";
 
 /// Prefix for project Config workspace tabs (`:config:<project-path>`).
 pub const CONFIG_TAB_PREFIX: &str = ":config:";
+
+/// Prefix for project workspace tabs (`:project:<project-path>`).
+pub const PROJECT_TAB_PREFIX: &str = ":project:";
+
+/// Prefix for pipeline run workspace tabs (`:run:<run_id>::<project-path>`).
+pub const RUN_TAB_PREFIX: &str = ":run:";

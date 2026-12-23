@@ -150,17 +150,7 @@ impl App {
         match msg {
             ConfigMsg::Open(project) => {
                 let key = SessionKey::config(&project);
-                if let Some((at, idx)) = self.ws.locate(&key) {
-                    if matches!(at.win, crate::workspace::Win::Os(_)) {
-                        self.ws.activate(at, idx);
-                    } else {
-                        self.ws.open(&project, &key, None);
-                        self.screen = Screen::Terminal;
-                    }
-                } else {
-                    self.ws.open(&project, &key, None);
-                    self.screen = Screen::Terminal;
-                }
+                self.open_tool_tab(&project, &key);
                 if self.states.contains_key(&project) {
                     return Task::none();
                 }

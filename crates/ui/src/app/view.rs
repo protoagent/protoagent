@@ -234,7 +234,8 @@ impl App {
                 Task::none()
             }
             ViewMsg::OpenRun(project, run) => {
-                self.screen = Screen::Run(project, run);
+                let key = SessionKey::run(&project, &run);
+                self.open_tool_tab(&project, &key);
                 self.runs.sel = None;
                 self.run_tail_poll()
             }
