@@ -192,8 +192,12 @@ fn a_client_that_sends_and_leaves_is_let_go() {
     // a race: about one client in a hundred hits it
     for _ in 0..400 {
         let mut client = attach(&sock);
-        // more than the loop takes in one pass, or it would read up to the EOF itself
-        client.write_all(&input).unwrap();
+        // more than the loop takes in one pass, or it would read up to the EOF itself; where
+        // socket buffers are small (macOS) the client is held back halfway and leaves then
+        client
+            .set_write_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        let _ = client.write_all(&input);
     }
     common::wait_for("hangups", Duration::from_secs(5), || hub.subscribers() == 0);
     manager.stop("s").unwrap();
