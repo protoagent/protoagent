@@ -1,0 +1,38 @@
+# GitHub cancels a job it finds no runner for within 15 minutes, which happens to macOS jobs when
+# the hosted pool is short. This reruns such jobs of `ci`; a job that ran and failed is left alone.
+name: ci-retry
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  rerun:
+    # attempts are limited: a pool that stays empty must not keep a run going forever
+    if: >-
+      contains(fromJSON('["failure", "cancelled"]'), github.event.workflow_run.conclusion)
+      && github.event.workflow_run.run_attempt < 5
+    runs-on: ubuntu-latest
+    steps:
+      - name: Rerun jobs that never got a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          jobs=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" --jq \
+            '.jobs[] | select(.conclusion == "cancelled" and (.runner_name // "") == "") | .id')
+          for job in $jobs; do
+            # a job cancelled by a newer push has no runner either: only the annotation tells
+            if gh api "repos/$REPO/check-runs/$job/annotations" --jq '.[].message' \
+              | grep -q 'not acquired by Runner'; then
+              echo "rerunning job $job"
+              gh api -X POST "repos/$REPO/actions/jobs/$job/rerun"
+            fi
+          done
