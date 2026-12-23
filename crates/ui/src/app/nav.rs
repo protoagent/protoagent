@@ -49,6 +49,16 @@ impl App {
                     self.selected = None;
                 }
                 let cfg_key = SessionKey::config(&project);
+                let proj_key = SessionKey::project(&project);
+                let run_keys: Vec<SessionKey> = self
+                    .ws
+                    .areas
+                    .values()
+                    .flat_map(|g| g.grid.iter())
+                    .flat_map(|(_, grp)| grp.tabs.iter())
+                    .filter(|k| k.run_key().is_some_and(|(p, _)| p == project))
+                    .cloned()
+                    .collect();
                 if self
                     .files
                     .editor
@@ -58,15 +68,26 @@ impl App {
                         app::ReturnDest::Screen(
                             Screen::Project(p) | Screen::Prs(p, _) | Screen::Run(p, _),
                         ) => *p == project,
-                        app::ReturnDest::WorkspaceTab(k) => *k == cfg_key,
+                        app::ReturnDest::WorkspaceTab(k) => {
+                            *k == cfg_key || *k == proj_key || run_keys.contains(k)
+                        }
                         app::ReturnDest::Screen(_) => false,
                     })
                 {
                     self.files.editor.return_to = None;
                 }
                 self.configs.remove(&project);
-                if self.ws.locate(&cfg_key).is_some() {
-                    self.ws.close_session(&cfg_key);
+                let mut closed_any = false;
+                for k in std::iter::once(cfg_key)
+                    .chain(std::iter::once(proj_key))
+                    .chain(run_keys)
+                {
+                    if self.ws.locate(&k).is_some() {
+                        self.ws.close_session(&k);
+                        closed_any = true;
+                    }
+                }
+                if closed_any {
                     let _ = self.after_close();
                 }
                 self.states_lru.retain(|k| *k != project);
@@ -143,7 +164,15 @@ impl App {
                         let candidate = &self.states_lru[i];
                         let pinned = open.contains(candidate)
                             || self.ws.terms.values().any(|t| t.project == *candidate)
-                            || self.ws.locate(&SessionKey::config(candidate)).is_some();
+                            || self.ws.locate(&SessionKey::config(candidate)).is_some()
+                            || self.ws.locate(&SessionKey::project(candidate)).is_some()
+                            || self.ws.areas.values().any(|g| {
+                                g.grid.iter().any(|(_, grp)| {
+                                    grp.tabs
+                                        .iter()
+                                        .any(|k| k.run_key().is_some_and(|(p, _)| &p == candidate))
+                                })
+                            });
                         if pinned {
                             i += 1;
                             continue;
@@ -154,9 +183,10 @@ impl App {
                     }
                 }
                 self.sync_feed_views();
-                // a run of this project opened while it loaded stays open
+                // a legacy run screen of this project opened while it loaded stays open
                 if navigate && !matches!(&self.screen, Screen::Run(k, _) if *k == key) {
-                    self.screen = Screen::Project(key);
+                    let proj_tab = SessionKey::project(&key);
+                    self.open_tool_tab(&key, &proj_tab);
                     self.selected = None;
                 }
                 let pending: Vec<SessionKey> = self

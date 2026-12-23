@@ -70,7 +70,13 @@ pub(crate) fn show_inspector(app: &App) -> bool {
     }
     let tab_wide =
         matches!(app.screen, Screen::Project(_)) && app.project_tab != crate::ProjectTab::Sessions;
-    let only_settings_or_config = if app.screen == Screen::Terminal {
+    let only_wide_tabs = if app.screen == Screen::Terminal {
+        let is_wide_tab = |k: &SessionKey| {
+            k.is_settings()
+                || k.is_config()
+                || k.is_run()
+                || (k.is_project() && app.project_tab != crate::ProjectTab::Sessions)
+        };
         let mut shown = app
             .ws
             .area(crate::workspace::Win::Main)
@@ -78,8 +84,7 @@ pub(crate) fn show_inspector(app: &App) -> bool {
             .flat_map(|g| g.grid.iter())
             .filter_map(|(_, grp)| grp.key());
         let first = shown.next();
-        first.is_some_and(|k| k.is_settings() || k.is_config())
-            && shown.all(|k| k.is_settings() || k.is_config())
+        first.is_some_and(is_wide_tab) && shown.all(is_wide_tab)
     } else {
         false
     };
@@ -88,7 +93,7 @@ pub(crate) fn show_inspector(app: &App) -> bool {
         Screen::Node(_) | Screen::Prs(_, _) | Screen::Run(_, _)
     ) || (matches!(app.screen, Screen::Home) && app.selected.is_none())
         || tab_wide
-        || only_settings_or_config;
+        || only_wide_tabs;
     !wide
 }
 

@@ -34,6 +34,8 @@ pub(super) fn terminals(app: &App, win: Win) -> El<'_> {
             None if id.is_pr() => super::pr_viewer::panel(app, id),
             None if id.is_settings() => super::settings::settings(app, app.settings_page),
             None if id.is_config() => config_pane(app, id),
+            None if id.is_project() => project_pane(app, id),
+            None if id.is_run() => run_pane(app, id),
             None => loading(),
         };
         // a lone pane has no outline (b4) unless its session waits (`wait_ring`); in a split
@@ -288,7 +290,12 @@ pub(crate) fn tab_strip<'a>(
             let cut = components::cut(&meta.name, STRIP.name_min, T_BODY, meta.font);
             let glyph = super::fleet::node_glyph_width(app, &k.node, theme::ICON_BTN_S);
             let mut extra = if glyph > 0.0 { SP2 + glyph } else { 0.0 };
-            if !(meta.view.is_some() || k.is_settings() || k.is_config()) {
+            if !(meta.view.is_some()
+                || k.is_settings()
+                || k.is_config()
+                || k.is_project()
+                || k.is_run())
+            {
                 extra -= theme::MARK + SP2;
             }
             if let Some(w) = super::fleet::where_text(app, &k.node) {
@@ -459,6 +466,28 @@ fn config_pane<'a>(app: &'a App, key: &SessionKey) -> El<'a> {
     }
 }
 
+/// Renders a project workspace tab (`:project:<path>`) inside a workspace pane.
+fn project_pane<'a>(app: &'a App, key: &SessionKey) -> El<'a> {
+    let Some(project) = key.project_key() else {
+        return loading();
+    };
+    match app.states.get(&project) {
+        Some(st) => super::project(app, st),
+        None => loading(),
+    }
+}
+
+/// Renders a pipeline run workspace tab (`:run:<run_id>::<path>`) inside a workspace pane.
+fn run_pane<'a>(app: &'a App, key: &SessionKey) -> El<'a> {
+    let Some((project, run_id)) = key.run_key() else {
+        return loading();
+    };
+    match app.states.get(&project) {
+        Some(st) => super::run::run_screen(app, st, &run_id),
+        None => loading(),
+    }
+}
+
 /// A tab's name and its font from a precomputed view: a preview tab's is italic.
 fn tab_label_from_view(
     app: &App,
@@ -487,6 +516,26 @@ fn tab_label_from_view(
                     .unwrap_or_else(|| pk.path.clone())
             });
         format!("Config · {proj_name}")
+    } else if let Some(pk) = key.project_key() {
+        app.states
+            .get(&pk)
+            .map(|st| st.info.name.clone())
+            .unwrap_or_else(|| {
+                std::path::Path::new(&pk.path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| pk.path.clone())
+            })
+    } else if let Some((pk, run_id)) = key.run_key() {
+        app.states
+            .get(&pk)
+            .and_then(|st| {
+                st.runs
+                    .iter()
+                    .find(|r| r.id == run_id)
+                    .map(|r| super::project::run_title(st, r).to_string())
+            })
+            .unwrap_or_else(|| format!("Run {run_id}"))
     } else if let Some(pr_key) = key.pr_key() {
         app.pr_viewer
             .open
@@ -530,6 +579,10 @@ fn tab_face<'a>(
         None if key.is_config() => {
             components::icon(components::ICON_SLIDERS, theme::ICON_BTN_S, fg)
         }
+        None if key.is_project() => {
+            components::icon(components::ICON_FOLDER, theme::ICON_BTN_S, fg)
+        }
+        None if key.is_run() => components::icon(components::ICON_PLAY, theme::ICON_BTN_S, fg),
         None => space::horizontal().width(0).into(),
     };
     let label: El = if preview {
@@ -685,6 +738,12 @@ pub(crate) fn drag_ghost<'a>(app: &'a App, win: Win) -> El<'a> {
         }
         None if key.is_config() => {
             components::icon(components::ICON_SLIDERS, theme::ICON_BTN_S, theme::FG_2)
+        }
+        None if key.is_project() => {
+            components::icon(components::ICON_FOLDER, theme::ICON_BTN_S, theme::FG_2)
+        }
+        None if key.is_run() => {
+            components::icon(components::ICON_PLAY, theme::ICON_BTN_S, theme::FG_2)
         }
         None => space::horizontal().width(0).into(),
     };

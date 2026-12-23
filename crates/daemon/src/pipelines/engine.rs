@@ -14,7 +14,11 @@ use protoagent_protocol::now_rfc3339;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Delay between writing text and sending `\r` to an interactive PTY session so TUIs like
+/// Claude Code don't fold the trailing carriage return into a bracketed/rapid paste buffer.
+const PTY_SUBMIT_DELAY: Duration = Duration::from_millis(200);
 
 /// Identifies the blocking step action currently executing for a run, for deduplication.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +96,8 @@ pub(super) struct Engine {
     deleting: HashSet<PathBuf>,
     /// bounded overflow of `Stop` jobs when the cleanup pool queue is temporarily full
     pending_stops: VecDeque<String>,
+    /// delayed `\r` submits for non-headless PTY sessions
+    pending_submits: Vec<(Instant, String)>,
     /// in-memory per-run auto-handoff / reminder tracking for the active agent step
     idle_track: HashMap<PathBuf, IdleTrack>,
     next_gen: u64,
@@ -114,6 +120,7 @@ impl Engine {
             in_flight: HashMap::new(),
             deleting: HashSet::new(),
             pending_stops: VecDeque::new(),
+            pending_submits: Vec::new(),
             idle_track: HashMap::new(),
             next_gen: 1,
             runs_json,
@@ -130,6 +137,7 @@ impl Engine {
             while let Ok(done) = self.done_rx.try_recv() {
                 self.on_done(done);
             }
+            self.drain_pending_submits();
             crossbeam_channel::select! {
                 recv(self.done_rx) -> msg => match msg {
                     Ok(done) => self.on_done(done),
@@ -154,7 +162,7 @@ impl Engine {
                     Ok(Msg::Wake) => {}
                     Err(_) => return,
                 },
-                default(Duration::from_secs(1)) => {}
+                default(self.next_tick_timeout()) => {}
             }
             self.tick();
         }
@@ -216,6 +224,7 @@ impl Engine {
     /// `Now` and the state of each current step's session, for every active run.
     fn tick(&mut self) {
         self.drain_pending_stops();
+        self.drain_pending_submits();
         let now = now_rfc3339();
         let paths: Vec<PathBuf> = self.active.keys().cloned().collect();
         for path in paths {
@@ -602,7 +611,36 @@ impl Engine {
         }
     }
 
-    fn try_send_input(&self, assignment: &str, text: &str) -> bool {
+    fn next_tick_timeout(&self) -> Duration {
+        self.pending_submits
+            .iter()
+            .map(|(deadline, _)| *deadline)
+            .min()
+            .map(|earliest| {
+                earliest
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(1))
+            })
+            .unwrap_or(Duration::from_secs(1))
+    }
+
+    fn drain_pending_submits(&mut self) {
+        let now = Instant::now();
+        let mut due = Vec::new();
+        let mut i = 0;
+        while i < self.pending_submits.len() {
+            if now >= self.pending_submits[i].0 {
+                due.push(self.pending_submits.swap_remove(i).1);
+            } else {
+                i += 1;
+            }
+        }
+        for assignment in due {
+            let _ = self.m.session_write(&assignment, b"\r");
+        }
+    }
+
+    fn try_send_input(&mut self, assignment: &str, text: &str) -> bool {
         let target = self.m.reg.get(assignment).ok().filter(|s| {
             let i = s.snapshot();
             i.status == Status::Running && i.idle && i.waiting_since.is_empty()
@@ -612,11 +650,12 @@ impl Engine {
                 let line = s.kind.headless_user_message(text);
                 self.m.session_write(assignment, line.as_bytes()).is_ok()
             }
-            Some(_) => {
-                self.m.session_write(assignment, text.as_bytes()).is_ok()
-                    && self.m.session_write(assignment, b"\r").is_ok()
+            Some(_) if self.m.session_write(assignment, text.as_bytes()).is_ok() => {
+                self.pending_submits
+                    .push((Instant::now() + PTY_SUBMIT_DELAY, assignment.to_string()));
+                true
             }
-            None => false,
+            Some(_) | None => false,
         }
     }
 
@@ -1199,6 +1238,86 @@ mod tests {
         assert_eq!(v["message"]["content"], "fix the test");
 
         child.close_input();
+        child.kill();
+        let _ = nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(child.pid), None);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn exec_input_defers_cr_for_pty_session() {
+        let home = std::env::temp_dir().join(format!("pa-exec-input-pty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let out_file = home.join("stdin.out");
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("OUT".into(), out_file.to_string_lossy().into_owned());
+        let child = crate::pty::PtyChild::spawn_pipes(
+            r#"sh -c 'cat > "$OUT"'"#,
+            home.to_str().unwrap(),
+            &env,
+            |_| {},
+        )
+        .unwrap();
+        let m = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
+        let info = protoagent_protocol::SessionInfo {
+            name: "pty-step".into(),
+            workdir: home.to_str().unwrap().into(),
+            profile: Some("claude".into()),
+            status: Status::Running,
+            pid: child.pid,
+            ..Default::default()
+        };
+        let s = Arc::new(crate::registry::Session {
+            headless: false,
+            kind: protoagent_core::agent::AgentKind::Claude,
+            ..crate::registry::Session::new(
+                "pty-step",
+                "claude",
+                "sh",
+                info,
+                Some(Arc::clone(&child)),
+                &home,
+            )
+        });
+        assert!(s.on_turn(crate::turn::Event::TurnEnd(String::new())));
+        m.reg
+            .sessions
+            .write()
+            .unwrap()
+            .insert("pty-step".into(), Arc::clone(&s));
+
+        let mut e = Engine::new(m);
+        let run_path = home.join("run.json");
+        e.exec_input(&run_path, "pty-step".into(), "fix the test".into());
+
+        assert_eq!(e.pending_submits.len(), 1);
+        assert!(e.next_tick_timeout() <= PTY_SUBMIT_DELAY);
+
+        // Before the deadline, drain_pending_submits must not send `\r`.
+        e.drain_pending_submits();
+        assert_eq!(e.pending_submits.len(), 1);
+
+        // After the deadline, drain_pending_submits sends `\r`.
+        std::thread::sleep(PTY_SUBMIT_DELAY + std::time::Duration::from_millis(20));
+        e.drain_pending_submits();
+        assert!(e.pending_submits.is_empty());
+
+        child.close_input();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let bytes = loop {
+            if let Ok(b) = std::fs::read(&out_file) {
+                if b == b"fix the test\r" {
+                    break b;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pty child did not receive text followed by CR"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(bytes, b"fix the test\r");
+
         child.kill();
         let _ = nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(child.pid), None);
         let _ = std::fs::remove_dir_all(&home);
