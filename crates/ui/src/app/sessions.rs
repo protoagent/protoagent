@@ -125,6 +125,8 @@ pub enum SessionMsg {
     },
     /// rail project header: fold / unfold its sessions
     ToggleProject(ProjectKey),
+    /// rail / history: expand / collapse a pipeline run's step sessions
+    ToggleRun(ProjectKey, String),
     /// ★: pin a project to the top of the rail and Home (or unpin)
     PinProject(ProjectKey),
     /// a session's colour tag from its menu; None clears it
@@ -646,6 +648,13 @@ impl App {
             SessionMsg::ToggleProject(project) => {
                 if !self.rail.collapsed.remove(&project) {
                     self.rail.collapsed.insert(project);
+                }
+                Task::none()
+            }
+            SessionMsg::ToggleRun(project, run) => {
+                let k = (project, run);
+                if !self.rail.expanded_runs.remove(&k) {
+                    self.rail.expanded_runs.insert(k);
                 }
                 Task::none()
             }

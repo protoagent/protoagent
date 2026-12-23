@@ -113,7 +113,10 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         }
         ProjectTab::History => {
             let mut inner = column![].spacing(0);
-            for (i, r) in history(p, usize::MAX).into_iter().enumerate() {
+            for (i, r) in history(p, &app.rail.expanded_runs, usize::MAX)
+                .into_iter()
+                .enumerate()
+            {
                 if i > 0 {
                     inner = inner.push(components::hline());
                 }
@@ -349,7 +352,7 @@ fn sessions<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
                     .into()
                 )
             ),
-            column(history(p, 4)).spacing(theme::SP_XS),
+            column(history(p, &app.rail.expanded_runs, 4)).spacing(theme::SP_XS),
         ]);
     }
     c.into()

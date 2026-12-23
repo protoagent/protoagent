@@ -1131,3 +1131,57 @@ fn project_roles_entity_refs() {
     app.screen = Screen::Project(p);
     check("project-roles-entity-refs", &app);
 }
+
+/// Pipeline step sessions alongside normal sessions in the rail (reproduces flat-list clutter).
+#[test]
+fn rail_pipelines() {
+    use protoagent_core::pipeline::Run;
+    use protoagent_core::store::Assignment;
+
+    let mut app = live(Screen::Home);
+    let mut run: Run = serde_json::from_str(include_str!(
+        "../../../../core/tests/fixtures/pipeline/run-step-gate.json"
+    ))
+    .expect("run-step-gate fixture parses");
+    run.id = "ddce93d4".into();
+    run.branch = "feature-wave-ddce".into();
+
+    let p = app.nodes[&NodeId::local()].home.cards[0].key();
+    let step_rows = [
+        ("a-plan", "claude", "plan", "review-pipeline-studio-reject"),
+        ("a-gate", "shell", "approve-plan", "feature-wave-ddce: gate"),
+        ("a-code", "claude", "code", "Protoagent run ddce93d4"),
+    ];
+    let mut added = Vec::new();
+    for (id, agent, step, title) in step_rows {
+        added.push(Assignment {
+            id: id.into(),
+            name: title.into(),
+            title: title.into(),
+            agent: agent.into(),
+            workdir: p.path.clone(),
+            run: run.id.clone(),
+            step: step.into(),
+            ..Default::default()
+        });
+    }
+    if let Some(card) = app
+        .nodes
+        .get_mut(&NodeId::local())
+        .and_then(|n| n.home.cards.iter_mut().find(|c| c.key() == p))
+    {
+        for (i, a) in added.iter().enumerate() {
+            card.assignments.insert(i, a.clone());
+        }
+        card.total += added.len();
+    }
+    if let Some(st) = app.states.get_mut(&p) {
+        st.runs.insert(0, run);
+        for (i, a) in added.into_iter().enumerate() {
+            st.assignments.insert(i, a);
+        }
+    }
+    check("rail-pipelines", &app);
+    let _ = app.handle(Msg::Session(SessionMsg::ToggleRun(p, "ddce93d4".into())));
+    check("rail-pipelines-expanded", &app);
+}
