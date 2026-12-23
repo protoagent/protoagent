@@ -142,12 +142,13 @@ fn a_held_back_client_sees_the_session_end() {
     client
         .set_write_timeout(Some(Duration::from_millis(200)))
         .unwrap();
-    let frame = [&(32_768u32).to_le_bytes()[..], &[1], &[b'x'; 32_768]].concat();
-    while client.write_all(&frame).is_ok() {}
-    manager.stop("s").unwrap();
+    // set while the socket is open: macOS refuses it (EINVAL) once the daemon has closed its end
     client
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
+    let frame = [&(32_768u32).to_le_bytes()[..], &[1], &[b'x'; 32_768]].concat();
+    while client.write_all(&frame).is_ok() {}
+    manager.stop("s").unwrap();
     loop {
         let (binary, payload) = read_frame(&mut client).expect("a status before EOF");
         if !binary && String::from_utf8_lossy(&payload).contains(r#""type":"status""#) {
