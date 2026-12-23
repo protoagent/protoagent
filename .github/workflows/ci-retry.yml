@@ -11,28 +11,103 @@ permissions:
   actions: write
   checks: read
 
+# One watcher per `ci` run. It stays for all the attempts, because GitHub may not report the end
+# of a rerun started with GITHUB_TOKEN; if it does, the new watcher takes over from the old one.
+concurrency:
+  group: ci-retry-${{ github.event.workflow_run.id }}
+  cancel-in-progress: true
+
 jobs:
   rerun:
-    # attempts are limited: a pool that stays empty must not keep a run going forever
-    if: >-
-      contains(fromJSON('["failure", "cancelled"]'), github.event.workflow_run.conclusion)
-      && github.event.workflow_run.run_attempt < 5
+    if: contains(fromJSON('["failure", "cancelled"]'), github.event.workflow_run.conclusion)
     runs-on: ubuntu-latest
+    timeout-minutes: 350
     steps:
       - name: Rerun jobs that never got a runner
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
+          # a pool that stays empty must not keep a run going forever
+          MAX_ATTEMPTS: 5
+          POLL_SECONDS: 60
         run: |
           set -euo pipefail
-          jobs=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" --jq \
-            '.jobs[] | select(.conclusion == "cancelled" and (.runner_name // "") == "") | .id')
-          for job in $jobs; do
-            # a job cancelled by a newer push has no runner either: only the annotation tells
-            if gh api "repos/$REPO/check-runs/$job/annotations" --jq '.[].message' \
-              | grep -q 'not acquired by Runner'; then
-              echo "rerunning job $job"
-              gh api -X POST "repos/$REPO/actions/jobs/$job/rerun"
+          run="repos/$REPO/actions/runs/$RUN_ID"
+
+          # A read that survives a passing API error: the watcher lives for hours.
+          get() {
+            local out
+            for _ in 1 2 3; do
+              if out=$(gh api --method GET "$@"); then
+                printf '%s\n' "$out"
+                return
+              fi
+              sleep 10
+            done
+            return 1
+          }
+
+          # A newer run of the same branch makes this one obsolete, and a rerun would cancel it:
+          # both are in one concurrency group.
+          superseded() {
+            local newer
+            newer=$(get "repos/$REPO/actions/workflows/$workflow/runs" \
+              -f branch="$branch" -f event="$event" -f per_page=20 --jq \
+              "[.workflow_runs[] | select(.run_number > $number and .head_repository.full_name == \"$head_repo\")] | length")
+            [ "$newer" -gt 0 ]
+          }
+
+          # Names of jobs still to rerun, one per line. A new attempt lists the jobs it does not
+          # rerun as copies without annotations, so they are remembered by name.
+          owed=""
+          while true; do
+            IFS=$'\t' read -r status attempt number workflow event head_repo branch < <(get "$run" --jq \
+              '[.status, .run_attempt, .run_number, .workflow_id, .event, .head_repository.full_name, .head_branch] | @tsv')
+            if [ "$status" != completed ]; then
+              sleep "$POLL_SECONDS"
+              continue
             fi
+
+            jobs=$(get "$run/jobs?per_page=100" --jq \
+              '.jobs[] | select(.conclusion == "cancelled" and (.runner_name // "") == "") | [.id, .name] | @tsv')
+            unacquired=""
+            while IFS=$'\t' read -r id name; do
+              [ -n "$id" ] || continue
+              # a job cancelled by a newer push has no runner either: only the annotation tells
+              notes=$(get "repos/$REPO/check-runs/$id/annotations" --jq '.[].message')
+              if grep -q 'not acquired by Runner' <<<"$notes" || grep -qxF "$name" <<<"$owed"; then
+                unacquired+="$id"$'\t'"$name"$'\n'
+              fi
+            done <<<"$jobs"
+
+            if [ -z "$unacquired" ]; then
+              echo "attempt $attempt: no job is without a runner"
+              exit 0
+            fi
+            if [ "$attempt" -ge "$MAX_ATTEMPTS" ]; then
+              echo "::warning::still no runner after $attempt attempts, giving up"
+              exit 0
+            fi
+            if superseded; then
+              echo "attempt $attempt: a newer run replaced this one"
+              exit 0
+            fi
+
+            # The run is busy once one job is rerun, so GitHub may refuse the next: it stays owed
+            # and has its turn after this attempt.
+            owed=$(cut -f2 <<<"$unacquired")
+            started=0
+            while IFS=$'\t' read -r id name; do
+              [ -n "$id" ] || continue
+              if gh api -X POST "repos/$REPO/actions/jobs/$id/rerun"; then
+                echo "attempt $attempt: rerunning $name"
+                started=1
+              fi
+            done <<<"$unacquired"
+            if [ "$started" = 0 ]; then
+              echo "::error::GitHub refused to rerun any job"
+              exit 1
+            fi
+            sleep "$POLL_SECONDS"
           done
