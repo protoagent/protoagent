@@ -227,12 +227,14 @@ fn resumes_after_exit(cmd: &TermCmd, status: &str) -> bool {
 }
 
 /// How long the stream phase sleeps: until the pending frame is due, else `IDLE` (a closed
-/// pane disconnects the command channel and wakes it); never past a synchronized-output deadline.
+/// pane disconnects the command channel and wakes it); never past a synchronized-output deadline,
+/// nor a frame while the daemon has yet to take some input (`unsent`).
 fn stream_wait(
     frame_left: Option<std::time::Duration>,
     until_sync: Option<std::time::Duration>,
+    unsent: bool,
 ) -> std::time::Duration {
-    let wait = frame_left.unwrap_or(IDLE);
+    let wait = frame_left.unwrap_or(if unsent { FRAME } else { IDLE });
     until_sync.map_or(wait, |t| wait.min(t))
 }
 
@@ -369,6 +371,8 @@ impl Worker {
         let mut dirty = false;
         let mut last_sent = std::time::Instant::now() - FRAME;
         let mut out = Vec::new();
+        // bytes of the outbox given to this stream but maybe not taken by the daemon yet
+        let mut handed = 0;
         let next = loop {
             loop {
                 match self.cmd_rx.try_recv() {
@@ -391,9 +395,13 @@ impl Worker {
                     Err(crossbeam_channel::TryRecvError::Disconnected) => return Phase::Done,
                 }
             }
-            // a failed write keeps the outbox: the reattach after the lost stream sends it
-            if !self.outbox.is_empty() && stream.send_input(&self.outbox).is_ok() {
-                self.outbox.clear();
+            // a stream lost before the daemon took the outbox leaves it: the reattach sends it
+            if handed == 0 && !self.outbox.is_empty() {
+                handed = self.outbox.len();
+                let _ = stream.send_input(&self.outbox);
+            }
+            if !stream.has_unsent() {
+                self.outbox.drain(..std::mem::take(&mut handed));
             }
             if let Some((c, r)) = shared.lock().unwrap().pending_pty.take() {
                 let _ = stream.send_resize(c, r);
@@ -484,7 +492,10 @@ impl Worker {
             let frame_left = dirty.then(|| FRAME.saturating_sub(last_sent.elapsed()));
             let until_sync =
                 deadline.map(|t| t.saturating_duration_since(std::time::Instant::now()));
-            stream.wait_ready(&self.cmd_rx, stream_wait(frame_left, until_sync));
+            stream.wait_ready(
+                &self.cmd_rx,
+                stream_wait(frame_left, until_sync, stream.has_unsent()),
+            );
         };
         if dirty {
             send_output(tx, key);

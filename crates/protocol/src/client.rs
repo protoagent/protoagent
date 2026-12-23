@@ -21,7 +21,9 @@ use anyhow::{bail, Context, Result};
 use crossbeam_channel::Receiver;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use std::collections::VecDeque;
 use std::io::{BufReader, Write};
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -1144,6 +1146,7 @@ impl Connection {
         Ok(AttachStream {
             rx,
             stream: self.stream,
+            unsent: VecDeque::new(),
             cursor: 0,
         })
     }
@@ -1193,6 +1196,9 @@ pub enum AttachFrame {
 pub struct AttachStream {
     rx: Receiver<AttachFrame>,
     stream: UnixStream,
+    /// frames the daemon has not taken yet: it stops reading a client whose session does not
+    /// read its input
+    unsent: VecDeque<u8>,
     pub cursor: u64,
 }
 
@@ -1228,6 +1234,8 @@ impl AttachStream {
         &mut self,
         mut on_output: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<Option<AttachEvent>> {
+        // a failure means the daemon hung up: what it said before that is still in `rx`
+        let _ = self.flush_unsent();
         loop {
             match self.rx.try_recv() {
                 Ok(AttachFrame::Output(data)) => {
@@ -1259,9 +1267,29 @@ impl AttachStream {
         let _ = sel.ready_timeout(timeout);
     }
 
-    /// Sends keystrokes to the session as a binary frame.
+    /// Sends keystrokes to the session as a binary frame. Never waits: what the daemon does not
+    /// take now is kept, and each `pump` sends more of it (see [`Self::has_unsent`]).
     pub fn send_input(&mut self, data: &[u8]) -> Result<()> {
-        write_frame(&mut self.stream, data, true)?;
+        write_frame(&mut self.unsent, data, true)?;
+        self.flush_unsent()
+    }
+
+    /// Input or resizes still wait for the daemon: call `pump` again soon.
+    pub fn has_unsent(&self) -> bool {
+        !self.unsent.is_empty()
+    }
+
+    fn flush_unsent(&mut self) -> Result<()> {
+        while !self.unsent.is_empty() && protoagent_sys::socket_writable(self.stream.as_fd()) {
+            let (head, _) = self.unsent.as_slices();
+            let head = &head[..head.len().min(protoagent_sys::SOCKET_WRITE_ROOM)];
+            match self.stream.write(head) {
+                Ok(n) => drop(self.unsent.drain(..n)),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                // the rest stays: it was not sent
+                Err(e) => return Err(e.into()),
+            }
+        }
         Ok(())
     }
 
@@ -1270,8 +1298,8 @@ impl AttachStream {
         let payload = serde_json::to_vec(&serde_json::json!({
             "type": "resize", "cols": cols, "rows": rows
         }))?;
-        write_frame(&mut self.stream, &payload, false)?;
-        Ok(())
+        write_frame(&mut self.unsent, &payload, false)?;
+        self.flush_unsent()
     }
 }
 
@@ -1529,6 +1557,46 @@ mod tests {
             .list()
             .unwrap()
             .is_empty());
+    }
+
+    /// The daemon stops reading a client whose session does not read its input: the client
+    /// goes on, and everything it sent arrives whole once the daemon reads again.
+    #[test]
+    fn attach_input_never_waits_for_the_daemon() {
+        let (stream, mut daemon) = UnixStream::pair().unwrap();
+        let ack = super::super::Response {
+            id: 1,
+            ok: true,
+            ..Default::default()
+        };
+        write_json(&mut daemon, &ack).unwrap();
+        let mut att = test_conn(stream).attach("s").unwrap();
+        let t0 = std::time::Instant::now();
+        for i in 0..40u8 {
+            att.send_input(&vec![i; 100_000]).unwrap();
+        }
+        att.send_resize(80, 24).unwrap();
+        assert!(att.has_unsent());
+        assert!(t0.elapsed() < Duration::from_secs(2), "the client waited");
+        write_json(&mut daemon, &AttachEvent::TailEnd { offset: 7 }).unwrap();
+        while att.pump(&mut std::io::sink()).unwrap().is_none() {
+            assert!(t0.elapsed() < Duration::from_secs(5), "output is stuck");
+        }
+
+        let server = std::thread::spawn(move || {
+            read_frame(&mut daemon).unwrap(); // the attach request
+            for i in 0..40u8 {
+                assert_eq!(read_frame(&mut daemon).unwrap(), (true, vec![i; 100_000]));
+            }
+            assert!(!read_frame(&mut daemon).unwrap().0, "then the resize");
+            daemon
+        });
+        while att.has_unsent() {
+            att.pump(&mut std::io::sink()).unwrap();
+            assert!(t0.elapsed() < Duration::from_secs(20), "input is stuck");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        server.join().unwrap();
     }
 
     #[test]

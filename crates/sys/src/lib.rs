@@ -228,6 +228,23 @@ pub fn wait_if_own(pid: i32) -> bool {
     true
 }
 
+/// Whether a write of up to [`SOCKET_WRITE_ROOM`] bytes to `socket` returns at once: there is
+/// room for it, or the other side is gone and the write fails.
+pub fn socket_writable(socket: std::os::fd::BorrowedFd<'_>) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut fd = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `fd` is one valid pollfd that outlives the call, and the count says one.
+    unsafe { libc::poll(&mut fd, 1, 0) > 0 }
+}
+
+/// Room a socket has at least when `poll` reports it writable: the default low-water mark on
+/// macOS; Linux reports it with most of the buffer free.
+pub const SOCKET_WRITE_ROOM: usize = 2048;
+
 /// The real user id of this process.
 pub fn uid() -> u32 {
     // SAFETY: getuid cannot fail and touches no memory.

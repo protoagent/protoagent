@@ -219,10 +219,11 @@ fn a_gap_resets_the_screen_but_keeps_the_pane() {
 #[test]
 fn the_stream_sleeps_until_the_frame_or_the_sync_deadline() {
     let ms = Duration::from_millis;
-    assert_eq!(stream_wait(None, None), IDLE);
-    assert_eq!(stream_wait(Some(ms(3)), None), ms(3));
-    assert_eq!(stream_wait(None, Some(ms(40))), ms(40));
-    assert_eq!(stream_wait(Some(ms(3)), Some(ms(1))), ms(1));
+    assert_eq!(stream_wait(None, None, false), IDLE);
+    assert_eq!(stream_wait(None, None, true), FRAME);
+    assert_eq!(stream_wait(Some(ms(3)), None, false), ms(3));
+    assert_eq!(stream_wait(None, Some(ms(40)), false), ms(40));
+    assert_eq!(stream_wait(Some(ms(3)), Some(ms(1)), false), ms(1));
 }
 
 fn test_worker() -> (
