@@ -179,3 +179,62 @@ fn a_slow_reader_gets_all_of_a_large_paste() {
     manager.stop("s").unwrap();
     let _ = std::fs::remove_file(&paste);
 }
+
+/// A hangup is reported once, possibly together with the input that finds the queue full: the
+/// client must not stay attached until the agent reads.
+#[test]
+fn a_client_that_sends_and_leaves_is_let_go() {
+    let (manager, sock) = daemon_with("pa-deaf-leave", DEAF);
+    let hub = &manager.reg.get("s").unwrap().hub;
+    while manager.session_write("s", &[b'x'; 32 << 10]).is_ok() {}
+    let frame = [&(32_768u32).to_le_bytes()[..], &[1], &[b'x'; 32_768]].concat();
+    let input = frame.repeat(4);
+    // a race: about one client in a hundred hits it
+    for _ in 0..400 {
+        let mut client = attach(&sock);
+        // more than the loop takes in one pass, or it would read up to the EOF itself
+        client.write_all(&input).unwrap();
+    }
+    common::wait_for("hangups", Duration::from_secs(5), || hub.subscribers() == 0);
+    manager.stop("s").unwrap();
+}
+
+/// A client that never stops sending gets its share of the loop, not all of it.
+#[test]
+fn a_nonstop_sender_does_not_slow_the_others() {
+    let (manager, sock) = daemon_with(
+        "pa-flood-in",
+        "stty raw -echo; echo ready; exec cat > /dev/null",
+    );
+    // the costliest traffic per byte: tiny frames, input and events alike
+    let frame = [&1u32.to_le_bytes()[..], &[1], b"x"].concat();
+    let event = [&2u32.to_le_bytes()[..], &[0], b"{}"].concat();
+    for flood in [frame.repeat(20_000), event.repeat(20_000)] {
+        let mut client = attach(&sock);
+        let hang = client.try_clone().unwrap();
+        let sender = std::thread::spawn(move || {
+            let mut sent = 0;
+            while client.write_all(&flood).is_ok() {
+                sent += flood.len();
+            }
+            sent
+        });
+        let (mut other, t0, mut worst) = (connect(&sock), Instant::now(), Duration::ZERO);
+        let mut answers = 0;
+        while t0.elapsed() < Duration::from_secs(2) {
+            let asked = Instant::now();
+            other.list().expect("list");
+            worst = worst.max(asked.elapsed());
+            answers += 1;
+        }
+        hang.shutdown(std::net::Shutdown::Both).unwrap();
+        let sent = sender.join().unwrap();
+        println!("{answers} answers, worst {worst:?}, {sent} bytes from the sender");
+        assert!(sent > MAX_QUEUED_INPUT, "cut off after {sent} bytes");
+        assert!(
+            answers > 40,
+            "{answers} answers in 2 s, the worst in {worst:?}"
+        );
+    }
+    manager.stop("s").unwrap();
+}

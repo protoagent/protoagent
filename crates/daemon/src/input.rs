@@ -11,15 +11,25 @@ use std::sync::{Arc, Condvar, Mutex};
 /// send is refused for good.
 pub const MAX_QUEUED_INPUT: usize = 4 << 20;
 
+/// The most the writer thread takes from the queue at once: room comes back in these steps.
+const WRITE_CHUNK: usize = 64 << 10;
+
+/// Where the input goes. `WouldBlock` from it means "waited a while, still no room": the thread
+/// then checks that the session is not over and tries again.
 type Writer = Box<dyn Write + Send>;
 
 #[derive(Default)]
 struct State {
-    queue: VecDeque<Vec<u8>>,
+    /// one run of bytes, not a list of messages: many tiny ones cost no more than their bytes
+    queue: VecDeque<u8>,
     /// bytes reserved, queued or being written
     bytes: usize,
     /// no more input is accepted; what is queued is still written
     closed: bool,
+    /// the session is over: what is queued has no reader left
+    abandoned: bool,
+    /// the writer thread runs, or ran
+    started: bool,
     /// None once the writer thread took it, or `close` dropped it
     writer: Option<Writer>,
 }
@@ -55,9 +65,23 @@ impl InputQueue {
         }
     }
 
-    /// Room for `len` bytes, without waiting: `WouldBlock` while the agent is too far behind,
-    /// `BrokenPipe` once the input is closed.
+    /// Room for `len` bytes, without waiting: `BrokenPipe` once the input is closed,
+    /// `WouldBlock` for what can pass (the agent is too far behind, or the system has no thread
+    /// to give right now), so the caller may try again.
     pub fn reserve(&self, len: usize) -> Result<InputPermit<'_>> {
+        self.reserve_with(len, |shared| {
+            std::thread::Builder::new()
+                .name(self.thread_name.clone())
+                .spawn(move || shared.write_queued())
+                .map(drop)
+        })
+    }
+
+    fn reserve_with(
+        &self,
+        len: usize,
+        start: impl FnOnce(Arc<Shared>) -> Result<()>,
+    ) -> Result<InputPermit<'_>> {
         let mut st = self.shared.state.lock().unwrap();
         if st.closed {
             return Err(ErrorKind::BrokenPipe.into());
@@ -68,41 +92,47 @@ impl InputQueue {
                 "the agent is not reading its input",
             ));
         }
-        if let Some(writer) = st.writer.take() {
-            let shared = Arc::clone(&self.shared);
-            std::thread::Builder::new()
-                .name(self.thread_name.clone())
-                .spawn(move || shared.write_queued(writer))
-                .inspect_err(|_| st.closed = true)?; // the writer went with the closure
+        if !st.started {
+            // the thread takes the writer itself, so a failed start leaves it for the next try
+            start(Arc::clone(&self.shared)).map_err(|e| {
+                Error::new(
+                    ErrorKind::WouldBlock,
+                    format!("cannot start the thread that writes the agent's input: {e}"),
+                )
+            })?;
+            st.started = true;
         }
         st.bytes += len;
         Ok(InputPermit { queue: self, len })
     }
 
+    /// Counts who holds the queue: its owner and the writer thread.
     #[cfg(test)]
-    pub(crate) fn writer_running(&self) -> bool {
-        Arc::strong_count(&self.shared) > 1
+    pub(crate) fn alive(&self) -> impl Fn() -> usize {
+        let shared = Arc::downgrade(&self.shared);
+        move || shared.strong_count()
     }
 
     /// Ends the input: the writer is dropped after everything queued is written.
     pub fn close(&self) {
         let mut st = self.shared.state.lock().unwrap();
         st.closed = true;
-        st.writer = None;
+        if !st.started {
+            st.writer = None;
+        }
         self.shared.ready.notify_one();
     }
 }
 
 impl Drop for InputQueue {
     fn drop(&mut self) {
-        // the session is over, nobody is left to read the rest
-        self.shared.state.lock().unwrap().queue.clear();
+        self.shared.state.lock().unwrap().abandoned = true;
         self.close();
     }
 }
 
 impl InputPermit<'_> {
-    /// Queues `data` as one uninterrupted write; `BrokenPipe` if the input closed meanwhile.
+    /// Queues `data` whole and in order; `BrokenPipe` if the input closed meanwhile.
     pub fn send(mut self, data: &[u8]) -> Result<()> {
         debug_assert_eq!(data.len(), self.len, "a permit is for one message");
         let shared = &self.queue.shared;
@@ -111,7 +141,7 @@ impl InputPermit<'_> {
             drop(st); // `Drop` takes the lock to give the room back
             return Err(ErrorKind::BrokenPipe.into());
         }
-        st.queue.push_back(data.to_vec());
+        st.queue.extend(data);
         self.len = 0; // the room is the writer's to give back
         shared.ready.notify_one();
         Ok(())
@@ -127,30 +157,57 @@ impl Drop for InputPermit<'_> {
 }
 
 impl Shared {
-    /// The writer thread: messages in order, one at a time, with no lock held while writing.
-    fn write_queued(&self, mut writer: Writer) {
+    /// The writer thread: the queue in order, with no lock held while writing.
+    fn write_queued(&self) {
+        let Some(mut writer) = self.state.lock().unwrap().writer.take() else {
+            return;
+        };
+        let mut chunk = Vec::new();
         loop {
-            let data = {
+            {
                 let st = self.state.lock().unwrap();
                 let mut st = self
                     .ready
                     .wait_while(st, |st| st.queue.is_empty() && !st.closed)
                     .unwrap();
-                match st.queue.pop_front() {
-                    Some(data) => data,
-                    None => return,
+                if st.queue.is_empty() || st.abandoned {
+                    return;
                 }
-            };
-            let res = writer.write_all(&data);
+                let n = st.queue.len().min(WRITE_CHUNK);
+                chunk.clear();
+                chunk.extend(st.queue.drain(..n));
+                if st.queue.is_empty() && st.queue.capacity() > WRITE_CHUNK {
+                    st.queue = VecDeque::new(); // a large paste does not stay allocated
+                }
+            }
+            let written = self.write_chunk(&mut writer, &chunk);
             let mut st = self.state.lock().unwrap();
-            st.bytes -= data.len();
-            if res.is_err() {
+            st.bytes -= chunk.len();
+            if !written {
                 st.closed = true;
-                let lost: usize = st.queue.drain(..).map(|d| d.len()).sum();
-                st.bytes -= lost;
+                st.bytes -= st.queue.len();
+                st.queue = VecDeque::new();
                 return;
             }
         }
+    }
+
+    /// `write_all` that gives up once the session is over; false if the input has ended.
+    fn write_chunk(&self, writer: &mut Writer, mut rest: &[u8]) -> bool {
+        while !rest.is_empty() {
+            match writer.write(rest) {
+                Ok(0) => return false,
+                Ok(n) => rest = &rest[n..],
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if self.state.lock().unwrap().abandoned {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        true
     }
 }
 
@@ -198,7 +255,7 @@ mod tests {
     #[test]
     fn an_empty_queue_takes_a_message_over_the_limit() {
         let (q, _far) = queue();
-        put(&q, &vec![0; MAX_QUEUED_INPUT + 1]).unwrap();
+        put(&q, &vec![0; MAX_QUEUED_INPUT + (1 << 20)]).unwrap();
         assert_eq!(put(&q, b"x").unwrap_err().kind(), ErrorKind::WouldBlock);
     }
 
@@ -235,5 +292,54 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(put(&q, b"x").unwrap_err().kind(), ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn tiny_messages_take_no_more_than_their_bytes() {
+        let (q, _far) = queue();
+        put(&q, &vec![0; 1 << 20]).unwrap(); // the writer thread is stuck behind this
+        for _ in 0..100_000 {
+            put(&q, b"").unwrap();
+        }
+        let mut taken = 0;
+        while put(&q, b"x").is_ok() {
+            taken += 1;
+        }
+        assert!(taken <= MAX_QUEUED_INPUT, "{taken} bytes taken");
+        let held = q.shared.state.lock().unwrap().queue.capacity();
+        assert!(held <= 2 * MAX_QUEUED_INPUT, "{held} bytes held");
+    }
+
+    #[test]
+    fn a_thread_that_did_not_start_is_tried_again() {
+        let (q, mut far) = queue();
+        let refused = q.reserve_with(1, |_| Err(Error::from_raw_os_error(libc::EAGAIN)));
+        assert_eq!(refused.err().unwrap().kind(), ErrorKind::WouldBlock);
+        put(&q, b"x").unwrap();
+        far.read_exact(&mut [0]).unwrap();
+        assert_eq!(q.shared.state.lock().unwrap().queue.len(), 0);
+    }
+
+    #[test]
+    fn the_end_of_the_session_ends_a_waiting_writer() {
+        struct Full;
+        impl Write for Full {
+            fn write(&mut self, _: &[u8]) -> Result<usize> {
+                std::thread::sleep(Duration::from_millis(5));
+                Err(ErrorKind::WouldBlock.into())
+            }
+            fn flush(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let q = InputQueue::new(Box::new(Full), "in-test".into());
+        put(&q, b"x").unwrap();
+        let alive = q.alive();
+        drop(q);
+        let t0 = Instant::now();
+        while alive() > 0 {
+            assert!(t0.elapsed() < Duration::from_secs(5), "the writer leaked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }

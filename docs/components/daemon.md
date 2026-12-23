@@ -175,8 +175,12 @@ move). The file survives daemon restarts. `off` — the file is deleted. Clients
   noticed); `Input`, `SessionPermission`, `Control` and the like fail at once with "the agent is not
   reading its input". A refused message leaves no trace: no turn event, a permission question stays
   open. Success means "queued": an agent that dies with input queued loses it.
-  The PTY master is non-blocking and waited on with `poll` (`pty.rs` `PtyIo`): a blocked write to it
-  is not woken on Linux when the agent dies, and would keep the writer thread forever.
+  The PTY master is non-blocking and waited on with `poll` (`pty.rs` `PolledIo`; a stdin
+  pipe too): a blocked write to it is not woken on Linux when the agent dies, and would keep the
+  writer thread forever. The writer ends with the session even if a process that left it still
+  holds the other end.
+- One client gets at most `ATTACH_READ_PASS` bytes and `ATTACH_FRAMES_PASS` frames of its attach
+  input processed per turn of the event loop, then the others have theirs.
 - Post-handshake socket writes (control replies, `Watch` updates, `Attach` tail/live frames) are
   bounded by `WRITE_TIMEOUT` (10 s) so a stalled client cannot pin connection threads or `ConnSlot`s
   forever; idle readers keep read timeouts disabled.

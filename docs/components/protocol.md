@@ -111,6 +111,9 @@ disk changed since it was opened), and `ERR_TOO_LARGE = "too_large"` (serialized
 `MAX_FRAME`; connection stays open); on client — `DaemonError` / `is_not_found()` / `is_conflict()` /
 `is_too_large()`. Unparseable request → response with `id: 0`. `list_files`, `find_files`, and
 `git_repo_status` also apply a 2 MiB estimated JSON byte budget so large listings stay below `MAX_FRAME`.
+`ok` to `input` means "queued": the agent may not have read it, and loses it if it dies first. An
+agent that is 4 MB behind gets no more: `input`, `session_permission` and `session_control` then fail
+at once with "the agent is not reading its input" and leave no trace, so they can be sent again.
 
 ### Semantic Session Control (`cap::SEMANTIC_CONTROL`)
 
@@ -245,6 +248,11 @@ client → binary frames = PTY input; JSON {"type":"resize","cols","rows"}
   Stale — if `after_off > total` or lag > 512KB →
   `Gap` + snapshot, client resets screen.
 - Tail, offset, and subscription are taken atomically (under the log lock) — no gaps or duplicates.
+- Session that does not read its input: the daemon queues up to 4 MB for it, then stops reading the
+  attached client's socket until there is room. Nothing is lost, output and events keep coming, but
+  resizes sent after the held input wait with it. A client must therefore never block on a write to
+  this socket: `AttachStream` keeps what the daemon has not taken (`has_unsent`) and sends more on
+  each `pump`. A hangup while input is held drops that input.
 - Slow subscriber (queue > 4MB) is disconnected, socket closes; client
   (UI and CLI) reconnects with cursor and catches up from the log —
   the producer never waits.
