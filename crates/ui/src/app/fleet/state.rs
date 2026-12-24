@@ -187,6 +187,17 @@ pub struct SetupRow {
     pub cur: usize,
 }
 
+/// Tokens extracted from the new-session omni-input query.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedNewQuery {
+    pub node: Option<NodeId>,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub worktree: bool,
+    pub terms: Vec<String>,
+}
+
 /// The agents of the new-session dialog, in this order; others follow by name.
 pub(super) const AGENT_ORDER: [&str; 5] = ["claude", "agy", "codex", "opencode", "shell"];
 

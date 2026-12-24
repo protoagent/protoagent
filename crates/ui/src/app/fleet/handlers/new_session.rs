@@ -30,46 +30,38 @@ impl App {
                 };
             }
             FleetMsg::NewFilter(f) => {
-                if let (Some(a), _) = self.split_new_query(&f) {
-                    self.launch.set_agent(a);
-                }
-                // Parse quick tokens (agent, model, effort, worktree) typed anywhere in the omni-input.
-                let node = self
-                    .new_session_pick()
-                    .map(|w| w.project.node)
-                    .unwrap_or_else(NodeId::local);
-                let agents = self.new_session_agents();
-                for tok in f.split_whitespace() {
-                    let low = tok.to_ascii_lowercase();
-                    if let Some(a) = agents.iter().find(|a| a.eq_ignore_ascii_case(&low)) {
-                        if *a != self.launch.agent {
-                            self.launch.set_agent(a.clone());
-                        }
-                        continue;
-                    }
-                    if matches!(low.as_str(), "wt" | "worktree") {
-                        self.launch.opts.worktree = true;
-                        continue;
-                    }
-                    let fields = crate::modal::launch_fields(
-                        &self.launch.agent,
-                        &self.launch.opts,
-                        self.launch.node_catalogs(&node),
-                    );
-                    for fl in fields {
-                        if matches!(fl.title, "Model" | "Effort") {
-                            if let Some((_, next)) =
-                                fl.opts.iter().find(|(l, _)| l.eq_ignore_ascii_case(&low))
-                            {
-                                self.launch.opts = next.clone();
-                                break;
-                            }
-                        }
+                let parsed = self.parse_new_query(&f);
+                if let Some(a) = parsed.agent {
+                    if a != self.launch.agent {
+                        self.launch.set_agent(a);
                     }
                 }
-                if let Some(Dialog::NewSession { filter, sel, .. }) = &mut self.fl.dialog {
+                let mut next = self.launch.opts.clone();
+                if parsed.worktree {
+                    next.worktree = true;
+                }
+                if let Some(model) = parsed.model {
+                    next.model = model;
+                }
+                if let Some(effort) = parsed.effort {
+                    next.effort = effort;
+                }
+                let sel = self
+                    .new_session_rows(&f)
+                    .iter()
+                    .position(|w| w.live)
+                    .unwrap_or(0);
+                if let Some(Dialog::NewSession {
+                    filter,
+                    sel: cur_sel,
+                    ..
+                }) = &mut self.fl.dialog
+                {
                     *filter = f;
-                    *sel = 0;
+                    *cur_sel = sel;
+                }
+                if next != self.launch.opts {
+                    return Task::done(Msg::View(ViewMsg::SetLaunch(next)));
                 }
             }
             FleetMsg::NewPick(i) => {
@@ -106,6 +98,10 @@ impl App {
                 let Some(idx) = pos else {
                     return Task::none();
                 };
+                let (avail, _) = self.new_session_node_agents(&target);
+                if !avail.is_empty() && !avail.contains(&self.launch.agent) {
+                    self.launch.set_agent(avail[0].clone());
+                }
                 if let Some(Dialog::NewSession { filter, sel, .. }) = &mut self.fl.dialog {
                     *filter = next_filter;
                     *sel = idx;

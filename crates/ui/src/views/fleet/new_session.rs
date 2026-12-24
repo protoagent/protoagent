@@ -266,7 +266,7 @@ pub(super) fn new_session<'a>(
     let foot = row![
         hints(&[
             ("↑↓", "project"),
-            ("←→", "node"),
+            ("Alt+←→", "node"),
             ("Alt+M", "model"),
             ("Alt+W", "worktree"),
         ]),
