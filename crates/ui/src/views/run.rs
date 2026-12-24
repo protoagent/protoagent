@@ -1524,23 +1524,34 @@ fn summary_tabs<'a>(app: &'a App, p: &'a ProjectState, r: &'a Run) -> El<'a> {
             card = card.push(components::hline()).push(foot);
         }
         OverTab::Retro => {
+            let generating = app.runs.retro_generating.contains_key(&r.id);
             if let Some(ret) = rf.filter(|x| !x.retro.is_empty()) {
                 card = card.push(
                     t(ret.retro.clone(), T_META, FG_2)
                         .font(theme::MONO)
                         .wrapping(iced::widget::text::Wrapping::Word),
                 );
+            } else if generating {
+                card = card.push(t(
+                    "Generating retro.md in background (matching task.md language)...",
+                    T_META,
+                    FG_2,
+                ));
             } else {
                 card = card.push(t(
-                    "Launch an agent session to analyze this run's handoffs, retries, and failures, and save retro.md in the run directory.",
+                    "Generate retro.md in the background from this run's handoffs, retries, and failures (matching task.md language).",
                     T_META,
                     FG_2,
                 ));
             }
             card = card.push(components::hline()).push(btn(
-                "Generate retro",
+                if generating {
+                    "Generating retro..."
+                } else {
+                    "Generate retro"
+                },
                 Kind::Primary,
-                true,
+                !generating,
                 None,
                 Msg::Run(RunMsg::GeneratePostRun {
                     project: p.key(),

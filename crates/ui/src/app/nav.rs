@@ -154,6 +154,32 @@ impl App {
                         .sort_by_key(|a| rank.get(a.id.as_str()).copied().unwrap_or(0));
                 }
                 state.set_sessions(&self.node(&key.node).sessions);
+                if !key.node.is_local() {
+                    if let Some(prev) = self.states.get(&key) {
+                        for (id, files) in &prev.run_files {
+                            if !files.summary.is_empty() {
+                                state.run_files.entry(id.clone()).or_default().summary =
+                                    files.summary.clone();
+                            }
+                        }
+                    }
+                }
+                self.runs.retro_generating.retain(|run_id, sid| {
+                    if !state.runs.iter().any(|r| r.id == *run_id) {
+                        return true;
+                    }
+                    let Some(sid) = sid.as_deref() else {
+                        return true;
+                    };
+                    match state.daemon_status.iter().find(|s| s.id == sid) {
+                        Some(s) => matches!(
+                            s.status,
+                            protoagent_protocol::Status::Running
+                                | protoagent_protocol::Status::Restarting
+                        ),
+                        None => !state.assignments.iter().any(|a| a.id == sid),
+                    }
+                });
                 self.states_lru.retain(|k| *k != key);
                 self.states_lru.push_back(key.clone());
                 self.states.insert(key.clone(), state);
