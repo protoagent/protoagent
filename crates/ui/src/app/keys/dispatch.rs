@@ -616,35 +616,13 @@ fn pr_viewer_key(
             .flatten()
             .any(|k| matches!(k, Key::Character(c) if c.eq_ignore_ascii_case(ch)))
     };
-    if is_ch("1") {
-        return Some(Msg::PrViewer(PrViewerMsg::SetTab(
-            pr_key,
-            PrViewerTab::Overview,
-        )));
-    }
-    if is_ch("2") {
-        return Some(Msg::PrViewer(PrViewerMsg::SetTab(
-            pr_key,
-            PrViewerTab::Files,
-        )));
-    }
-    if is_ch("3") {
-        return Some(Msg::PrViewer(PrViewerMsg::SetTab(
-            pr_key,
-            PrViewerTab::Checks,
-        )));
-    }
-    if is_ch("4") {
-        return Some(Msg::PrViewer(PrViewerMsg::SetTab(
-            pr_key,
-            PrViewerTab::Commits,
-        )));
-    }
-    if is_ch("5") {
-        return Some(Msg::PrViewer(PrViewerMsg::SetTab(
-            pr_key,
-            PrViewerTab::Status,
-        )));
+    for (idx, digit) in ["1", "2", "3", "4", "5"].into_iter().enumerate() {
+        if is_ch(digit) {
+            return Some(Msg::PrViewer(PrViewerMsg::SetTab(
+                pr_key,
+                PrViewerTab::ALL[idx],
+            )));
+        }
     }
     if is_ch("j") {
         return Some(Msg::PrViewer(PrViewerMsg::StepSelection(pr_key, 1)));

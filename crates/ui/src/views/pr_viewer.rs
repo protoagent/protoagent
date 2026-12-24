@@ -8,10 +8,11 @@
 use super::*;
 use crate::app::{FileDiffLoad, ImageDiffMode, JobLogLoad, PrTabState, PrViewerMsg, PrViewerTab};
 use components::{
-    area, boxed, btn, check_run_icon, chevron, fit, hline, icon, icon_btn_s, label, oi,
-    pr_state_badge, scroll, semi, state_block, surface, t, verdict, view_markdown_blocks,
+    area, avatar, boxed, btn, check_run_icon, chevron, fit, hline, icon, icon_btn_s, label, oi,
+    pr_diffstat_bar, pr_review_border_color, pr_review_state_icon, pr_state_badge, pr_status_color,
+    pr_status_icon_circle, scroll, semi, state_block, surface, t, verdict, view_markdown_blocks,
     view_precomputed_diff_interactive, vline, Block, Kind, Verdict, ICON_EXTERNAL, ICON_PANEL_L,
-    ICON_RESTART, ICON_SEARCH,
+    ICON_PANEL_R, ICON_RESTART, ICON_SEARCH,
 };
 use iced::widget::{
     column, container, image, image::Handle as ImageHandle, scrollable, space, text_input, Column,
@@ -41,6 +42,10 @@ use overview::*;
 const FILE_LIST_W: f32 = 270.0;
 
 const CHECKS_LIST_W: f32 = 300.0;
+
+pub(super) const SIDEBAR_W: f32 = 236.0;
+
+pub(super) const DIFFSTAT_BLOCKS: usize = 5;
 
 /// Main entry point rendered inside a `pane_grid` group when its active tab is a PR (`id.is_pr()`).
 pub(super) fn panel<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {

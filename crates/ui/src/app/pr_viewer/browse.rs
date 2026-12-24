@@ -295,6 +295,11 @@ impl App {
                     st.sidebar_open = !st.sidebar_open;
                 }
             }
+            PrViewerMsg::ToggleOverviewSidebar(key) => {
+                if let Some(st) = self.pr_viewer.open.get_mut(&key) {
+                    st.overview_sidebar_open = !st.overview_sidebar_open;
+                }
+            }
             PrViewerMsg::OpenFileInEditor(key, rel_path) => {
                 let Some(st) = self.pr_viewer.open.get(&key) else {
                     return Task::none();

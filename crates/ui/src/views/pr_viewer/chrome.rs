@@ -1,11 +1,11 @@
 //! The PR tab's chrome: the header (status, title, branches, actions), the review bar and the tab bar.
 
 use super::*;
+use crate::theme::ICON_S;
 use iced::widget::text::{Span, Wrapping};
 use iced::widget::{column, rich_text, row};
 
 pub(super) fn pr_header<'a>(app: &'a App, st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
-    let key = &st.key;
     let title_row: El<'a> = rich_text::<(), _, _, _>([
         Span::new(ov.title.clone()).font(SANS_SEMI).color(FG),
         Span::new(format!("  #{}", ov.number))
@@ -19,20 +19,59 @@ pub(super) fn pr_header<'a>(app: &'a App, st: &'a PrTabState, ov: &'a PrOverview
     .width(Length::Fill)
     .into();
 
+    let badge = pr_state_badge(ov.state);
+    let opened_ago = data::ago(&ov.created_at);
+    let opened_txt = if opened_ago.is_empty() || opened_ago == "—" {
+        "opened".to_string()
+    } else if opened_ago == "now" {
+        "opened now".to_string()
+    } else {
+        format!("opened {opened_ago} ago")
+    };
+    let base_pill = container(t(ov.base_ref.clone(), T_CAP, FG_2).font(MONO))
+        .padding([2.0, SP1 + 2.0])
+        .style(|_| surface(OVERLAY, LINE_2, R_S));
+    let head_pill = container(t(ov.head_ref.clone(), T_CAP, FG_2).font(MONO))
+        .padding([2.0, SP1 + 2.0])
+        .style(|_| surface(OVERLAY, LINE_2, R_S));
+
     let meta_row = row![
-        pr_state_badge(ov.state),
-        t(format!("{} → {}", ov.head_ref, ov.base_ref), T_META, FG_2).font(MONO),
-        t("·", T_META, FG_3),
-        t(format!("by {}", ov.author), T_META, FG_3),
-        t("·", T_META, FG_3),
-        t(format!("+{}", ov.additions), T_META, POS).font(MONO_SEMI),
-        t(format!("−{}", ov.deletions), T_META, NEG).font(MONO_SEMI),
-        t(format!("({} files)", ov.changed_files), T_META, FG_3),
+        badge,
+        row![
+            avatar(&ov.author),
+            semi(ov.author.clone(), T_META, FG_2),
+            t(opened_txt, T_META, FG_3),
+        ]
+        .spacing(SP1)
+        .align_y(Alignment::Center),
+        row![base_pill, t("←", T_META, FG_3), head_pill]
+            .spacing(SP1)
+            .align_y(Alignment::Center),
+        row![
+            t(format!("+{}", ov.additions), T_META, POS).font(MONO_SEMI),
+            t(format!("−{}", ov.deletions), T_META, NEG).font(MONO_SEMI),
+            pr_diffstat_bar(ov.additions, ov.deletions, DIFFSTAT_BLOCKS),
+        ]
+        .spacing(SP1)
+        .align_y(Alignment::Center),
     ]
     .spacing(SP2)
     .align_y(Alignment::Center)
     .wrap();
 
+    let actions = pr_actions_row(app, st, ov);
+    container(
+        column![title_row, meta_row, actions.wrap()]
+            .spacing(SP2)
+            .width(Length::Fill),
+    )
+    .padding([SP3, SP4])
+    .width(Length::Fill)
+    .into()
+}
+
+fn pr_actions_row<'a>(app: &'a App, st: &'a PrTabState, ov: &'a PrOverview) -> Row<'a, Msg> {
+    let key = &st.key;
     let mut actions = Row::new().spacing(SP2).align_y(Alignment::Center);
     if let Some(sess) = &st.session {
         if let Some((proj, _)) = app.find(sess) {
@@ -109,15 +148,7 @@ pub(super) fn pr_header<'a>(app: &'a App, st: &'a PrTabState, ov: &'a PrOverview
         Kind::Quiet,
         Msg::Window(WindowMsg::OpenUrl(st.url.clone())),
     ));
-
-    container(
-        column![title_row, meta_row, actions.wrap()]
-            .spacing(SP2)
-            .width(Length::Fill),
-    )
-    .padding([SP3, SP4])
-    .width(Length::Fill)
-    .into()
+    actions
 }
 
 pub(super) fn review_bar<'a>(st: &'a PrTabState) -> El<'a> {
@@ -202,9 +233,16 @@ pub(super) fn review_bar<'a>(st: &'a PrTabState) -> El<'a> {
 
 pub(super) fn tab_bar<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
     let key = &st.key;
-    let mut tabs = Row::new().spacing(SP2).align_y(Alignment::Center);
+    let mut tabs = Row::new().spacing(SP3).align_y(Alignment::Center);
     for tab in PrViewerTab::ALL {
         let on = st.tab == tab;
+        let icon_name = match tab {
+            PrViewerTab::Overview => "comment",
+            PrViewerTab::Commits => "commit",
+            PrViewerTab::Checks => "check",
+            PrViewerTab::Files => "diff",
+            PrViewerTab::Status => "pr",
+        };
         let count: Option<String> = match tab {
             PrViewerTab::Overview => {
                 let reviews = ov.reviews.iter().filter(|rv| is_visible_review(rv)).count();
@@ -224,25 +262,42 @@ pub(super) fn tab_bar<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
             PrViewerTab::Status => (!ov.reviews.is_empty()).then(|| ov.reviews.len().to_string()),
         };
         let fg = if on { FG } else { FG_3 };
-        let bg = if on { PICKED } else { iced::Color::TRANSPARENT };
-        let bd = if on { LINE_2 } else { iced::Color::TRANSPARENT };
-        let mut inner = row![semi(tab.label(), T_META, fg)]
-            .spacing(SP1)
+        let ic_fg = if on { FG_2 } else { FG_3 };
+        let mut inner = row![oi(icon_name, ic_fg, ICON_S), semi(tab.label(), T_META, fg)]
+            .spacing(SP1 + 2.0)
             .align_y(Alignment::Center);
         if let Some(c) = count {
-            inner = inner.push(t(c, T_CAP, FG_3).font(MONO));
+            inner = inner.push(
+                container(t(c, T_CAP, FG_2).font(MONO))
+                    .padding([1.0, SP1 + 2.0])
+                    .style(|_| surface(OVERLAY, iced::Color::TRANSPARENT, R_M)),
+            );
         }
+        let bar_color = if on { FG } else { iced::Color::TRANSPARENT };
+        let item = column![
+            container(inner).padding([SP2, SP1]),
+            container(space().width(Length::Fill).height(2.0))
+                .width(Length::Fill)
+                .height(2.0)
+                .style(move |_| surface(bar_color, iced::Color::TRANSPARENT, 0.0)),
+        ]
+        .align_x(Alignment::Center);
         tabs = tabs.push(area(
-            container(inner)
-                .padding([SP1, SP2])
-                .style(move |_| surface(bg, bd, R_M)),
+            container(item).width(Length::Shrink),
             false,
             Msg::PrViewer(PrViewerMsg::SetTab(key.clone(), tab)),
         ));
     }
+    if st.tab == PrViewerTab::Overview {
+        tabs = tabs.push(space::horizontal()).push(icon_btn_s(
+            ICON_PANEL_R,
+            Kind::Quiet,
+            Msg::PrViewer(PrViewerMsg::ToggleOverviewSidebar(key.clone())),
+        ));
+    }
     container(tabs)
-        .padding([SP2, SP4])
+        .padding([0.0, SP4])
         .width(Length::Fill)
-        .style(|_| surface(RAISED, RAISED, 0.0))
+        .style(|_| surface(CANVAS, CANVAS, 0.0))
         .into()
 }
