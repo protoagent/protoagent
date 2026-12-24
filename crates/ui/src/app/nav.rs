@@ -154,6 +154,13 @@ impl App {
                         .sort_by_key(|a| rank.get(a.id.as_str()).copied().unwrap_or(0));
                 }
                 state.set_sessions(&self.node(&key.node).sessions);
+                self.runs.retro_generating.retain(|id| {
+                    if state.runs.iter().any(|r| r.id == *id) {
+                        state.run_files.get(id).is_none_or(|f| f.retro.is_empty())
+                    } else {
+                        true
+                    }
+                });
                 self.states_lru.retain(|k| *k != key);
                 self.states_lru.push_back(key.clone());
                 self.states.insert(key.clone(), state);
