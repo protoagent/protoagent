@@ -7,11 +7,11 @@ max_minutes = 180
 id = "implement"
 agent = "claude"
 headless = true
-args = ["--model", "opus", "--permission-mode", "acceptEdits"]
+args = ["--model", "opus", "--permission-mode", "bypassPermissions"]
 sandbox = true
 timeout = "90m"
 prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md.
-Read the task in {task}. If {feedback} is non-empty, fix every reported issue.
+Read the task in {task}.{?feedback} Fix every reported issue in {feedback}.{/feedback}
 Implement the smallest complete change with tests and updated docs, but do not commit or push.
 Summarize what changed, what was verified, and any closed contract.json criteria in {run_dir}/handoff-implement.md."""
 
@@ -27,7 +27,7 @@ max_attempts = 3
 id = "review"
 agent = "claude"
 headless = true
-args = ["--model", "opus", "--permission-mode", "plan"]
+args = ["--model", "opus", "--permission-mode", "bypassPermissions"]
 sandbox = true
 verdict = true
 requires = ["gate"]
@@ -38,7 +38,7 @@ prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md
 Review `git diff {base}` against {task} and {handoff} in two passes:
 Pass 1 (spec & scope): task/contract solved, no scope creep, affected docs updated, no dead code.
 Pass 2 (invariants & lessons): lock order, turn.rs single owner, protocol wire tests / is_unknown_request / serde(default), non-lock unwrap(), unsafe soundness (not just comment presence), regression tests, UI tokens/snapshots.
-Write concise notes to {run_dir}/handoff-review.md, then finish with `protoagent handoff --verdict ok` or `protoagent handoff --verdict reject --finding "..."`."""
+Do not modify repository files; write concise notes only to {run_dir}/handoff-review.md, then finish with `protoagent handoff --verdict ok` or `protoagent handoff --verdict reject --finding "..."`."""
 
 [[step]]
 id = "approve"
