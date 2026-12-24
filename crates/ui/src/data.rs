@@ -113,13 +113,21 @@ fn read_capped(dir: &str, name: &str) -> String {
         return String::new();
     };
     let mut buf = Vec::new();
-    if file.take(RUN_DOC_MAX_BYTES).read_to_end(&mut buf).is_err() {
+    if file
+        .take(RUN_DOC_MAX_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
         return String::new();
+    }
+    let bytes_truncated = buf.len() as u64 > RUN_DOC_MAX_BYTES;
+    if bytes_truncated {
+        buf.truncate(RUN_DOC_MAX_BYTES as usize);
     }
     let text = String::from_utf8_lossy(&buf);
     let mut lines = text.lines();
     let kept: Vec<&str> = lines.by_ref().take(RUN_DOC_MAX_LINES).collect();
-    if lines.next().is_some() || buf.len() as u64 == RUN_DOC_MAX_BYTES {
+    if bytes_truncated || lines.next().is_some() {
         format!("{}\n…(truncated)", kept.join("\n"))
     } else {
         kept.join("\n")

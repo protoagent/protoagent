@@ -425,8 +425,21 @@ impl App {
                 let d = Daemon::for_node(&project.node);
                 perform(
                     move || {
-                        d.with_conn(|c| c.delete_path(&file_path, false))
-                            .map(|_| format!("deleted pipeline {name}.toml"))
+                        let r = d.with_conn(|c| c.delete_path(&file_path, false));
+                        match r {
+                            Ok(()) => Ok(format!("deleted pipeline {name}.toml")),
+                            Err(e) if protoagent_protocol::is_unknown_request(&e) => {
+                                if d.node().is_local() {
+                                    std::fs::remove_file(&file_path)?;
+                                    Ok(format!("deleted pipeline {name}.toml"))
+                                } else {
+                                    anyhow::bail!(
+                                        "this node's daemon cannot delete files yet: update it"
+                                    );
+                                }
+                            }
+                            Err(e) => Err(e),
+                        }
                     },
                     |r| done(r, None),
                 )

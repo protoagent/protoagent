@@ -208,52 +208,57 @@ pub(super) fn rail<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
                     }
                 }
             }
-            if open && !finished_runs.is_empty() {
-                let count = finished_runs.len();
-                let noun = if count == 1 {
-                    "finished run"
-                } else {
-                    "finished runs"
-                };
-                let (first_run, first_id) = finished_runs[0];
-                let open_msg = first_run.map_or_else(
-                    || Msg::Session(SessionMsg::ToggleRun(key.clone(), first_id.to_string())),
-                    |r| Msg::View(ViewMsg::OpenRun(key.clone(), r.id.clone())),
-                );
-                let clear_msg = if count == 1 {
-                    Msg::Run(crate::app::RunMsg::DeleteOpen {
-                        project: key.clone(),
-                        run: first_id.to_string(),
-                    })
-                } else {
-                    Msg::Run(crate::app::RunMsg::ClearFinishedOpen {
-                        project: key.clone(),
-                        pipeline: None,
-                        count,
-                    })
-                };
-                let row_el: El<'a> = container(
-                    container(
-                        row![
-                            area(
-                                fit(format!("{count} {noun}"), T_META, FG_3, theme::SANS),
-                                false,
-                                open_msg,
-                            )
-                            .width(Length::Fill),
-                            area(t("Clear", T_META, FG_2), false, clear_msg.clone()),
-                            components::icon_btn_s(components::ICON_TRASH, Kind::Quiet, clear_msg),
-                        ]
-                        .spacing(SP2)
-                        .align_y(Alignment::Center),
+            if open {
+                if let Some(&(first_run, first_id)) = finished_runs.first() {
+                    let count = finished_runs.len();
+                    let noun = if count == 1 {
+                        "finished run"
+                    } else {
+                        "finished runs"
+                    };
+                    let open_msg = first_run.map_or_else(
+                        || Msg::Session(SessionMsg::ToggleRun(key.clone(), first_id.to_string())),
+                        |r| Msg::View(ViewMsg::OpenRun(key.clone(), r.id.clone())),
+                    );
+                    let clear_msg = if count == 1 {
+                        Msg::Run(crate::app::RunMsg::DeleteOpen {
+                            project: key.clone(),
+                            run: first_id.to_string(),
+                        })
+                    } else {
+                        Msg::Run(crate::app::RunMsg::ClearFinishedOpen {
+                            project: key.clone(),
+                            pipeline: None,
+                            count,
+                        })
+                    };
+                    let row_el: El<'a> = container(
+                        container(
+                            row![
+                                area(
+                                    fit(format!("{count} {noun}"), T_META, FG_3, theme::SANS),
+                                    false,
+                                    open_msg,
+                                )
+                                .width(Length::Fill),
+                                area(t("Clear", T_META, FG_2), false, clear_msg.clone()),
+                                components::icon_btn_s(
+                                    components::ICON_TRASH,
+                                    Kind::Quiet,
+                                    clear_msg
+                                ),
+                            ]
+                            .spacing(SP2)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding(Padding::from([SP1, SP2]))
+                        .style(|_| components::surface(theme::RAISED, theme::LINE, theme::R_M)),
                     )
-                    .padding(Padding::from([SP1, SP2]))
-                    .style(|_| components::surface(theme::RAISED, theme::LINE, theme::R_M)),
-                )
-                .padding(Padding::from([SP1, SP1]))
-                .width(Length::Fill)
-                .into();
-                group = group.push(row_el);
+                    .padding(Padding::from([SP1, SP1]))
+                    .width(Length::Fill)
+                    .into();
+                    group = group.push(row_el);
+                }
             }
             if open && c.assignments.is_empty() {
                 group = group.push(
@@ -571,16 +576,12 @@ fn run_group<'a>(
         Some(run) => {
             let v = protoagent_ui_lib::pipeline_view::run_view(run, now);
             let st = super::project::run_state(v.state);
-            let title = p.map_or_else(
-                || {
-                    if run.branch.is_empty() {
-                        run.id.as_str()
-                    } else {
-                        run.branch.as_str()
-                    }
-                },
-                |ps| super::project::run_title(ps, run),
-            );
+            let fallback = if run.branch.is_empty() {
+                run.id.as_str()
+            } else {
+                run.branch.as_str()
+            };
+            let title = p.map_or(fallback, |ps| super::project::run_title(ps, run));
             let total = run.steps.len().max(1);
             let step_num = (run.cursor + 1).min(total);
             let cur_step = run
