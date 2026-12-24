@@ -19,7 +19,7 @@ The PR window consists of a compact GitHub-styled header (title, `#N` on one lin
 3. **`Checks`** — list of `checkRuns` (grouped by workflow) + built-in log viewer for the selected job + **`Send log to agent`** button (sends the log tail to the linked session).
 4. **`Commits`** — list of PR commits (SHA, message, author, CI status); clicking a commit filters the diff in the `Files` tab to that commit.
 
-Hotkeys when focused on a PR tab (outside text input): `1`/`2`/`3`/`4` (tabs), `j`/`k` (next/previous file or check), `u`/`s` (`Unified`/`Split`), `w` (ignore whitespace), `v` (`Mark viewed`), `e` (`Open in Files`), `r` (open/close `Review`), `Esc` (close inline composer or `Review` drawer).
+Hotkeys when focused on a PR tab (outside text input): `1`/`2`/`3`/`4`/`5` (tabs in `PrViewerTab::ALL` order: `Overview`, `Commits`, `Checks`, `Files`, `Status`), `j`/`k` (next/previous file or check), `u`/`s` (`Unified`/`Split`), `w` (ignore whitespace), `v` (`Mark viewed`), `e` (`Open in Files`), `r` (open/close `Review`), `Esc` (close inline composer or `Review` drawer).
 
 All `GH_*` tokens remain in `components/pr` (`GH_OWNERS`); diff uses the shared `components/diff.rs` and `DIFF_*` / `POS` / `NEG` tokens. There are no continuous animations (`SYSTEM.md` §9).
 

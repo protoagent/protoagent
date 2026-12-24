@@ -21,6 +21,15 @@ fn ago_label(ts: &str) -> String {
     }
 }
 
+fn merge_method_label(method: &str) -> &str {
+    match method {
+        "MERGE" => "Merge commit",
+        "SQUASH" => "Squash",
+        "REBASE" => "Rebase",
+        other => other,
+    }
+}
+
 fn checks_summary(ov: &PrOverview) -> (usize, usize, usize, usize) {
     let total = ov.checks.len();
     let failed = ov
@@ -232,17 +241,11 @@ fn overview_sidebar<'a>(ov: &'a PrOverview) -> El<'a> {
         );
     }
     if let Some(m) = &ov.merge_method {
-        let pretty = match m.as_str() {
-            "MERGE" => "Merge commit",
-            "SQUASH" => "Squash",
-            "REBASE" => "Rebase",
-            other => other,
-        };
         meta_col = meta_col.push(
             row![
                 t("Method", T_META, FG_3),
                 space::horizontal(),
-                t(pretty, T_META, FG_2),
+                t(merge_method_label(m), T_META, FG_2),
             ]
             .align_y(Alignment::Center)
             .width(Length::Fill),
@@ -651,27 +654,7 @@ pub(super) fn status_tab<'a>(ov: &'a PrOverview) -> El<'a> {
         has_status = true;
     }
     if !ov.checks.is_empty() {
-        let total = ov.checks.len();
-        let failed = ov
-            .checks
-            .iter()
-            .filter(|c| {
-                matches!(
-                    c.conclusion.as_str(),
-                    "FAILURE" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE" | "CANCELLED"
-                )
-            })
-            .count();
-        let running = ov
-            .checks
-            .iter()
-            .filter(|c| c.status != "COMPLETED" && c.conclusion.is_empty())
-            .count();
-        let passed = ov
-            .checks
-            .iter()
-            .filter(|c| c.conclusion == "SUCCESS")
-            .count();
+        let (total, passed, failed, running) = checks_summary(ov);
         let val = if failed > 0 {
             status_badge("x", NEG, format!("{failed} failed"))
         } else if running > 0 {
@@ -683,13 +666,10 @@ pub(super) fn status_tab<'a>(ov: &'a PrOverview) -> El<'a> {
         has_status = true;
     }
     if let Some(m) = &ov.merge_method {
-        let pretty = match m.as_str() {
-            "MERGE" => "Merge commit",
-            "SQUASH" => "Squash",
-            "REBASE" => "Rebase",
-            other => other,
-        };
-        status_col = status_col.push(status_row("Method", t(pretty, T_META, FG_2).into()));
+        status_col = status_col.push(status_row(
+            "Method",
+            t(merge_method_label(m), T_META, FG_2).into(),
+        ));
         has_status = true;
     }
     if has_status {

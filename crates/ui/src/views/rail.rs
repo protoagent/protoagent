@@ -509,13 +509,11 @@ fn run_group<'a>(
         Some(run) => {
             let v = protoagent_ui_lib::pipeline_view::run_view(run, now);
             let st = super::project::run_state(v.state);
-            let title = p.map_or_else(
-                || {
-                    if run.branch.is_empty() {
-                        run.id.as_str()
-                    } else {
-                        run.branch.as_str()
-                    }
+            let title = p.map_or(
+                if run.branch.is_empty() {
+                    run.id.as_str()
+                } else {
+                    run.branch.as_str()
                 },
                 |ps| super::project::run_title(ps, run),
             );

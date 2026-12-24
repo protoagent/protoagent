@@ -9,10 +9,10 @@ use super::*;
 use crate::app::{FileDiffLoad, ImageDiffMode, JobLogLoad, PrTabState, PrViewerMsg, PrViewerTab};
 use components::{
     area, avatar, boxed, btn, check_run_icon, chevron, fit, hline, icon, icon_btn_s, label, oi,
-    pr_diffstat_bar, pr_review_border_color, pr_review_state_icon, pr_state_badge_solid,
-    pr_status_color, pr_status_icon_circle, scroll, semi, state_block, surface, t, verdict,
-    view_markdown_blocks, view_precomputed_diff_interactive, vline, Block, Kind, Verdict,
-    ICON_EXTERNAL, ICON_PANEL_L, ICON_PANEL_R, ICON_RESTART, ICON_SEARCH,
+    pr_diffstat_bar, pr_review_border_color, pr_review_state_icon, pr_state_badge, pr_status_color,
+    pr_status_icon_circle, scroll, semi, state_block, surface, t, verdict, view_markdown_blocks,
+    view_precomputed_diff_interactive, vline, Block, Kind, Verdict, ICON_EXTERNAL, ICON_PANEL_L,
+    ICON_PANEL_R, ICON_RESTART, ICON_SEARCH,
 };
 use iced::widget::{
     column, container, image, image::Handle as ImageHandle, scrollable, space, text_input, Column,

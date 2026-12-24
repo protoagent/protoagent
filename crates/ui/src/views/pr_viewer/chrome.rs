@@ -19,7 +19,7 @@ pub(super) fn pr_header<'a>(app: &'a App, st: &'a PrTabState, ov: &'a PrOverview
     .width(Length::Fill)
     .into();
 
-    let badge = pr_state_badge_solid(ov.state);
+    let badge = pr_state_badge(ov.state);
     let opened_ago = data::ago(&ov.created_at);
     let opened_txt = if opened_ago.is_empty() || opened_ago == "—" {
         "opened".to_string()
@@ -233,15 +233,8 @@ pub(super) fn review_bar<'a>(st: &'a PrTabState) -> El<'a> {
 
 pub(super) fn tab_bar<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
     let key = &st.key;
-    let order = [
-        PrViewerTab::Overview,
-        PrViewerTab::Commits,
-        PrViewerTab::Checks,
-        PrViewerTab::Files,
-        PrViewerTab::Status,
-    ];
     let mut tabs = Row::new().spacing(SP3).align_y(Alignment::Center);
-    for tab in order {
+    for tab in PrViewerTab::ALL {
         let on = st.tab == tab;
         let icon_name = match tab {
             PrViewerTab::Overview => "comment",

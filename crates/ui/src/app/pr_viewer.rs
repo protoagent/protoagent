@@ -39,9 +39,9 @@ pub enum PrViewerTab {
 impl PrViewerTab {
     pub const ALL: [Self; 5] = [
         Self::Overview,
-        Self::Files,
-        Self::Checks,
         Self::Commits,
+        Self::Checks,
+        Self::Files,
         Self::Status,
     ];
 
