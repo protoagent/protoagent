@@ -4,6 +4,301 @@ use super::*;
 use crate::theme::ICON_S;
 use iced::widget::{column, row};
 use protoagent_core::github::{PrComment, PrReview};
+use std::collections::BTreeMap;
+
+fn is_bot_author(author: &str) -> bool {
+    author == "linear" || author.ends_with("[bot]")
+}
+
+fn ago_label(ts: &str) -> String {
+    let a = data::ago(ts);
+    if a.is_empty() || a == "—" {
+        String::new()
+    } else if a == "now" {
+        "now".into()
+    } else {
+        format!("{a} ago")
+    }
+}
+
+fn checks_summary(ov: &PrOverview) -> (usize, usize, usize, usize) {
+    let total = ov.checks.len();
+    let failed = ov
+        .checks
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.conclusion.as_str(),
+                "FAILURE" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE" | "CANCELLED"
+            )
+        })
+        .count();
+    let running = ov
+        .checks
+        .iter()
+        .filter(|c| c.status != "COMPLETED" && c.conclusion.is_empty())
+        .count();
+    let passed = ov
+        .checks
+        .iter()
+        .filter(|c| c.conclusion == "SUCCESS")
+        .count();
+    (total, passed, failed, running)
+}
+
+fn merge_banner<'a>(ov: &'a PrOverview) -> El<'a> {
+    let (total, passed, failed, running) = checks_summary(ov);
+    let (kind, title, sub): (&'static str, String, String) = if ov.state == State::Merged {
+        let m = ago_label(&ov.merged_at);
+        let sub = if m.is_empty() {
+            format!("{} merged this pull request", ov.author)
+        } else {
+            format!("{} merged {m}", ov.author)
+        };
+        ("merged", "Merged".into(), sub)
+    } else if ov.state == State::Draft {
+        (
+            "draft",
+            "Draft pull request".into(),
+            "Mark ready for review when finished.".into(),
+        )
+    } else if ov.mergeable == "CONFLICTING" {
+        (
+            "fail",
+            "Conflicts must be resolved".into(),
+            "Update branch or resolve conflicts before merging.".into(),
+        )
+    } else if failed > 0 {
+        (
+            "fail",
+            format!(
+                "{failed} check{} failing",
+                if failed == 1 { "" } else { "s" }
+            ),
+            format!("{passed}/{total} checks passed"),
+        )
+    } else if ov.review_decision == "CHANGES_REQUESTED" {
+        let detail = if total > 0 {
+            format!("{passed}/{total} checks passed · Ready to merge once approved")
+        } else {
+            "Reviewers requested changes".into()
+        };
+        ("changes", "Changes requested".into(), detail)
+    } else if running > 0 {
+        (
+            "pending",
+            format!(
+                "{running} check{} in progress",
+                if running == 1 { "" } else { "s" }
+            ),
+            format!("{passed}/{total} checks passed"),
+        )
+    } else {
+        let detail = if total > 0 {
+            format!("{passed}/{total} checks passed · No conflicts")
+        } else {
+            "No conflicts with base branch".into()
+        };
+        ("ok", "Ready to merge".into(), detail)
+    };
+    let border = match kind {
+        "changes" | "fail" => pr_review_border_color("CHANGES_REQUESTED", 0.35),
+        "ok" => pr_review_border_color("APPROVED", 0.35),
+        _ => LINE_2,
+    };
+    boxed(
+        row![
+            pr_status_icon_circle(kind),
+            column![semi(title, T_BODY, FG), t(sub, T_META, FG_3)]
+                .spacing(2.0)
+                .width(Length::Fill),
+        ]
+        .spacing(SP3)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+        RAISED,
+        border,
+        R_L,
+    )
+    .padding(SP3)
+    .width(Length::Fill)
+    .into()
+}
+
+fn framed_card<'a>(
+    header: El<'a>,
+    body: Option<El<'a>>,
+    border: iced::Color,
+    tinted_header: bool,
+) -> El<'a> {
+    if tinted_header {
+        let head = container(header)
+            .padding([SP2, SP3])
+            .width(Length::Fill)
+            .style(|_| iced::widget::container::Style {
+                background: Some(iced::Background::Color(OVERLAY)),
+                border: iced::Border {
+                    radius: iced::border::top(R_L),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        let mut col = column![head];
+        if let Some(b) = body {
+            col = col
+                .push(hline())
+                .push(container(b).padding(SP3).width(Length::Fill));
+        }
+        boxed(col, RAISED, border, R_L).width(Length::Fill).into()
+    } else {
+        let mut col = column![header].spacing(SP2);
+        if let Some(b) = body {
+            col = col.push(hline()).push(b);
+        }
+        boxed(col, RAISED, border, R_L)
+            .padding(SP3)
+            .width(Length::Fill)
+            .into()
+    }
+}
+
+fn sidebar_section<'a>(title: &'static str, content: El<'a>) -> El<'a> {
+    column![semi(title, T_CAP, FG_3), content]
+        .spacing(SP2)
+        .width(Length::Fill)
+        .into()
+}
+
+fn overview_sidebar<'a>(ov: &'a PrOverview) -> El<'a> {
+    // Latest review per reviewer
+    let mut latest: BTreeMap<&str, &PrReview> = BTreeMap::new();
+    for rv in &ov.reviews {
+        latest.insert(rv.author.as_str(), rv);
+    }
+    let reviewers_el: El<'a> = if latest.is_empty() {
+        t("No reviewers yet", T_META, FG_3).into()
+    } else {
+        let mut col = Column::new().spacing(SP2).width(Length::Fill);
+        for rv in latest.values() {
+            col = col.push(
+                row![
+                    avatar(&rv.author),
+                    fit(rv.author.clone(), T_META, FG, SANS_SEMI),
+                    pr_review_state_icon(&rv.state),
+                ]
+                .spacing(SP2)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            );
+        }
+        col.into()
+    };
+
+    // Checks & merge summary
+    let (total, passed, failed, running) = checks_summary(ov);
+    let mut meta_col = Column::new().spacing(SP1 + 2.0).width(Length::Fill);
+    if total > 0 {
+        let (lbl, kind) = if failed > 0 {
+            (format!("{failed} failed"), "fail")
+        } else if running > 0 {
+            (format!("{running} running"), "pending")
+        } else {
+            (format!("{passed}/{total} passed"), "ok")
+        };
+        meta_col = meta_col.push(
+            row![
+                t("Checks", T_META, FG_3),
+                space::horizontal(),
+                semi(lbl, T_META, pr_status_color(kind)),
+            ]
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        );
+    }
+    if !ov.mergeable.is_empty() {
+        let (lbl, kind) = match ov.mergeable.as_str() {
+            "MERGEABLE" => ("Ready", "ok"),
+            "CONFLICTING" => ("Conflicts", "fail"),
+            _ => ("Checking…", "pending"),
+        };
+        meta_col = meta_col.push(
+            row![
+                t("Merge", T_META, FG_3),
+                space::horizontal(),
+                semi(lbl, T_META, pr_status_color(kind)),
+            ]
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        );
+    }
+    if let Some(m) = &ov.merge_method {
+        let pretty = match m.as_str() {
+            "MERGE" => "Merge commit",
+            "SQUASH" => "Squash",
+            "REBASE" => "Rebase",
+            other => other,
+        };
+        meta_col = meta_col.push(
+            row![
+                t("Method", T_META, FG_3),
+                space::horizontal(),
+                t(pretty, T_META, FG_2),
+            ]
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        );
+    }
+
+    // Labels
+    let labels_el: El<'a> = if ov.labels.is_empty() {
+        t("None yet", T_META, FG_3).into()
+    } else {
+        let mut r = Row::new().spacing(SP1);
+        for l in &ov.labels {
+            r = r.push(
+                container(t(l.name.clone(), T_CAP, FG_2))
+                    .padding([SP_XS, SP2])
+                    .style(|_| surface(OVERLAY, LINE_2, R_S)),
+            );
+        }
+        r.wrap().into()
+    };
+
+    // Participants (deduplicated)
+    let mut participants: Vec<&str> = Vec::new();
+    let mut push_uniq = |name: &'a str| {
+        if !name.is_empty() && !participants.contains(&name) {
+            participants.push(name);
+        }
+    };
+    push_uniq(&ov.author);
+    for rv in &ov.reviews {
+        push_uniq(&rv.author);
+    }
+    for c in &ov.comments {
+        push_uniq(&c.author);
+    }
+    let mut av_row = Row::new().spacing(SP1).align_y(Alignment::Center);
+    for p in &participants {
+        av_row = av_row.push(avatar(p));
+    }
+    let participants_title = format!("{} participants", participants.len());
+
+    column![
+        sidebar_section("Reviewers", reviewers_el),
+        hline(),
+        sidebar_section("Checks & Merge", meta_col.into()),
+        hline(),
+        sidebar_section("Labels", labels_el),
+        hline(),
+        column![semi(participants_title, T_CAP, FG_3), av_row.wrap()]
+            .spacing(SP2)
+            .width(Length::Fill),
+    ]
+    .spacing(SP3)
+    .width(Length::Fixed(SIDEBAR_W))
+    .into()
+}
 
 pub(super) fn is_visible_review(rv: &PrReview) -> bool {
     !rv.body.trim().is_empty()
@@ -149,23 +444,33 @@ pub(super) fn thread_card<'a>(st: &'a PrTabState, th: &'a PrThread, show_loc: bo
 
 pub(super) fn overview_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
     let key = &st.key;
+    let tinted_header = true;
+    let review_alpha = 0.55;
     let mut left = Column::new().spacing(SP3).width(Length::Fill);
+
+    // Status / merge banner
+    left = left.push(merge_banner(ov));
 
     // Description card
     let desc_body: El<'a> = match &st.body_doc {
         Some(doc) => view_markdown_blocks(doc, |url| Msg::Window(WindowMsg::OpenUrl(url))),
         None => t("No description provided.", T_META, FG_3).into(),
     };
-    left = left.push(
-        boxed(
-            column![label("Description"), desc_body].spacing(SP3),
-            RAISED,
-            LINE,
-            R_L,
-        )
-        .padding(SP4)
-        .width(Length::Fill),
-    );
+    let created_txt = ago_label(&ov.created_at);
+    let desc_head = row![
+        avatar(&ov.author),
+        t("Created by", T_META, FG_3),
+        semi(ov.author.clone(), T_META, FG),
+        t(created_txt, T_CAP, FG_3),
+    ]
+    .spacing(SP1 + 2.0)
+    .align_y(Alignment::Center);
+    left = left.push(framed_card(
+        desc_head.into(),
+        Some(desc_body),
+        LINE_2,
+        tinted_header,
+    ));
 
     // Unresolved & resolved review threads
     if !ov.threads.is_empty() {
@@ -219,7 +524,6 @@ pub(super) fn overview_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a>
     timeline.sort_by(|a, b| a.timestamp().cmp(b.timestamp()));
 
     if !timeline.is_empty() {
-        left = left.push(label(format!("Conversation ({})", timeline.len())));
         for item in timeline {
             match item {
                 TimelineItem::Comment(c) => {
@@ -229,60 +533,48 @@ pub(super) fn overview_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a>
                         }
                         None => t(c.body.clone(), T_BODY, FG_2).into(),
                     };
-                    left = left.push(
-                        boxed(
-                            column![
-                                row![
-                                    semi(c.author.clone(), T_META, FG),
-                                    t(data::ago(&c.created_at), T_CAP, FG_3),
-                                ]
-                                .spacing(SP2)
-                                .align_y(Alignment::Center),
-                                hline(),
-                                body,
-                            ]
-                            .spacing(SP2),
-                            RAISED,
-                            LINE,
-                            R_L,
-                        )
-                        .padding(SP3)
-                        .width(Length::Fill),
-                    );
+                    let mut head = row![avatar(&c.author), semi(c.author.clone(), T_META, FG)]
+                        .spacing(SP1 + 2.0)
+                        .align_y(Alignment::Center);
+                    if is_bot_author(&c.author) {
+                        head = head.push(
+                            container(t("Bot", T_CAP, FG_3))
+                                .padding([1.0, SP1 + 2.0])
+                                .style(|_| surface(OVERLAY, LINE_2, R_M)),
+                        );
+                    }
+                    head = head.push(t(ago_label(&c.created_at), T_CAP, FG_3));
+                    left = left.push(framed_card(head.into(), Some(body), LINE_2, tinted_header));
                 }
                 TimelineItem::Review(rv) => {
                     let head = row![
+                        avatar(&rv.author),
                         semi(rv.author.clone(), T_META, FG),
                         verdict(
                             Verdict::from_review(&rv.state),
                             review_action_label(&rv.state).to_string(),
                         ),
                         space::horizontal(),
-                        t(data::ago(&rv.submitted_at), T_CAP, FG_3),
+                        t(ago_label(&rv.submitted_at), T_CAP, FG_3),
                     ]
-                    .spacing(SP2)
+                    .spacing(SP1 + 2.0)
                     .align_y(Alignment::Center);
 
-                    let mut card_col = column![head].spacing(SP2);
-                    if !rv.body.trim().is_empty() {
-                        let body: El<'a> = match st.comment_docs.get(&rv.id) {
+                    let has_body = !rv.body.trim().is_empty();
+                    let body: Option<El<'a>> =
+                        has_body.then(|| match st.comment_docs.get(&rv.id) {
                             Some(doc) => view_markdown_blocks(doc, |url| {
                                 Msg::Window(WindowMsg::OpenUrl(url))
                             }),
                             None => t(rv.body.clone(), T_BODY, FG_2).into(),
-                        };
-                        card_col = card_col.push(hline()).push(body);
-                    }
-                    let border_col = match rv.state.as_str() {
-                        "CHANGES_REQUESTED" => NEG,
-                        "APPROVED" => POS,
-                        _ => LINE,
-                    };
-                    left = left.push(
-                        boxed(card_col, RAISED, border_col, R_L)
-                            .padding(SP3)
-                            .width(Length::Fill),
-                    );
+                        });
+                    let border_col = pr_review_border_color(&rv.state, review_alpha);
+                    left = left.push(framed_card(
+                        head.into(),
+                        body,
+                        border_col,
+                        tinted_header && has_body,
+                    ));
                 }
             }
         }
@@ -321,7 +613,17 @@ pub(super) fn overview_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a>
         .width(Length::Fill),
     );
 
-    scroll(container(left).padding(SP4).width(Length::Fill))
+    let body: El<'a> = if st.overview_sidebar_open {
+        row![left, overview_sidebar(ov)]
+            .spacing(SP4)
+            .align_y(Alignment::Start)
+            .width(Length::Fill)
+            .into()
+    } else {
+        left.into()
+    };
+
+    scroll(container(body).padding(SP4).width(Length::Fill))
 }
 
 pub(super) fn status_tab<'a>(ov: &'a PrOverview) -> El<'a> {

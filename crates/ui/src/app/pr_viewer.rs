@@ -132,6 +132,7 @@ pub struct PrTabState {
     pub diff_scroll_y: f32,
     pub diff_viewport_h: f32,
     pub sidebar_open: bool,
+    pub overview_sidebar_open: bool,
     pub selected_check: Option<usize>,
     pub job_logs: HashMap<u64, JobLogLoad>,
     job_logs_lru: std::collections::VecDeque<u64>,
@@ -221,6 +222,7 @@ impl PrTabState {
             diff_scroll_y: 0.0,
             diff_viewport_h: 800.0,
             sidebar_open: true,
+            overview_sidebar_open: true,
             selected_check: None,
             job_logs: HashMap::new(),
             job_logs_lru: std::collections::VecDeque::new(),
@@ -283,6 +285,7 @@ pub enum PrViewerMsg {
     SetCommitScope(PrKey, Option<usize>),
     DiffScrolled(PrKey, f32, f32),
     ToggleSidebar(PrKey),
+    ToggleOverviewSidebar(PrKey),
     OpenFileInEditor(PrKey, String),
     SelectCheck(PrKey, usize),
     JobLogLoaded(PrKey, u64, Result<CiLog, String>),
@@ -359,6 +362,7 @@ impl App {
             | PrViewerMsg::SetCommitScope(..)
             | PrViewerMsg::DiffScrolled(..)
             | PrViewerMsg::ToggleSidebar(..)
+            | PrViewerMsg::ToggleOverviewSidebar(..)
             | PrViewerMsg::OpenFileInEditor(..)
             | PrViewerMsg::SelectCheck(..)
             | PrViewerMsg::JobLogLoaded(..)) => self.handle_pr_browse(msg),
@@ -775,5 +779,34 @@ mod tests {
         assert!(st
             .job_logs
             .contains_key(&((PrTabState::PR_JOB_LOG_CACHE_MAX + 3) as u64)));
+    }
+
+    #[test]
+    fn toggle_overview_sidebar_flips_without_affecting_files_sidebar() {
+        let mut app = App::default();
+        let key = PrKey {
+            node: NodeId::local(),
+            owner: "o".into(),
+            repo: "r".into(),
+            number: 42,
+        };
+        app.pr_viewer.open.insert(
+            key.clone(),
+            PrTabState::new(
+                key.clone(),
+                "https://github.com/o/r/pull/42".into(),
+                None,
+                String::new(),
+            ),
+        );
+        assert!(app.pr_viewer.open[&key].overview_sidebar_open);
+        assert!(app.pr_viewer.open[&key].sidebar_open);
+
+        let _ = app.handle_pr_viewer(PrViewerMsg::ToggleOverviewSidebar(key.clone()));
+        assert!(!app.pr_viewer.open[&key].overview_sidebar_open);
+        assert!(app.pr_viewer.open[&key].sidebar_open);
+
+        let _ = app.handle_pr_viewer(PrViewerMsg::ToggleOverviewSidebar(key.clone()));
+        assert!(app.pr_viewer.open[&key].overview_sidebar_open);
     }
 }

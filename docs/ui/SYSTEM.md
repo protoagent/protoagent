@@ -33,6 +33,8 @@ PRs are read every day on github.com, so inside PR components (`.gh*`, stack bar
 
 PR row (like a GitHub list item): state icon · title 600 and CI icon · `#97 opened 20m ago by mikeshukshin · Changes requested` · right side has comments, reviewer avatars (circles with initials, no network images), and our action (Merge / Review / Send log / Open). List — `--r-m` border with dividers; PR screen — `"N Open / N Merged"` header. In a narrow inspector, the author is omitted and review status comes first.
 
+PR Viewer (`views/pr_viewer/*`): solid `GH_*` state pill, branch pills (`base ← head`), 5-block diffstat bar, underline tabs with octicons and count pills (`Overview · Commits · Checks · Files · Status`), an Overview status/merge banner, framed cards with `OVERLAY` header bars, and a collapsible right sidebar (`Reviewers`, `Checks & Merge`, `Labels`, `Participants`) toggled by a quiet `ICON_PANEL_R` button in the tab bar.
+
 **Verification:** in `crates/ui/src` this is enforced by `theme::tests::tokens_stay_in_their_owners`: state colors only in StateMark / StateWord / StateBlock / banner, `GH_*` only in PR components, `DIFF_*` and `SYN_*` only in `views/feed/*`. Justified exceptions (irreversible action button, selection, and link in terminal) live in its `EXCEPTIONS` list.
 
 ### 1b. Exception: Headless Feed (diff, code and command highlighting)

@@ -12,9 +12,9 @@ Specification for built-in Pull Request viewing and actions inside `protoagent` 
 
 ## 2. Surfaces and Tabs (B4)
 
-The PR window consists of a compact header (status octicon, title, `#N`, `head → base`, author, `+N −M`, link to attached session, `↗ GitHub` button, `Merge` / `Refresh`) and four tabs:
+The PR window consists of a compact GitHub-styled header (title, `#N` on one line, solid `GH_*` state pill, author avatar + opened age, `base ← head` branch pills, `+N −M` with 5-block diffstat bar, actions row with link to attached session, `Review`, `Draft`/`Ready`, `Update branch`, `Merge`, `New window`, refresh, and `↗ GitHub`), underline tabs with octicons and count pills (`Overview`, `Commits`, `Checks`, `Files`, `Status`), and a quiet `ICON_PANEL_R` toggle on the right of the tab bar while on `Overview`:
 
-1. **`Overview`** — PR description (`components::markdown::MdDoc`), readiness summary (CI, reviewers, mergeable), chronological feed of comments and review threads with mini code context.
+1. **`Overview`** — status/merge readiness banner, framed PR description card (`OVERLAY` header bar with `Created by` author + age, `components::markdown::MdDoc`), review threads, chronological timeline of comments (`Bot` badge for `linear` and `*[bot]` authors) and reviews (tinted `GH_*` border), and a collapsible right sidebar (`Reviewers` with verdict octicons, `Checks & Merge`, `Labels`, `Participants` avatars) toggled via `PrViewerMsg::ToggleOverviewSidebar` independently of the `Files` tree sidebar.
 2. **`Files`** — split `Collapsible directory tree` | `Interactive virtualized Diff` (`Unified | Split`, `-w` ignore whitespace, `Full ctx` `-U99999`, clickable `+` in any line's gutter → inline composer and rendering of existing review threads directly below code lines, Pending Review batching `Add to review` → `Review (N)`, `Image Diff` `Side by side | Before | After`, auto-collapsing lockfiles/generated/large files, `Open in Files`).
 3. **`Checks`** — list of `checkRuns` (grouped by workflow) + built-in log viewer for the selected job + **`Send log to agent`** button (sends the log tail to the linked session).
 4. **`Commits`** — list of PR commits (SHA, message, author, CI status); clicking a commit filters the diff in the `Files` tab to that commit.

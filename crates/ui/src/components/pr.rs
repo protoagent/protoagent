@@ -32,6 +32,7 @@ pub fn oct_path(name: &str) -> &'static str {
         "sync" => "M1.705 8.005a.75.75 0 0 1 .834.656 5.5 5.5 0 0 0 9.592 2.97l-1.204-1.204a.25.25 0 0 1 .177-.427h3.646a.25.25 0 0 1 .25.25v3.646a.25.25 0 0 1-.427.177l-1.38-1.38A7.002 7.002 0 0 1 1.05 8.84a.75.75 0 0 1 .656-.834ZM8 2.5a5.487 5.487 0 0 0-4.131 1.869l1.204 1.204A.25.25 0 0 1 4.896 6H1.25A.25.25 0 0 1 1 5.75V2.104a.25.25 0 0 1 .427-.177l1.38 1.38A7.002 7.002 0 0 1 14.95 7.16a.75.75 0 0 1-1.49.178A5.5 5.5 0 0 0 8 2.5Z",
         "paperclip" => "M12.212 3.02a1.753 1.753 0 0 0-2.478.003l-5.83 5.83a3.007 3.007 0 0 0-.88 2.127c0 .795.315 1.551.88 2.116.567.567 1.333.89 2.126.89.79 0 1.548-.321 2.116-.89l5.48-5.48a.75.75 0 0 1 1.061 1.06l-5.48 5.48a4.492 4.492 0 0 1-3.177 1.33c-1.2 0-2.345-.487-3.187-1.33a4.483 4.483 0 0 1-1.32-3.177c0-1.195.475-2.341 1.32-3.186l5.83-5.83a3.25 3.25 0 0 1 5.553 2.297c0 .863-.343 1.691-.953 2.301L7.439 12.39c-.375.377-.884.59-1.416.593a1.998 1.998 0 0 1-1.412-.593 1.992 1.992 0 0 1 0-2.828l5.48-5.48a.751.751 0 0 1 1.042.018.751.751 0 0 1 .018 1.042l-5.48 5.48a.492.492 0 0 0 0 .707.499.499 0 0 0 .352.154.51.51 0 0 0 .356-.154l5.833-5.827a1.755 1.755 0 0 0 0-2.481Z",
         "issue-tracks" => "M1.5 8a6.5 6.5 0 0 1 13 0A.75.75 0 0 0 16 8a8 8 0 1 0-8 8 .75.75 0 0 0 0-1.5A6.5 6.5 0 0 1 1.5 8Z M8 9.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Zm1.5 1.75a.75.75 0 0 1 .75-.75h5a.75.75 0 0 1 0 1.5h-5a.75.75 0 0 1-.75-.75Zm2.75 2.25a.75.75 0 0 0 0 1.5h3a.75.75 0 0 0 0-1.5h-3Z",
+        "commit" => "M11.93 8.5a4.002 4.002 0 0 1-7.86 0H.75a.75.75 0 0 1 0-1.5h3.32a4.002 4.002 0 0 1 7.86 0h3.32a.75.75 0 0 1 0 1.5Zm-1.43-.75a2.5 2.5 0 1 0-5 0 2.5 2.5 0 0 0 5 0Z",
         _ => "",
     }
 }
@@ -576,6 +577,116 @@ pub fn pr_state_badge<'a, M: 'a>(state: protoagent_core::github::State) -> Eleme
     .padding([SP1, SP2])
     .style(move |_| surface(Color { a: 0.14, ..c }, Color { a: 0.4, ..c }, R_M))
     .into()
+}
+
+/// Solid GitHub-style state pill (used in the PR Viewer header).
+pub fn pr_state_badge_solid<'a, M: 'a>(state: protoagent_core::github::State) -> Element<'a, M> {
+    use protoagent_core::github::State;
+    let (icon_name, label, bg) = match state {
+        State::Open => ("pr", "Open", GH_OPEN),
+        State::Draft => ("draft", "Draft", GH_DRAFT),
+        State::Merged => ("merged", "Merged", GH_MERGED),
+        State::Closed => ("pr-closed", "Closed", GH_CLOSED),
+    };
+    let fg = CANVAS;
+    container(
+        row![
+            oi(icon_name, fg, ICON_S),
+            t(label, T_META, fg).font(SANS_SEMI)
+        ]
+        .spacing(SP1)
+        .align_y(Alignment::Center),
+    )
+    .padding([SP1, SP2 + 2.0])
+    .style(move |_| surface(bg, bg, 12.0))
+    .into()
+}
+
+/// Circular octicon badge for the PR Overview status/merge banner.
+pub fn pr_status_icon_circle<'a, M: 'a>(kind: &'static str) -> Element<'a, M> {
+    let (icon_name, c) = match kind {
+        "ok" => ("check", GH_OPEN),
+        "merged" => ("merged", GH_MERGED),
+        "fail" => ("x", GH_CLOSED),
+        "changes" => ("diff", GH_CLOSED),
+        "pending" => ("dot", GH_PENDING),
+        "draft" => ("draft", GH_DRAFT),
+        _ => ("pr", GH_OPEN),
+    };
+    container(oi(icon_name, c, ICON_M))
+        .center(32)
+        .style(move |_| surface(Color { a: 0.16, ..c }, Color { a: 0.45, ..c }, 16.0))
+        .into()
+}
+
+/// Border tint colour for review cards in the PR Viewer timeline.
+pub fn pr_review_border_color(state: &str, alpha: f32) -> Color {
+    match state {
+        "APPROVED" => Color {
+            a: alpha,
+            ..GH_OPEN
+        },
+        "CHANGES_REQUESTED" => Color {
+            a: alpha,
+            ..GH_CLOSED
+        },
+        _ => LINE,
+    }
+}
+
+/// Right-aligned review verdict octicon for the Reviewers sidebar.
+pub fn pr_review_state_icon<'a, M: 'a>(state: &str) -> Element<'a, M> {
+    match state {
+        "APPROVED" => oi("check", GH_OPEN, ICON_S),
+        "CHANGES_REQUESTED" => oi("x", GH_CLOSED, ICON_S),
+        _ => oi("comment", FG_3, ICON_S),
+    }
+}
+
+/// Five-block GitHub diffstat indicator (`+` green, `−` red, neutral grey).
+pub fn pr_diffstat_bar<'a, M: 'a>(additions: u64, deletions: u64, blocks: usize) -> Element<'a, M> {
+    let total = additions + deletions;
+    let add_n = if total == 0 || additions == 0 {
+        0
+    } else if deletions == 0 {
+        blocks
+    } else {
+        let raw = ((additions as f64 / total as f64) * blocks as f64).round() as usize;
+        raw.clamp(1, blocks.saturating_sub(1))
+    };
+    let del_n = if total == 0 || deletions == 0 {
+        0
+    } else {
+        blocks.saturating_sub(add_n)
+    };
+    let mut r = row![].spacing(2.0).align_y(Alignment::Center);
+    for i in 0..blocks {
+        let c = if i < add_n {
+            POS
+        } else if i < add_n + del_n {
+            NEG
+        } else {
+            LINE_2
+        };
+        r = r.push(
+            container(space().width(0).height(0))
+                .width(7.0)
+                .height(7.0)
+                .style(move |_| surface(c, Color::TRANSPARENT, 2.0)),
+        );
+    }
+    r.into()
+}
+
+/// Status colour for checks/merge labels inside PR components.
+pub fn pr_status_color(kind: &'static str) -> Color {
+    match kind {
+        "ok" => GH_OPEN,
+        "fail" => GH_CLOSED,
+        "pending" => GH_PENDING,
+        "merged" => GH_MERGED,
+        _ => FG_2,
+    }
 }
 
 /// Octicon for a single CI check run (`status` + `conclusion`) in GitHub's palette.
