@@ -85,6 +85,12 @@ pub enum FleetMsg {
     NewOpen,
     NewFilter(String),
     NewPick(usize),
+    NewPickNode(NodeId),
+    NewCycleNode(i32),
+    NewPickIndex(usize),
+    NewCycleModel,
+    NewToggleWorktree,
+    NewAttachClipboard,
     NewStart,
     /// Tab / Esc in the new-session dialog: to the setup step and back
     NewSetup(bool),

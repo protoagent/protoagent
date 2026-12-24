@@ -235,6 +235,27 @@ impl App {
             };
         }
         if let Some(crate::app::Dialog::NewSession { setup, .. }) = &self.fl.dialog {
+            if setup.is_none() && m.alt() && !m.control() && !m.logo() {
+                let alt_msg = match latin.as_ref().unwrap_or(&key) {
+                    Key::Character(s) => match s.as_str() {
+                        "1" => Some(FleetMsg::NewPickIndex(0)),
+                        "2" => Some(FleetMsg::NewPickIndex(1)),
+                        "3" => Some(FleetMsg::NewPickIndex(2)),
+                        "4" => Some(FleetMsg::NewPickIndex(3)),
+                        "5" => Some(FleetMsg::NewPickIndex(4)),
+                        "6" => Some(FleetMsg::NewPickIndex(5)),
+                        "m" | "M" => Some(FleetMsg::NewCycleModel),
+                        "w" | "W" => Some(FleetMsg::NewToggleWorktree),
+                        _ => None,
+                    },
+                    Key::Named(Named::ArrowLeft) => Some(FleetMsg::NewCycleNode(-1)),
+                    Key::Named(Named::ArrowRight) => Some(FleetMsg::NewCycleNode(1)),
+                    _ => None,
+                };
+                if let Some(msg) = alt_msg {
+                    return Task::done(Msg::Fleet(msg));
+                }
+            }
             return match new_session_key(&key, setup.is_some()) {
                 Some(m) => Task::done(Msg::Fleet(m)),
                 None => Task::none(),

@@ -270,6 +270,12 @@ impl App {
             msg @ (FleetMsg::NewOpen
             | FleetMsg::NewFilter(..)
             | FleetMsg::NewPick(..)
+            | FleetMsg::NewPickNode(..)
+            | FleetMsg::NewCycleNode(..)
+            | FleetMsg::NewPickIndex(..)
+            | FleetMsg::NewCycleModel
+            | FleetMsg::NewToggleWorktree
+            | FleetMsg::NewAttachClipboard
             | FleetMsg::NewStart
             | FleetMsg::NewSetup(..)
             | FleetMsg::NewCycle(..)) => self.handle_new_session(msg),

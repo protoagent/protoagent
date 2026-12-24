@@ -4,7 +4,7 @@ use super::text::{label, semi, t};
 use crate::theme::{
     AGENT_AGY, AGENT_CLAUDE, AGENT_OPENCODE, BTN_BG, CANVAS, DECOR, ERR_B, ERR_T, FG, FG_2, FG_3,
     HOVER, H_CTL, H_CTL_S, ICON_BTN, ICON_BTN_S, LINE, LINE_2, MONO, OVERLAY, PICKED, RAISED, R_M,
-    R_PILL, R_S, SP1, SP2, SP3, T_BODY, T_META,
+    R_PILL, R_S, SP1, SP2, SP3, SP_S, SP_XS, T_BODY, T_META,
 };
 use iced::widget::{button, container, pick_list, row, space, svg, text_input, Button, Container};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
@@ -399,6 +399,126 @@ pub fn ag<'a, M: 'a>(agent: &str) -> Element<'a, M> {
     container(icon(src, 14.0, tint))
         .center(18)
         .style(move |_| surface(bg, Color::TRANSPARENT, R_S))
+        .into()
+}
+
+/// Pill-shaped toggle or quick-action chip. When `risk` is true, renders a warning icon and
+/// elevated `OVERLAY` surface.
+pub fn toggle_chip<'a, M: Clone + 'a>(
+    label: impl Into<String>,
+    on: bool,
+    risk: bool,
+    msg: M,
+) -> Element<'a, M> {
+    let label = label.into();
+    let content: Element<'a, M> = if risk {
+        let txt = label.trim_start_matches("⚠ ").to_string();
+        row![icon(ICON_WARN, 12.0, FG), t(txt, T_META, FG)]
+            .spacing(SP1)
+            .align_y(Alignment::Center)
+            .into()
+    } else {
+        t(label, T_META, if on { FG } else { FG_2 }).into()
+    };
+    button(content)
+        .padding([SP_XS, SP2])
+        .style(move |_, s| {
+            let hot = matches!(s, button::Status::Hovered);
+            let bg = if risk {
+                OVERLAY
+            } else if on {
+                PICKED
+            } else if hot {
+                HOVER
+            } else {
+                Color::TRANSPARENT
+            };
+            let border = if risk || on { DECOR } else { LINE_2 };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: if on || risk { FG } else { FG_2 },
+                border: edge(border, R_PILL),
+                ..Default::default()
+            }
+        })
+        .on_press(msg)
+        .into()
+}
+
+/// Compact agent selector chip. When `msg` is `None`, the agent is rendered greyed out and
+/// non-interactive (e.g. not installed on the selected node).
+pub fn agent_chip<'a, M: Clone + 'a>(agent: &str, on: bool, msg: Option<M>) -> Element<'a, M> {
+    let content: Element<'a, M> = if msg.is_some() {
+        row![
+            ag(agent),
+            t(agent.to_string(), T_META, if on { FG } else { FG_2 })
+        ]
+        .spacing(SP1)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        t(agent.to_string(), T_META, FG_3).into()
+    };
+    let interactive = msg.is_some();
+    button(content)
+        .padding([SP_XS, SP2])
+        .style(move |_, s| {
+            let hot = interactive && matches!(s, button::Status::Hovered);
+            button::Style {
+                background: Some(Background::Color(if on && interactive {
+                    PICKED
+                } else if hot {
+                    HOVER
+                } else {
+                    Color::TRANSPARENT
+                })),
+                border: edge(if on && interactive { DECOR } else { LINE }, R_S),
+                ..Default::default()
+            }
+        })
+        .on_press_maybe(msg)
+        .into()
+}
+
+/// Node selector chip with status mark and monospace host label. When `msg` is `None`, the
+/// node is rendered dimmed and non-interactive (e.g. offline).
+pub fn node_chip<'a, M: Clone + 'a>(
+    tone: super::NodeTone,
+    label: impl Into<String>,
+    on: bool,
+    msg: Option<M>,
+) -> Element<'a, M> {
+    let interactive = msg.is_some();
+    let fg = if !interactive {
+        FG_3
+    } else if on {
+        FG
+    } else {
+        FG_2
+    };
+    let content = row![
+        super::node_mark(tone),
+        t(label.into(), T_META, fg).font(MONO)
+    ]
+    .spacing(SP_S)
+    .align_y(Alignment::Center);
+    button(content)
+        .padding([SP_XS, SP2])
+        .style(move |_, s| {
+            let hot = interactive && matches!(s, button::Status::Hovered);
+            button::Style {
+                background: Some(Background::Color(if on && interactive {
+                    PICKED
+                } else if hot {
+                    HOVER
+                } else {
+                    Color::TRANSPARENT
+                })),
+                border: edge(if on && interactive { DECOR } else { LINE }, R_S),
+                ..Default::default()
+            }
+        })
+        .on_press_maybe(msg)
         .into()
 }
 

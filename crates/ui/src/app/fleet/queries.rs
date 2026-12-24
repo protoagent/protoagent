@@ -57,6 +57,38 @@ impl App {
         names
     }
 
+    /// Agents partitioned into `(available, unavailable)` for `node`, in `AGENT_ORDER`
+    /// (plus any extra pickable profiles found on `node`).
+    pub fn new_session_node_agents(&self, node: &NodeId) -> (Vec<String>, Vec<String>) {
+        let pickable: std::collections::BTreeSet<String> = self
+            .states
+            .iter()
+            .filter(|(p, _)| &p.node == node)
+            .flat_map(|(_, st)| {
+                st.profiles
+                    .iter()
+                    .filter(|x| x.pickable)
+                    .map(|x| x.name.clone())
+            })
+            .collect();
+        let mut avail = Vec::new();
+        let mut unavail = Vec::new();
+        for &name in &AGENT_ORDER {
+            let s = name.to_string();
+            if pickable.contains(&s) || s == self.launch.agent {
+                avail.push(s);
+            } else {
+                unavail.push(s);
+            }
+        }
+        for name in pickable {
+            if !AGENT_ORDER.contains(&name.as_str()) {
+                avail.push(name);
+            }
+        }
+        (avail, unavail)
+    }
+
     /// Rows of the setup step: the agent, the launch settings it takes, and the view.
     pub fn setup_rows(&self) -> Vec<SetupRow> {
         let agents = self.new_session_agents();

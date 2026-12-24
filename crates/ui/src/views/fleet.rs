@@ -1,7 +1,6 @@
 //! Fleet views (docs/ui/FLEET-DESIGN.md, mockup docs/ui/mockup/fleet.html): the node screen,
 //! the add-node / remove / new-session dialogs, the pane hold card and the toast.
 
-use super::project::{launch_tags, pill};
 use super::*;
 use crate::app::{
     AddNode, Dialog, FleetMsg, NewProjectForm, ADD_INPUT, LOOK_INPUT, NEW_INPUT, PROJECTS_INPUT,
