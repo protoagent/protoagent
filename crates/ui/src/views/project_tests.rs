@@ -110,7 +110,7 @@ fn strip_from_fixture() {
         r.id.clone(),
         data::RunFiles {
             task: "Add --json".into(),
-            handoff: String::new(),
+            ..Default::default()
         },
     );
     assert_eq!(run_title(&p, &r), "Add --json", "the task leads");

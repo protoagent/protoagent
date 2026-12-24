@@ -139,6 +139,76 @@ pub(super) fn run_delete_body<'a>(project: &ProjectKey, run: &str) -> Element<'a
     .into()
 }
 
+/// Confirmation for deleting a pipeline TOML file.
+pub(super) fn pipeline_delete_body<'a>(project: &ProjectKey, name: &str) -> Element<'a, Msg> {
+    column![
+        semi("Delete pipeline?", T_TITLE, FG),
+        para(vec![
+            (format!(".protoagent/pipelines/{name}.toml"), FG),
+            (
+                " will be removed. Existing runs stay until you clear them.".into(),
+                FG_2
+            ),
+        ]),
+        buttons(
+            "Cancel",
+            btn(
+                "Delete",
+                B::Danger,
+                false,
+                None,
+                Msg::Run(RunMsg::DeletePipeline {
+                    project: project.clone(),
+                    name: name.to_string(),
+                })
+            )
+            .into()
+        ),
+    ]
+    .spacing(SP3)
+    .into()
+}
+
+/// Confirmation for deleting all finished/aborted/failed runs (for a pipeline or whole project).
+pub(super) fn runs_clear_body<'a>(
+    project: &ProjectKey,
+    pipeline: Option<&str>,
+    count: usize,
+) -> Element<'a, Msg> {
+    let noun = if count == 1 { "run" } else { "runs" };
+    let scope = match pipeline {
+        Some(name) => format!(" for pipeline {name}"),
+        None => " in this project".to_string(),
+    };
+    column![
+        semi("Clear finished runs?", T_TITLE, FG),
+        para(vec![
+            (format!("{count} finished {noun}{scope}"), FG),
+            (
+                " will be removed with their step sessions, handoffs and history. Active runs stay untouched."
+                    .into(),
+                FG_2
+            ),
+        ]),
+        buttons(
+            "Cancel",
+            btn(
+                "Clear finished",
+                B::Danger,
+                false,
+                None,
+                Msg::Run(RunMsg::ClearFinished {
+                    project: project.clone(),
+                    pipeline: pipeline.map(String::from),
+                })
+            )
+            .into()
+        ),
+    ]
+    .spacing(SP3)
+    .into()
+}
+
 pub(super) fn budget_body<'a>(
     project: &ProjectKey,
     agent: &str,

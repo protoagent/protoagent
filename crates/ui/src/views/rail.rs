@@ -127,6 +127,8 @@ pub(super) fn rail<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
                 &open_map,
                 focused_term,
             ));
+            let mut finished_runs: Vec<(Option<&protoagent_core::pipeline::Run>, &str)> =
+                Vec::new();
             for entry in rail_entries(app, &key, sessions) {
                 match entry {
                     RailEntry::Session(a) => {
@@ -147,6 +149,19 @@ pub(super) fn rail<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
                         n += 1;
                     }
                     RailEntry::Run(run, run_id, steps) => {
+                        let is_over = run.is_some_and(|r| {
+                            matches!(
+                                r.state,
+                                protoagent_core::pipeline::RunState::Done
+                                    | protoagent_core::pipeline::RunState::Aborted
+                                    | protoagent_core::pipeline::RunState::Failed
+                            )
+                        });
+                        if is_over {
+                            finished_runs.push((run, run_id));
+                            n += steps.len();
+                            continue;
+                        }
                         if open {
                             let expanded = app
                                 .rail
@@ -192,6 +207,53 @@ pub(super) fn rail<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
                         n += steps.len();
                     }
                 }
+            }
+            if open && !finished_runs.is_empty() {
+                let count = finished_runs.len();
+                let noun = if count == 1 {
+                    "finished run"
+                } else {
+                    "finished runs"
+                };
+                let (first_run, first_id) = finished_runs[0];
+                let open_msg = first_run.map_or_else(
+                    || Msg::Session(SessionMsg::ToggleRun(key.clone(), first_id.to_string())),
+                    |r| Msg::View(ViewMsg::OpenRun(key.clone(), r.id.clone())),
+                );
+                let clear_msg = if count == 1 {
+                    Msg::Run(crate::app::RunMsg::DeleteOpen {
+                        project: key.clone(),
+                        run: first_id.to_string(),
+                    })
+                } else {
+                    Msg::Run(crate::app::RunMsg::ClearFinishedOpen {
+                        project: key.clone(),
+                        pipeline: None,
+                        count,
+                    })
+                };
+                let row_el: El<'a> = container(
+                    container(
+                        row![
+                            area(
+                                fit(format!("{count} {noun}"), T_META, FG_3, theme::SANS),
+                                false,
+                                open_msg,
+                            )
+                            .width(Length::Fill),
+                            area(t("Clear", T_META, FG_2), false, clear_msg.clone()),
+                            components::icon_btn_s(components::ICON_TRASH, Kind::Quiet, clear_msg),
+                        ]
+                        .spacing(SP2)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding(Padding::from([SP1, SP2]))
+                    .style(|_| components::surface(theme::RAISED, theme::LINE, theme::R_M)),
+                )
+                .padding(Padding::from([SP1, SP1]))
+                .width(Length::Fill)
+                .into();
+                group = group.push(row_el);
             }
             if open && c.assignments.is_empty() {
                 group = group.push(
