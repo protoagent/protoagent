@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.29] - 2026-12-24
+
+### Highlights
+- **Pipeline Studio v2 & Step Replay (`cap::RUN_REPLAY`):** master-detail pipeline studio with a 2D parallel step graph, findings editor, clickable step inspector, live cost meter, and `Request::RunReplay` to re-run a paused or finished pipeline from any step with targeted feedback.
+- **Redesigned New-Session dialog:** unified omni-input with live row selection, node bar, quick options, and accurate agent availability indicators.
+- **Workspace tabs for Projects & Runs + collapsible pipeline grouping:** project and pipeline run views now open as first-class workspace tabs, and pipeline step sessions group cleanly under collapsible run rows in the rail and history.
+- **Non-blocking daemon session input:** bounded per-session input queues and non-blocking client writes prevent a deaf or stalled PTY from blocking the daemon event loop or attached clients.
+
+### Upgrade Notes
+- Restart your local daemon (`protoagent daemon --restart`) and update remote SSH nodes (`curl -fsSL https://protoagent.app/install.sh | sh -s -- --node`) to enable `cap::RUN_REPLAY` (Pipeline Studio v2 step replay), non-blocking bounded session input queues (`#871`), and deferred CR submit for interactive PTY pipeline steps (`#874`).
+
+### Added
+- **Pipeline Studio v2:** master-detail layout, 2D parallel graph, findings editor, step inspector, cost meter, and `Request::RunReplay` (`cap::RUN_REPLAY`) for replaying paused/finished runs from a chosen step with feedback ([#877](https://github.com/protoagent/protoagent/pull/877)).
+- Open project and pipeline run views as first-class workspace tabs and reuse `open_tool_tab` on run deletion ([#873](https://github.com/protoagent/protoagent/pull/873)).
+- Group pipeline step sessions under collapsible run rows in the rail and session history ([#875](https://github.com/protoagent/protoagent/pull/875)).
+
+### Changed
+- Redesign the new-session dialog with an omni-input, node bar, quick options, improved omni-query parsing, live-row selection, agent availability checks, and updated key hints ([#879](https://github.com/protoagent/protoagent/pull/879)).
+- Record Apple M1 alt-screen terminal rendering benchmark results in `docs/components/terminal-render.md` ([#317](https://github.com/protoagent/protoagent/issues/317), [#876](https://github.com/protoagent/protoagent/pull/876)).
+- Add a GitHub Actions `ci-retry` workflow that automatically reruns jobs which never acquired a hosted runner ([#872](https://github.com/protoagent/protoagent/pull/872)).
+
+### Stability & Bug Fixes
+- Never block the daemon event loop or attached clients on a session that stops reading its PTY input: bound per-session input queues in memory, cap per-client loop share, and make attached client writes non-blocking ([#871](https://github.com/protoagent/protoagent/pull/871)).
+- Clear superseded queued messages in the headless feed and add an idempotent dismiss button ([#869](https://github.com/protoagent/protoagent/pull/869)).
+- Defer CR submit for interactive PTY pipeline steps so prompts are not lost during TUI startup ([#874](https://github.com/protoagent/protoagent/pull/874)).
+- Run sandboxed pipeline `implement`/`review` steps cleanly (`bypassPermissions`, conditional prompt blocks, worktree shell preservation) and derive concise English PR titles in `.protoagent/steps/pr.sh` ([#878](https://github.com/protoagent/protoagent/pull/878)).
+
 ## [0.8.28] - 2026-12-22
 
 ### Highlights
@@ -193,6 +220,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Address remaining post-audit follow-ups across core, daemon, and UI ([#806](https://github.com/protoagent/protoagent/pull/806)).
 - Resolve macOS CI failures: scope GitHub poller `Condvar` per `Poller`, avoid `setsockopt(SO_RCVTIMEO/SO_SNDTIMEO)` after peer close in `attach_lag` and `Connection::handshake`, and route remaining daemon test `git` helpers through `protoagent_sys::output` ([#807](https://github.com/protoagent/protoagent/pull/807)).
 
+[0.8.29]: https://github.com/protoagent/protoagent/compare/v0.8.28...v0.8.29
 [0.8.28]: https://github.com/protoagent/protoagent/compare/v0.8.27...v0.8.28
 [0.8.27]: https://github.com/protoagent/protoagent/compare/v0.8.26...v0.8.27
 [0.8.26]: https://github.com/protoagent/protoagent/compare/v0.8.25...v0.8.26
