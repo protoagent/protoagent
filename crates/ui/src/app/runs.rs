@@ -6,6 +6,24 @@ use protoagent_protocol::{DaemonError, RunVerb, ERR_UNTRUSTED};
 use protoagent_ui_lib::pipeline_studio::{apply_draft, FindingsFilter, PipelinePreset, StepDraft};
 use std::collections::BTreeSet;
 
+/// Active sub-tab on a finished/aborted/failed run screen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OverTab {
+    #[default]
+    Summary,
+    Retro,
+    Docs,
+}
+
+/// Filter pill for the runs list on the Pipelines tab.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RunFilter {
+    #[default]
+    All,
+    Active,
+    Finished,
+}
+
 /// Run screen and Pipelines tab messages, `Msg::Run`.
 #[derive(Debug, Clone)]
 pub enum RunMsg {
@@ -31,6 +49,35 @@ pub enum RunMsg {
     Delete {
         project: ProjectKey,
         run: String,
+    },
+    /// Delete… on pipeline header: asks first
+    DeletePipelineOpen {
+        project: ProjectKey,
+        name: String,
+    },
+    DeletePipeline {
+        project: ProjectKey,
+        name: String,
+    },
+    /// Clear finished… on Pipelines tab or rail pill: asks first when deleting multiple runs
+    ClearFinishedOpen {
+        project: ProjectKey,
+        pipeline: Option<String>,
+        count: usize,
+    },
+    ClearFinished {
+        project: ProjectKey,
+        pipeline: Option<String>,
+    },
+    /// Run screen finished-state tab switcher (`Summary | Retro | Docs`)
+    OverTab(OverTab),
+    /// Pipelines tab run filter pill (`All | Active | Finished`)
+    FilterRuns(RunFilter),
+    /// Writes `summary.md` (when `retro == false`) or launches a retro agent session (`retro == true`).
+    GeneratePostRun {
+        project: ProjectKey,
+        run: String,
+        retro: bool,
     },
     /// the run screen's crumb: the project's Pipelines tab on this pipeline
     Back {
@@ -142,6 +189,10 @@ pub struct RunsUi {
     /// Pipeline Studio `3B`: active filter and dismissed `(run_id, idx)` pairs in Merged Findings
     pub findings_filter: FindingsFilter,
     pub dismissed_findings: BTreeSet<(String, usize)>,
+    /// Active tab on the finished run screen (`Summary | Retro | Docs`).
+    pub over_tab: OverTab,
+    /// Active run list filter on the Pipelines tab (`All | Active | Finished`).
+    pub run_filter: RunFilter,
 }
 
 impl Default for RunsUi {
@@ -162,6 +213,8 @@ impl Default for RunsUi {
             edit: None,
             findings_filter: FindingsFilter::default(),
             dismissed_findings: BTreeSet::new(),
+            over_tab: OverTab::default(),
+            run_filter: RunFilter::default(),
         }
     }
 }
@@ -196,6 +249,101 @@ pub(crate) fn known_profiles(p: &ProjectState) -> Vec<protoagent_core::profiles:
 /// A pipeline's file in the project at `path`.
 pub(crate) fn toml_path(path: &str, name: &str) -> String {
     format!("{path}/.protoagent/pipelines/{name}.toml")
+}
+
+/// Deterministic markdown summary written to `<run_dir>/summary.md`.
+fn build_summary_md(r: &protoagent_core::pipeline::Run) -> String {
+    use protoagent_core::pipeline::{RunState, StepState};
+    use std::fmt::Write as _;
+
+    let state = match r.state {
+        RunState::Running => "running",
+        RunState::Paused => "paused",
+        RunState::Done => "done",
+        RunState::Failed => "failed",
+        RunState::Aborted => "aborted",
+    };
+    let mut out = String::new();
+    let _ = writeln!(out, "# Run `{}` — {}\n", r.id, r.pipeline.name);
+    let _ = writeln!(out, "- State: `{state}`");
+    if !r.branch.is_empty() {
+        let _ = writeln!(out, "- Branch: `{}`", r.branch);
+    }
+    let total_cost: f64 = r.steps.iter().map(|s| s.spend.cost_usd).sum();
+    if total_cost > 0.0 {
+        let _ = writeln!(out, "- Cost: `${total_cost:.4}`");
+    }
+    let _ = writeln!(out, "\n## Completed steps");
+    let mut done_any = false;
+    let mut fail_lines = Vec::new();
+    for (step, sr) in r.pipeline.steps.iter().zip(&r.steps) {
+        match &sr.state {
+            StepState::Done { .. } => {
+                done_any = true;
+                let _ = write!(out, "- `{}`", step.id);
+                if sr.attempt > 1 {
+                    let _ = write!(out, " ({} attempts)", sr.attempt);
+                }
+                if sr.spend.cost_usd > 0.0 {
+                    let _ = write!(out, " — `${:.4}`", sr.spend.cost_usd);
+                }
+                if let Some(v) = &sr.verdict {
+                    let label = if v.ok {
+                        "verdict ok"
+                    } else {
+                        "verdict rejected"
+                    };
+                    let _ = write!(out, " — {label}");
+                }
+                out.push('\n');
+            }
+            StepState::Failed { reason, .. } => {
+                fail_lines.push(format!("- `{}` failed: {reason}", step.id));
+            }
+            _ => {}
+        }
+    }
+    if !done_any {
+        let _ = writeln!(out, "- None");
+    }
+    for h in &r.history {
+        if h.event == "returned" && !h.detail.is_empty() {
+            fail_lines.push(format!("- Returned to `{}` from `{}`", h.step, h.detail));
+        }
+    }
+    let _ = writeln!(out, "\n## Failures & retries");
+    if fail_lines.is_empty() {
+        let _ = writeln!(out, "- None");
+    } else {
+        for line in fail_lines {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+    out
+}
+
+/// Picks the agent to launch a retro session with: the run's first agent step, then the
+/// window's selected launch agent, else `"claude"`.
+fn retro_agent(r: &protoagent_core::pipeline::Run, fallback: &str) -> String {
+    use protoagent_core::pipeline::StepKind;
+    for step in &r.pipeline.steps {
+        match &step.kind {
+            StepKind::Agent { agent, .. } if !agent.is_empty() => return agent.clone(),
+            StepKind::Role { role } => {
+                if let Some(found) = r.roles.iter().find(|x| &x.id == role || &x.name == role) {
+                    if !found.agent.is_empty() {
+                        return found.agent.clone();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !fallback.is_empty() {
+        fallback.to_string()
+    } else {
+        "claude".to_string()
+    }
 }
 
 /// Lines of a step session's tail on the run screen.
@@ -261,6 +409,206 @@ impl App {
                     |r| done(r, None),
                 )
                 .chain(refresh)
+            }
+            RunMsg::DeletePipelineOpen { project, name } => {
+                self.modal = Some(modal::Kind::PipelineDelete { project, name });
+                Task::none()
+            }
+            RunMsg::DeletePipeline { project, name } => {
+                self.modal = None;
+                if self.runs.pipeline.as_deref() == Some(name.as_str()) {
+                    self.runs.pipeline = None;
+                    self.runs.clear_preview();
+                }
+                let file_path = toml_path(&project.path, &name);
+                let refresh = self.refresh(&project);
+                let d = Daemon::for_node(&project.node);
+                perform(
+                    move || {
+                        let r = d.with_conn(|c| c.delete_path(&file_path, false));
+                        match r {
+                            Ok(()) => Ok(format!("deleted pipeline {name}.toml")),
+                            Err(e) if protoagent_protocol::is_unknown_request(&e) => {
+                                if d.node().is_local() {
+                                    std::fs::remove_file(&file_path)?;
+                                    Ok(format!("deleted pipeline {name}.toml"))
+                                } else {
+                                    anyhow::bail!(
+                                        "this node's daemon cannot delete files yet: update it"
+                                    );
+                                }
+                            }
+                            Err(e) => Err(e),
+                        }
+                    },
+                    |r| done(r, None),
+                )
+                .chain(refresh)
+            }
+            RunMsg::ClearFinishedOpen {
+                project,
+                pipeline,
+                count,
+            } => {
+                if count == 0 {
+                    return Task::none();
+                }
+                self.modal = Some(modal::Kind::RunsClear {
+                    project,
+                    pipeline,
+                    count,
+                });
+                Task::none()
+            }
+            RunMsg::ClearFinished { project, pipeline } => {
+                self.modal = None;
+                let ids: Vec<String> = self
+                    .states
+                    .get(&project)
+                    .map(|p| {
+                        p.runs
+                            .iter()
+                            .filter(|r| {
+                                matches!(
+                                    r.state,
+                                    protoagent_core::pipeline::RunState::Done
+                                        | protoagent_core::pipeline::RunState::Aborted
+                                        | protoagent_core::pipeline::RunState::Failed
+                                ) && pipeline
+                                    .as_deref()
+                                    .is_none_or(|name| r.pipeline.name == name)
+                            })
+                            .map(|r| r.id.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if ids.is_empty() {
+                    return Task::none();
+                }
+                let mut closed_focused = false;
+                for run in &ids {
+                    let run_tab = SessionKey::run(&project, run);
+                    if self.screen == Screen::Terminal && self.ws.focused_key() == Some(&run_tab) {
+                        closed_focused = true;
+                    }
+                    if self.ws.locate(&run_tab).is_some() {
+                        self.ws.close_session(&run_tab);
+                        let _ = self.after_close();
+                    }
+                    if matches!(&self.screen, Screen::Run(p, r) if *p == project && r == run) {
+                        self.screen = Screen::Project(project.clone());
+                    }
+                }
+                if closed_focused {
+                    let proj_tab = SessionKey::project(&project);
+                    self.open_tool_tab(&project, &proj_tab);
+                }
+                let refresh = self.refresh(&project);
+                let d = Daemon::for_node(&project.node);
+                perform(
+                    move || {
+                        d.with_conn(|c| {
+                            let mut deleted = 0usize;
+                            let mut errors = Vec::new();
+                            for run in &ids {
+                                match c.run_delete(&project.path, run) {
+                                    Ok(()) => deleted += 1,
+                                    Err(e) => errors.push(format!("{run}: {e:#}")),
+                                }
+                            }
+                            if errors.is_empty() {
+                                let noun = if deleted == 1 { "run" } else { "runs" };
+                                Ok(format!("cleared {deleted} finished {noun}"))
+                            } else {
+                                anyhow::bail!(
+                                    "cleared {deleted} of {} runs; failed: {}",
+                                    ids.len(),
+                                    errors.join("; ")
+                                )
+                            }
+                        })
+                    },
+                    |r| done(r, None),
+                )
+                .chain(refresh)
+            }
+            RunMsg::OverTab(tab) => {
+                self.runs.over_tab = tab;
+                Task::none()
+            }
+            RunMsg::FilterRuns(filter) => {
+                self.runs.run_filter = filter;
+                Task::none()
+            }
+            RunMsg::GeneratePostRun {
+                project,
+                run,
+                retro,
+            } => {
+                let Some(r) = self
+                    .states
+                    .get(&project)
+                    .and_then(|p| p.runs.iter().find(|x| x.id == run))
+                    .cloned()
+                else {
+                    return Task::none();
+                };
+                let dir = protoagent_core::pipeline::run_dir(&r);
+                let d = Daemon::for_node(&project.node);
+                if !retro {
+                    self.runs.over_tab = OverTab::Summary;
+                    let content = build_summary_md(&r);
+                    let path = format!("{dir}/summary.md");
+                    let refresh = self.refresh(&project);
+                    perform(
+                        move || {
+                            d.with_conn(|c| c.write_file(&path, content.as_bytes(), None))
+                                .map(|_| format!("wrote summary.md for run {run}"))
+                        },
+                        |res| done(res, None),
+                    )
+                    .chain(refresh)
+                } else {
+                    self.runs.over_tab = OverTab::Retro;
+                    let prompt = format!(
+                        "Write a concise retrospective for pipeline run `{}` ({}) into `{dir}/retro.md`. \
+                         Read `task.md`, `summary.md` (if present), and `handoff-*.md` in `{dir}`. \
+                         Cover: what worked, what failed or caused retries, wasted cost/time, and 2-3 concrete pipeline improvements.",
+                        r.id, r.pipeline.name
+                    );
+                    let path = project.path.clone();
+                    let pkey = project.clone();
+                    let agent = retro_agent(&r, &self.launch.agent);
+                    perform(
+                        move || {
+                            let spec = protoagent_protocol::NewAssignment {
+                                name: format!("retro-{}", r.id),
+                                unique_name: true,
+                                agent,
+                                adhoc: true,
+                                prompt,
+                                ..Default::default()
+                            };
+                            let a = d.with_conn(|c| {
+                                protoagent_core::client::daemon::new_assignment(
+                                    c, &path, spec, false, None,
+                                )
+                            })?;
+                            Ok((a.id, a.workdir))
+                        },
+                        move |res: anyhow::Result<(String, String)>| match res {
+                            Ok((id, workdir)) => Msg::Session(SessionMsg::Created {
+                                session: pkey.session(id),
+                                project: ProjectKey {
+                                    node: pkey.node.clone(),
+                                    path: workdir,
+                                },
+                                after: None,
+                            }),
+                            Err(e) => Msg::Done(Err(format!("{e:#}")), None),
+                        },
+                    )
+                }
             }
             RunMsg::Back { project, pipeline } => {
                 self.project_tab = ProjectTab::Pipelines;
@@ -777,5 +1125,60 @@ mod tests {
         assert_eq!(app.runs.sel, None);
         let left: Vec<_> = app.runs.dismissed_findings.iter().collect();
         assert_eq!(left, [&("r2".to_string(), 0)]);
+    }
+
+    #[test]
+    fn summary_markdown_formats_state_steps_retries_and_cost() {
+        use protoagent_core::pipeline::{HistoryItem, Run, RunState, StepSpend, StepState};
+        let mut run: Run = serde_json::from_str(include_str!(
+            "../../../core/tests/fixtures/pipeline/run-running.json"
+        ))
+        .expect("run-running.json parses");
+        run.id = "16cdfcd5".into();
+        run.state = RunState::Aborted;
+        run.steps[0].attempt = 2;
+        run.steps[0].spend = StepSpend {
+            cost_usd: 1.25,
+            input: 1000,
+            output: 200,
+            seen_usd: 1.25,
+        };
+        run.steps[4].state = StepState::Failed {
+            assignment: None,
+            reason: "exit code 128".into(),
+        };
+        run.history.push(HistoryItem {
+            at: "2026-11-05T10:30:00Z".into(),
+            step: "plan".into(),
+            attempt: 2,
+            event: "returned".into(),
+            detail: "test".into(),
+        });
+
+        let md = build_summary_md(&run);
+        assert!(md.contains("- State: `aborted`"));
+        assert!(md.contains("- Cost: `$1.2500`"));
+        assert!(md.contains("- `plan` (2 attempts) — `$1.2500`"));
+        assert!(md.contains("- `test` failed: exit code 128"));
+        assert!(md.contains("- Returned to `plan` from `test`"));
+    }
+
+    #[test]
+    fn over_tab_and_run_filter_default_cleanly() {
+        assert_eq!(OverTab::default(), OverTab::Summary);
+        assert_eq!(RunFilter::default(), RunFilter::All);
+    }
+
+    #[test]
+    fn retro_agent_prefers_first_run_agent_then_fallback() {
+        let run: protoagent_core::pipeline::Run = serde_json::from_str(include_str!(
+            "../../../core/tests/fixtures/pipeline/run-running.json"
+        ))
+        .expect("run-running.json parses");
+        assert_eq!(retro_agent(&run, "opencode"), "claude");
+        let mut no_agent = run;
+        no_agent.pipeline.steps.clear();
+        assert_eq!(retro_agent(&no_agent, "opencode"), "opencode");
+        assert_eq!(retro_agent(&no_agent, ""), "claude");
     }
 }

@@ -20,7 +20,7 @@ use theme::{
 pub(super) mod config;
 mod runs;
 use runs::*;
-pub(super) use runs::{run_line, run_row, run_state, run_title};
+pub(super) use runs::{run_line, run_row, run_row_opt, run_state, run_title};
 
 // ═══ project ═══
 
