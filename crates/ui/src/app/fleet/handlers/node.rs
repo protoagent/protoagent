@@ -74,7 +74,16 @@ impl App {
                         }
                         self.fl
                             .node_configs
-                            .insert(id, NodeConfigStatus::Loaded(Box::new(cfg)));
+                            .insert(id.clone(), NodeConfigStatus::Loaded(Box::new(cfg)));
+                        if self
+                            .new_session_pick()
+                            .is_some_and(|w| w.project.node == id)
+                        {
+                            let (avail, _) = self.new_session_node_agents(&id);
+                            if !avail.is_empty() && !avail.contains(&self.launch.agent) {
+                                self.launch.set_agent(avail[0].clone());
+                            }
+                        }
                     }
                     Ok(None) => {
                         self.fl.node_configs.insert(id, NodeConfigStatus::OldDaemon);

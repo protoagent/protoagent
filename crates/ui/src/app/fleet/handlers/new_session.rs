@@ -24,6 +24,7 @@ impl App {
                 return match pick {
                     Some(project) => Task::batch([
                         focus,
+                        self.ensure_node_config(project.node.clone(), false),
                         self.fetch_agent_catalog(project.node, Some(project.path), false),
                     ]),
                     None => focus,
@@ -71,11 +72,10 @@ impl App {
                 }
                 if let Some(w) = self.new_session_pick() {
                     if prev_node.as_ref() != Some(&w.project.node) {
-                        return self.fetch_agent_catalog(
-                            w.project.node,
-                            Some(w.project.path),
-                            false,
-                        );
+                        return Task::batch([
+                            self.ensure_node_config(w.project.node.clone(), false),
+                            self.fetch_agent_catalog(w.project.node, Some(w.project.path), false),
+                        ]);
                     }
                 }
             }
@@ -107,7 +107,10 @@ impl App {
                     *sel = idx;
                 }
                 if let Some(w) = self.new_session_pick() {
-                    return self.fetch_agent_catalog(w.project.node, Some(w.project.path), false);
+                    return Task::batch([
+                        self.ensure_node_config(w.project.node.clone(), false),
+                        self.fetch_agent_catalog(w.project.node, Some(w.project.path), false),
+                    ]);
                 }
             }
             FleetMsg::NewCycleNode(d) => {

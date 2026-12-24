@@ -59,6 +59,10 @@ impl App {
 
     /// Agents partitioned into `(available, unavailable)` for `node`, in `AGENT_ORDER`
     /// (plus any extra pickable profiles found on `node`).
+    ///
+    /// When `NodeConfigStatus::Loaded` is cached for `node`, agents whose client binary is
+    /// reported as not installed are placed in `unavailable`. Unknown agents (such as `shell`)
+    /// and nodes whose config has not yet loaded fall back to `pickable`.
     pub fn new_session_node_agents(&self, node: &NodeId) -> (Vec<String>, Vec<String>) {
         let pickable: std::collections::BTreeSet<String> = self
             .states
@@ -71,11 +75,28 @@ impl App {
                     .map(|x| x.name.clone())
             })
             .collect();
+        let installed: Option<std::collections::HashMap<&str, bool>> =
+            match self.fl.node_configs.get(node) {
+                Some(NodeConfigStatus::Loaded(cfg)) => Some(
+                    cfg.clients
+                        .iter()
+                        .map(|c| (c.id.as_str(), c.installed))
+                        .collect(),
+                ),
+                _ => None,
+            };
+        let is_installed = |name: &str| {
+            installed
+                .as_ref()
+                .and_then(|m| m.get(name).copied())
+                .unwrap_or(true)
+        };
         let mut avail = Vec::new();
         let mut unavail = Vec::new();
         for &name in &AGENT_ORDER {
             let s = name.to_string();
-            if pickable.contains(&s) || (pickable.is_empty() && s == self.launch.agent) {
+            let listed = pickable.contains(&s) || (pickable.is_empty() && s == self.launch.agent);
+            if listed && is_installed(&s) {
                 avail.push(s);
             } else {
                 unavail.push(s);
@@ -83,7 +104,11 @@ impl App {
         }
         for name in pickable {
             if !AGENT_ORDER.contains(&name.as_str()) {
-                avail.push(name);
+                if is_installed(&name) {
+                    avail.push(name);
+                } else {
+                    unavail.push(name);
+                }
             }
         }
         (avail, unavail)
