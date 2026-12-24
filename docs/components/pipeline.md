@@ -329,8 +329,9 @@ worker completions (Done, internal) ──────────────�
   with the total. A session leaves the list where its new work begins, right after a last reading:
   one whose process is down as it is opened (`StepJob::OpenStep` reads the meter first; without an id
   to resume the prompt goes in at once), one still alive when `next` sends its `pending_input`
-  (`settle_replayed`: it is idle, so a headless one has reported all of its old turns). A terminal Claude session that was still alive reports its cost only
-  at its exit, both passes in one number, which then counts for the replay.
+  (`settle_replayed`: it is idle, so a headless one has reported all of its old turns). A terminal
+  Claude session that was still alive reports its cost only at its exit, both passes in one number,
+  which then counts for the replay.
 
 ### 4.2. Cost Meter and `max_usd`
 
@@ -441,8 +442,8 @@ Implemented per mockup `docs/ui/mockup/pipeline.html` (#177, U1–U6):
   from the node, sets the changed keys with `toml_edit` (`apply_draft`), runs `parse` on the result,
   and only then writes it. The write carries the file's modification time from the snapshot the draft
   came from (`ProjectSnapshot::pipeline_mtimes`), so a file changed since is refused with
-  `ERR_CONFLICT` and left as it is; an older node sends no time and its file is not checked. `join` is written on every member of the group, as the engine reads
-  the first one's;
+  `ERR_CONFLICT` and left as it is; an older node sends no time and its file is not checked. `join`
+  is written on every member of the group, as the engine reads the first one's;
 - **run screen**: step graph (nodes are widgets, one column per step or `parallel` group; edges, group
   frames, and loop-back arcs are a canvas beneath them), step panel, `RunAction` buttons, replay (§4.1),
   spend (§4.2), and merged findings whose `path:line` opens in the Files editor;

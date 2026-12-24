@@ -52,7 +52,7 @@ pub fn check_pipeline(
             match resolve(profiles, agent) {
                 Ok(prof) => {
                     step_sandbox = step_sandbox.or(prof.sandbox);
-                    if let Some(message) = blind_to_max_usd(pipeline, step.headless, agent) {
+                    if let Some(message) = blind_to_max_usd(pipeline, step.headless, agent, &prof) {
                         issues.push(PreflightIssue {
                             level: PreflightLevel::Warning,
                             step: step.id.clone(),
@@ -97,16 +97,29 @@ pub fn check_pipeline(
 }
 
 /// Why `max_usd` cannot stop a step of `agent` while it works; None when it can or is not set.
-fn blind_to_max_usd(pipeline: &Pipeline, headless: bool, agent: &str) -> Option<String> {
+fn blind_to_max_usd(
+    pipeline: &Pipeline,
+    headless: bool,
+    agent: &str,
+    prof: &Profile,
+) -> Option<String> {
     pipeline.max_usd?;
-    if AgentKind::from_name(agent) != AgentKind::Claude {
+    if prof.kind() != AgentKind::Claude {
         return Some(format!(
             "max_usd does not count `{agent}`: it reports no cost"
         ));
     }
-    (!headless).then(|| {
-        "max_usd counts this step only once its session ends: set headless = true".to_owned()
-    })
+    if headless {
+        return None;
+    }
+    let hint = if AgentKind::from_name(agent) == AgentKind::Claude {
+        ": set headless = true"
+    } else {
+        ""
+    };
+    Some(format!(
+        "max_usd counts this step only once its session ends{hint}"
+    ))
 }
 
 #[cfg(test)]
@@ -136,10 +149,18 @@ agent = "definitely-missing-cli-xyz"
 
     #[test]
     fn max_usd_warns_about_steps_it_cannot_stop() {
-        let profiles: Vec<Profile> = ["claude", "codex", "agy"]
+        let mut profiles: Vec<Profile> = ["claude", "codex", "agy"]
             .iter()
             .map(|n| Profile::builtin(n).expect("builtin"))
             .collect();
+        let mut work = Profile::builtin("claude").expect("builtin");
+        work.name = "work".into();
+        work.family = Some(AgentKind::Claude);
+        profiles.push(work);
+        let mut fake_claude = Profile::builtin("codex").expect("builtin");
+        fake_claude.name = "claude-custom".into();
+        fake_claude.family = Some(AgentKind::Codex);
+        profiles.push(fake_claude);
         let roles = [Role {
             id: "rev".into(),
             name: "rev".into(),
@@ -178,5 +199,15 @@ agent = "definitely-missing-cli-xyz"
             let w = warnings(max, step);
             assert!(w.len() == 1 && w[0].contains("reports no cost"), "{w:?}");
         }
+        let w = warnings(max, "agent = \"work\"");
+        assert!(
+            w.len() == 1
+                && w[0].contains("once its session ends")
+                && !w[0].contains("reports no cost")
+                && !w[0].contains("headless = true"),
+            "{w:?}"
+        );
+        let w = warnings(max, "agent = \"claude-custom\"\nheadless = true");
+        assert!(w.len() == 1 && w[0].contains("reports no cost"), "{w:?}");
     }
 }
