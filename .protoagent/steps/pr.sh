@@ -7,13 +7,23 @@ TASK_FILE="${PROTOAGENT_TASK:-$RUN_DIR/task.md}"
 BASE_SHA="${PROTOAGENT_BASE:-unknown}"
 TREE_SHA="${PROTOAGENT_TREE:-unknown}"
 
-# Derive title from first non-empty line of task.md (stripping leading markdown `# `).
+# Derive title from first non-empty line of handoff-implement.md (English per CLAUDE.md),
+# falling back to task.md, then the branch name.
 TITLE=""
-if [ -f "$TASK_FILE" ]; then
-    TITLE="$(awk 'NF { sub(/^#+[[:space:]]*/, ""); print; exit }' "$TASK_FILE")"
-fi
+for src in "$RUN_DIR/handoff-implement.md" "$TASK_FILE"; do
+    if [ -f "$src" ]; then
+        TITLE="$(awk 'NF { sub(/^#+[[:space:]]*/, ""); print; exit }' "$src")"
+        if [ -n "$TITLE" ]; then
+            break
+        fi
+    fi
+done
 if [ -z "$TITLE" ]; then
     TITLE="$(git rev-parse --abbrev-ref HEAD)"
+fi
+# GitHub PR titles are capped at 256 chars; keep them concise.
+if [ "${#TITLE}" -gt 120 ]; then
+    TITLE="${TITLE:0:117}..."
 fi
 
 # Commit changes if the worktree is dirty (safe inside isolated pipeline run worktree).

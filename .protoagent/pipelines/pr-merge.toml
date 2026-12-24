@@ -18,7 +18,7 @@ timeout = "40m"
 [[step]]
 id = "review"
 agent = "claude"
-args = ["--model", "opus", "--permission-mode", "plan"]
+args = ["--model", "opus", "--permission-mode", "bypassPermissions"]
 sandbox = true
 verdict = true
 requires = ["gate"]
@@ -27,7 +27,7 @@ prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md
 Review `git diff origin/main...HEAD` against {task} in two passes:
 Pass 1 (spec & scope): PR solves the linked issue/contract, no scope creep, affected docs updated, no dead code.
 Pass 2 (invariants & lessons): lock order, turn.rs single owner, protocol wire tests / is_unknown_request / serde(default), non-lock unwrap(), unsafe soundness (not just comment presence), regression tests, UI tokens/snapshots.
-Write concise notes to {run_dir}/handoff-review.md, then finish with `protoagent handoff --verdict ok` or `protoagent handoff --verdict reject --finding "..."`."""
+Do not modify repository files; write concise notes only to {run_dir}/handoff-review.md, then finish with `protoagent handoff --verdict ok` or `protoagent handoff --verdict reject --finding "..."`."""
 
 [[step]]
 id = "critical"
