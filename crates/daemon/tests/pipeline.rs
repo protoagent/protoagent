@@ -1382,11 +1382,30 @@ gate = "Approve?"
     wait_run(&s, &id, "gate reached", |r| step_state(r, 1) == "gate");
 }
 
+/// Inside a sandboxed pipeline step (the CI gate) bwrap cannot make a second namespace: true then,
+/// with a note. Anywhere else a bwrap that does not work fails the test.
+#[cfg(target_os = "linux")]
+fn skipped_in_a_sandboxed_step(test: &str) -> bool {
+    let nested = std::env::var_os("PROTOAGENT_CTL").is_some()
+        && std::process::Command::new("bwrap")
+            .args(["--ro-bind", "/", "/", "true"])
+            .output()
+            .is_ok_and(|o| !o.status.success());
+    if nested {
+        eprintln!("{test}: skipped, no nested bwrap in a sandboxed step");
+    }
+    nested
+}
+
 /// O1b/A5: sandboxed step cannot access daemon.sock, nodes/*.sock, gh-token, or host GH_TOKEN,
 /// while worktree, run_dir, and PROTOAGENT_CTL remain accessible; trusted `sandbox = false` step
 /// can read the separate gh-token file.
 #[test]
 fn sandboxed_step_blocks_secrets_and_main_socket_while_allowing_writes_and_ctl() {
+    #[cfg(target_os = "linux")]
+    if skipped_in_a_sandboxed_step("sandboxed_step_blocks_secrets") {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
 
@@ -1621,4 +1640,125 @@ prompt = "Handoffs:\n{handoffs}\nFindings:\n{findings}"
 
     ctl_conn(&s, &synth_a).handoff(&synth_a, None).unwrap();
     wait_run(&s, &id, "parflow done", |r| r["state"] == "done");
+}
+
+/// A finished run replays from its second step: the first keeps its work and its handoff, the
+/// second and third run again. An unfinished range and a running run are refused with a reason.
+#[test]
+fn a_finished_run_replays_from_a_step() {
+    let toml = r#"
+name = "rep"
+
+[[step]]
+id = "a"
+run = "echo a >> log; echo h > \"$PROTOAGENT_RUN_DIR/handoff-a.md\""
+
+[[step]]
+id = "b"
+run = "echo b >> log; test ! -e \"$PROTOAGENT_RUN_DIR/handoff-b.md\" && echo h > \"$PROTOAGENT_RUN_DIR/handoff-b.md\""
+
+[[step]]
+id = "ok"
+gate = "Ship it?"
+"#;
+    let s = setup("pa-pipe-replay", "rep", toml);
+    let _d = start(&s);
+    let r = conn(&s).run_start(&s.wd, "rep", "t", true, false).unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    wait_run(&s, &id, "gate", |r| step_state(r, 2) == "gate");
+    let e = conn(&s).run_replay(&s.wd, &id, 1, "").unwrap_err();
+    assert!(format!("{e:#}").contains("still running"), "{e:#}");
+    conn(&s)
+        .run_action(&s.wd, &id, RunVerb::Approve, "")
+        .unwrap();
+    wait_run(&s, &id, "done", |r| r["state"] == "done");
+
+    let e = conn(&s).run_replay(&s.wd, &id, 9, "").unwrap_err();
+    assert!(format!("{e:#}").contains("no step"), "{e:#}");
+    conn(&s).run_replay(&s.wd, &id, 1, "").unwrap();
+    // step b fails unless its old handoff was cleared
+    wait_run(&s, &id, "gate again", |r| {
+        r["state"] == "running" && step_state(r, 2) == "gate"
+    });
+    let log = std::fs::read_to_string(s.proj.join("log")).unwrap();
+    assert_eq!(log, "a\nb\nb\n");
+    let runs_json = std::fs::read_to_string(s.home.join("runs.json")).unwrap();
+    assert!(runs_json.contains(&id), "the run is live again");
+}
+
+/// A replay from a paused run whose agent is still at work: the old session goes down first,
+/// then the step opens again as a new process. The feedback file has the user's text.
+#[test]
+fn replay_of_a_live_step_stops_its_session_first() {
+    let toml = "name = \"live\"\n\n[[step]]\nid = \"code\"\nagent = \"fake\"\n";
+    let s = setup("pa-pipe-replay-live", "live", toml);
+    let _d = start(&s);
+    let r = conn(&s).run_start(&s.wd, "live", "t", true, false).unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let r = wait_run(&s, &id, "running", |r| step_state(r, 0) == "running");
+    let a = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+    let pid = |s: &Setup| {
+        let list = conn(s).list().unwrap();
+        list.iter()
+            .find(|x| x.name == a)
+            .map(|x| x.pid)
+            .unwrap_or(0)
+    };
+    let old = pid(&s);
+    assert!(old > 0);
+    conn(&s).run_action(&s.wd, &id, RunVerb::Pause, "").unwrap();
+    wait_run(&s, &id, "paused", |r| r["state"] == "paused");
+    conn(&s)
+        .run_replay(&s.wd, &id, 0, "src/a.rs:3 leak")
+        .unwrap();
+    wait_run(&s, &id, "running again", |r| step_state(r, 0) == "running");
+    let new = pid(&s);
+    assert!(new > 0 && new != old, "{old} → {new}");
+    let file = s
+        .proj
+        .join(".protoagent/runs")
+        .join(&id)
+        .join("feedback-code-1.md");
+    let text = std::fs::read_to_string(file).unwrap();
+    assert!(text.contains("src/a.rs:3 leak"), "{text}");
+}
+
+/// The cost a headless step reports at the end of a turn lands in run.json and trips `max_usd`:
+/// the run fails with the reason and its session stops.
+#[test]
+fn max_usd_stops_a_headless_run() {
+    let toml = r#"
+name = "budget"
+max_usd = 1.0
+
+[[step]]
+id = "code"
+agent = "claude-fake"
+headless = true
+"#;
+    let s = setup("pa-pipe-budget", "budget", toml);
+    let line = r#"{"type":"result","subtype":"success","is_error":false,"total_cost_usd":1.5,"num_turns":1,"duration_ms":5}"#;
+    std::fs::write(
+        s.proj.join("agent.sh"),
+        format!("read -r _\nprintf '%s\\n' '{line}'\nexec sleep 100\n"),
+    )
+    .unwrap();
+    // its own name: a project profile named like a builtin keeps the builtin's command, and the
+    // test would start the real CLI
+    std::fs::write(
+        s.proj.join(".protoagent/agents.d/claude-fake.toml"),
+        "name = \"claude-fake\"\nlaunch = \"sh agent.sh\"\n\n[detect]\nkind = \"none\"\n",
+    )
+    .unwrap();
+    let _d = start(&s);
+    let r = conn(&s)
+        .run_start(&s.wd, "budget", "t", true, true)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let r = wait_run(&s, &id, "failed", |r| r["state"] == "failed");
+    assert_eq!(r["steps"][0]["spend"]["cost_usd"], 1.5, "{r}");
+    let last = r["history"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["detail"], "run cost $1.50 exceeded max_usd $1.00");
+    let a = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+    wait_for("the session stops", T, || !session_running(&s, &a));
 }

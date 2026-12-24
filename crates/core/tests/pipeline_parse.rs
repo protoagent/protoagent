@@ -309,3 +309,25 @@ agent = "claude"
         protoagent_core::pipeline::JoinPolicy::Collect
     );
 }
+
+#[test]
+fn max_usd_is_optional_and_positive() {
+    let t = |v: &str| {
+        parse(
+            &format!("name = \"x\"\n{v}\n[[step]]\nid = \"a\"\nrun = \"true\"\n"),
+            &[],
+        )
+    };
+    let none = t("").expect("no limit");
+    assert_eq!(none.max_usd, None);
+    let json = serde_json::to_string(&none).expect("json");
+    assert!(!json.contains("max_usd"), "{json}");
+    assert_eq!(t("max_usd = 2.5").expect("float").max_usd, Some(2.5));
+    assert_eq!(t("max_usd = 5").expect("integer").max_usd, Some(5.0));
+    for bad in ["0", "-1.0", "nan", "inf", "\"5\""] {
+        assert!(
+            matches!(t(&format!("max_usd = {bad}")), Err(SpecError::BadMaxUsd(_))),
+            "{bad}"
+        );
+    }
+}

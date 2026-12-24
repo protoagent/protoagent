@@ -159,6 +159,15 @@ pub struct Subagent {
     pub output: u64,
 }
 
+impl Activity {
+    /// `(input, output)` tokens so far: the agent's own totals, or the turns' sum while they are
+    /// larger (Claude writes its totals only when its process exits).
+    pub fn tokens(&self) -> (u64, u64) {
+        let (i, o) = (self.turns.iter()).fold((0, 0), |(i, o), t| (i + t.input, o + t.output));
+        (i.max(self.usage.input_total()), o.max(self.usage.output))
+    }
+}
+
 impl Subagent {
     /// The run of a subagent transcript's text, its turns summed; `meta`: its
     /// `<agent>.meta.json` (description, agentType, finished).

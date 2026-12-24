@@ -4,7 +4,7 @@ use super::engine::step_assignment;
 use super::{CLEANUP_WORKERS, STEP_WORKERS, WORKER_QUEUE};
 use crate::manager::Manager;
 use crossbeam_channel::{bounded, Sender, TrySendError};
-use protoagent_core::pipeline::{trust, Run};
+use protoagent_core::pipeline::{read_spend, trust, Reading, Run};
 use protoagent_core::store::Assignment;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -51,6 +51,12 @@ pub(super) enum StepJob {
         assignment: String,
     },
     WriteFeedback(Box<WriteFeedbackJob>),
+    /// read the cost and tokens of step sessions: (assignment, headless)
+    Meter {
+        path: PathBuf,
+        workdir: String,
+        sessions: Vec<(String, bool)>,
+    },
 }
 
 pub(super) struct DeleteJob {
@@ -92,6 +98,13 @@ pub(super) enum Done {
         gen: u64,
         result: anyhow::Result<()>,
     },
+    /// readings by assignment, for the sessions that reported anything
+    Metered {
+        path: PathBuf,
+        readings: Vec<(String, Reading)>,
+    },
+    /// a `Stop` job ended: the session is down (or was not running)
+    Stopped(String),
     Deleted(PathBuf),
 }
 
@@ -256,10 +269,26 @@ fn run_step_job(m: &Manager, job: StepJob) -> Done {
                     lines[lines.len().saturating_sub(200)..].join("\n")
                 })
                 .unwrap_or_default();
-            let body =
-                format!("# Step `{from}` failed\n\n{reason}\n\nLast output:\n\n```\n{tail}\n```\n");
+            let body = if from.is_empty() {
+                format!("# Feedback from the user\n\n{reason}\n")
+            } else {
+                format!("# Step `{from}` failed\n\n{reason}\n\nLast output:\n\n```\n{tail}\n```\n")
+            };
             let result = protoagent_core::paths::atomic_write(&file, body.as_bytes());
             Done::FeedbackWritten { path, gen, result }
+        }
+        StepJob::Meter {
+            path,
+            workdir,
+            sessions,
+        } => {
+            let readings = (sessions.into_iter())
+                .filter_map(|(a, headless)| {
+                    let r = read_spend(&m.reg.home, &workdir, &a, headless)?;
+                    Some((a, r))
+                })
+                .collect();
+            Done::Metered { path, readings }
         }
     }
 }
@@ -289,6 +318,7 @@ fn run_cleanup_job(m: &Manager, done: &Sender<Done>, job: CleanupJob) {
     match job {
         CleanupJob::Stop { assignment } => {
             let _ = m.stop(&assignment);
+            let _ = done.send(Done::Stopped(assignment));
         }
         CleanupJob::Delete(job) => {
             let res = delete_run_files(

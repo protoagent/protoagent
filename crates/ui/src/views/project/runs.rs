@@ -105,15 +105,23 @@ pub(in crate::views) fn run_line<'a>(p: &'a ProjectState, r: &'a Run, press: Msg
 }
 
 /// `.rg` of the mockup: state, title, `pipeline · time`, the step strip, age. Opens the run.
-pub(in crate::views) fn run_row<'a>(p: &'a ProjectState, r: &'a Run) -> El<'a> {
+/// `narrow`: beside the pipelines sidebar, where the pipeline is known and the age does not line
+/// up with the sessions table.
+pub(in crate::views) fn run_row<'a>(p: &'a ProjectState, r: &'a Run, narrow: bool) -> El<'a> {
     let now = data::now_secs();
     let v = pv::run_view(r, now);
-    let line2 = row![
-        id(r.pipeline.name.clone(), FG_2),
-        t(format!("pipeline · {}", v.time), T_META, FG_2)
-    ]
-    .spacing(SP2)
-    .align_y(Alignment::Center);
+    let line2: El = if narrow {
+        components::fit(v.time, T_META, FG_2, theme::SANS)
+    } else {
+        row![
+            id(r.pipeline.name.clone(), FG_2),
+            t(format!("pipeline · {}", v.time), T_META, FG_2)
+        ]
+        .spacing(SP2)
+        .align_y(Alignment::Center)
+        .into()
+    };
+    let age_w = if narrow { H_CTL } else { 116.0 + H_CTL };
     let main = row![
         components::state_mark(run_state(v.state)),
         column![
@@ -123,7 +131,7 @@ pub(in crate::views) fn run_row<'a>(p: &'a ProjectState, r: &'a Run) -> El<'a> {
         .spacing(2)
         .width(Length::Fill),
         strip(r, now),
-        container(t(data::ago(&r.created_at), T_META, FG_3)).width(116.0 + H_CTL),
+        container(t(data::ago(&r.created_at), T_META, FG_3)).width(age_w),
     ]
     .spacing(SP3)
     .align_y(Alignment::Center)

@@ -154,6 +154,8 @@ pub mod cap {
     /// `Request::Handoff` structured `verdict` field; without it the CLI refuses to send a
     /// verdict so older daemons do not silently drop it.
     pub const HANDOFF_VERDICT: &str = "handoff_verdict";
+    /// `Request::RunReplay`; without it a client says to update the daemon.
+    pub const RUN_REPLAY: &str = "run_replay";
 
     /// Everything this build's daemon reports.
     pub const ALL: &[&str] = &[
@@ -182,6 +184,7 @@ pub mod cap {
         PROJECT_SECRETS,
         NODE_CONFIG,
         HANDOFF_VERDICT,
+        RUN_REPLAY,
     ];
 }
 
@@ -1056,6 +1059,22 @@ pub enum Request {
         verb: RunVerb,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         reason: String,
+    },
+    /// Runs a paused or finished run again from step index `step`, keeping the steps before it.
+    /// `feedback` (left out when empty) is what the step has to fix. Answered once the engine
+    /// accepted or refused it.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::RunReplay { workdir: "/p".into(), run: "r1".into(), step: 2, feedback: String::new() }).unwrap();
+    /// assert_eq!(v, serde_json::json!({"action": "run_replay", "workdir": "/p", "run": "r1", "step": 2}));
+    /// ```
+    RunReplay {
+        workdir: String,
+        run: String,
+        step: usize,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        feedback: String,
     },
     /// Stops and deletes the run's step assignments, its worktree (by the `remove_worktree`
     /// rules) and its folder.
@@ -2268,7 +2287,8 @@ mod frame_tests {
                     "watch_delta",
                     "project_secrets",
                     "node_config",
-                    "handoff_verdict"
+                    "handoff_verdict",
+                    "run_replay"
                 ]
             })
         );
@@ -2341,6 +2361,29 @@ mod frame_tests {
         assert!(matches!(
             default_req,
             Request::NodeConfig { refresh: false }
+        ));
+    }
+
+    #[test]
+    fn run_replay_wire_shape() {
+        assert!(cap::ALL.contains(&cap::RUN_REPLAY));
+        let v = serde_json::to_value(Request::RunReplay {
+            workdir: "/p".into(),
+            run: "r1".into(),
+            step: 1,
+            feedback: "src/a.rs:3 leak".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"action": cap::RUN_REPLAY, "workdir": "/p", "run": "r1",
+                "step": 1, "feedback": "src/a.rs:3 leak"})
+        );
+        let bare =
+            serde_json::json!({"action": "run_replay", "workdir": "/p", "run": "r1", "step": 0});
+        assert!(matches!(
+            serde_json::from_value(bare).unwrap(),
+            Request::RunReplay { step: 0, feedback, .. } if feedback.is_empty()
         ));
     }
 

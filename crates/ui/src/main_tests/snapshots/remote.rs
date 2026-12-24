@@ -180,12 +180,87 @@ fn project_pipelines() {
         serde_json::from_str(&text).expect("run-running.json parses");
     let name = run.pipeline.name.clone();
     if let Some(st) = app.states.get_mut(&p) {
-        st.pipelines = vec![(name, Ok(run.pipeline.clone()))];
+        st.pipelines = vec![
+            (name, Ok(run.pipeline.clone())),
+            ("parallel-audit".into(), Ok(audit())),
+            (
+                "nightly".into(),
+                Err("invalid pipeline TOML: line 3".into()),
+            ),
+        ];
         st.runs = vec![run];
     }
     app.project_tab = ProjectTab::Pipelines;
-    app.screen = Screen::Project(p);
+    app.screen = Screen::Project(p.clone());
     check("project-pipelines", &app);
+
+    // a pipeline that forks, with one of its parallel steps in the inspector
+    let _ = app.handle(Msg::Run(RunMsg::Select("parallel-audit".into())));
+    let _ = app.handle(Msg::Run(RunMsg::PickPreviewStep(p, Some(1))));
+    // what is installed on this machine is not part of the picture
+    app.runs.preview_issues.clear();
+    check("project-pipelines-parallel", &app);
+}
+
+/// The parallel audit preset with a limit.
+fn audit() -> protoagent_core::pipeline::Pipeline {
+    use protoagent_ui_lib::pipeline_studio::PipelinePreset;
+    let toml = PipelinePreset::ParallelAuditAndFix.to_toml("parallel-audit");
+    let mut p = protoagent_core::pipeline::parse(&toml, &[]).expect("the preset parses");
+    p.max_usd = Some(5.0);
+    p
+}
+
+/// A failed run whose two auditors rejected: merged findings, spend and Replay from here.
+#[test]
+fn run_with_findings() {
+    use protoagent_core::pipeline::verdict::Verdict;
+    use protoagent_core::pipeline::{Run, RunState, StepSpend, StepState};
+    let mut app = live(Screen::Home);
+    let (p, _) = busiest(&app);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../core/tests/fixtures/pipeline/run-running.json");
+    let text = std::fs::read_to_string(&path).expect("run-running.json fixture exists");
+    let mut run: Run = serde_json::from_str(&text).expect("run-running.json parses");
+    run.pipeline = audit();
+    run.steps.truncate(run.pipeline.steps.len());
+    run.history.clear();
+    run.state = RunState::Failed;
+    run.cursor = 4;
+    for (i, (usd, output)) in [(1.2, 41_000), (0.34, 9_000), (0.0, 8_000), (0.9, 30_000)]
+        .into_iter()
+        .enumerate()
+    {
+        run.steps[i].state = StepState::Done {
+            assignment: Some(format!("a{i}")),
+            ended_at: format!("2026-11-05T10:{}:00Z", 20 + i * 6),
+        };
+        run.steps[i].spend = StepSpend {
+            cost_usd: usd,
+            input: output * 20,
+            output,
+            seen_usd: usd,
+        };
+    }
+    let reject = |lines: [&str; 2]| {
+        Some(Verdict {
+            ok: false,
+            findings: lines.map(String::from).into(),
+        })
+    };
+    run.steps[1].verdict = reject(["src/lib.rs:42 missing check", "src/a.rs:1 unused import"]);
+    run.steps[2].verdict = reject(["src/lib.rs:44 bounds issue", "src/b.rs:5 leaks the fd"]);
+    run.steps[4].state = StepState::Failed {
+        assignment: None,
+        reason: "exit 101".into(),
+    };
+    let id = run.id.clone();
+    if let Some(st) = app.states.get_mut(&p) {
+        st.runs = vec![run];
+    }
+    app.screen = Screen::Run(p, id);
+    app.runs.sel = Some(3);
+    check("run-findings", &app);
 }
 
 /// The two-step Projects dialog (Ctrl Shift N): list step, then Explorer step.

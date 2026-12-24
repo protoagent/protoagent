@@ -17,7 +17,8 @@ pub use next::{
     group_range, headless, next, render_prompt, run_dir, HEADLESS_CONTRACT, STEP_CONTRACT,
 };
 pub use run::{
-    step_result, step_results, HistoryItem, Run, RunState, StepResult, StepRun, StepState,
+    read_spend, step_result, step_results, HistoryItem, Reading, Run, RunState, StepResult,
+    StepRun, StepSpend, StepState,
 };
 pub use spec::{
     duration_opt, list, parse, resolve_roles, JoinPolicy, Pipeline, SpecError, Step, StepKind,
@@ -26,7 +27,7 @@ pub use spec::{
 use protoagent_protocol::NewAssignment;
 
 /// An input of the state machine. The engine thread feeds these to [`next`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// `protoagent handoff` from the session of `assignment`
     Handoff {
@@ -61,6 +62,20 @@ pub enum Event {
     Pause,
     Resume,
     Abort,
+    /// run again from step `step`, keeping the steps before it; the only event a run that is over
+    /// accepts. Both run limits start anew.
+    Replay {
+        step: usize,
+        /// what the step has to fix; empty: do it again
+        feedback: String,
+        /// RFC 3339: a run that is over saw no `Now`
+        now: String,
+    },
+    /// a reading of the session's cost and tokens; checked against `max_usd`
+    Spend {
+        assignment: String,
+        reading: Reading,
+    },
     /// the current time, RFC 3339; timeouts are decided against it
     Now(String),
     /// latest worktree content fingerprint captured by the engine
@@ -90,7 +105,8 @@ pub enum Action {
     Stop {
         assignment: String,
     },
-    /// `<run_dir>/feedback-<step>-<attempt>.md`: what failed in step `from` + its log tail
+    /// `<run_dir>/feedback-<step>-<attempt>.md`: what failed in step `from` + its log tail;
+    /// `from` is empty for feedback the user gave with a replay
     WriteFeedback {
         step: usize,
         attempt: u32,

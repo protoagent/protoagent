@@ -8,7 +8,7 @@ use crate::manager::Manager;
 use crate::registry::Status;
 use crossbeam_channel::{unbounded, Receiver, Sender, TrySendError};
 use protoagent_core::pipeline::{
-    self, next, Action, Event, Run, RunState, StepKind, StepRun, StepState,
+    self, next, Action, Event, Reading, Run, RunState, StepKind, StepRun, StepState,
 };
 use protoagent_protocol::now_rfc3339;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -19,6 +19,14 @@ use std::time::{Duration, Instant};
 /// Delay between writing text and sending `\r` to an interactive PTY session so TUIs like
 /// Claude Code don't fold the trailing carriage return into a bracketed/rapid paste buffer.
 const PTY_SUBMIT_DELAY: Duration = Duration::from_millis(200);
+
+/// How often the cost and tokens of a run's sessions are read: while a step works, and while
+/// the run waits for a human (a step's last turn ends after its handoff).
+const METER_BUSY: Duration = Duration::from_secs(3);
+const METER_QUIET: Duration = Duration::from_secs(30);
+/// How long a run that is over is still metered: Claude reports its last turn and its session
+/// cost only as it stops, and stopping takes up to 13 s.
+const SETTLE: Duration = Duration::from_secs(30);
 
 /// Identifies the blocking step action currently executing for a run, for deduplication.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +104,14 @@ pub(super) struct Engine {
     deleting: HashSet<PathBuf>,
     /// bounded overflow of `Stop` jobs when the cleanup pool queue is temporarily full
     pending_stops: VecDeque<String>,
+    /// assignments with a `Stop` sent and not finished: one of them must not be opened again
+    /// before it is down, or the stop would take the new session
+    stopping: HashSet<String>,
+    /// runs with a `Meter` job under way, and when each run was last metered
+    metering: HashSet<PathBuf>,
+    metered_at: HashMap<PathBuf, Instant>,
+    /// runs that are over, metered until the given time
+    settling: HashMap<PathBuf, Instant>,
     /// delayed `\r` submits for non-headless PTY sessions
     pending_submits: Vec<(Instant, String)>,
     /// in-memory per-run auto-handoff / reminder tracking for the active agent step
@@ -120,6 +136,10 @@ impl Engine {
             in_flight: HashMap::new(),
             deleting: HashSet::new(),
             pending_stops: VecDeque::new(),
+            stopping: HashSet::new(),
+            metering: HashSet::new(),
+            metered_at: HashMap::new(),
+            settling: HashMap::new(),
             pending_submits: Vec::new(),
             idle_track: HashMap::new(),
             next_gen: 1,
@@ -157,6 +177,9 @@ impl Engine {
                         self.feed_ack(&path, ev, Some(&ack));
                         // an event for a run that is over changes nothing: still answered
                         let _ = ack.try_send(());
+                    }
+                    Ok(Msg::Replay(path, step, feedback, reply)) => {
+                        let _ = reply.try_send(self.begin_replay(&path, step, feedback));
                     }
                     Ok(Msg::Delete(path, reply)) => self.begin_delete(path, reply),
                     Ok(Msg::Wake) => {}
@@ -297,7 +320,139 @@ impl Engine {
                     had_pending_input,
                 );
             }
+            self.meter(&path);
         }
+        self.meter_settling();
+    }
+
+    /// Asks a step worker to read the run's meters when they are due.
+    fn meter(&mut self, path: &Path) {
+        if let Some(run) = self.active.get(path) {
+            let busy = run.steps.iter().any(|s| {
+                matches!(
+                    s.state,
+                    StepState::Starting { .. } | StepState::Running { .. }
+                )
+            });
+            let every = if busy { METER_BUSY } else { METER_QUIET };
+            if self.meter_due(path, every) {
+                let job = meter_job(path, run);
+                self.send_meter(path, job);
+            }
+        }
+    }
+
+    fn meter_settling(&mut self) {
+        let now = Instant::now();
+        self.settling.retain(|_, until| *until > now);
+        let paths: Vec<PathBuf> = self.settling.keys().cloned().collect();
+        for path in paths {
+            if self.meter_due(&path, METER_BUSY) {
+                match read_run(&path) {
+                    Some(run) => self.send_meter(&path, meter_job(&path, &run)),
+                    None => {
+                        self.settling.remove(&path);
+                    }
+                }
+            }
+        }
+        let (active, settling) = (&self.active, &self.settling);
+        self.metered_at
+            .retain(|p, _| active.contains_key(p) || settling.contains_key(p));
+    }
+
+    fn meter_due(&self, path: &Path, every: Duration) -> bool {
+        !self.metering.contains(path)
+            && self
+                .metered_at
+                .get(path)
+                .is_none_or(|t| t.elapsed() >= every)
+    }
+
+    fn send_meter(&mut self, path: &Path, job: Option<StepJob>) {
+        self.metered_at.insert(path.to_path_buf(), Instant::now());
+        // a full worker queue: the next round reads the same totals
+        if job.is_some_and(|j| self.steps.send(j).is_ok()) {
+            self.metering.insert(path.to_path_buf());
+        }
+    }
+
+    fn on_metered(&mut self, path: &Path, readings: Vec<(String, Reading)>) {
+        self.metering.remove(path);
+        if self.active.contains_key(path) {
+            for (assignment, reading) in readings {
+                self.feed(
+                    path,
+                    Event::Spend {
+                        assignment,
+                        reading,
+                    },
+                );
+            }
+        } else if self.settling.contains_key(path) {
+            // `next` changes nothing in a run that is over: only the meter still moves
+            let Some(mut run) = read_run(path) else {
+                return;
+            };
+            let mut changed = false;
+            for (assignment, reading) in &readings {
+                changed |= run.record_spend(assignment, reading);
+            }
+            if changed {
+                write_run(path, &run);
+            }
+        }
+    }
+
+    /// Starts a paused or finished run again from step `step`. The handoffs of the steps that run
+    /// again are deleted first: a stale one would close its step at the first idle turn.
+    fn begin_replay(&mut self, path: &Path, step: usize, feedback: String) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.deleting.contains(path) && !self.in_flight.contains_key(path),
+            "the run is busy with a step, try again"
+        );
+        let mut run = match self.active.get(path) {
+            Some(r) => r.clone(),
+            None => read_run(path).ok_or_else(|| anyhow::anyhow!("run.json unreadable"))?,
+        };
+        let start = run.replay_start(step).map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            run.worktree.is_empty() || Path::new(&run.worktree).is_dir(),
+            "the run's worktree {} is gone",
+            run.worktree
+        );
+        for i in start..run.steps.len() {
+            let file = handoff_file_path(&run, i);
+            if let Err(e) = std::fs::remove_file(&file) {
+                anyhow::ensure!(
+                    e.kind() == std::io::ErrorKind::NotFound,
+                    "remove {}: {e}",
+                    file.display()
+                );
+            }
+        }
+        // the tree may have changed since the run ended; `requires` compares with this one
+        let dir = if run.worktree.is_empty() {
+            &run.workdir
+        } else {
+            &run.worktree
+        };
+        if let Ok(hash) = pipeline::tree::fingerprint(Path::new(dir)) {
+            run.tree = hash;
+        }
+        self.idle_track.remove(path);
+        self.settling.remove(path);
+        self.active.insert(path.to_path_buf(), run);
+        self.save_index();
+        self.feed(
+            path,
+            Event::Replay {
+                step,
+                feedback,
+                now: now_rfc3339(),
+            },
+        );
+        Ok(())
     }
 
     fn init_idle_track(&mut self, path: &Path, step: usize) {
@@ -455,6 +610,8 @@ impl Engine {
         if self.active.get(path).is_some_and(over) {
             self.active.remove(path);
             self.idle_track.remove(path);
+            self.settling
+                .insert(path.to_path_buf(), Instant::now() + SETTLE);
             self.save_index();
         }
     }
@@ -469,12 +626,7 @@ impl Engine {
             old != *run
         });
         if changed {
-            let res = serde_json::to_vec_pretty(run)
-                .map_err(anyhow::Error::from)
-                .and_then(|d| protoagent_core::paths::atomic_write(path, &d));
-            if let Err(e) = res {
-                dwarn!("engine", "write {}: {e:#}", path.display());
-            }
+            write_run(path, run);
         }
     }
 
@@ -495,12 +647,7 @@ impl Engine {
             return;
         };
         f(run);
-        let res = serde_json::to_vec_pretty(run)
-            .map_err(anyhow::Error::from)
-            .and_then(|d| protoagent_core::paths::atomic_write(path, &d));
-        if let Err(e) = res {
-            dwarn!("engine", "write {}: {e:#}", path.display());
-        }
+        write_run(path, run);
     }
 
     /// Runs fast actions inline and offloads blocking ones to worker pools, keeping per-run
@@ -579,6 +726,9 @@ impl Engine {
     }
 
     fn dispatch_stop(&mut self, assignment: String) {
+        if !self.stopping.insert(assignment.clone()) {
+            return; // the stop under way takes it down
+        }
         match self.cleanup.send(CleanupJob::Stop {
             assignment: assignment.clone(),
         }) {
@@ -591,6 +741,7 @@ impl Engine {
                 }
             }
             Err(TrySendError::Disconnected(_)) => {
+                self.stopping.remove(&assignment);
                 dwarn!("engine", "cleanup pool disconnected for stop {assignment}");
             }
         }
@@ -662,9 +813,13 @@ impl Engine {
     fn exec_input(&mut self, path: &Path, assignment: String, text: String) {
         if !self.try_send_input(&assignment, &text) {
             // not idle any more: keep it for the next idle Session
+            // on the step it is for: a `parallel` group has several at the cursor
             self.update(path, |r| {
-                let i = r.cursor;
-                r.steps[i].pending_input = Some(text);
+                let step = (r.steps.iter_mut())
+                    .find(|s| s.state.assignment() == Some(assignment.as_str()));
+                if let Some(s) = step {
+                    s.pending_input = Some(text);
+                }
             });
         }
     }
@@ -753,7 +908,8 @@ impl Engine {
                     &run.steps[step].state,
                     StepState::Starting { assignment: a } if *a == assignment
                 );
-                if !starting {
+                // `Done::Stopped` issues it again
+                if !starting || self.stopping.contains(&assignment) {
                     return StartOutcome::Skipped;
                 }
                 (
@@ -825,6 +981,22 @@ impl Engine {
     fn on_done(&mut self, done: Done) {
         self.drain_pending_stops();
         match done {
+            Done::Metered { path, readings } => self.on_metered(&path, readings),
+            Done::Stopped(assignment) => {
+                self.stopping.remove(&assignment);
+                // a step that waited for this stop to open its session again
+                let waiting: Vec<PathBuf> = (self.active.iter())
+                    .filter(|(_, r)| {
+                        r.steps.iter().any(|s| {
+                            matches!(&s.state, StepState::Starting { assignment: a } if *a == assignment)
+                        })
+                    })
+                    .map(|(p, _)| p.clone())
+                    .collect();
+                for path in waiting {
+                    self.feed(&path, Event::Recover);
+                }
+            }
             Done::Deleted(path) => {
                 self.deleting.remove(&path);
             }
@@ -1048,6 +1220,7 @@ impl Engine {
                 }
             },
         };
+        self.settling.remove(&path);
         self.save_index();
         self.deleting.insert(path.clone());
         if let Err(e) = self.cleanup.send(CleanupJob::Delete(Box::new(DeleteJob {
@@ -1067,6 +1240,38 @@ impl Engine {
             }
         }
     }
+}
+
+fn write_run(path: &Path, run: &Run) {
+    let res = serde_json::to_vec_pretty(run)
+        .map_err(anyhow::Error::from)
+        .and_then(|d| protoagent_core::paths::atomic_write(path, &d));
+    if let Err(e) = res {
+        dwarn!("engine", "write {}: {e:#}", path.display());
+    }
+}
+
+/// The job that reads the meters of the run's agent sessions; None when it has none yet.
+fn meter_job(path: &Path, run: &Run) -> Option<StepJob> {
+    let mut sessions: Vec<(String, bool)> = Vec::new();
+    for (i, s) in run.steps.iter().enumerate() {
+        if !is_agent_step(run, i) {
+            continue;
+        }
+        for a in [step_assignment(s), s.prev_assignment.clone()]
+            .into_iter()
+            .flatten()
+        {
+            if !sessions.iter().any(|(x, _)| *x == a) {
+                sessions.push((a, pipeline::headless(run, i)));
+            }
+        }
+    }
+    (!sessions.is_empty()).then(|| StepJob::Meter {
+        path: path.to_path_buf(),
+        workdir: run.workdir.clone(),
+        sessions,
+    })
 }
 
 fn needs_tree_capture(ev: &Event) -> bool {
@@ -1169,6 +1374,45 @@ mod tests {
             },
         );
         assert_eq!(flight.queued.len(), 2, "distinct step action is queued");
+    }
+
+    /// A replay gives every member of a `parallel` group its own message: one that cannot be sent
+    /// waits on its own step.
+    #[test]
+    fn an_unsent_input_goes_back_to_its_own_parallel_step() {
+        let home = std::env::temp_dir().join(format!("pa-exec-input-par-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let mut e = Engine::new(Arc::new(Manager::new(
+            home.clone(),
+            std::process::id() as i32,
+        )));
+        let json = r#"{
+          "v": 1, "id": "r1",
+          "pipeline": {"name": "audit", "step": [
+            {"id": "a", "agent": "claude", "parallel": "g"},
+            {"id": "b", "agent": "codex", "parallel": "g"}]},
+          "roles": [], "workdir": "/p", "state": "running", "cursor": 0,
+          "steps": [
+            {"attempt": 0, "state": "running", "assignment": "s-a", "since": ""},
+            {"attempt": 0, "state": "running", "assignment": "s-b", "since": ""}],
+          "history": [], "created_at": "2026-11-05T10:00:00Z"
+        }"#;
+        let path = home.join("run.json");
+        e.save(&path, serde_json::from_str(json).unwrap());
+        // neither session exists, so neither message can be sent
+        e.exec_input(&path, "s-a".into(), "do a".into());
+        e.exec_input(&path, "s-b".into(), "do b".into());
+        let steps = &e.active[&path].steps;
+        assert_eq!(steps[0].pending_input.as_deref(), Some("do a"));
+        assert_eq!(steps[1].pending_input.as_deref(), Some("do b"));
+        // a step that moved on has no use for it
+        e.exec_input(&path, "gone".into(), "late".into());
+        assert_eq!(
+            e.active[&path].steps[0].pending_input.as_deref(),
+            Some("do a")
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

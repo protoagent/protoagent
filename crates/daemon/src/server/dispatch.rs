@@ -573,6 +573,12 @@ fn pipelines(
             verb,
             reason,
         } => wrap_ok(manager.run_action(&workdir, &run, verb, &reason)),
+        Request::RunReplay {
+            workdir,
+            run,
+            step,
+            feedback,
+        } => wrap_ok(manager.run_replay(&workdir, &run, step, &feedback)),
         Request::RunDelete { workdir, run } => wrap_ok(manager.run_delete(&workdir, &run)),
         other => return ControlFlow::Continue(other),
     };

@@ -9,9 +9,13 @@ tokio, core, protocol, sys (links, notifications); folder dialog on Linux — `z
 
 **Pipeline Studio models (`pipeline-parallel-studio`):** pure helpers in `crates/ui/src/pipeline_studio.rs`
 provide creation presets (`QuickFix`, `FullShip`, `ParallelAuditAndFix`, `Blank`), step entity pills
-(`Client`, `Model`, `Role`, `Skill`, `Broken`), and merged parallel-audit findings with consensus
-filtering and triage. `pipeline_view::NodeView` carries optional `parallel`, `model`, `verdict_label`,
-`stale`, and `sandbox` metadata rendered compactly in `components/pipeline.rs`.
+(`Client`, `Model`, `Role`, `Skill`, `Broken`), step edits written back into the TOML (`StepDraft`,
+`apply_draft`), and merged parallel-audit findings with consensus filtering, triage, and the step that
+fixes them (`fix_target`). `pipeline_view::NodeView` carries optional `parallel`, `model`,
+`verdict_label`, `stale`, `sandbox`, and `cost` metadata rendered compactly in
+`components/pipeline.rs`; `pipeline_view::layout` places the nodes, stacking a `parallel` group in one
+column. The inspector's draft and its preflight diagnostics live in `RunsUi`, filled when a step is
+picked or saved, never in `view()`.
 
 Warp-level native window: no DOM, GPU rendering, keyboard-first. One process
 per window (isolation 4.5.1) — a UI crash does not affect sessions.
@@ -78,8 +82,8 @@ Similarly grouped: `Layout`, `PrsUi`, `RolesUi`, `QueueUi`, `RunsUi`, `FleetUi`;
 projects are addressed via typed keys `NodeId` / `ProjectKey` / `SessionKey` (`ids.rs`), and UI communicates
 with any node's daemon only through `daemon.rs` (`Daemon::for_node`).
 
-Pipelines: project Pipelines tab, run screen (step graph, step panel, approve/reject/…
-actions; `pipeline_view.rs`, `views/run.rs`, `components/pipeline.rs`); `untrusted`
+Pipelines: project Pipelines tab (sidebar and detail pane, each with its own scroll; Step
+Inspector), run screen (step graph, step panel, spend, findings, approve/reject/replay/… actions; `pipeline_view.rs`, `views/run.rs`, `components/pipeline.rs`); `untrusted`
 response on start — command confirmation dialog. Model and requests — pipeline.md.
 
 Notifications (`notify.rs`): session exited/failed, finished a turn, or started waiting for the user

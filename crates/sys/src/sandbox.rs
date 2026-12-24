@@ -507,10 +507,28 @@ mod tests {
         assert!(err.to_string().contains("bwrap"), "{err}");
     }
 
+    /// Inside a sandboxed pipeline step (the CI gate) bwrap cannot make a second namespace: true then,
+    /// with a note. Anywhere else a bwrap that does not work fails the test.
+    #[cfg(target_os = "linux")]
+    fn skipped_in_a_sandboxed_step(test: &str) -> bool {
+        let nested = std::env::var_os("PROTOAGENT_CTL").is_some()
+            && std::process::Command::new("bwrap")
+                .args(["--ro-bind", "/", "/", "true"])
+                .output()
+                .is_ok_and(|o| !o.status.success());
+        if nested {
+            eprintln!("{test}: skipped, no nested bwrap in a sandboxed step");
+        }
+        nested
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn bwrap_blocks_daemon_sock_ssh_nodes_gh_token_and_env_while_allowing_workdir_run_dir_and_ctl()
     {
+        if skipped_in_a_sandboxed_step("bwrap_blocks_daemon_sock") {
+            return;
+        }
         use std::os::unix::net::UnixListener;
 
         let base = std::env::temp_dir().join(format!("pa-sb-linux-{}", std::process::id()));
@@ -575,6 +593,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn bwrap_read_only_workdir_blocks_repo_writes_but_allows_run_dir() {
+        if skipped_in_a_sandboxed_step("bwrap_read_only_workdir") {
+            return;
+        }
         let base = std::env::temp_dir().join(format!("pa-sb-ro-linux-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let mut p = sample_policy(&base);

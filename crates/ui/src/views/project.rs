@@ -129,6 +129,15 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         }
     };
 
+    // the Pipelines tab scrolls its list and its detail apart
+    if cur == ProjectTab::Pipelines {
+        return column![title, tabs, body]
+            .spacing(SP4)
+            .padding(SP5)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+    }
     components::scroll(
         column![title, tabs, body]
             .spacing(SP4)
@@ -503,7 +512,7 @@ fn table<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         tbl = tbl.push(match item {
             Item::Session(a) => row_of(a),
             Item::Run(r, step) => {
-                let mut c = column![run_row(p, r)].spacing(theme::SP_XS);
+                let mut c = column![run_row(p, r, false)].spacing(theme::SP_XS);
                 if let Some(a) = step {
                     c = c.push(container(row_of(a)).padding(Padding {
                         left: SP5,

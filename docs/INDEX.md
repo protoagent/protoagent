@@ -34,7 +34,7 @@ depend on `daemon`.
 - `detect/` — agent session id detection, history and live sessions (`claude`, `agy`, `codex`, `opencode`, `live`); `extract.rs` — artifacts from output (ANSI-strip + regex + OSC 8/9/99/777/7501)
 - `activity/` — Claude, `agy`, and Codex transcripts by turns and notable steps (Activity tab); `summary.rs` — session summaries
 - `budgets.rs` — cgroups/prlimit; `stats.rs` — resource accounting; `time.rs`, `paths.rs`, `menu.rs`
-- `pipeline/` — `spec.rs` (pipeline TOML), `run.rs` (`run.json`), `next.rs` (pure transition
+- `pipeline/` — `spec.rs` (pipeline TOML), `run.rs` (`run.json`, step spend), `next.rs` (pure transition
   function, parallel fan-out/fan-in), `tree.rs` (worktree content fingerprint), `trust.rs`
   (command/profile/role trust), `verdict.rs` (validated review verdicts & consensus clustering),
   `preflight.rs` (pre-run profile/binary/sandbox checks), `metrics.rs`
@@ -55,7 +55,7 @@ depend on `daemon`.
 - `views/` — screens (`home`, `project` + `project/config` (Variant B `Config` tab, skill bundles, R2 entity pills) + `project/runs` (runs in the sessions table), `rail`, `files` + `files/` (`chrome`, `listing`, `menu`, `search`), `files_editor` + `files_editor/` (`tabs`, `toolbar`, `body`, `status`), `inspector/`, `prs`, `run`, `queue` + `queue/state` (`QueueMsg`, `QueueUi`, handler), `settings`, `fleet` + `fleet/` (`node`, `dialogs`, `new_session`, `projects`), `terminal`); `views/adapt.rs` — data → view models (no iced)
 - `files_model.rs` — pure file browser model (no iced): LRU directory cache, load generations, sort/filter, multi-select, flat tree, Miller-column chain, and syntax / binary / relative Markdown path utilities
 - `diff_model.rs` — pure diff model (no iced): unified/split pairing, word-level emphasis, `git diff` parsing, and line diff computation (reused by headless feed and file editor)
-- `pipeline_studio.rs` — pure Pipeline Studio view model (no iced): creation presets (`1B`), step Client/Model/Role/Skill & broken-ref pills (`2B`), and merged parallel-audit findings with consensus filtering and triage (`3B`)
+- `pipeline_studio.rs` — pure Pipeline Studio view model (no iced): creation presets (`1B`), step Client/Model/Role/Skill & broken-ref pills and step edits written to the TOML (`2B`), and merged parallel-audit findings with consensus filtering and triage (`3B`)
 - `components/` — B4 library (StateMark, SessionRow, PrRow, PipelineGraph, `diff` — shared Unified/Split diff renderer with syntax highlighting and word-level emphasis, `markdown` + `markdown/` (`highlight`, `parse`, `render`) — GFM renderer with tables, interactive checkboxes, outline, diff blocks, SVG images, and `syntect`/`two-face` highlighting, primitives, text — labels, `fit`, `count` "N file/files")
 - `theme.rs` — design-system tokens; `model.rs` — B4 state model; `keys_table.rs` + `keys_table/` (`action` — actions and contexts, `chord` — chords, `keymap` — active table and config) — key table
 - `daemon.rs` — the only place where UI opens a connection to the daemon (`Daemon::for_node`)

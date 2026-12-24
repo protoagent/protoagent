@@ -38,6 +38,9 @@ pub struct Pipeline {
     /// limit of the whole run
     #[serde(default = "default_max_minutes")]
     pub max_minutes: u32,
+    /// cost limit of one execution of the run, in USD; compared with the cost the agents report
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_usd: Option<f64>,
     #[serde(rename = "step")]
     pub steps: Vec<Step>,
 }
@@ -144,6 +147,8 @@ pub enum SpecError {
     },
     #[error("step `{0}`: model is only valid on agent/role steps")]
     ModelNotAgent(String),
+    #[error("invalid max_usd `{0}`, expected a number > 0")]
+    BadMaxUsd(String),
 }
 
 const KINDS: [&str; 4] = ["role", "agent", "run", "gate"];
@@ -184,6 +189,12 @@ pub fn parse(toml: &str, roles: &[Role]) -> Result<Pipeline, SpecError> {
         Some(toml::Value::Array(a)) => a,
         Some(_) => return Err(SpecError::Toml("`step` must be an array of tables".into())),
     };
+    if let Some(v) = table.get("max_usd") {
+        let usd = v.as_float().or_else(|| v.as_integer().map(|n| n as f64));
+        if !usd.is_some_and(|n| n.is_finite() && n > 0.0) {
+            return Err(SpecError::BadMaxUsd(v.to_string()));
+        }
+    }
     let mut seen: Vec<&str> = Vec::new();
     let mut closed_groups: Vec<&str> = Vec::new();
     let mut cur_group: Option<&str> = None;
