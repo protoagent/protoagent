@@ -25,7 +25,7 @@ replies `HelloAck{proto, server}`. `proto != PROTO_VERSION` (2) → ack with
 
 `HelloAck.caps` (optional, since #614): which of the requests named in
 `protoagent_protocol::cap` this daemon knows — including `assignments`, `linear`, `hook`,
-`read_file`, `write_file`, `move_read_packed`, `watch_delta`, `project_secrets`, `node_config`, `handoff_verdict`, etc. (see `cap::ALL`). Absent (an older daemon) means "unknown": the client sends the request and falls
+`read_file`, `write_file`, `move_read_packed`, `watch_delta`, `project_secrets`, `node_config`, `handoff_verdict`, `run_replay`, etc. (see `cap::ALL`). Absent (an older daemon) means "unknown": the client sends the request and falls
 back on `is_unknown_request`. Present, a missing `cap` name means the daemon lacks that request:
 `Connection::lacks(cap)` lets the client take its fallback without sending it. The list covers
 only names defined in `cap`; it says nothing about other requests. Other `is_unknown_request`
@@ -76,6 +76,7 @@ machine                              // node machine load: Machine (gauges on ca
 pipelines {workdir} | runs {workdir} // pipeline.md §6
 run_start {workdir, pipeline, task, trust?, headless?}
 run_action {workdir, run, verb, reason?}  // verb: approve|reject|retry|skip|pause|resume|abort
+run_replay {workdir, run, step, feedback?} // run again from step index `step`; requires cap `run_replay` (pipeline.md §4.1)
 run_delete {workdir, run}
 handoff {name, blocked?, verdict?}    // `protoagent handoff` from a step session; `verdict: {ok, findings?}` requires cap `handoff_verdict`
 notify {name, kind, message?}        // agent hook: kind wait|stop|clear (daemon.md, "Waiting for user")

@@ -67,6 +67,138 @@ pub struct Run {
     /// without it they run in their terminal
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub headless: bool,
+    /// cost of the run before its last replay; `max_usd` limits what was spent since
+    #[serde(default, skip_serializing_if = "is_zero_usd")]
+    pub replay_base_usd: f64,
+}
+
+fn is_zero_usd(v: &f64) -> bool {
+    *v == 0.0
+}
+
+impl Run {
+    /// Cost of all steps so far, every pass and replay included.
+    pub fn total_usd(&self) -> f64 {
+        self.steps.iter().map(|s| s.spend.cost_usd).sum()
+    }
+
+    /// The step whose session is, or was before a return or a replay, `assignment`.
+    pub(crate) fn step_of(&self, assignment: &str) -> Option<usize> {
+        self.steps.iter().position(|s| {
+            s.state.assignment() == Some(assignment)
+                || s.prev_assignment.as_deref() == Some(assignment)
+        })
+    }
+
+    /// Adds a reading of `assignment`'s meter to its step; true if it changed anything.
+    pub fn record_spend(&mut self, assignment: &str, reading: &Reading) -> bool {
+        let Some(i) = self.step_of(assignment) else {
+            return false;
+        };
+        let before = self.steps[i].spend;
+        self.steps[i].spend.observe(reading);
+        self.steps[i].spend != before
+    }
+
+    /// Where a replay from step `step` starts: the step itself, or the first member of its
+    /// `parallel` group (the join needs every member). Err says why the run cannot replay.
+    pub fn replay_start(&self, step: usize) -> Result<usize, String> {
+        if self.state == RunState::Running {
+            return Err("the run is still running: pause or abort it first".into());
+        }
+        if step >= self.steps.len() || self.steps.len() != self.pipeline.steps.len() {
+            return Err(format!("the run has no step #{}", step + 1));
+        }
+        let steps = &self.pipeline.steps;
+        let mut start = step;
+        while start > 0
+            && steps[step].parallel.is_some()
+            && steps[start - 1].parallel == steps[step].parallel
+        {
+            start -= 1;
+        }
+        // a `parallel` member may have failed and its group still passed the join
+        let open = (0..start).find(|&i| match self.steps[i].state {
+            StepState::Done { .. } => false,
+            StepState::Failed { .. } => steps[i].parallel.is_none(),
+            _ => true,
+        });
+        match open {
+            Some(i) => Err(format!("step `{}` before it is not done", steps[i].id)),
+            None => Ok(start),
+        }
+    }
+}
+
+/// What a step's sessions reported so far: cumulative over its passes and replays.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StepSpend {
+    /// 0 for an agent that reports no cost (codex, agy, opencode)
+    pub cost_usd: f64,
+    /// every input token read, cached ones included
+    pub input: u64,
+    pub output: u64,
+    /// the last cost reading. A resumed Claude session goes on from its total; a lower reading
+    /// means its process was killed before it wrote the total, and is counted in full
+    pub seen_usd: f64,
+}
+
+/// One reading of a session's running totals.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Reading {
+    pub cost_usd: f64,
+    pub input: u64,
+    pub output: u64,
+}
+
+impl StepSpend {
+    pub fn is_zero(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn observe(&mut self, r: &Reading) {
+        // a session whose log or transcript is gone reads as zero: nothing new was spent
+        if r.cost_usd.is_finite() && r.cost_usd > 0.0 {
+            self.cost_usd += if r.cost_usd < self.seen_usd {
+                r.cost_usd
+            } else {
+                r.cost_usd - self.seen_usd
+            };
+            self.seen_usd = r.cost_usd;
+        }
+        self.input = self.input.max(r.input);
+        self.output = self.output.max(r.output);
+    }
+}
+
+/// Reads the meter of step session `assignment`: tokens from the agent's transcript, the cost of
+/// a headless step from its log's last `result` event (one per turn), of any other from the
+/// transcript, where Claude writes it only when its process exits. The two costs are not mixed:
+/// the transcript's is older while a headless session works, and an older, lower total would
+/// read as a new process. None: nothing reported yet.
+pub fn read_spend(
+    home: &std::path::Path,
+    workdir: &str,
+    assignment: &str,
+    headless: bool,
+) -> Option<Reading> {
+    let log = crate::paths::logs_dir(home).join(format!("{assignment}.log"));
+    let activity = crate::project::activity(home, workdir, assignment)
+        .ok()
+        .flatten();
+    let (input, output) = activity.as_ref().map_or((0, 0), |a| a.tokens());
+    let cost_usd = if headless {
+        step_result(&log).map(|r| r.cost_usd)
+    } else {
+        activity.map(|a| a.usage.cost_usd)
+    };
+    let reading = Reading {
+        cost_usd: cost_usd.unwrap_or_default(),
+        input,
+        output,
+    };
+    (reading != Reading::default()).then_some(reading)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +242,9 @@ pub struct StepRun {
     /// structured verdict recorded for a `verdict = true` step
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<super::verdict::Verdict>,
+    /// cost and tokens of the step's sessions
+    #[serde(default, skip_serializing_if = "StepSpend::is_zero")]
+    pub spend: StepSpend,
 }
 
 /// Times are RFC 3339.
@@ -371,6 +506,71 @@ mod tests {
             })
         );
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// A headless step's cost is its log's last `result` alone, whatever the transcript says.
+    #[test]
+    fn read_spend_does_not_mix_the_log_with_the_transcript() {
+        let home = std::env::temp_dir().join(format!("pa-spend-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for d in ["repo", "agents.d", "logs"] {
+            std::fs::create_dir_all(home.join(d)).expect("mkdir");
+        }
+        let wd = std::fs::canonicalize(home.join("repo")).expect("canonical");
+        let wd = wd.to_string_lossy().to_string();
+        crate::store::project_init(&wd, "repo", "").expect("init");
+        let template = format!("{}/t/{{dir_dash}}", home.display());
+        let profile = format!(
+            "name = \"claude-fake\"\nlaunch = \"sh\"\n[detect]\nkind = \"file-glob\"\ndir = \"{template}\"\n"
+        );
+        std::fs::write(home.join("agents.d/claude-fake.toml"), profile).expect("profile");
+        let a = crate::store::Assignment {
+            id: "a1".into(),
+            agent: "claude-fake".into(),
+            workdir: wd.clone(),
+            agent_session_id: "sid".into(),
+            ..Default::default()
+        };
+        crate::store::Store::open_in(&home, &wd)
+            .and_then(|s| s.save(&a))
+            .expect("save");
+        let transcript = crate::detect::claude_transcript(&template, &wd, "sid");
+        std::fs::create_dir_all(transcript.parent().expect("dir")).expect("mkdir");
+        // a process that ended at $1.90
+        let ended = serde_json::json!({"type": "cost-state", "startTime": 1,
+            "totalCostUSD": 1.9, "modelUsage": {}});
+        std::fs::write(&transcript, format!("{ended}\n")).expect("transcript");
+        let log = crate::paths::logs_dir(&home).join("a1.log");
+        let cost = |headless| read_spend(&home, &wd, "a1", headless).map(|r| r.cost_usd);
+        let turn = |usd: f64| std::fs::write(&log, result(usd, 0) + "\r\n").expect("log");
+
+        assert_eq!(
+            cost(false),
+            Some(1.9),
+            "a terminal step has only the transcript"
+        );
+        assert_eq!(cost(true), None, "no turn of the headless step ended yet");
+        turn(0.3);
+        assert_eq!(cost(true), Some(0.3), "a lower log is not hidden");
+        turn(2.5);
+        assert_eq!(cost(true), Some(2.5));
+
+        // a turn longer than the searched tail reads as nothing new, not as an older total
+        let mut spend = StepSpend::default();
+        let mut observe = || {
+            if let Some(r) = read_spend(&home, &wd, "a1", true) {
+                spend.observe(&r);
+            }
+            spend.cost_usd
+        };
+        assert_eq!(observe(), 2.5);
+        let long = "x".repeat(RESULT_TAIL as usize + 1);
+        std::fs::write(&log, format!("{}\r\n{long}", result(2.5, 0))).expect("log");
+        assert_eq!(observe(), 2.5);
+        // resumed `claude -p` goes on from its total: only the difference is new
+        turn(2.75);
+        assert_eq!(observe(), 2.75);
+        std::fs::remove_dir_all(&home).expect("cleanup");
     }
 
     /// Only headless steps of a run that allowed them are read.

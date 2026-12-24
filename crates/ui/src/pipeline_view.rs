@@ -2,7 +2,7 @@
 //! the run header and the graph geometry. Pure code, no iced types; the canvas draws from it.
 
 use crate::model::SessionState;
-use protoagent_core::pipeline::{Pipeline, Run, RunState, Step, StepKind, StepState};
+use protoagent_core::pipeline::{Pipeline, Run, RunState, Step, StepKind, StepSpend, StepState};
 use protoagent_core::roles::Role;
 use protoagent_core::time::secs;
 
@@ -10,16 +10,133 @@ pub const NODE_W: f32 = 136.0;
 pub const NODE_H: f32 = 76.0;
 pub const NODE_GAP: f32 = 24.0;
 
-/// Left edge of node `i`: nodes sit on one row.
-pub fn node_x(i: usize) -> f32 {
-    i as f32 * (NODE_W + NODE_GAP)
+/// Gap beside a `parallel` column: room for its frame and for the edges to fork and join.
+const FORK_GAP: f32 = 48.0;
+/// Vertical gap between the stacked members of a `parallel` group.
+pub const ROW_GAP: f32 = 12.0;
+/// The frame of a `parallel` group stands this far off its nodes.
+const FRAME_PAD: f32 = 8.0;
+/// Room above a frame for its label.
+const FRAME_LABEL: f32 = 18.0;
+
+/// A `parallel` group's frame: its box and what it is called.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupFrame {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub label: String,
 }
 
-/// Height of the graph: arcs hang below the row; none leaves no dead band.
-pub fn graph_height(arcs: usize) -> f32 {
+/// An edge from the right side of a node to the left side of node `to`; it turns at `mid`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Edge {
+    pub to: usize,
+    pub start: (f32, f32),
+    pub end: (f32, f32),
+    pub mid: f32,
+}
+
+/// Where the graph draws everything. Steps run left to right, one column each; the members of a
+/// `parallel` group share a column.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layout {
+    pub columns: Vec<std::ops::Range<usize>>,
+    /// top left corner per node
+    pub nodes: Vec<(f32, f32)>,
+    /// per node, the y its loop-back arcs leave from: the bottom of its column
+    pub foot: Vec<f32>,
+    pub frames: Vec<GroupFrame>,
+    pub edges: Vec<Edge>,
+    pub w: f32,
+    /// height without the arcs, which hang below it
+    pub h: f32,
+}
+
+/// Contiguous steps of one `parallel` group make one column; any other step is its own.
+fn columns(nodes: &[NodeView]) -> Vec<std::ops::Range<usize>> {
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        match out.last_mut() {
+            Some(c) if n.parallel.is_some() && nodes[c.start].parallel == n.parallel => {
+                c.end = i + 1;
+            }
+            _ => out.push(i..i + 1),
+        }
+    }
+    out
+}
+
+/// Lays the graph out. Without a group of two or more this is one row at `NODE_GAP`.
+pub fn layout(nodes: &[NodeView]) -> Layout {
+    let columns = columns(nodes);
+    let tall = |k: usize| k as f32 * NODE_H + k.saturating_sub(1) as f32 * ROW_GAP;
+    let rows = columns.iter().map(|c| c.len()).max().unwrap_or(1);
+    let (top, bottom) = if rows > 1 {
+        (FRAME_LABEL + FRAME_PAD, FRAME_PAD)
+    } else {
+        (0.0, 0.0)
+    };
+    let mut l = Layout {
+        nodes: Vec::with_capacity(nodes.len()),
+        foot: Vec::with_capacity(nodes.len()),
+        frames: Vec::new(),
+        edges: Vec::new(),
+        w: 0.0,
+        h: top + tall(rows) + bottom,
+        columns,
+    };
+    for (k, c) in l.columns.iter().enumerate() {
+        let group = c.len() > 1;
+        l.w += match k.checked_sub(1).map(|p| l.columns[p].len() > 1) {
+            None if group => FRAME_PAD,
+            None => 0.0,
+            Some(before) if before || group => FORK_GAP,
+            Some(_) => NODE_GAP,
+        };
+        let (x, h) = (l.w, tall(c.len()));
+        let y = top + (tall(rows) - h) / 2.0;
+        for row in 0..c.len() {
+            l.nodes.push((x, y + row as f32 * (NODE_H + ROW_GAP)));
+            l.foot.push(y + h + if group { FRAME_PAD } else { 0.0 });
+        }
+        if let (true, Some(name)) = (group, &nodes[c.start].parallel) {
+            l.frames.push(GroupFrame {
+                x: x - FRAME_PAD,
+                y: y - FRAME_PAD,
+                w: NODE_W + 2.0 * FRAME_PAD,
+                h: h + 2.0 * FRAME_PAD,
+                label: format!("parallel: {name}"),
+            });
+        }
+        l.w += NODE_W;
+    }
+    if l.columns.last().is_some_and(|c| c.len() > 1) {
+        l.w += FRAME_PAD;
+    }
+    for pair in l.columns.windows(2) {
+        for from in pair[0].clone() {
+            for to in pair[1].clone() {
+                let start = (l.nodes[from].0 + NODE_W, l.nodes[from].1 + NODE_H / 2.0);
+                let end = (l.nodes[to].0, l.nodes[to].1 + NODE_H / 2.0);
+                l.edges.push(Edge {
+                    to,
+                    start,
+                    end,
+                    mid: (start.0 + end.0) / 2.0,
+                });
+            }
+        }
+    }
+    l
+}
+
+/// Height of the graph over `h` of nodes: arcs hang below them; none leaves no dead band.
+pub fn graph_height(h: f32, arcs: usize) -> f32 {
     match arcs {
-        0 => NODE_H,
-        n => NODE_H + 20.0 + (n - 1) as f32 * 14.0 + 24.0,
+        0 => h,
+        n => h + 20.0 + (n - 1) as f32 * 14.0 + 24.0,
     }
 }
 
@@ -61,6 +178,8 @@ pub struct NodeView {
     pub stale: bool,
     /// Explicit sandbox flag from the step spec.
     pub sandbox: Option<bool>,
+    /// What a finished step's sessions reported: `$0.12`, or tokens from an agent without costs.
+    pub cost: Option<String>,
 }
 
 /// A loop-back below the row: step `from` failed and the run went back to `to`.
@@ -81,6 +200,8 @@ pub struct RunView {
     pub time: String,
     pub branch: String,
     pub id: String,
+    /// `$1.23 of $5.00`; None while nothing was reported and the pipeline has no `max_usd`
+    pub cost: Option<String>,
 }
 
 fn base(step: &Step, roles: &[Role]) -> NodeView {
@@ -108,6 +229,7 @@ fn base(step: &Step, roles: &[Role]) -> NodeView {
         verdict_label: None,
         stale: false,
         sandbox: step.sandbox,
+        cost: None,
     }
 }
 
@@ -169,6 +291,9 @@ pub fn nodes(run: &Run, now: i64) -> Vec<NodeView> {
                 && !run.tree.is_empty()
                 && !sr.tree.is_empty()
                 && sr.tree != run.tree;
+            if n.look == Look::Done {
+                n.cost = spend_short(&sr.spend);
+            }
             n
         })
         .collect()
@@ -363,6 +488,50 @@ pub fn run_view(run: &Run, now: i64) -> RunView {
         time,
         branch: run.branch.clone(),
         id: run.id.clone(),
+        cost: run_cost(run),
+    }
+}
+
+/// What the run spent. A replay starts the `max_usd` count anew, so the limit is compared with
+/// the spend since then and the total follows.
+fn run_cost(run: &Run) -> Option<String> {
+    let total = run.total_usd();
+    match run.pipeline.max_usd {
+        Some(max) if run.replay_base_usd > 0.0 => Some(format!(
+            "${:.2} of ${max:.2} · ${total:.2} in total",
+            (total - run.replay_base_usd).max(0.0)
+        )),
+        Some(max) => Some(format!("${total:.2} of ${max:.2}")),
+        None if total > 0.0 => Some(format!("${total:.2}")),
+        None => None,
+    }
+}
+
+/// `950`, `12k`, `1.4M`
+fn tokens(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..999_500 => format!("{:.0}k", n as f64 / 1e3),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
+}
+
+/// A node's spend: the cost, else the tokens of an agent that reports none.
+fn spend_short(s: &StepSpend) -> Option<String> {
+    if s.cost_usd > 0.0 {
+        return Some(format!("${:.2}", s.cost_usd));
+    }
+    (s.input + s.output > 0).then(|| format!("{} tok", tokens(s.input + s.output)))
+}
+
+/// The step panel's spend: `$0.12 · 12k in / 3k out`.
+pub fn spend_text(s: &StepSpend) -> Option<String> {
+    let usd = (s.cost_usd > 0.0).then(|| format!("${:.2}", s.cost_usd));
+    let tok = (s.input + s.output > 0)
+        .then(|| format!("{} in / {} out", tokens(s.input), tokens(s.output)));
+    match (usd, tok) {
+        (Some(u), Some(t)) => Some(format!("{u} · {t}")),
+        (u, t) => u.or(t),
     }
 }
 
@@ -531,6 +700,96 @@ mod tests {
         let n = nodes(&fixture("run-done.json"), 0);
         assert_eq!(n[2].line2, "28m", "code: from approve-plan's end");
         assert_eq!(n[6].line2, "10m");
+    }
+
+    /// Nodes named by position, in the given `parallel` groups.
+    fn grouped(groups: &[Option<&str>]) -> Vec<NodeView> {
+        let steps: String = groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| {
+                let g = g.map_or_else(String::new, |g| format!("parallel = \"{g}\"\n"));
+                format!("[[step]]\nid = \"s{i}\"\nrun = \"true\"\n{g}")
+            })
+            .collect();
+        let p = protoagent_core::pipeline::parse(&format!("name = \"p\"\n{steps}"), &[]);
+        preview_nodes(&p.expect("pipeline parses"), &[])
+    }
+
+    #[test]
+    fn a_pipeline_without_groups_is_one_row() {
+        // a group of one has nothing to run beside it: no frame
+        for groups in [[None, None, None], [None, Some("solo"), None]] {
+            let l = layout(&grouped(&groups));
+            assert_eq!(l.nodes, [(0.0, 0.0), (160.0, 0.0), (320.0, 0.0)]);
+            assert_eq!((l.w, l.h), (456.0, NODE_H));
+            assert_eq!(l.foot, [NODE_H; 3]);
+            assert!(l.frames.is_empty());
+            assert!(l.edges.iter().all(|e| e.start.1 == e.end.1));
+            assert_eq!(l.edges.len(), 2);
+        }
+        assert_eq!(graph_height(NODE_H, 0), 76.0);
+        assert_eq!(graph_height(NODE_H, 3), 148.0);
+    }
+
+    #[test]
+    fn a_group_forks_and_joins() {
+        let g = Some("audit");
+        let l = layout(&grouped(&[None, g, g, g, None]));
+        assert_eq!(l.columns, [0..1, 1..4, 4..5]);
+        let x: Vec<f32> = l.nodes.iter().map(|n| n.0).collect();
+        assert_eq!(x, [0.0, 184.0, 184.0, 184.0, 368.0]);
+        assert_eq!(l.nodes[2].1 - l.nodes[1].1, NODE_H + ROW_GAP);
+        assert_eq!(l.nodes[0].1, l.nodes[2].1, "level with the middle member");
+        // three edges fork to the members, three join on the last step
+        let to: Vec<usize> = l.edges.iter().map(|e| e.to).collect();
+        assert_eq!(to, [1, 2, 3, 4, 4, 4]);
+        let f = &l.frames[0];
+        assert_eq!((l.frames.len(), f.label.as_str()), (1, "parallel: audit"));
+        for &(x, y) in &l.nodes[1..4] {
+            assert!(x > f.x && y > f.y && x + NODE_W < f.x + f.w && y + NODE_H < f.y + f.h);
+        }
+        assert!(l.edges.iter().all(|e| e.start.0 < e.mid && e.mid < e.end.0));
+        assert_eq!(l.foot[1..4], [f.y + f.h; 3], "arcs start under the frame");
+        assert!(l.foot.iter().all(|&y| y <= l.h));
+    }
+
+    #[test]
+    fn groups_at_both_ends_keep_their_frames_inside() {
+        let (a, b) = (Some("a"), Some("b"));
+        let l = layout(&grouped(&[a, a, b, b, b]));
+        assert_eq!(l.edges.len(), 6, "every member of b waits for all of a");
+        for f in &l.frames {
+            assert!(f.x >= 0.0 && f.y >= FRAME_LABEL && f.x + f.w <= l.w && f.y + f.h <= l.h);
+        }
+        assert!(l.frames[0].x + l.frames[0].w < l.frames[1].x);
+    }
+
+    #[test]
+    fn spend_is_shown_once_reported() {
+        let mut r = fixture("run-done.json");
+        assert_eq!(run_view(&r, 0).cost, None);
+        assert_eq!(nodes(&r, 0)[0].cost, None);
+        r.steps[0].spend.cost_usd = 1.234;
+        r.steps[0].spend.input = 12_300;
+        r.steps[0].spend.output = 1_400_000;
+        r.steps[2].spend.output = 950;
+        let n = nodes(&r, 0);
+        assert_eq!(n[0].cost.as_deref(), Some("$1.23"));
+        assert_eq!(n[2].cost.as_deref(), Some("950 tok"));
+        assert_eq!(
+            spend_text(&r.steps[0].spend).as_deref(),
+            Some("$1.23 · 12k in / 1.4M out")
+        );
+        assert_eq!(run_view(&r, 0).cost.as_deref(), Some("$1.23"));
+        r.pipeline.max_usd = Some(5.0);
+        assert_eq!(run_view(&r, 0).cost.as_deref(), Some("$1.23 of $5.00"));
+        r.replay_base_usd = 1.0;
+        assert_eq!(
+            run_view(&r, 0).cost.as_deref(),
+            Some("$0.23 of $5.00 · $1.23 in total")
+        );
+        assert_eq!(tokens(999_600), "1.0M");
     }
 
     #[test]

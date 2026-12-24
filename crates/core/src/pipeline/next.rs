@@ -341,6 +341,14 @@ impl Step {
 
     fn apply(&mut self, ev: &Event) {
         use RunState::{Aborted, Done, Failed, Paused, Running};
+        if let Event::Replay {
+            step,
+            feedback,
+            now,
+        } = ev
+        {
+            return self.replay(*step, feedback, now);
+        }
         if matches!(self.r.state, Done | Failed | Aborted) || self.r.cursor >= self.r.steps.len() {
             return;
         }
@@ -523,7 +531,104 @@ impl Step {
                     self.recover();
                 }
             }
+            Event::Spend {
+                assignment,
+                reading,
+            } => {
+                if self.r.record_spend(assignment, reading) {
+                    self.check_budget();
+                }
+            }
+            // handled above
+            Event::Replay { .. } => {}
         }
+    }
+
+    /// Runs again from step `step` (§4.1): it and the later steps start over, the earlier ones
+    /// keep their state. A step that had a session gets it back with a message, as on a return.
+    fn replay(&mut self, step: usize, feedback: &str, now: &str) {
+        let Ok(t) = self.r.replay_start(step) else {
+            return;
+        };
+        self.r.now = now.to_string();
+        let mut live = std::collections::BTreeSet::new();
+        for i in t..self.r.steps.len() {
+            let is_agent = matches!(
+                self.r.pipeline.steps[i].kind,
+                StepKind::Role { .. } | StepKind::Agent { .. }
+            );
+            let id = self.id(i);
+            let dir = run_dir(&self.r);
+            let s = &mut self.r.steps[i];
+            if let StepState::Starting { assignment } | StepState::Running { assignment, .. } =
+                &s.state
+            {
+                live.insert(assignment.clone());
+            }
+            if let Some(a) = s.state.assignment() {
+                s.prev_assignment = Some(a.to_string());
+            }
+            let with_feedback = i == t && !feedback.is_empty();
+            s.attempt = u32::from(with_feedback);
+            s.pending_input = (is_agent && s.prev_assignment.is_some()).then(|| {
+                if with_feedback {
+                    format!(
+                        "The run goes back to step `{id}` with feedback. Read \
+                         {dir}/feedback-{id}-1.md, fix it, then run `protoagent handoff`."
+                    )
+                } else {
+                    format!(
+                        "The run is replayed: do step `{id}` again from the start by your first \
+                         instructions, write a new {dir}/handoff-{id}.md and run \
+                         `protoagent handoff`."
+                    )
+                }
+            });
+            s.state = StepState::Pending;
+            s.has_handoff = None;
+            s.waiting_since.clear();
+            s.tree.clear();
+            s.skipped = false;
+            s.verdict = None;
+        }
+        // a session at work would go on changing the worktree under the replayed step
+        self.acts.extend(
+            live.into_iter()
+                .map(|assignment| Action::Stop { assignment }),
+        );
+        // the time and the money of the run so far do not count against the limits
+        self.r.held_since.clear();
+        if let (Some(from), Some(to)) = (secs(&self.r.created_at), secs(now)) {
+            self.r.held_secs = (to - from).max(0);
+        }
+        self.r.replay_base_usd = self.r.total_usd();
+        self.r.state = RunState::Running;
+        self.log(Some(t), "replayed", feedback.lines().next().unwrap_or(""));
+        if !feedback.is_empty() {
+            self.acts.push(Action::WriteFeedback {
+                step: t,
+                attempt: 1,
+                from: String::new(),
+                reason: feedback.into(),
+            });
+        }
+        self.start(t);
+    }
+
+    /// Fails the run once it spent more than `max_usd` since it started or was last replayed.
+    fn check_budget(&mut self) {
+        let Some(max) = self.r.pipeline.max_usd else {
+            return;
+        };
+        let spent = self.r.total_usd() - self.r.replay_base_usd;
+        if spent <= max {
+            return;
+        }
+        self.stop_all();
+        self.r.state = RunState::Failed;
+        let reason = format!("run cost ${spent:.2} exceeded max_usd ${max:.2}");
+        self.log(None, "failed", &reason);
+        self.notify(reason);
     }
 
     /// Re-issue what the current step (or parallel group) needs to make progress; a no-op when

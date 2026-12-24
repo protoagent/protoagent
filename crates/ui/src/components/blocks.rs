@@ -55,6 +55,32 @@ pub fn list_row_w<'a, M: Clone + 'a>(
     .into()
 }
 
+/// A row of a master list beside its detail pane: the picked one raised with a border.
+pub fn side_row<'a, M: Clone + 'a>(
+    title: Element<'a, M>,
+    sub: Element<'a, M>,
+    right: Element<'a, M>,
+    on: bool,
+    press: M,
+) -> Element<'a, M> {
+    let r = row![column![title, sub].spacing(2).width(Length::Fill), right]
+        .spacing(SP2)
+        .align_y(Alignment::Center)
+        .padding([SP2, SP3]);
+    let r = container(r).width(Length::Fill);
+    area(
+        if on {
+            r.style(|_| surface(RAISED, LINE_2, R_M))
+        } else {
+            r
+        },
+        false,
+        press,
+    )
+    .width(Length::Fill)
+    .into()
+}
+
 /// `.list.boxed`
 pub fn boxed_list<'a, M: 'a>(rows: Vec<Element<'a, M>>) -> Element<'a, M> {
     boxed(column(rows).spacing(2), RAISED, LINE, R_L)

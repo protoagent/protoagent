@@ -2561,6 +2561,7 @@ mod tests {
             description: String::new(),
             worktree: false,
             max_minutes: 60,
+            max_usd: None,
             steps: vec![Step {
                 id: "fix".into(),
                 kind: StepKind::Role { role: "r1".into() },

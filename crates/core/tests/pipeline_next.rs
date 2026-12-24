@@ -69,6 +69,7 @@ fn new_run(steps: Vec<Step>) -> Run {
             description: String::new(),
             worktree: false,
             max_minutes: 240,
+            max_usd: None,
             steps,
         },
         roles: vec![],
@@ -90,6 +91,7 @@ fn new_run(steps: Vec<Step>) -> Run {
                 tree: String::new(),
                 skipped: false,
                 verdict: None,
+                spend: Default::default(),
             };
             n
         ],
@@ -99,6 +101,7 @@ fn new_run(steps: Vec<Step>) -> Run {
         held_secs: 0,
         held_since: String::new(),
         headless: false,
+        replay_base_usd: 0.0,
     }
 }
 
@@ -1604,4 +1607,156 @@ fn render_prompt_instructs_staying_in_worktree_before_headless_contract() {
         "{with_wt}"
     );
     assert!(with_wt.ends_with(HEADLESS_CONTRACT), "{with_wt}");
+}
+
+fn replay(step: usize, feedback: &str, min: i64) -> Event {
+    let Event::Now(now) = at(min) else {
+        unreachable!("`at` makes `Now`")
+    };
+    Event::Replay {
+        step,
+        feedback: feedback.into(),
+        now,
+    }
+}
+
+/// code (agent) → test (command) → review (agent), all done.
+fn done_run() -> Run {
+    let r = new_run(vec![agent("code"), cmd("test", "t"), agent("review")]);
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, _) = drive(&r, handoff(0));
+    let (r, _) = drive(&r, exited(1, 0));
+    let (r, _) = drive(&r, handoff(2));
+    assert_eq!(r.state, RunState::Done);
+    r
+}
+
+#[test]
+fn replay_restarts_from_the_step_and_keeps_the_earlier_ones() {
+    let mut r = done_run();
+    r.steps[1].attempt = 3;
+    let before = r.steps[0].clone();
+    let (r, acts) = next(&r, &replay(1, "", 300));
+    assert_eq!((r.state, r.cursor), (RunState::Running, 1));
+    assert_eq!(r.steps[0], before, "an earlier step is untouched");
+    assert_eq!(
+        r.steps[1].state,
+        StepState::Starting { assignment: a(1) },
+        "the command runs again in its own assignment"
+    );
+    assert_eq!((r.steps[1].attempt, &r.steps[1].pending_input), (0, &None));
+    assert_eq!(r.steps[2].state, StepState::Pending);
+    assert_eq!(r.steps[2].prev_assignment, Some(a(2)));
+    assert!(r.steps[2]
+        .pending_input
+        .as_deref()
+        .is_some_and(|t| t.contains("handoff-review.md")));
+    assert_eq!(kinds(&acts), ["open"]);
+    assert!(events(&r).contains(&"test#0:replayed".to_string()));
+    // 300 min after the start of a 240 min run: the limit counts from the replay
+    let (r, _) = next(&r, &at(301));
+    assert_eq!(r.state, RunState::Running);
+    let (r, _) = next(&r, &at(541));
+    assert_eq!(r.state, RunState::Failed);
+}
+
+#[test]
+fn replay_with_feedback_writes_it_and_tells_the_session() {
+    let (r, acts) = next(&done_run(), &replay(0, "src/a.rs:3 leak\nmore", 10));
+    assert_eq!(kinds(&acts), ["feedback", "open"]);
+    assert!(
+        matches!(&acts[0], Action::WriteFeedback { step: 0, attempt: 1, from, reason }
+        if from.is_empty() && reason == "src/a.rs:3 leak\nmore")
+    );
+    assert_eq!(r.steps[0].attempt, 1);
+    assert!(render_prompt(&r, 0).contains("feedback-code-1.md"));
+    assert!(r.steps[0]
+        .pending_input
+        .as_deref()
+        .is_some_and(|t| t.contains("feedback-code-1.md")));
+}
+
+#[test]
+fn replay_is_refused_while_running_or_over_unfinished_steps() {
+    let r = new_run(vec![agent("code"), cmd("test", "t")]);
+    let (r, _) = drive(&r, Event::Recover);
+    assert!(r.replay_start(0).is_err(), "running");
+    assert_eq!(next(&r, &replay(0, "", 5)).0, r, "a no-op");
+    let (r, _) = next(&r, &Event::Abort);
+    assert!(r.replay_start(1).is_err_and(|e| e.contains("`code`")));
+    assert!(r.replay_start(2).is_err());
+    // the aborted step was live: its session goes down before it is opened again
+    let (r, acts) = next(&r, &replay(0, "", 5));
+    assert_eq!(kinds(&acts), ["stop", "open"]);
+    assert_eq!(next(&r, &replay(0, "", 5)).0, r, "twice is once");
+}
+
+#[test]
+fn replay_of_a_parallel_member_restarts_its_group() {
+    let member = |id: &str| Step {
+        parallel: Some("audit".into()),
+        ..agent(id)
+    };
+    let r = new_run(vec![agent("code"), member("x"), member("y"), agent("fix")]);
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, _) = drive(&r, handoff(0));
+    let blocked = Event::Blocked {
+        assignment: a(1),
+        reason: "no".into(),
+    };
+    let (r, _) = drive(&r, blocked);
+    let (r, _) = drive(&r, handoff(2));
+    let (r, _) = drive(&r, handoff(3));
+    assert_eq!(r.state, RunState::Done, "collect passes a failed member");
+    assert_eq!(r.replay_start(2), Ok(1));
+    assert_eq!(r.replay_start(3), Ok(3), "a failed member does not block");
+    let (r, acts) = next(&r, &replay(2, "", 5));
+    assert_eq!(kinds(&acts), ["open", "open"]);
+    assert_eq!(r.cursor, 1);
+}
+
+fn spend(i: usize, usd: f64) -> Event {
+    Event::Spend {
+        assignment: a(i),
+        reading: protoagent_core::pipeline::Reading {
+            cost_usd: usd,
+            input: 100,
+            output: 10,
+        },
+    }
+}
+
+#[test]
+fn spend_adds_up_over_agent_processes_and_trips_max_usd() {
+    let mut r = new_run(vec![agent("code"), agent("review")]);
+    r.pipeline.max_usd = Some(2.0);
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, _) = next(&r, &spend(0, 0.5));
+    let (r, _) = next(&r, &spend(0, 0.9));
+    let (again, _) = next(&r, &spend(0, 0.9));
+    assert_eq!(again, r, "the same reading adds nothing");
+    let (r, _) = drive(&r, handoff(0));
+    // the last turn of a step that handed off, then a process that lost its total
+    let (r, _) = next(&r, &spend(0, 1.0));
+    let (r, _) = next(&r, &spend(0, 0.25));
+    assert!((r.steps[0].spend.cost_usd - 1.25).abs() < 1e-9);
+    assert_eq!(r.steps[0].spend.input, 100);
+    let (r, acts) = next(&r, &spend(1, 0.75));
+    assert_eq!(
+        (r.state, acts.len()),
+        (RunState::Running, 0),
+        "at the limit"
+    );
+    let (r, acts) = next(&r, &spend(1, 0.8));
+    assert_eq!(r.state, RunState::Failed);
+    assert_eq!(kinds(&acts), ["stop", "stop", "notify"]);
+    let why = r.history.last().expect("history");
+    assert_eq!(why.detail, "run cost $2.05 exceeded max_usd $2.00");
+    // a replay gets a new allowance and keeps the total
+    let (r, _) = drive(&r, replay(1, "", 5));
+    let (r, _) = next(&r, &spend(1, 1.8));
+    assert_eq!(r.state, RunState::Running);
+    assert!((r.total_usd() - 3.05).abs() < 1e-9);
+    let (r, _) = next(&r, &spend(1, 2.9));
+    assert_eq!(r.state, RunState::Failed);
 }

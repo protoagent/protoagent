@@ -909,6 +909,32 @@ impl Connection {
         })
     }
 
+    /// Runs a paused or finished run again from step index `step`; see `Request::RunReplay`.
+    /// A daemon without [`crate::cap::RUN_REPLAY`] gets no fallback request, only a clear error.
+    pub fn run_replay(
+        &mut self,
+        workdir: &str,
+        run: &str,
+        step: usize,
+        feedback: &str,
+    ) -> Result<()> {
+        const OLD: &str =
+            "this daemon cannot replay runs; update it with `protoagent daemon --restart`";
+        if self.lacks(crate::cap::RUN_REPLAY) {
+            bail!(OLD);
+        }
+        let r = self.call_ok(&Request::RunReplay {
+            workdir: workdir.into(),
+            run: run.into(),
+            step,
+            feedback: feedback.into(),
+        });
+        match r {
+            Err(e) if super::is_unknown_request(&e) => bail!(OLD),
+            r => r,
+        }
+    }
+
     /// Drops a project from the node's recents; see `Request::ProjectForget`.
     pub fn project_forget(&mut self, workdir: &str) -> Result<()> {
         self.call_ok(&Request::ProjectForget {

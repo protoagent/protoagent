@@ -34,8 +34,8 @@ it is visible in the built-in terminal, can be attached to, and survives a daemo
 - conditions and expressions in TOML;
 - cross-project step library;
 - auto-deploy; auto-merge is not an engine feature: it is handled by the `pr-merge` pipeline (FACTORY §5.3);
-- pipeline editor in the UI;
-- cost accounting;
+- adding, removing, and reordering steps in the UI (a step's fields are editable, §8);
+- cost of agents that report none (§4.2);
 - steps on other fleet nodes;
 - opencode in an `agent` step (§11).
 
@@ -70,6 +70,7 @@ name = "feature"
 description = "plan → approve → code → lint/test → PR → CI"
 worktree = true          # one worktree + branch pa/<slug> per run
 max_minutes = 240        # the whole run; default 240
+max_usd = 5.0            # reported cost of the whole run; no limit by default (§4.2)
 
 [[step]]
 id = "plan"
@@ -306,6 +307,43 @@ worker completions (Done, internal) ──────────────�
 - **Step sessions:** the engine stops only the current step's session on `Abort`, `Skip`, and timeout.
   Completed step sessions stay alive (needed for loop-backs) even after the run finishes (G9 → A3).
 
+### 4.1. Replay
+
+`RunReplay` → `Manager::run_replay` → the engine's `begin_replay` → `Event::Replay`. A `Paused`,
+`Done`, `Failed`, or `Aborted` run becomes `Running` from the given step on.
+
+- `Run::replay_start(step)` decides whether it may: the run is not `Running` and every step before is
+  `Done` (a failed member of a joined `parallel` group counts). A group member moves the start to
+  the group's first step.
+- The engine refuses while an action of the run is in flight or its deletion is pending, and when the
+  run's worktree is gone. It deletes `handoff-<step>.md` of every replayed step, since a stale file
+  would close its step at the first idle turn, and takes a fresh tree fingerprint.
+- `next` resets the steps to `Pending` with `attempt = 0`, keeps their assignments in
+  `prev_assignment`, and gives agent steps a `pending_input`. With feedback the first step starts at
+  `attempt = 1` and reads `feedback-<step>-1.md`.
+- A session still at work in a replayed step is stopped first; opening its assignment waits for that
+  stop.
+- Both limits start anew: `held_secs` absorbs the time so far, `replay_base_usd` the cost.
+
+### 4.2. Cost Meter and `max_usd`
+
+The step pool reads each step session's meter (`core::pipeline::read_spend`) every 3 s while a step
+works, every 30 s while the run waits, and for 30 s after the run is over, because the last turn
+and the cost of an interactive Claude session are written only as it stops. `Event::Spend` adds a
+reading to `StepRun.spend`, cumulative over passes and replays. A resumed Claude session, `-p`
+included, goes on from the total in its transcript (checked on 2.1.357), so a reading adds its
+difference from the last one. A lower reading means the process was killed before it wrote its total;
+it is counted in full, so after such a kill the sum is an estimate: a restored part counts twice, and a
+first turn that costs more than the last total hides that total.
+
+Sources: a headless step's cost is the last `result` event of its log (one per turn) and nothing else,
+so a turn cut off by a stop shows up only if the session is resumed. Any other step's cost, and all
+tokens, come from the agent's transcript. Claude writes its cost there only when the process exits; codex, `agy`, and
+opencode give tokens and no cost. Therefore `max_usd` works live only for headless steps.
+
+When `total_usd() - replay_base_usd` exceeds `max_usd`, the run becomes `Failed` with
+`run cost $X exceeded max_usd $Y` in History and its sessions stop.
+
 ---
 
 ## 5. Types (`core::pipeline`)
@@ -313,21 +351,21 @@ worker completions (Done, internal) ──────────────�
 Source of truth is the code: `spec.rs`, `run.rs`, `mod.rs`. Below is what you need to read
 `run.json`.
 
-- `Pipeline { name, description, worktree, max_minutes, steps }`, `Step { id, kind, timeout,
+- `Pipeline { name, description, worktree, max_minutes, max_usd, steps }`, `Step { id, kind, timeout,
   on_fail, max_attempts }`, `StepKind::{Role, Agent, Run, Gate}` (`untagged`).
 - `parse(toml, roles)` — two passes: first `toml::Table` (errors name the step and field), then
   serde and defaults. `SpecError`: `Toml`, `NoSteps`, `BadId`, `DuplicateId`, `NoKind`, `ManyKinds`,
   `OnFailForward`, `UnknownRole`, `BadTimeout`.
 - `Run { v: 1, id, pipeline (snapshot), roles (snapshot), workdir, worktree, branch, state, cursor,
-  steps, history (≤ 500), created_at, now, held_secs, held_since }`.
+  steps, history (≤ 500), created_at, now, held_secs, held_since, replay_base_usd }`.
 - `RunState`: `running`, `paused`, `done`, `failed`, `aborted`.
-- `StepRun { attempt, state, pending_input, prev_assignment }`; `StepState` (`state` tag):
+- `StepRun { attempt, state, pending_input, prev_assignment, spend }`; `StepState` (`state` tag):
   `pending`, `starting`, `running`, `gate`, `done`, `failed`.
 - `HistoryItem { at, step, attempt, event, detail }`; events: `started`, `handoff`, `exited`,
   `failed`, `gate`, `approved`, `rejected`, `returned`, `retry`, `skipped`, `paused`, `resumed`,
-  `aborted`, `done`.
+  `aborted`, `replayed`, `done`.
 - `Event`: `Handoff`, `Blocked`, `Session`, `Approve`, `Reject`, `Retry`, `Skip`, `Pause`, `Resume`,
-  `Abort`, `Now`, `Recover`. `Action`: `CreateWorktree`, `CreateStep`, `OpenStep`, `Input`, `Stop`,
+  `Abort`, `Now`, `Recover`, `Replay`, `Spend`. `Action`: `CreateWorktree`, `CreateStep`, `OpenStep`, `Input`, `Stop`,
   `WriteFeedback`, `Notify`.
 - `next(&Run, &Event) -> (Run, Vec<Action>)` — pure function: no IO or clock access. An event not for
   the current step is a no-op; repeating an event yields the same result as a single event.
@@ -349,6 +387,7 @@ Replies are JSON `core::pipeline::Run`; `protocol` does not depend on `core`, ju
 | `RunStart { workdir, pipeline, task, trust, headless? }` | `Run`; without trust — `ERR_UNTRUSTED` (§7); `headless` — consent for headless steps (§3.5) |
 | `Runs { workdir }` | `Vec<Run>` (CLI; the UI reads runs from the project snapshot) |
 | `RunAction { workdir, run, verb, reason }` | `ok`; verb: `approve`, `reject`, `retry`, `skip`, `pause`, `resume`, `abort`; `reason` for `reject` |
+| `RunReplay { workdir, run, step, feedback }` | `ok`: runs again from step index `step` (§4.1); empty `feedback` — none; needs `cap::RUN_REPLAY` |
 | `RunDelete { workdir, run }` | `ok`: deletes step assignments (and `prev_assignment`), worktree per `remove_worktree` rules, run directory |
 | `Handoff { name, blocked }` | `ok` after `run.json` is written (§4) |
 
@@ -387,9 +426,15 @@ role args from `roles.json` (G11 → A4).
 
 Implemented per mockup `docs/ui/mockup/pipeline.html` (#177, U1–U6):
 - runs and pipelines arrive in `ProjectSnapshot`; the UI makes no separate `Runs` request;
-- **Pipelines** tab: list with parse errors, graph preview, start with task, trust modal;
-- **run screen**: step graph (nodes are widgets in `row!`, edges and loop-back arcs are a canvas beneath
-  them), step panel, `RunAction` buttons;
+- **Pipelines** tab: searchable sidebar with the last run's state and parse errors, graph preview,
+  start with task, trust modal, Step Inspector;
+- **Step Inspector**: a draft of the step's fields (`pipeline_studio::StepDraft`). Save reads the TOML
+  from the node, sets the changed keys with `toml_edit` (`apply_draft`), runs `parse` on the result,
+  and only then writes it. `join` is written on every member of the group, as the engine reads
+  the first one's;
+- **run screen**: step graph (nodes are widgets, one column per step or `parallel` group; edges, group
+  frames, and loop-back arcs are a canvas beneath them), step panel, `RunAction` buttons, replay (§4.1),
+  spend (§4.2), and merged findings whose `path:line` opens in the Files editor;
 - a run is **one row** in the sessions table;
 - **needs-me from two sources**: sessions and runs (`RunState::Paused` or a current `Gate`) with
   Approve / Reject or Retry / Skip / Abort buttons;

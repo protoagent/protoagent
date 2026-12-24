@@ -114,9 +114,14 @@ Header: breadcrumb, name, path. Tabs (`ProjectTab`): **Sessions · Roles · Pipe
 - **Roles**: project roles, `+ New role`, role editor (launch options, skill/command/agent token
   pills, and project hook `--settings` toggles). Role rows display clickable R2 category-tinted
   entity pills (skills, hooks, model, effort, worktree) and red missing-reference diagnostics.
-- **Pipelines** (`views/run.rs`): project pipelines (`Edit TOML`), clickable entity cross-links
-  for resolved roles/skills/hooks, task input and `Run`, steps, list of runs, and a `Project entities`
-  card linking to `Config` and individual files. Empty — "No pipelines yet".
+- **Pipelines** (`views/run.rs`): master-detail. Sidebar (250px, own scroll): `+ New`, search, and a
+  row per pipeline — name, step count, mark of its last run, or `invalid TOML` with the error mark.
+  Detail: `Edit TOML`, clickable entity cross-links for resolved roles/skills/hooks, task input and
+  `Run`, the graph, list of runs, commands, and a `Project entities` card linking to `Config` and
+  individual files; `+ New` shows the Create panel there. A click on a step opens the Step
+  Inspector: client, model (free text and catalog chips), timeout, on fail, verdict, sandbox,
+  parallel group, and join; `Save` writes the changed fields into the TOML, `Revert` drops them.
+  Empty — "No pipelines yet" beside the sidebar.
 - **Config** (`views/project/config.rs`, `app/config.rs`): clicking the `Config` tab in the Project
   bar (or `Open Config` in Pipelines) opens a per-project `:config:<path>` `Workspace` tool tab
   with independent state (`App::configs`). 2-column layout with a `204px` category sidebar
@@ -140,12 +145,18 @@ Header: breadcrumb, name, path. Tabs (`ProjectTab`): **Sessions · Roles · Pipe
 ### 4.3 Run (pipeline run screen)
 Mockup `docs/ui/mockup/pipeline.html`, code `views/run.rs`, `components/pipeline.rs`,
 `pipeline_view.rs`, `app/runs.rs`.
-- Breadcrumb `Pipelines / <pipeline>`, run metadata, `Pause` / `Abort`.
-- Graph: steps in a single row (agent, command, gate), back-edges as arcs below, current step
-  highlighted; state-colored border only when the step is waiting on me. No animation (`SYSTEM.md` §9).
+- Breadcrumb `Pipelines / <pipeline>`, run metadata with the spend (`$1.23 of $5.00`), `Pause` /
+  `Abort`.
+- Graph: one column per step (agent, command, gate); the members of a `parallel` group are stacked in
+  a dashed frame `parallel: <group>` where the edges fork and join; back-edges as arcs below the
+  tallest column, current step highlighted; a finished step shows its time and cost; state-colored border only when the step is waiting on me. No animation (`SYSTEM.md` §9).
 - Current step panel: gate — `Approve` / `Reject…` and handoff; failed step — `Retry` /
   `Skip` / `Open terminal` and output tail; paused — `Resume`; terminal state — "Run finished / aborted /
   failed". Alongside — step history.
+- A picked step of a run that is paused or over: `Replay from here`.
+- Merged findings: filter chips, `Dismiss`, `path:line` opens the file at that line in the run's
+  worktree, `Fix selected` replays the run from the fixing step with the shown findings as feedback;
+  disabled, with the reason, while the run cannot replay.
 - The same block opens as a card from the queue (run peek).
 
 ### 4.4 Terminal (embedded; tab groups, like VS Code editor groups)

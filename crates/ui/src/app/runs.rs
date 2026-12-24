@@ -1,8 +1,9 @@
 //! Pipeline runs: the run screen's actions and the Pipelines tab. Daemon calls run in `perform`.
 
 use crate::*;
+use protoagent_core::pipeline::Pipeline;
 use protoagent_protocol::{DaemonError, RunVerb, ERR_UNTRUSTED};
-use protoagent_ui_lib::pipeline_studio::{FindingsFilter, PipelinePreset};
+use protoagent_ui_lib::pipeline_studio::{apply_draft, FindingsFilter, PipelinePreset, StepDraft};
 use std::collections::BTreeSet;
 
 /// Run screen and Pipelines tab messages, `Msg::Run`.
@@ -38,6 +39,8 @@ pub enum RunMsg {
     },
     /// Pipelines tab: the pipeline shown
     Select(String),
+    /// Pipelines tab: the sidebar's search
+    Filter(String),
     /// Pipelines tab: the task of the next run
     Task(String),
     /// `trust`: the human confirmed the commands of the trust modal
@@ -63,10 +66,51 @@ pub enum RunMsg {
         project: ProjectKey,
     },
     /// Pipeline Studio `2B`: select a node in the preview graph to inspect
-    PickPreviewStep(Option<usize>),
+    PickPreviewStep(ProjectKey, Option<usize>),
+    /// Step Inspector: the fields as the human changed them
+    EditStep(StepDraft),
+    /// writes the changed fields into the pipeline's TOML
+    SaveStep,
+    /// the pipeline as saved, or why not; `sent` is the draft that was written
+    StepSaved {
+        project: ProjectKey,
+        pipeline: String,
+        sent: StepDraft,
+        result: Result<Box<Pipeline>, String>,
+    },
+    /// runs the steps from `step` on again; `feedback` goes to its agent
+    Replay {
+        project: ProjectKey,
+        run: String,
+        step: usize,
+        feedback: String,
+    },
+    Replayed {
+        project: ProjectKey,
+        run: String,
+        result: Result<(), String>,
+    },
     /// Pipeline Studio `3B`: filter or dismiss findings in the run screen's Merged Findings card
     SetFindingsFilter(FindingsFilter),
     ToggleDismissFinding(String, usize),
+}
+
+/// The step the Step Inspector edits.
+pub struct StepEdit {
+    pub project: ProjectKey,
+    pub pipeline: String,
+    /// the step as the inspector read it
+    pub base: StepDraft,
+    pub draft: StepDraft,
+    pub saving: bool,
+    /// why the last save was refused
+    pub error: String,
+}
+
+impl StepEdit {
+    pub fn of(&self, project: &ProjectKey, pipeline: &str) -> bool {
+        self.project == *project && self.pipeline == pipeline
+    }
 }
 
 /// Run screen and Pipelines tab state of the window.
@@ -75,6 +119,8 @@ pub struct RunsUi {
     pub sel: Option<usize>,
     /// the pipeline shown on the Pipelines tab
     pub pipeline: Option<String>,
+    /// search text of the pipelines sidebar
+    pub filter: String,
     pub task: String,
     /// a `RunStart` is on its way
     pub starting: bool,
@@ -91,6 +137,8 @@ pub struct RunsUi {
     pub preview_sel: Option<usize>,
     /// Cached preflight diagnostics for `preview_sel` (computed on selection, never in `view()`).
     pub preview_issues: Vec<String>,
+    /// Unsaved fields of `preview_sel`.
+    pub edit: Option<StepEdit>,
     /// Pipeline Studio `3B`: active filter and dismissed `(run_id, idx)` pairs in Merged Findings
     pub findings_filter: FindingsFilter,
     pub dismissed_findings: BTreeSet<(String, usize)>,
@@ -101,6 +149,7 @@ impl Default for RunsUi {
         Self {
             sel: None,
             pipeline: None,
+            filter: String::new(),
             task: String::new(),
             starting: false,
             tail: (String::new(), Vec::new()),
@@ -110,10 +159,43 @@ impl Default for RunsUi {
             new_preset: PipelinePreset::ParallelAuditAndFix,
             preview_sel: None,
             preview_issues: Vec::new(),
+            edit: None,
             findings_filter: FindingsFilter::default(),
             dismissed_findings: BTreeSet::new(),
         }
     }
+}
+
+impl RunsUi {
+    /// The pipeline the tab shows for `p`: the picked one, else the first.
+    pub fn shown<'a>(&'a self, p: &'a ProjectState) -> Option<&'a str> {
+        (self.pipeline.as_deref())
+            .filter(|s| p.pipelines.iter().any(|(n, _)| n == s))
+            .or_else(|| p.pipelines.first().map(|(n, _)| n.as_str()))
+    }
+
+    fn clear_preview(&mut self) {
+        self.preview_sel = None;
+        self.preview_issues.clear();
+        self.edit = None;
+    }
+}
+
+/// The project's profiles as preflight and the step pills take them.
+pub(crate) fn known_profiles(p: &ProjectState) -> Vec<protoagent_core::profiles::Profile> {
+    use protoagent_core::profiles::Profile;
+    let known = |name: &str| {
+        Profile::builtin(name).unwrap_or_else(|| Profile {
+            name: name.into(),
+            ..Default::default()
+        })
+    };
+    p.profiles.iter().map(|i| known(&i.name)).collect()
+}
+
+/// A pipeline's file in the project at `path`.
+pub(crate) fn toml_path(path: &str, name: &str) -> String {
+    format!("{path}/.protoagent/pipelines/{name}.toml")
 }
 
 /// Lines of a step session's tail on the run screen.
@@ -182,14 +264,18 @@ impl App {
             }
             RunMsg::Back { project, pipeline } => {
                 self.project_tab = ProjectTab::Pipelines;
+                self.runs.clear_preview();
                 self.runs.pipeline = Some(pipeline);
                 Task::done(Msg::Nav(NavMsg::OpenProject(project)))
             }
             RunMsg::Select(p) => {
                 self.runs.pipeline = Some(p);
-                self.runs.preview_sel = None;
-                self.runs.preview_issues.clear();
+                self.runs.clear_preview();
                 self.runs.creating = false;
+                Task::none()
+            }
+            RunMsg::Filter(q) => {
+                self.runs.filter = q;
                 Task::none()
             }
             RunMsg::Task(t) => {
@@ -262,8 +348,7 @@ impl App {
             }
             RunMsg::OpenCreate => {
                 self.runs.creating = true;
-                self.runs.preview_sel = None;
-                self.runs.preview_issues.clear();
+                self.runs.clear_preview();
                 if self.runs.new_name.is_empty() {
                     self.runs.new_name = "parallel-audit".into();
                 }
@@ -292,11 +377,11 @@ impl App {
                     return Task::none();
                 }
                 let content = self.runs.new_preset.to_toml(&slug);
-                let file_path = format!("{}/.protoagent/pipelines/{slug}.toml", project.path);
+                let file_path = toml_path(&project.path, &slug);
                 let d = Daemon::for_node(&project.node);
                 self.runs.creating = false;
                 self.runs.pipeline = Some(slug.clone());
-                self.runs.preview_sel = None;
+                self.runs.clear_preview();
                 let refresh = self.refresh(&project);
                 let msg = format!("created pipeline {slug}.toml");
                 perform(
@@ -308,50 +393,95 @@ impl App {
                 )
                 .chain(refresh)
             }
-            RunMsg::PickPreviewStep(idx) => {
+            RunMsg::PickPreviewStep(project, idx) => {
+                self.runs.clear_preview();
                 self.runs.preview_sel = idx;
-                self.runs.preview_issues.clear();
-                let pk = match &self.screen {
-                    Screen::Project(pk) => Some(pk),
-                    _ => None,
-                };
-                if let (Some(i), Some(pk)) = (idx, pk) {
-                    if let Some(p) = self.states.get(pk) {
-                        let sel_name = self
-                            .runs
-                            .pipeline
-                            .as_deref()
-                            .filter(|s| p.pipelines.iter().any(|(n, _)| n == s))
-                            .or_else(|| p.pipelines.first().map(|(n, _)| n.as_str()));
-                        if let Some(Ok(spec)) = sel_name
-                            .and_then(|n| p.pipelines.iter().find(|(k, _)| k == n))
-                            .map(|(_, s)| s)
-                        {
-                            if let Some(step) = spec.steps.get(i) {
-                                let profiles: Vec<protoagent_core::profiles::Profile> = p
-                                    .profiles
-                                    .iter()
-                                    .map(|info| {
-                                        protoagent_core::profiles::Profile::builtin(&info.name)
-                                            .unwrap_or_else(|| protoagent_core::profiles::Profile {
-                                                name: info.name.clone(),
-                                                ..Default::default()
-                                            })
-                                    })
-                                    .collect();
-                                self.runs.preview_issues =
-                                    protoagent_core::pipeline::preflight::check_pipeline(
-                                        spec, &p.roles, &profiles,
-                                    )
-                                    .into_iter()
-                                    .filter(|issue| issue.step == step.id)
-                                    .map(|issue| issue.message)
-                                    .collect();
-                            }
-                        }
-                    }
+                self.load_step_edit(&project);
+                Task::none()
+            }
+            RunMsg::EditStep(draft) => {
+                if let Some(e) = &mut self.runs.edit {
+                    e.draft = draft;
+                    e.error.clear();
                 }
                 Task::none()
+            }
+            RunMsg::SaveStep => self.save_step(),
+            RunMsg::StepSaved {
+                project,
+                pipeline,
+                sent,
+                result,
+            } => {
+                let edit = (self.runs.edit.as_mut())
+                    .filter(|e| e.of(&project, &pipeline) && e.base.id == sent.id);
+                match result {
+                    Ok(spec) => {
+                        if let Some(e) = edit {
+                            e.saving = false;
+                            let i = spec.steps.iter().position(|s| s.id == sent.id);
+                            if let Some(now) = i.and_then(|i| StepDraft::of(&spec, i)) {
+                                // what was typed while the save ran stays
+                                if e.draft == sent {
+                                    e.draft = now.clone();
+                                }
+                                e.base = now;
+                            }
+                        }
+                        let slot = (self.states.get_mut(&project))
+                            .and_then(|p| p.pipelines.iter_mut().find(|(n, _)| *n == pipeline));
+                        if let Some((_, slot)) = slot {
+                            *slot = Ok(*spec);
+                        }
+                        self.runs.preview_issues = self.preview_issues(&project);
+                        self.push_event(&format!("saved {} in {pipeline}.toml", sent.id), None);
+                        self.refresh(&project)
+                    }
+                    Err(why) => {
+                        match edit {
+                            Some(e) => (e.saving, e.error) = (false, why),
+                            None => self.push_event(&format!("error: {why}"), None),
+                        }
+                        Task::none()
+                    }
+                }
+            }
+            RunMsg::Replay {
+                project,
+                run,
+                step,
+                feedback,
+            } => {
+                let d = Daemon::for_node(&project.node);
+                let (path, id) = (project.path.clone(), run.clone());
+                perform(
+                    move || {
+                        d.with_conn(|c| c.run_replay(&path, &id, step, &feedback))
+                            .map_err(|e| format!("{e:#}"))
+                    },
+                    move |result| {
+                        Msg::Run(RunMsg::Replayed {
+                            project,
+                            run,
+                            result,
+                        })
+                    },
+                )
+            }
+            RunMsg::Replayed {
+                project,
+                run,
+                result,
+            } => {
+                if let Err(e) = result {
+                    self.push_event(&format!("error: {e}"), None);
+                    return Task::none();
+                }
+                self.runs.sel = None;
+                // the next pass numbers its findings anew
+                self.runs.dismissed_findings.retain(|(id, _)| *id != run);
+                self.push_event(&format!("replaying run {run}"), None);
+                self.refresh(&project)
             }
             RunMsg::SetFindingsFilter(f) => {
                 self.runs.findings_filter = f;
@@ -365,6 +495,84 @@ impl App {
                 Task::none()
             }
         }
+    }
+
+    /// The pipeline the tab shows for `project`, if its TOML parses.
+    fn preview_spec(&self, project: &ProjectKey) -> Option<(&ProjectState, &str, &Pipeline)> {
+        let p = self.states.get(project)?;
+        let name = self.runs.shown(p)?;
+        let (_, spec) = p.pipelines.iter().find(|(n, _)| n == name)?;
+        Some((p, name, spec.as_ref().ok()?))
+    }
+
+    /// Fills the Step Inspector for `preview_sel`: its fields and the preflight diagnostics.
+    fn load_step_edit(&mut self, project: &ProjectKey) {
+        self.runs.edit = self.runs.preview_sel.and_then(|i| {
+            let (_, name, spec) = self.preview_spec(project)?;
+            let base = StepDraft::of(spec, i)?;
+            Some(StepEdit {
+                project: project.clone(),
+                pipeline: name.to_owned(),
+                draft: base.clone(),
+                base,
+                saving: false,
+                error: String::new(),
+            })
+        });
+        self.runs.preview_issues = self.preview_issues(project);
+    }
+
+    /// Preflight diagnostics of the picked step. Looks at `PATH`: never from `view()`.
+    fn preview_issues(&self, project: &ProjectKey) -> Vec<String> {
+        let shown = self.runs.preview_sel.zip(self.preview_spec(project));
+        let Some((i, (p, _, spec))) = shown else {
+            return Vec::new();
+        };
+        let Some(step) = spec.steps.get(i) else {
+            return Vec::new();
+        };
+        let profiles = known_profiles(p);
+        protoagent_core::pipeline::preflight::check_pipeline(spec, &p.roles, &profiles)
+            .into_iter()
+            .filter(|issue| issue.step == step.id)
+            .map(|issue| issue.message)
+            .collect()
+    }
+
+    /// Writes the inspector's changed fields into the TOML as it is on the node now.
+    fn save_step(&mut self) -> Task<Msg> {
+        let Some(e) = (self.runs.edit.as_mut()).filter(|e| !e.saving && e.draft != e.base) else {
+            return Task::none();
+        };
+        e.saving = true;
+        e.error.clear();
+        let (project, pipeline) = (e.project.clone(), e.pipeline.clone());
+        let (base, sent) = (e.base.clone(), e.draft.clone());
+        let roles = (self.states.get(&project)).map_or_else(Vec::new, |p| p.roles.clone());
+        let d = Daemon::for_node(&project.node);
+        let path = toml_path(&project.path, &pipeline);
+        let new = sent.clone();
+        perform(
+            move || {
+                d.with_conn(|c| {
+                    let mut raw = Vec::new();
+                    c.read_file(&path, &mut raw)?;
+                    let (text, spec) = apply_draft(&String::from_utf8(raw)?, &roles, &base, &new)
+                        .map_err(anyhow::Error::msg)?;
+                    c.write_file(&path, text.as_bytes(), None)?;
+                    Ok(Box::new(spec))
+                })
+                .map_err(|e| format!("{e:#}"))
+            },
+            move |result| {
+                Msg::Run(RunMsg::StepSaved {
+                    project,
+                    pipeline,
+                    sent,
+                    result,
+                })
+            },
+        )
     }
 
     /// The run on the screen with the step its panel shows.
@@ -462,5 +670,112 @@ impl App {
             },
             |(id, lines)| Msg::Run(RunMsg::Tail(id, lines)),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protoagent_core::pipeline::parse;
+
+    const FILE: &str = "name = \"p\"\n[[step]]\nid = \"code\"\nagent = \"claude\"\n";
+
+    /// Two projects whose first pipeline has a step of the same name; the first one's is picked.
+    fn picked() -> (App, ProjectKey, ProjectKey) {
+        let mut app = App::default();
+        let mut add = |path: &str| {
+            let st = ProjectState {
+                path: path.into(),
+                pipelines: vec![("p".into(), Ok(parse(FILE, &[]).unwrap()))],
+                ..Default::default()
+            };
+            let key = st.key();
+            app.states.insert(key.clone(), st);
+            key
+        };
+        let (a, b) = (add("/a"), add("/b"));
+        let _ = app.handle_runs(RunMsg::PickPreviewStep(a.clone(), Some(0)));
+        (app, a, b)
+    }
+
+    fn edit(app: &mut App, model: &str) -> StepDraft {
+        let mut d = app
+            .runs
+            .edit
+            .as_ref()
+            .expect("a step is picked")
+            .draft
+            .clone();
+        d.model = model.into();
+        let _ = app.handle_runs(RunMsg::EditStep(d.clone()));
+        d
+    }
+
+    #[test]
+    fn a_saved_step_becomes_the_base_and_keeps_later_typing() {
+        let (mut app, a, _) = picked();
+        let sent = edit(&mut app, "opus");
+        let _ = app.handle_runs(RunMsg::SaveStep);
+        assert!(app.runs.edit.as_ref().unwrap().saving);
+        edit(&mut app, "sonnet");
+        let toml = format!("{FILE}model = \"opus\"\n");
+        let _ = app.handle_runs(RunMsg::StepSaved {
+            project: a.clone(),
+            pipeline: "p".into(),
+            sent,
+            result: Ok(Box::new(parse(&toml, &[]).unwrap())),
+        });
+        let e = app.runs.edit.as_ref().unwrap();
+        assert!(!e.saving);
+        assert_eq!(
+            (e.base.model.as_str(), e.draft.model.as_str()),
+            ("opus", "sonnet")
+        );
+        let spec = app.states[&a].pipelines[0].1.as_ref().unwrap();
+        assert_eq!(spec.steps[0].model.as_deref(), Some("opus"));
+    }
+
+    #[test]
+    fn a_refused_save_keeps_the_draft_and_says_why() {
+        let (mut app, a, b) = picked();
+        let sent = edit(&mut app, "opus");
+        let _ = app.handle_runs(RunMsg::SaveStep);
+        let answer = |project: &ProjectKey| RunMsg::StepSaved {
+            project: project.clone(),
+            pipeline: "p".into(),
+            sent: sent.clone(),
+            result: Err("no".into()),
+        };
+        let _ = app.handle_runs(answer(&b));
+        assert!(
+            app.runs.edit.as_ref().unwrap().saving,
+            "another project's answer"
+        );
+        let _ = app.handle_runs(answer(&a));
+        let e = app.runs.edit.as_ref().unwrap();
+        assert_eq!((e.saving, e.error.as_str(), &e.draft), (false, "no", &sent));
+        assert!(!e.of(&b, "p"), "the other project does not show this draft");
+        let _ = app.handle_runs(RunMsg::Select("p".into()));
+        assert!(app.runs.edit.is_none());
+    }
+
+    #[test]
+    fn a_replay_forgets_the_dismissed_findings_of_its_run() {
+        let (mut app, a, _) = picked();
+        app.runs.sel = Some(1);
+        for run in ["r1", "r2"] {
+            let _ = app.handle_runs(RunMsg::ToggleDismissFinding(run.into(), 0));
+        }
+        let answer = |result| RunMsg::Replayed {
+            project: a.clone(),
+            run: "r1".into(),
+            result,
+        };
+        let _ = app.handle_runs(answer(Err("busy".into())));
+        assert_eq!(app.runs.dismissed_findings.len(), 2, "nothing was replayed");
+        let _ = app.handle_runs(answer(Ok(())));
+        assert_eq!(app.runs.sel, None);
+        let left: Vec<_> = app.runs.dismissed_findings.iter().collect();
+        assert_eq!(left, [&("r2".to_string(), 0)]);
     }
 }

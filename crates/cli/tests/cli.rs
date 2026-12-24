@@ -61,6 +61,18 @@ fn daemon_bin() -> &'static Path {
     })
 }
 
+/// `bin` without the `PROTOAGENT_*` of a session these tests may run in: a step session's
+/// `PROTOAGENT_CTL` would send the CLI to the real daemon.
+fn hermetic(bin: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(bin);
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("PROTOAGENT_") {
+            cmd.env_remove(k);
+        }
+    }
+    cmd
+}
+
 /// A temp home + project dir; stops the daemon on drop, whatever the test did.
 struct Cleanup {
     root: PathBuf,
@@ -87,10 +99,9 @@ impl Cleanup {
     /// The real daemon on this home, as `client::spawn_daemon` starts it.
     fn start_daemon(&mut self) {
         let err = std::fs::File::create(self.home().join("daemon.err")).unwrap();
-        let child = Command::new(daemon_bin())
+        let child = hermetic(daemon_bin())
             .env("PROTOAGENT_HOME", self.home())
             .env("HOME", &self.root)
-            .env_remove("PROTOAGENT_RESUME_ON_START")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(err)
@@ -108,12 +119,11 @@ impl Cleanup {
 
     /// `protoagent <args>` in `dir` on this home.
     fn run(&self, dir: &Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_protoagent"))
+        hermetic(env!("CARGO_BIN_EXE_protoagent"))
             .args(args)
             .current_dir(dir)
             .env("PROTOAGENT_HOME", self.home())
             .env("HOME", &self.root)
-            .env_remove("PROTOAGENT_SESSION")
             .stdin(Stdio::null())
             .output()
             .unwrap()
@@ -317,12 +327,11 @@ fn run_of_a_missing_pipeline_names_its_file() {
 fn handoff_waits_for_ack_and_exits_nonzero_on_failure() {
     let mut t = Cleanup::new("handoff");
     let handoff = |t: &Cleanup, session: Option<&str>| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_protoagent"));
+        let mut cmd = hermetic(env!("CARGO_BIN_EXE_protoagent"));
         cmd.args(["handoff", "--blocked", "why"])
             .current_dir(t.proj())
             .env("PROTOAGENT_HOME", t.home())
             .env("HOME", &t.root)
-            .env_remove("PROTOAGENT_SESSION")
             .stdin(Stdio::null());
         if let Some(s) = session {
             cmd.env("PROTOAGENT_SESSION", s);
@@ -378,7 +387,7 @@ fn handoff_verdict_validation_and_old_daemon_cap_check() {
     let rd = t.proj().join(".protoagent/runs/r1");
     std::fs::create_dir_all(&rd).unwrap();
     let run_cli = |args: &[&str]| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_protoagent"));
+        let mut cmd = hermetic(env!("CARGO_BIN_EXE_protoagent"));
         cmd.args(args)
             .current_dir(t.proj())
             .env("PROTOAGENT_HOME", t.home())
@@ -491,12 +500,11 @@ fn log_streams_live_output_after_tail_end_until_status() {
         std::thread::sleep(Duration::from_millis(25));
     }
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_protoagent"))
+    let mut child = hermetic(env!("CARGO_BIN_EXE_protoagent"))
         .args(["log", "logtest"])
         .current_dir(t.proj())
         .env("PROTOAGENT_HOME", t.home())
         .env("HOME", &t.root)
-        .env_remove("PROTOAGENT_SESSION")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

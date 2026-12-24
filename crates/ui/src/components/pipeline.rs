@@ -1,19 +1,22 @@
-//! PipelineGraph (docs/ui/mockup/pipeline.html): step nodes are widgets in one row; only the
-//! edges and the loop-back arcs are a canvas under them. Nothing here ticks (SYSTEM.md §9):
+//! PipelineGraph (docs/ui/mockup/pipeline.html): step nodes are widgets, one column per step or
+//! `parallel` group; only the edges, the group frames and the loop-back arcs are a canvas under
+//! them. Nothing here ticks (SYSTEM.md §9):
 //! the graph redraws when the run it is built from changes.
 
 use super::primitives::surface;
 use super::state::{state_mark, state_word};
-use super::text::{fit, t};
+use super::text::{cut, fit, t};
 use crate::model::SessionState;
-use crate::pipeline_view::{graph_height, node_x, Arc, Look, NodeKind, NodeView, NODE_GAP};
-use crate::pipeline_view::{NODE_H, NODE_W};
+use crate::pipeline_view::{graph_height, layout, Arc, Edge, Layout, Look, NodeKind, NodeView};
+use crate::pipeline_view::{NODE_H, NODE_W, ROW_GAP};
 use crate::theme::{
     CANVAS, DECOR, ERR, FG, FG_2, FG_3, LINE, LINE_2, MONO, RAISED, RUN, R_L, SANS, SANS_SEMI, SP1,
     SP2, SP3, SP_S, T_BODY, T_META, WAIT,
 };
 use iced::widget::{button, canvas, column, container, row, space, stack};
-use iced::{mouse, Alignment, Background, Border, Element, Length, Point, Rectangle};
+use iced::{
+    mouse, Alignment, Background, Border, Element, Length, Padding, Point, Rectangle, Size,
+};
 
 /// The graph of a run (`pipeline_view::nodes` / `arcs`) or of a pipeline preview
 /// (`preview_nodes` / `preview_arcs`). `sel` rings a step the user picked; `pick` is the
@@ -24,31 +27,35 @@ pub fn pipeline_graph<'a, M: Clone + 'a>(
     sel: Option<usize>,
     pick: impl Fn(usize) -> M,
 ) -> Element<'a, M> {
-    let w = node_x(nodes.len().saturating_sub(1)) + NODE_W;
-    let h = graph_height(arcs.len());
+    let l = layout(nodes);
+    let (w, h) = (l.w, graph_height(l.h, arcs.len()));
+    let mut line = row![];
+    let mut x = 0.0;
+    for c in &l.columns {
+        let (left, top) = l.nodes[c.start];
+        line = line.push(space::horizontal().width(left - x));
+        x = left + NODE_W;
+        let col = column(
+            c.clone()
+                .map(|i| node(&nodes[i], sel == Some(i), pick(i)))
+                .collect::<Vec<_>>(),
+        );
+        line = line.push(container(col.spacing(ROW_GAP)).padding(Padding::ZERO.top(top)));
+    }
     // a loop is live while the run is on a step; a finished run or a preview shows it quiet
     let live = nodes.iter().any(|n| matches!(n.look, Look::Current(_)));
     let wires = Wires {
-        // an edge is walked once the step it leads to was reached
-        reached: nodes
-            .iter()
-            .skip(1)
-            .map(|n| n.look != Look::Pending)
-            .collect(),
+        reached: nodes.iter().map(|n| n.look != Look::Pending).collect(),
         arcs: arcs
             .iter()
             .map(|a| (*a, arc_label(a, nodes.get(a.to))))
             .collect(),
         live,
+        l,
     };
-    let row = row(nodes
-        .iter()
-        .enumerate()
-        .map(|(i, n)| node(n, sel == Some(i), pick(i))))
-    .spacing(NODE_GAP);
     stack![
         canvas(wires).width(w).height(h),
-        container(row).width(w).height(h)
+        container(line).width(w).height(h)
     ]
     .into()
 }
@@ -61,6 +68,14 @@ fn arc_label(a: &Arc, to: Option<&NodeView>) -> String {
         (r, Some((_, max))) if max > 0 && r >= max => format!("on_fail · {max} of {max} used"),
         (1, _) => "on_fail · 1 return".into(),
         (r, _) => format!("on_fail · {r} returns"),
+    }
+}
+
+/// `10m`, with what the step spent once its agent reported it: `10m · $0.12`.
+fn done_line(n: &NodeView) -> String {
+    match &n.cost {
+        Some(c) => format!("{} · {c}", n.line2),
+        None => n.line2.clone(),
     }
 }
 
@@ -87,7 +102,7 @@ fn node<'a, M: Clone + 'a>(n: &NodeView, sel: bool, msg: M) -> Element<'a, M> {
         Look::Pending => t(n.line2.clone(), T_META, FG_3).into(),
         Look::Done => row![
             state_mark(SessionState::Done),
-            t(n.line2.clone(), T_META, FG_3)
+            t(done_line(n), T_META, FG_3)
         ]
         .spacing(SP_S)
         .align_y(Alignment::Center)
@@ -190,8 +205,10 @@ fn glyph<'a, M: 'a>(kind: &NodeKind, pending: bool) -> Element<'a, M> {
     }
 }
 
-/// Edges between the nodes and the loop-back arcs below them; neutral colours only.
+/// Edges between the nodes, the group frames and the loop-back arcs below; neutral colours only.
 struct Wires {
+    l: Layout,
+    /// per node: an edge is walked once the step it leads to was reached
     reached: Vec<bool>,
     arcs: Vec<(Arc, String)>,
     live: bool,
@@ -211,18 +228,48 @@ impl<M> canvas::Program<M> for Wires {
         use canvas::{LineDash, Path, Stroke};
         let mut f = canvas::Frame::new(renderer, b.size());
         let stroke = |c| Stroke::default().with_color(c).with_width(1.5);
-        let y = NODE_H / 2.0;
-        for (i, &reached) in self.reached.iter().enumerate() {
-            let (x1, x2) = (node_x(i) + NODE_W, node_x(i + 1) - 6.0);
+        let dash = LineDash {
+            segments: &[4.0, 4.0],
+            offset: 0,
+        };
+        for g in &self.l.frames {
+            let mut s = Stroke::default().with_color(LINE_2).with_width(1.0);
+            s.line_dash = dash;
+            let (at, size) = (Point::new(g.x, g.y), Size::new(g.w, g.h));
+            f.stroke(&Path::rounded_rectangle(at, size, R_L.into()), s);
+            f.fill_text(canvas::Text {
+                content: cut(&g.label, g.w, T_META, SANS),
+                position: Point::new(g.x, g.y - SP1),
+                color: FG_3,
+                size: T_META.into(),
+                font: SANS,
+                align_y: iced::alignment::Vertical::Bottom,
+                ..Default::default()
+            });
+        }
+        // edges of a fork share a stretch: the walked ones are drawn over the others
+        let mut edges: Vec<(Edge, bool)> = (self.l.edges.iter())
+            .map(|e| (*e, self.reached[e.to]))
+            .collect();
+        edges.sort_by_key(|&(_, reached)| reached);
+        for (e, reached) in edges {
+            let ((x1, y1), (x2, y)) = (e.start, (e.end.0 - 6.0, e.end.1));
             let c = if reached { DECOR } else { LINE_2 };
             let mut s = stroke(c);
             if !reached {
-                s.line_dash = LineDash {
-                    segments: &[4.0, 4.0],
-                    offset: 0,
-                };
+                s.line_dash = dash;
             }
-            f.stroke(&Path::line(Point::new(x1, y), Point::new(x2, y)), s);
+            let path = if y1 == y {
+                Path::line(Point::new(x1, y), Point::new(x2, y))
+            } else {
+                Path::new(|p| {
+                    p.move_to(Point::new(x1, y1));
+                    p.line_to(Point::new(e.mid, y1));
+                    p.line_to(Point::new(e.mid, y));
+                    p.line_to(Point::new(x2, y));
+                })
+            };
+            f.stroke(&path, s);
             f.fill(
                 &Path::new(|p| {
                     p.move_to(Point::new(x2, y - 4.0));
@@ -237,24 +284,28 @@ impl<M> canvas::Program<M> for Wires {
         let n = self.arcs.len() as f32;
         for (k, (a, label)) in self.arcs.iter().enumerate() {
             let spread = (k as f32 - (n - 1.0) / 2.0) * 16.0;
-            let xa = node_x(a.from) + NODE_W / 2.0;
-            let xb = node_x(a.to) + NODE_W / 2.0 + spread;
-            let (y0, y1) = (NODE_H + 2.0, NODE_H + 20.0 + k as f32 * 14.0);
+            let (Some(from), Some(to)) = (self.l.nodes.get(a.from), self.l.nodes.get(a.to)) else {
+                continue;
+            };
+            let xa = from.0 + NODE_W / 2.0;
+            let xb = to.0 + NODE_W / 2.0 + spread;
+            let (ya, yb) = (self.l.foot[a.from] + 2.0, self.l.foot[a.to] + 2.0);
+            let y1 = self.l.h + 20.0 + k as f32 * 14.0;
             let c = if self.live { FG_3 } else { LINE_2 };
             let path = Path::new(|p| {
-                p.move_to(Point::new(xa, y0));
+                p.move_to(Point::new(xa, ya));
                 p.line_to(Point::new(xa, y1 - 8.0));
                 p.quadratic_curve_to(Point::new(xa, y1), Point::new(xa - 8.0, y1));
                 p.line_to(Point::new(xb + 8.0, y1));
                 p.quadratic_curve_to(Point::new(xb, y1), Point::new(xb, y1 - 8.0));
-                p.line_to(Point::new(xb, y0 + 6.0));
+                p.line_to(Point::new(xb, yb + 6.0));
             });
             f.stroke(&path, stroke(c));
             f.fill(
                 &Path::new(|p| {
-                    p.move_to(Point::new(xb - 4.0, y0 + 6.0));
-                    p.line_to(Point::new(xb, y0));
-                    p.line_to(Point::new(xb + 4.0, y0 + 6.0));
+                    p.move_to(Point::new(xb - 4.0, yb + 6.0));
+                    p.line_to(Point::new(xb, yb));
+                    p.line_to(Point::new(xb + 4.0, yb + 6.0));
                     p.close();
                 }),
                 c,
@@ -292,6 +343,7 @@ mod tests {
             verdict_label: None,
             stale: false,
             sandbox: None,
+            cost: None,
         }
     }
 

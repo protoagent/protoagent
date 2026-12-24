@@ -214,6 +214,16 @@ pub fn area<'a, M: Clone + 'a>(
         .on_press(msg)
 }
 
+/// A mono `path:line` that opens the place; quiet until hovered.
+pub fn link<'a, M: Clone + 'a>(label: &str, msg: M) -> Element<'a, M> {
+    area(
+        container(super::text::id(label.to_string(), FG_2)).padding([0.0, SP1]),
+        false,
+        msg,
+    )
+    .into()
+}
+
 /// filter pill with an optional count
 pub fn chip<'a, M: Clone + 'a>(label: &str, n: Option<usize>, on: bool, msg: M) -> Element<'a, M> {
     let fg = if on { CANVAS } else { FG_2 };

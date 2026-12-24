@@ -56,9 +56,14 @@ Start a run:
 protoagent run quick "add --json flag to status command" --trust
 ```
 
-You can also start, trust, inspect, approve/reject/skip, pause/resume, retry, and abort runs
-directly in the UI **Pipelines** tab. There is no visual node-graph editor by design: TOML stays
-the single source of truth (edit it in the UI file editor or ask an agent session to author it).
+You can also start, trust, inspect, approve/reject/skip, pause/resume, retry, replay, and abort
+runs directly in the UI **Pipelines** tab. TOML stays the single source of truth: click a step in
+the graph to change its client, model, sandbox, verdict, parallel group, join, `on_fail`, or timeout,
+and **Save** writes only the changed keys into the file, keeping comments and layout. Steps are
+added, removed, and reordered in the TOML itself (in the UI file editor, or by an agent session).
+
+A save changes the trusted TOML (§3): a live run of that pipeline pauses before its next step. A run
+keeps the pipeline it started with; the edit applies to new runs.
 
 ---
 
@@ -301,3 +306,45 @@ Key rules:
   within `±3` lines and marks multi-client hits as `consensus`.
 - **Preflight:** `core::pipeline::preflight::check_pipeline` validates profiles, roles, client
   binaries in `PATH`, and OS sandbox runtime availability before starting a run.
+
+---
+
+## 10. Replay From a Step
+
+A run that is paused or over can run again from any step whose earlier steps are done: pick the
+step on the run screen and press **Replay from here**. There is no CLI command.
+
+- The picked step and everything after it start over; earlier steps keep their results. A member of a
+  `parallel` group replays the whole group.
+- Agent steps get their previous session back with a message to do the step again. Attempts start
+  from zero, and the `handoff-<step>.md` files of the replayed steps are deleted first.
+- The worktree is left as it is: replay does not undo what the earlier pass changed.
+- `max_minutes` and `max_usd` count from the replay.
+- The run keeps the pipeline it started with, so a TOML edited since does not apply.
+- **Fix selected** in the *Merged findings* card is a replay with feedback: it sends the findings
+  that the filter shows and you have not dismissed to the picked agent step, or else to the step the
+  run itself would fix them in.
+- A daemon without `cap::RUN_REPLAY` refuses with a request to update it.
+
+---
+
+## 11. Cost and `max_usd`
+
+The run header, the graph nodes, and the step panel show what the step sessions reported. A limit
+in the pipeline fails the run and stops its sessions once it is exceeded:
+
+```toml
+name = "feature"
+max_usd = 5.0
+```
+
+`max_usd` is a circuit breaker on **reported** cost, not a hard cap:
+
+| Step | When its cost is known |
+|---|---|
+| Claude, `headless = true` | at the end of every turn |
+| Claude in the terminal | only once its session ends, which for most steps is when the run is over |
+| codex, `agy`, opencode | never: only tokens are shown, and they do not count |
+
+So a turn in progress can overshoot the limit, and a pipeline of terminal steps is not stopped by
+it. Use `headless = true` on the steps the limit should guard.

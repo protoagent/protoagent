@@ -34,6 +34,8 @@ pub(crate) enum Msg {
     /// an event acknowledged once it is on disk: a handoff the agent was told is done must
     /// survive a `kill -9` right after
     Durable(PathBuf, Event, Sender<()>),
+    /// run again from a step: run.json, step index, feedback; the answer goes back on the channel
+    Replay(PathBuf, usize, String, Sender<anyhow::Result<()>>),
     /// stop and delete a run; the answer goes back on the channel
     Delete(PathBuf, Sender<anyhow::Result<()>>),
     /// the registry changed
@@ -175,6 +177,7 @@ impl Manager {
                     tree: String::new(),
                     skipped: false,
                     verdict: None,
+                    spend: Default::default(),
                 };
                 spec.steps.len()
             ],
@@ -192,6 +195,7 @@ impl Manager {
             held_secs: 0,
             held_since: String::new(),
             headless,
+            replay_base_usd: 0.0,
         };
         // the engine does not know this path yet, so it is not a second writer
         let path = dir.join("run.json");
@@ -235,6 +239,23 @@ impl Manager {
             RunVerb::Abort => Event::Abort,
         };
         self.engine.send(Msg::Event(path, ev))
+    }
+
+    /// Runs a paused or finished run again from step index `step`; `feedback` is what it has to
+    /// fix. An error says why the run cannot replay.
+    pub fn run_replay(
+        &self,
+        workdir: &str,
+        run: &str,
+        step: usize,
+        feedback: &str,
+    ) -> anyhow::Result<()> {
+        let path = run_file(&canonical(&self.reg.home, workdir)?, run)?;
+        let (tx, rx) = bounded(1);
+        self.engine
+            .send(Msg::Replay(path, step, feedback.trim().into(), tx))?;
+        rx.recv_timeout(Duration::from_secs(30))
+            .map_err(|_| anyhow::anyhow!("pipeline engine did not answer the replay"))?
     }
 
     pub fn run_delete(&self, workdir: &str, run: &str) -> anyhow::Result<()> {
