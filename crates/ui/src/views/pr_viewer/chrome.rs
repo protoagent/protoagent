@@ -38,7 +38,7 @@ pub(super) fn pr_header<'a>(app: &'a App, st: &'a PrTabState, ov: &'a PrOverview
     let meta_row = row![
         badge,
         row![
-            avatar(&ov.author),
+            user_avatar(&app.avatars, &ov.author),
             semi(ov.author.clone(), T_META, FG_2),
             t(opened_txt, T_META, FG_3),
         ]

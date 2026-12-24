@@ -178,7 +178,7 @@ fn sidebar_section<'a>(title: &'static str, content: El<'a>) -> El<'a> {
         .into()
 }
 
-fn overview_sidebar<'a>(ov: &'a PrOverview) -> El<'a> {
+fn overview_sidebar<'a>(avatars: &'a AvatarMap, ov: &'a PrOverview) -> El<'a> {
     // Latest review per reviewer
     let mut latest: BTreeMap<&str, &PrReview> = BTreeMap::new();
     for rv in &ov.reviews {
@@ -191,7 +191,7 @@ fn overview_sidebar<'a>(ov: &'a PrOverview) -> El<'a> {
         for rv in latest.values() {
             col = col.push(
                 row![
-                    avatar(&rv.author),
+                    user_avatar(avatars, &rv.author),
                     fit(rv.author.clone(), T_META, FG, SANS_SEMI),
                     pr_review_state_icon(&rv.state),
                 ]
@@ -283,7 +283,7 @@ fn overview_sidebar<'a>(ov: &'a PrOverview) -> El<'a> {
     }
     let mut av_row = Row::new().spacing(SP1).align_y(Alignment::Center);
     for p in &participants {
-        av_row = av_row.push(avatar(p));
+        av_row = av_row.push(user_avatar(avatars, p));
     }
     let participants_title = format!("{} participants", participants.len());
 
@@ -445,7 +445,11 @@ pub(super) fn thread_card<'a>(st: &'a PrTabState, th: &'a PrThread, show_loc: bo
         .into()
 }
 
-pub(super) fn overview_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
+pub(super) fn overview_tab<'a>(
+    avatars: &'a AvatarMap,
+    st: &'a PrTabState,
+    ov: &'a PrOverview,
+) -> El<'a> {
     let key = &st.key;
     let tinted_header = true;
     let review_alpha = 0.55;
@@ -461,7 +465,7 @@ pub(super) fn overview_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a>
     };
     let created_txt = ago_label(&ov.created_at);
     let desc_head = row![
-        avatar(&ov.author),
+        user_avatar(avatars, &ov.author),
         t("Created by", T_META, FG_3),
         semi(ov.author.clone(), T_META, FG),
         t(created_txt, T_CAP, FG_3),
@@ -536,9 +540,12 @@ pub(super) fn overview_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a>
                         }
                         None => t(c.body.clone(), T_BODY, FG_2).into(),
                     };
-                    let mut head = row![avatar(&c.author), semi(c.author.clone(), T_META, FG)]
-                        .spacing(SP1 + 2.0)
-                        .align_y(Alignment::Center);
+                    let mut head = row![
+                        user_avatar(avatars, &c.author),
+                        semi(c.author.clone(), T_META, FG)
+                    ]
+                    .spacing(SP1 + 2.0)
+                    .align_y(Alignment::Center);
                     if is_bot_author(&c.author) {
                         head = head.push(
                             container(t("Bot", T_CAP, FG_3))
@@ -551,7 +558,7 @@ pub(super) fn overview_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a>
                 }
                 TimelineItem::Review(rv) => {
                     let head = row![
-                        avatar(&rv.author),
+                        user_avatar(avatars, &rv.author),
                         semi(rv.author.clone(), T_META, FG),
                         verdict(
                             Verdict::from_review(&rv.state),
@@ -617,7 +624,7 @@ pub(super) fn overview_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a>
     );
 
     let body: El<'a> = if st.overview_sidebar_open {
-        row![left, overview_sidebar(ov)]
+        row![left, overview_sidebar(avatars, ov)]
             .spacing(SP4)
             .align_y(Alignment::Start)
             .width(Length::Fill)

@@ -8,7 +8,7 @@
 use super::*;
 use crate::app::{FileDiffLoad, ImageDiffMode, JobLogLoad, PrTabState, PrViewerMsg, PrViewerTab};
 use components::{
-    area, avatar, boxed, btn, check_run_icon, chevron, fit, hline, icon, icon_btn_s, label, oi,
+    area, avatar_img, boxed, btn, check_run_icon, chevron, fit, hline, icon, icon_btn_s, label, oi,
     pr_diffstat_bar, pr_review_border_color, pr_review_state_icon, pr_state_badge, pr_status_color,
     pr_status_icon_circle, scroll, semi, state_block, surface, t, verdict, view_markdown_blocks,
     view_precomputed_diff_interactive, vline, Block, Kind, Verdict, ICON_EXTERNAL, ICON_PANEL_L,
@@ -21,7 +21,7 @@ use iced::widget::{
 use iced::{Alignment, Length};
 use protoagent_core::github::{PrFileEntry, PrOverview, PrThread, State};
 use protoagent_ui_lib::diff_model::{is_generated_or_lockfile, split_path, DiffViewMode};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use theme::{
     CANVAS, FG, FG_2, FG_3, LINE, LINE_2, MONO, MONO_SEMI, NEG, OVERLAY, PICKED, POS, RAISED, R_L,
     R_M, R_S, SANS, SANS_SEMI, SP1, SP2, SP3, SP4, SP_S, SP_XS, TERM_BG, T_BODY, T_CAP, T_HEAD,
@@ -46,6 +46,15 @@ const CHECKS_LIST_W: f32 = 300.0;
 pub(super) const SIDEBAR_W: f32 = 236.0;
 
 pub(super) const DIFFSTAT_BLOCKS: usize = 5;
+
+pub(super) type AvatarMap = HashMap<String, Option<ImageHandle>>;
+
+pub(super) fn user_avatar<'a>(avatars: &'a AvatarMap, who: &str) -> El<'a> {
+    let handle = protoagent_core::favicon::avatar_key(who)
+        .and_then(|k| avatars.get(&k))
+        .and_then(Option::as_ref);
+    avatar_img(who, handle)
+}
 
 /// Main entry point rendered inside a `pane_grid` group when its active tab is a PR (`id.is_pr()`).
 pub(super) fn panel<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
@@ -78,7 +87,7 @@ pub(super) fn panel<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
         .into()
     } else if let Some(ov) = &st.overview {
         let content = match st.tab {
-            PrViewerTab::Overview => overview_tab(st, ov),
+            PrViewerTab::Overview => overview_tab(&app.avatars, st, ov),
             PrViewerTab::Files => files_tab(st, ov),
             PrViewerTab::Checks => checks_tab(st, ov),
             PrViewerTab::Commits => commits_tab(st, ov),

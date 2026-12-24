@@ -21,6 +21,50 @@ fn path(home: &Path, host: &str) -> Option<PathBuf> {
     ok.then(|| home.join("favicons").join(host))
 }
 
+/// Normalizes a GitHub login for cache lookup and avatar URL fetching (`linear[bot]` → `linear`).
+pub fn avatar_key(login: &str) -> Option<String> {
+    let trimmed = login.trim();
+    let base = trimmed.strip_suffix("[bot]").unwrap_or(trimmed);
+    let norm = base.to_ascii_lowercase();
+    let ok = !norm.is_empty()
+        && norm
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    ok.then_some(norm)
+}
+
+fn avatar_path(home: &Path, login: &str) -> Option<PathBuf> {
+    let key = avatar_key(login)?;
+    Some(home.join("avatars").join(key))
+}
+
+/// GitHub avatar PNG bytes for `login` (64 px), from `<home>/avatars/<login>` or the network;
+/// None when unreachable or missing. An empty cache file marks a miss until `MISS_TTL` expires.
+pub fn github_avatar(home: &Path, login: &str) -> Option<Vec<u8>> {
+    let key = avatar_key(login)?;
+    let file = avatar_path(home, &key)?;
+    if let Ok(meta) = std::fs::metadata(&file) {
+        let fresh = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age < MISS_TTL);
+        if meta.len() > 0 {
+            return std::fs::read(&file).ok();
+        }
+        if fresh {
+            return None;
+        }
+    }
+    let url = format!("https://github.com/{key}.png?size=64");
+    let got = body(&url)
+        .filter(|(kind, b)| !b.is_empty() && !kind.starts_with("text/"))
+        .map(|(_, b)| b);
+    let _ = std::fs::create_dir_all(file.parent()?);
+    let _ = crate::paths::atomic_write(&file, got.as_deref().unwrap_or_default());
+    got
+}
+
 /// The icon of `host` as the site serves it (ICO, PNG, …), from the disk cache or the
 /// network; None when the site has none or is unreachable.
 pub fn get(home: &Path, host: &str) -> Option<Vec<u8>> {
@@ -154,6 +198,22 @@ mod tests {
         assert_eq!(
             path(home, "github.com"),
             Some(PathBuf::from("/h/favicons/github.com"))
+        );
+    }
+
+    #[test]
+    fn avatar_key_and_path_normalize_and_reject_traversal() {
+        let home = Path::new("/h");
+        assert_eq!(avatar_key("MikeShukshin").as_deref(), Some("mikeshukshin"));
+        assert_eq!(avatar_key("linear[bot]").as_deref(), Some("linear"));
+        assert_eq!(avatar_key("my_org-1").as_deref(), Some("my_org-1"));
+        assert!(avatar_key("").is_none());
+        assert!(avatar_key("../etc").is_none());
+        assert!(avatar_key("a/b").is_none());
+        assert!(avatar_key("foo.bar").is_none());
+        assert_eq!(
+            avatar_path(home, "linear[bot]"),
+            Some(PathBuf::from("/h/avatars/linear"))
         );
     }
 }
