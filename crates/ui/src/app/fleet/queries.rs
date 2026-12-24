@@ -75,20 +75,13 @@ impl App {
                     .map(|x| x.name.clone())
             })
             .collect();
-        let installed: Option<std::collections::HashMap<&str, bool>> =
-            match self.fl.node_configs.get(node) {
-                Some(NodeConfigStatus::Loaded(cfg)) => Some(
-                    cfg.clients
-                        .iter()
-                        .map(|c| (c.id.as_str(), c.installed))
-                        .collect(),
-                ),
-                _ => None,
-            };
+        let clients = match self.fl.node_configs.get(node) {
+            Some(NodeConfigStatus::Loaded(cfg)) => Some(cfg.clients.as_slice()),
+            _ => None,
+        };
         let is_installed = |name: &str| {
-            installed
-                .as_ref()
-                .and_then(|m| m.get(name).copied())
+            clients
+                .and_then(|list| list.iter().find(|c| c.id == name).map(|c| c.installed))
                 .unwrap_or(true)
         };
         let mut avail = Vec::new();
@@ -200,11 +193,16 @@ impl App {
                 }
             }
             if let Some(a) = agents.iter().find(|a| a.eq_ignore_ascii_case(&low)) {
-                if *a != eff_agent {
-                    eff_agent = a.clone();
-                    dirty_fields = true;
+                let target_node = parsed.node.as_ref().unwrap_or(&active_node);
+                let (avail, _) = self.new_session_node_agents(target_node);
+                let allowed = avail.is_empty() || avail.iter().any(|x| x == a);
+                if allowed {
+                    if *a != eff_agent {
+                        eff_agent = a.clone();
+                        dirty_fields = true;
+                    }
+                    parsed.agent = Some(a.clone());
                 }
-                parsed.agent = Some(a.clone());
                 continue;
             }
             if matches!(low.as_str(), "wt" | "worktree") {
