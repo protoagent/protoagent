@@ -597,6 +597,7 @@ mod tests {
             held_since: String::new(),
             headless: false,
             replay_base_usd: 0.0,
+            replay_stale: vec![],
         }
     }
 

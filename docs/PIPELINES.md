@@ -61,6 +61,8 @@ runs directly in the UI **Pipelines** tab. TOML stays the single source of truth
 the graph to change its client, model, sandbox, verdict, parallel group, join, `on_fail`, or timeout,
 and **Save** writes only the changed keys into the file, keeping comments and layout. Steps are
 added, removed, and reordered in the TOML itself (in the UI file editor, or by an agent session).
+If the file changed on disk after you picked the step, **Save** writes nothing and says so: pick the
+step again to load the new file.
 
 A save changes the trusted TOML (§3): a live run of that pipeline pauses before its next step. A run
 keeps the pipeline it started with; the edit applies to new runs.
@@ -305,21 +307,28 @@ Key rules:
   `{ file, line, severity, message }` objects; `cluster_findings` merges entries on the same file
   within `±3` lines and marks multi-client hits as `consensus`.
 - **Preflight:** `core::pipeline::preflight::check_pipeline` validates profiles, roles, client
-  binaries in `PATH`, and OS sandbox runtime availability before starting a run.
+  binaries in `PATH`, and OS sandbox runtime availability, and warns about steps that `max_usd`
+  cannot stop (§11). The Step Inspector shows the result for the picked step.
 
 ---
 
 ## 10. Replay From a Step
 
 A run that is paused or over can run again from any step whose earlier steps are done: pick the
-step on the run screen and press **Replay from here**. There is no CLI command.
+step on the run screen and press **Replay from here**, or name it by its id in the CLI:
+
+```sh
+protoagent run replay <run> <step> [feedback]
+protoagent run replay f4ecfc2b review "check the error paths too"
+```
 
 - The picked step and everything after it start over; earlier steps keep their results. A member of a
   `parallel` group replays the whole group.
 - Agent steps get their previous session back with a message to do the step again. Attempts start
   from zero, and the `handoff-<step>.md` files of the replayed steps are deleted first.
 - The worktree is left as it is: replay does not undo what the earlier pass changed.
-- `max_minutes` and `max_usd` count from the replay.
+- `max_minutes` and `max_usd` count from the replay. Cost that an earlier pass reports late stays in
+  the run's total but does not use up the new `max_usd`.
 - The run keeps the pipeline it started with, so a TOML edited since does not apply.
 - **Fix selected** in the *Merged findings* card is a replay with feedback: it sends the findings
   that the filter shows and you have not dismissed to the picked agent step, or else to the step the
@@ -347,4 +356,5 @@ max_usd = 5.0
 | codex, `agy`, opencode | never: only tokens are shown, and they do not count |
 
 So a turn in progress can overshoot the limit, and a pipeline of terminal steps is not stopped by
-it. Use `headless = true` on the steps the limit should guard.
+it. Use `headless = true` on the Claude steps the limit should guard; the Step Inspector warns about
+every agent step of a pipeline with `max_usd` that the limit cannot stop.

@@ -3,6 +3,7 @@
 use super::engine::step_assignment;
 use super::{CLEANUP_WORKERS, STEP_WORKERS, WORKER_QUEUE};
 use crate::manager::Manager;
+use crate::registry::Status;
 use crossbeam_channel::{bounded, Sender, TrySendError};
 use protoagent_core::pipeline::{read_spend, trust, Reading, Run};
 use protoagent_core::store::Assignment;
@@ -49,6 +50,8 @@ pub(super) enum StepJob {
         step: usize,
         workdir: String,
         assignment: String,
+        /// `headless` of a session in `Run::replay_stale`: if it is down, read its meter first
+        stale: Option<bool>,
     },
     WriteFeedback(Box<WriteFeedbackJob>),
     /// read the cost and tokens of step sessions: (assignment, headless)
@@ -91,6 +94,8 @@ pub(super) enum Done {
         gen: u64,
         step: usize,
         assignment: String,
+        /// all that a `stale` session spent before it was opened; None if it was not down
+        settled: Option<Reading>,
         result: anyhow::Result<()>,
     },
     FeedbackWritten {
@@ -241,13 +246,23 @@ fn run_step_job(m: &Manager, job: StepJob) -> Done {
             step,
             workdir,
             assignment,
+            stale,
         } => {
+            // a session without an id to resume gets its prompt at once: read before, not after
+            let alive = || {
+                (m.reg.get(&assignment))
+                    .is_ok_and(|s| matches!(s.step_state().0, Status::Running | Status::Restarting))
+            };
+            let settled = stale.filter(|_| !alive()).map(|headless| {
+                read_spend(&m.reg.home, &workdir, &assignment, headless).unwrap_or_default()
+            });
             let result = m.assignment_open(&workdir, &assignment).map(|_| ());
             Done::StepOpened {
                 path,
                 gen,
                 step,
                 assignment,
+                settled,
                 result,
             }
         }

@@ -322,6 +322,69 @@ fn run_of_a_missing_pipeline_names_its_file() {
     );
 }
 
+/// `run replay` takes a step id, passes the feedback on, and names what is wrong otherwise.
+#[test]
+fn run_replay_runs_a_finished_run_again_from_a_step() {
+    let mut t = Cleanup::new("replay");
+    t.init_project();
+    let dir = t.proj().join(".protoagent/pipelines");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("two.toml"),
+        "name = \"two\"\n[[step]]\nid = \"a\"\nrun = \"echo a >> log\"\n\
+         [[step]]\nid = \"b\"\nrun = \"echo b >> log\"\n",
+    )
+    .unwrap();
+    t.start_daemon();
+    let fails = |args: &[&str]| {
+        let out = t.run(&t.proj(), args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        text(&out.stderr)
+    };
+    for args in [&["run", "replay"][..], &["run", "replay", "r1"]] {
+        let err = fails(args);
+        assert!(
+            err.contains("usage: protoagent run replay <run> <step> [feedback]"),
+            "{err}"
+        );
+    }
+    let err = fails(&["run", "replay", "nope", "a"]);
+    assert!(err.contains("no run `nope`"), "{err}");
+    let err = fails(&["run", "skip", "r1", "why", "extra"]);
+    assert!(err.contains("too many arguments"), "{err}");
+
+    let out = t.run(&t.proj(), &["run", "two", "task", "--trust"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let started: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = started["id"].as_str().unwrap().to_string();
+    let wait_done = |log: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let out = t.run(&t.proj(), &["runs"]);
+            let runs: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            let now = std::fs::read_to_string(t.proj().join("log")).unwrap_or_default();
+            if runs[0]["state"] == "done" && now == log {
+                return runs[0].clone();
+            }
+            assert!(Instant::now() < deadline, "{now:?} {runs}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    wait_done("a\nb\n");
+    let err = fails(&["run", "replay", &id, "c"]);
+    assert!(err.contains("no step `c`; its steps: a, b"), "{err}");
+    let out = t.run(&t.proj(), &["run", "replay", &id, "b", "look at x"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let run = wait_done("a\nb\nb\n");
+    let replayed = (run["history"].as_array().unwrap().iter())
+        .find(|h| h["event"] == "replayed")
+        .expect("the replay is in History");
+    assert_eq!(
+        (&replayed["step"], &replayed["detail"]),
+        (&"b".into(), &"look at x".into())
+    );
+}
+
 /// `handoff` waits up to 5 s for a daemon ack and exits non-zero with an error on failure.
 #[test]
 fn handoff_waits_for_ack_and_exits_nonzero_on_failure() {

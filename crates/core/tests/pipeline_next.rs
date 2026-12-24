@@ -102,6 +102,7 @@ fn new_run(steps: Vec<Step>) -> Run {
         held_since: String::new(),
         headless: false,
         replay_base_usd: 0.0,
+        replay_stale: vec![],
     }
 }
 
@@ -1715,15 +1716,47 @@ fn replay_of_a_parallel_member_restarts_its_group() {
     assert_eq!(r.cursor, 1);
 }
 
+fn reading(usd: f64) -> protoagent_core::pipeline::Reading {
+    protoagent_core::pipeline::Reading {
+        cost_usd: usd,
+        input: 100,
+        output: 10,
+    }
+}
+
 fn spend(i: usize, usd: f64) -> Event {
     Event::Spend {
         assignment: a(i),
-        reading: protoagent_core::pipeline::Reading {
-            cost_usd: usd,
-            input: 100,
-            output: 10,
-        },
+        reading: reading(usd),
     }
+}
+
+#[test]
+fn a_late_reading_of_the_earlier_pass_does_not_count_after_a_replay() {
+    let mut r = done_run();
+    r.pipeline.max_usd = Some(2.0);
+    assert!(r.record_spend(&a(0), &reading(1.0)));
+    let (r, _) = drive(&r, replay(0, "", 5));
+    assert_eq!(r.replay_stale, [a(0), a(2)], "agent sessions only");
+    // the session is open again, but its old last turn is what it reports
+    assert!(matches!(r.steps[0].state, StepState::Running { .. }));
+    let (r, _) = next(&r, &spend(0, 4.0));
+    let (r, _) = next(&r, &spend(2, 3.0));
+    assert_eq!(r.state, RunState::Running, "spent before the replay");
+    assert!((r.total_usd() - 7.0).abs() < 1e-9, "the total has it");
+    assert!((r.replay_base_usd - 7.0).abs() < 1e-9);
+    let text = serde_json::to_string(&r).expect("run.json");
+    let r: Run = serde_json::from_str(&text).expect("a daemon restart keeps it");
+    // the message starts the new pass of that session only
+    let (r, acts) = next(&r, &idle(0));
+    assert_eq!(kinds(&acts), ["input"]);
+    assert_eq!(r.replay_stale, [a(2)]);
+    let (r, _) = next(&r, &spend(0, 6.0));
+    assert_eq!(r.state, RunState::Running, "at the limit");
+    let (r, _) = next(&r, &spend(0, 6.5));
+    assert_eq!(r.state, RunState::Failed);
+    let why = r.history.last().expect("history");
+    assert_eq!(why.detail, "run cost $2.50 exceeded max_usd $2.00");
 }
 
 #[test]
@@ -1754,6 +1787,7 @@ fn spend_adds_up_over_agent_processes_and_trips_max_usd() {
     assert_eq!(why.detail, "run cost $2.05 exceeded max_usd $2.00");
     // a replay gets a new allowance and keeps the total
     let (r, _) = drive(&r, replay(1, "", 5));
+    let (r, _) = next(&r, &idle(1));
     let (r, _) = next(&r, &spend(1, 1.8));
     assert_eq!(r.state, RunState::Running);
     assert!((r.total_usd() - 3.05).abs() < 1e-9);

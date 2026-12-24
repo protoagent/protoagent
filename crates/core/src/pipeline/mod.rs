@@ -21,7 +21,8 @@ pub use run::{
     StepRun, StepSpend, StepState,
 };
 pub use spec::{
-    duration_opt, list, parse, resolve_roles, JoinPolicy, Pipeline, SpecError, Step, StepKind,
+    duration_opt, list, mtimes, parse, resolve_roles, JoinPolicy, Pipeline, SpecError, Step,
+    StepKind,
 };
 
 use protoagent_protocol::NewAssignment;

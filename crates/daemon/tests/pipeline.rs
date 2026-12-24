@@ -1723,6 +1723,122 @@ fn replay_of_a_live_step_stops_its_session_first() {
     assert!(text.contains("src/a.rs:3 leak"), "{text}");
 }
 
+/// The old session reports its last turn only as the end of the run stops it, after the replay was
+/// asked for: that cost is in the total but not in the new `max_usd` allowance. What the replayed
+/// step spends then trips the limit.
+#[test]
+fn a_late_cost_of_the_earlier_pass_does_not_trip_a_replay() {
+    let toml = r#"
+name = "late"
+max_usd = 1.0
+
+[[step]]
+id = "code"
+agent = "claude-fake"
+headless = true
+"#;
+    let s = setup("pa-pipe-late", "late", toml);
+    // the first line a headless session gets is `initialize`, not a message.
+    // first process: $0.80, and $1.70 as it is stopped; the second goes on from there
+    let agent = r#"say() { printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":%s,"num_turns":1,"duration_ms":5}\n' "$1"; }
+prompt() { while read -r l; do case "$l" in *'"type":"user"'*) return ;; esac; done; }
+if [ ! -e first ]; then
+  touch first
+  trap 'say 1.7; exit 0' TERM
+  prompt
+  say 0.8
+  while :; do sleep 0.1; done
+fi
+prompt
+say 2.2
+while [ ! -e go ]; do sleep 0.1; done
+say 3.0
+exec sleep 100
+"#;
+    std::fs::write(s.proj.join("agent.sh"), agent).unwrap();
+    std::fs::write(
+        s.proj.join(".protoagent/agents.d/claude-fake.toml"),
+        "name = \"claude-fake\"\nlaunch = \"sh agent.sh\"\n\n[detect]\nkind = \"none\"\n",
+    )
+    .unwrap();
+    let _d = start(&s);
+    let r = conn(&s).run_start(&s.wd, "late", "t", true, true).unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let cost = |r: &Value| r["steps"][0]["spend"]["cost_usd"].as_f64().unwrap_or(0.0);
+    let r = wait_run(&s, &id, "first cost", |r| cost(r) == 0.8);
+    let a = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+    ctl_conn(&s, &a).handoff(&a, None).unwrap();
+    wait_run(&s, &id, "done", |r| r["state"] == "done");
+    conn(&s).run_replay(&s.wd, &id, 0, "").unwrap();
+
+    let r = wait_run(&s, &id, "cost of the replay", |r| cost(r) > 2.1);
+    assert_eq!(r["state"], "running", "{r}");
+    assert!(
+        (r["replay_base_usd"].as_f64().unwrap() - 1.7).abs() < 1e-9,
+        "{r}"
+    );
+    assert!(r.get("replay_stale").is_none(), "{r}");
+    std::fs::write(s.proj.join("go"), "").unwrap();
+    let r = wait_run(&s, &id, "failed", |r| r["state"] == "failed");
+    let last = r["history"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["detail"], "run cost $1.30 exceeded max_usd $1.00");
+}
+
+/// The step handed off in the middle of a turn and its session is still at work when the replay
+/// opens the step again: that turn's cost belongs to the earlier pass.
+#[test]
+fn a_turn_that_outlives_a_replay_does_not_trip_it() {
+    let toml = r#"
+name = "alive"
+max_usd = 1.0
+
+[[step]]
+id = "code"
+agent = "claude-fake"
+headless = true
+
+[[step]]
+id = "ok"
+gate = "Ship it?"
+"#;
+    let s = setup("pa-pipe-alive", "alive", toml);
+    let agent = r#"say() { printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":%s,"num_turns":1,"duration_ms":5}\n' "$1"; }
+prompt() { while read -r l; do case "$l" in *'"type":"user"'*) return ;; esac; done; }
+prompt
+while [ ! -e go ]; do sleep 0.1; done
+say 1.7
+prompt
+say 2.2
+exec sleep 100
+"#;
+    std::fs::write(s.proj.join("agent.sh"), agent).unwrap();
+    std::fs::write(
+        s.proj.join(".protoagent/agents.d/claude-fake.toml"),
+        "name = \"claude-fake\"\nlaunch = \"sh agent.sh\"\n\n[detect]\nkind = \"none\"\n",
+    )
+    .unwrap();
+    let _d = start(&s);
+    let r = conn(&s).run_start(&s.wd, "alive", "t", true, true).unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let r = wait_run(&s, &id, "running", |r| step_state(r, 0) == "running");
+    let a = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+    ctl_conn(&s, &a).handoff(&a, None).unwrap();
+    wait_run(&s, &id, "gate", |r| step_state(r, 1) == "gate");
+    conn(&s).run_action(&s.wd, &id, RunVerb::Pause, "").unwrap();
+    wait_run(&s, &id, "paused", |r| r["state"] == "paused");
+    conn(&s).run_replay(&s.wd, &id, 0, "").unwrap();
+    wait_run(&s, &id, "open again", |r| step_state(r, 0) == "running");
+    std::fs::write(s.proj.join("go"), "").unwrap();
+    let r = wait_run(&s, &id, "cost of the replay", |r| {
+        r["steps"][0]["spend"]["cost_usd"].as_f64() > Some(2.1)
+    });
+    assert_eq!(r["state"], "running", "{r}");
+    assert!(
+        (r["replay_base_usd"].as_f64().unwrap() - 1.7).abs() < 1e-9,
+        "{r}"
+    );
+}
+
 /// The cost a headless step reports at the end of a turn lands in run.json and trips `max_usd`:
 /// the run fails with the reason and its session stops.
 #[test]
