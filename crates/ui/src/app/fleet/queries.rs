@@ -59,6 +59,10 @@ impl App {
 
     /// Agents partitioned into `(available, unavailable)` for `node`, in `AGENT_ORDER`
     /// (plus any extra pickable profiles found on `node`).
+    ///
+    /// When `NodeConfigStatus::Loaded` is cached for `node`, agents whose client binary is
+    /// reported as not installed are placed in `unavailable`. Unknown agents (such as `shell`)
+    /// and nodes whose config has not yet loaded fall back to `pickable`.
     pub fn new_session_node_agents(&self, node: &NodeId) -> (Vec<String>, Vec<String>) {
         let pickable: std::collections::BTreeSet<String> = self
             .states
@@ -71,11 +75,21 @@ impl App {
                     .map(|x| x.name.clone())
             })
             .collect();
+        let clients = match self.fl.node_configs.get(node) {
+            Some(NodeConfigStatus::Loaded(cfg)) => Some(cfg.clients.as_slice()),
+            _ => None,
+        };
+        let is_installed = |name: &str| {
+            clients
+                .and_then(|list| list.iter().find(|c| c.id == name).map(|c| c.installed))
+                .unwrap_or(true)
+        };
         let mut avail = Vec::new();
         let mut unavail = Vec::new();
         for &name in &AGENT_ORDER {
             let s = name.to_string();
-            if pickable.contains(&s) || (pickable.is_empty() && s == self.launch.agent) {
+            let listed = pickable.contains(&s) || (pickable.is_empty() && s == self.launch.agent);
+            if listed && is_installed(&s) {
                 avail.push(s);
             } else {
                 unavail.push(s);
@@ -83,7 +97,11 @@ impl App {
         }
         for name in pickable {
             if !AGENT_ORDER.contains(&name.as_str()) {
-                avail.push(name);
+                if is_installed(&name) {
+                    avail.push(name);
+                } else {
+                    unavail.push(name);
+                }
             }
         }
         (avail, unavail)
@@ -175,11 +193,16 @@ impl App {
                 }
             }
             if let Some(a) = agents.iter().find(|a| a.eq_ignore_ascii_case(&low)) {
-                if *a != eff_agent {
-                    eff_agent = a.clone();
-                    dirty_fields = true;
+                let target_node = parsed.node.as_ref().unwrap_or(&active_node);
+                let (avail, _) = self.new_session_node_agents(target_node);
+                let allowed = avail.is_empty() || avail.iter().any(|x| x == a);
+                if allowed {
+                    if *a != eff_agent {
+                        eff_agent = a.clone();
+                        dirty_fields = true;
+                    }
+                    parsed.agent = Some(a.clone());
                 }
-                parsed.agent = Some(a.clone());
                 continue;
             }
             if matches!(low.as_str(), "wt" | "worktree") {

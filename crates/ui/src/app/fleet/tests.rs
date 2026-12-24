@@ -315,6 +315,58 @@ fn new_session_node_agents_excludes_uninstalled_current_agent() {
 }
 
 #[test]
+fn new_session_node_agents_respects_installed_clients() {
+    use protoagent_core::project_config::{InstalledClient, NodeAgentConfig};
+    let profile = |name: &str| data::ProfileInfo {
+        name: name.into(),
+        mem_max: None,
+        detects: true,
+        forks: false,
+        pickable: true,
+    };
+    let client = |id: &str, installed: bool| InstalledClient {
+        id: id.into(),
+        label: id.into(),
+        short_label: id.into(),
+        installed,
+        binary_path: None,
+        version: None,
+        config_path: None,
+        config_rel_path: String::new(),
+        config_exists: false,
+        instruction_count: 0,
+        skill_count: 0,
+        hook_count: 0,
+        settings_count: 0,
+    };
+    let mut app = App::default();
+    let local = NodeId::local();
+    let p = ProjectKey::local("/a");
+    app.states.entry(p).or_default().profiles = vec![
+        profile("claude"),
+        profile("codex"),
+        profile("opencode"),
+        profile("shell"),
+    ];
+    app.launch.agent = "claude".into();
+    app.fl.node_configs.insert(
+        local.clone(),
+        NodeConfigStatus::Loaded(Box::new(NodeAgentConfig {
+            clients: vec![
+                client("claude", true),
+                client("codex", false),
+                client("opencode", false),
+            ],
+            ..Default::default()
+        })),
+    );
+
+    let (avail, unavail) = app.new_session_node_agents(&local);
+    assert_eq!(avail, vec!["claude", "shell"]);
+    assert_eq!(unavail, vec!["agy", "codex", "opencode"]);
+}
+
+#[test]
 fn new_session_filter_picks_first_live_row() {
     use protoagent_core::client::nodes::{Node, NodeState};
     let mut app = App::default();
