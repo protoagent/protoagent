@@ -57,6 +57,38 @@ impl App {
         names
     }
 
+    /// Agents partitioned into `(available, unavailable)` for `node`, in `AGENT_ORDER`
+    /// (plus any extra pickable profiles found on `node`).
+    pub fn new_session_node_agents(&self, node: &NodeId) -> (Vec<String>, Vec<String>) {
+        let pickable: std::collections::BTreeSet<String> = self
+            .states
+            .iter()
+            .filter(|(p, _)| &p.node == node)
+            .flat_map(|(_, st)| {
+                st.profiles
+                    .iter()
+                    .filter(|x| x.pickable)
+                    .map(|x| x.name.clone())
+            })
+            .collect();
+        let mut avail = Vec::new();
+        let mut unavail = Vec::new();
+        for &name in &AGENT_ORDER {
+            let s = name.to_string();
+            if pickable.contains(&s) || (pickable.is_empty() && s == self.launch.agent) {
+                avail.push(s);
+            } else {
+                unavail.push(s);
+            }
+        }
+        for name in pickable {
+            if !AGENT_ORDER.contains(&name.as_str()) {
+                avail.push(name);
+            }
+        }
+        (avail, unavail)
+    }
+
     /// Rows of the setup step: the agent, the launch settings it takes, and the view.
     pub fn setup_rows(&self) -> Vec<SetupRow> {
         let agents = self.new_session_agents();
@@ -106,23 +138,84 @@ impl App {
         rows
     }
 
-    /// "project on node" rows of the new-session dialog: this machine first, then the nodes;
-    /// `filter` matches the project name, its path or the node.
-    /// Splits a leading agent name off the new-session query: `agy foo` → (`agy`, `foo`).
-    pub fn split_new_query<'a>(&self, filter: &'a str) -> (Option<String>, &'a str) {
-        let (word, rest) = filter.split_once(' ').unwrap_or((filter, ""));
-        let agent = self
-            .new_session_agents()
+    /// Parsed tokens from the new-session omni-input.
+    ///
+    /// Recognized tokens (`node`, `agent`, `model`, `effort`, `wt`/`worktree`) are separated
+    /// from free-text project search `terms` so typing `agy opus proto` both configures the
+    /// launch options and filters projects matching `proto`.
+    pub fn parse_new_query(&self, filter: &str) -> ParsedNewQuery {
+        let mut parsed = ParsedNewQuery::default();
+        let agents = self.new_session_agents();
+        let nodes: Vec<(NodeId, String)> = self
+            .node_ids()
             .into_iter()
-            .find(|a| a.eq_ignore_ascii_case(word));
-        match agent {
-            Some(a) => (Some(a), rest.trim_start()),
-            None => (None, filter),
+            .map(|n| {
+                let host = self.node_host(&n);
+                (n, host)
+            })
+            .collect();
+        let active_node = NodeId::local();
+
+        let mut eff_agent = self.launch.agent.clone();
+        let mut fields = crate::modal::launch_fields(
+            &eff_agent,
+            &self.launch.opts,
+            self.launch.node_catalogs(&active_node),
+        );
+        let mut dirty_fields = false;
+
+        for tok in filter.split_whitespace() {
+            let low = tok.to_ascii_lowercase();
+            if parsed.node.is_none() {
+                if let Some((id, _)) = nodes.iter().find(|(id, host)| {
+                    id.as_str().eq_ignore_ascii_case(&low) || host.eq_ignore_ascii_case(&low)
+                }) {
+                    parsed.node = Some(id.clone());
+                    continue;
+                }
+            }
+            if let Some(a) = agents.iter().find(|a| a.eq_ignore_ascii_case(&low)) {
+                if *a != eff_agent {
+                    eff_agent = a.clone();
+                    dirty_fields = true;
+                }
+                parsed.agent = Some(a.clone());
+                continue;
+            }
+            if matches!(low.as_str(), "wt" | "worktree") {
+                parsed.worktree = true;
+                continue;
+            }
+            if dirty_fields {
+                let cat_node = parsed.node.as_ref().unwrap_or(&active_node);
+                fields = crate::modal::launch_fields(
+                    &eff_agent,
+                    &self.launch.opts,
+                    self.launch.node_catalogs(cat_node),
+                );
+                dirty_fields = false;
+            }
+            if let Some(mf) = fields.iter().find(|fl| fl.title == "Model") {
+                if let Some((_, next)) = mf.opts.iter().find(|(l, _)| l.eq_ignore_ascii_case(&low))
+                {
+                    parsed.model = Some(next.model.clone());
+                    continue;
+                }
+            }
+            if let Some(ef) = fields.iter().find(|fl| fl.title == "Effort") {
+                if let Some((_, next)) = ef.opts.iter().find(|(l, _)| l.eq_ignore_ascii_case(&low))
+                {
+                    parsed.effort = Some(next.effort.clone());
+                    continue;
+                }
+            }
+            parsed.terms.push(low);
         }
+        parsed
     }
 
     pub fn new_session_rows(&self, filter: &str) -> Vec<Where> {
-        let q = self.split_new_query(filter).1.to_lowercase();
+        let parsed = self.parse_new_query(filter);
         let nodes: std::collections::HashMap<NodeId, (String, bool)> = self
             .node_ids()
             .into_iter()
@@ -131,12 +224,19 @@ impl App {
         // one pass over rail_cards() (already in node order), not one per node
         let mut out = Vec::new();
         for c in self.rail_cards() {
+            if let Some(ref target) = parsed.node {
+                if &c.node != target {
+                    continue;
+                }
+            }
             let Some((host, live)) = nodes.get(&c.node) else {
                 continue;
             };
-            let hit = [&c.name, &c.path, host]
-                .iter()
-                .any(|s| s.to_lowercase().contains(&q));
+            let hit = parsed.terms.iter().all(|q| {
+                [&c.name, &c.path, host]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(q))
+            });
             if hit {
                 out.push(Where {
                     project: c.key(),

@@ -85,6 +85,12 @@ pub enum FleetMsg {
     NewOpen,
     NewFilter(String),
     NewPick(usize),
+    NewPickNode(NodeId),
+    NewCycleNode(i32),
+    NewPickIndex(usize),
+    NewCycleModel,
+    NewToggleWorktree,
+    NewAttachClipboard,
     NewStart,
     /// Tab / Esc in the new-session dialog: to the setup step and back
     NewSetup(bool),
@@ -179,6 +185,17 @@ pub struct SetupRow {
     pub title: &'static str,
     pub opts: Vec<(String, Msg)>,
     pub cur: usize,
+}
+
+/// Tokens extracted from the new-session omni-input query.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedNewQuery {
+    pub node: Option<NodeId>,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub worktree: bool,
+    pub terms: Vec<String>,
 }
 
 /// The agents of the new-session dialog, in this order; others follow by name.

@@ -233,3 +233,137 @@ fn node_agents_tabs_client_selection_and_status_transitions() {
         Some(NodeConfigStatus::Error(msg)) if msg == "connection refused"
     ));
 }
+
+#[test]
+fn new_session_node_agents_partitions_availability() {
+    let profile = |name: &str| data::ProfileInfo {
+        name: name.into(),
+        mem_max: None,
+        detects: true,
+        forks: false,
+        pickable: true,
+    };
+    let mut app = App::default();
+    let p = ProjectKey::local("/a");
+    app.states.entry(p).or_default().profiles = vec![profile("claude"), profile("codex")];
+    app.launch.agent = "claude".into();
+
+    let (avail, unavail) = app.new_session_node_agents(&NodeId::local());
+    assert_eq!(avail, vec!["claude", "codex"]);
+    assert_eq!(unavail, vec!["agy", "opencode", "shell"]);
+}
+
+#[test]
+fn new_session_omni_filter_parses_tokens() {
+    let profile = |name: &str| data::ProfileInfo {
+        name: name.into(),
+        mem_max: None,
+        detects: true,
+        forks: false,
+        pickable: true,
+    };
+    let mut app = App::default();
+    let p = ProjectKey::local("/alpha");
+    app.nodes.entry(NodeId::local()).or_default().home.cards =
+        vec![card(&NodeId::local(), "/alpha", "alpha")];
+    app.states.entry(p).or_default().profiles = vec![profile("claude"), profile("agy")];
+    app.launch.agent = "claude".into();
+    app.launch.opts.worktree = false;
+    app.fl.dialog = Some(Dialog::NewSession {
+        filter: String::new(),
+        sel: 0,
+        setup: None,
+    });
+
+    // Omni-query strips launch tokens so project matching still finds `alpha`.
+    let parsed = app.parse_new_query("claude opus high wt alpha");
+    assert_eq!(parsed.agent.as_deref(), Some("claude"));
+    assert_eq!(parsed.model.as_deref(), Some("opus"));
+    assert_eq!(parsed.effort.as_deref(), Some("high"));
+    assert!(parsed.worktree);
+    assert_eq!(parsed.terms, vec!["alpha"]);
+    assert_eq!(app.new_session_rows("claude opus high wt alpha").len(), 1);
+    assert_eq!(app.new_session_rows("claude opus zz").len(), 0);
+
+    // `NewFilter` applies agent immediately and emits `SetLaunch` for model/effort/worktree.
+    let task = app.handle_fleet(FleetMsg::NewFilter("agy wt".into()));
+    assert_eq!(app.launch.agent, "agy");
+    assert_eq!(task.units(), 1);
+
+    let task = app.handle_fleet(FleetMsg::NewFilter("claude opus high".into()));
+    assert_eq!(app.launch.agent, "claude");
+    assert_eq!(task.units(), 1);
+}
+
+#[test]
+fn new_session_node_agents_excludes_uninstalled_current_agent() {
+    let profile = |name: &str| data::ProfileInfo {
+        name: name.into(),
+        mem_max: None,
+        detects: true,
+        forks: false,
+        pickable: true,
+    };
+    let mut app = App::default();
+    let p = ProjectKey::local("/a");
+    app.states.entry(p).or_default().profiles = vec![profile("claude")];
+    app.launch.agent = "agy".into();
+
+    let (avail, unavail) = app.new_session_node_agents(&NodeId::local());
+    assert_eq!(avail, vec!["claude"]);
+    assert!(unavail.contains(&"agy".to_string()));
+}
+
+#[test]
+fn new_session_filter_picks_first_live_row() {
+    use protoagent_core::client::nodes::{Node, NodeState};
+    let mut app = App::default();
+    let local = NodeId::local();
+    let remote = NodeId::new("live");
+    app.local_node().ok = false;
+    app.fl.fleet.nodes.push(Remote {
+        node: Node {
+            id: "live".into(),
+            host: "live".into(),
+            socket: "/s".into(),
+            ..Default::default()
+        },
+        state: NodeState::Connected,
+        latency_ms: 0,
+        machine: None,
+        seen: 0,
+        busy: false,
+        last_polled: None,
+        last_machine_rev: None,
+    });
+    app.nodes.entry(local.clone()).or_default().home.cards = vec![card(&local, "/d", "alpha-dead")];
+    app.nodes.entry(remote.clone()).or_default().home.cards =
+        vec![card(&remote, "/l", "alpha-live")];
+    app.fl.dialog = Some(Dialog::NewSession {
+        filter: String::new(),
+        sel: 0,
+        setup: None,
+    });
+
+    let _ = app.handle_fleet(FleetMsg::NewFilter("alpha".into()));
+    let rows = app.new_session_rows("alpha");
+    assert!(!rows[0].live);
+    assert!(rows[1].live);
+    assert!(matches!(
+        app.fl.dialog,
+        Some(Dialog::NewSession { sel: 1, .. })
+    ));
+}
+
+#[test]
+fn new_session_toggle_worktree_and_cycle_model() {
+    let mut app = App::default();
+    app.launch.agent = "claude".into();
+    app.launch.opts.worktree = false;
+    app.launch.opts.model.clear();
+
+    let wt_task = app.handle_fleet(FleetMsg::NewToggleWorktree);
+    assert_eq!(wt_task.units(), 1);
+    let model_task = app.handle_fleet(FleetMsg::NewCycleModel);
+    assert_eq!(model_task.units(), 1);
+}
