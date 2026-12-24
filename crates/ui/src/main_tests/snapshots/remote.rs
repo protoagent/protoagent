@@ -334,3 +334,293 @@ fn projects_dialog() {
     });
     check("projects-create", &app);
 }
+
+/// Realistic aborted pipeline run matching the owner's report (3 retries, review rejection, pr exit 128).
+fn aborted_feature_wave() -> protoagent_core::pipeline::Run {
+    use protoagent_core::pipeline::verdict::Verdict;
+    use protoagent_core::pipeline::{HistoryItem, Run, RunState, StepSpend, StepState};
+
+    let toml = r#"
+name = "feature-wave"
+worktree = true
+max_minutes = 240
+max_usd = 25.0
+
+[[step]]
+id = "implement"
+agent = "claude"
+prompt = "Implement feature wave"
+
+[[step]]
+id = "gate"
+run = ".protoagent/steps/gate.sh"
+on_fail = "implement"
+max_attempts = 3
+
+[[step]]
+id = "review"
+agent = "claude"
+prompt = "Review diff"
+on_fail = "implement"
+max_attempts = 3
+verdict = true
+
+[[step]]
+id = "approve"
+gate = "Approve CI gate and review?"
+
+[[step]]
+id = "pr"
+run = ".protoagent/steps/pr.sh"
+"#;
+    let spec = protoagent_core::pipeline::parse(toml, &[]).expect("feature-wave parses");
+    let mut run: Run = serde_json::from_str(include_str!(
+        "../../../../core/tests/fixtures/pipeline/run-running.json"
+    ))
+    .expect("run-running.json parses");
+    run.id = "16cdfcd5".into();
+    run.pipeline = spec;
+    run.state = RunState::Aborted;
+    run.cursor = 4;
+    run.branch = "pa/feature-wave-16cdfcd5".into();
+    run.base = "2950c3c".into();
+    run.tree = "c1ae91d".into();
+    run.created_at = "2026-11-05T10:00:00Z".into();
+    run.steps.truncate(5);
+
+    run.steps[0].attempt = 3;
+    run.steps[0].state = StepState::Done {
+        assignment: Some("fw-impl".into()),
+        ended_at: "2026-11-05T10:12:00Z".into(),
+    };
+    run.steps[0].spend = StepSpend {
+        cost_usd: 12.8517,
+        input: 420_000,
+        output: 28_000,
+        seen_usd: 12.8517,
+    };
+    run.steps[1].state = StepState::Done {
+        assignment: Some("fw-gate".into()),
+        ended_at: "2026-11-05T10:14:00Z".into(),
+    };
+    run.steps[2].state = StepState::Done {
+        assignment: Some("fw-rev".into()),
+        ended_at: "2026-11-05T10:22:00Z".into(),
+    };
+    run.steps[2].verdict = Some(Verdict {
+        ok: true,
+        findings: vec![],
+    });
+    run.steps[2].spend = StepSpend {
+        cost_usd: 4.5303,
+        input: 160_000,
+        output: 11_000,
+        seen_usd: 4.5303,
+    };
+    run.steps[3].state = StepState::Done {
+        assignment: None,
+        ended_at: "2026-11-05T10:26:00Z".into(),
+    };
+    run.steps[4].state = StepState::Failed {
+        assignment: Some("fw-pr".into()),
+        reason: "exit code 128".into(),
+    };
+
+    let h = |at: &str, step: &str, event: &str, detail: &str| HistoryItem {
+        at: at.into(),
+        step: step.into(),
+        attempt: 0,
+        event: event.into(),
+        detail: detail.into(),
+    };
+    run.history = vec![
+        h("2026-11-04T21:44:00Z", "implement", "started", ""),
+        h("2026-11-04T22:08:00Z", "implement", "handoff", ""),
+        h("2026-11-04T22:08:00Z", "gate", "started", ""),
+        h("2026-11-04T22:09:00Z", "gate", "failed", "exit code 101"),
+        h("2026-11-04T22:09:00Z", "implement", "returned", "gate"),
+        h("2026-11-04T22:09:00Z", "implement", "started", ""),
+        h("2026-11-04T22:11:00Z", "implement", "handoff", ""),
+        h("2026-11-04T22:11:00Z", "gate", "started", ""),
+        h("2026-11-04T22:12:00Z", "gate", "exited", ""),
+        h("2026-11-04T22:12:00Z", "review", "started", ""),
+        h(
+            "2026-11-05T07:45:00Z",
+            "review",
+            "verdict_reject",
+            "verdict: rejected",
+        ),
+        h(
+            "2026-11-05T07:45:00Z",
+            "review",
+            "failed",
+            "verdict: rejected",
+        ),
+        h("2026-11-05T07:45:00Z", "implement", "returned", "review"),
+        h("2026-11-05T07:45:00Z", "implement", "started", ""),
+        h("2026-11-05T07:49:00Z", "implement", "handoff", ""),
+        h("2026-11-05T07:49:00Z", "gate", "started", ""),
+        h("2026-11-05T07:50:00Z", "gate", "exited", ""),
+        h("2026-11-05T07:50:00Z", "review", "started", ""),
+        h("2026-11-05T07:58:00Z", "review", "verdict_ok", ""),
+        h("2026-11-05T07:58:00Z", "review", "handoff", ""),
+        h("2026-11-05T07:58:00Z", "approve", "gate", ""),
+        h("2026-11-05T08:02:00Z", "approve", "approved", ""),
+        h("2026-11-05T08:02:00Z", "pr", "started", ""),
+        h("2026-11-05T08:02:00Z", "pr", "failed", "exit code 128"),
+        h("2026-11-05T08:02:00Z", "run", "paused", "exit code 128"),
+        h("2026-11-05T10:38:00Z", "", "aborted", "exit code 128"),
+    ];
+    run
+}
+
+/// Completed/aborted pipeline run lingering in the rail alongside normal sessions.
+#[test]
+fn rail_pipeline_cleanup() {
+    use protoagent_core::store::Assignment;
+
+    let mut app = live(Screen::Home);
+    let run = aborted_feature_wave();
+    let p = app.nodes[&NodeId::local()].home.cards[0].key();
+    let step_rows = [
+        ("fw-pr", "shell", "pr", "feature-wave-16cd: pr"),
+        (
+            "fw-rev",
+            "claude",
+            "review",
+            "Protoagent review handoff for run 16...",
+        ),
+        ("fw-gate", "shell", "gate", "feature-wave-16cd: gate"),
+        (
+            "fw-impl",
+            "claude",
+            "implement",
+            "Protoagent run 16cdfcd5 implementa...",
+        ),
+    ];
+    let mut added = Vec::new();
+    for (id, agent, step, title) in step_rows {
+        added.push(Assignment {
+            id: id.into(),
+            name: title.into(),
+            title: title.into(),
+            agent: agent.into(),
+            workdir: p.path.clone(),
+            run: run.id.clone(),
+            step: step.into(),
+            ..Default::default()
+        });
+    }
+    if let Some(card) = app
+        .nodes
+        .get_mut(&NodeId::local())
+        .and_then(|n| n.home.cards.iter_mut().find(|c| c.key() == p))
+    {
+        for (i, a) in added.iter().enumerate() {
+            card.assignments.insert(i, a.clone());
+        }
+        card.total += added.len();
+    }
+    if let Some(st) = app.states.get_mut(&p) {
+        st.runs.insert(0, run);
+        for (i, a) in added.into_iter().enumerate() {
+            st.assignments.insert(i, a);
+        }
+    }
+    let _ = app.handle(Msg::Session(SessionMsg::ToggleRun(p, "16cdfcd5".into())));
+    check("rail-pipeline-cleanup", &app);
+}
+
+/// Aborted run screen (`Panel::Over`): currently sparse beside History.
+#[test]
+fn run_over_summary() {
+    use protoagent_core::pipeline::StepResult;
+
+    let mut app = live(Screen::Home);
+    let (p, _) = busiest(&app);
+    let run = aborted_feature_wave();
+    let id = run.id.clone();
+    if let Some(st) = app.states.get_mut(&p) {
+        st.run_files.insert(
+            id.clone(),
+            data::RunFiles {
+                task: "Implement feature wave".into(),
+                handoff: String::new(),
+                summary: String::new(),
+                retro: String::new(),
+                docs: vec![
+                    (
+                        "handoff-implement.md".into(),
+                        "/tmp/run/handoff-implement.md".into(),
+                    ),
+                    (
+                        "handoff-review.md".into(),
+                        "/tmp/run/handoff-review.md".into(),
+                    ),
+                    ("task.md".into(), "/tmp/run/task.md".into()),
+                ],
+            },
+        );
+        st.step_results.insert(
+            "fw-impl".into(),
+            StepResult {
+                subtype: "success".into(),
+                is_error: false,
+                cost_usd: 12.8517,
+                turns: 12,
+                secs: 210,
+                denials: 0,
+            },
+        );
+        st.step_results.insert(
+            "fw-rev".into(),
+            StepResult {
+                subtype: "success".into(),
+                is_error: false,
+                cost_usd: 4.5303,
+                turns: 8,
+                secs: 480,
+                denials: 0,
+            },
+        );
+        st.runs = vec![run];
+    }
+    app.screen = Screen::Run(p, id);
+    check("run-over-summary", &app);
+}
+
+/// Pipelines tab with one active run and two finished/aborted runs piling up.
+#[test]
+fn project_pipelines_cleanup() {
+    use protoagent_core::pipeline::{Run, RunState, StepState};
+
+    let mut app = live(Screen::Home);
+    let (p, _) = busiest(&app);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../core/tests/fixtures/pipeline/run-running.json");
+    let text = std::fs::read_to_string(&path).expect("run-running.json fixture exists");
+    let active: Run = serde_json::from_str(&text).expect("run-running.json parses");
+    let name = active.pipeline.name.clone();
+    let mut aborted = aborted_feature_wave();
+    aborted.pipeline.name = name.clone();
+    let mut done = aborted_feature_wave();
+    done.id = "b574cb5a".into();
+    done.branch = "pa/fix-pty-delay".into();
+    done.pipeline.name = name.clone();
+    done.state = RunState::Done;
+    done.created_at = "2026-11-04T08:00:00Z".into();
+    done.steps[4].state = StepState::Done {
+        assignment: Some("d-pr".into()),
+        ended_at: "2026-11-04T08:40:00Z".into(),
+    };
+    if let Some(st) = app.states.get_mut(&p) {
+        st.pipelines = vec![
+            (name, Ok(active.pipeline.clone())),
+            ("parallel-audit".into(), Ok(audit())),
+        ];
+        st.runs = vec![active, aborted, done];
+    }
+    app.project_tab = ProjectTab::Pipelines;
+    app.screen = Screen::Project(p);
+    check("project-pipelines-cleanup", &app);
+}

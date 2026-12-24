@@ -102,6 +102,15 @@ pub enum Kind {
         project: ProjectKey,
         run: String,
     },
+    PipelineDelete {
+        project: ProjectKey,
+        name: String,
+    },
+    RunsClear {
+        project: ProjectKey,
+        pipeline: Option<String>,
+        count: usize,
+    },
     /// Move to… on a session; the target project's path on `to` is `Fields::name`
     Move {
         project: ProjectKey,
@@ -260,6 +269,12 @@ pub fn view<'a>(
         } => trust_body(project, pipeline, commands),
         Kind::Reject { project, run } => reject_body(project, run, f),
         Kind::RunDelete { project, run } => run_delete_body(project, run),
+        Kind::PipelineDelete { project, name } => pipeline_delete_body(project, name),
+        Kind::RunsClear {
+            project,
+            pipeline,
+            count,
+        } => runs_clear_body(project, pipeline.as_deref(), *count),
         Kind::Forget { project, name } => forget_body(project, name),
         Kind::Init { project } => init_body(project, f),
         Kind::Move {

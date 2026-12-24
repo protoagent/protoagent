@@ -108,8 +108,21 @@ pub(in crate::views) fn run_line<'a>(p: &'a ProjectState, r: &'a Run, press: Msg
 /// `narrow`: beside the pipelines sidebar, where the pipeline is known and the age does not line
 /// up with the sessions table.
 pub(in crate::views) fn run_row<'a>(p: &'a ProjectState, r: &'a Run, narrow: bool) -> El<'a> {
+    run_row_opt(p, r, narrow, false)
+}
+
+pub(in crate::views) fn run_row_opt<'a>(
+    p: &'a ProjectState,
+    r: &'a Run,
+    narrow: bool,
+    with_delete: bool,
+) -> El<'a> {
     let now = data::now_secs();
     let v = pv::run_view(r, now);
+    let is_over = matches!(
+        r.state,
+        RunState::Done | RunState::Aborted | RunState::Failed
+    );
     let line2: El = if narrow {
         components::fit(v.time, T_META, FG_2, theme::SANS)
     } else {
@@ -122,7 +135,7 @@ pub(in crate::views) fn run_row<'a>(p: &'a ProjectState, r: &'a Run, narrow: boo
         .into()
     };
     let age_w = if narrow { H_CTL } else { 116.0 + H_CTL };
-    let main = row![
+    let mut main = row![
         components::state_mark(run_state(v.state)),
         column![
             components::fit(run_title(p, r), T_BODY, FG, theme::SANS_SEMI),
@@ -136,6 +149,18 @@ pub(in crate::views) fn run_row<'a>(p: &'a ProjectState, r: &'a Run, narrow: boo
     .spacing(SP3)
     .align_y(Alignment::Center)
     .padding([SP2, SP3]);
+    if with_delete && is_over {
+        main = main.push(components::icon_btn_s(
+            components::ICON_TRASH,
+            components::Kind::Quiet,
+            Msg::Run(crate::app::RunMsg::DeleteOpen {
+                project: p.key(),
+                run: r.id.clone(),
+            }),
+        ));
+    } else if with_delete {
+        main = main.push(space::horizontal().width(theme::H_CTL_S));
+    }
     components::area(
         container(main)
             .height(theme::H_ROW)

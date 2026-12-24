@@ -94,15 +94,56 @@ pub struct RunFiles {
     pub task: String,
     /// at a gate: the first 40 lines of the handoff it asks about
     pub handoff: String,
+    /// generated `summary.md` if present in the run dir
+    pub summary: String,
+    /// generated `retro.md` if present in the run dir
+    pub retro: String,
+    /// existing markdown/log files in the run dir: `(filename, absolute_path)`
+    pub docs: Vec<(String, String)>,
+}
+
+/// Max bytes read from `summary.md` / `retro.md` into `ProjectState` per refresh.
+const RUN_DOC_MAX_BYTES: u64 = 64 * 1024;
+/// Max lines kept from `summary.md` / `retro.md` for inline preview.
+const RUN_DOC_MAX_LINES: usize = 200;
+
+fn read_capped(dir: &str, name: &str) -> String {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(format!("{dir}/{name}")) else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    if file
+        .take(RUN_DOC_MAX_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return String::new();
+    }
+    let bytes_truncated = buf.len() as u64 > RUN_DOC_MAX_BYTES;
+    if bytes_truncated {
+        buf.truncate(RUN_DOC_MAX_BYTES as usize);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines = text.lines();
+    let kept: Vec<&str> = lines.by_ref().take(RUN_DOC_MAX_LINES).collect();
+    if bytes_truncated || lines.next().is_some() {
+        format!("{}\n…(truncated)", kept.join("\n"))
+    } else {
+        kept.join("\n")
+    }
 }
 
 /// The run dir files of `runs` (`run_dir` is a path on this machine).
 fn run_files(runs: &[protoagent_core::pipeline::Run]) -> HashMap<String, RunFiles> {
     use protoagent_core::pipeline::{run_dir, StepState};
-    let read = |r, name: &str| std::fs::read_to_string(format!("{}/{name}", run_dir(r)));
+    let read = |dir: &str, name: &str| std::fs::read_to_string(format!("{dir}/{name}"));
     runs.iter()
         .map(|r| {
-            let task = read(r, "task.md").unwrap_or_default();
+            let dir = run_dir(r);
+            let task = read(&dir, "task.md").unwrap_or_default();
+            let summary = read_capped(&dir, "summary.md");
+            let retro = read_capped(&dir, "retro.md");
             let at_gate = matches!(
                 r.steps.get(r.cursor).map(|s| &s.state),
                 Some(StepState::Gate { .. })
@@ -110,12 +151,27 @@ fn run_files(runs: &[protoagent_core::pipeline::Run]) -> HashMap<String, RunFile
             let handoff = at_gate
                 .then(|| protoagent_ui_lib::pipeline_view::gate_handoff(r, r.cursor))
                 .flatten()
-                .and_then(|f| read(r, &f).ok())
+                .and_then(|f| read(&dir, &f).ok())
                 .map(|s| s.lines().take(40).collect::<Vec<_>>().join("\n"))
                 .unwrap_or_default();
+            let mut docs = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for e in entries.flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let keep = matches!(name.as_str(), "task.md" | "summary.md" | "retro.md")
+                        || (name.starts_with("handoff-") && name.ends_with(".md"));
+                    if keep && e.file_type().is_ok_and(|t| t.is_file()) {
+                        docs.push((name, e.path().to_string_lossy().into_owned()));
+                    }
+                }
+                docs.sort_by(|a, b| a.0.cmp(&b.0));
+            }
             let files = RunFiles {
                 task: task.lines().next().unwrap_or_default().trim().to_string(),
                 handoff,
+                summary,
+                retro,
+                docs,
             };
             (r.id.clone(), files)
         })
