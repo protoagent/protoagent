@@ -1524,7 +1524,7 @@ fn summary_tabs<'a>(app: &'a App, p: &'a ProjectState, r: &'a Run) -> El<'a> {
             card = card.push(components::hline()).push(foot);
         }
         OverTab::Retro => {
-            let generating = app.runs.retro_generating.contains(&r.id);
+            let generating = app.runs.retro_generating.contains_key(&r.id);
             if let Some(ret) = rf.filter(|x| !x.retro.is_empty()) {
                 card = card.push(
                     t(ret.retro.clone(), T_META, FG_2)

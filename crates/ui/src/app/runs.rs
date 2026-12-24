@@ -5,9 +5,11 @@ use protoagent_core::agent::AgentKind;
 use protoagent_core::pipeline::Pipeline;
 use protoagent_protocol::{DaemonError, RunVerb, ERR_UNTRUSTED};
 use protoagent_ui_lib::pipeline_studio::{apply_draft, FindingsFilter, PipelinePreset, StepDraft};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 /// Active sub-tab on a finished/aborted/failed run screen.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -208,8 +210,9 @@ pub struct RunsUi {
     pub over_tab: OverTab,
     /// Active run list filter on the Pipelines tab (`All | Active | Finished`).
     pub run_filter: RunFilter,
-    /// Run ids currently generating `retro.md` in a background session.
-    pub retro_generating: BTreeSet<String>,
+    /// Run ids currently generating `retro.md` mapped to their spawned session id
+    /// (`None` while `AssignmentNew` is still in flight).
+    pub retro_generating: BTreeMap<String, Option<String>>,
 }
 
 impl Default for RunsUi {
@@ -232,7 +235,7 @@ impl Default for RunsUi {
             dismissed_findings: BTreeSet::new(),
             over_tab: OverTab::default(),
             run_filter: RunFilter::default(),
-            retro_generating: BTreeSet::new(),
+            retro_generating: BTreeMap::new(),
         }
     }
 }
@@ -290,6 +293,41 @@ struct SummaryContext {
 
 const MAX_SUMMARY_FILES: usize = 12;
 const MAX_HANDOFF_LINES: usize = 15;
+const PR_LIST_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Runs a short command with closed stdin and stderr, killing and reaping it on timeout.
+fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Option<Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stdout = Vec::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_end(&mut stdout);
+                }
+                return Some(Output {
+                    status,
+                    stdout,
+                    stderr: Vec::new(),
+                });
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
 
 fn extract_handoff_excerpt(text: &str) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
@@ -323,8 +361,10 @@ fn fetch_pr_summary(workdir: &str, branch: &str) -> Option<PrSummary> {
     if branch.is_empty() {
         return None;
     }
-    let out = Command::new("gh")
-        .current_dir(workdir)
+    let mut cmd = Command::new("gh");
+    // Split with concat! so theme::audit does not confuse this env var with a GH_* color token.
+    cmd.current_dir(workdir)
+        .env(concat!("GH", "_", "PROMPT_DISABLED"), "1")
         .args([
             "pr",
             "list",
@@ -336,9 +376,8 @@ fn fetch_pr_summary(workdir: &str, branch: &str) -> Option<PrSummary> {
             "number,title,url,state",
             "--limit",
             "1",
-        ])
-        .output()
-        .ok()?;
+        ]);
+    let out = run_with_timeout(cmd, PR_LIST_TIMEOUT)?;
     if !out.status.success() {
         return None;
     }
@@ -366,6 +405,9 @@ fn fetch_diff_summary(r: &protoagent_core::pipeline::Run) -> (Option<String>, Ve
     }
     let (repo, range) = if !r.branch.is_empty()
         && Command::new("git")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .args([
                 "-C",
                 &r.workdir,
@@ -385,6 +427,8 @@ fn fetch_diff_summary(r: &protoagent_core::pipeline::Run) -> (Option<String>, Ve
     };
 
     let stat = Command::new("git")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
         .args(["-C", repo, "diff", "--shortstat", &range])
         .output()
         .ok()
@@ -393,6 +437,8 @@ fn fetch_diff_summary(r: &protoagent_core::pipeline::Run) -> (Option<String>, Ve
         .filter(|s| !s.is_empty());
 
     let files_out = Command::new("git")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
         .args(["-C", repo, "diff", "--name-only", &range])
         .output()
         .ok()
@@ -413,9 +459,12 @@ fn fetch_diff_summary(r: &protoagent_core::pipeline::Run) -> (Option<String>, Ve
 }
 
 /// Best-effort PR, git diff, and handoff metadata collection; runs off the UI thread.
-fn collect_summary_context(r: &protoagent_core::pipeline::Run, dir: &str) -> SummaryContext {
-    let local = !r.workdir.is_empty() && Path::new(&r.workdir).is_dir();
-    if !local {
+fn collect_summary_context(
+    r: &protoagent_core::pipeline::Run,
+    dir: &str,
+    is_local: bool,
+) -> SummaryContext {
+    if !is_local || r.workdir.is_empty() || !Path::new(&r.workdir).is_dir() {
         return SummaryContext::default();
     }
     let pr = fetch_pr_summary(&r.workdir, &r.branch);
@@ -765,9 +814,10 @@ impl App {
                     let path = format!("{dir}/summary.md");
                     let pkey = project.clone();
                     let run_id = run.clone();
+                    let is_local = project.node.is_local();
                     perform(
                         move || {
-                            let ctx = collect_summary_context(&r, &dir);
+                            let ctx = collect_summary_context(&r, &dir, is_local);
                             let content = build_summary_md(&r, &ctx);
                             d.with_conn(|c| c.write_file(&path, content.as_bytes(), None))
                                 .map(|_| content)
@@ -783,7 +833,7 @@ impl App {
                     )
                 } else {
                     self.runs.over_tab = OverTab::Retro;
-                    self.runs.retro_generating.insert(run.clone());
+                    self.runs.retro_generating.insert(run.clone(), None);
                     let prompt = format!(
                         "Write a concise retrospective for pipeline run `{}` ({}) into `{dir}/retro.md`. \
                          Read `task.md`, `summary.md` (if present), and `handoff-*.md` in `{dir}`. \
@@ -797,6 +847,11 @@ impl App {
                     let run_id = run.clone();
                     let agent = retro_agent(&r, &self.launch.agent);
                     let headless = AgentKind::from_name(&agent) == AgentKind::Claude;
+                    let args = if headless {
+                        vec!["--permission-mode".into(), "acceptEdits".into()]
+                    } else {
+                        Vec::new()
+                    };
                     perform(
                         move || {
                             let spec = protoagent_protocol::NewAssignment {
@@ -804,6 +859,7 @@ impl App {
                                 unique_name: true,
                                 agent,
                                 adhoc: true,
+                                args,
                                 prompt,
                                 headless,
                                 ..Default::default()
@@ -847,7 +903,10 @@ impl App {
                 run,
                 result,
             } => match result {
-                Ok(_) => {
+                Ok(session_id) => {
+                    self.runs
+                        .retro_generating
+                        .insert(run.clone(), Some(session_id));
                     self.push_event(&format!("generating retro.md for run {run}"), None);
                     self.refresh(&project)
                 }
@@ -1451,13 +1510,36 @@ mod tests {
         });
         assert_eq!(app.states[&a].run_files["r1"].summary, "# Run `r1`");
 
-        app.runs.retro_generating.insert("r1".into());
+        app.runs.retro_generating.insert("r1".into(), None);
+        let _ = app.handle_runs(RunMsg::RetroStarted {
+            project: a.clone(),
+            run: "r1".into(),
+            result: Ok("s-retro".into()),
+        });
+        assert_eq!(
+            app.runs
+                .retro_generating
+                .get("r1")
+                .and_then(Option::as_deref),
+            Some("s-retro")
+        );
+
         let _ = app.handle_runs(RunMsg::RetroStarted {
             project: a,
             run: "r1".into(),
             result: Err("boom".into()),
         });
-        assert!(!app.runs.retro_generating.contains("r1"));
+        assert!(!app.runs.retro_generating.contains_key("r1"));
+    }
+
+    #[test]
+    fn collect_summary_context_skips_non_local_nodes() {
+        let run: protoagent_core::pipeline::Run = serde_json::from_str(include_str!(
+            "../../../core/tests/fixtures/pipeline/run-running.json"
+        ))
+        .expect("run-running.json parses");
+        let ctx = collect_summary_context(&run, "/tmp", false);
+        assert_eq!(ctx, SummaryContext::default());
     }
 
     #[test]
