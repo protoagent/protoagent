@@ -94,11 +94,17 @@ impl App {
                             st.selected_file = first_file;
                         }
                         st.overview = Some(ov);
-                        if st.tab == PrViewerTab::Files {
-                            if let Some(path) = st.selected_file.clone() {
-                                return self.maybe_fetch_pr_file_diff(key, path, false);
-                            }
+                        let auto_file = (st.tab == PrViewerTab::Files)
+                            .then(|| st.selected_file.clone())
+                            .flatten();
+                        let avatar_task = self.avatar_poll();
+                        if let Some(path) = auto_file {
+                            return Task::batch([
+                                avatar_task,
+                                self.maybe_fetch_pr_file_diff(key, path, false),
+                            ]);
                         }
+                        return avatar_task;
                     }
                     Err(e) => {
                         st.error = Some(e);

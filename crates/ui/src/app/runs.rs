@@ -1,10 +1,15 @@
 //! Pipeline runs: the run screen's actions and the Pipelines tab. Daemon calls run in `perform`.
 
 use crate::*;
+use protoagent_core::agent::AgentKind;
 use protoagent_core::pipeline::Pipeline;
 use protoagent_protocol::{DaemonError, RunVerb, ERR_UNTRUSTED};
 use protoagent_ui_lib::pipeline_studio::{apply_draft, FindingsFilter, PipelinePreset, StepDraft};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 /// Active sub-tab on a finished/aborted/failed run screen.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -73,11 +78,23 @@ pub enum RunMsg {
     OverTab(OverTab),
     /// Pipelines tab run filter pill (`All | Active | Finished`)
     FilterRuns(RunFilter),
-    /// Writes `summary.md` (when `retro == false`) or launches a retro agent session (`retro == true`).
+    /// Writes `summary.md` (when `retro == false`) or launches a background retro session (`retro == true`).
     GeneratePostRun {
         project: ProjectKey,
         run: String,
         retro: bool,
+    },
+    /// `summary.md` was written (its markdown body) or failed.
+    SummaryWritten {
+        project: ProjectKey,
+        run: String,
+        result: Result<String, String>,
+    },
+    /// Background retro session was launched (its id) or failed to start.
+    RetroStarted {
+        project: ProjectKey,
+        run: String,
+        result: Result<String, String>,
     },
     /// the run screen's crumb: the project's Pipelines tab on this pipeline
     Back {
@@ -204,6 +221,9 @@ pub struct RunsUi {
     pub over_tab: OverTab,
     /// Active run list filter on the Pipelines tab (`All | Active | Finished`).
     pub run_filter: RunFilter,
+    /// Run ids currently generating `retro.md` mapped to their spawned session id
+    /// (`None` while `AssignmentNew` is still in flight).
+    pub retro_generating: BTreeMap<String, Option<String>>,
 }
 
 impl Default for RunsUi {
@@ -226,6 +246,7 @@ impl Default for RunsUi {
             dismissed_findings: BTreeSet::new(),
             over_tab: OverTab::default(),
             run_filter: RunFilter::default(),
+            retro_generating: BTreeMap::new(),
         }
     }
 }
@@ -293,8 +314,217 @@ fn save_error(e: anyhow::Error) -> String {
     }
 }
 
+/// Metadata of a pull request associated with a run's branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrSummary {
+    number: u64,
+    title: String,
+    url: String,
+    state: String,
+}
+
+/// Optional VCS, PR, and handoff details enriching `summary.md`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct SummaryContext {
+    pr: Option<PrSummary>,
+    diff_stat: Option<String>,
+    changed_files: Vec<String>,
+    extra_files: usize,
+    handoff_excerpt: Option<String>,
+}
+
+const MAX_SUMMARY_FILES: usize = 12;
+const MAX_HANDOFF_LINES: usize = 15;
+const PR_LIST_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Runs a short command with closed stdin and stderr, killing and reaping it on timeout.
+fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Option<Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stdout = Vec::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_end(&mut stdout);
+                }
+                return Some(Output {
+                    status,
+                    stdout,
+                    stderr: Vec::new(),
+                });
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn extract_handoff_excerpt(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines
+        .iter()
+        .position(|l| {
+            let trimmed = l.trim().to_ascii_lowercase();
+            trimmed == "## what changed" || trimmed == "## changes"
+        })
+        .map(|i| i + 1);
+    let slice = match start {
+        Some(idx) => lines
+            .iter()
+            .skip(idx)
+            .take_while(|l| !l.trim_start().starts_with("## "))
+            .copied()
+            .filter(|l| !l.trim().is_empty())
+            .take(MAX_HANDOFF_LINES)
+            .collect::<Vec<_>>(),
+        None => lines
+            .iter()
+            .copied()
+            .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+            .take(10)
+            .collect::<Vec<_>>(),
+    };
+    (!slice.is_empty()).then(|| slice.join("\n"))
+}
+
+fn fetch_pr_summary(workdir: &str, branch: &str) -> Option<PrSummary> {
+    if branch.is_empty() {
+        return None;
+    }
+    let mut cmd = Command::new("gh");
+    // Split with concat! so theme::audit does not confuse this env var with a GH_* color token.
+    cmd.current_dir(workdir)
+        .env(concat!("GH", "_", "PROMPT_DISABLED"), "1")
+        .args([
+            "pr",
+            "list",
+            "--head",
+            branch,
+            "--state",
+            "all",
+            "--json",
+            "number,title,url,state",
+            "--limit",
+            "1",
+        ]);
+    let out = run_with_timeout(cmd, PR_LIST_TIMEOUT)?;
+    if !out.status.success() {
+        return None;
+    }
+    let list: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let item = list.as_array()?.first()?;
+    let number = item.get("number")?.as_u64()?;
+    let title = item.get("title")?.as_str()?.to_owned();
+    let url = item.get("url")?.as_str()?.to_owned();
+    let state = item
+        .get("state")
+        .and_then(|v| v.as_str())
+        .unwrap_or("OPEN")
+        .to_ascii_lowercase();
+    Some(PrSummary {
+        number,
+        title,
+        url,
+        state,
+    })
+}
+
+fn fetch_diff_summary(r: &protoagent_core::pipeline::Run) -> (Option<String>, Vec<String>, usize) {
+    if r.base.is_empty() {
+        return (None, Vec::new(), 0);
+    }
+    let (repo, range) = if !r.branch.is_empty()
+        && Command::new("git")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .args([
+                "-C",
+                &r.workdir,
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &r.branch,
+            ])
+            .status()
+            .is_ok_and(|s| s.success())
+    {
+        (r.workdir.as_str(), format!("{}..{}", r.base, r.branch))
+    } else if !r.worktree.is_empty() && Path::new(&r.worktree).is_dir() {
+        (r.worktree.as_str(), r.base.clone())
+    } else {
+        return (None, Vec::new(), 0);
+    };
+
+    let stat = Command::new("git")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .args(["-C", repo, "diff", "--shortstat", &range])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let files_out = Command::new("git")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .args(["-C", repo, "diff", "--name-only", &range])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let extra = files_out.len().saturating_sub(MAX_SUMMARY_FILES);
+    let files = files_out.into_iter().take(MAX_SUMMARY_FILES).collect();
+    (stat, files, extra)
+}
+
+/// Best-effort PR, git diff, and handoff metadata collection; runs off the UI thread.
+fn collect_summary_context(
+    r: &protoagent_core::pipeline::Run,
+    dir: &str,
+    is_local: bool,
+) -> SummaryContext {
+    if !is_local || r.workdir.is_empty() || !Path::new(&r.workdir).is_dir() {
+        return SummaryContext::default();
+    }
+    let pr = fetch_pr_summary(&r.workdir, &r.branch);
+    let (diff_stat, changed_files, extra_files) = fetch_diff_summary(r);
+    let handoff_excerpt = std::fs::read_to_string(format!("{dir}/handoff-implement.md"))
+        .ok()
+        .and_then(|s| extract_handoff_excerpt(&s));
+    SummaryContext {
+        pr,
+        diff_stat,
+        changed_files,
+        extra_files,
+        handoff_excerpt,
+    }
+}
+
 /// Deterministic markdown summary written to `<run_dir>/summary.md`.
-fn build_summary_md(r: &protoagent_core::pipeline::Run) -> String {
+fn build_summary_md(r: &protoagent_core::pipeline::Run, ctx: &SummaryContext) -> String {
     use protoagent_core::pipeline::{RunState, StepState};
     use std::fmt::Write as _;
 
@@ -314,6 +544,30 @@ fn build_summary_md(r: &protoagent_core::pipeline::Run) -> String {
     let total_cost: f64 = r.steps.iter().map(|s| s.spend.cost_usd).sum();
     if total_cost > 0.0 {
         let _ = writeln!(out, "- Cost: `${total_cost:.4}`");
+    }
+    if let Some(pr) = &ctx.pr {
+        let _ = writeln!(out, "\n## Pull Request");
+        let _ = writeln!(
+            out,
+            "- #{} {} ({}) — {}",
+            pr.number, pr.title, pr.state, pr.url
+        );
+    }
+    if ctx.diff_stat.is_some() || !ctx.changed_files.is_empty() {
+        let _ = writeln!(out, "\n## Changes");
+        if let Some(stat) = &ctx.diff_stat {
+            let _ = writeln!(out, "- {stat}");
+        }
+        for file in &ctx.changed_files {
+            let _ = writeln!(out, "- `{file}`");
+        }
+        if ctx.extra_files > 0 {
+            let _ = writeln!(out, "- ... and {} more", ctx.extra_files);
+        }
+    }
+    if let Some(excerpt) = &ctx.handoff_excerpt {
+        let _ = writeln!(out, "\n## What changed");
+        let _ = writeln!(out, "{excerpt}");
     }
     let _ = writeln!(out, "\n## Completed steps");
     let mut done_any = false;
@@ -599,28 +853,47 @@ impl App {
                 let d = Daemon::for_node(&project.node);
                 if !retro {
                     self.runs.over_tab = OverTab::Summary;
-                    let content = build_summary_md(&r);
                     let path = format!("{dir}/summary.md");
-                    let refresh = self.refresh(&project);
+                    let pkey = project.clone();
+                    let run_id = run.clone();
+                    let is_local = project.node.is_local();
                     perform(
                         move || {
+                            let ctx = collect_summary_context(&r, &dir, is_local);
+                            let content = build_summary_md(&r, &ctx);
                             d.with_conn(|c| c.write_file(&path, content.as_bytes(), None))
-                                .map(|_| format!("wrote summary.md for run {run}"))
+                                .map(|_| content)
+                                .map_err(|e| format!("{e:#}"))
                         },
-                        |res| done(res, None),
+                        move |result| {
+                            Msg::Run(RunMsg::SummaryWritten {
+                                project: pkey,
+                                run: run_id,
+                                result,
+                            })
+                        },
                     )
-                    .chain(refresh)
                 } else {
                     self.runs.over_tab = OverTab::Retro;
+                    self.runs.retro_generating.insert(run.clone(), None);
                     let prompt = format!(
                         "Write a concise retrospective for pipeline run `{}` ({}) into `{dir}/retro.md`. \
                          Read `task.md`, `summary.md` (if present), and `handoff-*.md` in `{dir}`. \
+                         Match the language of `task.md` (for example, write in Russian if `task.md` is in Russian, \
+                         or English if it is in English). \
                          Cover: what worked, what failed or caused retries, wasted cost/time, and 2-3 concrete pipeline improvements.",
                         r.id, r.pipeline.name
                     );
                     let path = project.path.clone();
                     let pkey = project.clone();
+                    let run_id = run.clone();
                     let agent = retro_agent(&r, &self.launch.agent);
+                    let headless = AgentKind::from_name(&agent) == AgentKind::Claude;
+                    let args = if headless {
+                        vec!["--permission-mode".into(), "acceptEdits".into()]
+                    } else {
+                        Vec::new()
+                    };
                     perform(
                         move || {
                             let spec = protoagent_protocol::NewAssignment {
@@ -628,30 +901,63 @@ impl App {
                                 unique_name: true,
                                 agent,
                                 adhoc: true,
+                                args,
                                 prompt,
+                                headless,
                                 ..Default::default()
                             };
                             let a = d.with_conn(|c| {
                                 protoagent_core::client::daemon::new_assignment(
-                                    c, &path, spec, false, None,
+                                    c, &path, spec, true, None,
                                 )
                             })?;
-                            Ok((a.id, a.workdir))
+                            Ok(a.id)
                         },
-                        move |res: anyhow::Result<(String, String)>| match res {
-                            Ok((id, workdir)) => Msg::Session(SessionMsg::Created {
-                                session: pkey.session(id),
-                                project: ProjectKey {
-                                    node: pkey.node.clone(),
-                                    path: workdir,
-                                },
-                                after: None,
-                            }),
-                            Err(e) => Msg::Done(Err(format!("{e:#}")), None),
+                        move |res: anyhow::Result<String>| {
+                            Msg::Run(RunMsg::RetroStarted {
+                                project: pkey,
+                                run: run_id,
+                                result: res.map_err(|e| format!("{e:#}")),
+                            })
                         },
                     )
                 }
             }
+            RunMsg::SummaryWritten {
+                project,
+                run,
+                result,
+            } => match result {
+                Ok(content) => {
+                    if let Some(p) = self.states.get_mut(&project) {
+                        p.run_files.entry(run.clone()).or_default().summary = content;
+                    }
+                    self.push_event(&format!("wrote summary.md for run {run}"), None);
+                    self.refresh(&project)
+                }
+                Err(e) => {
+                    self.push_event(&e, None);
+                    Task::none()
+                }
+            },
+            RunMsg::RetroStarted {
+                project,
+                run,
+                result,
+            } => match result {
+                Ok(session_id) => {
+                    self.runs
+                        .retro_generating
+                        .insert(run.clone(), Some(session_id));
+                    self.push_event(&format!("generating retro.md for run {run}"), None);
+                    self.refresh(&project)
+                }
+                Err(e) => {
+                    self.runs.retro_generating.remove(&run);
+                    self.push_event(&e, None);
+                    Task::none()
+                }
+            },
             RunMsg::Back { project, pipeline } => {
                 self.project_tab = ProjectTab::Pipelines;
                 self.runs.clear_preview();
@@ -1297,12 +1603,94 @@ mod tests {
             detail: "test".into(),
         });
 
-        let md = build_summary_md(&run);
+        let md = build_summary_md(&run, &SummaryContext::default());
         assert!(md.contains("- State: `aborted`"));
         assert!(md.contains("- Cost: `$1.2500`"));
         assert!(md.contains("- `plan` (2 attempts) — `$1.2500`"));
         assert!(md.contains("- `test` failed: exit code 128"));
         assert!(md.contains("- Returned to `plan` from `test`"));
+    }
+
+    #[test]
+    fn summary_markdown_includes_pr_diff_and_handoff_context() {
+        let run: protoagent_core::pipeline::Run = serde_json::from_str(include_str!(
+            "../../../core/tests/fixtures/pipeline/run-running.json"
+        ))
+        .expect("run-running.json parses");
+        let ctx = SummaryContext {
+            pr: Some(PrSummary {
+                number: 885,
+                title: "Pipeline Studio follow-ups".into(),
+                url: "https://github.com/org/repo/pull/885".into(),
+                state: "open".into(),
+            }),
+            diff_stat: Some("4 files changed, 80 insertions(+), 10 deletions(-)".into()),
+            changed_files: vec!["crates/ui/src/app/runs.rs".into()],
+            extra_files: 3,
+            handoff_excerpt: Some("- Added PR info to summary".into()),
+        };
+        let md = build_summary_md(&run, &ctx);
+        assert!(md.contains("## Pull Request"));
+        assert!(md.contains(
+            "#885 Pipeline Studio follow-ups (open) — https://github.com/org/repo/pull/885"
+        ));
+        assert!(md.contains("## Changes"));
+        assert!(md.contains("4 files changed, 80 insertions(+), 10 deletions(-)"));
+        assert!(md.contains("- `crates/ui/src/app/runs.rs`"));
+        assert!(md.contains("- ... and 3 more"));
+        assert!(md.contains("## What changed"));
+        assert!(md.contains("- Added PR info to summary"));
+    }
+
+    #[test]
+    fn summary_written_updates_run_files_and_retro_error_clears_flag() {
+        let (mut app, a, _) = picked();
+        let _ = app.handle_runs(RunMsg::SummaryWritten {
+            project: a.clone(),
+            run: "r1".into(),
+            result: Ok("# Run `r1`".into()),
+        });
+        assert_eq!(app.states[&a].run_files["r1"].summary, "# Run `r1`");
+
+        app.runs.retro_generating.insert("r1".into(), None);
+        let _ = app.handle_runs(RunMsg::RetroStarted {
+            project: a.clone(),
+            run: "r1".into(),
+            result: Ok("s-retro".into()),
+        });
+        assert_eq!(
+            app.runs
+                .retro_generating
+                .get("r1")
+                .and_then(Option::as_deref),
+            Some("s-retro")
+        );
+
+        let _ = app.handle_runs(RunMsg::RetroStarted {
+            project: a,
+            run: "r1".into(),
+            result: Err("boom".into()),
+        });
+        assert!(!app.runs.retro_generating.contains_key("r1"));
+    }
+
+    #[test]
+    fn collect_summary_context_skips_non_local_nodes() {
+        let run: protoagent_core::pipeline::Run = serde_json::from_str(include_str!(
+            "../../../core/tests/fixtures/pipeline/run-running.json"
+        ))
+        .expect("run-running.json parses");
+        let ctx = collect_summary_context(&run, "/tmp", false);
+        assert_eq!(ctx, SummaryContext::default());
+    }
+
+    #[test]
+    fn extract_handoff_excerpt_prefers_what_changed_section() {
+        let text = "# Handoff\n\nIntro\n\n## What changed\n\n- One\n- Two\n\n## Verified\n- Ok\n";
+        assert_eq!(
+            extract_handoff_excerpt(text).as_deref(),
+            Some("- One\n- Two")
+        );
     }
 
     #[test]

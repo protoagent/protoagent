@@ -141,6 +141,8 @@ pub enum Msg {
     GhNode(NodeId, Box<Result<protoagent_core::github::View, String>>),
     /// a site icon fetched or read from its cache, `App::handle_favicon`
     Favicon(String, Option<app::favicon::Icon>),
+    /// a GitHub user avatar fetched or read from its cache, `App::handle_avatar`
+    Avatar(String, Option<iced::widget::image::Handle>),
     /// a node's answer to `linear`, handled by `App::handle_linear`; Err = no daemon
     LinearNode(NodeId, Box<Result<protoagent_core::linear::View, String>>),
     /// the tick, the session watch, daemon start/restart, handled by `App::handle_daemon`
@@ -263,6 +265,9 @@ pub struct App {
     /// site icons of link artifacts by host; None = the site has none (`app/favicon.rs`)
     pub favicons: HashMap<String, Option<app::favicon::Icon>>,
     pub(crate) favicons_lru: std::collections::VecDeque<String>,
+    /// GitHub user avatars by normalized login; None = loading or missing (`app/favicon.rs`)
+    pub avatars: HashMap<String, Option<iced::widget::image::Handle>>,
+    pub(crate) avatars_lru: std::collections::VecDeque<String>,
     /// the queue / peek overlay, its filter and the peek's reply and screen
     pub queue: views::QueueUi,
     pub palette: palette::Palette,
@@ -321,6 +326,8 @@ impl Default for App {
             activity_lru: std::collections::VecDeque::new(),
             favicons: HashMap::new(),
             favicons_lru: std::collections::VecDeque::new(),
+            avatars: HashMap::new(),
+            avatars_lru: std::collections::VecDeque::new(),
             prs: app::PrsUi::default(),
             pr_viewer: app::PrViewerUi::default(),
             queue: views::QueueUi::default(),
@@ -683,6 +690,7 @@ impl App {
                 task,
                 self.gh_poll(),
                 self.favicon_poll(),
+                self.avatar_poll(),
                 self.fleet_tick(),
                 self.insp_tail_poll(),
                 self.activity_poll(),
@@ -763,6 +771,7 @@ impl App {
             }
             Msg::GhNode(node, r) => self.handle_gh(node, *r),
             Msg::Favicon(host, bytes) => self.handle_favicon(host, bytes),
+            Msg::Avatar(login, handle) => self.handle_avatar(login, handle),
             Msg::LinearNode(node, r) => self.handle_linear(node, *r),
             Msg::Daemon(m) => self.handle_daemon(m),
             Msg::Nav(m) => self.handle_nav(m),

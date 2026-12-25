@@ -557,6 +557,17 @@ pub fn avatar<'a, M: 'a>(who: &str) -> Element<'a, M> {
         .into()
 }
 
+/// Round avatar displaying a pre-masked image handle when available, else falling back to [`avatar`].
+pub fn avatar_img<'a, M: 'a>(
+    who: &str,
+    handle: Option<&iced::widget::image::Handle>,
+) -> Element<'a, M> {
+    match handle {
+        Some(h) => iced::widget::image(h.clone()).width(20).height(20).into(),
+        None => avatar(who),
+    }
+}
+
 /// search (magnifying glass) glyph
 pub const ICON_SEARCH: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7.5"/><path d="m21 21-4.3-4.3"/></svg>"##;
 
