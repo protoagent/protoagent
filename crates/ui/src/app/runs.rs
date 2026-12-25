@@ -859,11 +859,28 @@ impl App {
                     let is_local = project.node.is_local();
                     perform(
                         move || {
-                            let ctx = collect_summary_context(&r, &dir, is_local);
-                            let content = build_summary_md(&r, &ctx);
-                            d.with_conn(|c| c.write_file(&path, content.as_bytes(), None))
-                                .map(|_| content)
-                                .map_err(|e| format!("{e:#}"))
+                            let mut ctx = collect_summary_context(&r, &dir, is_local);
+                            let content = d
+                                .with_conn(|c| {
+                                    if !is_local && ctx.handoff_excerpt.is_none() {
+                                        let mut raw = Vec::new();
+                                        if c.read_file(
+                                            &format!("{dir}/handoff-implement.md"),
+                                            &mut raw,
+                                        )
+                                        .is_ok()
+                                        {
+                                            ctx.handoff_excerpt = extract_handoff_excerpt(
+                                                &String::from_utf8_lossy(&raw),
+                                            );
+                                        }
+                                    }
+                                    let content = build_summary_md(&r, &ctx);
+                                    c.write_file(&path, content.as_bytes(), None)
+                                        .map(|_| content)
+                                })
+                                .map_err(|e| format!("{e:#}"))?;
+                            Ok(content)
                         },
                         move |result| {
                             Msg::Run(RunMsg::SummaryWritten {
@@ -890,7 +907,7 @@ impl App {
                     let agent = retro_agent(&r, &self.launch.agent);
                     let headless = AgentKind::from_name(&agent) == AgentKind::Claude;
                     let args = if headless {
-                        vec!["--permission-mode".into(), "acceptEdits".into()]
+                        vec!["--permission-mode".into(), "bypassPermissions".into()]
                     } else {
                         Vec::new()
                     };

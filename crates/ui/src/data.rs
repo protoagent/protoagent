@@ -109,6 +109,30 @@ const RUN_DOC_MAX_BYTES: u64 = 64 * 1024;
 /// Max lines kept from `summary.md` / `retro.md` for inline preview.
 const RUN_DOC_MAX_LINES: usize = 200;
 
+/// Whether a file inside a run directory is a run document shown in `Docs`.
+fn keep_run_doc(name: &str) -> bool {
+    matches!(name, "task.md" | "summary.md" | "retro.md" | "pr-body.md")
+        || (name.starts_with("handoff-") && name.ends_with(".md"))
+}
+
+/// Truncates raw run document bytes to [`RUN_DOC_MAX_BYTES`] and [`RUN_DOC_MAX_LINES`].
+fn cap_run_doc(bytes: &[u8]) -> String {
+    let bytes_truncated = bytes.len() as u64 > RUN_DOC_MAX_BYTES;
+    let slice = if bytes_truncated {
+        &bytes[..RUN_DOC_MAX_BYTES as usize]
+    } else {
+        bytes
+    };
+    let text = String::from_utf8_lossy(slice);
+    let mut lines = text.lines();
+    let kept: Vec<&str> = lines.by_ref().take(RUN_DOC_MAX_LINES).collect();
+    if bytes_truncated || lines.next().is_some() {
+        format!("{}\n…(truncated)", kept.join("\n"))
+    } else {
+        kept.join("\n")
+    }
+}
+
 fn read_capped(dir: &str, name: &str) -> String {
     use std::io::Read;
     let Ok(file) = std::fs::File::open(format!("{dir}/{name}")) else {
@@ -122,18 +146,7 @@ fn read_capped(dir: &str, name: &str) -> String {
     {
         return String::new();
     }
-    let bytes_truncated = buf.len() as u64 > RUN_DOC_MAX_BYTES;
-    if bytes_truncated {
-        buf.truncate(RUN_DOC_MAX_BYTES as usize);
-    }
-    let text = String::from_utf8_lossy(&buf);
-    let mut lines = text.lines();
-    let kept: Vec<&str> = lines.by_ref().take(RUN_DOC_MAX_LINES).collect();
-    if bytes_truncated || lines.next().is_some() {
-        format!("{}\n…(truncated)", kept.join("\n"))
-    } else {
-        kept.join("\n")
-    }
+    cap_run_doc(&buf)
 }
 
 /// The run dir files of `runs` (`run_dir` is a path on this machine).
@@ -160,9 +173,7 @@ fn run_files(runs: &[protoagent_core::pipeline::Run]) -> HashMap<String, RunFile
             if let Ok(entries) = std::fs::read_dir(&dir) {
                 for e in entries.flatten() {
                     let name = e.file_name().to_string_lossy().into_owned();
-                    let keep = matches!(name.as_str(), "task.md" | "summary.md" | "retro.md")
-                        || (name.starts_with("handoff-") && name.ends_with(".md"));
-                    if keep && e.file_type().is_ok_and(|t| t.is_file()) {
+                    if keep_run_doc(&name) && e.file_type().is_ok_and(|t| t.is_file()) {
                         docs.push((name, e.path().to_string_lossy().into_owned()));
                     }
                 }
@@ -178,6 +189,85 @@ fn run_files(runs: &[protoagent_core::pipeline::Run]) -> HashMap<String, RunFile
             (r.id.clone(), files)
         })
         .collect()
+}
+
+/// Loads run documents for a remote node over one daemon connection (best-effort).
+fn remote_run_files(
+    d: &crate::Daemon,
+    runs: &[protoagent_core::pipeline::Run],
+) -> HashMap<String, RunFiles> {
+    use protoagent_core::pipeline::{run_dir, StepState};
+    use protoagent_protocol::FileKind;
+
+    d.with_conn(|c| {
+        let mut out = HashMap::new();
+        for r in runs {
+            let dir = run_dir(r);
+            let Ok(listing) = c.list_files(&dir, 0, 200) else {
+                continue;
+            };
+            let mut docs: Vec<(String, String)> = listing
+                .entries
+                .into_iter()
+                .filter(|e| e.kind == FileKind::File && keep_run_doc(&e.name))
+                .map(|e| (e.name, e.path))
+                .collect();
+            docs.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let read_doc = |c: &mut protoagent_protocol::client::Connection, name: &str| {
+                let (_, path) = docs.iter().find(|(n, _)| n == name)?;
+                let mut buf = Vec::new();
+                c.read_file(path, &mut buf).ok()?;
+                Some(buf)
+            };
+
+            let task = read_doc(c, "task.md")
+                .map(|b| {
+                    String::from_utf8_lossy(&b)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string()
+                })
+                .unwrap_or_default();
+            let summary = read_doc(c, "summary.md")
+                .map(|b| cap_run_doc(&b))
+                .unwrap_or_default();
+            let retro = read_doc(c, "retro.md")
+                .map(|b| cap_run_doc(&b))
+                .unwrap_or_default();
+            let at_gate = matches!(
+                r.steps.get(r.cursor).map(|s| &s.state),
+                Some(StepState::Gate { .. })
+            );
+            let handoff = at_gate
+                .then(|| protoagent_ui_lib::pipeline_view::gate_handoff(r, r.cursor))
+                .flatten()
+                .and_then(|f| read_doc(c, &f))
+                .map(|b| {
+                    String::from_utf8_lossy(&b)
+                        .lines()
+                        .take(40)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+
+            out.insert(
+                r.id.clone(),
+                RunFiles {
+                    task,
+                    handoff,
+                    summary,
+                    retro,
+                    docs,
+                },
+            );
+        }
+        Ok(out)
+    })
+    .unwrap_or_default()
 }
 
 impl ProjectState {
@@ -478,7 +568,11 @@ fn load_state(
 ) -> anyhow::Result<ProjectState> {
     let snap =
         d.with_conn_retry(|c| protoagent_core::client::daemon::project(c, path, open, summarize))?;
-    Ok(state_from(d.node(), snap, d.node().is_local()))
+    let mut state = state_from(d.node(), snap, d.node().is_local());
+    if !d.node().is_local() && !state.runs.is_empty() {
+        state.run_files = remote_run_files(d, &state.runs);
+    }
+    Ok(state)
 }
 
 /// The state of a project the daemon sent. `local_files`: also read this machine's agent

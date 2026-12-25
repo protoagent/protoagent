@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn run_doc_filter_and_cap_work_for_remote_and_local() {
+    for ok in [
+        "task.md",
+        "summary.md",
+        "retro.md",
+        "pr-body.md",
+        "handoff-implement.md",
+    ] {
+        assert!(keep_run_doc(ok), "should keep {ok}");
+    }
+    for skip in ["run.json", "notes.txt", "handoff-implement.txt"] {
+        assert!(!keep_run_doc(skip), "should skip {skip}");
+    }
+    let short = cap_run_doc(b"hello\nworld");
+    assert_eq!(short, "hello\nworld");
+
+    let many = (0..=RUN_DOC_MAX_LINES)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let capped = cap_run_doc(many.as_bytes());
+    assert!(capped.ends_with("\n…(truncated)"));
+}
+
+#[test]
 fn artifacts_of_uses_the_index_and_falls_back_to_a_scan() {
     let art = |assign: &str, url: &str| UiArtifact {
         assign: assign.into(),
