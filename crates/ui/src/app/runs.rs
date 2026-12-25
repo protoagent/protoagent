@@ -895,6 +895,7 @@ impl App {
                     self.runs.retro_generating.insert(run.clone(), None);
                     let prompt = format!(
                         "Write a concise retrospective for pipeline run `{}` ({}) into `{dir}/retro.md`. \
+                         Use file tools only (do not run shell commands). \
                          Read `task.md`, `summary.md` (if present), and `handoff-*.md` in `{dir}`. \
                          Match the language of `task.md` (for example, write in Russian if `task.md` is in Russian, \
                          or English if it is in English). \
@@ -907,7 +908,7 @@ impl App {
                     let agent = retro_agent(&r, &self.launch.agent);
                     let headless = AgentKind::from_name(&agent) == AgentKind::Claude;
                     let args = if headless {
-                        vec!["--permission-mode".into(), "bypassPermissions".into()]
+                        vec!["--permission-mode".into(), "acceptEdits".into()]
                     } else {
                         Vec::new()
                     };

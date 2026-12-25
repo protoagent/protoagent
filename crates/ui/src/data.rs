@@ -191,6 +191,26 @@ fn run_files(runs: &[protoagent_core::pipeline::Run]) -> HashMap<String, RunFile
         .collect()
 }
 
+/// Max finished runs whose docs are fetched from a remote node per refresh.
+const MAX_REMOTE_RUN_FILES: usize = 15;
+/// Max file size fetched over the daemon RPC for inline run doc previews.
+const REMOTE_DOC_MAX_FETCH: u64 = 512 * 1024;
+
+/// Picks runs whose docs should be fetched remotely: all active runs plus the newest
+/// [`MAX_REMOTE_RUN_FILES`] finished ones.
+fn select_remote_runs(
+    runs: &[protoagent_core::pipeline::Run],
+) -> Vec<&protoagent_core::pipeline::Run> {
+    use protoagent_core::pipeline::RunState;
+    let (mut active, mut finished): (Vec<_>, Vec<_>) = runs
+        .iter()
+        .partition(|r| matches!(r.state, RunState::Running | RunState::Paused));
+    finished.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    finished.truncate(MAX_REMOTE_RUN_FILES);
+    active.extend(finished);
+    active
+}
+
 /// Loads run documents for a remote node over one daemon connection (best-effort).
 fn remote_run_files(
     d: &crate::Daemon,
@@ -199,23 +219,32 @@ fn remote_run_files(
     use protoagent_core::pipeline::{run_dir, StepState};
     use protoagent_protocol::FileKind;
 
+    let selected = select_remote_runs(runs);
+    if selected.is_empty() {
+        return HashMap::new();
+    }
     d.with_conn(|c| {
         let mut out = HashMap::new();
-        for r in runs {
+        for r in selected {
             let dir = run_dir(r);
-            let Ok(listing) = c.list_files(&dir, 0, 200) else {
-                continue;
+            let listing = match c.list_files(&dir, 0, 200) {
+                Ok(l) => l,
+                Err(e) if protoagent_protocol::is_unknown_request(&e) => break,
+                Err(_) => continue,
             };
-            let mut docs: Vec<(String, String)> = listing
+            let mut entries: Vec<(String, String, u64)> = listing
                 .entries
                 .into_iter()
                 .filter(|e| e.kind == FileKind::File && keep_run_doc(&e.name))
-                .map(|e| (e.name, e.path))
+                .map(|e| (e.name, e.path, e.size))
                 .collect();
-            docs.sort_by(|a, b| a.0.cmp(&b.0));
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
 
             let read_doc = |c: &mut protoagent_protocol::client::Connection, name: &str| {
-                let (_, path) = docs.iter().find(|(n, _)| n == name)?;
+                let (_, path, size) = entries.iter().find(|(n, _, _)| n == name)?;
+                if *size > REMOTE_DOC_MAX_FETCH {
+                    return None;
+                }
                 let mut buf = Vec::new();
                 c.read_file(path, &mut buf).ok()?;
                 Some(buf)
@@ -253,6 +282,7 @@ fn remote_run_files(
                         .join("\n")
                 })
                 .unwrap_or_default();
+            let docs = entries.into_iter().map(|(n, p, _)| (n, p)).collect();
 
             out.insert(
                 r.id.clone(),
