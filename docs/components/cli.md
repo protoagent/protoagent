@@ -30,6 +30,7 @@ protoagent notify [--kind wait|stop|clear] [message]   # from agent hook: sessio
 protoagent pipelines                             # project pipelines with parse errors (JSON)
 protoagent run <pipeline> "<task>" | --task-file F [--trust] [--headless]   # start run (JSON); --headless — headless steps without TUI (experimental)
 protoagent run <approve|reject|retry|skip|pause|resume|abort|rm> <run> [reason]
+protoagent run replay <run> <step> [feedback]    # run a paused or finished run again from step id <step>
 protoagent runs                                  # project runs (JSON)
 protoagent handoff [--blocked <reason>]          # from pipeline step: step done / blocked
 protoagent move <name|id> --from <node> [--dest <dir>]   # move session from node to here (fleet.md, "Session transfer"); --workdir — project on node, defaults to searching all

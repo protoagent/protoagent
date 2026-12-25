@@ -104,6 +104,9 @@ pub struct ProjectSnapshot {
     /// `.protoagent/pipelines/*.toml` by file stem; `Err` holds why the file was rejected
     #[serde(default)]
     pub pipelines: Vec<(String, Result<crate::pipeline::Pipeline, String>)>,
+    /// modification time (ms) of the `pipelines` files as they were read, by file stem
+    #[serde(default)]
+    pub pipeline_mtimes: HashMap<String, i64>,
     /// conversation titles of the sessions, by agent session id; read by the node from its
     /// agent stores (a remote client cannot read them)
     #[serde(default)]
@@ -330,6 +333,7 @@ pub fn snapshot_with_jobs(
     };
     let (titles, turns) = titles_and_turns(&profiles, &assignments);
     let runs = shown_runs(crate::pipeline::run::list(Path::new(&abs)), &assignments);
+    let pipeline_mtimes = crate::pipeline::mtimes(Path::new(&abs));
     let pipelines: Vec<(String, Result<crate::pipeline::Pipeline, String>)> =
         crate::pipeline::list(Path::new(&abs), &roles)
             .into_iter()
@@ -346,6 +350,7 @@ pub fn snapshot_with_jobs(
         config,
         runs,
         pipelines,
+        pipeline_mtimes,
         roles,
         branches: live_branches(&assignments),
         git: in_git_tree(Path::new(&abs)),

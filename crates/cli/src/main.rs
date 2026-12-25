@@ -101,9 +101,10 @@ enum Cmd {
     /// pipelines of the project, with parse errors
     Pipelines,
     /// `run <pipeline> "<task>"` (or `--task-file F`) starts a run;
-    /// `run <approve|reject|retry|skip|pause|resume|abort|rm> <run> [reason]` acts on one
+    /// `run <approve|reject|retry|skip|pause|resume|abort|rm> <run> [reason]` acts on one;
+    /// `run replay <run> <step> [feedback]` runs a paused or finished one again from that step
     Run {
-        #[arg(required = true, num_args = 1..=3)]
+        #[arg(required = true, num_args = 1..=4)]
         args: Vec<String>,
         /// read the task from this file
         #[arg(long)]
@@ -362,6 +363,29 @@ const RUN_VERBS: [&str; 8] = [
     "approve", "reject", "retry", "skip", "pause", "resume", "abort", "rm",
 ];
 
+const REPLAY_USAGE: &str = "usage: protoagent run replay <run> <step> [feedback]";
+
+/// `run replay <run> <step> [feedback]`; `step` is a step id of the run.
+fn replay_cmd(conn: &mut Connection, wd: &str, args: &[String]) -> Result<()> {
+    let (Some(run), Some(step)) = (args.get(1), args.get(2)) else {
+        bail!(REPLAY_USAGE);
+    };
+    let runs = conn.runs(wd).map_err(pipeline_err)?;
+    let steps = (runs.as_array().into_iter().flatten())
+        .find(|r| r["id"] == run.as_str())
+        .and_then(|r| r["pipeline"]["step"].as_array())
+        .ok_or_else(|| anyhow::anyhow!("no run `{run}` in this project"))?;
+    let Some(i) = steps.iter().position(|s| s["id"] == step.as_str()) else {
+        let ids: Vec<&str> = steps.iter().filter_map(|s| s["id"].as_str()).collect();
+        bail!(
+            "run `{run}` has no step `{step}`; its steps: {}",
+            ids.join(", ")
+        );
+    };
+    let feedback = args.get(3).map_or("", String::as_str);
+    conn.run_replay(wd, run, i, feedback).map_err(pipeline_err)
+}
+
 /// `protoagent run …`: a verb first acts on a run, anything else names a pipeline.
 fn run_cmd(
     conn: &mut Connection,
@@ -372,6 +396,12 @@ fn run_cmd(
     headless: bool,
 ) -> Result<()> {
     let verb = args[0].as_str();
+    if verb == "replay" {
+        return replay_cmd(conn, wd, args);
+    }
+    if args.len() > 3 {
+        bail!("too many arguments; quote the task or the reason");
+    }
     if RUN_VERBS.contains(&verb) {
         let Some(run) = args.get(1) else {
             bail!("usage: protoagent run {verb} <run> [reason]");

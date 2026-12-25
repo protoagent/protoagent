@@ -420,6 +420,8 @@ impl Step {
                     // feedback goes in only now, so it cannot land in a permission dialog
                     if running && *idle && !*waiting {
                         if let Some(text) = self.r.steps[idx].pending_input.take() {
+                            // what it reports from here on is work of the replay
+                            self.r.replay_stale.retain(|a| a != assignment);
                             let assignment = assignment.clone();
                             self.acts.push(Action::Input { assignment, text });
                         }
@@ -602,6 +604,11 @@ impl Step {
             self.r.held_secs = (to - from).max(0);
         }
         self.r.replay_base_usd = self.r.total_usd();
+        self.r.replay_stale = (self.r.steps.iter().zip(&self.r.pipeline.steps))
+            .filter(|(_, p)| matches!(p.kind, StepKind::Role { .. } | StepKind::Agent { .. }))
+            .filter_map(|(s, _)| s.state.assignment().or(s.prev_assignment.as_deref()))
+            .map(str::to_owned)
+            .collect();
         self.r.state = RunState::Running;
         self.log(Some(t), "replayed", feedback.lines().next().unwrap_or(""));
         if !feedback.is_empty() {

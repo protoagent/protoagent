@@ -324,6 +324,14 @@ worker completions (Done, internal) ──────────────�
 - A session still at work in a replayed step is stopped first; opening its assignment waits for that
   stop.
 - Both limits start anew: `held_secs` absorbs the time so far, `replay_base_usd` the cost.
+- A session may report cost of the earlier pass after the replay began. `replay_stale` lists the
+  agent sessions that existed at the replay; a reading of one of them raises `replay_base_usd` along
+  with the total. A session leaves the list where its new work begins, right after a last reading:
+  one whose process is down as it is opened (`StepJob::OpenStep` reads the meter first; without an id
+  to resume the prompt goes in at once), one still alive when `next` sends its `pending_input`
+  (`settle_replayed`: it is idle, so a headless one has reported all of its old turns). A terminal
+  Claude session that was still alive reports its cost only at its exit, both passes in one number,
+  which then counts for the replay.
 
 ### 4.2. Cost Meter and `max_usd`
 
@@ -357,7 +365,8 @@ Source of truth is the code: `spec.rs`, `run.rs`, `mod.rs`. Below is what you ne
   serde and defaults. `SpecError`: `Toml`, `NoSteps`, `BadId`, `DuplicateId`, `NoKind`, `ManyKinds`,
   `OnFailForward`, `UnknownRole`, `BadTimeout`.
 - `Run { v: 1, id, pipeline (snapshot), roles (snapshot), workdir, worktree, branch, state, cursor,
-  steps, history (≤ 500), created_at, now, held_secs, held_since, replay_base_usd }`.
+  steps, history (≤ 500), created_at, now, held_secs, held_since, replay_base_usd,
+  replay_stale }`.
 - `RunState`: `running`, `paused`, `done`, `failed`, `aborted`.
 - `StepRun { attempt, state, pending_input, prev_assignment, spend }`; `StepState` (`state` tag):
   `pending`, `starting`, `running`, `gate`, `done`, `failed`.
@@ -399,6 +408,7 @@ CLI:
 - `protoagent run <pipeline> "<task>" | --task-file F [--trust]`;
 - `protoagent runs`;
 - `protoagent run <approve|reject|retry|skip|pause|resume|abort|rm> <run>`;
+- `protoagent run replay <run> <step id> [feedback]` (§4.1);
 - `protoagent handoff [--blocked "<reason>"]` — session from `PROTOAGENT_SESSION`, always exits 0,
   waits 1 s.
 
@@ -430,8 +440,10 @@ Implemented per mockup `docs/ui/mockup/pipeline.html` (#177, U1–U6):
   start with task, trust modal, Step Inspector;
 - **Step Inspector**: a draft of the step's fields (`pipeline_studio::StepDraft`). Save reads the TOML
   from the node, sets the changed keys with `toml_edit` (`apply_draft`), runs `parse` on the result,
-  and only then writes it. `join` is written on every member of the group, as the engine reads
-  the first one's;
+  and only then writes it. The write carries the file's modification time from the snapshot the draft
+  came from (`ProjectSnapshot::pipeline_mtimes`), so a file changed since is refused with
+  `ERR_CONFLICT` and left as it is; an older node sends no time and its file is not checked. `join`
+  is written on every member of the group, as the engine reads the first one's;
 - **run screen**: step graph (nodes are widgets, one column per step or `parallel` group; edges, group
   frames, and loop-back arcs are a canvas beneath them), step panel, `RunAction` buttons, replay (§4.1),
   spend (§4.2), and merged findings whose `path:line` opens in the Files editor;

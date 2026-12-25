@@ -121,6 +121,7 @@ Header: breadcrumb, name, path. Tabs (`ProjectTab`): **Sessions · Roles · Pipe
   individual files; `+ New` shows the Create panel there. A click on a step opens the Step
   Inspector: client, model (free text and catalog chips), timeout, on fail, verdict, sandbox,
   parallel group, and join; `Save` writes the changed fields into the TOML, `Revert` drops them.
+  A file changed on disk since the step was picked is not overwritten: the error says to pick it again.
   Empty — "No pipelines yet" beside the sidebar.
 - **Config** (`views/project/config.rs`, `app/config.rs`): clicking the `Config` tab in the Project
   bar (or `Open Config` in Pipelines) opens a per-project `:config:<path>` `Workspace` tool tab

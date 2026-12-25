@@ -70,6 +70,10 @@ pub struct Run {
     /// cost of the run before its last replay; `max_usd` limits what was spent since
     #[serde(default, skip_serializing_if = "is_zero_usd")]
     pub replay_base_usd: f64,
+    /// sessions from before the last replay that were neither started nor sent a message since:
+    /// what they still report was spent before it and goes to `replay_base_usd`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replay_stale: Vec<String>,
 }
 
 fn is_zero_usd(v: &f64) -> bool {
@@ -97,7 +101,11 @@ impl Run {
         };
         let before = self.steps[i].spend;
         self.steps[i].spend.observe(reading);
-        self.steps[i].spend != before
+        let now = self.steps[i].spend;
+        if self.replay_stale.iter().any(|a| a == assignment) {
+            self.replay_base_usd += now.cost_usd - before.cost_usd;
+        }
+        now != before
     }
 
     /// Where a replay from step `step` starts: the step itself, or the first member of its

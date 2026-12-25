@@ -350,6 +350,21 @@ pub fn list(workdir: &Path, roles: &[Role]) -> Vec<(String, Result<Pipeline, Spe
     v
 }
 
+/// When each file of [`list`] was last changed, in the milliseconds `write_file` compares.
+/// Read it before `list`: a file changed in between then counts as changed, not as seen.
+pub fn mtimes(workdir: &Path) -> std::collections::HashMap<String, i64> {
+    let rd = std::fs::read_dir(workdir.join(".protoagent/pipelines"));
+    (rd.into_iter().flatten().flatten())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "toml"))
+        .filter_map(|p| {
+            let t = std::fs::metadata(&p).ok()?.modified().ok()?;
+            let ms = t.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64;
+            Some((p.file_stem()?.to_string_lossy().into_owned(), ms))
+        })
+        .collect()
+}
+
 /// Snapshot for `Run.roles`: the roles the `role` steps name, in step order, without repeats.
 pub fn resolve_roles(p: &Pipeline, roles: &[Role]) -> Vec<Role> {
     let mut out: Vec<Role> = Vec::new();

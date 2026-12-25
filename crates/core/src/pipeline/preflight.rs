@@ -2,6 +2,7 @@
 //! profiles, CLI binaries in `PATH`, and platform OS sandbox runtime availability.
 
 use super::spec::{find_role, Pipeline, StepKind};
+use crate::agent::AgentKind;
 use crate::profiles::{resolve, Profile};
 use crate::roles::Role;
 
@@ -51,6 +52,13 @@ pub fn check_pipeline(
             match resolve(profiles, agent) {
                 Ok(prof) => {
                     step_sandbox = step_sandbox.or(prof.sandbox);
+                    if let Some(message) = blind_to_max_usd(pipeline, step.headless, agent, &prof) {
+                        issues.push(PreflightIssue {
+                            level: PreflightLevel::Warning,
+                            step: step.id.clone(),
+                            message,
+                        });
+                    }
                     if let Some(bin) = prof.launch.split_whitespace().next() {
                         if !bin.is_empty()
                             && bin != "sh"
@@ -88,6 +96,32 @@ pub fn check_pipeline(
     issues
 }
 
+/// Why `max_usd` cannot stop a step of `agent` while it works; None when it can or is not set.
+fn blind_to_max_usd(
+    pipeline: &Pipeline,
+    headless: bool,
+    agent: &str,
+    prof: &Profile,
+) -> Option<String> {
+    pipeline.max_usd?;
+    if prof.kind() != AgentKind::Claude {
+        return Some(format!(
+            "max_usd does not count `{agent}`: it reports no cost"
+        ));
+    }
+    if headless {
+        return None;
+    }
+    let hint = if AgentKind::from_name(agent) == AgentKind::Claude {
+        ": set headless = true"
+    } else {
+        ""
+    };
+    Some(format!(
+        "max_usd counts this step only once its session ends{hint}"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,5 +145,69 @@ agent = "definitely-missing-cli-xyz"
         assert!(issues
             .iter()
             .any(|i| i.step == "review" && i.level == PreflightLevel::Error));
+    }
+
+    #[test]
+    fn max_usd_warns_about_steps_it_cannot_stop() {
+        let mut profiles: Vec<Profile> = ["claude", "codex", "agy"]
+            .iter()
+            .map(|n| Profile::builtin(n).expect("builtin"))
+            .collect();
+        let mut work = Profile::builtin("claude").expect("builtin");
+        work.name = "work".into();
+        work.family = Some(AgentKind::Claude);
+        profiles.push(work);
+        let mut fake_claude = Profile::builtin("codex").expect("builtin");
+        fake_claude.name = "claude-custom".into();
+        fake_claude.family = Some(AgentKind::Codex);
+        profiles.push(fake_claude);
+        let roles = [Role {
+            id: "rev".into(),
+            name: "rev".into(),
+            agent: "claude".into(),
+            ..Default::default()
+        }];
+        let warnings = |max: &str, step: &str| -> Vec<String> {
+            let toml = format!("name = \"p\"\n{max}\n[[step]]\nid = \"s\"\n{step}\n");
+            let p = parse(&toml, &roles).expect("parse");
+            // what is installed on this machine does not matter here
+            check_pipeline(&p, &roles, &profiles)
+                .into_iter()
+                .filter(|i| i.message.contains("max_usd"))
+                .map(|i| {
+                    assert_eq!((i.level, i.step.as_str()), (PreflightLevel::Warning, "s"));
+                    i.message
+                })
+                .collect()
+        };
+        let max = "max_usd = 5.0";
+        for step in ["agent = \"claude\"", "agent = \"codex\"", "role = \"rev\""] {
+            assert!(warnings("", step).is_empty(), "no limit: {step}");
+        }
+        for step in [
+            "agent = \"claude\"\nheadless = true",
+            "run = \"true\"",
+            "gate = \"ok?\"",
+        ] {
+            assert!(warnings(max, step).is_empty(), "{step}");
+        }
+        for step in ["agent = \"claude\"", "role = \"rev\""] {
+            let w = warnings(max, step);
+            assert!(w.len() == 1 && w[0].contains("headless = true"), "{w:?}");
+        }
+        for step in ["agent = \"codex\"", "agent = \"agy\"\nheadless = true"] {
+            let w = warnings(max, step);
+            assert!(w.len() == 1 && w[0].contains("reports no cost"), "{w:?}");
+        }
+        let w = warnings(max, "agent = \"work\"");
+        assert!(
+            w.len() == 1
+                && w[0].contains("once its session ends")
+                && !w[0].contains("reports no cost")
+                && !w[0].contains("headless = true"),
+            "{w:?}"
+        );
+        let w = warnings(max, "agent = \"claude-custom\"\nheadless = true");
+        assert!(w.len() == 1 && w[0].contains("reports no cost"), "{w:?}");
     }
 }

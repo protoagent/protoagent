@@ -140,7 +140,7 @@ pub enum RunMsg {
         project: ProjectKey,
         pipeline: String,
         sent: StepDraft,
-        result: Result<Box<Pipeline>, String>,
+        result: Result<SavedStep, String>,
     },
     /// runs the steps from `step` on again; `feedback` goes to its agent
     Replay {
@@ -159,10 +159,21 @@ pub enum RunMsg {
     ToggleDismissFinding(String, usize),
 }
 
+/// A pipeline as `RunMsg::SaveStep` wrote it.
+#[derive(Debug, Clone)]
+pub struct SavedStep {
+    pub spec: Box<Pipeline>,
+    /// see `StepEdit::mtime_ms`
+    pub mtime_ms: Option<i64>,
+}
+
 /// The step the Step Inspector edits.
 pub struct StepEdit {
     pub project: ProjectKey,
     pub pipeline: String,
+    /// when the file `base` comes from was last changed; a save is refused if it changed since.
+    /// None (an older node's daemon does not say): the save is not checked
+    pub mtime_ms: Option<i64>,
     /// the step as the inspector read it
     pub base: StepDraft,
     pub draft: StepDraft,
@@ -270,6 +281,37 @@ pub(crate) fn known_profiles(p: &ProjectState) -> Vec<protoagent_core::profiles:
 /// A pipeline's file in the project at `path`.
 pub(crate) fn toml_path(path: &str, name: &str) -> String {
     format!("{path}/.protoagent/pipelines/{name}.toml")
+}
+
+/// Sets the fields that differ between `base` and `new` in the pipeline at `path` on the node.
+/// Fails with `ERR_CONFLICT` and writes nothing if the file is not the one of `mtime_ms`.
+fn write_step(
+    c: &mut protoagent_protocol::client::Connection,
+    path: &str,
+    roles: &[protoagent_core::roles::Role],
+    base: &StepDraft,
+    new: &StepDraft,
+    mtime_ms: Option<i64>,
+) -> anyhow::Result<SavedStep> {
+    let mut raw = Vec::new();
+    c.read_file(path, &mut raw)?;
+    let (text, spec) =
+        apply_draft(&String::from_utf8(raw)?, roles, base, new).map_err(anyhow::Error::msg)?;
+    let entry = c.write_file(path, text.as_bytes(), mtime_ms)?;
+    Ok(SavedStep {
+        spec: Box::new(spec),
+        // a symlink's entry has the time of the link, the node compares the target's
+        mtime_ms: (entry.kind != protoagent_protocol::FileKind::Symlink).then_some(entry.mtime_ms),
+    })
+}
+
+/// Why a step was not saved, for the inspector.
+fn save_error(e: anyhow::Error) -> String {
+    if protoagent_protocol::is_conflict(&e) {
+        "Not saved: the file changed on disk. Pick the step again to reload it, then edit.".into()
+    } else {
+        format!("{e:#}")
+    }
 }
 
 /// Metadata of a pull request associated with a run's branch.
@@ -1070,9 +1112,10 @@ impl App {
                 let edit = (self.runs.edit.as_mut())
                     .filter(|e| e.of(&project, &pipeline) && e.base.id == sent.id);
                 match result {
-                    Ok(spec) => {
+                    Ok(SavedStep { spec, mtime_ms }) => {
                         if let Some(e) = edit {
                             e.saving = false;
+                            e.mtime_ms = mtime_ms;
                             let i = spec.steps.iter().position(|s| s.id == sent.id);
                             if let Some(now) = i.and_then(|i| StepDraft::of(&spec, i)) {
                                 // what was typed while the save ran stays
@@ -1082,10 +1125,16 @@ impl App {
                                 e.base = now;
                             }
                         }
-                        let slot = (self.states.get_mut(&project))
-                            .and_then(|p| p.pipelines.iter_mut().find(|(n, _)| *n == pipeline));
-                        if let Some((_, slot)) = slot {
-                            *slot = Ok(*spec);
+                        if let Some(p) = self.states.get_mut(&project) {
+                            if let Some((_, slot)) =
+                                p.pipelines.iter_mut().find(|(n, _)| *n == pipeline)
+                            {
+                                *slot = Ok(*spec);
+                            }
+                            match mtime_ms {
+                                Some(t) => p.pipeline_mtimes.insert(pipeline.clone(), t),
+                                None => p.pipeline_mtimes.remove(&pipeline),
+                            };
                         }
                         self.runs.preview_issues = self.preview_issues(&project);
                         self.push_event(&format!("saved {} in {pipeline}.toml", sent.id), None);
@@ -1096,7 +1145,8 @@ impl App {
                             Some(e) => (e.saving, e.error) = (false, why),
                             None => self.push_event(&format!("error: {why}"), None),
                         }
-                        Task::none()
+                        // the file may have changed: picking the step again reads the new one
+                        self.refresh(&project)
                     }
                 }
             }
@@ -1162,11 +1212,12 @@ impl App {
     /// Fills the Step Inspector for `preview_sel`: its fields and the preflight diagnostics.
     fn load_step_edit(&mut self, project: &ProjectKey) {
         self.runs.edit = self.runs.preview_sel.and_then(|i| {
-            let (_, name, spec) = self.preview_spec(project)?;
+            let (p, name, spec) = self.preview_spec(project)?;
             let base = StepDraft::of(spec, i)?;
             Some(StepEdit {
                 project: project.clone(),
                 pipeline: name.to_owned(),
+                mtime_ms: p.pipeline_mtimes.get(name).copied(),
                 draft: base.clone(),
                 base,
                 saving: false,
@@ -1193,7 +1244,8 @@ impl App {
             .collect()
     }
 
-    /// Writes the inspector's changed fields into the TOML as it is on the node now.
+    /// Writes the inspector's changed fields into the TOML, unless it changed on the node since
+    /// the inspector read it.
     fn save_step(&mut self) -> Task<Msg> {
         let Some(e) = (self.runs.edit.as_mut()).filter(|e| !e.saving && e.draft != e.base) else {
             return Task::none();
@@ -1201,22 +1253,15 @@ impl App {
         e.saving = true;
         e.error.clear();
         let (project, pipeline) = (e.project.clone(), e.pipeline.clone());
-        let (base, sent) = (e.base.clone(), e.draft.clone());
+        let (base, sent, mtime_ms) = (e.base.clone(), e.draft.clone(), e.mtime_ms);
         let roles = (self.states.get(&project)).map_or_else(Vec::new, |p| p.roles.clone());
         let d = Daemon::for_node(&project.node);
         let path = toml_path(&project.path, &pipeline);
         let new = sent.clone();
         perform(
             move || {
-                d.with_conn(|c| {
-                    let mut raw = Vec::new();
-                    c.read_file(&path, &mut raw)?;
-                    let (text, spec) = apply_draft(&String::from_utf8(raw)?, &roles, &base, &new)
-                        .map_err(anyhow::Error::msg)?;
-                    c.write_file(&path, text.as_bytes(), None)?;
-                    Ok(Box::new(spec))
-                })
-                .map_err(|e| format!("{e:#}"))
+                d.with_conn(|c| write_step(c, &path, &roles, &base, &new, mtime_ms))
+                    .map_err(save_error)
             },
             move |result| {
                 Msg::Run(RunMsg::StepSaved {
@@ -1341,6 +1386,7 @@ mod tests {
             let st = ProjectState {
                 path: path.into(),
                 pipelines: vec![("p".into(), Ok(parse(FILE, &[]).unwrap()))],
+                pipeline_mtimes: [("p".to_string(), 10)].into(),
                 ..Default::default()
             };
             let key = st.key();
@@ -1377,16 +1423,112 @@ mod tests {
             project: a.clone(),
             pipeline: "p".into(),
             sent,
-            result: Ok(Box::new(parse(&toml, &[]).unwrap())),
+            result: Ok(SavedStep {
+                spec: Box::new(parse(&toml, &[]).unwrap()),
+                mtime_ms: Some(20),
+            }),
         });
         let e = app.runs.edit.as_ref().unwrap();
         assert!(!e.saving);
+        assert_eq!(e.mtime_ms, Some(20), "the next save checks our own write");
+        assert_eq!(app.states[&a].pipeline_mtimes["p"], 20);
         assert_eq!(
             (e.base.model.as_str(), e.draft.model.as_str()),
             ("opus", "sonnet")
         );
         let spec = app.states[&a].pipelines[0].1.as_ref().unwrap();
         assert_eq!(spec.steps[0].model.as_deref(), Some("opus"));
+    }
+
+    /// A node with one file, `(text, mtime)`, that refuses a write as `write_fs_file` does.
+    #[allow(clippy::disallowed_methods)]
+    fn node(
+        file: std::sync::Arc<std::sync::Mutex<(String, i64)>>,
+    ) -> protoagent_protocol::client::Connection {
+        use protoagent_protocol::{
+            read_json, write_json, FileChunk, FileKind, Hello, HelloAck, Request, Response,
+            WireRequest, ERR_CONFLICT, PROTO_VERSION,
+        };
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let sock = std::env::temp_dir().join(format!("pa-step-{}-{n}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _: Hello = read_json(&mut s).unwrap();
+            let ack = HelloAck {
+                proto: PROTO_VERSION,
+                server: "fake".into(),
+                caps: None,
+            };
+            write_json(&mut s, &ack).unwrap();
+            while let Ok::<WireRequest, _>(req) = read_json(&mut s) {
+                let mut f = file.lock().unwrap();
+                let mut resp = Response {
+                    id: req.id,
+                    ok: true,
+                    ..Default::default()
+                };
+                match req.action {
+                    Request::ReadFile { .. } => {
+                        let chunk = FileChunk::new(f.0.len() as u64, f.0.as_bytes());
+                        resp.data = Some(serde_json::to_value(chunk).unwrap());
+                    }
+                    Request::WriteFile {
+                        expected_mtime_ms: Some(t),
+                        ..
+                    } if t != f.1 => {
+                        resp.ok = false;
+                        resp.code = Some(ERR_CONFLICT.into());
+                    }
+                    Request::WriteFile { data, .. } => {
+                        let bytes = FileChunk::decode_b64(&data).unwrap();
+                        *f = (String::from_utf8(bytes).unwrap(), f.1 + 1);
+                        resp.data = Some(serde_json::json!({
+                            "name": "p.toml", "path": "/a/p.toml", "kind": FileKind::File,
+                            "size": f.0.len(), "mode": 0o644, "mtime_ms": f.1,
+                            "ext": "toml", "hidden": false
+                        }));
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+                write_json(&mut s, &resp).unwrap();
+            }
+        });
+        let c = protoagent_protocol::client::Connection::connect_to(&sock).unwrap();
+        let _ = std::fs::remove_file(&sock);
+        c
+    }
+
+    #[test]
+    fn a_step_is_not_saved_over_a_file_changed_since_it_was_picked() {
+        let (mut app, _, _) = picked();
+        let new = edit(&mut app, "opus");
+        let e = app.runs.edit.as_ref().unwrap();
+        assert_eq!(
+            e.mtime_ms,
+            Some(10),
+            "from the snapshot the draft came from"
+        );
+        let file = std::sync::Arc::new(std::sync::Mutex::new((FILE.to_string(), 10)));
+        let mut c = node(file.clone());
+        let mut save = |t| write_step(&mut c, "/a/p.toml", &[], &e.base, &new, t);
+
+        // unchanged: written, and the answer's time lets the next save through
+        let saved = save(e.mtime_ms).unwrap();
+        assert_eq!(saved.spec.steps[0].model.as_deref(), Some("opus"));
+        assert_eq!(saved.mtime_ms, Some(11));
+        assert!(file.lock().unwrap().0.contains("model = \"opus\""));
+        save(saved.mtime_ms).unwrap();
+
+        // someone else wrote it: refused, their text stays
+        let theirs = format!("# theirs\n{FILE}");
+        *file.lock().unwrap() = (theirs.clone(), 50);
+        let err = save(Some(12)).unwrap_err();
+        assert!(protoagent_protocol::is_conflict(&err), "{err:#}");
+        assert_eq!(*file.lock().unwrap(), (theirs, 50));
+        assert!(save_error(err).contains("changed on disk"));
     }
 
     #[test]

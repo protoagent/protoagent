@@ -196,6 +196,7 @@ impl Manager {
             held_since: String::new(),
             headless,
             replay_base_usd: 0.0,
+            replay_stale: vec![],
         };
         // the engine does not know this path yet, so it is not a second writer
         let path = dir.join("run.json");

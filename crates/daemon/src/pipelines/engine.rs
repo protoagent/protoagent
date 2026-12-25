@@ -109,6 +109,9 @@ pub(super) struct Engine {
     stopping: HashSet<String>,
     /// runs with a `Meter` job under way, and when each run was last metered
     metering: HashSet<PathBuf>,
+    /// runs whose `Meter` job under way was overtaken by a reading of its own (`settle_replayed`,
+    /// `StepJob::OpenStep`)
+    outdated: HashSet<PathBuf>,
     metered_at: HashMap<PathBuf, Instant>,
     /// runs that are over, metered until the given time
     settling: HashMap<PathBuf, Instant>,
@@ -138,6 +141,7 @@ impl Engine {
             pending_stops: VecDeque::new(),
             stopping: HashSet::new(),
             metering: HashSet::new(),
+            outdated: HashSet::new(),
             metered_at: HashMap::new(),
             settling: HashMap::new(),
             pending_submits: Vec::new(),
@@ -309,6 +313,9 @@ impl Engine {
                 if !alive {
                     self.capture_tree(&path);
                 }
+                if had_pending_input && alive && idle && !waiting {
+                    self.settle_replayed(&path, &assignment);
+                }
                 self.feed(&path, ev);
                 self.check_idle_handoff(
                     &path,
@@ -327,6 +334,10 @@ impl Engine {
 
     /// Asks a step worker to read the run's meters when they are due.
     fn meter(&mut self, path: &Path) {
+        // a step being opened reads its own meter (`StepJob::OpenStep`)
+        if self.in_flight.contains_key(path) {
+            return;
+        }
         if let Some(run) = self.active.get(path) {
             let busy = run.steps.iter().any(|s| {
                 matches!(
@@ -379,6 +390,9 @@ impl Engine {
 
     fn on_metered(&mut self, path: &Path, readings: Vec<(String, Reading)>) {
         self.metering.remove(path);
+        if self.outdated.remove(path) {
+            return;
+        }
         if self.active.contains_key(path) {
             for (assignment, reading) in readings {
                 self.feed(
@@ -401,6 +415,40 @@ impl Engine {
             if changed {
                 write_run(path, &run);
             }
+        }
+    }
+
+    /// Reads the meter of a replayed step's session that was still alive when the step opened (one
+    /// that was down is read before it starts) right before its first message: the session is
+    /// idle, so all it spent before the replay is reported by now and stays out of the new
+    /// `max_usd` allowance. Runs once per replayed session, on this thread, so nothing is sent in
+    /// between.
+    fn settle_replayed(&mut self, path: &Path, assignment: &str) {
+        let Some(run) = self.active.get(path) else {
+            return;
+        };
+        // a paused run sends no message yet
+        if run.state != RunState::Running || !run.replay_stale.iter().any(|a| a == assignment) {
+            return;
+        }
+        let Some(i) = (run.steps.iter()).position(|s| s.state.assignment() == Some(assignment))
+        else {
+            return;
+        };
+        let headless = pipeline::headless(run, i);
+        let reading = pipeline::read_spend(&self.m.reg.home, &run.workdir, assignment, headless);
+        // a job under way may hold an older total, which would read as a new process
+        if self.metering.contains(path) {
+            self.outdated.insert(path.to_path_buf());
+        }
+        if let Some(reading) = reading {
+            self.feed(
+                path,
+                Event::Spend {
+                    assignment: assignment.to_string(),
+                    reading,
+                },
+            );
         }
     }
 
@@ -912,6 +960,11 @@ impl Engine {
                 if !starting || self.stopping.contains(&assignment) {
                     return StartOutcome::Skipped;
                 }
+                let stale =
+                    (run.replay_stale.contains(&assignment)).then(|| pipeline::headless(run, step));
+                if stale.is_some() && self.metering.contains(path) {
+                    self.outdated.insert(path.to_path_buf());
+                }
                 (
                     FlightKind::OpenStep(step, assignment.clone()),
                     StepJob::OpenStep {
@@ -920,6 +973,7 @@ impl Engine {
                         step,
                         workdir: run.workdir.clone(),
                         assignment: assignment.clone(),
+                        stale,
                     },
                     assignment,
                 )
@@ -1106,6 +1160,7 @@ impl Engine {
                 gen,
                 step,
                 assignment,
+                settled,
                 result,
             } => {
                 let Some(mut flight) = self.take_flight(&path, gen) else {
@@ -1116,6 +1171,17 @@ impl Engine {
                         if let Some(reply) = flight.delete_after.take() {
                             self.dispatch_delete(path, reply, Some(assignment), None);
                             return;
+                        }
+                        if let Some(reading) = settled {
+                            let a = assignment.clone();
+                            self.feed(
+                                &path,
+                                Event::Spend {
+                                    assignment: a.clone(),
+                                    reading,
+                                },
+                            );
+                            self.update(&path, |r| r.replay_stale.retain(|x| *x != a));
                         }
                         let still_starting = self.active.get(&path).is_some_and(|r| {
                             matches!(

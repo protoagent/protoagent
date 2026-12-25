@@ -83,6 +83,8 @@ pub struct ProjectState {
     pub runs: Vec<protoagent_core::pipeline::Run>,
     /// `.protoagent/pipelines/*.toml` by file stem; `Err` is why the file was rejected
     pub pipelines: Vec<(String, Result<protoagent_core::pipeline::Pipeline, String>)>,
+    /// modification time (ms) of the `pipelines` files, by file stem; empty from an older node
+    pub pipeline_mtimes: HashMap<String, i64>,
     /// files of the runs' dirs, by run id; read on this machine only
     pub run_files: HashMap<String, RunFiles>,
 }
@@ -540,6 +542,7 @@ pub(crate) fn state_from(
         },
         runs: snap.runs,
         pipelines: snap.pipelines,
+        pipeline_mtimes: snap.pipeline_mtimes,
         ..Default::default()
     };
     state.set_artifacts(snap.artifacts);
