@@ -104,7 +104,7 @@ fn blind_to_max_usd(
     prof: &Profile,
 ) -> Option<String> {
     pipeline.max_usd?;
-    if prof.kind() != AgentKind::Claude {
+    if !prof.kind().caps().reports_cost {
         return Some(format!(
             "max_usd does not count `{agent}`: it reports no cost"
         ));
@@ -112,7 +112,8 @@ fn blind_to_max_usd(
     if headless {
         return None;
     }
-    let hint = if AgentKind::from_name(agent) == AgentKind::Claude {
+    let name_caps = AgentKind::from_name(agent).caps();
+    let hint = if name_caps.reports_cost && name_caps.headless {
         ": set headless = true"
     } else {
         ""

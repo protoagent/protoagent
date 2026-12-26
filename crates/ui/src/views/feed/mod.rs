@@ -62,13 +62,7 @@ pub(super) use protoagent_ui_lib::components::agent_accent;
 
 /// Human-facing agent display name used in feed composer/permission copy.
 pub(super) const fn agent_display_name(kind: AgentKind) -> &'static str {
-    match kind {
-        AgentKind::Claude => "Claude",
-        AgentKind::Agy => "Agy",
-        AgentKind::Codex => "Codex",
-        AgentKind::Opencode => "OpenCode",
-        AgentKind::Generic => "agent",
-    }
+    protoagent_ui_lib::components::agent_ui_spec(kind).feed_name
 }
 
 /// Lines of a tool's result or diff shown under its call; the rest is cut with a count.

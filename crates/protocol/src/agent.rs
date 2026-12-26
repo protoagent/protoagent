@@ -45,6 +45,15 @@ pub struct PermissionFlags {
     pub bypass: &'static str,
 }
 
+/// How reasoning effort is encoded on the agent CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffortArg {
+    /// Standard `--effort <value>` flag.
+    Flag(&'static str),
+    /// Key-value config override pair such as `("-c", "model_reasoning_effort=")`.
+    ConfigPrefix(&'static str, &'static str),
+}
+
 /// Domain capabilities of an agent family. UI labels and chip lists live in `protoagent-ui`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgentCaps {
@@ -58,6 +67,8 @@ pub struct AgentCaps {
     pub supports_model: bool,
     /// Whether `--effort <v>` is supported.
     pub supports_effort: bool,
+    /// CLI flag format for passing reasoning effort, if supported.
+    pub effort_arg: Option<EffortArg>,
     /// Whether `--sandbox` is supported.
     pub supports_sandbox: bool,
     /// Whether custom `--agent <name>` profiles are supported.
@@ -68,6 +79,8 @@ pub struct AgentCaps {
     pub headless: bool,
     /// Whether headless stdin accepts multimodal base64 image blocks (vs pasting saved file paths).
     pub headless_images: bool,
+    /// Whether the agent reports USD spend for pipeline `max_usd` tracking.
+    pub reports_cost: bool,
     /// Whether `--resume-session-at` partial-conversation forks are supported.
     pub supports_fork_at: bool,
     /// Whether `--setting-sources ""` (disable hooks/plugins/settings) is supported.
@@ -106,11 +119,13 @@ const CLAUDE_CAPS: AgentCaps = AgentCaps {
     }),
     supports_model: true,
     supports_effort: true,
+    effort_arg: Some(EffortArg::Flag("--effort")),
     supports_sandbox: false,
     supports_custom_agent: false,
     default_bypass: true,
     headless: true,
     headless_images: true,
+    reports_cost: true,
     supports_fork_at: true,
     supports_no_settings: true,
     supports_sub_roles: false,
@@ -135,11 +150,13 @@ const AGY_CAPS: AgentCaps = AgentCaps {
     }),
     supports_model: true,
     supports_effort: true,
+    effort_arg: Some(EffortArg::Flag("--effort")),
     supports_sandbox: true,
     supports_custom_agent: true,
     default_bypass: true,
     headless: true,
     headless_images: false,
+    reports_cost: false,
     supports_fork_at: false,
     supports_no_settings: false,
     supports_sub_roles: true,
@@ -165,11 +182,13 @@ const CODEX_CAPS: AgentCaps = AgentCaps {
     }),
     supports_model: true,
     supports_effort: true,
+    effort_arg: Some(EffortArg::ConfigPrefix("-c", "model_reasoning_effort=")),
     supports_sandbox: false,
     supports_custom_agent: false,
     default_bypass: false,
     headless: false,
     headless_images: false,
+    reports_cost: false,
     supports_fork_at: false,
     supports_no_settings: false,
     supports_sub_roles: false,
@@ -189,11 +208,13 @@ const OPENCODE_CAPS: AgentCaps = AgentCaps {
     permissions: None,
     supports_model: false,
     supports_effort: false,
+    effort_arg: None,
     supports_sandbox: false,
     supports_custom_agent: false,
     default_bypass: false,
     headless: false,
     headless_images: false,
+    reports_cost: false,
     supports_fork_at: false,
     supports_no_settings: false,
     supports_sub_roles: false,
@@ -213,11 +234,13 @@ const GENERIC_CAPS: AgentCaps = AgentCaps {
     permissions: None,
     supports_model: false,
     supports_effort: false,
+    effort_arg: None,
     supports_sandbox: false,
     supports_custom_agent: false,
     default_bypass: false,
     headless: false,
     headless_images: false,
+    reports_cost: false,
     supports_fork_at: false,
     supports_no_settings: false,
     supports_sub_roles: false,
@@ -286,6 +309,42 @@ impl AgentKind {
     /// (planner + worker) rather than taking a single `--effort` flag.
     pub fn model_has_sub_roles(self, model: &str) -> bool {
         self.caps().supports_sub_roles && model.contains("orchestrator")
+    }
+
+    /// Whether `model` is syntactically valid and belongs to this agent family.
+    ///
+    /// An empty string always represents the agent's default model and is accepted.
+    pub fn accepts_model(self, model: &str) -> bool {
+        if model.is_empty() {
+            return true;
+        }
+        if model.chars().any(char::is_whitespace) {
+            return false;
+        }
+        match self {
+            Self::Claude => !model.starts_with("gemini-") && !model.starts_with("gpt-"),
+            Self::Agy => {
+                !matches!(model, "opus" | "sonnet" | "haiku" | "fable")
+                    && !model.starts_with("gpt-")
+            }
+            Self::Codex => {
+                !matches!(model, "opus" | "sonnet" | "haiku" | "fable")
+                    && !model.starts_with("gemini-")
+                    && !model.starts_with("claude-")
+            }
+            Self::Opencode | Self::Generic => false,
+        }
+    }
+
+    /// Whether `effort` is supported by this agent family (empty string = default/auto).
+    pub fn accepts_effort(self, effort: &str) -> bool {
+        if effort.is_empty() {
+            return true;
+        }
+        match self {
+            Self::Codex => !matches!(effort, "xhigh" | "max"),
+            Self::Claude | Self::Agy | Self::Opencode | Self::Generic => true,
+        }
     }
 
     /// Whether `model` supports `--effort` for this agent family.
