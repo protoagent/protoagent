@@ -6,8 +6,8 @@ use iced::widget::{column, row};
 /// A tool call: Edit/MultiEdit/Write render as a rich Unified/Split diff card; Bash highlights
 /// the shell command; Agent/Task shows aggregated substeps; others render as compact rows.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tool<'a>(
-    pane: &'a TermScreen,
+pub(super) fn tool<'c, 'e>(
+    ctx: CardStateRef<'c>,
     idx: usize,
     id: &str,
     name: &str,
@@ -19,17 +19,19 @@ pub(super) fn tool<'a>(
     substeps: &[SubStep],
     cache: &FeedRenderCache,
     controls: bool,
-) -> El<'a> {
+) -> El<'e> {
     let kind = kind.resolve(name);
     let state = match (result, is_error) {
         (None, _) => SessionState::Running,
         (Some(_), true) => SessionState::Error,
         (Some(_), false) => SessionState::Done,
     };
-    let hand = pane.toggled.contains(id);
-    let open = is_tool_open(pane, id, result, is_error);
+    let hand = ctx.is_toggled(id);
+    let open = ctx.is_tool_open(id, result, is_error);
     let shown = if hand { OPENED } else { SHOWN };
-    let toggle_msg = Msg::Term(TermMsg::FeedFold(pane.session.clone(), id.to_string()));
+    let session = ctx.session();
+    let project_path = ctx.project_path();
+    let toggle_msg = Msg::Term(TermMsg::FeedFold(session.clone(), id.to_string()));
 
     if !is_error {
         let card = if !open {
@@ -44,21 +46,18 @@ pub(super) fn tool<'a>(
         };
         if let Some((added, removed, body)) = card {
             let path = input["file_path"].as_str().unwrap_or_default();
-            let split = pane.split_diffs.contains(id);
-            let split_msg = Msg::Term(TermMsg::FeedSplitDiff(pane.session.clone(), id.to_string()));
-            let copy_msg = Msg::Term(TermMsg::FeedCopyToolDiff(
-                pane.session.clone(),
-                id.to_string(),
-            ));
+            let split = ctx.is_split_diff(id);
+            let split_msg = Msg::Term(TermMsg::FeedSplitDiff(session.clone(), id.to_string()));
+            let copy_msg = Msg::Term(TermMsg::FeedCopyToolDiff(session.clone(), id.to_string()));
             let open_msg = (!path.is_empty()).then(|| {
-                let target = if path.starts_with('/') || pane.project.path.is_empty() {
+                let target = if path.starts_with('/') || project_path.is_empty() {
                     path.to_string()
                 } else {
-                    format!("{}/{}", pane.project.path.trim_end_matches('/'), path)
+                    format!("{}/{}", project_path.trim_end_matches('/'), path)
                 };
                 Msg::Files(crate::app::FilesMsg::Editor(
                     crate::app::EditorMsg::OpenOn {
-                        node: pane.session.node.clone(),
+                        node: session.node.clone(),
                         path: target,
                         line: None,
                     },
@@ -75,7 +74,7 @@ pub(super) fn tool<'a>(
     let lines: Vec<&str> = result.unwrap_or_default().lines().collect();
     let total = lines.len();
 
-    let summary_el: El<'a> = if is_bash {
+    let summary_el: El<'e> = if is_bash {
         let cmd = summary(input);
         selectable::selectable_rich(bash_spans(&cmd))
             .selection(current_selection())
@@ -133,19 +132,19 @@ pub(super) fn tool<'a>(
         .interaction(iced::mouse::Interaction::Pointer);
 
     let is_running_subagent = controls && result.is_none() && kind == ToolKind::Subagent;
-    let read_target = resolve_read_target(kind, name, input, &pane.project.path);
+    let read_target = resolve_read_target(kind, name, input, project_path);
     let inline_image: Option<iced::widget::image::Handle> = read_target
         .as_ref()
-        .filter(|p| pane.session.node.is_local() && is_image_path(p))
+        .filter(|p| session.node.is_local() && is_image_path(p))
         .and_then(|p| cache.image_probes.get(p))
         .and_then(Clone::clone);
-    let open_btn: Option<El<'a>> = read_target.as_ref().map(|target| {
+    let open_btn: Option<El<'e>> = read_target.as_ref().map(|target| {
         icon_btn_s(
             ICON_EXTERNAL,
             Kind::Quiet,
             Msg::Files(crate::app::FilesMsg::Editor(
                 crate::app::EditorMsg::OpenOn {
-                    node: pane.session.node.clone(),
+                    node: session.node.clone(),
                     path: target.clone(),
                     line: None,
                 },
@@ -154,7 +153,7 @@ pub(super) fn tool<'a>(
         .into()
     });
 
-    let head_el: El<'a> = if is_running_subagent || open_btn.is_some() {
+    let head_el: El<'e> = if is_running_subagent || open_btn.is_some() {
         let mut r = row![container(head).width(Length::Fill)]
             .spacing(SP1)
             .align_y(Alignment::Center)
@@ -163,13 +162,13 @@ pub(super) fn tool<'a>(
             r = r.push(btn);
         }
         if is_running_subagent {
-            let stop_btn: El<'a> = if pane.stopping_tasks.contains(id) {
+            let stop_btn: El<'e> = if ctx.is_stopping_task(id) {
                 t("stopping…", fs(T_CAP), FG_3).into()
             } else {
                 icon_btn_s(
                     ICON_STOP,
                     Kind::Quiet,
-                    Msg::Term(TermMsg::FeedStopTask(pane.session.clone(), id.to_string())),
+                    Msg::Term(TermMsg::FeedStopTask(session.clone(), id.to_string())),
                 )
                 .into()
             };
@@ -194,7 +193,7 @@ pub(super) fn tool<'a>(
     } else {
         SessionState::Done
     };
-    let mut body: Vec<El<'a>> = Vec::new();
+    let mut body: Vec<El<'e>> = Vec::new();
     if let Some(handle) = inline_image {
         let img = iced::widget::image(handle)
             .content_fit(iced::ContentFit::ScaleDown)
