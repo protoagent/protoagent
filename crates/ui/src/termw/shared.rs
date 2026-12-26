@@ -384,7 +384,9 @@ impl FeedBuf {
     /// Output into the feed, returning newly encountered local image `Read` paths that should be
     /// probed off the UI thread and inserted into [`Self::image_probes`].
     pub fn push_and_collect_images(&mut self, data: &[u8]) -> Vec<String> {
+        let prev_rev = self.stream.items_rev();
         let reset = self.stream.push(data);
+        let items_changed = reset || self.stream.items_rev() != prev_rev;
         if reset {
             self.gen = self.gen.wrapping_add(1);
             self.items_rev = self.items_rev.wrapping_add(1);
@@ -397,7 +399,7 @@ impl FeedBuf {
             self.image_probes.clear();
             self.scanned_items = 0;
             self.visible_snapshot = None;
-        } else if !data.is_empty() {
+        } else if items_changed {
             self.items_rev = self.items_rev.wrapping_add(1);
             self.visible_snapshot = None;
             let skip = self

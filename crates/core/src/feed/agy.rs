@@ -65,7 +65,7 @@ pub(crate) fn apply(feed: &mut Feed, ev: &Value, line: &str) {
             feed.prompt_suggestion = None;
             let raw = ev["message"]["content"].as_str().unwrap_or_default();
             let (text, attachments) = super::extract_attached_lines(raw);
-            feed.items.push(Item::User {
+            feed.push_item(Item::User {
                 text: text.to_string(),
                 uuid: String::new(),
                 attachments,
@@ -90,13 +90,13 @@ pub(crate) fn apply(feed: &mut Feed, ev: &Value, line: &str) {
                 feed.context_window = win;
             }
             let status = s(&r["status"]);
-            feed.items.push(Item::TurnEnd {
+            feed.push_item(Item::TurnEnd {
                 // agy reports tokens, not money
                 cost_usd: 0.0,
                 error: (status != "SUCCESS").then(|| status.to_lowercase()),
             });
         }
-        _ => feed.items.push(Item::Unknown(line.to_string())),
+        _ => feed.push_item(Item::Unknown(line.to_string())),
     }
 }
 
@@ -164,7 +164,7 @@ fn step(feed: &mut Feed, u: &Value) {
                     .unwrap_or_default()
                     .trim();
                 if !text.is_empty() {
-                    feed.items.push(Item::Thinking {
+                    feed.push_item(Item::Thinking {
                         text: text.to_string(),
                     });
                 }
@@ -202,7 +202,7 @@ fn step(feed: &mut Feed, u: &Value) {
                 let text = std::mem::take(&mut feed.partial);
                 let text = text.trim_end();
                 if !text.is_empty() {
-                    feed.items.push(Item::Text { text: text.into() });
+                    feed.push_item(Item::Text { text: text.into() });
                 }
             }
         }

@@ -466,13 +466,17 @@ pub struct McpServer {
     pub status: String,
 }
 
-/// O(1) lookup indices into [`Feed::items`], rebuilt lazily after deserialization.
+/// O(1) lookup indices into [`Feed::items`] and a revision counter, rebuilt/reset lazily
+/// after deserialization.
 #[derive(Debug, Default, Clone)]
 struct FeedIndex {
     tool_idx: std::collections::HashMap<String, usize>,
     perm_req_idx: std::collections::HashMap<String, usize>,
     perm_tool_idx: std::collections::HashMap<String, usize>,
     indexed_len: usize,
+    /// Monotonically incremented whenever [`Feed::items`] is mutated (pushed, updated in place,
+    /// drained, or replaced by a snapshot). Ignored by `PartialEq` and `serde`.
+    items_rev: u64,
 }
 
 impl PartialEq for FeedIndex {
@@ -513,6 +517,17 @@ pub struct Feed {
 }
 
 impl Feed {
+    /// Monotonic counter incremented whenever [`Self::items`] is pushed, mutated in place,
+    /// drained, or replaced by a snapshot. Unchanged by transient streaming updates (`partial`,
+    /// `live`, metadata).
+    pub fn items_rev(&self) -> u64 {
+        self.index.items_rev
+    }
+
+    pub(crate) fn bump_items_rev(&mut self) {
+        self.index.items_rev = self.index.items_rev.wrapping_add(1);
+    }
+
     /// A feed of a whole log.
     pub fn from_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> Self {
         let mut feed = Self::default();
@@ -557,7 +572,7 @@ impl Feed {
                     }
                     Value::String(text) => {
                         let (clean, attachments) = extract_attached_lines(text);
-                        self.items.push(Item::User {
+                        self.push_item(Item::User {
                             text: clean.to_string(),
                             uuid: s(&ev["uuid"]),
                             attachments,
@@ -612,7 +627,7 @@ impl Feed {
                             }
                         }
                         if !user_texts.is_empty() || !user_attachments.is_empty() {
-                            self.items.push(Item::User {
+                            self.push_item(Item::User {
                                 text: user_texts.join("\n"),
                                 uuid: s(&ev["uuid"]),
                                 attachments: user_attachments,
@@ -683,8 +698,15 @@ impl Feed {
                     });
                 }
                 Some(Control::Cancel { request_id }) => {
+                    let mut changed = false;
                     if let Some(state) = self.permission_by_request(&request_id) {
-                        *state = PermissionState::Cancelled;
+                        if *state != PermissionState::Cancelled {
+                            *state = PermissionState::Cancelled;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        self.bump_items_rev();
                     }
                 }
                 // only "control_request" | "control_cancel_request" reach here
@@ -815,7 +837,7 @@ impl Feed {
                     self.context_window = w;
                 }
                 let sub = s(&ev["subtype"]);
-                self.items.push(Item::TurnEnd {
+                self.push_item(Item::TurnEnd {
                     cost_usd: ev["total_cost_usd"].as_f64().unwrap_or(0.0),
                     error: (sub != "success").then_some(sub),
                 });
@@ -832,7 +854,7 @@ impl Feed {
                 if m["post_tokens"].is_u64() {
                     text += &format!(" → {} tokens", k(&m["post_tokens"]));
                 }
-                self.items.push(Item::Notice { text });
+                self.push_item(Item::Notice { text });
             }
             "system" if ev["subtype"] == "api_retry" => {
                 let status = ev["error_status"]
@@ -847,18 +869,31 @@ impl Feed {
                     ev["retry_delay_ms"].as_u64().unwrap_or(0).div_ceil(1000),
                 );
                 // one line per retry run: the next attempt replaces the last
-                match self.items.last_mut() {
-                    Some(Item::Notice { text: t }) if t.starts_with("API error") => *t = text,
-                    _ => self.items.push(Item::Notice { text }),
+                let mut replaced_retry = false;
+                let mut same_retry = false;
+                if let Some(Item::Notice { text: t }) = self.items.last_mut() {
+                    if t.starts_with("API error") {
+                        if *t != text {
+                            *t = text.clone();
+                            replaced_retry = true;
+                        } else {
+                            same_retry = true;
+                        }
+                    }
+                }
+                if replaced_retry {
+                    self.bump_items_rev();
+                } else if !same_retry {
+                    self.push_item(Item::Notice { text });
                 }
             }
             // the daemon's copy of a stderr line (`STDERR_TYPE`): the agent's own warnings,
             // e.g. Claude ignoring an untrusted folder's `permissions.allow`
-            STDERR_TYPE => self.items.push(Item::Notice {
+            STDERR_TYPE => self.push_item(Item::Notice {
                 text: s(&ev["text"]),
             }),
             "system" | "stream_event" | "control_response" | "rate_limit_event" => {}
-            _ => self.items.push(Item::Unknown(line.to_string())),
+            _ => self.push_item(Item::Unknown(line.to_string())),
         }
     }
 
@@ -905,18 +940,30 @@ impl Feed {
         Self::index_item(&mut self.index, idx, &item);
         self.items.push(item);
         self.index.indexed_len = self.items.len();
+        self.bump_items_rev();
     }
 
     /// Replaces the latest `Item::Tool` with `id` in O(1) if present, else appends `call`.
     pub(crate) fn upsert_tool(&mut self, id: &str, call: Item) {
         self.ensure_index();
+        let mut updated = false;
+        let mut matched = false;
         if let Some(&idx) = self.index.tool_idx.get(id) {
             if let Some(existing @ Item::Tool { .. }) = self.items.get_mut(idx) {
                 if matches!(existing, Item::Tool { id: tid, .. } if tid == id) {
-                    *existing = call;
-                    return;
+                    matched = true;
+                    if *existing != call {
+                        *existing = call.clone();
+                        updated = true;
+                    }
                 }
             }
+        }
+        if matched {
+            if updated {
+                self.bump_items_rev();
+            }
+            return;
         }
         self.push_item(call);
     }
@@ -924,12 +971,17 @@ impl Feed {
     /// Append a subagent tool call onto its parent `Item::Tool`.
     fn push_substep(&mut self, parent_id: &str, step: SubStep) {
         self.ensure_index();
+        let mut changed = false;
         if let Some(&idx) = self.index.tool_idx.get(parent_id) {
             if let Some(Item::Tool { id, substeps, .. }) = self.items.get_mut(idx) {
                 if id == parent_id {
                     substeps.push(step);
+                    changed = true;
                 }
             }
+        }
+        if changed {
+            self.bump_items_rev();
         }
     }
 
@@ -941,9 +993,11 @@ impl Feed {
         error: bool,
         patch_hunks: Vec<PatchHunk>,
     ) {
+        let mut changed = false;
         if let Some(state) = self.permission_by_tool(tool_use_id) {
             if *state == PermissionState::Pending {
                 *state = PermissionState::Resolved;
+                changed = true;
             }
         }
         self.ensure_index();
@@ -962,8 +1016,12 @@ impl Feed {
                     if !patch_hunks.is_empty() {
                         *patch = patch_hunks;
                     }
+                    changed = true;
                 }
             }
+        }
+        if changed {
+            self.bump_items_rev();
         }
     }
 
@@ -983,20 +1041,31 @@ impl Feed {
                 .iter()
                 .rposition(|item| matches!(item, Item::Tool { .. })),
         };
+        let mut changed = false;
         if let Some(idx) = target {
             if let Some(Item::Tool { result, .. }) = self.items.get_mut(idx) {
                 match result {
                     Some(existing) if !existing.is_empty() => {
                         if existing.starts_with("[image") && existing.ends_with(']') {
-                            *existing = note;
+                            if existing != &note {
+                                *existing = note;
+                                changed = true;
+                            }
                         } else {
                             existing.push('\n');
                             existing.push_str(&note);
+                            changed = true;
                         }
                     }
-                    _ => *result = Some(note),
+                    _ => {
+                        *result = Some(note);
+                        changed = true;
+                    }
                 }
             }
+        }
+        if changed {
+            self.bump_items_rev();
         }
     }
 
@@ -1146,6 +1215,11 @@ impl Stream {
         !self.line.is_empty()
     }
 
+    /// Monotonic revision of [`Feed::items`] on the underlying feed.
+    pub fn items_rev(&self) -> u64 {
+        self.feed.items_rev()
+    }
+
     /// Folds `data` in. Only lines that start as a JSON object are parsed, so a terminal's
     /// output costs a scan for newlines. True when a snapshot line replaced the whole feed.
     pub fn push(&mut self, data: &[u8]) -> bool {
@@ -1165,7 +1239,9 @@ impl Stream {
             self.line.extend_from_slice(&rest[..nl]);
             if self.line.starts_with(SNAPSHOT_PREFIX) {
                 if let Ok(snap) = serde_json::from_slice::<Snapshot>(&self.line) {
+                    let next_rev = self.feed.items_rev().wrapping_add(1);
                     self.feed = snap.feed;
+                    self.feed.index.items_rev = next_rev;
                     replaced = true;
                 }
             } else if self.line.first() == Some(&b'{') {
@@ -1237,6 +1313,7 @@ impl Feed {
             return;
         }
         self.items.drain(..extra);
+        self.bump_items_rev();
         let shift = |map: &mut std::collections::HashMap<String, usize>| {
             map.retain(|_, idx| {
                 if *idx >= extra {
@@ -1828,5 +1905,135 @@ mod tests {
                 ],
             }]
         );
+    }
+
+    #[test]
+    fn items_rev_ignores_streaming_deltas_and_tracks_pushes_and_in_place_updates() {
+        let mut feed = Feed::default();
+        assert_eq!(feed.items_rev(), 0);
+
+        // Streaming-only deltas and status events must not bump items_rev.
+        feed.apply(
+            &serde_json::json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "delta": { "type": "text_delta", "text": "hello " }
+                }
+            })
+            .to_string(),
+        );
+        feed.apply(
+            &serde_json::json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "delta": { "type": "thinking_delta", "thinking": "pondering" }
+                }
+            })
+            .to_string(),
+        );
+        feed.apply(
+            &serde_json::json!({ "type": "system", "subtype": "status", "status": "requesting" })
+                .to_string(),
+        );
+        assert_eq!(feed.items_rev(), 0);
+
+        // Adding a tool call bumps items_rev.
+        feed.apply(
+            &serde_json::json!({
+                "type": "assistant",
+                "message": {
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "t1",
+                        "name": "Bash",
+                        "input": { "command": "echo hi" }
+                    }]
+                }
+            })
+            .to_string(),
+        );
+        let rev_after_tool = feed.items_rev();
+        assert!(rev_after_tool > 0);
+
+        // In-place tool result resolution bumps items_rev.
+        feed.apply(
+            &serde_json::json!({
+                "type": "user",
+                "message": {
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "t1",
+                        "content": "hi"
+                    }]
+                }
+            })
+            .to_string(),
+        );
+        let rev_after_result = feed.items_rev();
+        assert!(rev_after_result > rev_after_tool);
+
+        // Substep appended in place bumps items_rev.
+        feed.apply(
+            &serde_json::json!({
+                "type": "assistant",
+                "parent_tool_use_id": "t1",
+                "message": {
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "sub1",
+                        "name": "Read",
+                        "input": { "file_path": "a.rs" }
+                    }]
+                }
+            })
+            .to_string(),
+        );
+        let rev_after_substep = feed.items_rev();
+        assert!(rev_after_substep > rev_after_result);
+
+        // Permission creation and cancel in place both bump items_rev.
+        feed.apply(
+            &serde_json::json!({
+                "type": "control_request",
+                "request_id": "r1",
+                "request": { "subtype": "can_use_tool", "tool_name": "Bash", "input": {} }
+            })
+            .to_string(),
+        );
+        let rev_after_perm = feed.items_rev();
+        assert!(rev_after_perm > rev_after_substep);
+
+        feed.apply(
+            &serde_json::json!({
+                "type": "control_cancel_request",
+                "request_id": "r1"
+            })
+            .to_string(),
+        );
+        let rev_after_cancel = feed.items_rev();
+        assert!(rev_after_cancel > rev_after_perm);
+
+        // keep_last draining bumps items_rev.
+        feed.keep_last(1);
+        assert!(feed.items_rev() > rev_after_cancel);
+
+        // Snapshot replacement via Stream advances items_rev monotonically.
+        let mut stream = Stream::default();
+        stream.push(
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "assistant",
+                    "message": { "content": [{ "type": "text", "text": "one" }] }
+                })
+            )
+            .as_bytes(),
+        );
+        let before_snap = stream.items_rev();
+        let snap_bytes = stream.snapshot();
+        assert!(stream.push(&snap_bytes));
+        assert!(stream.items_rev() > before_snap);
     }
 }
