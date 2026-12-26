@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Maximum directory depth walked inside a skill bundle (relative to the skill root).
 const MAX_SKILL_DEPTH: usize = 4;
@@ -21,6 +22,135 @@ const MAX_RULES_DEPTH: usize = 2;
 const MAX_SUMMARY_CHARS: usize = 140;
 /// Maximum accepted secret key length in `.env.proto`.
 const MAX_SECRET_KEY_LEN: usize = 128;
+/// TTL for cached user-home (`~`) skill and hook scans during `ProjectSnapshot` refreshes.
+const USER_CACHE_TTL: Duration = Duration::from_secs(5);
+/// Maximum number of distinct `user_home` entries retained in each user-home scan cache.
+const USER_CACHE_MAX: usize = 16;
+
+/// Directories relative to `user_home` whose metadata invalidates cached user skills/commands/agents.
+const USER_SKILL_DIRS: [&str; 6] = [
+    ".claude/skills",
+    ".claude/commands",
+    ".claude/agents",
+    ".gemini/antigravity-cli/skills",
+    ".gemini/antigravity-cli/builtin/skills",
+    ".codex/skills",
+];
+
+/// Files relative to `user_home` whose metadata invalidates cached user hooks.
+const USER_HOOK_FILES: [&str; 3] = [
+    ".claude/settings.json",
+    ".gemini/antigravity-cli/settings.json",
+    ".codex/config.toml",
+];
+
+type PathSig = Option<(SystemTime, u64)>;
+
+struct UserCacheEntry<const N: usize, T> {
+    sigs: [PathSig; N],
+    cached_at: Instant,
+    value: T,
+}
+
+struct UserScanCache<const N: usize, T> {
+    inner: Mutex<Option<BTreeMap<PathBuf, UserCacheEntry<N, T>>>>,
+}
+
+impl<const N: usize, T: Clone> UserScanCache<N, T> {
+    const fn new() -> Self {
+        Self {
+            inner: Mutex::new(None),
+        }
+    }
+
+    fn get_or_scan(
+        &self,
+        home: &Path,
+        rels: &[&str; N],
+        ttl: Duration,
+        max_entries: usize,
+        scan: impl FnOnce(&Path) -> T,
+    ) -> T {
+        let sigs = path_sigs(home, rels);
+        let now = Instant::now();
+        {
+            let guard = self.inner.lock().unwrap();
+            if let Some(map) = guard.as_ref() {
+                if let Some(entry) = map.get(home) {
+                    if entry.sigs == sigs && now.saturating_duration_since(entry.cached_at) < ttl {
+                        return entry.value.clone();
+                    }
+                }
+            }
+        }
+        // Release the cache mutex before walking the filesystem.
+        let value = scan(home);
+        let inserted_at = Instant::now();
+        let mut guard = self.inner.lock().unwrap();
+        let map = guard.get_or_insert_with(BTreeMap::new);
+        map.retain(|_, entry| inserted_at.saturating_duration_since(entry.cached_at) < ttl);
+        if max_entries == 0 {
+            return value;
+        }
+        while map.len() >= max_entries && !map.contains_key(home) {
+            let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, entry)| entry.cached_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            map.remove(&oldest_key);
+        }
+        map.insert(
+            home.to_path_buf(),
+            UserCacheEntry {
+                sigs,
+                cached_at: inserted_at,
+                value: value.clone(),
+            },
+        );
+        value
+    }
+}
+
+fn path_sigs<const N: usize>(home: &Path, rels: &[&str; N]) -> [PathSig; N] {
+    std::array::from_fn(|i| {
+        let meta = std::fs::metadata(home.join(rels[i])).ok()?;
+        let modified = meta.modified().ok()?;
+        Some((modified, meta.len()))
+    })
+}
+
+fn cached_user_skills(home: &Path) -> Vec<SkillEntry> {
+    static CACHE: UserScanCache<{ USER_SKILL_DIRS.len() }, Vec<SkillEntry>> = UserScanCache::new();
+    CACHE.get_or_scan(
+        home,
+        &USER_SKILL_DIRS,
+        USER_CACHE_TTL,
+        USER_CACHE_MAX,
+        |home| {
+            let mut seen = BTreeMap::new();
+            scan_user_skills(home, &mut seen);
+            seen.into_values().collect()
+        },
+    )
+}
+
+fn cached_user_hooks(home: &Path) -> Vec<HookEntry> {
+    static CACHE: UserScanCache<{ USER_HOOK_FILES.len() }, Vec<HookEntry>> = UserScanCache::new();
+    CACHE.get_or_scan(
+        home,
+        &USER_HOOK_FILES,
+        USER_CACHE_TTL,
+        USER_CACHE_MAX,
+        |home| {
+            let mut out = Vec::new();
+            scan_user_hooks(home, &mut out);
+            out
+        },
+    )
+}
 
 /// Directory names skipped during recursive bundle and rule scans.
 const SKIP_DIRS: &[&str] = &[".git", "__pycache__", "node_modules", "target", ".venv"];
@@ -1186,7 +1316,10 @@ fn scan_skills(project_dir: &Path, user_home: Option<&Path>) -> Vec<SkillEntry> 
     }
 
     if let Some(home) = user_home {
-        scan_user_skills(home, &mut seen);
+        for entry in cached_user_skills(home) {
+            seen.entry((entry.scope, entry.kind, entry.name.clone()))
+                .or_insert(entry);
+        }
     }
 
     seen.into_values().collect()
@@ -1571,7 +1704,7 @@ fn scan_hooks(project_dir: &Path, user_home: Option<&Path>) -> Vec<HookEntry> {
     );
 
     if let Some(home) = user_home {
-        scan_user_hooks(home, &mut out);
+        out.extend(cached_user_hooks(home));
     }
 
     out.sort_by(|a, b| {
@@ -2637,5 +2770,79 @@ mod tests {
         assert_eq!(hook.used_by, ["Issue Loop", "pipeline: ship"]);
 
         let _ = std::fs::remove_dir_all(&proj);
+    }
+
+    #[test]
+    fn user_scan_cache_hits_invalidates_on_sig_or_ttl_and_bounds_entries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = temp_dir("pa-cfg-cache");
+        let dir_rel = [".claude/skills"];
+        let home_a = root.join("home-a");
+        std::fs::create_dir_all(home_a.join(".claude/skills")).unwrap();
+
+        let cache: UserScanCache<1, usize> = UserScanCache::new();
+        let calls = AtomicUsize::new(0);
+        let ttl = Duration::from_secs(5);
+
+        // First call populates the cache; second call with same home and mtime hits.
+        let v1 = cache.get_or_scan(&home_a, &dir_rel, ttl, 16, |_| {
+            calls.fetch_add(1, Ordering::Relaxed) + 1
+        });
+        let v2 = cache.get_or_scan(&home_a, &dir_rel, ttl, 16, |_| {
+            calls.fetch_add(1, Ordering::Relaxed) + 1
+        });
+        assert_eq!(v1, 1);
+        assert_eq!(v2, 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Re-entering the cache lock inside `scan` succeeds (mutex was released before walking).
+        let home_reentrant = root.join("home-reentrant");
+        std::fs::create_dir_all(home_reentrant.join(".claude/skills")).unwrap();
+        let v3 = cache.get_or_scan(&home_reentrant, &dir_rel, ttl, 16, |_| {
+            assert!(
+                cache.inner.try_lock().is_ok(),
+                "cache mutex must not be held during scan"
+            );
+            calls.fetch_add(1, Ordering::Relaxed) + 1
+        });
+        assert_eq!(v3, 2);
+
+        // Mutating the tracked directory (new skill subdir) invalidates even within TTL.
+        // Force a distinct mtime so coarse filesystem clocks never mask the change.
+        let skill_dir = home_a.join(".claude/skills");
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::create_dir_all(skill_dir.join("new-skill")).unwrap();
+        let v4 = cache.get_or_scan(&home_a, &dir_rel, ttl, 16, |_| {
+            calls.fetch_add(1, Ordering::Relaxed) + 1
+        });
+        assert_eq!(v4, 3);
+
+        // Short TTL expiration forces a rescan even without metadata changes.
+        let short_ttl = Duration::from_millis(25);
+        std::thread::sleep(Duration::from_millis(35));
+        let v5 = cache.get_or_scan(&home_a, &dir_rel, short_ttl, 16, |_| {
+            calls.fetch_add(1, Ordering::Relaxed) + 1
+        });
+        assert_eq!(v5, 4);
+
+        // Bounded MAX = 16 evicts the oldest entry when a 17th home is inserted.
+        let bounded: UserScanCache<1, usize> = UserScanCache::new();
+        for i in 0..=USER_CACHE_MAX {
+            let h = root.join(format!("bound-{i}"));
+            bounded.get_or_scan(&h, &dir_rel, ttl, USER_CACHE_MAX, |_| i);
+            let len = bounded.inner.lock().unwrap().as_ref().unwrap().len();
+            assert!(len <= USER_CACHE_MAX, "cache exceeded max bound: {len}");
+        }
+        let first_evicted = !bounded
+            .inner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .contains_key(&root.join("bound-0"));
+        assert!(first_evicted, "oldest entry should have been evicted");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
