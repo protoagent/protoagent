@@ -3,9 +3,9 @@
 //! cancellation when a client disconnects.
 
 use super::ctl::CtlCmd;
-use super::worker_pool::{RpcJob, WorkerPool};
+use super::worker_pool::{AttachJob, RpcJob, WorkerJob, WorkerPool, WorkerResult};
 use super::{
-    batch, err, error_response, prepare_attach, ClientRole, PreparedAttach, Replay, ServerResponse,
+    batch, err, error_response, ClientRole, PreparedAttach, Replay, ServerResponse,
     HANDSHAKE_TIMEOUT, MAX_CONNS, WRITE_TIMEOUT,
 };
 use crate::hub::{HubEvent, HubRx};
@@ -608,12 +608,77 @@ pub fn serve_listener_with_timeouts(
             waker.clear();
         }
 
-        // Drain completed RPC worker results.
+        // Drain completed worker results (RPC responses and prepared Attach streams).
         while let Some(res) = pool.try_recv_result() {
-            if let Some(conn) = conns.get_mut(&res.token) {
-                if let ConnState::Control { in_flight } = &mut conn.state {
-                    in_flight.take();
-                    conn.enqueue_response(&res.resp);
+            match res {
+                WorkerResult::Rpc { token, resp } => {
+                    if let Some(conn) = conns.get_mut(&token) {
+                        if let ConnState::Control { in_flight } = &mut conn.state {
+                            in_flight.take();
+                            conn.enqueue_response(&resp);
+                        }
+                    }
+                }
+                WorkerResult::Attach {
+                    token,
+                    req_id,
+                    session,
+                    after_off,
+                    mode,
+                    prepared:
+                        PreparedAttach {
+                            tail,
+                            size,
+                            replay,
+                            total,
+                            sub_id,
+                            rx,
+                        },
+                } => {
+                    let Some(conn) = conns.get_mut(&token) else {
+                        session.hub.unsubscribe(sub_id);
+                        continue;
+                    };
+                    if !matches!(conn.state, ConnState::Control { .. }) {
+                        session.hub.unsubscribe(sub_id);
+                        continue;
+                    }
+                    conn.enqueue_response(&ServerResponse {
+                        id: req_id,
+                        ok: true,
+                        ..Default::default()
+                    });
+                    if replay == Replay::Gap {
+                        let _ = conn.enqueue_json(&AttachEvent::Gap { dropped: after_off });
+                    }
+                    if let Some((cols, rows)) = size {
+                        let _ = conn.enqueue_json(&AttachEvent::Size { cols, rows });
+                    }
+                    for chunk in tail.chunks(32 * 1024) {
+                        conn.enqueue_frame(chunk, true);
+                    }
+                    let _ = conn.enqueue_json(&AttachEvent::TailEnd { offset: total });
+
+                    let status = session.status();
+                    if status != crate::registry::Status::Running {
+                        let code = session.snapshot().exit_code;
+                        let _ = conn.enqueue_json(&AttachEvent::Status {
+                            status: status.as_str().into(),
+                            exit_code: code,
+                        });
+                        session.hub.unsubscribe(sub_id);
+                        conn.close_after_flush = true;
+                        conn.state = ConnState::Control { in_flight: None };
+                    } else {
+                        conn.state = ConnState::Attach {
+                            session,
+                            sub_id,
+                            rx,
+                            mode,
+                            parked: None,
+                            close_after_flush: false,
+                        };
+                    }
                 }
             }
         }
@@ -949,13 +1014,21 @@ fn process_frames(
                     }
                 };
                 let req_id = wire.id;
-                let action = match super::dispatch::check_role(manager, wire.action, &conn.role) {
-                    Ok(req) => req,
-                    Err(mut resp) => {
-                        resp.id = req_id;
-                        conn.enqueue_response(&resp);
-                        continue;
+                // Only check role inline for loop-handled streaming upgrades (pure in-memory);
+                // regular RPCs check role inside `dispatch_cancellable_with_role` on a worker
+                // so `Request::Handoff`'s `read_assignment` disk read never stalls the event loop.
+                let action = match wire.action {
+                    req @ (Request::Watch | Request::WatchDelta | Request::Attach { .. }) => {
+                        match super::dispatch::check_role(manager, req, &conn.role) {
+                            Ok(req) => req,
+                            Err(mut resp) => {
+                                resp.id = req_id;
+                                conn.enqueue_response(&resp);
+                                continue;
+                            }
+                        }
                     }
+                    req => req,
                 };
                 match action {
                     Request::Watch => {
@@ -1003,67 +1076,44 @@ fn process_frames(
                                 continue;
                             }
                         };
-                        conn.enqueue_response(&ServerResponse {
-                            id: req_id,
-                            ok: true,
-                            ..Default::default()
-                        });
-                        let PreparedAttach {
-                            tail,
-                            size,
-                            replay,
-                            total,
-                            sub_id,
-                            rx,
-                        } = prepare_attach(&session, after_off, feed, Some(Arc::clone(wake_fn)));
-                        if replay == Replay::Gap {
-                            let _ = conn.enqueue_json(&AttachEvent::Gap { dropped: after_off });
-                        }
-                        if let Some((cols, rows)) = size {
-                            let _ = conn.enqueue_json(&AttachEvent::Size { cols, rows });
-                        }
-                        for chunk in tail.chunks(32 * 1024) {
-                            conn.enqueue_frame(chunk, true);
-                        }
-                        let _ = conn.enqueue_json(&AttachEvent::TailEnd { offset: total });
-
-                        let status = session.status();
-                        if status != crate::registry::Status::Running {
-                            let code = session.snapshot().exit_code;
-                            let _ = conn.enqueue_json(&AttachEvent::Status {
-                                status: status.as_str().into(),
-                                exit_code: code,
-                            });
-                            session.hub.unsubscribe(sub_id);
-                            conn.close_after_flush = true;
-                            return true;
-                        }
-                        conn.state = ConnState::Attach {
-                            session,
-                            sub_id,
-                            rx,
-                            mode,
-                            parked: None,
-                            close_after_flush: false,
-                        };
-                    }
-                    req => {
                         let cancel = Arc::new(AtomicBool::new(false));
-                        let job = RpcJob {
+                        let job = WorkerJob::Attach(AttachJob {
                             token: tok,
                             req_id,
-                            req,
-                            role: conn.role.clone(),
+                            session,
+                            after_off,
+                            feed,
+                            mode,
+                            wake: Arc::clone(wake_fn),
                             cancel: Arc::clone(&cancel),
-                            manager: Arc::clone(manager),
-                        };
+                        });
                         match pool.try_submit(job) {
                             Ok(()) => {
                                 *in_flight = Some(cancel);
                                 return true;
                             }
                             Err(j) => {
-                                conn.enqueue_response(&err(j.req_id, "daemon busy, try again"));
+                                conn.enqueue_response(&err(j.req_id(), "daemon busy, try again"));
+                            }
+                        }
+                    }
+                    req => {
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        let job = WorkerJob::Rpc(Box::new(RpcJob {
+                            token: tok,
+                            req_id,
+                            req,
+                            role: conn.role.clone(),
+                            cancel: Arc::clone(&cancel),
+                            manager: Arc::clone(manager),
+                        }));
+                        match pool.try_submit(job) {
+                            Ok(()) => {
+                                *in_flight = Some(cancel);
+                                return true;
+                            }
+                            Err(j) => {
+                                conn.enqueue_response(&err(j.req_id(), "daemon busy, try again"));
                             }
                         }
                     }
