@@ -859,6 +859,10 @@ impl App {
             let mut s = t.shared.lock().unwrap();
             if s.visible != on {
                 s.visible = on;
+                drop(s);
+                if on {
+                    term_cmd(key, TermCmd::Wake);
+                }
             }
         }
     }

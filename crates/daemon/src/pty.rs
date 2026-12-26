@@ -3,11 +3,27 @@ use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// How long a write waits for room before it returns `WouldBlock`, for the writer thread to
 /// check that the session still runs.
 const WRITE_WAIT_MS: u16 = 1000;
+
+/// Maximum bytes read from a single stderr pipe per `poll` turn, preventing a noisy child from
+/// starving other sessions or delaying new registrations.
+const STDERR_READ_BUDGET: usize = 64 * 1024;
+
+/// Size of the bounded registration queue feeding the global `stderr-mux` thread.
+const STDERR_MUX_QUEUE_CAP: usize = 1024;
+
+/// Sets `O_NONBLOCK` on `fd` via safe `nix::fcntl::fcntl`.
+fn set_nonblocking(fd: &impl AsRawFd) -> std::io::Result<()> {
+    use nix::fcntl::{fcntl, FcntlArg, OFlag};
+    let raw = fd.as_raw_fd();
+    let flags = OFlag::from_bits_retain(fcntl(raw, FcntlArg::F_GETFL)?);
+    fcntl(raw, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+    Ok(())
+}
 
 /// The daemon's end of a PTY or of a stdin pipe. Non-blocking underneath, waiting in `poll`:
 /// on Linux a write blocked on a full PTY is not woken when the last process on the other side
@@ -18,9 +34,7 @@ struct PolledIo(std::fs::File);
 
 impl PolledIo {
     fn new(fd: OwnedFd) -> anyhow::Result<Self> {
-        use nix::fcntl::{fcntl, FcntlArg, OFlag};
-        let flags = OFlag::from_bits_retain(fcntl(fd.as_raw_fd(), FcntlArg::F_GETFL)?);
-        fcntl(fd.as_raw_fd(), FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+        set_nonblocking(&fd)?;
         Ok(Self(fd.into()))
     }
 
@@ -219,8 +233,8 @@ impl PtyChild {
 
     /// `sh -c <cmd_line>` with stdin/stdout pipes: a headless agent speaks NDJSON, and a PTY
     /// would echo its input and turn `\n` into `\r\n`. Its own session, like a PTY child.
-    /// Each line of its stderr, apart from the NDJSON, goes to `on_stderr` on a thread of its
-    /// own until the agent closes it.
+    /// Each line of its stderr, apart from the NDJSON, goes to `on_stderr` via the shared
+    /// `stderr-mux` thread until the agent closes it.
     pub fn spawn_pipes(
         cmd_line: &str,
         workdir: &str,
@@ -235,7 +249,7 @@ impl PtyChild {
         workdir: &str,
         env: &BTreeMap<String, String>,
         sandbox: Option<&protoagent_sys::sandbox::SandboxPolicy>,
-        mut on_stderr: impl FnMut(&[u8]) + Send + 'static,
+        on_stderr: impl FnMut(&[u8]) + Send + 'static,
     ) -> anyhow::Result<Arc<Self>> {
         use std::os::unix::process::CommandExt;
         let mut cmd = if let Some(policy) = sandbox {
@@ -283,12 +297,7 @@ impl PtyChild {
         let stdin = Box::new(PolledIo::new(stdin.into())?);
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
-        std::thread::Builder::new()
-            .name(format!("stderr-{pid}"))
-            .stack_size(512 * 1024)
-            .spawn(move || {
-                read_bounded_lines(stderr, MAX_STDERR_LINE, &mut on_stderr);
-            })?;
+        global_stderr_mux()?.register(stderr, on_stderr)?;
         // the registry reaps the pid (`wait_exit`); dropping `child` does not wait on it
         drop(child);
         let (terminate, force_kill) = signals(pid);
@@ -392,13 +401,296 @@ impl PtyChild {
 /// Upper bound on a single headless stderr line read into memory before truncation.
 pub(crate) const MAX_STDERR_LINE: usize = 64 * 1024;
 
+/// Incremental `\n`-delimited line buffer that caps each emitted line at `max_line` bytes and
+/// discards the remainder of any oversized line without growing heap memory.
+struct BoundedLineBuf {
+    max_line: usize,
+    line: Vec<u8>,
+    discarding: bool,
+}
+
+impl BoundedLineBuf {
+    fn new(max_line: usize) -> Self {
+        Self {
+            max_line,
+            line: Vec::new(),
+            discarding: false,
+        }
+    }
+
+    fn feed(&mut self, mut buf: &[u8], on_line: &mut dyn FnMut(&[u8])) {
+        while !buf.is_empty() {
+            let nl = buf.iter().position(|&b| b == b'\n');
+            let take = nl.map_or(buf.len(), |i| i + 1);
+            let hit_nl = nl.is_some();
+            if !self.discarding {
+                let room = self.max_line.saturating_sub(self.line.len());
+                if take <= room {
+                    self.line.extend_from_slice(&buf[..take]);
+                } else {
+                    self.line.extend_from_slice(&buf[..room]);
+                    self.discarding = true;
+                }
+            }
+            buf = &buf[take..];
+            if hit_nl {
+                if self.discarding && self.max_line > 0 {
+                    if let Some(last) = self.line.last_mut() {
+                        *last = b'\n';
+                    }
+                }
+                if !self.line.is_empty() {
+                    on_line(&self.line);
+                    self.line.clear();
+                }
+                self.discarding = false;
+            }
+        }
+    }
+
+    fn finish(&mut self, on_line: &mut dyn FnMut(&[u8])) {
+        if !self.line.is_empty() {
+            on_line(&self.line);
+            self.line.clear();
+        }
+        self.discarding = false;
+    }
+}
+
+type StderrCallback = Box<dyn FnMut(&[u8]) + Send + 'static>;
+
+struct StderrEntry {
+    file: std::fs::File,
+    buf: BoundedLineBuf,
+    on_line: StderrCallback,
+}
+
+/// Multiplexes all headless child stderr pipes onto a single `"stderr-mux"` thread backed by
+/// `nix::poll::poll` and a non-blocking wake pipe.
+struct StderrMux {
+    tx: crossbeam_channel::Sender<StderrEntry>,
+    wake_tx: Mutex<std::io::PipeWriter>,
+    max_line: usize,
+    #[cfg(test)]
+    active: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+static STDERR_MUX: OnceLock<StderrMux> = OnceLock::new();
+
+fn global_stderr_mux() -> anyhow::Result<&'static StderrMux> {
+    if let Some(mux) = STDERR_MUX.get() {
+        return Ok(mux);
+    }
+    static INIT: Mutex<()> = Mutex::new(());
+    let _guard = INIT.lock().unwrap();
+    if let Some(mux) = STDERR_MUX.get() {
+        return Ok(mux);
+    }
+    let mux = StderrMux::start(MAX_STDERR_LINE)?;
+    let _ = STDERR_MUX.set(mux);
+    Ok(STDERR_MUX.get().expect("STDERR_MUX was just initialized"))
+}
+
+impl StderrMux {
+    fn start(max_line: usize) -> std::io::Result<Self> {
+        let (mut wake_rx, wake_tx) = std::io::pipe()?;
+        set_nonblocking(&wake_rx)?;
+        set_nonblocking(&wake_tx)?;
+        let (tx, rx) = crossbeam_channel::bounded::<StderrEntry>(STDERR_MUX_QUEUE_CAP);
+        #[cfg(test)]
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        #[cfg(test)]
+        let active_loop = Arc::clone(&active);
+
+        std::thread::Builder::new()
+            .name("stderr-mux".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                Self::run(
+                    &mut wake_rx,
+                    rx,
+                    #[cfg(test)]
+                    active_loop,
+                );
+            })?;
+
+        Ok(Self {
+            tx,
+            wake_tx: Mutex::new(wake_tx),
+            max_line,
+            #[cfg(test)]
+            active,
+        })
+    }
+
+    fn register(
+        &self,
+        fd: impl Into<OwnedFd>,
+        on_line: impl FnMut(&[u8]) + Send + 'static,
+    ) -> std::io::Result<()> {
+        let file = std::fs::File::from(fd.into());
+        set_nonblocking(&file)?;
+        self.tx
+            .send(StderrEntry {
+                file,
+                buf: BoundedLineBuf::new(self.max_line),
+                on_line: Box::new(on_line),
+            })
+            .map_err(|_| std::io::Error::new(ErrorKind::BrokenPipe, "stderr-mux stopped"))?;
+        self.wake();
+        Ok(())
+    }
+
+    fn wake(&self) {
+        let mut tx = self.wake_tx.lock().unwrap();
+        loop {
+            match tx.write(&[1]) {
+                Ok(_) => return,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                // WouldBlock means unread wake bytes are already queued; other errors mean the
+                // mux thread has exited.
+                Err(_) => return,
+            }
+        }
+    }
+
+    fn drain_wake(wake_rx: &mut std::io::PipeReader) {
+        let mut discard = [0u8; 64];
+        loop {
+            match wake_rx.read(&mut discard) {
+                Ok(0) => return,
+                Ok(_) => continue,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Reads up to `STDERR_READ_BUDGET` bytes from `entry`. Returns `false` once the pipe hits
+    /// EOF or a fatal error and should be removed.
+    fn read_entry(entry: &mut StderrEntry, scratch: &mut [u8]) -> bool {
+        let mut budget = STDERR_READ_BUDGET;
+        while budget > 0 {
+            let len = scratch.len().min(budget);
+            match entry.file.read(&mut scratch[..len]) {
+                Ok(0) => {
+                    entry.buf.finish(&mut *entry.on_line);
+                    return false;
+                }
+                Ok(n) => {
+                    entry.buf.feed(&scratch[..n], &mut *entry.on_line);
+                    budget -= n;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return true,
+                Err(_) => {
+                    entry.buf.finish(&mut *entry.on_line);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn run(
+        wake_rx: &mut std::io::PipeReader,
+        rx: crossbeam_channel::Receiver<StderrEntry>,
+        #[cfg(test)] active: Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+        let mut entries: Vec<StderrEntry> = Vec::new();
+        let mut scratch = [0u8; 8192];
+        let mut ready: Vec<(usize, bool)> = Vec::new();
+        let mut disconnected = false;
+
+        loop {
+            let wake_ready;
+            ready.clear();
+            {
+                let mut fds = Vec::with_capacity(1 + entries.len());
+                fds.push(PollFd::new(wake_rx.as_fd(), PollFlags::POLLIN));
+                for entry in &entries {
+                    fds.push(PollFd::new(entry.file.as_fd(), PollFlags::POLLIN));
+                }
+                match poll(&mut fds, PollTimeout::NONE) {
+                    Ok(_) => {}
+                    Err(nix::errno::Errno::EINTR) => continue,
+                    Err(nix::errno::Errno::ENOMEM) => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+                wake_ready = fds[0].revents().is_some_and(|r| {
+                    r.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR)
+                });
+                for (idx, fd) in fds[1..].iter().enumerate() {
+                    if let Some(rev) = fd.revents() {
+                        if rev.contains(PollFlags::POLLNVAL) {
+                            ready.push((idx, true));
+                        } else if rev
+                            .intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR)
+                        {
+                            ready.push((idx, false));
+                        }
+                    }
+                }
+            }
+
+            // Iterate in reverse so `swap_remove` never invalidates earlier indices.
+            for (idx, invalid) in ready.iter().copied().rev() {
+                let keep = if invalid {
+                    let entry = &mut entries[idx];
+                    entry.buf.finish(&mut *entry.on_line);
+                    false
+                } else {
+                    Self::read_entry(&mut entries[idx], &mut scratch)
+                };
+                if !keep {
+                    entries.swap_remove(idx);
+                    #[cfg(test)]
+                    active.store(entries.len(), std::sync::atomic::Ordering::Release);
+                }
+            }
+
+            if wake_ready {
+                Self::drain_wake(wake_rx);
+                loop {
+                    match rx.try_recv() {
+                        Ok(entry) => {
+                            entries.push(entry);
+                            #[cfg(test)]
+                            active.store(entries.len(), std::sync::atomic::Ordering::Release);
+                        }
+                        Err(crossbeam_channel::TryRecvError::Empty) => break,
+                        Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if disconnected && entries.is_empty() {
+                break;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn active_count(&self) -> usize {
+        self.active.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// Reads `\n`-delimited lines from `r`, capping each emitted slice at `max_line` bytes and
 /// discarding the remainder of any oversized line without growing heap memory.
+#[cfg(test)]
 pub(crate) fn read_bounded_lines<R: Read>(r: R, max_line: usize, mut on_line: impl FnMut(&[u8])) {
     use std::io::BufRead;
     let mut br = std::io::BufReader::new(r);
-    let mut line = Vec::new();
-    let mut discarding = false;
+    let mut line_buf = BoundedLineBuf::new(max_line);
     loop {
         let buf = match br.fill_buf() {
             Ok([]) => break,
@@ -406,35 +698,11 @@ pub(crate) fn read_bounded_lines<R: Read>(r: R, max_line: usize, mut on_line: im
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
-        let nl = buf.iter().position(|&b| b == b'\n');
-        let take = nl.map_or(buf.len(), |i| i + 1);
-        let hit_nl = nl.is_some();
-        if !discarding {
-            let room = max_line.saturating_sub(line.len());
-            if take <= room {
-                line.extend_from_slice(&buf[..take]);
-            } else {
-                line.extend_from_slice(&buf[..room]);
-                discarding = true;
-            }
-        }
-        br.consume(take);
-        if hit_nl {
-            if discarding && max_line > 0 {
-                if let Some(last) = line.last_mut() {
-                    *last = b'\n';
-                }
-            }
-            if !line.is_empty() {
-                on_line(&line);
-                line.clear();
-            }
-            discarding = false;
-        }
+        let n = buf.len();
+        line_buf.feed(buf, &mut on_line);
+        br.consume(n);
     }
-    if !line.is_empty() {
-        on_line(&line);
-    }
+    line_buf.finish(&mut on_line);
 }
 
 #[cfg(test)]
@@ -568,5 +836,111 @@ mod tests {
         assert_eq!(lines[0].len(), 1024);
         assert_eq!(lines[0].last(), Some(&b'\n'));
         assert_eq!(lines[1], b"after\n");
+    }
+
+    #[test]
+    fn stderr_mux_handles_concurrent_pipes_truncation_trailing_eof_and_cleanup() {
+        use std::time::{Duration, Instant};
+
+        struct DropNotify(crossbeam_channel::Sender<()>);
+        impl Drop for DropNotify {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let mux = StderrMux::start(MAX_STDERR_LINE).expect("start stderr-mux");
+        let mut handles = Vec::new();
+        let mut results = Vec::new();
+
+        // Pipe 0: multiple complete lines across writes, plus a trailing line without newline.
+        let (r0, mut w0) = std::io::pipe().expect("pipe 0");
+        let (tx0, rx0) = crossbeam_channel::unbounded();
+        let (drop_tx0, drop_rx0) = crossbeam_channel::bounded(1);
+        let guard0 = DropNotify(drop_tx0);
+        mux.register(r0, move |line| {
+            let _ = &guard0;
+            let _ = tx0.send(line.to_vec());
+        })
+        .expect("register pipe 0");
+        handles.push(std::thread::spawn(move || {
+            w0.write_all(b"alpha\nbeta\n").expect("write p0a");
+            std::thread::sleep(Duration::from_millis(10));
+            w0.write_all(b"tail-no-nl").expect("write p0b");
+        }));
+        results.push((rx0, drop_rx0));
+
+        // Pipe 1: oversized line exceeding MAX_STDERR_LINE followed by a normal line.
+        let (r1, mut w1) = std::io::pipe().expect("pipe 1");
+        let (tx1, rx1) = crossbeam_channel::unbounded();
+        let (drop_tx1, drop_rx1) = crossbeam_channel::bounded(1);
+        let guard1 = DropNotify(drop_tx1);
+        mux.register(r1, move |line| {
+            let _ = &guard1;
+            let _ = tx1.send(line.to_vec());
+        })
+        .expect("register pipe 1");
+        handles.push(std::thread::spawn(move || {
+            let mut flood = vec![b'z'; MAX_STDERR_LINE + 16 * 1024];
+            flood.push(b'\n');
+            flood.extend_from_slice(b"after-flood\n");
+            w1.write_all(&flood).expect("write p1");
+        }));
+        results.push((rx1, drop_rx1));
+
+        // Pipe 2: oversized newline-less EOF flood truncated cleanly to MAX_STDERR_LINE.
+        let (r2, mut w2) = std::io::pipe().expect("pipe 2");
+        let (tx2, rx2) = crossbeam_channel::unbounded();
+        let (drop_tx2, drop_rx2) = crossbeam_channel::bounded(1);
+        let guard2 = DropNotify(drop_tx2);
+        mux.register(r2, move |line| {
+            let _ = &guard2;
+            let _ = tx2.send(line.to_vec());
+        })
+        .expect("register pipe 2");
+        handles.push(std::thread::spawn(move || {
+            let flood = vec![b'q'; MAX_STDERR_LINE + 8 * 1024];
+            w2.write_all(&flood).expect("write p2");
+        }));
+        results.push((rx2, drop_rx2));
+
+        for h in handles {
+            h.join().expect("writer thread");
+        }
+
+        let timeout = Duration::from_secs(5);
+        for (idx, (_, drop_rx)) in results.iter().enumerate() {
+            drop_rx
+                .recv_timeout(timeout)
+                .unwrap_or_else(|_| panic!("pipe {idx} entry was not dropped on EOF"));
+        }
+
+        let p0: Vec<Vec<u8>> = results[0].0.try_iter().collect();
+        assert_eq!(
+            p0,
+            vec![
+                b"alpha\n".to_vec(),
+                b"beta\n".to_vec(),
+                b"tail-no-nl".to_vec()
+            ]
+        );
+
+        let p1: Vec<Vec<u8>> = results[1].0.try_iter().collect();
+        assert_eq!(p1.len(), 2);
+        assert_eq!(p1[0].len(), MAX_STDERR_LINE);
+        assert_eq!(p1[0].last(), Some(&b'\n'));
+        assert!(p1[0][..MAX_STDERR_LINE - 1].iter().all(|&b| b == b'z'));
+        assert_eq!(p1[1], b"after-flood\n");
+
+        let p2: Vec<Vec<u8>> = results[2].0.try_iter().collect();
+        assert_eq!(p2.len(), 1);
+        assert_eq!(p2[0].len(), MAX_STDERR_LINE);
+        assert!(p2[0].iter().all(|&b| b == b'q'));
+
+        let deadline = Instant::now() + timeout;
+        while mux.active_count() != 0 {
+            assert!(Instant::now() < deadline, "active entries did not reach 0");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }

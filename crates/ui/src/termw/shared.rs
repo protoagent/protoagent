@@ -493,6 +493,17 @@ impl TermShared {
         }
     }
 
+    /// Drops the allocated VT terminal grid while a hidden pane is detached for idle,
+    /// preserving scrollback limit, dimensions, `feed_view`, focus, visibility, and `pending_pty`.
+    pub fn drop_term_for_idle(&mut self) {
+        let had_term = self.term.take().is_some();
+        self.parser = Processor::new();
+        self.hover_link = None;
+        if had_term {
+            self.touch();
+        }
+    }
+
     pub(super) fn touch(&mut self) {
         self.gen = self.gen.wrapping_add(1);
     }
@@ -940,5 +951,52 @@ mod scrollback_tests {
         s.reset();
         assert_eq!(s.scrollback, 1_200);
         assert!(s.term().is_some());
+    }
+
+    #[test]
+    fn drop_term_for_idle_drops_term_bumps_gen_only_when_some_and_preserves_state() {
+        let mut s = TermShared::new(100, 30);
+        s.set_scrollback(2_000);
+        s.set_feed_view(false);
+        s.focused = false;
+        s.visible = false;
+        s.pending_pty = Some((120, 40));
+
+        // Dropping when no Term is allocated resets parser/hover_link without bumping gen.
+        s.hover_link = Some(Link {
+            segments: vec![(0, 0, 4)],
+            url: "https://example.com".into(),
+        });
+        let gen_none = s.gen;
+        s.drop_term_for_idle();
+        assert!(s.term().is_none());
+        assert!(s.hover_link.is_none());
+        assert_eq!(s.gen, gen_none);
+
+        // Allocate Term, then drop for idle: Term is dropped and gen advances once.
+        s.feed(b"hello");
+        assert!(s.term().is_some());
+        s.hover_link = Some(Link {
+            segments: vec![(0, 0, 5)],
+            url: "https://example.com".into(),
+        });
+        let gen_some = s.gen;
+        s.drop_term_for_idle();
+        assert!(s.term().is_none());
+        assert!(s.hover_link.is_none());
+        assert_eq!(s.gen, gen_some.wrapping_add(1));
+
+        // Calling again is a no-op for gen.
+        let gen_after = s.gen;
+        s.drop_term_for_idle();
+        assert_eq!(s.gen, gen_after);
+
+        // Pane configuration and pending resize remain intact.
+        assert_eq!(s.scrollback, 2_000);
+        assert_eq!((s.dim.cols, s.dim.rows), (100, 30));
+        assert_eq!(s.feed_view, Some(false));
+        assert!(!s.focused);
+        assert!(!s.visible);
+        assert_eq!(s.pending_pty, Some((120, 40)));
     }
 }
