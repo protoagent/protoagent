@@ -87,27 +87,20 @@ impl DiskBatch {
     }
 }
 
+struct WatchdogJob {
+    session: Arc<Session>,
+    cwd: String,
+    session_id: String,
+}
+
 struct SlowBatch {
     tick: u64,
-    sub_jobs: Vec<(Arc<Session>, PathBuf)>,
-    sub_agy_jobs: Vec<(Arc<Session>, PathBuf, String)>,
-    codex_jobs: Vec<(Arc<Session>, String, String, String)>,
-    loop_jobs: Vec<(Arc<Session>, PathBuf)>,
-    art_jobs: Vec<(
-        Arc<Session>,
-        PathBuf,
-        protoagent_core::agent::AgentKind,
-        String,
-    )>,
+    jobs: Vec<WatchdogJob>,
 }
 
 impl SlowBatch {
     fn is_empty(&self) -> bool {
-        self.sub_jobs.is_empty()
-            && self.sub_agy_jobs.is_empty()
-            && self.codex_jobs.is_empty()
-            && self.loop_jobs.is_empty()
-            && self.art_jobs.is_empty()
+        self.jobs.is_empty()
     }
 }
 
@@ -250,65 +243,15 @@ impl Manager {
             .spawn(move || {
                 while let Ok(batch) = slow_rx.recv() {
                     let mut badge_changed = false;
-                    let mut art_jobs = batch.art_jobs;
-                    let mut loop_jobs = batch.loop_jobs;
-                    for (s, detect_dir, sid, cwd) in batch.codex_jobs {
-                        if let Some(t) =
-                            protoagent_core::detect::codex_transcript_in(&detect_dir, &sid)
-                        {
-                            art_jobs.push((
-                                Arc::clone(&s),
-                                t.clone(),
-                                protoagent_core::agent::AgentKind::Codex,
-                                cwd,
-                            ));
-                            if batch.tick % 10 == 0 {
-                                loop_jobs.push((s, t));
-                            }
-                        }
-                    }
-                    for (s, t) in loop_jobs {
-                        let md = std::fs::metadata(&t).ok();
-                        let modified = md.as_ref().and_then(|m| m.modified().ok());
-                        let idle = modified.and_then(|m| m.elapsed().ok()).unwrap_or_default();
-                        let key = (modified, md.map_or(0, |m| m.len()));
-                        let on = cached_loop_scan(&s.loop_scan, key, |inc| inc.update_file(&t))
-                            .active(idle);
-                        let mut info = s.info.lock().unwrap();
-                        if info.loop_active != on {
-                            info.loop_active = on;
-                            badge_changed = true;
-                        }
-                    }
-                    for (s, dir) in batch.sub_jobs {
-                        let (total, active) =
-                            protoagent_core::stats::subagent_counts(&dir, Duration::from_secs(10));
-                        let mut info = s.info.lock().unwrap();
-                        if info.subagents_total != total || info.subagents_active != active {
-                            info.subagents_total = total;
-                            info.subagents_active = active;
-                            badge_changed = true;
-                        }
-                    }
-                    for (s, db, parent_id) in batch.sub_agy_jobs {
-                        let (total, active) = protoagent_core::detect::agy_subagent_counts(
-                            &db.to_string_lossy(),
-                            &parent_id,
-                            Duration::from_secs(10),
-                        );
-                        let mut info = s.info.lock().unwrap();
-                        if info.subagents_total != total || info.subagents_active != active {
-                            info.subagents_total = total;
-                            info.subagents_active = active;
-                            badge_changed = true;
-                        }
+                    let mut changed = false;
+                    let check_loop = batch.tick % 10 == 0;
+                    for job in &batch.jobs {
+                        let (badge, arts) = process_slow_job(job, check_loop);
+                        badge_changed |= badge;
+                        changed |= arts;
                     }
                     // links and PRs come from the transcript, which no PTY read announces: the
                     // clients reload projects when a live session's set changes
-                    let mut changed = false;
-                    for (s, t, kind, cwd) in art_jobs {
-                        changed |= artifacts_changed(&s.arts_sig, &t, kind, &cwd);
-                    }
                     if changed {
                         slow_reg.projects_changed();
                     } else if badge_changed {
@@ -328,11 +271,7 @@ impl Manager {
                     last_tick = now;
                     let mut storage_jobs = Vec::new();
                     let mut wt_jobs = Vec::new();
-                    let mut sub_jobs = Vec::new();
-                    let mut sub_agy_jobs = Vec::new();
-                    let mut codex_jobs = Vec::new();
-                    let mut loop_jobs = Vec::new();
-                    let mut art_jobs = Vec::new();
+                    let mut jobs = Vec::new();
                     let mut flush_jobs = Vec::new();
                     let mut feed_reclaim_jobs = Vec::new();
                     let mut live_pids = HashSet::new();
@@ -414,57 +353,12 @@ impl Manager {
                                 wt_jobs.push((Arc::clone(s), PathBuf::from(&info.cwd)));
                             }
                             // a readdir of a few files; every 2 s keeps "active" (10 s window) fresh
-                            if tick % 2 == 0 && !info.agent_session_id.is_empty() {
-                                match transcript_spec_for(kind, &s.detect_dir, &s.detect_db, &info)
-                                {
-                                    WatchdogTranscriptSpec::Claude {
-                                        transcript: t,
-                                        subagents_dir,
-                                    } => {
-                                        sub_jobs.push((Arc::clone(s), subagents_dir));
-                                        art_jobs.push((
-                                            Arc::clone(s),
-                                            t.clone(),
-                                            kind,
-                                            info.cwd().to_string(),
-                                        ));
-                                        if tick % 10 == 0 {
-                                            loop_jobs.push((Arc::clone(s), t));
-                                        }
-                                    }
-                                    WatchdogTranscriptSpec::Agy {
-                                        transcript: t,
-                                        summaries_db,
-                                        session_id,
-                                    } => {
-                                        sub_agy_jobs.push((
-                                            Arc::clone(s),
-                                            summaries_db,
-                                            session_id,
-                                        ));
-                                        art_jobs.push((
-                                            Arc::clone(s),
-                                            t.clone(),
-                                            kind,
-                                            info.cwd().to_string(),
-                                        ));
-                                        if tick % 10 == 0 {
-                                            loop_jobs.push((Arc::clone(s), t));
-                                        }
-                                    }
-                                    WatchdogTranscriptSpec::Codex {
-                                        detect_dir,
-                                        session_id,
-                                    } => {
-                                        codex_jobs.push((
-                                            Arc::clone(s),
-                                            detect_dir,
-                                            session_id,
-                                            info.cwd().to_string(),
-                                        ));
-                                    }
-                                    WatchdogTranscriptSpec::None => {}
-                                }
+                            if tick % 2 == 0 && should_watch_transcript(kind, &info) {
+                                jobs.push(WatchdogJob {
+                                    session: Arc::clone(s),
+                                    cwd: info.cwd().to_string(),
+                                    session_id: info.agent_session_id.clone(),
+                                });
                             }
                         }
                     }
@@ -496,14 +390,7 @@ impl Manager {
                     if !disk_batch.is_empty() {
                         let _ = disk_tx.try_send(disk_batch);
                     }
-                    let batch = SlowBatch {
-                        tick,
-                        sub_jobs,
-                        sub_agy_jobs,
-                        codex_jobs,
-                        loop_jobs,
-                        art_jobs,
-                    };
+                    let batch = SlowBatch { tick, jobs };
                     if !batch.is_empty() {
                         let _ = slow_tx.try_send(batch);
                     }
@@ -520,61 +407,52 @@ impl Manager {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum WatchdogTranscriptSpec {
-    Claude {
-        transcript: PathBuf,
-        subagents_dir: PathBuf,
-    },
-    Agy {
-        transcript: PathBuf,
-        summaries_db: PathBuf,
-        session_id: String,
-    },
-    Codex {
-        detect_dir: String,
-        session_id: String,
-    },
-    None,
+fn should_watch_transcript(kind: protoagent_core::agent::AgentKind, info: &SessionInfo) -> bool {
+    !info.agent_session_id.is_empty()
+        && protoagent_core::backend::backend(kind)
+            .transcript()
+            .is_some()
 }
 
-fn transcript_spec_for(
-    kind: protoagent_core::agent::AgentKind,
-    detect_dir: &str,
-    detect_db: &str,
-    info: &protoagent_protocol::SessionInfo,
-) -> WatchdogTranscriptSpec {
-    if info.agent_session_id.is_empty() {
-        return WatchdogTranscriptSpec::None;
-    }
-    match kind {
-        protoagent_core::agent::AgentKind::Claude => {
-            let transcript = transcript(detect_dir, info);
-            let subagents_dir = protoagent_core::paths::claude_subagents_dir(&transcript);
-            WatchdogTranscriptSpec::Claude {
-                transcript,
-                subagents_dir,
-            }
+/// Runs transcript-derived watchdog checks for one session on the `"watchdog-slow"` thread,
+/// dispatching path resolution and subagent counting through [`protoagent_core::backend::backend`].
+/// Returns `(badge_changed, artifacts_changed)`.
+fn process_slow_job(job: &WatchdogJob, check_loop: bool) -> (bool, bool) {
+    let s = &job.session;
+    let backend = protoagent_core::backend::backend(s.kind);
+    let Some(adapter) = backend.transcript() else {
+        return (false, false);
+    };
+    let Some(t) = backend.store().and_then(|st| {
+        st.transcript_path_for_detect(&s.detect_dir, &s.detect_db, &job.cwd, &job.session_id)
+    }) else {
+        return (false, false);
+    };
+    let mut badge_changed = false;
+    if check_loop {
+        let md = std::fs::metadata(&t).ok();
+        let modified = md.as_ref().and_then(|m| m.modified().ok());
+        let idle = modified.and_then(|m| m.elapsed().ok()).unwrap_or_default();
+        let key = (modified, md.map_or(0, |m| m.len()));
+        let on = cached_loop_scan(&s.loop_scan, key, |inc| inc.update_file(&t)).active(idle);
+        let mut info = s.info.lock().unwrap();
+        if info.loop_active != on {
+            info.loop_active = on;
+            badge_changed = true;
         }
-        protoagent_core::agent::AgentKind::Agy => {
-            let data_dir = protoagent_core::detect::agy_data_dir_from_db(detect_db);
-            let transcript = data_dir
-                .join("brain")
-                .join(&info.agent_session_id)
-                .join(".system_generated/logs/transcript.jsonl");
-            WatchdogTranscriptSpec::Agy {
-                transcript,
-                summaries_db: data_dir.join("conversation_summaries.db"),
-                session_id: info.agent_session_id.clone(),
-            }
-        }
-        protoagent_core::agent::AgentKind::Codex => WatchdogTranscriptSpec::Codex {
-            detect_dir: detect_dir.to_string(),
-            session_id: info.agent_session_id.clone(),
-        },
-        protoagent_core::agent::AgentKind::Opencode
-        | protoagent_core::agent::AgentKind::Generic => WatchdogTranscriptSpec::None,
     }
+    if let Some((total, active)) =
+        adapter.subagent_counts(&t, &s.detect_db, &job.session_id, Duration::from_secs(10))
+    {
+        let mut info = s.info.lock().unwrap();
+        if info.subagents_total != total || info.subagents_active != active {
+            info.subagents_total = total;
+            info.subagents_active = active;
+            badge_changed = true;
+        }
+    }
+    let arts_changed = artifacts_changed(&s.arts_sig, &t, s.kind, &job.cwd);
+    (badge_changed, arts_changed)
 }
 
 /// Coalesces metrics-only watch notifications to every 3 s while keeping badge/lifecycle
@@ -671,11 +549,6 @@ fn claude_tmp_dir(info: &SessionInfo) -> PathBuf {
     protoagent_core::stats::claude_tmp_dir(info.cwd(), &info.agent_session_id)
 }
 
-/// A session's transcript under its profile's `detect.dir`, in its cwd.
-fn transcript(detect_dir: &str, info: &SessionInfo) -> PathBuf {
-    protoagent_core::detect::claude_transcript(detect_dir, info.cwd(), &info.agent_session_id)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,11 +590,22 @@ mod tests {
             claude_tmp_dir(&info),
             protoagent_core::stats::claude_tmp_dir("/w/.worktrees/a", "sid")
         );
+        let claude_transcript =
+            protoagent_core::backend::backend(protoagent_core::agent::AgentKind::Claude)
+                .store()
+                .unwrap()
+                .transcript_path_for_detect(
+                    "/cfg/{dir_dash}",
+                    "",
+                    info.cwd(),
+                    &info.agent_session_id,
+                )
+                .unwrap();
         assert_eq!(
-            transcript("/cfg/{dir_dash}", &info),
+            claude_transcript,
             protoagent_core::detect::claude_transcript("/cfg/{dir_dash}", "/w/.worktrees/a", "sid")
         );
-        assert!(transcript("/cfg/{dir_dash}", &info).starts_with("/cfg/"));
+        assert!(claude_transcript.starts_with("/cfg/"));
     }
 
     #[test]
@@ -794,41 +678,121 @@ mod tests {
     }
 
     #[test]
-    fn transcript_spec_for_handles_every_agent_kind() {
+    fn should_watch_transcript_dispatches_via_backend() {
         use protoagent_core::agent::AgentKind;
         let info = protoagent_protocol::SessionInfo {
             workdir: "/w".into(),
             agent_session_id: "sid-1".into(),
             ..Default::default()
         };
-        assert!(matches!(
-            transcript_spec_for(AgentKind::Claude, "", "", &info),
-            WatchdogTranscriptSpec::Claude { .. }
-        ));
-        assert!(matches!(
-            transcript_spec_for(AgentKind::Agy, "", "/tmp/conversation_summaries.db", &info),
-            WatchdogTranscriptSpec::Agy { .. }
-        ));
-        assert_eq!(
-            transcript_spec_for(AgentKind::Codex, "/codex", "", &info),
-            WatchdogTranscriptSpec::Codex {
-                detect_dir: "/codex".into(),
-                session_id: "sid-1".into(),
-            }
-        );
-        assert_eq!(
-            transcript_spec_for(AgentKind::Opencode, "", "", &info),
-            WatchdogTranscriptSpec::None
-        );
-        assert_eq!(
-            transcript_spec_for(AgentKind::Generic, "", "", &info),
-            WatchdogTranscriptSpec::None
-        );
+        assert!(should_watch_transcript(AgentKind::Claude, &info));
+        assert!(should_watch_transcript(AgentKind::Agy, &info));
+        assert!(should_watch_transcript(AgentKind::Codex, &info));
+        assert!(!should_watch_transcript(AgentKind::Opencode, &info));
+        assert!(!should_watch_transcript(AgentKind::Generic, &info));
         let empty = protoagent_protocol::SessionInfo::default();
-        assert_eq!(
-            transcript_spec_for(AgentKind::Codex, "/codex", "", &empty),
-            WatchdogTranscriptSpec::None
-        );
+        assert!(!should_watch_transcript(AgentKind::Claude, &empty));
+        assert!(!should_watch_transcript(AgentKind::Codex, &empty));
+    }
+
+    #[test]
+    fn process_slow_job_updates_claude_and_codex_and_skips_others() {
+        use protoagent_core::agent::AgentKind;
+        let root = std::env::temp_dir().join(format!(
+            "pa-watchdog-slow-{}-{}",
+            std::process::id(),
+            protoagent_core::time::unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+
+        // Claude session: updates subagent count, loop badge, and artifact signature.
+        let cwd = root.join("repo");
+        let detect_dir = root
+            .join("claude/{dir_dash}")
+            .to_string_lossy()
+            .into_owned();
+        let sid = "claude-sid-1";
+        let tr =
+            protoagent_core::detect::claude_transcript(&detect_dir, &cwd.to_string_lossy(), sid);
+        let sub_dir = protoagent_core::paths::claude_subagents_dir(&tr);
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(sub_dir.join("agent-1.jsonl"), b"{}\n").unwrap();
+        let line = r#"{"type":"assistant","timestamp":"t","message":{"content":[{"type":"tool_use","name":"Write","input":{"file_path":"/w/a.md"}},{"type":"tool_use","name":"CronCreate","input":{"recurring":true}}]}}"#.to_string() + "\n";
+        std::fs::write(&tr, line).unwrap();
+
+        let claude_info = SessionInfo {
+            workdir: cwd.to_string_lossy().into_owned(),
+            agent_session_id: sid.into(),
+            ..Default::default()
+        };
+        let claude_session = Arc::new(Session {
+            kind: AgentKind::Claude,
+            detect_dir,
+            ..Session::new("c1", "claude", "cat", claude_info, None, &home)
+        });
+        let job = WatchdogJob {
+            session: Arc::clone(&claude_session),
+            cwd: cwd.to_string_lossy().into_owned(),
+            session_id: sid.into(),
+        };
+        let (badge, arts) = process_slow_job(&job, true);
+        assert!(badge, "subagent and loop badges should update");
+        assert!(!arts, "first artifact observation only records signature");
+        {
+            let info = claude_session.info.lock().unwrap();
+            assert_eq!(info.subagents_total, 1);
+            assert_eq!(info.subagents_active, 1);
+            assert!(info.loop_active);
+        }
+
+        // Appending a new file artifact triggers arts_changed on the next pass.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&tr).unwrap();
+        std::io::Write::write_all(
+            &mut f,
+            br#"{"type":"assistant","timestamp":"t","message":{"content":[{"type":"tool_use","name":"Write","input":{"file_path":"/w/b.md"}}]}}"#,
+        )
+        .unwrap();
+        std::io::Write::write_all(&mut f, b"\n").unwrap();
+        let (badge2, arts2) = process_slow_job(&job, false);
+        assert!(!badge2);
+        assert!(arts2);
+
+        // Codex session: handles missing rollout cleanly and skips subagent counts when present.
+        let codex_dir = root.join("codex");
+        let codex_info = SessionInfo {
+            workdir: cwd.to_string_lossy().into_owned(),
+            agent_session_id: "codex-sid-1".into(),
+            ..Default::default()
+        };
+        let codex_session = Arc::new(Session {
+            kind: AgentKind::Codex,
+            detect_dir: codex_dir.to_string_lossy().into_owned(),
+            ..Session::new("x1", "codex", "cat", codex_info, None, &home)
+        });
+        let codex_job = WatchdogJob {
+            session: Arc::clone(&codex_session),
+            cwd: cwd.to_string_lossy().into_owned(),
+            session_id: "codex-sid-1".into(),
+        };
+        assert_eq!(process_slow_job(&codex_job, true), (false, false));
+
+        // OpenCode and Generic are no-ops.
+        for kind in [AgentKind::Opencode, AgentKind::Generic] {
+            let s = Arc::new(Session {
+                kind,
+                ..Session::new("g1", "shell", "cat", SessionInfo::default(), None, &home)
+            });
+            let j = WatchdogJob {
+                session: s,
+                cwd: String::new(),
+                session_id: "sid".into(),
+            };
+            assert_eq!(process_slow_job(&j, true), (false, false));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

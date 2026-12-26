@@ -187,8 +187,19 @@ impl ConversationStore for AgyStore {
         detect::agy::session_turns(sessions)
     }
 
-    fn transcript_path(&self, _profile: &Profile, _cwd: &str, session_id: &str) -> Option<PathBuf> {
-        Some(crate::paths::agy_transcript_path(session_id))
+    fn transcript_path_for_detect(
+        &self,
+        _detect_dir: &str,
+        detect_db: &str,
+        _cwd: &str,
+        session_id: &str,
+    ) -> Option<PathBuf> {
+        Some(
+            detect::agy_data_dir_from_db(detect_db)
+                .join("brain")
+                .join(session_id)
+                .join(".system_generated/logs/transcript.jsonl"),
+        )
     }
 
     fn move_bundle(&self) -> Option<&'static dyn MoveBundle> {
@@ -457,6 +468,21 @@ impl TranscriptAdapter for AgyTranscript {
         let mut v = vec![path.to_path_buf()];
         v.extend(activity::agy::subagent_transcript_paths(path));
         v
+    }
+
+    fn subagent_counts(
+        &self,
+        _transcript: &Path,
+        detect_db: &str,
+        session_id: &str,
+        active_within: std::time::Duration,
+    ) -> Option<(u64, u64)> {
+        let db = detect::agy_data_dir_from_db(detect_db).join("conversation_summaries.db");
+        Some(detect::agy_subagent_counts(
+            &db.to_string_lossy(),
+            session_id,
+            active_within,
+        ))
     }
 
     fn storage(&self) -> &'static dyn ClientStorage {

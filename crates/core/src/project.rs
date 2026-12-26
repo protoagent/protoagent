@@ -703,7 +703,7 @@ fn transcript_path_for(a: &Assignment, profile: Option<&Profile>) -> Option<std:
 fn transcript_path_for_in(
     a: &Assignment,
     profile: Option<&Profile>,
-    codex_dir: &str,
+    detect_dir: &str,
 ) -> Option<std::path::PathBuf> {
     if a.agent_session_id.is_empty() {
         return None;
@@ -711,20 +711,10 @@ fn transcript_path_for_in(
     if let Some(p) = profile {
         return crate::detect::transcript_path(p, a.cwd(), &a.agent_session_id);
     }
-    match crate::agent::AgentKind::from_name(&a.agent) {
-        crate::agent::AgentKind::Agy => {
-            Some(crate::paths::agy_transcript_path(&a.agent_session_id))
-        }
-        crate::agent::AgentKind::Claude => Some(crate::detect::claude_transcript(
-            "",
-            a.cwd(),
-            &a.agent_session_id,
-        )),
-        crate::agent::AgentKind::Codex => {
-            crate::detect::codex_transcript_in(codex_dir, &a.agent_session_id)
-        }
-        crate::agent::AgentKind::Opencode | crate::agent::AgentKind::Generic => None,
-    }
+    let kind = crate::agent::AgentKind::from_name(&a.agent);
+    crate::backend::backend(kind)
+        .store()?
+        .transcript_path_for_detect(detect_dir, "", a.cwd(), &a.agent_session_id)
 }
 
 /// Claude keeps the conversation under the agent's cwd: the worktree, not the workdir.
@@ -1611,6 +1601,46 @@ mod tests {
             Some(rollout)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transcript_path_for_dispatches_all_agents_without_profile() {
+        let empty = Assignment {
+            agent: "claude".into(),
+            agent_session_id: String::new(),
+            ..Assignment::default()
+        };
+        assert_eq!(transcript_path_for_in(&empty, None, ""), None);
+
+        let claude = Assignment {
+            agent: "claude".into(),
+            workdir: "/repo".into(),
+            agent_session_id: "sid-c".into(),
+            ..Assignment::default()
+        };
+        assert_eq!(
+            transcript_path_for_in(&claude, None, ""),
+            Some(crate::detect::claude_transcript("", "/repo", "sid-c"))
+        );
+
+        let agy = Assignment {
+            agent: "agy".into(),
+            agent_session_id: "sid-a".into(),
+            ..Assignment::default()
+        };
+        assert_eq!(
+            transcript_path_for_in(&agy, None, ""),
+            Some(crate::paths::agy_transcript_path("sid-a"))
+        );
+
+        for agent in ["opencode", "shell", "unknown"] {
+            let a = Assignment {
+                agent: agent.into(),
+                agent_session_id: "sid-x".into(),
+                ..Assignment::default()
+            };
+            assert_eq!(transcript_path_for_in(&a, None, ""), None);
+        }
     }
 
     #[test]

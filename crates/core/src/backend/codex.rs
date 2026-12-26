@@ -114,8 +114,14 @@ impl ConversationStore for CodexStore {
         detect::codex::session_titles_and_turns(profile, sessions)
     }
 
-    fn transcript_path(&self, profile: &Profile, _cwd: &str, session_id: &str) -> Option<PathBuf> {
-        detect::codex_transcript(profile, session_id)
+    fn transcript_path_for_detect(
+        &self,
+        detect_dir: &str,
+        _detect_db: &str,
+        _cwd: &str,
+        session_id: &str,
+    ) -> Option<PathBuf> {
+        detect::codex_transcript_in(detect_dir, session_id)
     }
 }
 

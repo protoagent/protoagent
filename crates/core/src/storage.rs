@@ -1,8 +1,8 @@
 //! Client-specific on-disk storage measurement for the inspector Resources tab.
 //!
-//! Each [`AgentKind`] maps exhaustively to a [`ClientStorage`] implementation that knows where
-//! that agent stores its artifacts, conversation logs/databases, and temporary directories.
-//! Adding a new [`AgentKind`] variant forces handling it here at compile time.
+//! Each backend registers its [`ClientStorage`] implementation via
+//! [`crate::backend::AgentBackend::storage`]; [`measure`] and [`legacy_tmp`] delegate through
+//! [`crate::backend::backend`].
 //!
 //! # Example
 //!
@@ -195,29 +195,24 @@ impl ClientStorage for GenericStorage {
     }
 }
 
-fn storage_for(kind: AgentKind) -> &'static dyn ClientStorage {
-    match kind {
-        AgentKind::Claude => &ClaudeStorage,
-        AgentKind::Agy => &AgyStorage,
-        AgentKind::Codex => &CodexStorage,
-        AgentKind::Opencode => &OpencodeStorage,
-        AgentKind::Generic => &GenericStorage,
-    }
-}
-
 /// Measures client-specific storage entries for `kind` using `ctx`.
 ///
-/// Returns an empty vector when `ctx.agent_session_id` is empty.
+/// Returns an empty vector when `ctx.agent_session_id` is empty or the backend exposes no
+/// per-session storage layout.
 pub fn measure(kind: AgentKind, ctx: &SessionStorageCtx<'_>) -> Vec<StorageEntry> {
     if ctx.agent_session_id.is_empty() {
         return Vec::new();
     }
-    storage_for(kind).measure(ctx)
+    crate::backend::backend(kind)
+        .storage()
+        .map_or_else(Vec::new, |s| s.measure(ctx))
 }
 
 /// Returns the `(path, bytes)` pair for legacy `SessionInfo::tmp_dir` / `tmp_bytes`.
 pub fn legacy_tmp(kind: AgentKind, entries: &[StorageEntry]) -> Option<(String, u64)> {
-    storage_for(kind).legacy_tmp(entries)
+    crate::backend::backend(kind)
+        .storage()
+        .and_then(|s| s.legacy_tmp(entries))
 }
 
 fn file_len(path: &Path) -> u64 {
@@ -389,5 +384,14 @@ mod tests {
         };
         assert!(measure(AgentKind::Opencode, &ctx).is_empty());
         assert!(measure(AgentKind::Generic, &ctx).is_empty());
+        let synthetic = [StorageEntry {
+            kind: StorageKind::Temp,
+            label: "tmp".into(),
+            path: "/tmp/x".into(),
+            bytes: 12,
+            is_dir: true,
+        }];
+        assert_eq!(legacy_tmp(AgentKind::Opencode, &synthetic), None);
+        assert_eq!(legacy_tmp(AgentKind::Generic, &synthetic), None);
     }
 }
