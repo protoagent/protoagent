@@ -100,7 +100,9 @@ pub(super) fn is_tool_open(toggled: bool, result: Option<&str>, is_error: bool) 
 /// Owned snapshot of the small per-pane UI state read by feed card builders.
 /// Decoupled from composer fields (`draft_editor`, `files`, `commands`, `history`, etc.)
 /// so typing in the composer does not invalidate `iced::widget::lazy`.
-pub(super) struct CardViewState {
+/// Cached as `Arc<CardViewState>` on [`TermScreen::card_state_cache`] and validated in-place
+/// with zero allocations so steady-state frames clone a single `Arc`.
+pub(crate) struct CardViewState {
     session: SessionKey,
     project_path: String,
     toggled: BTreeSet<String>,
@@ -109,31 +111,100 @@ pub(super) struct CardViewState {
     answered: BTreeSet<String>,
     picks: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     rewind: Option<(String, Option<Value>)>,
-    has_draft: bool,
+    /// Precomputed deterministic hash of all fields above.
+    state_hash: u64,
 }
 
 impl CardViewState {
-    fn from_pane(pane: &TermScreen, has_draft: bool) -> Self {
-        Self {
-            session: pane.session.clone(),
-            project_path: pane.project.path.clone(),
-            toggled: pane.toggled.iter().cloned().collect(),
-            split_diffs: pane.split_diffs.iter().cloned().collect(),
-            stopping_tasks: pane.stopping_tasks.iter().cloned().collect(),
-            answered: pane.answered.iter().cloned().collect(),
-            picks: pane
-                .picks
-                .iter()
-                .map(|(rid, qs)| {
-                    (
-                        rid.clone(),
-                        qs.iter().map(|(q, v)| (q.clone(), v.clone())).collect(),
-                    )
-                })
-                .collect(),
-            rewind: pane.rewind.clone(),
-            has_draft,
+    fn from_pane(pane: &TermScreen) -> Self {
+        let session = pane.session.clone();
+        let project_path = pane.project.path.clone();
+        let toggled: BTreeSet<String> = pane.toggled.iter().cloned().collect();
+        let split_diffs: BTreeSet<String> = pane.split_diffs.iter().cloned().collect();
+        let stopping_tasks: BTreeSet<String> = pane.stopping_tasks.iter().cloned().collect();
+        let answered: BTreeSet<String> = pane.answered.iter().cloned().collect();
+        let picks: BTreeMap<String, BTreeMap<String, Vec<String>>> = pane
+            .picks
+            .iter()
+            .map(|(rid, qs)| {
+                (
+                    rid.clone(),
+                    qs.iter().map(|(q, v)| (q.clone(), v.clone())).collect(),
+                )
+            })
+            .collect();
+        let rewind = pane.rewind.clone();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        session.hash(&mut h);
+        project_path.hash(&mut h);
+        toggled.hash(&mut h);
+        split_diffs.hash(&mut h);
+        stopping_tasks.hash(&mut h);
+        answered.hash(&mut h);
+        picks.hash(&mut h);
+        match &rewind {
+            None => 0u8.hash(&mut h),
+            Some((uuid, dry)) => {
+                1u8.hash(&mut h);
+                uuid.hash(&mut h);
+                match dry {
+                    None => 0u8.hash(&mut h),
+                    Some(v) => {
+                        1u8.hash(&mut h);
+                        hash_json_value(v, &mut h);
+                    }
+                }
+            }
         }
+        Self {
+            session,
+            project_path,
+            toggled,
+            split_diffs,
+            stopping_tasks,
+            answered,
+            picks,
+            rewind,
+            state_hash: h.finish(),
+        }
+    }
+
+    fn matches_pane(&self, pane: &TermScreen) -> bool {
+        self.session == pane.session
+            && self.project_path == pane.project.path
+            && self.toggled.len() == pane.toggled.len()
+            && self.toggled.iter().all(|k| pane.toggled.contains(k))
+            && self.split_diffs.len() == pane.split_diffs.len()
+            && self
+                .split_diffs
+                .iter()
+                .all(|k| pane.split_diffs.contains(k))
+            && self.stopping_tasks.len() == pane.stopping_tasks.len()
+            && self
+                .stopping_tasks
+                .iter()
+                .all(|k| pane.stopping_tasks.contains(k))
+            && self.answered.len() == pane.answered.len()
+            && self.answered.iter().all(|k| pane.answered.contains(k))
+            && self.picks.len() == pane.picks.len()
+            && self.picks.iter().all(|(rid, qs)| {
+                pane.picks.get(rid).is_some_and(|pqs| {
+                    qs.len() == pqs.len() && qs.iter().all(|(q, v)| pqs.get(q) == Some(v))
+                })
+            })
+            && self.rewind == pane.rewind
+    }
+
+    fn snapshot(pane: &TermScreen) -> Arc<Self> {
+        let mut guard = pane.card_state_cache.lock().unwrap();
+        if let Some(cached) = guard.as_ref() {
+            if cached.matches_pane(pane) {
+                return Arc::clone(cached);
+            }
+        }
+        let fresh = Arc::new(Self::from_pane(pane));
+        *guard = Some(Arc::clone(&fresh));
+        fresh
     }
 }
 
@@ -145,28 +216,31 @@ pub(super) enum CardStateRef<'c> {
         pane: &'c TermScreen,
         has_draft: bool,
     },
-    Owned(&'c CardViewState),
+    Owned {
+        state: &'c CardViewState,
+        has_draft: bool,
+    },
 }
 
 impl<'c> CardStateRef<'c> {
     pub(super) fn session(&self) -> &'c SessionKey {
         match self {
             Self::Borrowed { pane, .. } => &pane.session,
-            Self::Owned(s) => &s.session,
+            Self::Owned { state, .. } => &state.session,
         }
     }
 
     pub(super) fn project_path(&self) -> &'c str {
         match self {
             Self::Borrowed { pane, .. } => &pane.project.path,
-            Self::Owned(s) => &s.project_path,
+            Self::Owned { state, .. } => &state.project_path,
         }
     }
 
     pub(super) fn is_toggled(&self, id: &str) -> bool {
         match self {
             Self::Borrowed { pane, .. } => pane.toggled.contains(id),
-            Self::Owned(s) => s.toggled.contains(id),
+            Self::Owned { state, .. } => state.toggled.contains(id),
         }
     }
 
@@ -177,21 +251,21 @@ impl<'c> CardStateRef<'c> {
     pub(super) fn is_split_diff(&self, id: &str) -> bool {
         match self {
             Self::Borrowed { pane, .. } => pane.split_diffs.contains(id),
-            Self::Owned(s) => s.split_diffs.contains(id),
+            Self::Owned { state, .. } => state.split_diffs.contains(id),
         }
     }
 
     pub(super) fn is_stopping_task(&self, id: &str) -> bool {
         match self {
             Self::Borrowed { pane, .. } => pane.stopping_tasks.contains(id),
-            Self::Owned(s) => s.stopping_tasks.contains(id),
+            Self::Owned { state, .. } => state.stopping_tasks.contains(id),
         }
     }
 
     pub(super) fn is_answered(&self, rid: &str) -> bool {
         match self {
             Self::Borrowed { pane, .. } => pane.answered.contains(rid),
-            Self::Owned(s) => s.answered.contains(rid),
+            Self::Owned { state, .. } => state.answered.contains(rid),
         }
     }
 
@@ -202,7 +276,7 @@ impl<'c> CardStateRef<'c> {
                 .get(rid)
                 .and_then(|m| m.get(question))
                 .map(Vec::as_slice),
-            Self::Owned(s) => s
+            Self::Owned { state, .. } => state
                 .picks
                 .get(rid)
                 .and_then(|m| m.get(question))
@@ -213,14 +287,13 @@ impl<'c> CardStateRef<'c> {
     pub(super) fn rewind(&self) -> Option<&'c (String, Option<Value>)> {
         match self {
             Self::Borrowed { pane, .. } => pane.rewind.as_ref(),
-            Self::Owned(s) => s.rewind.as_ref(),
+            Self::Owned { state, .. } => state.rewind.as_ref(),
         }
     }
 
     pub(super) fn has_draft(&self) -> bool {
         match self {
-            Self::Borrowed { has_draft, .. } => *has_draft,
-            Self::Owned(s) => s.has_draft,
+            Self::Borrowed { has_draft, .. } | Self::Owned { has_draft, .. } => *has_draft,
         }
     }
 }
@@ -235,7 +308,8 @@ pub(super) struct LivePermEdit<'e> {
 
 /// Dependency and payload for `iced::widget::lazy` isolating the feed card list from composer typing.
 struct FeedListDep {
-    state: CardViewState,
+    state: Arc<CardViewState>,
+    has_draft: bool,
     agent_kind: AgentKind,
     controls: bool,
     font_bits: u32,
@@ -255,28 +329,8 @@ struct FeedListDep {
 
 impl Hash for FeedListDep {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        self.state.session.hash(h);
-        self.state.project_path.hash(h);
-        self.state.toggled.hash(h);
-        self.state.split_diffs.hash(h);
-        self.state.stopping_tasks.hash(h);
-        self.state.answered.hash(h);
-        self.state.picks.hash(h);
-        match &self.state.rewind {
-            None => 0u8.hash(h),
-            Some((uuid, dry)) => {
-                1u8.hash(h);
-                uuid.hash(h);
-                match dry {
-                    None => 0u8.hash(h),
-                    Some(v) => {
-                        1u8.hash(h);
-                        hash_json_value(v, h);
-                    }
-                }
-            }
-        }
-        self.state.has_draft.hash(h);
+        self.state.state_hash.hash(h);
+        self.has_draft.hash(h);
         self.agent_kind.hash(h);
         self.controls.hash(h);
         self.font_bits.hash(h);
@@ -740,7 +794,8 @@ pub(crate) fn feed_pane<'a>(
     } else {
         let cache_sig = cache_signature(&cache);
         let dep = FeedListDep {
-            state: CardViewState::from_pane(pane, has_draft),
+            state: CardViewState::snapshot(pane),
+            has_draft,
             agent_kind,
             controls: caps.control_requests,
             font_bits: font.to_bits(),
@@ -806,7 +861,10 @@ pub(crate) fn feed_pane<'a>(
 
 fn build_cards_lazy(dep: &FeedListDep) -> El<'static> {
     build_cards(
-        CardStateRef::Owned(&dep.state),
+        CardStateRef::Owned {
+            state: &dep.state,
+            has_draft: dep.has_draft,
+        },
         dep.agent_kind,
         dep.controls,
         f32::from_bits(dep.font_bits),
@@ -1561,8 +1619,15 @@ mod tests {
         frame(&pane);
         let after_mount = builds();
         assert_eq!(after_mount - before, 1, "initial mount builds cards once");
+        let cached_state = Arc::clone(
+            pane.card_state_cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("card_state_cache populated"),
+        );
 
-        // Typing in the composer must not rebuild the card list.
+        // Typing in the composer must not rebuild the card list or reallocate CardViewState.
         pane.set_draft("hello world");
         frame(&pane);
         pane.set_draft("hello world, still typing a longer prompt…");
@@ -1572,14 +1637,28 @@ mod tests {
             after_mount,
             "composer typing must not rebuild lazy feed card list"
         );
+        assert!(
+            Arc::ptr_eq(
+                &cached_state,
+                pane.card_state_cache.lock().unwrap().as_ref().unwrap()
+            ),
+            "composer typing must reuse cached Arc<CardViewState>"
+        );
 
-        // Toggling a tool card must invalidate the lazy dependency and rebuild.
+        // Toggling a tool card must invalidate both the cached Arc<CardViewState> and lazy list.
         pane.toggled.insert("t1".into());
         frame(&pane);
         assert_eq!(
             builds() - after_mount,
             1,
             "toggling a tool card must rebuild the feed card list"
+        );
+        assert!(
+            !Arc::ptr_eq(
+                &cached_state,
+                pane.card_state_cache.lock().unwrap().as_ref().unwrap()
+            ),
+            "toggling a tool card must replace cached Arc<CardViewState>"
         );
     }
 
@@ -1616,16 +1695,32 @@ mod tests {
         frame(&pane);
         let after_mount = builds();
         assert_eq!(after_mount - before, 1);
+        let cached_state = Arc::clone(
+            pane.card_state_cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("card_state_cache populated"),
+        );
 
-        // First non-whitespace char switches "Deny" -> "Deny, tell Claude" once.
+        // First non-whitespace char switches "Deny" -> "Deny, tell Claude" once
+        // without reallocating Arc<CardViewState>.
         pane.set_draft("n");
         frame(&pane);
         let after_first = builds();
         assert_eq!(after_first - after_mount, 1);
+        assert!(Arc::ptr_eq(
+            &cached_state,
+            pane.card_state_cache.lock().unwrap().as_ref().unwrap()
+        ));
 
         // Further keystrokes keep `has_draft == true`, so the card list stays cached.
         pane.set_draft("no, please use another flag");
         frame(&pane);
         assert_eq!(builds(), after_first);
+        assert!(Arc::ptr_eq(
+            &cached_state,
+            pane.card_state_cache.lock().unwrap().as_ref().unwrap()
+        ));
     }
 }

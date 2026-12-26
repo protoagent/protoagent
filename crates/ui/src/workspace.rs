@@ -81,6 +81,9 @@ pub struct TermScreen {
     pub mcp_open: bool,
     /// Cached composer model/effort defaults derived from `(agent, args, catalog_gen)`.
     pub(crate) composer_defaults_cache: Mutex<Option<CachedComposerDefaults>>,
+    /// Cached `Arc<CardViewState>` validated in-place without allocating so composer typing
+    /// clones one `Arc` instead of copying card state sets/maps every frame.
+    pub(crate) card_state_cache: Mutex<Option<Arc<crate::views::feed::CardViewState>>>,
     /// AskUserQuestion options picked so far: request id -> question text -> labels
     pub picks: HashMap<String, HashMap<String, Vec<String>>>,
 }
@@ -222,6 +225,7 @@ impl TermScreen {
             mcp_servers: Vec::new(),
             mcp_open: false,
             composer_defaults_cache: Mutex::new(None),
+            card_state_cache: Mutex::new(None),
             picks: HashMap::new(),
         }
     }
