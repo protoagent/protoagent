@@ -145,6 +145,9 @@ const FRAME: std::time::Duration = std::time::Duration::from_millis(16);
 /// subscription's `Unregister` guard drops the command sender.
 const IDLE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long a hidden grid pane stays attached before dropping its VT grid and socket.
+const IDLE_DETACH: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// A redraw is queued: set by the first worker that sends `TermMsg::Output`, cleared by the
 /// next `update` (each update is followed by a view, which draws every pane's current state).
 /// Panes printing at once then wake the UI once per frame, not once per pane.
@@ -204,6 +207,8 @@ enum Phase {
     Backoff(std::time::Duration),
     /// The agent exited with this status: wait for a key or an outside restart.
     Exited(String),
+    /// Hidden grid pane detached after [`IDLE_DETACH`]: sleep until visible again or input arrives.
+    Dormant,
     /// The session was deleted: close the pane.
     Gone,
     /// The subscription or the command channel is closed.
@@ -366,6 +371,7 @@ fn worker_loop(
                 Phase::Attach
             }
             Phase::Exited(status) => w.exited(&status),
+            Phase::Dormant => w.dormant(),
             Phase::Gone => {
                 let _ = w.tx.send(Msg::Pane(PaneMsg::Close(Some(w.key.clone()))));
                 return;
@@ -433,6 +439,7 @@ impl Worker {
         let mut out = Vec::new();
         // bytes of the outbox given to this stream but maybe not taken by the daemon yet
         let mut handed = 0;
+        let mut hidden_since: Option<std::time::Instant> = None;
         let next = loop {
             loop {
                 match self.cmd_rx.try_recv() {
@@ -533,13 +540,13 @@ impl Worker {
                 return Phase::Done;
             }
             // one lock per wake for what the frame and the sleep need
-            let (visible, deadline) = {
+            let (visible, feed_view, deadline) = {
                 let mut s = shared.lock().unwrap();
                 // a synchronized update without its ESU is shown at the deadline
                 if s.expire_sync() {
                     dirty = true;
                 }
-                (s.visible, s.sync_deadline())
+                (s.visible, s.feed_view, s.sync_deadline())
             };
             if dirty && last_sent.elapsed() >= FRAME {
                 // Hidden pane: contents are already in TermShared and will render when shown.
@@ -549,20 +556,65 @@ impl Worker {
                 dirty = false;
                 last_sent = std::time::Instant::now();
             }
+            if live
+                && !visible
+                && !stream.has_unsent()
+                && self.outbox.is_empty()
+                && feed_view == Some(false)
+            {
+                let since = *hidden_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() >= IDLE_DETACH {
+                    shared.lock().unwrap().drop_term_for_idle();
+                    self.cursor = 0;
+                    drop(stream);
+                    return Phase::Dormant;
+                }
+            } else {
+                hidden_since = None;
+            }
             // Sleep until input or output without polling; timeout detects subscription close.
             let frame_left = dirty.then(|| FRAME.saturating_sub(last_sent.elapsed()));
             let until_sync =
                 deadline.map(|t| t.saturating_duration_since(std::time::Instant::now()));
-            stream.wait_ready(
-                &self.cmd_rx,
-                stream_wait(frame_left, until_sync, stream.has_unsent()),
-            );
+            let mut wait = stream_wait(frame_left, until_sync, stream.has_unsent());
+            if let Some(left) = hidden_since.map(|t| IDLE_DETACH.saturating_sub(t.elapsed())) {
+                wait = wait.min(left);
+            }
+            stream.wait_ready(&self.cmd_rx, wait);
         };
         if dirty {
             send_output(tx, key);
         }
         self.cursor = stream.cursor;
         next
+    }
+
+    /// Hidden grid pane detached after [`IDLE_DETACH`]: sleep without a socket or VT grid
+    /// until the pane becomes visible again or receives input/a message.
+    fn dormant(&mut self) -> Phase {
+        loop {
+            if self.tx.is_closed() {
+                return Phase::Done;
+            }
+            match self.cmd_rx.recv() {
+                Ok(TermCmd::Input(d)) => {
+                    self.outbox.extend_from_slice(&d);
+                    self.restart_ok = true;
+                    return Phase::Attach;
+                }
+                Ok(TermCmd::Send(d)) => {
+                    self.outbox.extend_from_slice(&d);
+                    self.restart_ok = true;
+                    return Phase::Attach;
+                }
+                Ok(TermCmd::Recheck | TermCmd::Wake) => {
+                    if self.shared.lock().unwrap().visible {
+                        return Phase::Attach;
+                    }
+                }
+                Err(_) => return Phase::Done,
+            }
+        }
     }
 
     /// Clears any displayed resume error in the UI.
