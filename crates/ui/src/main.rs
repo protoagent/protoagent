@@ -546,10 +546,12 @@ impl App {
     /// whose assignment is known so background tabs only parse their actual stream format
     /// (VT100 vs headless feed) with explicit dialect dispatch before first render.
     pub(crate) fn sync_feed_views(&self) {
+        let scrollback = self.prefs.scrollback;
         for (key, t) in &self.ws.terms {
             if let Some((feed_on, kind)) = self.known_feed_spec(key) {
                 let feed_buf = {
                     let mut s = t.shared.lock().unwrap();
+                    s.set_scrollback(scrollback);
                     if s.feed_view != Some(feed_on) {
                         s.set_feed_view(feed_on);
                     }
@@ -559,6 +561,13 @@ impl App {
                     feed_buf.lock().unwrap().set_kind(kind);
                 }
             }
+        }
+    }
+
+    pub(crate) fn apply_term_prefs(&self) {
+        let scrollback = self.prefs.scrollback;
+        for t in self.ws.terms.values() {
+            t.shared.lock().unwrap().set_scrollback(scrollback);
         }
     }
 
@@ -789,6 +798,7 @@ impl App {
             Msg::Pref(m) => {
                 self.prefs.update(m);
                 self.apply_editor_prefs();
+                self.apply_term_prefs();
                 Task::none()
             }
             Msg::Pr(m) => self.handle_prs(m),

@@ -324,14 +324,14 @@ fn run_check(gen: u64, id: String, host: String) -> Task<Msg> {
             8,
             move |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
                 use iced::futures::SinkExt;
-                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<Msg>(64);
                 std::thread::spawn(move || {
                     let tx2 = tx.clone();
                     let r = nodes::check(crate::home(), &id, &host, &mut |step, r| {
                         let r = r.map_err(|st| st.word().to_string());
-                        let _ = tx2.send(Msg::Fleet(FleetMsg::AddStep(gen, step, r)));
+                        let _ = tx2.blocking_send(Msg::Fleet(FleetMsg::AddStep(gen, step, r)));
                     });
-                    let _ = tx.send(Msg::Fleet(FleetMsg::AddDone(gen, Box::new(r))));
+                    let _ = tx.blocking_send(Msg::Fleet(FleetMsg::AddDone(gen, Box::new(r))));
                 });
                 while let Some(m) = rx.recv().await {
                     if out.send(m).await.is_err() {
