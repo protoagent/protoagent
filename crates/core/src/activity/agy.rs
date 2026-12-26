@@ -568,6 +568,20 @@ impl AgyActivityScanner {
     }
 }
 
+impl super::ActivityScanner for AgyActivityScanner {
+    fn feed_lines(&mut self, data: &str) {
+        AgyActivityScanner::feed_lines(self, data);
+    }
+
+    fn snapshot(&self) -> Activity {
+        AgyActivityScanner::snapshot(self)
+    }
+
+    fn box_clone(&self) -> Box<dyn super::ActivityScanner> {
+        Box::new(self.clone())
+    }
+}
+
 /// Parses an `agy` `transcript.jsonl` into the shared [`Activity`] feed.
 pub fn read(data: &str) -> Activity {
     let mut scanner = AgyActivityScanner::default();

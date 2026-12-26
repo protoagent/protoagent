@@ -579,7 +579,7 @@ impl CodexCore {
 /// `event_msg/user_message` arrives, at which point the fallback scanner is dropped so memory
 /// stays O(turns) rather than O(file size).
 #[derive(Clone)]
-pub(super) struct CodexActivityScanner {
+pub(crate) struct CodexActivityScanner {
     event_core: CodexCore,
     fallback_core: Option<CodexCore>,
     seen_event_user: bool,
@@ -620,6 +620,20 @@ impl CodexActivityScanner {
                 .as_ref()
                 .map_or_else(|| self.event_core.snapshot(), CodexCore::snapshot)
         }
+    }
+}
+
+impl super::ActivityScanner for CodexActivityScanner {
+    fn feed_lines(&mut self, data: &str) {
+        CodexActivityScanner::feed_lines(self, data);
+    }
+
+    fn snapshot(&self) -> Activity {
+        CodexActivityScanner::snapshot(self)
+    }
+
+    fn box_clone(&self) -> Box<dyn super::ActivityScanner> {
+        Box::new(self.clone())
     }
 }
 

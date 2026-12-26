@@ -336,8 +336,10 @@ impl Manager {
     ) {
         let name = session.name.clone();
         let session_pid = session.child.lock().unwrap().as_ref().map(|c| c.pid);
-        let agy_data_dir = (session.kind == protoagent_core::agent::AgentKind::Agy)
-            .then(|| protoagent_core::detect::agy_data_dir_from_db(&profile.detect.db));
+        let session_kind = session.kind;
+        let pid_store = protoagent_core::backend::backend(session_kind)
+            .store()
+            .filter(|s| s.supports_pid_session_id());
         let session = Arc::clone(session);
         let reg = self.reg.clone();
         let mgr_assign_lock = self.assign_lock.clone();
@@ -372,10 +374,8 @@ impl Manager {
                     if stopped() {
                         return;
                     }
-                    if let (Some(pid), Some(data_dir)) = (session_pid, agy_data_dir.as_deref()) {
-                        if let Some(sid) =
-                            protoagent_core::detect::agy_session_id_for_pid(pid, data_dir)
-                        {
+                    if let (Some(pid), Some(st)) = (session_pid, pid_store) {
+                        if let Some(sid) = st.session_id_for_pid(pid, &profile.detect.db) {
                             if !taken_in_registry_or_store(&sid) {
                                 break sid;
                             }
@@ -384,8 +384,15 @@ impl Manager {
                     match protoagent_core::detect::probe(&profile, &cwd, &marker) {
                         Ok(Some(sid)) => {
                             let taken = taken_in_registry_or_store(&sid)
-                                || agy_data_dir.as_deref().is_some_and(|d| {
-                                    other_agy_session_owns(&reg, &session.name, d, &sid)
+                                || pid_store.is_some_and(|st| {
+                                    other_session_owns_sid(
+                                        &reg,
+                                        &session.name,
+                                        session_kind,
+                                        st,
+                                        &profile.detect.db,
+                                        &sid,
+                                    )
                                 });
                             if !taken {
                                 break sid;
@@ -395,7 +402,7 @@ impl Manager {
                         }
                         Ok(None) => {}
                         Err(_) => {
-                            if agy_data_dir.is_none() {
+                            if pid_store.is_none() {
                                 return;
                             }
                         }
@@ -467,29 +474,26 @@ fn sleep_unless_stopped(wait: Duration, stop: &mut impl FnMut() -> bool) -> bool
     }
 }
 
-/// True if another running `agy` session owns `sid` via open conversation/presence files.
+/// True if another running session of `kind` owns `sid` via open conversation/presence files.
 /// Lock order: `SESSIONS` -> `CHILD`, released before `/proc` reads.
-fn other_agy_session_owns(
+fn other_session_owns_sid(
     reg: &Registry,
     self_name: &str,
-    data_dir: &std::path::Path,
+    kind: protoagent_core::agent::AgentKind,
+    store: &'static dyn protoagent_core::backend::ConversationStore,
+    detect_db: &str,
     sid: &str,
 ) -> bool {
     let pids: Vec<i32> = {
         let sessions = reg.sessions.read().unwrap();
         sessions
             .values()
-            .filter(|s| {
-                s.name != self_name
-                    && s.status() == Status::Running
-                    && s.kind == protoagent_core::agent::AgentKind::Agy
-            })
+            .filter(|s| s.name != self_name && s.status() == Status::Running && s.kind == kind)
             .filter_map(|s| s.child.lock().unwrap().as_ref().map(|c| c.pid))
             .collect()
     };
-    pids.into_iter().any(|pid| {
-        protoagent_core::detect::agy_session_id_for_pid(pid, data_dir).as_deref() == Some(sid)
-    })
+    pids.into_iter()
+        .any(|pid| store.session_id_for_pid(pid, detect_db).as_deref() == Some(sid))
 }
 
 /// The command line of a session start, the agent session id it runs under (empty: not

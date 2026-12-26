@@ -76,6 +76,14 @@ impl AgentBackend for AgyBackend {
         detect::agy::refresh_agy_models(&cache)?;
         Ok(())
     }
+
+    fn summarize(&self, prompt: &str, transcript: &Path) -> Result<String> {
+        crate::summary::summarize_agy(prompt, transcript)
+    }
+
+    fn summary_fallback(&self, transcript: &Path) -> Option<String> {
+        crate::summary::agy_db_fallback(transcript)
+    }
 }
 
 struct AgyCli;
@@ -204,6 +212,15 @@ impl ConversationStore for AgyStore {
 
     fn move_bundle(&self) -> Option<&'static dyn MoveBundle> {
         Some(&AgyMoveBundle)
+    }
+
+    fn supports_pid_session_id(&self) -> bool {
+        true
+    }
+
+    fn session_id_for_pid(&self, pid: i32, detect_db: &str) -> Option<String> {
+        let data_dir = detect::agy_data_dir_from_db(detect_db);
+        detect::agy_session_id_for_pid(pid, &data_dir)
     }
 }
 
@@ -447,6 +464,14 @@ impl TranscriptAdapter for AgyTranscript {
 
     fn new_artifact_parser(&self) -> Box<dyn TranscriptParser> {
         Box::new(AgyArtifactParser::default())
+    }
+
+    fn new_activity_scanner(&self) -> Box<dyn activity::ActivityScanner> {
+        Box::new(activity::agy::AgyActivityScanner::default())
+    }
+
+    fn format(&self) -> crate::extract::TranscriptFormat {
+        crate::extract::TranscriptFormat::Agy
     }
 
     fn artifact_watch_files(&self, path: &Path) -> Vec<PathBuf> {

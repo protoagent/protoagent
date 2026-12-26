@@ -255,7 +255,7 @@ fn run_agy(prompt: &str) -> Result<String> {
 
 /// Offline fallback for `agy` sessions: reads `title` / `preview` from the sibling
 /// `conversation_summaries.db` (four levels above `brain/<id>/.system_generated/logs/transcript.jsonl`).
-fn agy_db_fallback(transcript: &Path) -> Option<String> {
+pub(crate) fn agy_db_fallback(transcript: &Path) -> Option<String> {
     let brain_id_dir = transcript.parent()?.parent()?.parent()?;
     let conv_id = brain_id_dir.file_name()?.to_str()?;
     let brain_dir = brain_id_dir.parent()?;
@@ -266,8 +266,30 @@ fn agy_db_fallback(transcript: &Path) -> Option<String> {
     crate::detect::agy_summary_text(&db.to_string_lossy(), conv_id)
 }
 
-/// Makes and saves the summary of `job`; runs `agy` or `claude` in print mode (with a
-/// `conversation_summaries.db` fallback for `agy`), so it may take seconds.
+/// Runs `primary`, then `fallback`, then an optional offline fallback.
+fn run_summary_chain(
+    prompt: &str,
+    primary: impl FnOnce(&str) -> Result<String>,
+    fallback: impl FnOnce(&str) -> Result<String>,
+    offline: impl FnOnce() -> Option<String>,
+) -> Result<String> {
+    primary(prompt)
+        .or_else(|_| fallback(prompt))
+        .or_else(|e| offline().ok_or(e))
+}
+
+/// Default summarizer: tries `claude` first, falling back to `agy`.
+pub(crate) fn summarize_default(prompt: &str) -> Result<String> {
+    run_summary_chain(prompt, run_claude, run_agy, || None)
+}
+
+/// Antigravity summarizer: tries `agy` first, falls back to `claude`, then `conversation_summaries.db`.
+pub(crate) fn summarize_agy(prompt: &str, transcript: &Path) -> Result<String> {
+    run_summary_chain(prompt, run_agy, run_claude, || agy_db_fallback(transcript))
+}
+
+/// Makes and saves the summary of `job`; dispatches summarization through the agent backend
+/// (so it may spawn a CLI and take seconds).
 pub fn make(job: &Job) -> Result<Summary> {
     let (stamp, _) = stamp_of(&job.transcript).context("no transcript")?;
     let data = std::fs::read_to_string(&job.transcript)?;
@@ -276,15 +298,7 @@ pub fn make(job: &Job) -> Result<Summary> {
         bail!("no turns");
     }
     let prompt = format!("{PROMPT}{}", digest(&feed));
-    let text = match job.kind {
-        crate::agent::AgentKind::Agy => run_agy(&prompt)
-            .or_else(|_| run_claude(&prompt))
-            .or_else(|e| agy_db_fallback(&job.transcript).ok_or(e))?,
-        crate::agent::AgentKind::Claude
-        | crate::agent::AgentKind::Codex
-        | crate::agent::AgentKind::Opencode
-        | crate::agent::AgentKind::Generic => run_claude(&prompt).or_else(|_| run_agy(&prompt))?,
-    };
+    let text = crate::backend::backend(job.kind).summarize(&prompt, &job.transcript)?;
     let s = Summary {
         text,
         at: protoagent_protocol::now_rfc3339(),
@@ -480,5 +494,46 @@ mod tests {
             Some("Refactor parser")
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_summary_chain_tries_primary_then_fallback_then_offline() {
+        assert_eq!(
+            run_summary_chain(
+                "p",
+                |_| Ok("primary".into()),
+                |_| panic!("fallback should not run"),
+                || panic!("offline should not run"),
+            )
+            .unwrap(),
+            "primary"
+        );
+        assert_eq!(
+            run_summary_chain(
+                "p",
+                |_| bail!("primary failed"),
+                |_| Ok("fallback".into()),
+                || panic!("offline should not run"),
+            )
+            .unwrap(),
+            "fallback"
+        );
+        assert_eq!(
+            run_summary_chain(
+                "p",
+                |_| bail!("primary failed"),
+                |_| bail!("fallback failed"),
+                || Some("offline".into()),
+            )
+            .unwrap(),
+            "offline"
+        );
+        assert!(run_summary_chain(
+            "p",
+            |_| bail!("primary failed"),
+            |_| bail!("fallback failed"),
+            || None,
+        )
+        .is_err());
     }
 }

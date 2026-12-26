@@ -432,6 +432,14 @@ impl TranscriptAdapter for ClaudeTranscript {
         Box::new(ClaudeArtifactParser::default())
     }
 
+    fn new_activity_scanner(&self) -> Box<dyn activity::ActivityScanner> {
+        Box::new(activity::ClaudeActivityScanner::new(false))
+    }
+
+    fn format(&self) -> crate::extract::TranscriptFormat {
+        crate::extract::TranscriptFormat::Claude
+    }
+
     fn artifact_watch_files(&self, path: &Path) -> Vec<PathBuf> {
         transcript_files(path)
     }

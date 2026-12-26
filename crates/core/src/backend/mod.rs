@@ -78,6 +78,16 @@ pub trait AgentBackend: Sync {
     fn refresh_catalog(&self, _home: &Path) -> Result<()> {
         Ok(())
     }
+
+    /// Generates a short session summary from `prompt` and `transcript`.
+    fn summarize(&self, prompt: &str, _transcript: &Path) -> Result<String> {
+        crate::summary::summarize_default(prompt)
+    }
+
+    /// Returns an offline locally stored summary fallback for `transcript`, if supported.
+    fn summary_fallback(&self, _transcript: &Path) -> Option<String> {
+        None
+    }
 }
 
 /// CLI argument formatting, environment overrides, and session-id validation for an agent.
@@ -147,6 +157,18 @@ pub trait ConversationStore: Sync {
     fn move_bundle(&self) -> Option<&'static dyn MoveBundle> {
         None
     }
+
+    /// Whether this store can identify a running process's active session id from its PID
+    /// (for example via open conversation files under `/proc/<pid>/fd`).
+    fn supports_pid_session_id(&self) -> bool {
+        false
+    }
+
+    /// Returns the active session id owned by running process `pid` for the store configured
+    /// by `detect_db`, if determinable.
+    fn session_id_for_pid(&self, _pid: i32, _detect_db: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Agent-agnostic bundle packing/unpacking for cross-node session moves.
@@ -172,6 +194,12 @@ pub trait TranscriptAdapter: Sync {
 
     /// Creates a fresh incremental artifact parser for this agent's transcript format.
     fn new_artifact_parser(&self) -> Box<dyn crate::extract::TranscriptParser>;
+
+    /// Creates a fresh incremental activity scanner for this agent's transcript format.
+    fn new_activity_scanner(&self) -> Box<dyn crate::activity::ActivityScanner>;
+
+    /// Legacy [`crate::extract::TranscriptFormat`] matching this adapter.
+    fn format(&self) -> crate::extract::TranscriptFormat;
 
     /// Files whose `(mtime, size)` changes invalidate cached extracted artifacts for `path`.
     fn artifact_watch_files(&self, path: &Path) -> Vec<PathBuf> {
@@ -653,5 +681,169 @@ mod tests {
         assert_eq!(codex_counts, None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backend_activity_scanner_and_format_dispatch_for_all_kinds() {
+        use crate::extract::TranscriptFormat;
+
+        let claude_t = backend(AgentKind::Claude).transcript().unwrap();
+        assert_eq!(claude_t.format(), TranscriptFormat::Claude);
+        assert_eq!(
+            TranscriptFormat::from(AgentKind::Claude),
+            TranscriptFormat::Claude
+        );
+        let mut cs = claude_t.new_activity_scanner();
+        cs.feed_lines(
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:00Z","message":{"content":"Claude hi"}}"#,
+        );
+        let cs_clone = cs.box_clone();
+        assert_eq!(cs_clone.snapshot().turns.len(), 1);
+        assert_eq!(cs_clone.snapshot().turns[0].text, "Claude hi");
+        // Ignores agy dialect.
+        cs.feed_lines(
+            r#"{"type":"USER_INPUT","created_at":"2026-01-01T00:00:01Z","content":"Agy hi"}"#,
+        );
+        assert_eq!(cs.snapshot().turns.len(), 1);
+
+        let agy_t = backend(AgentKind::Agy).transcript().unwrap();
+        assert_eq!(agy_t.format(), TranscriptFormat::Agy);
+        assert_eq!(
+            TranscriptFormat::from(AgentKind::Agy),
+            TranscriptFormat::Agy
+        );
+        let mut ags = agy_t.new_activity_scanner();
+        ags.feed_lines(
+            r#"{"type":"USER_INPUT","created_at":"2026-01-01T00:00:00Z","content":"Agy hi"}"#,
+        );
+        let ags_clone = ags.box_clone();
+        assert_eq!(ags_clone.snapshot().turns.len(), 1);
+        assert_eq!(ags_clone.snapshot().turns[0].text, "Agy hi");
+        // Ignores Claude dialect.
+        ags.feed_lines(
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:01Z","message":{"content":"Claude hi"}}"#,
+        );
+        assert_eq!(ags.snapshot().turns.len(), 1);
+
+        let codex_t = backend(AgentKind::Codex).transcript().unwrap();
+        assert_eq!(codex_t.format(), TranscriptFormat::Codex);
+        assert_eq!(
+            TranscriptFormat::from(AgentKind::Codex),
+            TranscriptFormat::Codex
+        );
+        let mut xs = codex_t.new_activity_scanner();
+        xs.feed_lines(
+            r#"{"timestamp":"2026-01-01T00:00:00Z","type":"event_msg","payload":{"type":"user_message","message":"Codex hi"}}"#,
+        );
+        let xs_clone = xs.box_clone();
+        assert_eq!(xs_clone.snapshot().turns.len(), 1);
+        assert_eq!(xs_clone.snapshot().turns[0].text, "Codex hi");
+        // Ignores Claude dialect.
+        xs.feed_lines(
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:01Z","message":{"content":"Claude hi"}}"#,
+        );
+        assert_eq!(xs.snapshot().turns.len(), 1);
+
+        assert!(backend(AgentKind::Opencode).transcript().is_none());
+        assert_eq!(
+            TranscriptFormat::from(AgentKind::Opencode),
+            TranscriptFormat::Claude
+        );
+        assert!(backend(AgentKind::Generic).transcript().is_none());
+        assert_eq!(
+            TranscriptFormat::from(AgentKind::Generic),
+            TranscriptFormat::Claude
+        );
+    }
+
+    #[test]
+    fn backend_pid_session_id_support_dispatches_for_all_kinds() {
+        for kind in [AgentKind::Claude, AgentKind::Codex, AgentKind::Opencode] {
+            let store = backend(kind).store().unwrap();
+            assert!(!store.supports_pid_session_id(), "{kind:?}");
+            assert_eq!(
+                store.session_id_for_pid(std::process::id() as i32, ""),
+                None
+            );
+        }
+
+        let agy_store = backend(AgentKind::Agy).store().unwrap();
+        assert!(agy_store.supports_pid_session_id());
+        let empty_dir = std::env::temp_dir().join(format!(
+            "pa-backend-pid-{}-{}",
+            std::process::id(),
+            crate::time::unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&empty_dir);
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let fake_db = empty_dir.join("conversation_summaries.db");
+        assert_eq!(
+            agy_store.session_id_for_pid(0, &fake_db.to_string_lossy()),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&empty_dir);
+
+        assert!(backend(AgentKind::Generic).store().is_none());
+    }
+
+    #[test]
+    fn backend_summary_fallback_dispatches_for_all_kinds() {
+        let missing =
+            Path::new("/nonexistent/brain/conv-1/.system_generated/logs/transcript.jsonl");
+        for kind in [
+            AgentKind::Claude,
+            AgentKind::Agy,
+            AgentKind::Codex,
+            AgentKind::Opencode,
+            AgentKind::Generic,
+        ] {
+            assert_eq!(backend(kind).summary_fallback(missing), None, "{kind:?}");
+        }
+
+        #[cfg(feature = "sqlite")]
+        {
+            let root = std::env::temp_dir().join(format!(
+                "pa-backend-sum-{}-{}",
+                std::process::id(),
+                crate::time::unix_now()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let logs = root.join("brain/conv-42/.system_generated/logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            let transcript = logs.join("transcript.jsonl");
+            std::fs::write(&transcript, b"").unwrap();
+            let db = root.join("conversation_summaries.db");
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    preview TEXT
+                );
+                INSERT INTO conversation_summaries VALUES ('conv-42', 'Agy title', 'preview');",
+            )
+            .unwrap();
+            drop(conn);
+
+            assert_eq!(
+                backend(AgentKind::Agy)
+                    .summary_fallback(&transcript)
+                    .as_deref(),
+                Some("Agy title")
+            );
+            for kind in [
+                AgentKind::Claude,
+                AgentKind::Codex,
+                AgentKind::Opencode,
+                AgentKind::Generic,
+            ] {
+                assert_eq!(
+                    backend(kind).summary_fallback(&transcript),
+                    None,
+                    "{kind:?}"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }
