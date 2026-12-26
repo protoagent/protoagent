@@ -21,7 +21,7 @@ use protoagent_protocol::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixListener;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -401,9 +401,14 @@ pub fn serve_listener_with_timeouts(
     manager.ctl.attach(Arc::clone(&wake_fn));
     let pool = WorkerPool::new(Arc::clone(&wake_fn));
 
+    let watch_clients = Arc::new(AtomicUsize::new(0));
+    let watch_delta_clients = Arc::new(AtomicUsize::new(0));
     let notifier_stop = Arc::clone(&stop);
+    let notifier_manager = Arc::clone(&manager);
     let notifier_reg = manager.reg.clone();
     let notifier_wake = Arc::clone(&waker);
+    let notifier_watch = Arc::clone(&watch_clients);
+    let notifier_watch_delta = Arc::clone(&watch_delta_clients);
     let notifier = std::thread::Builder::new()
         .name("watch-notifier".into())
         .spawn(move || {
@@ -412,6 +417,13 @@ pub fn serve_listener_with_timeouts(
                 let next = notifier_reg.wait_change(seen, Duration::from_millis(250));
                 if next != seen {
                     seen = next;
+                    // Pre-build cached watch frames off the mio event loop when watchers exist.
+                    if notifier_watch_delta.load(Ordering::Relaxed) > 0 {
+                        let _ = notifier_manager.watch_snapshot(seen);
+                    }
+                    if notifier_watch.load(Ordering::Relaxed) > 0 {
+                        let _ = notifier_manager.watch_update(seen);
+                    }
                     notifier_wake.wake();
                 }
             }
@@ -713,6 +725,8 @@ pub fn serve_listener_with_timeouts(
         let now = Instant::now();
         let mut cur_snap: Option<Arc<WatchSnapshot>> = None;
         let mut delta_cache: HashMap<u64, Option<Arc<[u8]>>> = HashMap::new();
+        let mut watch_n = 0usize;
+        let mut watch_delta_n = 0usize;
 
         for (&tok, conn) in &mut conns {
             if to_close.contains(&tok) {
@@ -740,6 +754,7 @@ pub fn serve_listener_with_timeouts(
             }
             let watch_to_send: Option<Arc<[u8]>> = match &mut conn.state {
                 ConnState::Watch { last, last_written } => {
+                    watch_n += 1;
                     let due_hb = now.duration_since(*last_written) >= WATCH_HEARTBEAT;
                     if watch_changed || due_hb {
                         let bytes = manager.watch_update(cur_watch_gen);
@@ -755,6 +770,7 @@ pub fn serve_listener_with_timeouts(
                     }
                 }
                 ConnState::WatchDelta { last, last_written } => {
+                    watch_delta_n += 1;
                     let due_hb = now.duration_since(*last_written) >= WATCH_HEARTBEAT;
                     if watch_changed && last.gen != cur_watch_gen {
                         let snap =
@@ -843,6 +859,9 @@ pub fn serve_listener_with_timeouts(
                 }
             }
         }
+
+        watch_clients.store(watch_n, Ordering::Relaxed);
+        watch_delta_clients.store(watch_delta_n, Ordering::Relaxed);
 
         let closed_any = !to_close.is_empty();
         for tok in to_close {
