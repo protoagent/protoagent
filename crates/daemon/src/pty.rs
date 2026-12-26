@@ -5,10 +5,6 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// How long a write waits for room before it returns `WouldBlock`, for the writer thread to
-/// check that the session still runs.
-const WRITE_WAIT_MS: u16 = 1000;
-
 /// Maximum bytes read from a single stderr pipe per `poll` turn, preventing a noisy child from
 /// starving other sessions or delaying new registrations.
 const STDERR_READ_BUDGET: usize = 64 * 1024;
@@ -17,7 +13,7 @@ const STDERR_READ_BUDGET: usize = 64 * 1024;
 const STDERR_MUX_QUEUE_CAP: usize = 1024;
 
 /// Sets `O_NONBLOCK` on `fd` via safe `nix::fcntl::fcntl`.
-fn set_nonblocking(fd: &impl AsRawFd) -> std::io::Result<()> {
+pub(crate) fn set_nonblocking(fd: &impl AsRawFd) -> std::io::Result<()> {
     use nix::fcntl::{fcntl, FcntlArg, OFlag};
     let raw = fd.as_raw_fd();
     let flags = OFlag::from_bits_retain(fcntl(raw, FcntlArg::F_GETFL)?);
@@ -44,6 +40,10 @@ impl PolledIo {
         // while it is duplicated.
         let fd = unsafe { BorrowedFd::borrow_raw(fd) };
         Self::new(fd.try_clone_to_owned()?)
+    }
+
+    fn into_file(self) -> std::fs::File {
+        self.0
     }
 
     /// Waits until the file is ready for `event`, or for `timeout`; true if the other side is
@@ -79,23 +79,6 @@ impl Read for PolledIo {
                 res => return res,
             };
         }
-    }
-}
-
-impl Write for PolledIo {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self.0.write(buf) {
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-            res => return res,
-        }
-        if self.wait(nix::poll::PollFlags::POLLOUT, WRITE_WAIT_MS.into())? {
-            return Err(ErrorKind::BrokenPipe.into());
-        }
-        self.0.write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
 
@@ -219,14 +202,14 @@ impl PtyChild {
         let pid = child.process_id().unwrap_or(0) as i32;
         drop(pair.slave);
 
-        let writer = Box::new(PolledIo::of_pty(&*pair.master)?);
+        let writer = PolledIo::of_pty(&*pair.master)?.into_file();
         let (terminate, force_kill) = signals(pid);
         Ok(Arc::new(Self {
             pid,
             terminate,
             force_kill,
             done: Default::default(),
-            input: InputQueue::new(writer, format!("in-{pid}")),
+            input: InputQueue::new(writer),
             io: Io::Pty(Mutex::new(pair.master)),
         }))
     }
@@ -294,7 +277,7 @@ impl PtyChild {
         let mut child = cmd.spawn()?;
         let pid = child.id() as i32;
         let stdin = child.stdin.take().expect("stdin is piped");
-        let stdin = Box::new(PolledIo::new(stdin.into())?);
+        let stdin = PolledIo::new(stdin.into())?.into_file();
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
         global_stderr_mux()?.register(stderr, on_stderr)?;
@@ -306,7 +289,7 @@ impl PtyChild {
             terminate,
             force_kill,
             done: Default::default(),
-            input: InputQueue::new(stdin, format!("in-{pid}")),
+            input: InputQueue::new(stdin),
             io: Io::Pipe(Mutex::new(Some(stdout))),
         }))
     }
