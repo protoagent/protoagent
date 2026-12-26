@@ -380,7 +380,16 @@ fn collect_storage(
 
 /// Scan `.claude/{commands,skills,agents}`, `.agent/skills`, and user-level `~/.claude/` +
 /// `~/.gemini/antigravity-cli/skills` for pre-launch slash-command, skill, and agent hints.
+/// Cached briefly by directory mtimes to avoid repeated walks on rapid snapshot refreshes.
 pub fn scan_claude_context(project_dir: &Path) -> Vec<ProjectCommand> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant, SystemTime};
+
+    type CacheEntry = (Vec<Option<SystemTime>>, Vec<ProjectCommand>, Instant);
+    const CLAUDE_CTX_CACHE_MAX: usize = 64;
+    const CLAUDE_CTX_CACHE_TTL: Duration = Duration::from_secs(5);
+    static CACHE: OnceLock<Mutex<HashMap<Vec<PathBuf>, CacheEntry>>> = OnceLock::new();
+
     let mut dirs = vec![project_dir.join(".claude"), project_dir.join(".agent")];
     if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
         let home_p = PathBuf::from(home);
@@ -393,7 +402,39 @@ pub fn scan_claude_context(project_dir: &Path) -> Vec<ProjectCommand> {
             }
         }
     }
-    scan_claude_dirs(&dirs)
+    let mtimes: Vec<Option<SystemTime>> = dirs
+        .iter()
+        .flat_map(|root| {
+            [
+                root.clone(),
+                root.join("commands"),
+                root.join("skills"),
+                root.join("agents"),
+            ]
+        })
+        .map(|p| std::fs::metadata(p).ok().and_then(|m| m.modified().ok()))
+        .collect();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let map = cache.lock().unwrap();
+        if let Some((cached_mtimes, commands, at)) = map.get(&dirs) {
+            if at.elapsed() < CLAUDE_CTX_CACHE_TTL && *cached_mtimes == mtimes {
+                return commands.clone();
+            }
+        }
+    }
+    let commands = scan_claude_dirs(&dirs);
+    {
+        let mut map = cache.lock().unwrap();
+        if map.len() >= CLAUDE_CTX_CACHE_MAX && !map.contains_key(&dirs) {
+            map.retain(|_, (_, _, at)| at.elapsed() < CLAUDE_CTX_CACHE_TTL);
+            if map.len() >= CLAUDE_CTX_CACHE_MAX {
+                map.clear();
+            }
+        }
+        map.insert(dirs, (mtimes, commands.clone(), Instant::now()));
+    }
+    commands
 }
 
 fn scan_claude_dirs(dirs: &[PathBuf]) -> Vec<ProjectCommand> {

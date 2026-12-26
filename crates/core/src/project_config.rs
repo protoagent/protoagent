@@ -540,10 +540,12 @@ pub fn scan_with_home(
     roles: &[Role],
     pipelines: &[(String, std::result::Result<Pipeline, String>)],
 ) -> ProjectConfig {
-    let instructions = scan_instructions(project_dir, user_home);
+    // Skip user-home (~) scans for instructions and client configs because they are not used
+    // in role/pipeline cross-linking below and all `ConfigScope::User` entries are filtered out.
+    let instructions = scan_instructions(project_dir, None);
     let mut skills = scan_skills(project_dir, user_home);
     let mut hooks = scan_hooks(project_dir, user_home);
-    let client_configs = scan_client_configs(project_dir, user_home);
+    let client_configs = scan_client_configs(project_dir, None);
     let integrations = scan_integrations(project_dir);
 
     let mut role_refs: BTreeMap<String, Vec<EntityRef>> = BTreeMap::new();
