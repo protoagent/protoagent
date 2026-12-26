@@ -238,11 +238,11 @@ impl Session {
         };
         let (snap_end, dropped, segments) = plan;
         // Cold build runs unlocked so the PTY/pipe reader never stalls.
-        let rebuilt = RotatingLog::read_segments(&segments).map(|bytes| {
-            let mut s = protoagent_core::feed::Stream::for_kind(self.kind);
-            s.push(&bytes);
-            s
-        });
+        let mut built = protoagent_core::feed::Stream::for_kind(self.kind);
+        let rebuilt = RotatingLog::stream_segments(&segments, |chunk| {
+            built.push(chunk);
+        })
+        .map(|()| built);
         let mut log = self.log.lock().unwrap();
         let mut feed = self.feed.lock().unwrap();
         let s = match feed.as_mut() {

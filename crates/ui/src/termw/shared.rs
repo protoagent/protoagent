@@ -217,8 +217,8 @@ pub struct FeedBuf {
     visible_snapshot: Option<(usize, Arc<[protoagent_core::feed::Item]>)>,
     /// Pre-parsed and pre-highlighted GFM Markdown of text items by index.
     pub md: std::collections::HashMap<usize, Arc<CachedMd>>,
-    /// Cached parse/highlight of the live streaming `feed.partial` buffer.
-    pub partial_md: Option<(String, Arc<CachedMd>)>,
+    /// Cached parse/highlight of the live streaming `feed.partial` buffer with its last parse time.
+    pub partial_md: Option<(String, std::time::Instant, Arc<CachedMd>)>,
     /// Precomputed diffs for expanded tool call cards, keyed by item index.
     pub diffs: std::collections::HashMap<usize, CachedToolDiff>,
     /// Cached parsed Markdown for pending `ExitPlanMode` permission cards, keyed by `request_id`.

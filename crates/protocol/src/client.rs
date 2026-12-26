@@ -1236,14 +1236,24 @@ impl Drop for AttachStream {
     }
 }
 
+/// Upper bound on unsent input/resize bytes buffered on an [`AttachStream`] while the daemon
+/// is not draining its socket.
+pub const MAX_UNSENT_BYTES: usize = 8 << 20;
+
 impl AttachStream {
     /// Non-blocking poll. Writes output to `sink`; returns events as `Ok(Some)`.
+    /// Flushes `sink` once per batch after draining queued output frames.
     pub fn pump<W: Write>(&mut self, sink: &mut W) -> Result<Option<AttachEvent>> {
-        self.drain(|data| {
+        let mut wrote = false;
+        let res = self.drain(|data| {
             sink.write_all(data)?;
-            sink.flush().ok();
+            wrote = true;
             Ok(())
-        })
+        });
+        if wrote {
+            sink.flush().ok();
+        }
+        res
     }
 
     /// Non-blocking poll delivering output through a callback (for UI workers).
@@ -1295,9 +1305,21 @@ impl AttachStream {
 
     /// Sends keystrokes to the session as a binary frame. Never waits: what the daemon does not
     /// take now is kept, and each `pump` sends more of it (see [`Self::has_unsent`]).
+    /// Returns an error once the unsent buffer would exceed [`MAX_UNSENT_BYTES`].
     pub fn send_input(&mut self, data: &[u8]) -> Result<()> {
+        self.check_unsent_room(data.len().saturating_add(5))?;
         write_frame(&mut self.unsent, data, true)?;
         self.flush_unsent()
+    }
+
+    fn check_unsent_room(&mut self, incoming: usize) -> Result<()> {
+        if !self.unsent.is_empty() {
+            let _ = self.flush_unsent();
+        }
+        if self.unsent.len().saturating_add(incoming) > MAX_UNSENT_BYTES {
+            bail!("attach input buffer full ({} bytes)", self.unsent.len());
+        }
+        Ok(())
     }
 
     /// Input or resizes still wait for the daemon: call `pump` again soon.
@@ -1324,6 +1346,7 @@ impl AttachStream {
         let payload = serde_json::to_vec(&serde_json::json!({
             "type": "resize", "cols": cols, "rows": rows
         }))?;
+        self.check_unsent_room(payload.len().saturating_add(5))?;
         write_frame(&mut self.unsent, &payload, false)?;
         self.flush_unsent()
     }
@@ -1664,5 +1687,87 @@ mod tests {
             "daemon should observe EOF after AttachStream drop"
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn attach_pump_flushes_once_per_batch() {
+        struct CountingSink {
+            bytes: Vec<u8>,
+            flushes: usize,
+        }
+        impl std::io::Write for CountingSink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+
+        let (stream, mut daemon) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let (_, req) = read_frame(&mut daemon).unwrap();
+            let req: serde_json::Value = serde_json::from_slice(&req).unwrap();
+            write_json(
+                &mut daemon,
+                &super::super::Response {
+                    id: req["id"].as_u64().unwrap(),
+                    ok: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            write_frame(&mut daemon, b"one", true).unwrap();
+            write_frame(&mut daemon, b"two", true).unwrap();
+            write_frame(&mut daemon, b"three", true).unwrap();
+            write_json(&mut daemon, &AttachEvent::TailEnd { offset: 11 }).unwrap();
+        });
+        let mut att = test_conn(stream).attach("s").unwrap();
+        // Wait until all frames arrive in the client channel so pump drains them as one batch.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while att.rx.len() < 4 {
+            assert!(std::time::Instant::now() < deadline, "frames never arrived");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut sink = CountingSink {
+            bytes: Vec::new(),
+            flushes: 0,
+        };
+        let ev = att.pump(&mut sink).unwrap();
+        assert!(matches!(ev, Some(AttachEvent::TailEnd { offset: 11 })));
+        assert_eq!(sink.bytes, b"onetwothree");
+        assert_eq!(sink.flushes, 1);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn attach_send_input_rejects_when_unsent_exceeds_limit() {
+        let (stream, mut daemon) = UnixStream::pair().unwrap();
+        let ack = super::super::Response {
+            id: 1,
+            ok: true,
+            ..Default::default()
+        };
+        write_json(&mut daemon, &ack).unwrap();
+        let mut att = test_conn(stream).attach("s").unwrap();
+        let chunk = vec![b'x'; 512 * 1024];
+        let mut rejected = false;
+        for _ in 0..32 {
+            if let Err(err) = att.send_input(&chunk) {
+                assert!(
+                    err.to_string().contains("attach input buffer full"),
+                    "unexpected error: {err}"
+                );
+                rejected = true;
+                break;
+            }
+        }
+        assert!(
+            rejected,
+            "expected send_input to reject past MAX_UNSENT_BYTES"
+        );
+        assert!(att.unsent.len() <= MAX_UNSENT_BYTES);
     }
 }
