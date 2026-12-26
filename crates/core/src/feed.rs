@@ -1265,22 +1265,29 @@ impl Feed {
 /// on normalized [`ToolKind`]: `Edit` shows each `(old_string, new_string)` edit pair (from
 /// `input["edits"]` when present, else `input`), `Write` shows its whole `content` as added.
 pub fn diff_lines_for(kind: ToolKind, input: &Value) -> Vec<(char, String)> {
-    let pair = |e: &Value| {
-        let s = |k: &str| e[k].as_str().unwrap_or_default().to_string();
-        (s("old_string"), s("new_string"))
-    };
-    let edits: Vec<(String, String)> = match kind {
+    fn pair(e: &Value) -> (&str, &str) {
+        (
+            e["old_string"].as_str().unwrap_or_default(),
+            e["new_string"].as_str().unwrap_or_default(),
+        )
+    }
+    let mut out = Vec::new();
+    match kind {
         ToolKind::Edit => {
             if let Some(arr) = input["edits"].as_array() {
-                arr.iter().map(pair).collect()
+                for e in arr {
+                    let (old, new) = pair(e);
+                    out.extend(line_diff(old, new));
+                }
             } else {
-                vec![pair(input)]
+                let (old, new) = pair(input);
+                out.extend(line_diff(old, new));
             }
         }
-        ToolKind::Write => vec![(
-            String::new(),
-            input["content"].as_str().unwrap_or_default().to_string(),
-        )],
+        ToolKind::Write => {
+            let new = input["content"].as_str().unwrap_or_default();
+            out.extend(line_diff("", new));
+        }
         ToolKind::Read
         | ToolKind::Search
         | ToolKind::Shell
@@ -1288,11 +1295,7 @@ pub fn diff_lines_for(kind: ToolKind, input: &Value) -> Vec<(char, String)> {
         | ToolKind::Ask
         | ToolKind::Plan
         | ToolKind::Fetch
-        | ToolKind::Other => return Vec::new(),
-    };
-    let mut out = Vec::new();
-    for (old, new) in edits {
-        out.extend(line_diff(&old, &new));
+        | ToolKind::Other => {}
     }
     out
 }

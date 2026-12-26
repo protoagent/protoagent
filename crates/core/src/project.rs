@@ -275,22 +275,21 @@ pub fn summaries(home: &Path) -> Vec<ProjectSummary> {
         if e.path == general || !project_exists(&e.path) {
             continue;
         }
-        if let Ok(store) = Store::open_in(home, &e.path) {
-            let assignments = store.list().unwrap_or_default();
-            let disk_bytes = project_disk_bytes(&store, &profiles, &assignments);
-            let (has_config, has_tokens) = project_config_flags(Path::new(&e.path));
-            out.push(ProjectSummary {
-                assignments,
-                path: e.path,
-                name: e.name,
-                description: e.description,
-                general: false,
-                last_opened: e.last_opened,
-                disk_bytes,
-                has_config,
-                has_tokens,
-            });
-        }
+        let store = Store::open_readonly(home, &e.path);
+        let assignments = store.list().unwrap_or_default();
+        let disk_bytes = project_disk_bytes(&store, &profiles, &assignments);
+        let (has_config, has_tokens) = project_config_flags(Path::new(&e.path));
+        out.push(ProjectSummary {
+            assignments,
+            path: e.path,
+            name: e.name,
+            description: e.description,
+            general: false,
+            last_opened: e.last_opened,
+            disk_bytes,
+            has_config,
+            has_tokens,
+        });
     }
     out
 }

@@ -1024,6 +1024,7 @@ impl Connection {
         let _ = self.set_io_timeout(None);
         Ok(WatchStream {
             reader: self.reader,
+            recv_buf: Vec::new(),
         })
     }
 
@@ -1034,6 +1035,7 @@ impl Connection {
         let _ = self.set_io_timeout(None);
         Ok(WatchDeltaStream {
             reader: self.reader,
+            recv_buf: Vec::new(),
         })
     }
 
@@ -1069,6 +1071,7 @@ impl Connection {
         };
         Ok(WatchClient {
             reader: self.reader,
+            recv_buf: Vec::new(),
             mode,
         })
     }
@@ -1352,9 +1355,20 @@ impl AttachStream {
     }
 }
 
+fn read_json_into<R: std::io::Read, T: serde::de::DeserializeOwned>(
+    r: &mut R,
+    buf: &mut Vec<u8>,
+) -> Result<T> {
+    let _ = read_frame_into(r, buf)?;
+    let v = serde_json::from_slice(buf)?;
+    shrink_buf(buf);
+    Ok(v)
+}
+
 /// A connection subscribed to session list updates; returned by [`Connection::watch`].
 pub struct WatchStream {
     reader: BufReader<UnixStream>,
+    recv_buf: Vec<u8>,
 }
 
 impl WatchStream {
@@ -1365,7 +1379,7 @@ impl WatchStream {
 
     /// The next frame whole, with the project generation.
     pub fn next_full(&mut self) -> Result<super::SessionsUpdate> {
-        Ok(read_json(&mut self.reader)?)
+        read_json_into(&mut self.reader, &mut self.recv_buf)
     }
 }
 
@@ -1373,12 +1387,13 @@ impl WatchStream {
 /// [`Connection::watch_delta`].
 pub struct WatchDeltaStream {
     reader: BufReader<UnixStream>,
+    recv_buf: Vec<u8>,
 }
 
 impl WatchDeltaStream {
     /// The next delta frame or idle keepalive ping; an error means the daemon went away.
     pub fn next_frame(&mut self) -> Result<super::WatchDeltaFrame> {
-        Ok(read_json(&mut self.reader)?)
+        read_json_into(&mut self.reader, &mut self.recv_buf)
     }
 }
 
@@ -1409,6 +1424,7 @@ enum WatchClientMode {
 /// Watch client supporting incremental `WatchDelta` with automatic fallback to legacy `Watch`.
 pub struct WatchClient {
     reader: BufReader<UnixStream>,
+    recv_buf: Vec<u8>,
     mode: WatchClientMode,
 }
 
@@ -1422,7 +1438,8 @@ impl WatchClient {
     pub fn next_event(&mut self) -> Result<WatchEvent> {
         match &mut self.mode {
             WatchClientMode::Delta { sessions } => {
-                let frame: super::WatchDeltaFrame = read_json(&mut self.reader)?;
+                let frame: super::WatchDeltaFrame =
+                    read_json_into(&mut self.reader, &mut self.recv_buf)?;
                 match frame {
                     super::WatchDeltaFrame::Ping => Ok(WatchEvent::Keepalive),
                     super::WatchDeltaFrame::Snapshot {
@@ -1481,7 +1498,8 @@ impl WatchClient {
                 last_sessions,
                 last_projects_gen,
             } => {
-                let u: super::SessionsUpdate = read_json(&mut self.reader)?;
+                let u: super::SessionsUpdate =
+                    read_json_into(&mut self.reader, &mut self.recv_buf)?;
                 let sessions_changed = last_sessions.as_ref() != Some(&u.sessions);
                 let gen_changed = *last_projects_gen != u.projects_gen;
                 if !sessions_changed && !gen_changed {
