@@ -19,7 +19,7 @@ use protoagent_protocol::{
     MAX_FRAME, PROTO_VERSION,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, IoSlice, Read, Write};
 use std::os::unix::net::UnixListener;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -79,7 +79,8 @@ impl LoopWaker {
 }
 
 struct WriteChunk {
-    bytes: Vec<u8>,
+    header: [u8; 5],
+    payload: Arc<[u8]>,
     off: usize,
 }
 
@@ -148,16 +149,35 @@ impl Conn {
         }
     }
 
-    fn enqueue_frame(&mut self, payload: &[u8], binary: bool) {
+    fn enqueue_arc_frame(&mut self, payload: Arc<[u8]>, binary: bool) -> bool {
         if payload.len() > MAX_FRAME as usize {
             self.close_after_flush = true;
-            return;
+            return false;
         }
-        let mut frame = Vec::with_capacity(5 + payload.len());
-        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        frame.push(if binary { FLAG_BINARY } else { 0 });
-        frame.extend_from_slice(payload);
-        self.enqueue_raw(frame);
+        let len = (payload.len() as u32).to_le_bytes();
+        let header = [
+            len[0],
+            len[1],
+            len[2],
+            len[3],
+            if binary { FLAG_BINARY } else { 0 },
+        ];
+        if self.write_queue.is_empty() {
+            self.write_since = Some(Instant::now());
+        }
+        self.write_bytes = self
+            .write_bytes
+            .saturating_add(header.len() + payload.len());
+        self.write_queue.push_back(WriteChunk {
+            header,
+            payload,
+            off: 0,
+        });
+        true
+    }
+
+    fn enqueue_frame(&mut self, payload: &[u8], binary: bool) {
+        let _ = self.enqueue_arc_frame(Arc::from(payload), binary);
     }
 
     fn enqueue_json(&mut self, val: &impl serde::Serialize) -> bool {
@@ -166,8 +186,7 @@ impl Conn {
                 if bytes.len() > MAX_FRAME as usize {
                     return false;
                 }
-                self.enqueue_frame(&bytes, false);
-                true
+                self.enqueue_arc_frame(bytes.into(), false)
             }
             Err(_) => false,
         }
@@ -188,7 +207,9 @@ impl Conn {
                 }
             });
         match res {
-            Ok(()) => self.enqueue_frame(&bytes, false),
+            Ok(()) => {
+                let _ = self.enqueue_arc_frame(bytes.into(), false);
+            }
             Err(protoagent_protocol::FrameError::TooLarge(len)) => {
                 dwarn!(
                     "daemon",
@@ -215,17 +236,6 @@ impl Conn {
             }
             Err(_) => {}
         }
-    }
-
-    fn enqueue_raw(&mut self, bytes: Vec<u8>) {
-        if bytes.is_empty() {
-            return;
-        }
-        if self.write_queue.is_empty() {
-            self.write_since = Some(Instant::now());
-        }
-        self.write_bytes = self.write_bytes.saturating_add(bytes.len());
-        self.write_queue.push_back(WriteChunk { bytes, off: 0 });
     }
 
     /// Reads until `WouldBlock`, or for an attach that sends input until `ATTACH_READ_PASS`
@@ -296,14 +306,29 @@ impl Conn {
     /// Drains queued writes until empty or `WouldBlock`. Returns `false` on error or stall timeout.
     fn flush_writes(&mut self, write_timeout: Duration) -> bool {
         while let Some(front) = self.write_queue.front_mut() {
-            let rem = &front.bytes[front.off..];
-            match self.stream.write(rem) {
+            let total = front.header.len() + front.payload.len();
+            if front.off >= total {
+                self.write_queue.pop_front();
+                continue;
+            }
+            let res = if front.off < front.header.len() {
+                let slices = [
+                    IoSlice::new(&front.header[front.off..]),
+                    IoSlice::new(&front.payload),
+                ];
+                self.stream.write_vectored(&slices)
+            } else {
+                let payload_off = front.off - front.header.len();
+                let slices = [IoSlice::new(&front.payload[payload_off..])];
+                self.stream.write_vectored(&slices)
+            };
+            match res {
                 Ok(0) => return false,
                 Ok(n) => {
                     front.off += n;
                     self.write_bytes = self.write_bytes.saturating_sub(n);
                     self.write_since = Some(Instant::now());
-                    if front.off >= front.bytes.len() {
+                    if front.off >= total {
                         self.write_queue.pop_front();
                     }
                 }
@@ -940,7 +965,7 @@ pub fn serve_listener_with_timeouts(
                     _ => None,
                 };
                 if let Some(bytes) = watch_to_send {
-                    conn.enqueue_frame(&bytes, false);
+                    let _ = conn.enqueue_arc_frame(bytes, false);
                     dirty.insert(tok);
                 }
             }
@@ -1000,7 +1025,7 @@ pub fn serve_listener_with_timeouts(
                     _ => None,
                 };
                 if let Some(bytes) = watch_to_send {
-                    conn.enqueue_frame(&bytes, false);
+                    let _ = conn.enqueue_arc_frame(bytes, false);
                     dirty.insert(tok);
                 }
             }
@@ -1291,7 +1316,7 @@ fn process_frames(
                         });
                         let seen = manager.reg.generation();
                         let bytes = manager.watch_update(seen);
-                        conn.enqueue_frame(&bytes, false);
+                        let _ = conn.enqueue_arc_frame(Arc::clone(&bytes), false);
                         conn.state = ConnState::Watch {
                             last: Some(bytes),
                             last_written: Instant::now(),
@@ -1306,7 +1331,7 @@ fn process_frames(
                         });
                         let seen = manager.reg.generation();
                         let snap = manager.watch_snapshot(seen);
-                        conn.enqueue_frame(&snap.snapshot_bytes, false);
+                        let _ = conn.enqueue_arc_frame(Arc::clone(&snap.snapshot_bytes), false);
                         conn.state = ConnState::WatchDelta {
                             last: snap,
                             last_written: Instant::now(),
@@ -1448,7 +1473,7 @@ fn resume_input(
 /// and disconnecting immediately if the subscriber fell behind `LAG_LIMIT`.
 /// Returns `false` if the connection should be dropped right away.
 fn drain_attach_hub(conn: &mut Conn) -> bool {
-    let mut queued_frames: Vec<(Vec<u8>, bool)> = Vec::new();
+    let mut queued_frames: Vec<(Arc<[u8]>, bool)> = Vec::new();
     let mut closed = false;
     let lagged = match &conn.state {
         ConnState::Attach { rx, .. } => {
@@ -1468,7 +1493,7 @@ fn drain_attach_hub(conn: &mut Conn) -> bool {
                         if let Ok(bytes) =
                             serde_json::to_vec(&AttachEvent::Status { status, exit_code })
                         {
-                            queued_frames.push((bytes, false));
+                            queued_frames.push((bytes.into(), false));
                         }
                         closed = true;
                         break;
@@ -1476,50 +1501,51 @@ fn drain_attach_hub(conn: &mut Conn) -> bool {
                     HubEvent::Size(cols, rows) => {
                         if let Ok(bytes) = serde_json::to_vec(&AttachEvent::Size { cols, rows }) {
                             budget = budget.saturating_sub(bytes.len() + 5);
-                            queued_frames.push((bytes, false));
+                            queued_frames.push((bytes.into(), false));
                         }
                     }
                     HubEvent::Output(data) => {
-                        if let Ok(next) = rx.try_recv() {
-                            let mut next = Some(next);
-                            let queued = || next.take().or_else(|| rx.try_recv().ok());
-                            let mut batch_buf = Vec::with_capacity(data.len() * 2);
-                            batch_buf.extend_from_slice(&data);
-                            let ctl = batch(&mut batch_buf, queued);
-                            if rx.is_lagged() {
-                                hit_lag = true;
-                                break;
-                            }
-                            budget = budget.saturating_sub(batch_buf.len() + 5);
-                            queued_frames.push((batch_buf, true));
-                            match ctl {
-                                Some(HubEvent::Status(status, exit_code)) => {
-                                    if let Ok(bytes) = serde_json::to_vec(&AttachEvent::Status {
-                                        status,
-                                        exit_code,
-                                    }) {
-                                        queued_frames.push((bytes, false));
-                                    }
-                                    closed = true;
-                                    break;
+                        let (frame, ctl) = if data.len() < super::BATCH {
+                            match rx.try_recv() {
+                                Ok(HubEvent::Output(second)) => {
+                                    let mut next = Some(HubEvent::Output(second));
+                                    let queued = || next.take().or_else(|| rx.try_recv().ok());
+                                    let mut batch_buf = Vec::with_capacity(data.len() * 2);
+                                    batch_buf.extend_from_slice(&data);
+                                    let ctl = batch(&mut batch_buf, queued);
+                                    (Arc::from(batch_buf), ctl)
                                 }
-                                Some(HubEvent::Size(cols, rows)) => {
-                                    if let Ok(bytes) =
-                                        serde_json::to_vec(&AttachEvent::Size { cols, rows })
-                                    {
-                                        budget = budget.saturating_sub(bytes.len() + 5);
-                                        queued_frames.push((bytes, false));
-                                    }
-                                }
-                                Some(HubEvent::Output(_)) | None => {}
+                                Ok(ctl) => (data, Some(ctl)),
+                                Err(_) => (data, None),
                             }
                         } else {
-                            if rx.is_lagged() {
-                                hit_lag = true;
+                            (data, None)
+                        };
+                        if rx.is_lagged() {
+                            hit_lag = true;
+                            break;
+                        }
+                        budget = budget.saturating_sub(frame.len() + 5);
+                        queued_frames.push((frame, true));
+                        match ctl {
+                            Some(HubEvent::Status(status, exit_code)) => {
+                                if let Ok(bytes) =
+                                    serde_json::to_vec(&AttachEvent::Status { status, exit_code })
+                                {
+                                    queued_frames.push((bytes.into(), false));
+                                }
+                                closed = true;
                                 break;
                             }
-                            budget = budget.saturating_sub(data.len() + 5);
-                            queued_frames.push((data.to_vec(), true));
+                            Some(HubEvent::Size(cols, rows)) => {
+                                if let Ok(bytes) =
+                                    serde_json::to_vec(&AttachEvent::Size { cols, rows })
+                                {
+                                    budget = budget.saturating_sub(bytes.len() + 5);
+                                    queued_frames.push((bytes.into(), false));
+                                }
+                            }
+                            Some(HubEvent::Output(_)) | None => {}
                         }
                     }
                 }
@@ -1532,7 +1558,7 @@ fn drain_attach_hub(conn: &mut Conn) -> bool {
         return false;
     }
     for (bytes, binary) in queued_frames {
-        conn.enqueue_frame(&bytes, binary);
+        let _ = conn.enqueue_arc_frame(bytes, binary);
     }
     if closed {
         if let ConnState::Attach {

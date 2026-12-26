@@ -114,6 +114,18 @@ impl SlowBatch {
 const SCOPE_GRACE: Duration = Duration::from_secs(5);
 const EXITS_MAX_LEN: usize = 4096;
 const EXITS_KEEP_AGE: Duration = Duration::from_secs(30);
+const REAPER_IDLE_MIN: Duration = Duration::from_millis(50);
+const REAPER_IDLE_MID: Duration = Duration::from_millis(100);
+const REAPER_IDLE_MAX: Duration = Duration::from_millis(250);
+
+/// Steps the reaper's `ECHILD` idle sleep: `50ms -> 100ms -> 250ms` cap.
+fn next_reaper_backoff(current: Duration) -> Duration {
+    if current < REAPER_IDLE_MID {
+        REAPER_IDLE_MID
+    } else {
+        REAPER_IDLE_MAX
+    }
+}
 
 impl Manager {
     /// Reaper: subreaper + waitpid(-1) — agent children and grandchildren.
@@ -134,21 +146,33 @@ impl Manager {
                 .spawn(move || {
                     use nix::sys::wait::{waitpid, WaitStatus};
                     use nix::unistd::Pid;
+                    let mut idle_backoff = REAPER_IDLE_MIN;
                     loop {
                         // Peek without reaping; children of `protoagent_sys::spawn_own` are left to
                         // their own wait (the peek would see them again until then).
                         let exited = match protoagent_sys::peek_exited() {
-                            Ok(Some(pid)) if protoagent_sys::wait_if_own(pid) => None,
+                            Ok(Some(pid)) if protoagent_sys::wait_if_own(pid) => {
+                                idle_backoff = REAPER_IDLE_MIN;
+                                None
+                            }
                             Ok(Some(pid)) => match waitpid(Pid::from_raw(pid), None) {
-                                Ok(WaitStatus::Exited(pid, code)) => Some((pid, code)),
-                                Ok(WaitStatus::Signaled(pid, sig, _)) => Some((pid, -(sig as i32))),
+                                Ok(WaitStatus::Exited(pid, code)) => {
+                                    idle_backoff = REAPER_IDLE_MIN;
+                                    Some((pid, code))
+                                }
+                                Ok(WaitStatus::Signaled(pid, sig, _)) => {
+                                    idle_backoff = REAPER_IDLE_MIN;
+                                    Some((pid, -(sig as i32)))
+                                }
                                 _ => None,
                             },
                             Ok(None) => None,
-                            // no children — nothing to wait for; waitpid would return immediately, so sleep.
-                            // 50 ms keeps the first short-lived session exit snappy without busy-waiting.
+                            // No children to wait for; waitpid would return ECHILD immediately, so back off.
+                            // Steps 50 ms -> 100 ms -> 250 ms cap and resets on any reaped child so short-lived
+                            // exits stay snappy while idle daemons wake 5x less often.
                             Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
-                                std::thread::sleep(Duration::from_millis(50));
+                                std::thread::sleep(idle_backoff);
+                                idle_backoff = next_reaper_backoff(idle_backoff);
                                 None
                             }
                             Err(_) => None,
@@ -805,5 +829,17 @@ mod tests {
             transcript_spec_for(AgentKind::Codex, "/codex", "", &empty),
             WatchdogTranscriptSpec::None
         );
+    }
+
+    #[test]
+    fn reaper_backoff_steps_and_caps_at_250ms() {
+        let mut backoff = REAPER_IDLE_MIN;
+        assert_eq!(backoff, Duration::from_millis(50));
+        backoff = next_reaper_backoff(backoff);
+        assert_eq!(backoff, Duration::from_millis(100));
+        backoff = next_reaper_backoff(backoff);
+        assert_eq!(backoff, Duration::from_millis(250));
+        backoff = next_reaper_backoff(backoff);
+        assert_eq!(backoff, Duration::from_millis(250));
     }
 }
