@@ -312,20 +312,23 @@ pub fn classify(pr: &Status, me: &str, branch: &str, since: &str, created: bool)
             _ => Group::InReview,
         },
     };
-    let mine = pr
-        .reviews
-        .iter()
-        .filter(|r| r.author == me && r.state != "PENDING")
-        .map(|r| utc(&r.submitted_at))
-        .filter(|t| *t >= utc(since))
-        .max();
+    let mine = (!me.is_empty())
+        .then(|| {
+            pr.reviews
+                .iter()
+                .filter(|r| r.author == me && r.state != "PENDING")
+                .map(|r| utc(&r.submitted_at))
+                .filter(|t| *t >= utc(since))
+                .max()
+        })
+        .flatten();
     let opened_since = !pr.created_at.is_empty() && utc(&pr.created_at) >= utc(since);
     let by_me = !me.is_empty() && pr.author == me;
     let relation = if (!branch.is_empty() && pr.head_ref == branch)
         || (by_me && (created || (branch.is_empty() && opened_since)))
     {
         Relation::Authored
-    } else if mine.is_some() {
+    } else if !by_me && mine.is_some() {
         Relation::Reviewed
     } else {
         Relation::Viewed
@@ -619,6 +622,20 @@ pub(super) mod tests {
             r#"{"state":"OPEN","reviews":{"nodes":[{"author":{"login":"me"},"state":"PENDING"}]}}"#;
         assert_eq!(
             classify(&pr(pending), "me", "x", "", false).relation,
+            Relation::Viewed
+        );
+        // commenting on own pre-existing PR does not make us a reviewer
+        let own_comment = r#"{"state":"OPEN","headRefName":"other","author":{"login":"me"},
+            "createdAt":"2026-10-26T09:00:00Z",
+            "reviews":{"nodes":[{"author":{"login":"me"},"state":"COMMENTED","submittedAt":"2026-10-27T09:00:00Z"}]},
+            "commits":{"nodes":[{"commit":{"committedDate":"2026-10-27T11:00:00Z"}}]}}"#;
+        let oc = classify(&pr(own_comment), "me", "", since, false);
+        assert_eq!((oc.relation, oc.re_review), (Relation::Viewed, false));
+        // empty viewer login never matches an empty review author (e.g. deleted user)
+        let ghost = r#"{"state":"OPEN","headRefName":"other","author":{"login":"ivan"},
+            "reviews":{"nodes":[{"author":null,"state":"COMMENTED","submittedAt":"2026-10-27T09:00:00Z"}]}}"#;
+        assert_eq!(
+            classify(&pr(ghost), "", "", since, false).relation,
             Relation::Viewed
         );
     }
