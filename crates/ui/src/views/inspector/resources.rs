@@ -44,15 +44,8 @@ fn h5<'a>(s: &str, first: bool) -> El<'a> {
         .into()
 }
 
-fn storage_section_title(kind: protoagent_core::agent::AgentKind) -> &'static str {
-    use protoagent_core::agent::AgentKind;
-    match kind {
-        AgentKind::Claude => "Claude storage",
-        AgentKind::Agy => "Agy storage",
-        AgentKind::Codex => "Codex storage",
-        AgentKind::Opencode => "OpenCode storage",
-        AgentKind::Generic => "Agent storage",
-    }
+fn storage_section_title(kind: protoagent_core::agent::AgentKind) -> String {
+    format!("{} storage", agent_ui_spec(kind).display_name)
 }
 
 fn entry_open_target(entry: &protoagent_protocol::StorageEntry) -> String {
@@ -155,7 +148,7 @@ pub(super) fn resources<'a>(
 
     if !storage.is_empty() {
         let kind = p.resolved_kind(a);
-        col = col.push(h5(storage_section_title(kind), false));
+        col = col.push(h5(&storage_section_title(kind), false));
         for entry in storage {
             col = col.push(kv(&entry.label, bytes(entry.bytes))).push(
                 area(

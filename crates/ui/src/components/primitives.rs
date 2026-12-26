@@ -294,15 +294,122 @@ const ICON_AGENT_OPENCODE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" vi
 const ICON_AGENT_SHELL: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m4.5 7 5.5 5-5.5 5"/><path d="M12.5 17h7"/></svg>"##;
 const ICON_AGENT_GENERIC: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><path d="M12 3 19.8 7.5v9L12 21l-7.8-4.5v-9L12 3Z" stroke="#fff" stroke-width="2.0" stroke-linejoin="round"/><circle cx="12" cy="12" r="2.2" fill="#fff"/></svg>"##;
 
-/// Brand accent color for an agent family.
-pub const fn agent_accent(kind: protoagent_core::agent::AgentKind) -> Color {
+/// Fallback `(cli_value, label)` model chips used when no daemon catalog is loaded.
+const MODELS_CLAUDE: &[(&str, &str)] = &[
+    ("", "Default"),
+    ("opus", "Opus"),
+    ("sonnet", "Sonnet"),
+    ("haiku", "Haiku"),
+    ("fable", "Fable"),
+];
+const MODELS_AGY: &[(&str, &str)] = &[
+    ("", "Default"),
+    ("gemini-4-neon", "Neon"),
+    ("gemini-4-carbon", "Carbon"),
+    ("gemini-4-argon", "Argon"),
+    ("gemini-3.8-flash", "Flash"),
+    ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+    ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+];
+const MODELS_CODEX: &[(&str, &str)] = &[
+    ("", "Default"),
+    ("gpt-5-codex", "GPT-5 Codex"),
+    ("gpt-5", "GPT-5"),
+];
+
+/// Supported `(cli_value, label)` reasoning effort chips.
+const EFFORT_STANDARD: &[(&str, &str)] = &[
+    ("", "Auto"),
+    ("low", "Low"),
+    ("medium", "Med"),
+    ("high", "High"),
+    ("xhigh", "XHigh"),
+    ("max", "Max"),
+];
+const EFFORT_CODEX: &[(&str, &str)] = &[
+    ("", "Auto"),
+    ("low", "Low"),
+    ("medium", "Med"),
+    ("high", "High"),
+];
+
+/// Centralized client-side UI metadata for an agent family.
+#[derive(Debug, Clone, Copy)]
+pub struct AgentUiSpec {
+    /// Human-facing agent name (e.g. `"Claude"`, `"OpenCode"`, `"Agent"`).
+    pub display_name: &'static str,
+    /// Bespoke 24x24 SVG agent mark.
+    pub icon_svg: &'static str,
+    /// Brand accent color (falls back to neutral `FG_2` for unbranded agents).
+    pub accent: Color,
+    /// Whether the emblem draws a tinted background pill behind the SVG mark.
+    pub branded: bool,
+    /// Fallback `(cli_value, label)` model chips used when no daemon catalog is loaded.
+    pub default_models: &'static [(&'static str, &'static str)],
+    /// Supported `(cli_value, label)` reasoning effort chips.
+    pub effort_options: &'static [(&'static str, &'static str)],
+}
+
+const SPEC_CLAUDE: AgentUiSpec = AgentUiSpec {
+    display_name: "Claude",
+    icon_svg: ICON_AGENT_CLAUDE,
+    accent: AGENT_CLAUDE,
+    branded: true,
+    default_models: MODELS_CLAUDE,
+    effort_options: EFFORT_STANDARD,
+};
+
+const SPEC_AGY: AgentUiSpec = AgentUiSpec {
+    display_name: "Agy",
+    icon_svg: ICON_AGENT_AGY,
+    accent: AGENT_AGY,
+    branded: true,
+    default_models: MODELS_AGY,
+    effort_options: EFFORT_STANDARD,
+};
+
+const SPEC_CODEX: AgentUiSpec = AgentUiSpec {
+    display_name: "Codex",
+    icon_svg: ICON_AGENT_GENERIC,
+    accent: FG_2,
+    branded: false,
+    default_models: MODELS_CODEX,
+    effort_options: EFFORT_CODEX,
+};
+
+const SPEC_OPENCODE: AgentUiSpec = AgentUiSpec {
+    display_name: "OpenCode",
+    icon_svg: ICON_AGENT_OPENCODE,
+    accent: AGENT_OPENCODE,
+    branded: true,
+    default_models: &[],
+    effort_options: EFFORT_STANDARD,
+};
+
+const SPEC_GENERIC: AgentUiSpec = AgentUiSpec {
+    display_name: "Agent",
+    icon_svg: ICON_AGENT_GENERIC,
+    accent: FG_2,
+    branded: false,
+    default_models: &[],
+    effort_options: EFFORT_STANDARD,
+};
+
+/// Returns the static client UI descriptor for `kind`.
+pub const fn agent_ui_spec(kind: protoagent_core::agent::AgentKind) -> &'static AgentUiSpec {
     use protoagent_core::agent::AgentKind;
     match kind {
-        AgentKind::Claude => AGENT_CLAUDE,
-        AgentKind::Agy => AGENT_AGY,
-        AgentKind::Opencode => AGENT_OPENCODE,
-        AgentKind::Codex | AgentKind::Generic => FG_2,
+        AgentKind::Claude => &SPEC_CLAUDE,
+        AgentKind::Agy => &SPEC_AGY,
+        AgentKind::Codex => &SPEC_CODEX,
+        AgentKind::Opencode => &SPEC_OPENCODE,
+        AgentKind::Generic => &SPEC_GENERIC,
     }
+}
+
+/// Brand accent color for an agent family.
+pub const fn agent_accent(kind: protoagent_core::agent::AgentKind) -> Color {
+    agent_ui_spec(kind).accent
 }
 
 fn agent_visual(agent: &str) -> (&'static str, Color, bool) {
@@ -310,14 +417,8 @@ fn agent_visual(agent: &str) -> (&'static str, Color, bool) {
     if agent == "shell" || agent == "sh" {
         return (ICON_AGENT_SHELL, FG_2, false);
     }
-    let kind = AgentKind::from_name(agent);
-    let accent = agent_accent(kind);
-    match kind {
-        AgentKind::Claude => (ICON_AGENT_CLAUDE, accent, true),
-        AgentKind::Agy => (ICON_AGENT_AGY, accent, true),
-        AgentKind::Opencode => (ICON_AGENT_OPENCODE, accent, true),
-        AgentKind::Codex | AgentKind::Generic => (ICON_AGENT_GENERIC, accent, false),
-    }
+    let spec = agent_ui_spec(AgentKind::from_name(agent));
+    (spec.icon_svg, spec.accent, spec.branded)
 }
 
 /// Segmented control: joined options on a sunken track, the picked one lit.
@@ -992,5 +1093,97 @@ mod tests {
             0.0
         );
         assert_eq!(super::edge(super::LINE, super::R_S).width, 1.0);
+    }
+
+    #[test]
+    fn agent_ui_specs_are_complete_and_consistent_with_caps() {
+        use protoagent_core::agent::AgentKind;
+        use std::collections::HashSet;
+
+        let all = [
+            AgentKind::Claude,
+            AgentKind::Agy,
+            AgentKind::Codex,
+            AgentKind::Opencode,
+            AgentKind::Generic,
+        ];
+        let mut names = HashSet::new();
+        let mut branded_icons = HashSet::new();
+        let mut branded_accents = Vec::new();
+
+        for kind in all {
+            let spec = super::agent_ui_spec(kind);
+            let caps = kind.caps();
+
+            assert!(!spec.display_name.is_empty());
+            assert!(
+                names.insert(spec.display_name),
+                "duplicate display_name {:?}",
+                spec.display_name
+            );
+            assert!(spec.icon_svg.contains("<svg"));
+            assert_eq!(super::agent_accent(kind), spec.accent);
+
+            if spec.branded {
+                assert!(
+                    branded_icons.insert(spec.icon_svg),
+                    "duplicate branded icon for {kind:?}"
+                );
+                assert!(
+                    !branded_accents.contains(&spec.accent),
+                    "duplicate branded accent for {kind:?}"
+                );
+                branded_accents.push(spec.accent);
+                assert_ne!(spec.accent, super::FG_2);
+            } else {
+                assert_eq!(spec.accent, super::FG_2);
+            }
+
+            if caps.supports_model {
+                assert!(
+                    !spec.default_models.is_empty(),
+                    "model-capable {kind:?} should define default_models"
+                );
+                assert_eq!(spec.default_models[0], ("", "Default"));
+                let mut seen_models = HashSet::new();
+                for (val, label) in spec.default_models {
+                    assert!(!label.is_empty());
+                    assert!(
+                        seen_models.insert(*val),
+                        "duplicate model value {val:?} for {kind:?}"
+                    );
+                }
+            } else {
+                assert!(
+                    spec.default_models.is_empty(),
+                    "non-model {kind:?} should not define default_models"
+                );
+            }
+
+            assert!(!spec.effort_options.is_empty());
+            assert_eq!(spec.effort_options[0], ("", "Auto"));
+            let mut seen_efforts = HashSet::new();
+            for (val, label) in spec.effort_options {
+                assert!(!label.is_empty());
+                assert!(
+                    seen_efforts.insert(*val),
+                    "duplicate effort value {val:?} for {kind:?}"
+                );
+            }
+        }
+
+        // Shell keeps its dedicated glyph outside AgentKind.
+        assert_eq!(
+            super::agent_visual("shell"),
+            (super::ICON_AGENT_SHELL, super::FG_2, false)
+        );
+        assert_eq!(
+            super::agent_visual("sh"),
+            (super::ICON_AGENT_SHELL, super::FG_2, false)
+        );
+        assert_eq!(
+            super::agent_visual("claude"),
+            (super::ICON_AGENT_CLAUDE, super::AGENT_CLAUDE, true)
+        );
     }
 }
