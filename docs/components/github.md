@@ -1,7 +1,7 @@
 # Plan: GitHub integration — rich PR/issue artifacts
 
 Version: 1.4 (2026-11-07) · Status: phases 2–3 done (GraphQL, cache, chips, PR card and screen); from phase 1 — token chain without device flow, no Integrations section in Settings yet; phases 4–5 — planned
-Origin: 2026-10-25 discussion (metadata in rail, diff→PR), artifacts code `crates/core/src/extract.rs`.
+Origin: 2026-10-25 discussion (metadata in rail, diff→PR), artifacts code `crates/core/src/extract/`.
 
 ---
 

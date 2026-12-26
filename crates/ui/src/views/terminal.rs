@@ -1038,8 +1038,10 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
             busy,
             kind,
             &defaults,
-            app.prefs.feed_font,
-            app.prefs.feed_width,
+            super::feed::FeedLook {
+                font: app.prefs.feed_font,
+                width: app.prefs.feed_width,
+            },
             &app.keys.map,
             overlay_open,
         );

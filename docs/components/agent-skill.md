@@ -54,7 +54,7 @@ Probed against installed `claude` (2.1.310) and `agy` binaries before writing th
 
 **Repo discrepancies found during verification:**
 - `crates/core/src/project.rs::scan_claude_context` scans `~/.gemini/antigravity-cli`, missing `~/.gemini/config`.
-- `crates/core/src/project_config.rs::scan_user_skills` scans `~/.gemini/antigravity-cli/skills` and `~/.gemini/antigravity-cli/builtin/skills`, missing `~/.gemini/config/skills`.
+- `crates/core/src/project_config/scan.rs::scan_user_skills` scans `~/.gemini/antigravity-cli/skills` and `~/.gemini/antigravity-cli/builtin/skills`, missing `~/.gemini/config/skills`.
 - `crates/ui/src/views/feed/init.rs::commands` reads only `c["name"]` and ignores `aliases`, so Claude's plugin skill currently renders as `/protoagent:protoagent` instead of `/protoagent`.
 
 ---
@@ -182,7 +182,7 @@ No new wire protocol `Request` variants are required: `Request::Project`, `Reque
   - In `commands(init: &Value)`: when `c["name"]` is `<ns>:<name>` and `c["aliases"]` contains `<name>`, prefer `<name>` if not already present (add a unit test in `crates/ui/src/views/feed/mod.rs`).
 - **Scan `~/.gemini/config/` for global `agy` skills:**
   - `crates/core/src/project.rs::scan_claude_context`: include `home_p.join(".gemini").join("config")`.
-  - `crates/core/src/project_config.rs::scan_user_skills`: include `home.join(".gemini/config/skills")` alongside existing `antigravity-cli/skills` paths.
+  - `crates/core/src/project_config/scan.rs::scan_user_skills`: include `home.join(".gemini/config/skills")` alongside existing `antigravity-cli/skills` paths.
 - **Zero-touch `/protoagent` in Feed composer (`crates/ui/src/views/feed/composer.rs`):**
   - In `candidates()`: when `pane.commands` and `feed_cmds` are empty (e.g., `agy`, whose `init` does not yet emit `skills`), include skills/commands from `ProjectSnapshot.commands`.
   - Always ensure a fallback `SlashCmd { name: "protoagent", description: "Create or manage protoagent pipelines and roles", argument_hint: "[request]" }` exists if no command named `protoagent` (or `protoagent:protoagent`) is already present.

@@ -466,8 +466,10 @@ pub fn load_all(home: &Path, project_dir: Option<&PathBuf>) -> (Vec<Profile>, Ve
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Overlay {
+    // Accepted so overlay TOML headers pass `#[serde(deny_unknown_fields)]`.
     #[allow(dead_code)]
     name: String,
+    // Accepted so overlay TOML headers pass `#[serde(deny_unknown_fields)]`.
     #[serde(default)]
     #[allow(dead_code)]
     description: Option<String>,
