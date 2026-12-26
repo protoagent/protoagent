@@ -208,16 +208,15 @@ fn error_badge<'a>(errors: usize) -> Option<El<'a>> {
 /// shows a `Working` header, static `2px` progress bar, and `DEPTH` ticker while running;
 /// auto-collapses to a single `RAISED` summary line once settled.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn activity_group<'a>(
-    pane: &'a TermScreen,
+pub(super) fn activity_group<'c, 'e>(
+    ctx: CardStateRef<'c>,
     base_idx: usize,
     group: &[Item],
     cache: &FeedRenderCache,
     agent_kind: AgentKind,
     controls: bool,
-    keymap: &'a crate::keys_table::Keymap,
-    input_blocked: bool,
-) -> El<'a> {
+    live_edit: Option<LivePermEdit<'e>>,
+) -> El<'e> {
     let stats = ActivityStats::from_slice(group);
     let state = stats.state();
     let is_running = state == SessionState::Running;
@@ -229,26 +228,15 @@ pub(super) fn activity_group<'a>(
         Some(id) => format!("act-{id}"),
         None => format!("act-idx-{base_idx}"),
     };
-    let open = pane.toggled.contains(&fold_id);
-    let toggle = Msg::Term(TermMsg::FeedFold(pane.session.clone(), fold_id));
+    let open = ctx.is_toggled(&fold_id);
+    let toggle = Msg::Term(TermMsg::FeedFold(ctx.session().clone(), fold_id));
     let breakdown = activity_breakdown(&stats);
 
-    let children_el = || -> El<'a> {
-        let children: Vec<El<'a>> = group
+    let children_el = || -> El<'e> {
+        let children: Vec<El<'e>> = group
             .iter()
             .enumerate()
-            .map(|(k, i)| {
-                item(
-                    pane,
-                    base_idx + k,
-                    i,
-                    cache,
-                    agent_kind,
-                    controls,
-                    keymap,
-                    input_blocked,
-                )
-            })
+            .map(|(k, i)| item(ctx, base_idx + k, i, cache, agent_kind, controls, live_edit))
             .collect();
         container(Column::with_children(children).spacing(SP1))
             .padding(Padding::ZERO.left(SP3))
@@ -385,14 +373,14 @@ pub(super) fn activity_group<'a>(
         );
     }
 
-    let mut ticker: Vec<El<'a>> = Vec::new();
+    let mut ticker: Vec<El<'e>> = Vec::new();
     if let Some(prev) = stats.last_done_idx.and_then(|i| group.get(i)) {
         let prev_state = if matches!(prev, Item::Tool { is_error: true, .. }) {
             SessionState::Error
         } else {
             SessionState::Done
         };
-        let (_, name, arg) = compact_step_target(prev, &pane.project.path);
+        let (_, name, arg) = compact_step_target(prev, ctx.project_path());
         let mut r = row![
             state_mark(prev_state),
             t(name.to_string(), fs(T_CAP), FG_3).font(MONO),
@@ -410,7 +398,7 @@ pub(super) fn activity_group<'a>(
         ticker.push(r.into());
     }
     if let Some(curr) = stats.active_idx.and_then(|i| group.get(i)) {
-        let (ic, name, arg) = compact_step_target(curr, &pane.project.path);
+        let (ic, name, arg) = compact_step_target(curr, ctx.project_path());
         let mut r = row![t("↳", fs(T_CAP), FG_3)]
             .spacing(SP1 + SP_XS)
             .align_y(Alignment::Center)

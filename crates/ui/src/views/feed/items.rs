@@ -5,31 +5,30 @@ use iced::widget::{column, row};
 use iced::Color;
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn item<'a>(
-    pane: &'a TermScreen,
+pub(super) fn item<'c, 'e>(
+    ctx: CardStateRef<'c>,
     idx: usize,
     item: &Item,
     cache: &FeedRenderCache,
     agent_kind: AgentKind,
     controls: bool,
-    keymap: &'a crate::keys_table::Keymap,
-    input_blocked: bool,
-) -> El<'a> {
+    live_edit: Option<LivePermEdit<'e>>,
+) -> El<'e> {
     match item {
         Item::User {
             text,
             uuid,
             attachments,
-        } => user(pane, text, uuid, attachments, agent_accent(agent_kind)),
+        } => user(ctx, text, uuid, attachments, agent_accent(agent_kind)),
         Item::Text { text } => {
             if let Some(parsed) = cache.md.get(&idx) {
-                assistant_text(pane, idx, parsed, text)
+                assistant_text(ctx, idx, parsed, text)
             } else {
                 let parsed = CachedMd::parse_with(text, highlight::code_block_spans);
-                assistant_text(pane, idx, &parsed, text)
+                assistant_text(ctx, idx, &parsed, text)
             }
         }
-        Item::Thinking { text } => thinking(pane, idx, text),
+        Item::Thinking { text } => thinking(ctx, idx, text),
         Item::Tool {
             id,
             name,
@@ -40,7 +39,7 @@ pub(super) fn item<'a>(
             patch,
             substeps,
         } => tool(
-            pane,
+            ctx,
             idx,
             id,
             name,
@@ -62,7 +61,7 @@ pub(super) fn item<'a>(
             state,
             ..
         } => permission(
-            pane,
+            ctx,
             request_id,
             tool_name,
             *kind,
@@ -71,8 +70,7 @@ pub(super) fn item<'a>(
             *state,
             cache,
             agent_kind,
-            keymap,
-            input_blocked,
+            live_edit,
         ),
         Item::TurnEnd { cost_usd, error } => turn_end(*cost_usd, error.as_deref()),
         Item::Notice { text } => notice_line(text),
@@ -143,9 +141,9 @@ pub(super) fn turn_end<'a>(cost_usd: f64, error: Option<&str>) -> El<'a> {
 }
 
 /// Collapsible thinking trace: one quiet line until expanded.
-pub(super) fn thinking<'a>(pane: &TermScreen, idx: usize, text: &str) -> El<'a> {
+pub(super) fn thinking<'c, 'e>(ctx: CardStateRef<'c>, idx: usize, text: &str) -> El<'e> {
     let fold_id = format!("think-{idx}");
-    let open = pane.toggled.contains(&fold_id);
+    let open = ctx.is_toggled(&fold_id);
     let lines_n = text.lines().count().max(1);
     let head = mouse_area(
         row![
@@ -165,7 +163,7 @@ pub(super) fn thinking<'a>(pane: &TermScreen, idx: usize, text: &str) -> El<'a> 
         .spacing(SP1 + SP_XS)
         .align_y(Alignment::Center),
     )
-    .on_press(Msg::Term(TermMsg::FeedFold(pane.session.clone(), fold_id)))
+    .on_press(Msg::Term(TermMsg::FeedFold(ctx.session().clone(), fold_id)))
     .interaction(iced::mouse::Interaction::Pointer);
 
     if !open {
@@ -191,20 +189,20 @@ pub(super) fn thinking<'a>(pane: &TermScreen, idx: usize, text: &str) -> El<'a> 
 
 /// A right-aligned user bubble with the agent's accent dot, attached file/image chips,
 /// Fork & Undo actions, and highlighted `/commands` and `@files`.
-pub(super) fn user<'a>(
-    pane: &TermScreen,
+pub(super) fn user<'c, 'e>(
+    ctx: CardStateRef<'c>,
     text: &str,
     uuid: &str,
     attachments: &[protoagent_core::feed::UserAttachment],
     accent: Color,
-) -> El<'a> {
+) -> El<'e> {
     if is_interruption_notice(text) {
         let clean = text.trim().trim_start_matches('[').trim_end_matches(']');
         return notice_line(clean);
     }
 
-    let key = &pane.session;
-    let chips_el: Option<El<'a>> = (!attachments.is_empty()).then(|| {
+    let key = ctx.session();
+    let chips_el: Option<El<'e>> = (!attachments.is_empty()).then(|| {
         let mut chips = iced::widget::Row::new()
             .spacing(SP1 + SP_XS)
             .align_y(Alignment::Center);
@@ -255,7 +253,7 @@ pub(super) fn user<'a>(
             (chips, row![msg_text].spacing(SP2).align_y(Alignment::Start))
         }
     };
-    let asked = pane.rewind.as_ref().filter(|(u, _)| u == uuid);
+    let asked = ctx.rewind().filter(|(u, _)| u == uuid);
     if !uuid.is_empty() && asked.is_none() {
         let fork = Msg::Session(crate::SessionMsg::ForkAt {
             session: key.clone(),

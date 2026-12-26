@@ -26,6 +26,7 @@ use std::io::{BufReader, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -1402,9 +1403,10 @@ impl WatchDeltaStream {
 pub enum WatchEvent {
     /// Session list and/or revision tokens changed.
     /// `sessions` is `Some` on initial snapshot or when sessions actually changed; `None`
-    /// when only revision tokens moved.
+    /// when only revision tokens moved. Each entry is an [`Arc`] so delta updates share
+    /// unchanged [`SessionInfo`] allocations with zero deep-clones.
     Update {
-        sessions: Option<Vec<SessionInfo>>,
+        sessions: Option<Vec<Arc<SessionInfo>>>,
         revisions: super::WatchRevisions,
     },
     /// Idle keepalive (no state change).
@@ -1413,10 +1415,10 @@ pub enum WatchEvent {
 
 enum WatchClientMode {
     Delta {
-        sessions: std::collections::BTreeMap<String, SessionInfo>,
+        sessions: std::collections::BTreeMap<String, Arc<SessionInfo>>,
     },
     Legacy {
-        last_sessions: Option<Vec<SessionInfo>>,
+        last_sessions: Option<Vec<Arc<SessionInfo>>>,
         last_projects_gen: Option<u64>,
     },
 }
@@ -1452,7 +1454,7 @@ impl WatchClient {
                     } => {
                         sessions.clear();
                         for info in list {
-                            sessions.insert(info.name.clone(), info);
+                            sessions.insert(info.name.clone(), Arc::new(info));
                         }
                         Ok(WatchEvent::Update {
                             sessions: Some(sessions.values().cloned().collect()),
@@ -1479,7 +1481,7 @@ impl WatchClient {
                             sessions.remove(&name);
                         }
                         for info in changed {
-                            sessions.insert(info.name.clone(), info);
+                            sessions.insert(info.name.clone(), Arc::new(info));
                         }
                         Ok(WatchEvent::Update {
                             sessions: any_session.then(|| sessions.values().cloned().collect()),
@@ -1500,15 +1502,20 @@ impl WatchClient {
             } => {
                 let u: super::SessionsUpdate =
                     read_json_into(&mut self.reader, &mut self.recv_buf)?;
-                let sessions_changed = last_sessions.as_ref() != Some(&u.sessions);
+                let sessions_changed = last_sessions.as_ref().is_none_or(|prev| {
+                    prev.len() != u.sessions.len()
+                        || prev.iter().zip(&u.sessions).any(|(a, b)| a.as_ref() != b)
+                });
                 let gen_changed = *last_projects_gen != u.projects_gen;
                 if !sessions_changed && !gen_changed {
                     return Ok(WatchEvent::Keepalive);
                 }
                 *last_projects_gen = u.projects_gen;
                 let sessions = if sessions_changed {
-                    *last_sessions = Some(u.sessions.clone());
-                    Some(u.sessions)
+                    let wrapped: Vec<Arc<SessionInfo>> =
+                        u.sessions.into_iter().map(Arc::new).collect();
+                    *last_sessions = Some(wrapped.clone());
+                    Some(wrapped)
                 } else {
                     None
                 };
@@ -1787,5 +1794,119 @@ mod tests {
             "expected send_input to reject past MAX_UNSENT_BYTES"
         );
         assert!(att.unsent.len() <= MAX_UNSENT_BYTES);
+    }
+
+    #[test]
+    fn watch_client_delta_shares_arc_for_unchanged_sessions() {
+        let mk = |name: &str, peak_kb: u64| SessionInfo {
+            name: name.into(),
+            peak_kb,
+            ..Default::default()
+        };
+        let (stream, mut daemon) = UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            write_json(
+                &mut daemon,
+                &super::super::WatchDeltaFrame::Snapshot {
+                    sessions: vec![mk("alpha", 100), mk("beta", 200), mk("gamma", 300)],
+                    projects_gen: 1,
+                    health_rev: 1,
+                    machine_rev: 1,
+                    github_rev: 0,
+                    linear_rev: 0,
+                },
+            )
+            .unwrap();
+            // Update only `beta`; `alpha` and `gamma` must keep their Arc allocations.
+            write_json(
+                &mut daemon,
+                &super::super::WatchDeltaFrame::Delta {
+                    changed: vec![mk("beta", 250)],
+                    removed: vec![],
+                    projects_gen: 1,
+                    health_rev: 1,
+                    machine_rev: 1,
+                    github_rev: 0,
+                    linear_rev: 0,
+                },
+            )
+            .unwrap();
+            // Remove `gamma`; `alpha` and updated `beta` must keep their Arc allocations.
+            write_json(
+                &mut daemon,
+                &super::super::WatchDeltaFrame::Delta {
+                    changed: vec![],
+                    removed: vec!["gamma".into()],
+                    projects_gen: 1,
+                    health_rev: 1,
+                    machine_rev: 1,
+                    github_rev: 0,
+                    linear_rev: 0,
+                },
+            )
+            .unwrap();
+            // Revision-only delta returns `sessions: None`.
+            write_json(
+                &mut daemon,
+                &super::super::WatchDeltaFrame::Delta {
+                    changed: vec![],
+                    removed: vec![],
+                    projects_gen: 2,
+                    health_rev: 1,
+                    machine_rev: 1,
+                    github_rev: 0,
+                    linear_rev: 0,
+                },
+            )
+            .unwrap();
+        });
+
+        let mut client = WatchClient {
+            reader: BufReader::new(stream),
+            recv_buf: Vec::new(),
+            mode: WatchClientMode::Delta {
+                sessions: std::collections::BTreeMap::new(),
+            },
+        };
+
+        let snap = match client.next_event().unwrap() {
+            WatchEvent::Update {
+                sessions: Some(s), ..
+            } => s,
+            other => panic!("expected snapshot update, got {other:?}"),
+        };
+        assert_eq!(snap.len(), 3);
+
+        let d1 = match client.next_event().unwrap() {
+            WatchEvent::Update {
+                sessions: Some(s), ..
+            } => s,
+            other => panic!("expected delta1 update, got {other:?}"),
+        };
+        assert_eq!(d1.len(), 3);
+        assert!(Arc::ptr_eq(&snap[0], &d1[0]), "alpha should reuse Arc");
+        assert!(!Arc::ptr_eq(&snap[1], &d1[1]), "beta should get a new Arc");
+        assert_eq!(d1[1].peak_kb, 250);
+        assert!(Arc::ptr_eq(&snap[2], &d1[2]), "gamma should reuse Arc");
+
+        let d2 = match client.next_event().unwrap() {
+            WatchEvent::Update {
+                sessions: Some(s), ..
+            } => s,
+            other => panic!("expected delta2 update, got {other:?}"),
+        };
+        assert_eq!(d2.len(), 2);
+        assert!(Arc::ptr_eq(&d1[0], &d2[0]), "alpha should still reuse Arc");
+        assert!(Arc::ptr_eq(&d1[1], &d2[1]), "beta should reuse Arc");
+
+        match client.next_event().unwrap() {
+            WatchEvent::Update {
+                sessions: None,
+                revisions,
+            } => assert_eq!(revisions.projects_gen, Some(2)),
+            other => panic!("expected revision-only update, got {other:?}"),
+        }
+
+        writer.join().unwrap();
     }
 }

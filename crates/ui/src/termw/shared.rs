@@ -210,6 +210,10 @@ pub struct FeedBuf {
     stream: protoagent_core::feed::Stream,
     /// Monotonically incremented on daemon snapshot reset so unlocked fills never overwrite fresh data.
     gen: u64,
+    /// Monotonically incremented whenever feed bytes arrive or reset (for `lazy` card list invalidation).
+    items_rev: u64,
+    /// Monotonically incremented whenever `partial_md` is replaced or cleared.
+    partial_md_rev: u64,
     /// Project directory and locality used to probe local image Read paths on ingest (off UI thread).
     project_path: String,
     is_local: bool,
@@ -237,6 +241,8 @@ impl Default for FeedBuf {
         Self {
             stream: protoagent_core::feed::Stream::default(),
             gen: 0,
+            items_rev: 0,
+            partial_md_rev: 0,
             project_path: String::new(),
             is_local: true,
             scanned_items: 0,
@@ -266,6 +272,20 @@ impl FeedBuf {
 
     pub fn gen(&self) -> u64 {
         self.gen
+    }
+
+    pub fn items_rev(&self) -> u64 {
+        self.items_rev
+    }
+
+    pub fn partial_md_rev(&self) -> u64 {
+        self.partial_md_rev
+    }
+
+    /// Stores a newly parsed `partial_md` entry and advances [`Self::partial_md_rev`].
+    pub fn set_partial_md(&mut self, entry: (String, std::time::Instant, Arc<CachedMd>)) {
+        self.partial_md = Some(entry);
+        self.partial_md_rev = self.partial_md_rev.wrapping_add(1);
     }
 
     pub fn project_path(&self) -> &str {
@@ -367,8 +387,10 @@ impl FeedBuf {
         let reset = self.stream.push(data);
         if reset {
             self.gen = self.gen.wrapping_add(1);
+            self.items_rev = self.items_rev.wrapping_add(1);
             self.md.clear();
             self.partial_md = None;
+            self.partial_md_rev = self.partial_md_rev.wrapping_add(1);
             self.diffs.clear();
             self.perm_md.clear();
             self.perm_diffs.clear();
@@ -376,6 +398,7 @@ impl FeedBuf {
             self.scanned_items = 0;
             self.visible_snapshot = None;
         } else if !data.is_empty() {
+            self.items_rev = self.items_rev.wrapping_add(1);
             self.visible_snapshot = None;
             let skip = self
                 .stream

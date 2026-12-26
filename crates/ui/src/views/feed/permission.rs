@@ -7,8 +7,8 @@ use iced::widget::{column, row};
 /// A permission question: what the tool would do (Plan Mode Markdown card for `ExitPlanMode`,
 /// inline diff for file edits, highlighted command for Bash), and the action buttons.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn permission<'a>(
-    pane: &'a TermScreen,
+pub(super) fn permission<'c, 'e>(
+    ctx: CardStateRef<'c>,
     request_id: &str,
     tool_name: &str,
     kind: ToolKind,
@@ -17,9 +17,8 @@ pub(super) fn permission<'a>(
     state: PermissionState,
     cache: &FeedRenderCache,
     agent_kind: AgentKind,
-    keymap: &'a crate::keys_table::Keymap,
-    input_blocked: bool,
-) -> El<'a> {
+    live_edit: Option<LivePermEdit<'e>>,
+) -> El<'e> {
     let kind = kind.resolve(tool_name);
     let agent_name = agent_display_name(agent_kind);
     let state_line = match state {
@@ -40,8 +39,8 @@ pub(super) fn permission<'a>(
         fs(T_BODY),
     )
     .wrapping(Wrapping::Word);
-    let state_line = state_line.or(pane.answered.contains(request_id).then_some("sending"));
-    let key = &pane.session;
+    let state_line = state_line.or(ctx.is_answered(request_id).then_some("sending"));
+    let key = ctx.session();
     if let Some(word) = state_line {
         return t(
             format!("{word}: {tool_name} {}", summary(input)),
@@ -79,9 +78,9 @@ pub(super) fn permission<'a>(
         ))
     };
     let field = editable(kind, tool_name);
-    let editing = pane.editing.get(request_id);
+    let editing = live_edit.and_then(|le| le.editing.get(request_id).map(|c| (c, le)));
     let mut input = input.clone();
-    if let (Some(f), Some(c)) = (field, editing) {
+    if let (Some(f), Some((c, _))) = (field, editing) {
         input[f] = Value::String(c.text());
     }
 
@@ -89,7 +88,7 @@ pub(super) fn permission<'a>(
         if is_plan {
             if let Some(parsed) = cache.perm_md.get(request_id) {
                 col = col.push(
-                    container(render_cached_blocks(&pane.session.node, parsed))
+                    container(render_cached_blocks(&key.node, parsed))
                         .padding(SP3)
                         .width(Length::Fill)
                         .style(|_| surface(DEPTH, LINE, R_M)),
@@ -102,14 +101,11 @@ pub(super) fn permission<'a>(
 
     let mut ready = true;
     if kind == ToolKind::Ask {
-        let picks = pane.picks.get(request_id);
         let mut answers = serde_json::Map::new();
         for q in input["questions"].as_array().into_iter().flatten() {
             let question = q["question"].as_str().unwrap_or_default();
             let multi = q["multiSelect"].as_bool().unwrap_or(false);
-            let chosen = picks
-                .and_then(|p| p.get(question))
-                .filter(|c| !c.is_empty());
+            let chosen = ctx.picks(request_id, question).filter(|c| !c.is_empty());
             let mut opts = row![].spacing(SP2).align_y(Alignment::Center);
             for o in q["options"].as_array().into_iter().flatten() {
                 let label = o["label"].as_str().unwrap_or_default();
@@ -207,7 +203,7 @@ pub(super) fn permission<'a>(
         };
         buttons = buttons.push(edit);
     }
-    let has_draft = !pane.draft.trim().is_empty();
+    let has_draft = ctx.has_draft();
     let deny = if !has_draft {
         answer(Answer::deny(""))
     } else {
@@ -223,8 +219,10 @@ pub(super) fn permission<'a>(
     buttons = buttons.push(btn(label, Kind::Danger, true, None, deny));
     let stop = Answer::stop();
     buttons = buttons.push(btn("Stop", Kind::Normal, true, None, answer(stop)));
-    if let Some(c) = editing {
+    if let Some((c, le)) = editing {
         let (key, rid) = (key.clone(), request_id.to_string());
+        let keymap = le.keymap;
+        let input_blocked = le.input_blocked;
         let editor = iced::widget::text_editor(c)
             .on_action(move |a| Msg::Term(TermMsg::FeedEditAction(key.clone(), rid.clone(), a)))
             .font(MONO)

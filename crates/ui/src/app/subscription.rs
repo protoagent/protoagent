@@ -8,7 +8,7 @@ struct WatchState {
     /// Pending outage (`Sessions(_, None)`); delivered before any newer `sessions` or `revisions`.
     down: bool,
     /// Latest session snapshot pushed since the last drain (or since the last outage).
-    sessions: Option<Vec<protoagent_protocol::SessionInfo>>,
+    sessions: Option<Vec<std::sync::Arc<protoagent_protocol::SessionInfo>>>,
     /// Latest revision counters pushed since the last drain (or since the last outage).
     revisions: Option<protoagent_protocol::WatchRevisions>,
 }
@@ -33,7 +33,7 @@ impl WatchSlot {
         self.state.lock().unwrap().closed = true;
     }
 
-    fn push_sessions(&self, list: Vec<protoagent_protocol::SessionInfo>) -> bool {
+    fn push_sessions(&self, list: Vec<std::sync::Arc<protoagent_protocol::SessionInfo>>) -> bool {
         let mut s = self.state.lock().unwrap();
         if s.closed {
             return false;
@@ -74,10 +74,13 @@ impl WatchSlot {
         let mut s = self.state.lock().unwrap();
         let down = std::mem::take(&mut s.down)
             .then(|| Msg::Daemon(DaemonMsg::Sessions(node.clone(), None)));
-        let sessions = s
-            .sessions
-            .take()
-            .map(|list| Msg::Daemon(DaemonMsg::Sessions(node.clone(), Some(list))));
+        let sessions = s.sessions.take().map(|list| {
+            let owned = list
+                .into_iter()
+                .map(std::sync::Arc::unwrap_or_clone)
+                .collect();
+            Msg::Daemon(DaemonMsg::Sessions(node.clone(), Some(owned)))
+        });
         let revisions = s
             .revisions
             .take()
@@ -358,8 +361,11 @@ mod tests {
             health_rev: Some(2),
             ..Default::default()
         };
-        assert!(slot.push_sessions(vec![info("a", 10)]));
-        assert!(slot.push_sessions(vec![info("a", 20), info("b", 30)]));
+        assert!(slot.push_sessions(vec![std::sync::Arc::new(info("a", 10))]));
+        assert!(slot.push_sessions(vec![
+            std::sync::Arc::new(info("a", 20)),
+            std::sync::Arc::new(info("b", 30)),
+        ]));
         assert!(slot.push_revisions(rev1));
         assert!(slot.push_revisions(rev2));
 
@@ -396,7 +402,7 @@ mod tests {
         };
 
         // Pre-outage snapshot/revisions are discarded when the connection drops.
-        assert!(slot.push_sessions(vec![info("stale", 1)]));
+        assert!(slot.push_sessions(vec![std::sync::Arc::new(info("stale", 1))]));
         assert!(slot.push_revisions(stale_rev));
         assert!(slot.push_down());
         let [down, sessions, revisions] = slot.take_batch(&node);
@@ -409,7 +415,7 @@ mod tests {
 
         // If reconnect pushes data before the consumer drains `down`, `down` is emitted first.
         assert!(slot.push_down());
-        assert!(slot.push_sessions(vec![info("fresh", 2)]));
+        assert!(slot.push_sessions(vec![std::sync::Arc::new(info("fresh", 2))]));
         assert!(slot.push_revisions(fresh_rev));
         let [down, sessions, revisions] = slot.take_batch(&node);
         assert!(matches!(
@@ -433,7 +439,7 @@ mod tests {
         assert!(!slot.is_closed());
         drop(guard);
         assert!(slot.is_closed());
-        assert!(!slot.push_sessions(vec![info("a", 1)]));
+        assert!(!slot.push_sessions(vec![std::sync::Arc::new(info("a", 1))]));
         assert!(!slot.push_revisions(protoagent_protocol::WatchRevisions::default()));
         assert!(!slot.push_down());
     }

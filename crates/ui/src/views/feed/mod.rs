@@ -51,7 +51,7 @@ use protoagent_ui_lib::termw::{
     is_image_path, resolve_read_target, CachedMd, CachedToolDiff, FEED_CACHE_WINDOW,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use theme::{
     CANVAS, DEPTH, FG, FG_2, FG_3, LINE, LINE_2, MONO, MONO_SEMI, OVERLAY, RAISED, R_L, R_M,
@@ -91,15 +91,311 @@ pub(super) struct FeedRenderCache {
     pub image_probes: HashMap<String, Option<iced::widget::image::Handle>>,
 }
 
-/// Whether a tool card is expanded given its completion/error state and manual toggle set.
-pub(super) fn is_tool_open(
-    pane: &TermScreen,
-    id: &str,
-    result: Option<&str>,
-    is_error: bool,
-) -> bool {
+/// Whether a tool card is expanded given its completion/error state and manual toggle state.
+pub(super) fn is_tool_open(toggled: bool, result: Option<&str>, is_error: bool) -> bool {
     let usual = result.is_none() || is_error;
-    usual != pane.toggled.contains(id)
+    usual != toggled
+}
+
+/// Owned snapshot of the small per-pane UI state read by feed card builders.
+/// Decoupled from composer fields (`draft_editor`, `files`, `commands`, `history`, etc.)
+/// so typing in the composer does not invalidate `iced::widget::lazy`.
+/// Cached as `Arc<CardViewState>` on [`TermScreen::card_state_cache`] and validated in-place
+/// with zero allocations so steady-state frames clone a single `Arc`.
+pub(crate) struct CardViewState {
+    session: SessionKey,
+    project_path: String,
+    toggled: BTreeSet<String>,
+    split_diffs: BTreeSet<String>,
+    stopping_tasks: BTreeSet<String>,
+    answered: BTreeSet<String>,
+    picks: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    rewind: Option<(String, Option<Value>)>,
+    /// Precomputed deterministic hash of all fields above.
+    state_hash: u64,
+}
+
+impl CardViewState {
+    fn from_pane(pane: &TermScreen) -> Self {
+        let session = pane.session.clone();
+        let project_path = pane.project.path.clone();
+        let toggled: BTreeSet<String> = pane.toggled.iter().cloned().collect();
+        let split_diffs: BTreeSet<String> = pane.split_diffs.iter().cloned().collect();
+        let stopping_tasks: BTreeSet<String> = pane.stopping_tasks.iter().cloned().collect();
+        let answered: BTreeSet<String> = pane.answered.iter().cloned().collect();
+        let picks: BTreeMap<String, BTreeMap<String, Vec<String>>> = pane
+            .picks
+            .iter()
+            .map(|(rid, qs)| {
+                (
+                    rid.clone(),
+                    qs.iter().map(|(q, v)| (q.clone(), v.clone())).collect(),
+                )
+            })
+            .collect();
+        let rewind = pane.rewind.clone();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        session.hash(&mut h);
+        project_path.hash(&mut h);
+        toggled.hash(&mut h);
+        split_diffs.hash(&mut h);
+        stopping_tasks.hash(&mut h);
+        answered.hash(&mut h);
+        picks.hash(&mut h);
+        match &rewind {
+            None => 0u8.hash(&mut h),
+            Some((uuid, dry)) => {
+                1u8.hash(&mut h);
+                uuid.hash(&mut h);
+                match dry {
+                    None => 0u8.hash(&mut h),
+                    Some(v) => {
+                        1u8.hash(&mut h);
+                        hash_json_value(v, &mut h);
+                    }
+                }
+            }
+        }
+        Self {
+            session,
+            project_path,
+            toggled,
+            split_diffs,
+            stopping_tasks,
+            answered,
+            picks,
+            rewind,
+            state_hash: h.finish(),
+        }
+    }
+
+    fn matches_pane(&self, pane: &TermScreen) -> bool {
+        self.session == pane.session
+            && self.project_path == pane.project.path
+            && self.toggled.len() == pane.toggled.len()
+            && self.toggled.iter().all(|k| pane.toggled.contains(k))
+            && self.split_diffs.len() == pane.split_diffs.len()
+            && self
+                .split_diffs
+                .iter()
+                .all(|k| pane.split_diffs.contains(k))
+            && self.stopping_tasks.len() == pane.stopping_tasks.len()
+            && self
+                .stopping_tasks
+                .iter()
+                .all(|k| pane.stopping_tasks.contains(k))
+            && self.answered.len() == pane.answered.len()
+            && self.answered.iter().all(|k| pane.answered.contains(k))
+            && self.picks.len() == pane.picks.len()
+            && self.picks.iter().all(|(rid, qs)| {
+                pane.picks.get(rid).is_some_and(|pqs| {
+                    qs.len() == pqs.len() && qs.iter().all(|(q, v)| pqs.get(q) == Some(v))
+                })
+            })
+            && self.rewind == pane.rewind
+    }
+
+    fn snapshot(pane: &TermScreen) -> Arc<Self> {
+        let mut guard = pane.card_state_cache.lock().unwrap();
+        if let Some(cached) = guard.as_ref() {
+            if cached.matches_pane(pane) {
+                return Arc::clone(cached);
+            }
+        }
+        let fresh = Arc::new(Self::from_pane(pane));
+        *guard = Some(Arc::clone(&fresh));
+        fresh
+    }
+}
+
+/// Read-only view of card UI state: either owned inside `iced::widget::lazy` or borrowed during
+/// live inline permission editing.
+#[derive(Clone, Copy)]
+pub(super) enum CardStateRef<'c> {
+    Borrowed {
+        pane: &'c TermScreen,
+        has_draft: bool,
+    },
+    Owned {
+        state: &'c CardViewState,
+        has_draft: bool,
+    },
+}
+
+impl<'c> CardStateRef<'c> {
+    pub(super) fn session(&self) -> &'c SessionKey {
+        match self {
+            Self::Borrowed { pane, .. } => &pane.session,
+            Self::Owned { state, .. } => &state.session,
+        }
+    }
+
+    pub(super) fn project_path(&self) -> &'c str {
+        match self {
+            Self::Borrowed { pane, .. } => &pane.project.path,
+            Self::Owned { state, .. } => &state.project_path,
+        }
+    }
+
+    pub(super) fn is_toggled(&self, id: &str) -> bool {
+        match self {
+            Self::Borrowed { pane, .. } => pane.toggled.contains(id),
+            Self::Owned { state, .. } => state.toggled.contains(id),
+        }
+    }
+
+    pub(super) fn is_tool_open(&self, id: &str, result: Option<&str>, is_error: bool) -> bool {
+        is_tool_open(self.is_toggled(id), result, is_error)
+    }
+
+    pub(super) fn is_split_diff(&self, id: &str) -> bool {
+        match self {
+            Self::Borrowed { pane, .. } => pane.split_diffs.contains(id),
+            Self::Owned { state, .. } => state.split_diffs.contains(id),
+        }
+    }
+
+    pub(super) fn is_stopping_task(&self, id: &str) -> bool {
+        match self {
+            Self::Borrowed { pane, .. } => pane.stopping_tasks.contains(id),
+            Self::Owned { state, .. } => state.stopping_tasks.contains(id),
+        }
+    }
+
+    pub(super) fn is_answered(&self, rid: &str) -> bool {
+        match self {
+            Self::Borrowed { pane, .. } => pane.answered.contains(rid),
+            Self::Owned { state, .. } => state.answered.contains(rid),
+        }
+    }
+
+    pub(super) fn picks(&self, rid: &str, question: &str) -> Option<&'c [String]> {
+        match self {
+            Self::Borrowed { pane, .. } => pane
+                .picks
+                .get(rid)
+                .and_then(|m| m.get(question))
+                .map(Vec::as_slice),
+            Self::Owned { state, .. } => state
+                .picks
+                .get(rid)
+                .and_then(|m| m.get(question))
+                .map(Vec::as_slice),
+        }
+    }
+
+    pub(super) fn rewind(&self) -> Option<&'c (String, Option<Value>)> {
+        match self {
+            Self::Borrowed { pane, .. } => pane.rewind.as_ref(),
+            Self::Owned { state, .. } => state.rewind.as_ref(),
+        }
+    }
+
+    pub(super) fn has_draft(&self) -> bool {
+        match self {
+            Self::Borrowed { has_draft, .. } | Self::Owned { has_draft, .. } => *has_draft,
+        }
+    }
+}
+
+/// Borrowed editor state present only while the user is actively editing a pending permission card.
+#[derive(Clone, Copy)]
+pub(super) struct LivePermEdit<'e> {
+    pub editing: &'e HashMap<String, iced::widget::text_editor::Content>,
+    pub keymap: &'e crate::keys_table::Keymap,
+    pub input_blocked: bool,
+}
+
+/// Dependency and payload for `iced::widget::lazy` isolating the feed card list from composer typing.
+struct FeedListDep {
+    state: Arc<CardViewState>,
+    has_draft: bool,
+    agent_kind: AgentKind,
+    controls: bool,
+    font_bits: u32,
+    width_bits: u32,
+    selection: Option<selectable::SelectionRange>,
+    gen: u64,
+    items_rev: u64,
+    skip: usize,
+    visible: Arc<[Item]>,
+    partial_cached: Option<Arc<CachedMd>>,
+    partial_rev: u64,
+    live: LivePhase,
+    queued_items: Vec<(u64, String)>,
+    cache: FeedRenderCache,
+    cache_sig: u64,
+}
+
+impl Hash for FeedListDep {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.state.state_hash.hash(h);
+        self.has_draft.hash(h);
+        self.agent_kind.hash(h);
+        self.controls.hash(h);
+        self.font_bits.hash(h);
+        self.width_bits.hash(h);
+        match self.selection {
+            None => 0u8.hash(h),
+            Some(sel) => {
+                1u8.hash(h);
+                sel.anchor.x.to_bits().hash(h);
+                sel.anchor.y.to_bits().hash(h);
+                sel.focus.x.to_bits().hash(h);
+                sel.focus.y.to_bits().hash(h);
+            }
+        }
+        self.gen.hash(h);
+        self.items_rev.hash(h);
+        self.skip.hash(h);
+        self.partial_cached.is_some().hash(h);
+        self.partial_rev.hash(h);
+        match &self.live {
+            LivePhase::Idle => 0u8.hash(h),
+            LivePhase::Requesting => 1u8.hash(h),
+            LivePhase::Compacting => 2u8.hash(h),
+            LivePhase::Thinking { tokens } => {
+                3u8.hash(h);
+                tokens.hash(h);
+            }
+            LivePhase::ToolInput { name } => {
+                4u8.hash(h);
+                name.hash(h);
+            }
+        }
+        self.queued_items.hash(h);
+        self.cache_sig.hash(h);
+    }
+}
+
+fn cache_signature(cache: &FeedRenderCache) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut md_keys: Vec<usize> = cache.md.keys().copied().collect();
+    md_keys.sort_unstable();
+    md_keys.hash(&mut h);
+    let mut diff_keys: Vec<usize> = cache.diffs.keys().copied().collect();
+    diff_keys.sort_unstable();
+    diff_keys.hash(&mut h);
+    let mut perm_md_keys: Vec<&str> = cache.perm_md.keys().map(String::as_str).collect();
+    perm_md_keys.sort_unstable();
+    perm_md_keys.hash(&mut h);
+    let mut perm_diff_keys: Vec<&str> = cache.perm_diffs.keys().map(String::as_str).collect();
+    perm_diff_keys.sort_unstable();
+    perm_diff_keys.hash(&mut h);
+    let mut img_entries: Vec<(&str, bool)> = cache
+        .image_probes
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.is_some()))
+        .collect();
+    img_entries.sort_unstable();
+    img_entries.hash(&mut h);
+    h.finish()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Counts how many times `build_cards` runs (to verify `lazy` skips rebuilds on composer typing).
+    pub(super) static CARD_LIST_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Zero-allocation content hash for pending permission file-edit diffs.
@@ -210,11 +506,26 @@ pub(crate) fn feed_pane<'a>(
     let mut partial_cached: Option<Arc<CachedMd>> = None;
     let mut partial_miss: Option<String> = None;
 
-    let (gen, skip, visible, facts, feed_cmds, feed_mcps, suggestion, live, queued_items) = {
+    let mut has_pending_perm = false;
+    let (
+        gen,
+        items_rev,
+        partial_rev,
+        skip,
+        visible,
+        facts,
+        feed_cmds,
+        feed_mcps,
+        suggestion,
+        live,
+        queued_items,
+    ) = {
         let mut f = feed.lock().unwrap();
         let (skip, visible) = f.visible_items(DRAWN);
         f.evict_before(skip);
         let gen = f.gen();
+        let items_rev = f.items_rev();
+        let partial_rev = f.partial_md_rev();
         let facts = {
             let fd = f.feed();
             (
@@ -272,7 +583,9 @@ pub(crate) fn feed_pane<'a>(
                     patch,
                     ..
                 } => {
-                    if !is_error && is_tool_open(pane, id, result.as_deref(), *is_error) {
+                    if !is_error
+                        && is_tool_open(pane.toggled.contains(id), result.as_deref(), *is_error)
+                    {
                         let patch_len = patch.len();
                         let has_result = result.is_some();
                         if let Some(entry) = f.diffs.get(&idx) {
@@ -305,6 +618,7 @@ pub(crate) fn feed_pane<'a>(
                 } if !pane.answered.contains(request_id)
                     && !pane.editing.contains_key(request_id) =>
                 {
+                    has_pending_perm = true;
                     if kind.resolve(tool_name) == ToolKind::Plan {
                         let plan_text = input["plan"].as_str().unwrap_or_default();
                         if !plan_text.is_empty() {
@@ -336,6 +650,8 @@ pub(crate) fn feed_pane<'a>(
         }
         (
             gen,
+            items_rev,
+            partial_rev,
             skip,
             visible,
             facts,
@@ -424,6 +740,7 @@ pub(crate) fn feed_pane<'a>(
         }
     }
 
+    let mut partial_rev = partial_rev;
     if !new_md.is_empty()
         || new_partial.is_some()
         || !new_diffs.is_empty()
@@ -436,7 +753,8 @@ pub(crate) fn feed_pane<'a>(
                 f.md.insert(idx, parsed);
             }
             if let Some(p) = new_partial {
-                f.partial_md = Some(p);
+                f.set_partial_md(p);
+                partial_rev = f.partial_md_rev();
             }
             for (idx, entry) in new_diffs {
                 f.diffs.insert(idx, entry);
@@ -450,125 +768,52 @@ pub(crate) fn feed_pane<'a>(
         }
     }
 
-    // Phase 3: build the entire iced widget tree with zero mutexes held.
-    let mut rendered: Vec<El> = Vec::with_capacity(visible.len() + 4);
-    if skip > 0 {
-        rendered.push(t(format!("{skip} earlier items"), fs(T_META), FG_3).into());
-    }
-    // Focus View: fold consecutive runs of 2+ tool calls (with interleaved Thinking traces)
-    // into a live activity card while running and a 1-line summary once settled.
-    let mut last_grouped_active = false;
-    let mut rel = 0usize;
-    while rel < visible.len() {
-        if is_activity_item(&visible[rel]) {
-            let start = rel;
-            let mut tool_count = 0usize;
-            while rel < visible.len() && is_activity_item(&visible[rel]) {
-                if is_tool_item(&visible[rel]) {
-                    tool_count += 1;
-                }
-                rel += 1;
-            }
-            if tool_count >= 2 {
-                if rel == visible.len()
-                    && visible[start..rel]
-                        .iter()
-                        .any(|it| matches!(it, Item::Tool { result: None, .. }))
-                {
-                    last_grouped_active = true;
-                }
-                rendered.push(activity_group(
-                    pane,
-                    skip + start,
-                    &visible[start..rel],
-                    &cache,
-                    agent_kind,
-                    caps.control_requests,
-                    keymap,
-                    input_blocked,
-                ));
-                continue;
-            }
-            rel = start;
-        }
-        let abs_idx = skip + rel;
-        let el = match &visible[rel] {
-            Item::Text { text } => {
-                if let Some(parsed) = cache.md.get(&abs_idx) {
-                    assistant_text(pane, abs_idx, parsed, text)
-                } else {
-                    let parsed = CachedMd::parse_with(text, highlight::code_block_spans);
-                    assistant_text(pane, abs_idx, &parsed, text)
-                }
-            }
-            other => item(
-                pane,
-                abs_idx,
-                other,
-                &cache,
-                agent_kind,
-                caps.control_requests,
+    // Phase 3: build the card list with zero mutexes held, isolated from composer typing via
+    // `iced::widget::lazy` whenever no inline permission editor is active.
+    let has_draft = has_pending_perm && !pane.draft.trim().is_empty();
+    let framed_col: El<'a> = if !pane.editing.is_empty() {
+        build_cards(
+            CardStateRef::Borrowed { pane, has_draft },
+            agent_kind,
+            caps.control_requests,
+            font,
+            width,
+            pane.feed_selection,
+            skip,
+            &visible,
+            partial_cached.as_deref(),
+            &live,
+            &queued_items,
+            &cache,
+            Some(LivePermEdit {
+                editing: &pane.editing,
                 keymap,
                 input_blocked,
-            ),
-        };
-        rendered.push(el);
-        rel += 1;
-    }
-    let suppress_live = last_grouped_active && matches!(live, LivePhase::ToolInput { .. });
-    if let Some(partial) = partial_cached {
-        rendered.push(render_cached_blocks(&pane.session.node, &partial));
-    } else if !suppress_live {
-        if let Some(live_line) = live_phase_line(&live) {
-            rendered.push(live_line);
-        }
-    }
-    for (id, q) in &queued_items {
-        let footer = row![
-            t("queued", fs(T_CAP), FG_3),
-            space::horizontal(),
-            icon_btn_s(
-                ICON_CLOSE,
-                Kind::Quiet,
-                Msg::Term(TermMsg::FeedDismissQueued(pane.session.clone(), *id)),
-            ),
-        ]
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
-        let bubble = container(
-            column![
-                selectable::selectable_rich(user_message_spans(q))
-                    .selection(current_selection())
-                    .size(fs(T_BODY))
-                    .wrapping(Wrapping::Word),
-                footer,
-            ]
-            .spacing(SP1),
+            }),
         )
-        .padding(Padding::from([SP2, SP3]))
-        .width(Length::FillPortion(4))
-        .style(|_| surface(RAISED, LINE, R_L));
-        rendered.push(
-            row![space::horizontal().width(Length::FillPortion(1)), bubble]
-                .width(Length::Fill)
-                .into(),
-        );
-    }
-    let items = rendered;
-
-    let feed_col = Column::with_children(items)
-        .spacing(SP3)
-        .width(Length::Fill);
-
-    let framed_col = container(container(feed_col).max_width(read_width()))
-        .width(Length::Fill)
-        .align_x(Alignment::Center)
-        .padding(Padding {
-            top: SP4,
-            right: SP4,
-            bottom: SP3,
-            left: SP4,
-        });
+    } else {
+        let cache_sig = cache_signature(&cache);
+        let dep = FeedListDep {
+            state: CardViewState::snapshot(pane),
+            has_draft,
+            agent_kind,
+            controls: caps.control_requests,
+            font_bits: font.to_bits(),
+            width_bits: width.to_bits(),
+            selection: pane.feed_selection,
+            gen,
+            items_rev,
+            skip,
+            visible,
+            partial_cached,
+            partial_rev,
+            live,
+            queued_items,
+            cache,
+            cache_sig,
+        };
+        iced::widget::lazy(dep, build_cards_lazy).into()
+    };
 
     let sel_key = pane.session.clone();
     let scroll_key = pane.session.clone();
@@ -614,6 +859,161 @@ pub(crate) fn feed_pane<'a>(
         .into()
 }
 
+fn build_cards_lazy(dep: &FeedListDep) -> El<'static> {
+    build_cards(
+        CardStateRef::Owned {
+            state: &dep.state,
+            has_draft: dep.has_draft,
+        },
+        dep.agent_kind,
+        dep.controls,
+        f32::from_bits(dep.font_bits),
+        f32::from_bits(dep.width_bits),
+        dep.selection,
+        dep.skip,
+        &dep.visible,
+        dep.partial_cached.as_deref(),
+        &dep.live,
+        &dep.queued_items,
+        &dep.cache,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cards<'c, 'e>(
+    ctx: CardStateRef<'c>,
+    agent_kind: AgentKind,
+    controls: bool,
+    font: f32,
+    width: f32,
+    selection: Option<selectable::SelectionRange>,
+    skip: usize,
+    visible: &[Item],
+    partial_cached: Option<&CachedMd>,
+    live: &LivePhase,
+    queued_items: &[(u64, String)],
+    cache: &FeedRenderCache,
+    live_edit: Option<LivePermEdit<'e>>,
+) -> El<'e> {
+    // Re-apply thread-locals inside `build_cards` because `iced::widget::lazy` invokes its view
+    // closure during `diff()` after `feed_pane()` has already returned.
+    LOOK.with(|l| l.set((font / theme::T_BODY, width)));
+    FEED_SELECTION.with(|s| s.set(selection));
+    #[cfg(test)]
+    CARD_LIST_BUILDS.with(|c| c.set(c.get() + 1));
+
+    let session = ctx.session();
+    let mut rendered: Vec<El<'e>> = Vec::with_capacity(visible.len() + 4);
+    if skip > 0 {
+        rendered.push(t(format!("{skip} earlier items"), fs(T_META), FG_3).into());
+    }
+    // Focus View: fold consecutive runs of 2+ tool calls (with interleaved Thinking traces)
+    // into a live activity card while running and a 1-line summary once settled.
+    let mut last_grouped_active = false;
+    let mut rel = 0usize;
+    while rel < visible.len() {
+        if is_activity_item(&visible[rel]) {
+            let start = rel;
+            let mut tool_count = 0usize;
+            while rel < visible.len() && is_activity_item(&visible[rel]) {
+                if is_tool_item(&visible[rel]) {
+                    tool_count += 1;
+                }
+                rel += 1;
+            }
+            if tool_count >= 2 {
+                if rel == visible.len()
+                    && visible[start..rel]
+                        .iter()
+                        .any(|it| matches!(it, Item::Tool { result: None, .. }))
+                {
+                    last_grouped_active = true;
+                }
+                rendered.push(activity_group(
+                    ctx,
+                    skip + start,
+                    &visible[start..rel],
+                    cache,
+                    agent_kind,
+                    controls,
+                    live_edit,
+                ));
+                continue;
+            }
+            rel = start;
+        }
+        let abs_idx = skip + rel;
+        let el = match &visible[rel] {
+            Item::Text { text } => {
+                if let Some(parsed) = cache.md.get(&abs_idx) {
+                    assistant_text(ctx, abs_idx, parsed, text)
+                } else {
+                    let parsed = CachedMd::parse_with(text, highlight::code_block_spans);
+                    assistant_text(ctx, abs_idx, &parsed, text)
+                }
+            }
+            other => item(ctx, abs_idx, other, cache, agent_kind, controls, live_edit),
+        };
+        rendered.push(el);
+        rel += 1;
+    }
+    let suppress_live = last_grouped_active && matches!(live, LivePhase::ToolInput { .. });
+    if let Some(partial) = partial_cached {
+        rendered.push(render_cached_blocks(&session.node, partial));
+    } else if !suppress_live {
+        if let Some(live_line) = live_phase_line(live) {
+            rendered.push(live_line);
+        }
+    }
+    for (id, q) in queued_items {
+        let footer = row![
+            t("queued", fs(T_CAP), FG_3),
+            space::horizontal(),
+            icon_btn_s(
+                ICON_CLOSE,
+                Kind::Quiet,
+                Msg::Term(TermMsg::FeedDismissQueued(session.clone(), *id)),
+            ),
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+        let bubble = container(
+            column![
+                selectable::selectable_rich(user_message_spans(q))
+                    .selection(current_selection())
+                    .size(fs(T_BODY))
+                    .wrapping(Wrapping::Word),
+                footer,
+            ]
+            .spacing(SP1),
+        )
+        .padding(Padding::from([SP2, SP3]))
+        .width(Length::FillPortion(4))
+        .style(|_| surface(RAISED, LINE, R_L));
+        rendered.push(
+            row![space::horizontal().width(Length::FillPortion(1)), bubble]
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+
+    let feed_col = Column::with_children(rendered)
+        .spacing(SP3)
+        .width(Length::Fill);
+
+    container(container(feed_col).max_width(read_width()))
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .padding(Padding {
+            top: SP4,
+            right: SP4,
+            bottom: SP3,
+            left: SP4,
+        })
+        .into()
+}
+
 /// Static status line while a turn streams before text arrives (`SYSTEM.md` §9: no animations).
 fn live_phase_line<'a>(phase: &LivePhase) -> Option<El<'a>> {
     let text = match phase {
@@ -633,9 +1033,14 @@ fn live_phase_line<'a>(phase: &LivePhase) -> Option<El<'a>> {
 }
 
 /// An assistant Markdown block with a Copy button (mouse selection is handled natively by `SelectionArea`).
-fn assistant_text<'a>(pane: &'a TermScreen, _idx: usize, cached: &CachedMd, raw: &str) -> El<'a> {
+fn assistant_text<'c, 'e>(
+    ctx: CardStateRef<'c>,
+    _idx: usize,
+    cached: &CachedMd,
+    raw: &str,
+) -> El<'e> {
     row![
-        container(render_cached_blocks(&pane.session.node, cached)).width(Length::Fill),
+        container(render_cached_blocks(&ctx.session().node, cached)).width(Length::Fill),
         icon_btn_s(
             ICON_COPY,
             Kind::Quiet,
@@ -1157,5 +1562,165 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lazy_isolates_card_list_from_composer_typing() {
+        let pk = ProjectKey::local("/proj");
+        let sk = pk.session("s-lazy");
+        let mut pane = TermScreen::new(pk, sk);
+        let ndjson = [
+            serde_json::json!({
+                "type": "assistant",
+                "message": { "content": [{ "type": "text", "text": "Hello from **lazy** feed." }] }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "assistant",
+                "message": {
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "t1",
+                        "name": "Bash",
+                        "input": { "command": "echo hi" }
+                    }]
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "user",
+                "message": {
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "t1",
+                        "content": "hi"
+                    }]
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        protoagent_ui_lib::termw::feed_chunks(&pane.shared, ndjson.as_bytes());
+
+        let kind = protoagent_core::agent::AgentKind::Claude;
+        let defaults = ComposerDefaults::default();
+        let keymap = crate::keys_table::Keymap::default();
+
+        let builds = || CARD_LIST_BUILDS.with(std::cell::Cell::get);
+
+        let mut tree = iced::advanced::widget::Tree::empty();
+        let mut frame = |p: &TermScreen| {
+            let el = feed_pane(p, false, kind, &defaults, 13.0, 820.0, &keymap, false);
+            tree.diff(el.as_widget());
+        };
+
+        let before = builds();
+        frame(&pane);
+        let after_mount = builds();
+        assert_eq!(after_mount - before, 1, "initial mount builds cards once");
+        let cached_state = Arc::clone(
+            pane.card_state_cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("card_state_cache populated"),
+        );
+
+        // Typing in the composer must not rebuild the card list or reallocate CardViewState.
+        pane.set_draft("hello world");
+        frame(&pane);
+        pane.set_draft("hello world, still typing a longer prompt…");
+        frame(&pane);
+        assert_eq!(
+            builds(),
+            after_mount,
+            "composer typing must not rebuild lazy feed card list"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &cached_state,
+                pane.card_state_cache.lock().unwrap().as_ref().unwrap()
+            ),
+            "composer typing must reuse cached Arc<CardViewState>"
+        );
+
+        // Toggling a tool card must invalidate both the cached Arc<CardViewState> and lazy list.
+        pane.toggled.insert("t1".into());
+        frame(&pane);
+        assert_eq!(
+            builds() - after_mount,
+            1,
+            "toggling a tool card must rebuild the feed card list"
+        );
+        assert!(
+            !Arc::ptr_eq(
+                &cached_state,
+                pane.card_state_cache.lock().unwrap().as_ref().unwrap()
+            ),
+            "toggling a tool card must replace cached Arc<CardViewState>"
+        );
+    }
+
+    #[test]
+    fn lazy_rebuilds_once_when_draft_toggles_with_pending_permission() {
+        let pk = ProjectKey::local("/proj");
+        let sk = pk.session("s-lazy-perm");
+        let mut pane = TermScreen::new(pk, sk);
+        let ndjson = serde_json::json!({
+            "type": "control_request",
+            "request_id": "req-1",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "Bash",
+                "input": { "command": "ls" }
+            }
+        })
+        .to_string()
+            + "\n";
+        protoagent_ui_lib::termw::feed_chunks(&pane.shared, ndjson.as_bytes());
+
+        let kind = protoagent_core::agent::AgentKind::Claude;
+        let defaults = ComposerDefaults::default();
+        let keymap = crate::keys_table::Keymap::default();
+        let builds = || CARD_LIST_BUILDS.with(std::cell::Cell::get);
+
+        let mut tree = iced::advanced::widget::Tree::empty();
+        let mut frame = |p: &TermScreen| {
+            let el = feed_pane(p, false, kind, &defaults, 13.0, 820.0, &keymap, false);
+            tree.diff(el.as_widget());
+        };
+
+        let before = builds();
+        frame(&pane);
+        let after_mount = builds();
+        assert_eq!(after_mount - before, 1);
+        let cached_state = Arc::clone(
+            pane.card_state_cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("card_state_cache populated"),
+        );
+
+        // First non-whitespace char switches "Deny" -> "Deny, tell Claude" once
+        // without reallocating Arc<CardViewState>.
+        pane.set_draft("n");
+        frame(&pane);
+        let after_first = builds();
+        assert_eq!(after_first - after_mount, 1);
+        assert!(Arc::ptr_eq(
+            &cached_state,
+            pane.card_state_cache.lock().unwrap().as_ref().unwrap()
+        ));
+
+        // Further keystrokes keep `has_draft == true`, so the card list stays cached.
+        pane.set_draft("no, please use another flag");
+        frame(&pane);
+        assert_eq!(builds(), after_first);
+        assert!(Arc::ptr_eq(
+            &cached_state,
+            pane.card_state_cache.lock().unwrap().as_ref().unwrap()
+        ));
     }
 }
