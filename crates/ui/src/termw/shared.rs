@@ -65,7 +65,7 @@ pub struct Link {
 
 /// Shared terminal state (accessed by the UI thread and view via Arc<Mutex>).
 pub struct TermShared {
-    pub term: Term<Clip>,
+    term: Option<Term<Clip>>,
     clip: Clip,
     parser: Processor<SyncTimer>,
     /// the grid's size: always the PTY's as the daemon last reported it (`set_pty`), so output
@@ -217,8 +217,8 @@ pub struct FeedBuf {
     visible_snapshot: Option<(usize, Arc<[protoagent_core::feed::Item]>)>,
     /// Pre-parsed and pre-highlighted GFM Markdown of text items by index.
     pub md: std::collections::HashMap<usize, Arc<CachedMd>>,
-    /// Cached parse/highlight of the live streaming `feed.partial` buffer.
-    pub partial_md: Option<(String, Arc<CachedMd>)>,
+    /// Cached parse/highlight of the live streaming `feed.partial` buffer with its last parse time.
+    pub partial_md: Option<(String, std::time::Instant, Arc<CachedMd>)>,
     /// Precomputed diffs for expanded tool call cards, keyed by item index.
     pub diffs: std::collections::HashMap<usize, CachedToolDiff>,
     /// Cached parsed Markdown for pending `ExitPlanMode` permission cards, keyed by `request_id`.
@@ -429,7 +429,7 @@ impl TermShared {
         let dim = Dim { cols, rows };
         let clip = Clip::default();
         Self {
-            term: Self::fresh_term(&dim, &clip),
+            term: None,
             clip,
             parser: Processor::new(),
             dim,
@@ -446,6 +446,32 @@ impl TermShared {
         }
     }
 
+    /// Returns a reference to the VT terminal grid if it has been allocated.
+    pub fn term(&self) -> Option<&Term<Clip>> {
+        self.term.as_ref()
+    }
+
+    /// Returns a mutable reference to the VT terminal grid, allocating it lazily at `self.dim`
+    /// if it has not been created yet or was dropped for a headless feed pane.
+    pub fn term_mut(&mut self) -> &mut Term<Clip> {
+        let dim = self.dim;
+        let clip = &self.clip;
+        self.term
+            .get_or_insert_with(|| Self::fresh_term(&dim, clip))
+    }
+
+    /// Sets whether this pane renders the structured headless feed (`true`) or the VT grid (`false`).
+    /// Entering feed mode drops any allocated `alacritty_terminal::Term` and its scrollback history.
+    pub fn set_feed_view(&mut self, feed: bool) {
+        self.feed_view = Some(feed);
+        if feed && self.term.is_some() {
+            self.term = None;
+            self.parser = Processor::new();
+            self.hover_link = None;
+            self.touch();
+        }
+    }
+
     pub(super) fn touch(&mut self) {
         self.gen = self.gen.wrapping_add(1);
     }
@@ -459,7 +485,11 @@ impl TermShared {
         fresh.set_image_context(project_path, is_local);
         *f = fresh;
         drop(f);
-        self.term = Self::fresh_term(&self.dim, &self.clip);
+        if self.feed_view == Some(true) {
+            self.term = None;
+        } else if self.term.is_some() {
+            self.term = Some(Self::fresh_term(&self.dim, &self.clip));
+        }
         self.parser = Processor::new();
         self.hover_link = None;
         // A fresh `TailEnd` follows the Gap snapshot replay.
@@ -560,7 +590,11 @@ impl TermShared {
     /// Applies a synchronized update whose ESU never came; true if the screen changed.
     pub fn expire_sync(&mut self) -> bool {
         if self.sync_deadline().is_some_and(|t| t <= Instant::now()) {
-            self.parser.stop_sync(&mut self.term);
+            if let Some(term) = self.term.as_mut() {
+                self.parser.stop_sync(term);
+            } else {
+                self.parser = Processor::new();
+            }
             self.touch();
             return true;
         }
@@ -574,15 +608,23 @@ impl TermShared {
 
     pub fn feed(&mut self, data: &[u8]) {
         let t = Instant::now();
-        self.parser.advance(&mut self.term, data);
+        let dim = self.dim;
+        let clip = &self.clip;
+        let term = self
+            .term
+            .get_or_insert_with(|| Self::fresh_term(&dim, clip));
+        self.parser.advance(term, data);
         prof::add(&prof::FEED_NS, t);
         prof::FEED_BYTES.fetch_add(data.len() as u64, prof::R);
         self.touch();
     }
 
     pub fn scroll_to_bottom(&mut self) {
-        if self.term.grid().display_offset() != 0 {
-            self.term.scroll_display(Scroll::Bottom);
+        let Some(term) = self.term.as_mut() else {
+            return;
+        };
+        if term.grid().display_offset() != 0 {
+            term.scroll_display(Scroll::Bottom);
             self.touch();
         }
     }
@@ -590,9 +632,12 @@ impl TermShared {
     /// Scrolls the view; false when it was already at that end (alacritty clamps), so
     /// momentum scrolling at the bottom builds no new frame.
     pub fn scroll_display(&mut self, lines: i32) -> bool {
-        let before = self.term.grid().display_offset();
-        self.term.scroll_display(Scroll::Delta(lines));
-        let moved = self.term.grid().display_offset() != before;
+        let Some(term) = self.term.as_mut() else {
+            return false;
+        };
+        let before = term.grid().display_offset();
+        term.scroll_display(Scroll::Delta(lines));
+        let moved = term.grid().display_offset() != before;
         if moved {
             self.touch();
         }
@@ -601,7 +646,9 @@ impl TermShared {
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
         self.dim = Dim { cols, rows };
-        self.term.resize(Dim { cols, rows });
+        if let Some(term) = self.term.as_mut() {
+            term.resize(Dim { cols, rows });
+        }
         self.touch();
     }
 
@@ -614,7 +661,7 @@ impl TermShared {
     }
 
     pub fn mode(&self) -> TermMode {
-        *self.term.mode()
+        self.term.as_ref().map_or(TermMode::empty(), |t| *t.mode())
     }
 
     /// Modes the key encoder needs (DECCKM, kitty keyboard flags).
@@ -650,25 +697,35 @@ impl TermShared {
             Side::Left,
         );
         sel.update(GPoint::new(Line(row as i32), Column(to)), Side::Right);
-        self.term.selection = Some(sel);
+        self.term_mut().selection = Some(sel);
         self.touch();
     }
 
     /// Selected text (Ctrl+Shift+C).
     pub fn selection_text(&self) -> Option<String> {
-        self.term.selection_to_string().filter(|s| !s.is_empty())
+        self.term
+            .as_ref()?
+            .selection_to_string()
+            .filter(|s| !s.is_empty())
     }
 
     pub fn clear_selection(&mut self) {
-        if self.term.selection.take().is_some() {
+        if self
+            .term
+            .as_mut()
+            .is_some_and(|t| t.selection.take().is_some())
+        {
             self.touch();
         }
     }
 
     fn wraps(&self, row: usize) -> bool {
-        let line = Line(row as i32 - self.term.grid().display_offset() as i32);
+        let Some(term) = self.term.as_ref() else {
+            return false;
+        };
+        let line = Line(row as i32 - term.grid().display_offset() as i32);
         self.dim.cols > 0
-            && self.term.grid()[line][Column(self.dim.cols - 1)]
+            && term.grid()[line][Column(self.dim.cols - 1)]
                 .flags
                 .contains(Flags::WRAPLINE)
     }
@@ -676,6 +733,9 @@ impl TermShared {
     /// Logical line around `row` (wrapped screen rows joined):
     /// text + (row, col) of each character.
     fn logical_line(&self, row: usize) -> (String, Vec<(usize, usize)>) {
+        let Some(term) = self.term.as_ref() else {
+            return (String::new(), Vec::new());
+        };
         let mut first = row;
         while first > 0 && self.wraps(first - 1) {
             first -= 1;
@@ -684,9 +744,9 @@ impl TermShared {
         let mut pos = Vec::new();
         let mut r = first;
         loop {
-            let line = Line(r as i32 - self.term.grid().display_offset() as i32);
+            let line = Line(r as i32 - term.grid().display_offset() as i32);
             for c in 0..self.dim.cols {
-                let cell = &self.term.grid()[line][Column(c)];
+                let cell = &term.grid()[line][Column(c)];
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                     continue;
                 }
@@ -703,16 +763,17 @@ impl TermShared {
 
     /// OSC 8 hyperlink under `(row, col)`, with every cell sharing its `(id, uri)` on screen.
     fn osc8_link_at(&self, row: usize, col: usize) -> Option<Link> {
+        let term = self.term.as_ref()?;
         if col >= self.dim.cols {
             return None;
         }
-        let offset = self.term.grid().display_offset() as i32;
+        let offset = term.grid().display_offset() as i32;
         let cell_link = |r: usize, c: usize| {
             let line = Line(r as i32 - offset);
-            let cell = &self.term.grid()[line][Column(c)];
+            let cell = &term.grid()[line][Column(c)];
             cell.hyperlink().or_else(|| {
                 (c > 0 && cell.flags.contains(Flags::WIDE_CHAR_SPACER))
-                    .then(|| self.term.grid()[line][Column(c - 1)].hyperlink())
+                    .then(|| term.grid()[line][Column(c - 1)].hyperlink())
                     .flatten()
             })
         };
@@ -744,7 +805,7 @@ impl TermShared {
 
     /// Full URL under cell (row, col), even if wrapped across multiple rows.
     pub fn link_at(&self, row: usize, col: usize) -> Option<Link> {
-        if row >= self.dim.rows {
+        if self.term.is_none() || row >= self.dim.rows {
             return None;
         }
         if let Some(link) = self.osc8_link_at(row, col) {

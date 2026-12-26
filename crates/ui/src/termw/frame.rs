@@ -34,11 +34,16 @@ pub(super) struct Snapshot {
 
 impl Snapshot {
     pub(super) fn capture(&mut self, s: &TermShared, rows: usize) {
-        let rc = s.term.renderable_content();
+        self.cells.clear();
+        let Some(term) = s.term() else {
+            self.display_offset = 0;
+            self.selection = None;
+            return;
+        };
+        let rc = term.renderable_content();
         // a PTY taller than the pane: its top rows fall above row 0 and are skipped
         self.display_offset = rc.display_offset as i32 - s.crop() as i32;
         self.selection = rc.selection;
-        self.cells.clear();
         for indexed in rc.display_iter {
             let point = indexed.point;
             let vrow = point.line.0 + self.display_offset;

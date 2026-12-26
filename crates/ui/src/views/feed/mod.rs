@@ -227,12 +227,17 @@ pub(crate) fn feed_pane<'a>(
         let feed_mcps = f.feed().mcp_servers.clone();
         let suggestion = f.feed().prompt_suggestion.clone();
         let live = f.feed().live.clone();
+        const PARTIAL_MD_INTERVAL: std::time::Duration = std::time::Duration::from_millis(80);
         if !f.feed().partial.is_empty() {
-            if let Some((ref raw, ref arc)) = f.partial_md {
+            if let Some((ref raw, last_parsed, ref arc)) = f.partial_md {
                 if raw == &f.feed().partial {
                     partial_cached = Some(Arc::clone(arc));
-                } else {
+                } else if last_parsed.elapsed() >= PARTIAL_MD_INTERVAL
+                    || f.feed().partial.ends_with('\n')
+                {
                     partial_miss = Some(f.feed().partial.clone());
+                } else {
+                    partial_cached = Some(Arc::clone(arc));
                 }
             } else {
                 partial_miss = Some(f.feed().partial.clone());
@@ -351,11 +356,11 @@ pub(crate) fn feed_pane<'a>(
             new_md.push((idx, parsed));
         }
     }
-    let mut new_partial: Option<(String, Arc<CachedMd>)> = None;
+    let mut new_partial: Option<(String, std::time::Instant, Arc<CachedMd>)> = None;
     if let Some(raw) = partial_miss {
         let parsed = Arc::new(CachedMd::parse_with(&raw, highlight::code_block_spans));
         partial_cached = Some(Arc::clone(&parsed));
-        new_partial = Some((raw, parsed));
+        new_partial = Some((raw, std::time::Instant::now(), parsed));
     }
     let mut new_diffs: Vec<(usize, CachedToolDiff)> = Vec::with_capacity(diff_misses.len());
     for idx in diff_misses {

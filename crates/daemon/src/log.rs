@@ -190,6 +190,7 @@ impl RotatingLog {
 
     /// Reads the recorded segment lengths into a single byte vector (oldest first). Returns
     /// `None` if a segment vanished or shrank concurrently (e.g. rotated mid-read).
+    #[cfg(test)]
     pub fn read_segments(segments: &[(PathBuf, u64)]) -> Option<Vec<u8>> {
         let total: usize = segments
             .iter()
@@ -204,6 +205,28 @@ impl RotatingLog {
             off += len;
         }
         Some(out)
+    }
+
+    /// Streams the recorded segment lengths (oldest first) in 64 KiB chunks to `on_chunk`.
+    /// Returns `None` if a segment vanished or shrank concurrently (e.g. rotated mid-read).
+    pub fn stream_segments(
+        segments: &[(PathBuf, u64)],
+        mut on_chunk: impl FnMut(&[u8]),
+    ) -> Option<()> {
+        use std::io::Read;
+        const CHUNK_SIZE: usize = 64 * 1024;
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        for (path, len) in segments {
+            let mut f = std::fs::File::open(path).ok()?;
+            let mut rem = *len;
+            while rem > 0 {
+                let take = rem.min(CHUNK_SIZE as u64) as usize;
+                f.read_exact(&mut buf[..take]).ok()?;
+                on_chunk(&buf[..take]);
+                rem -= take as u64;
+            }
+        }
+        Some(())
     }
 
     /// History tail: flushes pending buffered writes, then returns the last `limit` bytes
@@ -410,6 +433,47 @@ mod tests {
             RotatingLog::read_segments(&segs).unwrap(),
             b"small-buffered-write\nsecond-line\n"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_segments_reads_across_segments_and_fails_on_missing_or_short() {
+        let dir = std::env::temp_dir().join(format!("pa-log-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seg1 = dir.join("seg1.log");
+        let seg2 = dir.join("seg2.log");
+        let data1 = vec![b'a'; 70 * 1024];
+        let data2 = b"tail-bytes".to_vec();
+        std::fs::write(&seg1, &data1).unwrap();
+        std::fs::write(&seg2, &data2).unwrap();
+
+        let segs = vec![
+            (seg1.clone(), data1.len() as u64),
+            (seg2.clone(), data2.len() as u64),
+        ];
+        let mut collected = Vec::new();
+        let mut chunks = 0usize;
+        assert_eq!(
+            RotatingLog::stream_segments(&segs, |c| {
+                chunks += 1;
+                collected.extend_from_slice(c);
+            }),
+            Some(())
+        );
+        assert!(chunks >= 3, "expected multiple chunks, got {chunks}");
+        let mut expected = data1;
+        expected.extend_from_slice(&data2);
+        assert_eq!(collected, expected);
+
+        // Missing segment returns None.
+        let missing = vec![(dir.join("missing.log"), 4)];
+        assert_eq!(RotatingLog::stream_segments(&missing, |_| {}), None);
+
+        // Truncated/short segment returns None.
+        let short = vec![(seg2, (data2.len() + 1) as u64)];
+        assert_eq!(RotatingLog::stream_segments(&short, |_| {}), None);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

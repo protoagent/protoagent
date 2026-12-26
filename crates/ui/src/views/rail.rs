@@ -540,24 +540,25 @@ fn rail_entries<'a>(
 ) -> Vec<RailEntry<'a>> {
     let runs: &[protoagent_core::pipeline::Run] =
         app.states.get(key).map_or(&[], |p| p.runs.as_slice());
+    let run_map: std::collections::HashMap<&str, &protoagent_core::pipeline::Run> =
+        runs.iter().map(|r| (r.id.as_str(), r)).collect();
     let mut out = Vec::with_capacity(sessions.len());
-    let mut seen: Vec<&str> = Vec::new();
-    for a in &sessions {
+    let mut group_idx: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for a in sessions {
         if a.run.is_empty() {
             out.push(RailEntry::Session(a));
             continue;
         }
-        if seen.contains(&a.run.as_str()) {
+        if let Some(&idx) = group_idx.get(a.run.as_str()) {
+            if let Some(RailEntry::Run(_, _, steps)) = out.get_mut(idx) {
+                steps.push(a);
+            }
             continue;
         }
-        seen.push(&a.run);
-        let run = runs.iter().find(|r| r.id == a.run);
-        let steps: Vec<&'a Assignment> = sessions
-            .iter()
-            .copied()
-            .filter(|x| x.run == a.run)
-            .collect();
-        out.push(RailEntry::Run(run, &a.run, steps));
+        let idx = out.len();
+        group_idx.insert(a.run.as_str(), idx);
+        let run = run_map.get(a.run.as_str()).copied();
+        out.push(RailEntry::Run(run, &a.run, vec![a]));
     }
     out
 }

@@ -72,6 +72,7 @@ impl InputQueue {
         self.reserve_with(len, |shared| {
             std::thread::Builder::new()
                 .name(self.thread_name.clone())
+                .stack_size(512 * 1024)
                 .spawn(move || shared.write_queued())
                 .map(drop)
         })

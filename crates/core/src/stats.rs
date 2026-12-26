@@ -261,12 +261,15 @@ impl IncrementalLoopScan {
             return LoopScan::default();
         };
         let head_changed = !self.head.is_empty() && {
-            let mut h = vec![0u8; self.head.len()];
-            f.read_exact_at(&mut h, 0).is_err() || h != self.head
+            let mut h = [0u8; LOOP_HEAD_LEN];
+            let n = self.head.len().min(LOOP_HEAD_LEN);
+            f.read_exact_at(&mut h[..n], 0).is_err() || h[..n] != self.head[..n]
         };
         if md.len() < self.offset || md.ino() != self.ino || head_changed {
             *self = Self::default();
             self.ino = md.ino();
+        } else if md.len() == self.offset {
+            return self.scan;
         }
         let mut tail = Vec::new();
         if f.seek(SeekFrom::Start(self.offset)).is_err() || f.read_to_end(&mut tail).is_err() {
@@ -297,17 +300,39 @@ pub fn loop_active(transcript: &str, idle: std::time::Duration) -> bool {
 }
 
 /// Total size of a file tree (bytes); symlinks are not followed.
+/// Bounded by depth and entry count so huge/deep directories cannot stall callers.
 pub fn dir_size(path: &std::path::Path) -> u64 {
+    const MAX_DEPTH: usize = 32;
+    const MAX_ENTRIES: usize = 100_000;
+    let mut remaining = MAX_ENTRIES;
+    dir_size_bounded(path, 0, MAX_DEPTH, &mut remaining)
+}
+
+fn dir_size_bounded(
+    path: &std::path::Path,
+    depth: usize,
+    max_depth: usize,
+    remaining: &mut usize,
+) -> u64 {
+    if depth >= max_depth || *remaining == 0 {
+        return 0;
+    }
     let Ok(rd) = std::fs::read_dir(path) else {
         return 0;
     };
-    rd.flatten()
-        .map(|e| match e.file_type() {
-            Ok(t) if t.is_dir() => dir_size(&e.path()),
+    let mut total = 0u64;
+    for e in rd.flatten() {
+        if *remaining == 0 {
+            break;
+        }
+        *remaining -= 1;
+        total += match e.file_type() {
+            Ok(t) if t.is_dir() => dir_size_bounded(&e.path(), depth + 1, max_depth, remaining),
             Ok(t) if t.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),
             _ => 0,
-        })
-        .sum()
+        };
+    }
+    total
 }
 
 pub fn append_run(path: &std::path::Path, run: &Run) -> Result<()> {
@@ -388,6 +413,27 @@ mod tests {
         let rewritten = r#"{"name":"CronCreate","input":{"recurring":true}}"#.to_string() + "\n";
         std::fs::write(&file, &rewritten).unwrap();
         assert_eq!(inc.update_file(&file), super::LoopScan::of(&rewritten));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dir_size_sums_nested_files_and_respects_bounds() {
+        let dir = std::env::temp_dir().join(format!("pa-dir-size-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let nested = dir.join("a").join("b");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(dir.join("root.bin"), [0u8; 5]).unwrap();
+        std::fs::write(nested.join("leaf.bin"), [0u8; 7]).unwrap();
+
+        assert_eq!(super::dir_size(&dir), 12);
+        let mut remaining = 100usize;
+        assert_eq!(super::dir_size_bounded(&dir, 0, 1, &mut remaining), 5);
+        let mut remaining = 0usize;
+        assert_eq!(super::dir_size_bounded(&dir, 0, 10, &mut remaining), 0);
+        // With a budget of 1 entry, only one child of `dir` is visited (filesystem order).
+        let mut remaining = 1usize;
+        assert!(super::dir_size_bounded(&dir, 0, 10, &mut remaining) <= 5);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

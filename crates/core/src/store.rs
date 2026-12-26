@@ -201,6 +201,18 @@ impl Store {
         })
     }
 
+    /// Opens a project store without creating `.protoagent/assignments` or touching `.gitignore`.
+    /// Intended for read paths such as `project::summaries`.
+    pub fn open_readonly(home: &Path, workdir: &str) -> Self {
+        let abs = std::fs::canonicalize(workdir).unwrap_or_else(|_| PathBuf::from(workdir));
+        let dir = abs.join(ASSIGNMENTS_DIR);
+        Self {
+            workdir: abs,
+            dir,
+            home: home.to_path_buf(),
+        }
+    }
+
     fn path(&self, id: &str) -> PathBuf {
         assignment_file(&self.workdir, id)
     }
@@ -214,8 +226,24 @@ impl Store {
     }
 
     pub fn list(&self) -> Result<Vec<Assignment>> {
+        use std::collections::HashMap;
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::{Mutex, OnceLock};
+        use std::time::{Duration, Instant, SystemTime};
+
+        type CacheEntry = ((SystemTime, u64, u64), Assignment, Instant);
+        const ASSIGNMENT_CACHE_MAX: usize = 2048;
+        const ASSIGNMENT_CACHE_IDLE: Duration = Duration::from_secs(600);
+        static ASSIGNMENT_CACHE: OnceLock<Mutex<HashMap<PathBuf, CacheEntry>>> = OnceLock::new();
+
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let cache = ASSIGNMENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         let mut out = Vec::new();
-        for e in std::fs::read_dir(&self.dir)?.flatten() {
+        for e in entries.flatten() {
             let p = e.path();
             if p.extension().and_then(|x| x.to_str()) != Some("json") {
                 continue;
@@ -226,8 +254,33 @@ impl Store {
             {
                 continue;
             }
+            let stamp = std::fs::metadata(&p)
+                .ok()
+                .and_then(|m| Some((m.modified().ok()?, m.len(), m.ino())));
+            if let Some(st) = stamp {
+                let mut map = cache.lock().unwrap();
+                if let Some((cached_stamp, cached_a, used)) = map.get_mut(&p) {
+                    if *cached_stamp == st {
+                        *used = Instant::now();
+                        if !cached_a.id.is_empty() {
+                            out.push(cached_a.clone());
+                        }
+                        continue;
+                    }
+                }
+            }
             if let Ok(d) = std::fs::read(&p) {
                 if let Ok(a) = serde_json::from_slice::<Assignment>(&d) {
+                    if let Some(st) = stamp {
+                        let mut map = cache.lock().unwrap();
+                        if map.len() >= ASSIGNMENT_CACHE_MAX && !map.contains_key(&p) {
+                            map.retain(|_, (_, _, used)| used.elapsed() < ASSIGNMENT_CACHE_IDLE);
+                            if map.len() >= ASSIGNMENT_CACHE_MAX {
+                                map.clear();
+                            }
+                        }
+                        map.insert(p, (st, a.clone(), Instant::now()));
+                    }
                     if !a.id.is_empty() {
                         out.push(a);
                     }
@@ -609,6 +662,51 @@ mod tests {
 
         let ids: Vec<String> = store.list().unwrap().into_iter().map(|a| a.id).collect();
         assert_eq!(ids, ["a5", "a3", "a4", "a2", "a1"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_readonly_skips_creating_dirs_and_list_tracks_saves() {
+        let root = std::env::temp_dir().join(format!(
+            "pa_store_ro_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let wd = std::fs::canonicalize(&repo)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let ro = Store::open_readonly(&home, &wd);
+        assert!(ro.list().unwrap().is_empty());
+        assert!(!repo.join(".protoagent").exists());
+
+        let rw = Store::open_in(&home, &wd).unwrap();
+        let mut a = Assignment {
+            id: "deadbeef".into(),
+            name: "first".into(),
+            workdir: wd.clone(),
+            created_at: "2026-12-01T00:00:00Z".into(),
+            ..Default::default()
+        };
+        rw.save(&a).unwrap();
+        assert_eq!(ro.list().unwrap()[0].name, "first");
+        // Second call hits the cache cleanly.
+        assert_eq!(ro.list().unwrap()[0].name, "first");
+
+        // Save with a longer name guarantees a new (mtime, size) stamp.
+        a.name = "updated-assignment-name".into();
+        rw.save(&a).unwrap();
+        assert_eq!(ro.list().unwrap()[0].name, "updated-assignment-name");
 
         let _ = std::fs::remove_dir_all(&root);
     }

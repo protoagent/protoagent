@@ -1009,7 +1009,7 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
     if let Some((p, a)) = found {
         let feed_buf = {
             let mut s = t.shared.lock().unwrap();
-            s.feed_view = Some(feed);
+            s.set_feed_view(feed);
             feed.then(|| std::sync::Arc::clone(&s.feed))
         };
         if let Some(feed_buf) = feed_buf {

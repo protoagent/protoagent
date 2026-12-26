@@ -208,7 +208,7 @@ fn a_gap_resets_the_screen_but_keeps_the_pane() {
         alacritty_terminal::index::Line(0),
         alacritty_terminal::index::Column(0),
     );
-    assert_eq!(s.term.grid()[origin].c, ' ', "screen reset");
+    assert_eq!(s.term().unwrap().grid()[origin].c, ' ', "screen reset");
     assert_eq!(
         (s.focused, s.visible, s.pending_pty),
         (false, false, Some((12, 4)))

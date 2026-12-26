@@ -297,16 +297,74 @@ pub fn subagents_for(kind: crate::agent::AgentKind, path: &std::path::Path) -> V
         .map_or_else(Vec::new, |t| t.subagents(path))
 }
 
+type FileStamp = Option<(std::time::SystemTime, u64)>;
+
+struct SubagentCacheEntry {
+    jsonl: (std::time::SystemTime, u64),
+    meta: FileStamp,
+    sub: Subagent,
+    used: std::time::Instant,
+}
+
+fn file_stamp(path: &std::path::Path) -> FileStamp {
+    let md = std::fs::metadata(path).ok()?;
+    Some((md.modified().ok()?, md.len()))
+}
+
 /// The subagents of the session whose transcript is `path` (`<session>/subagents/*.jsonl`,
-/// each with its `.meta.json`), oldest first.
+/// each with its `.meta.json`), oldest first. Results are cached per file by `(mtime, size)`
+/// so updating one active subagent does not re-read and re-parse all sibling transcripts.
 pub fn subagents(path: &std::path::Path) -> Vec<Subagent> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    const SUBAGENT_CACHE_MAX: usize = 512;
+    const SUBAGENT_CACHE_IDLE: Duration = Duration::from_secs(600);
+    static SUBAGENT_CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, SubagentCacheEntry>>> =
+        OnceLock::new();
+
+    let cache = SUBAGENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let files = crate::extract::transcript_files(path);
-    let mut out: Vec<Subagent> = (files.iter().skip(1))
+    let mut out: Vec<Subagent> = files
+        .iter()
+        .skip(1)
         .filter_map(|p| {
-            let meta = std::fs::read(p.with_extension("meta.json")).ok();
+            let meta_path = p.with_extension("meta.json");
+            let jsonl_stamp = file_stamp(p)?;
+            let meta_stamp = file_stamp(&meta_path);
+            {
+                let mut map = cache.lock().unwrap();
+                if let Some(entry) = map.get_mut(p) {
+                    if entry.jsonl == jsonl_stamp && entry.meta == meta_stamp {
+                        entry.used = Instant::now();
+                        return Some(entry.sub.clone());
+                    }
+                }
+            }
+            let meta = std::fs::read(&meta_path).ok();
             let meta = meta.and_then(|m| serde_json::from_slice(&m).ok());
             let data = std::fs::read_to_string(p).ok()?;
-            Some(Subagent::of(&data, &meta.unwrap_or_default()))
+            let sub = Subagent::of(&data, &meta.unwrap_or_default());
+            {
+                let mut map = cache.lock().unwrap();
+                if map.len() >= SUBAGENT_CACHE_MAX && !map.contains_key(p) {
+                    map.retain(|_, e| e.used.elapsed() < SUBAGENT_CACHE_IDLE);
+                    if map.len() >= SUBAGENT_CACHE_MAX {
+                        map.clear();
+                    }
+                }
+                map.insert(
+                    p.clone(),
+                    SubagentCacheEntry {
+                        jsonl: jsonl_stamp,
+                        meta: meta_stamp,
+                        sub: sub.clone(),
+                        used: Instant::now(),
+                    },
+                );
+            }
+            Some(sub)
         })
         .filter(|s| !s.at.is_empty())
         .collect();
@@ -1331,6 +1389,50 @@ mod tests {
         );
         std::fs::write(&file, rewritten).unwrap();
         assert_eq!(stream.update_file(&file).unwrap(), read(rewritten));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subagents_cache_hits_and_refreshes_only_changed_file() {
+        let dir = std::env::temp_dir().join(format!("pa-sub-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub_dir = dir.join("sess").join("subagents");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let main = dir.join("sess.jsonl");
+        std::fs::write(&main, "").unwrap();
+
+        let a_jsonl = sub_dir.join("agent-a.jsonl");
+        let a_meta = sub_dir.join("agent-a.meta.json");
+        let b_jsonl = sub_dir.join("agent-b.jsonl");
+        let line_a = r#"{"type":"user","isSidechain":true,"timestamp":"2026-01-01T00:00:01Z","message":{"content":"Task A"}}"#;
+        let line_b = r#"{"type":"user","isSidechain":true,"timestamp":"2026-01-01T00:00:02Z","message":{"content":"Task B"}}"#;
+        std::fs::write(&a_jsonl, format!("{line_a}\n")).unwrap();
+        std::fs::write(
+            &a_meta,
+            r#"{"description":"First A","agentType":"Explore"}"#,
+        )
+        .unwrap();
+        std::fs::write(&b_jsonl, format!("{line_b}\n")).unwrap();
+
+        let first = subagents(&main);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].text, "First A");
+        assert_eq!(first[0].commands, 0);
+        assert_eq!(first[1].text, "Task B");
+
+        // Second call with unchanged files hits the cache.
+        let second = subagents(&main);
+        assert_eq!(second, first);
+
+        // Append a completed tool call to agent-a only; agent-b stays intact and agent-a refreshes.
+        let cmd_a = r#"{"type":"assistant","isSidechain":true,"timestamp":"2026-01-01T00:00:03Z","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo test"}}]}}"#;
+        let res_a = r#"{"type":"user","isSidechain":true,"timestamp":"2026-01-01T00:00:04Z","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}"#;
+        std::fs::write(&a_jsonl, format!("{line_a}\n{cmd_a}\n{res_a}\n")).unwrap();
+        let third = subagents(&main);
+        assert_eq!(third.len(), 2);
+        assert_eq!(third[0].commands, 1);
+        assert_eq!(third[1], first[1]);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

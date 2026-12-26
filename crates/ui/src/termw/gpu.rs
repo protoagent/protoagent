@@ -224,17 +224,20 @@ fn build_frame(snap: &Snapshot, size: Size) -> Frame {
 /// Blinking shapes draw steady: a blink timer would repaint the whole window twice a second.
 fn cursor(s: &TermShared) -> Cursor {
     let mut out = Cursor::default();
+    let Some(term) = s.term() else {
+        return out;
+    };
     // what `renderable_content().cursor` computes, without its selection range (no vi mode here)
-    let mut point = s.term.grid().cursor.point;
-    if s.term.grid()[point].flags.contains(Flags::WIDE_CHAR_SPACER) {
+    let mut point = term.grid().cursor.point;
+    if term.grid()[point].flags.contains(Flags::WIDE_CHAR_SPACER) {
         point.column -= 1;
     }
-    let shape = if s.term.mode().contains(TermMode::SHOW_CURSOR) {
-        s.term.cursor_style().shape
+    let shape = if term.mode().contains(TermMode::SHOW_CURSOR) {
+        term.cursor_style().shape
     } else {
         CursorShape::Hidden
     };
-    let row = point.line.0 + s.term.grid().display_offset() as i32 - s.crop() as i32;
+    let row = point.line.0 + term.grid().display_offset() as i32 - s.crop() as i32;
     if shape == CursorShape::Hidden || row < 0 || row as usize >= s.rows() {
         return out;
     }
@@ -255,7 +258,7 @@ fn cursor(s: &TermShared) -> Cursor {
         ]),
         _ => {
             out.push(&[rect(x, y, cell_w(), cell_h(), Color { a: 0.85, ..c })]);
-            let ch = s.term.grid()[point].c;
+            let ch = term.grid()[point].c;
             if ch != ' ' && ch != '\0' {
                 out.glyph = Some(Glyph {
                     c: ch,

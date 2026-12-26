@@ -551,7 +551,7 @@ impl App {
                 let feed_buf = {
                     let mut s = t.shared.lock().unwrap();
                     if s.feed_view != Some(feed_on) {
-                        s.feed_view = Some(feed_on);
+                        s.set_feed_view(feed_on);
                     }
                     feed_on.then(|| std::sync::Arc::clone(&s.feed))
                 };

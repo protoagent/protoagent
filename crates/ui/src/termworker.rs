@@ -137,9 +137,9 @@ fn session_gone(attached: bool, waited: std::time::Duration) -> bool {
 /// Pause before the next attempt after a lost or refused connection.
 const RECONNECT: std::time::Duration = std::time::Duration::from_millis(1500);
 
-// Wake the UI at most once per FRAME (~120 window rebuilds/sec under heavy output, not per chunk);
+// Wake the UI at most once per FRAME (~60 window rebuilds/sec under heavy output, not per chunk);
 // the first chunk after idle (key echo) is sent immediately.
-const FRAME: std::time::Duration = std::time::Duration::from_millis(8);
+const FRAME: std::time::Duration = std::time::Duration::from_millis(16);
 
 /// Idle wait of a worker with nothing to do. A closed pane wakes it at once: the
 /// subscription's `Unregister` guard drops the command sender.
