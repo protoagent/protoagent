@@ -48,6 +48,10 @@ pub trait AgentBackend: Sync {
     fn transcript(&self) -> Option<&'static dyn TranscriptAdapter> {
         None
     }
+    /// On-disk session storage measurer for the inspector Resources tab.
+    fn storage(&self) -> Option<&'static dyn ClientStorage> {
+        self.transcript().map(TranscriptAdapter::storage)
+    }
     fn headless(&self) -> Option<&'static dyn HeadlessProtocol> {
         None
     }
@@ -125,7 +129,19 @@ pub trait ConversationStore: Sync {
         )
     }
 
-    fn transcript_path(&self, profile: &Profile, cwd: &str, session_id: &str) -> Option<PathBuf>;
+    /// Resolves the transcript path from raw `detect.dir` / `detect.db` settings when no full
+    /// [`Profile`] is available (e.g. daemon watchdog or fallback assignment lookup).
+    fn transcript_path_for_detect(
+        &self,
+        detect_dir: &str,
+        detect_db: &str,
+        cwd: &str,
+        session_id: &str,
+    ) -> Option<PathBuf>;
+
+    fn transcript_path(&self, profile: &Profile, cwd: &str, session_id: &str) -> Option<PathBuf> {
+        self.transcript_path_for_detect(&profile.detect.dir, &profile.detect.db, cwd, session_id)
+    }
 
     /// Cross-node conversation bundle export/import, if this store supports moving sessions.
     fn move_bundle(&self) -> Option<&'static dyn MoveBundle> {
@@ -175,6 +191,18 @@ pub trait TranscriptAdapter: Sync {
     /// Files whose `(mtime, size)` changes invalidate the cached [`Activity`] for `path`.
     fn activity_files(&self, path: &Path) -> Vec<PathBuf> {
         vec![path.to_path_buf()]
+    }
+
+    /// Returns `(total, active)` subagent counts updated within `active_within`,
+    /// or `None` if this backend does not track subagent counts for the watchdog.
+    fn subagent_counts(
+        &self,
+        _transcript: &Path,
+        _detect_db: &str,
+        _session_id: &str,
+        _active_within: std::time::Duration,
+    ) -> Option<(u64, u64)> {
+        None
     }
 
     fn storage(&self) -> &'static dyn ClientStorage;
@@ -510,5 +538,120 @@ mod tests {
         assert!(store_for_detect(DetectKind::Codex).is_some());
         assert!(store_for_detect(DetectKind::Sqlite).is_some());
         assert!(store_for_detect(DetectKind::None).is_none());
+    }
+
+    #[test]
+    fn backend_storage_matches_transcript_support() {
+        assert!(backend(AgentKind::Claude).storage().is_some());
+        assert!(backend(AgentKind::Agy).storage().is_some());
+        assert!(backend(AgentKind::Codex).storage().is_some());
+        assert!(backend(AgentKind::Opencode).storage().is_none());
+        assert!(backend(AgentKind::Generic).storage().is_none());
+    }
+
+    #[test]
+    fn backend_transcript_path_for_detect_dispatches_per_agent() {
+        let dir = std::env::temp_dir().join(format!(
+            "pa-backend-detect-{}-{}",
+            std::process::id(),
+            crate::time::unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let day = dir.join("2026/12/26");
+        std::fs::create_dir_all(&day).unwrap();
+        let rollout = day.join("rollout-2026-12-26-codex-b1.jsonl");
+        std::fs::write(
+            &rollout,
+            r#"{"type":"session_meta","payload":{"id":"codex-b1","cwd":"/repo"}}"#,
+        )
+        .unwrap();
+
+        let claude_path = backend(AgentKind::Claude)
+            .store()
+            .unwrap()
+            .transcript_path_for_detect("/cfg/{dir_dash}", "", "/repo", "sid-c1")
+            .unwrap();
+        assert_eq!(
+            claude_path,
+            crate::detect::claude_transcript("/cfg/{dir_dash}", "/repo", "sid-c1")
+        );
+
+        let agy_db = dir.join("conversation_summaries.db");
+        let agy_path = backend(AgentKind::Agy)
+            .store()
+            .unwrap()
+            .transcript_path_for_detect("", &agy_db.to_string_lossy(), "/repo", "sid-a1")
+            .unwrap();
+        assert_eq!(
+            agy_path,
+            dir.join("brain/sid-a1/.system_generated/logs/transcript.jsonl")
+        );
+
+        let codex_path = backend(AgentKind::Codex)
+            .store()
+            .unwrap()
+            .transcript_path_for_detect(&dir.to_string_lossy(), "", "/repo", "codex-b1");
+        assert_eq!(codex_path, Some(rollout));
+
+        assert_eq!(
+            backend(AgentKind::Opencode)
+                .store()
+                .unwrap()
+                .transcript_path_for_detect("", "", "/repo", "sid-o1"),
+            None
+        );
+        assert!(backend(AgentKind::Generic).store().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backend_subagent_counts_dispatches_per_agent() {
+        let dir = std::env::temp_dir().join(format!(
+            "pa-backend-subagents-{}-{}",
+            std::process::id(),
+            crate::time::unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let claude_transcript = dir.join("claude/sid.jsonl");
+        let sub_dir = crate::paths::claude_subagents_dir(&claude_transcript);
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(sub_dir.join("agent-1.jsonl"), b"{}\n").unwrap();
+
+        let counts = backend(AgentKind::Claude)
+            .transcript()
+            .unwrap()
+            .subagent_counts(
+                &claude_transcript,
+                "",
+                "sid",
+                std::time::Duration::from_secs(10),
+            );
+        assert_eq!(counts, Some((1, 1)));
+
+        let agy_db = dir.join("agy/conversation_summaries.db");
+        let agy_counts = backend(AgentKind::Agy)
+            .transcript()
+            .unwrap()
+            .subagent_counts(
+                &dir.join("agy/transcript.jsonl"),
+                &agy_db.to_string_lossy(),
+                "sid-a",
+                std::time::Duration::from_secs(10),
+            );
+        assert_eq!(agy_counts, Some((0, 0)));
+
+        let codex_counts = backend(AgentKind::Codex)
+            .transcript()
+            .unwrap()
+            .subagent_counts(
+                &dir.join("rollout.jsonl"),
+                "",
+                "sid-x",
+                std::time::Duration::from_secs(10),
+            );
+        assert_eq!(codex_counts, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

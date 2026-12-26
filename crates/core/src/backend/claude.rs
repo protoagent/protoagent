@@ -116,12 +116,14 @@ impl ConversationStore for ClaudeStore {
         detect::claude::session_turns(profile, sessions)
     }
 
-    fn transcript_path(&self, profile: &Profile, cwd: &str, session_id: &str) -> Option<PathBuf> {
-        Some(detect::claude_transcript(
-            &profile.detect.dir,
-            cwd,
-            session_id,
-        ))
+    fn transcript_path_for_detect(
+        &self,
+        detect_dir: &str,
+        _detect_db: &str,
+        cwd: &str,
+        session_id: &str,
+    ) -> Option<PathBuf> {
+        Some(detect::claude_transcript(detect_dir, cwd, session_id))
     }
 
     fn move_bundle(&self) -> Option<&'static dyn MoveBundle> {
@@ -440,6 +442,17 @@ impl TranscriptAdapter for ClaudeTranscript {
 
     fn activity_files(&self, path: &Path) -> Vec<PathBuf> {
         transcript_files(path)
+    }
+
+    fn subagent_counts(
+        &self,
+        transcript: &Path,
+        _detect_db: &str,
+        _session_id: &str,
+        active_within: std::time::Duration,
+    ) -> Option<(u64, u64)> {
+        let dir = crate::paths::claude_subagents_dir(transcript);
+        Some(crate::stats::subagent_counts(&dir, active_within))
     }
 
     fn storage(&self) -> &'static dyn ClientStorage {

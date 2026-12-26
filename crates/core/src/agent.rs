@@ -153,4 +153,13 @@ mod tests {
             assert!(!caps.effort_requires_model);
         }
     }
+
+    #[test]
+    fn config_client_name_maps_all_agent_kinds() {
+        assert_eq!(AgentKind::Claude.config_client_name(), "claude");
+        assert_eq!(AgentKind::Agy.config_client_name(), "agy");
+        assert_eq!(AgentKind::Codex.config_client_name(), "codex");
+        assert_eq!(AgentKind::Opencode.config_client_name(), "opencode");
+        assert_eq!(AgentKind::Generic.config_client_name(), "protoagent");
+    }
 }

@@ -135,9 +135,10 @@ impl ConversationStore for OpencodeStore {
         Vec::new()
     }
 
-    fn transcript_path(
+    fn transcript_path_for_detect(
         &self,
-        _profile: &Profile,
+        _detect_dir: &str,
+        _detect_db: &str,
         _cwd: &str,
         _session_id: &str,
     ) -> Option<PathBuf> {

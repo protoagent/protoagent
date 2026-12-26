@@ -260,6 +260,17 @@ impl AgentKind {
         }
     }
 
+    /// Canonical config/client owner identifier for this agent family (`"protoagent"` for `Generic`).
+    pub const fn config_client_name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Agy => "agy",
+            Self::Codex => "codex",
+            Self::Opencode => "opencode",
+            Self::Generic => "protoagent",
+        }
+    }
+
     /// Static domain capabilities of this agent family.
     pub const fn caps(self) -> &'static AgentCaps {
         match self {

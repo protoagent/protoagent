@@ -2013,26 +2013,14 @@ fn infer_profile_client(raw: &str) -> &'static str {
         if profile.name == "shell" {
             return "shell";
         }
-        return match profile.kind() {
-            AgentKind::Claude => "claude",
-            AgentKind::Agy => "agy",
-            AgentKind::Codex => "codex",
-            AgentKind::Opencode => "opencode",
-            AgentKind::Generic => "protoagent",
-        };
+        return profile.kind().config_client_name();
     }
     if let Ok(val) = toml::from_str::<toml::Value>(raw) {
         if let Some(name) = val.get("name").and_then(toml::Value::as_str) {
             if name == "shell" {
                 return "shell";
             }
-            return match AgentKind::from_name(name) {
-                AgentKind::Claude => "claude",
-                AgentKind::Agy => "agy",
-                AgentKind::Codex => "codex",
-                AgentKind::Opencode => "opencode",
-                AgentKind::Generic => "protoagent",
-            };
+            return AgentKind::from_name(name).config_client_name();
         }
     }
     "protoagent"
@@ -2844,5 +2832,31 @@ mod tests {
         assert!(first_evicted, "oldest entry should have been evicted");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn infer_profile_client_maps_profiles_and_fallbacks() {
+        assert_eq!(infer_profile_client(r#"name = "claude-alt""#), "claude");
+        assert_eq!(infer_profile_client(r#"name = "agy-fast""#), "agy");
+        assert_eq!(infer_profile_client(r#"name = "codex""#), "codex");
+        assert_eq!(infer_profile_client(r#"name = "opencode""#), "opencode");
+        assert_eq!(infer_profile_client(r#"name = "shell""#), "shell");
+        assert_eq!(infer_profile_client(r#"name = "custom""#), "protoagent");
+        assert_eq!(
+            infer_profile_client(
+                "name = \"my-wrapper\"\nfamily = \"codex\"\nlaunch = \"codex\"\n[detect]\nkind = \"none\"\n"
+            ),
+            "codex"
+        );
+        assert_eq!(
+            infer_profile_client("name = \"agy\"\nunknown_broken = [1, 2\n"),
+            "protoagent"
+        );
+        assert_eq!(infer_profile_client("not = valid = toml"), "protoagent");
+        assert_eq!(infer_profile_client("other = 123"), "protoagent");
+        assert_eq!(
+            infer_profile_client("name = \"claude\"\nfamily = 123\n"),
+            "claude"
+        );
     }
 }
