@@ -285,6 +285,7 @@ impl PtyChild {
         let stderr = child.stderr.take().expect("stderr is piped");
         std::thread::Builder::new()
             .name(format!("stderr-{pid}"))
+            .stack_size(512 * 1024)
             .spawn(move || {
                 read_bounded_lines(stderr, MAX_STDERR_LINE, &mut on_stderr);
             })?;

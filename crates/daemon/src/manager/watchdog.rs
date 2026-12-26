@@ -76,10 +76,19 @@ fn schedule_delayed_kill(child: Arc<PtyChild>, delay: Duration) {
     }
 }
 
-struct SlowBatch {
-    tick: u64,
+struct DiskBatch {
     storage_jobs: Vec<(Arc<Session>, String, String)>,
     wt_jobs: Vec<(Arc<Session>, PathBuf)>,
+}
+
+impl DiskBatch {
+    fn is_empty(&self) -> bool {
+        self.storage_jobs.is_empty() && self.wt_jobs.is_empty()
+    }
+}
+
+struct SlowBatch {
+    tick: u64,
     sub_jobs: Vec<(Arc<Session>, PathBuf)>,
     sub_agy_jobs: Vec<(Arc<Session>, PathBuf, String)>,
     codex_jobs: Vec<(Arc<Session>, String, String, String)>,
@@ -94,9 +103,7 @@ struct SlowBatch {
 
 impl SlowBatch {
     fn is_empty(&self) -> bool {
-        self.storage_jobs.is_empty()
-            && self.wt_jobs.is_empty()
-            && self.sub_jobs.is_empty()
+        self.sub_jobs.is_empty()
             && self.sub_agy_jobs.is_empty()
             && self.codex_jobs.is_empty()
             && self.loop_jobs.is_empty()
@@ -177,19 +184,17 @@ impl Manager {
         });
     }
 
-    /// Watchdog: fast 1 s metrics/flush/reclaim/exit-prune loop, handing slow disk-walk and
-    /// transcript jobs off to a separate `"watchdog-slow"` worker thread.
+    /// Watchdog: fast 1 s metrics/flush/reclaim/exit-prune loop, handing lightweight 2 s/10 s
+    /// transcript & subagent jobs to `"watchdog-slow"` and heavy storage/worktree walks to
+    /// `"watchdog-disk"` so slow `dir_size` walks never drop badge or artifact updates.
     pub(super) fn spawn_watchdog(&self) {
         let reg = self.reg.clone();
         let slow_reg = self.reg.clone();
-        let (slow_tx, slow_rx) = std::sync::mpsc::sync_channel::<SlowBatch>(1);
+        let (disk_tx, disk_rx) = std::sync::mpsc::sync_channel::<DiskBatch>(1);
         std::thread::Builder::new()
-            .name("watchdog-slow".into())
+            .name("watchdog-disk".into())
             .spawn(move || {
-                while let Ok(batch) = slow_rx.recv() {
-                    let mut badge_changed = false;
-                    let mut art_jobs = batch.art_jobs;
-                    let mut loop_jobs = batch.loop_jobs;
+                while let Ok(batch) = disk_rx.recv() {
                     for (s, cwd, agent_session_id) in batch.storage_jobs {
                         let ctx = protoagent_core::storage::SessionStorageCtx {
                             cwd: &cwd,
@@ -212,6 +217,17 @@ impl Manager {
                             s.info.lock().unwrap().worktree_bytes = n;
                         }
                     }
+                }
+            })
+            .ok();
+        let (slow_tx, slow_rx) = std::sync::mpsc::sync_channel::<SlowBatch>(1);
+        std::thread::Builder::new()
+            .name("watchdog-slow".into())
+            .spawn(move || {
+                while let Ok(batch) = slow_rx.recv() {
+                    let mut badge_changed = false;
+                    let mut art_jobs = batch.art_jobs;
+                    let mut loop_jobs = batch.loop_jobs;
                     for (s, detect_dir, sid, cwd) in batch.codex_jobs {
                         if let Some(t) =
                             protoagent_core::detect::codex_transcript_in(&detect_dir, &sid)
@@ -449,10 +465,15 @@ impl Manager {
                             }
                         }
                     }
-                    let batch = SlowBatch {
-                        tick,
+                    let disk_batch = DiskBatch {
                         storage_jobs,
                         wt_jobs,
+                    };
+                    if !disk_batch.is_empty() {
+                        let _ = disk_tx.try_send(disk_batch);
+                    }
+                    let batch = SlowBatch {
+                        tick,
                         sub_jobs,
                         sub_agy_jobs,
                         codex_jobs,

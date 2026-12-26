@@ -2260,13 +2260,34 @@ impl Default for Transcript {
 }
 
 fn merge_artifacts(dst: &mut Vec<Artifact>, src: &[Artifact]) {
+    if dst.len() <= 32 && src.len() <= 32 {
+        for a in src {
+            if let Some(existing) = dst.iter_mut().find(|e| e.url == a.url) {
+                existing.count += a.count;
+                existing.last_seen = a.last_seen.clone();
+                existing.created |= a.created;
+                existing.proven |= a.proven;
+            } else {
+                dst.push(a.clone());
+            }
+        }
+        return;
+    }
+    let mut index: HashMap<String, usize> = dst
+        .iter()
+        .enumerate()
+        .map(|(i, a)| (a.url.clone(), i))
+        .collect();
     for a in src {
-        if let Some(existing) = dst.iter_mut().find(|e| e.url == a.url) {
+        if let Some(&idx) = index.get(&a.url) {
+            let existing = &mut dst[idx];
             existing.count += a.count;
             existing.last_seen = a.last_seen.clone();
             existing.created |= a.created;
             existing.proven |= a.proven;
         } else {
+            let idx = dst.len();
+            index.insert(a.url.clone(), idx);
             dst.push(a.clone());
         }
     }
