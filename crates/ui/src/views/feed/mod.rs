@@ -300,6 +300,23 @@ pub(super) struct LivePermEdit<'e> {
     pub input_blocked: bool,
 }
 
+/// Shared rendering context threaded through feed card builders.
+#[derive(Clone, Copy)]
+pub(super) struct CardRenderCtx<'c, 'e> {
+    pub state: CardStateRef<'c>,
+    pub cache: &'c FeedRenderCache,
+    pub agent_kind: AgentKind,
+    pub controls: bool,
+    pub live_edit: Option<LivePermEdit<'e>>,
+}
+
+/// Display metrics for [`feed_pane`] (body font size in px and reading-column width; `0.0` = full).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FeedLook {
+    pub font: f32,
+    pub width: f32,
+}
+
 /// Dependency and payload for `iced::widget::lazy` isolating settled feed cards from composer
 /// typing and streaming tail updates (`partial_md`, `live`, `queued_items`).
 struct FeedListDep {
@@ -454,17 +471,17 @@ pub(super) fn read_width() -> f32 {
 pub(crate) use composer::ComposerDefaults;
 
 /// A headless session's pane body.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn feed_pane<'a>(
     pane: &'a TermScreen,
     busy: bool,
     agent_kind: AgentKind,
     defaults: &ComposerDefaults,
-    font: f32,
-    width: f32,
+    look: FeedLook,
     keymap: &'a crate::keys_table::Keymap,
     input_blocked: bool,
 ) -> El<'a> {
+    let font = look.font;
+    let width = look.width;
     let caps = agent_kind.caps();
     // every feed text size scales with the body size (`Prefs::feed_font`); width 0 is the pane
     let width = if width > 0.0 { width } else { f32::INFINITY };
@@ -749,21 +766,24 @@ pub(crate) fn feed_pane<'a>(
     let settled_col: Option<El<'a>> = if !has_settled {
         None
     } else if !pane.editing.is_empty() {
-        Some(build_settled_cards(
-            CardStateRef::Borrowed { pane, has_draft },
+        let rcx = CardRenderCtx {
+            state: CardStateRef::Borrowed { pane, has_draft },
+            cache: &cache,
             agent_kind,
-            caps.control_requests,
+            controls: caps.control_requests,
+            live_edit: Some(LivePermEdit {
+                editing: &pane.editing,
+                keymap,
+                input_blocked,
+            }),
+        };
+        Some(build_settled_cards(
+            rcx,
             font,
             width,
             pane.feed_selection,
             skip,
             &visible,
-            &cache,
-            Some(LivePermEdit {
-                editing: &pane.editing,
-                keymap,
-                input_blocked,
-            }),
         ))
     } else {
         let cache_sig = cache_signature(&cache);
@@ -857,20 +877,23 @@ pub(crate) fn feed_pane<'a>(
 }
 
 fn build_settled_cards_lazy(dep: &FeedListDep) -> El<'static> {
-    build_settled_cards(
-        CardStateRef::Owned {
+    let rcx = CardRenderCtx {
+        state: CardStateRef::Owned {
             state: &dep.state,
             has_draft: dep.has_draft,
         },
-        dep.agent_kind,
-        dep.controls,
+        cache: &dep.cache,
+        agent_kind: dep.agent_kind,
+        controls: dep.controls,
+        live_edit: None,
+    };
+    build_settled_cards(
+        rcx,
         f32::from_bits(dep.font_bits),
         f32::from_bits(dep.width_bits),
         dep.selection,
         dep.skip,
         &dep.visible,
-        &dep.cache,
-        None,
     )
 }
 
@@ -894,18 +917,13 @@ fn last_group_is_active(visible: &[Item]) -> bool {
     tool_count >= 2 && has_active
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_settled_cards<'c, 'e>(
-    ctx: CardStateRef<'c>,
-    agent_kind: AgentKind,
-    controls: bool,
+    rcx: CardRenderCtx<'c, 'e>,
     font: f32,
     width: f32,
     selection: Option<selectable::SelectionRange>,
     skip: usize,
     visible: &[Item],
-    cache: &FeedRenderCache,
-    live_edit: Option<LivePermEdit<'e>>,
 ) -> El<'e> {
     // Re-apply thread-locals inside `build_settled_cards` because `iced::widget::lazy` invokes
     // its view closure during `diff()` after `feed_pane()` has already returned.
@@ -932,15 +950,7 @@ fn build_settled_cards<'c, 'e>(
                 rel += 1;
             }
             if tool_count >= 2 {
-                rendered.push(activity_group(
-                    ctx,
-                    skip + start,
-                    &visible[start..rel],
-                    cache,
-                    agent_kind,
-                    controls,
-                    live_edit,
-                ));
+                rendered.push(activity_group(rcx, skip + start, &visible[start..rel]));
                 continue;
             }
             rel = start;
@@ -948,14 +958,14 @@ fn build_settled_cards<'c, 'e>(
         let abs_idx = skip + rel;
         let el = match &visible[rel] {
             Item::Text { text } => {
-                if let Some(parsed) = cache.md.get(&abs_idx) {
-                    assistant_text(ctx, abs_idx, parsed, text)
+                if let Some(parsed) = rcx.cache.md.get(&abs_idx) {
+                    assistant_text(rcx.state, abs_idx, parsed, text)
                 } else {
                     let parsed = CachedMd::parse_with(text, highlight::code_block_spans);
-                    assistant_text(ctx, abs_idx, &parsed, text)
+                    assistant_text(rcx.state, abs_idx, &parsed, text)
                 }
             }
-            other => item(ctx, abs_idx, other, cache, agent_kind, controls, live_edit),
+            other => item(rcx, abs_idx, other),
         };
         rendered.push(el);
         rel += 1;
@@ -1484,7 +1494,18 @@ mod tests {
         let keymap = crate::keys_table::Keymap::default();
 
         let render = |p: &TermScreen| {
-            let _ = feed_pane(p, false, kind, &defaults, 13.0, 820.0, &keymap, false);
+            let _ = feed_pane(
+                p,
+                false,
+                kind,
+                &defaults,
+                FeedLook {
+                    font: 13.0,
+                    width: 820.0,
+                },
+                &keymap,
+                false,
+            );
         };
 
         let before = diff::WORD_DIFF_CALLS.with(std::cell::Cell::get);
@@ -1559,7 +1580,18 @@ mod tests {
         let kind = protoagent_core::agent::AgentKind::Claude;
         let defaults = ComposerDefaults::default();
         let keymap = crate::keys_table::Keymap::default();
-        let _ = feed_pane(&pane, false, kind, &defaults, 13.0, 820.0, &keymap, false);
+        let _ = feed_pane(
+            &pane,
+            false,
+            kind,
+            &defaults,
+            FeedLook {
+                font: 13.0,
+                width: 820.0,
+            },
+            &keymap,
+            false,
+        );
 
         let still_cached = {
             let s = pane.shared.lock().unwrap();
@@ -1621,7 +1653,18 @@ mod tests {
 
         let mut tree = iced::advanced::widget::Tree::empty();
         let mut frame = |p: &TermScreen| {
-            let el = feed_pane(p, false, kind, &defaults, 13.0, 820.0, &keymap, false);
+            let el = feed_pane(
+                p,
+                false,
+                kind,
+                &defaults,
+                FeedLook {
+                    font: 13.0,
+                    width: 820.0,
+                },
+                &keymap,
+                false,
+            );
             tree.diff(el.as_widget());
         };
 
@@ -1697,7 +1740,18 @@ mod tests {
 
         let mut tree = iced::advanced::widget::Tree::empty();
         let mut frame = |p: &TermScreen| {
-            let el = feed_pane(p, false, kind, &defaults, 13.0, 820.0, &keymap, false);
+            let el = feed_pane(
+                p,
+                false,
+                kind,
+                &defaults,
+                FeedLook {
+                    font: 13.0,
+                    width: 820.0,
+                },
+                &keymap,
+                false,
+            );
             tree.diff(el.as_widget());
         };
 
@@ -1763,7 +1817,18 @@ mod tests {
 
         let mut tree = iced::advanced::widget::Tree::empty();
         let mut frame = |p: &TermScreen| {
-            let el = feed_pane(p, false, kind, &defaults, 13.0, 820.0, &keymap, false);
+            let el = feed_pane(
+                p,
+                false,
+                kind,
+                &defaults,
+                FeedLook {
+                    font: 13.0,
+                    width: 820.0,
+                },
+                &keymap,
+                false,
+            );
             tree.diff(el.as_widget());
         };
 

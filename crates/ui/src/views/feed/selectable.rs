@@ -7,8 +7,6 @@
 //! - [`SelectionArea`]: coordinator wrapping `feed_col` inside `scrollable`, scoped by [`SessionKey`].
 //! - [`CollectSelection`]: `widget::Operation` that gathers selected text across blocks in reading order.
 
-#![allow(dead_code)]
-
 use crate::SessionKey;
 use iced::advanced::graphics::text::{cosmic_text, Paragraph as GraphicsParagraph};
 use iced::advanced::layout::{self, Layout};
@@ -99,11 +97,13 @@ pub(crate) fn safe_slice(text: &str, range: Range<usize>) -> &str {
     text.get(start..end).unwrap_or("")
 }
 
+#[cfg(test)]
 fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
 /// Returns the byte range of the word surrounding `byte_idx` (for double-click selection).
+#[cfg(test)]
 pub(crate) fn word_bounds(text: &str, byte_idx: usize) -> Range<usize> {
     if text.is_empty() {
         return 0..0;
@@ -138,6 +138,7 @@ pub(crate) fn word_bounds(text: &str, byte_idx: usize) -> Range<usize> {
 }
 
 /// Returns the byte range of the line surrounding `byte_idx` (for triple-click selection).
+#[cfg(test)]
 pub(crate) fn line_bounds(text: &str, byte_idx: usize) -> Range<usize> {
     if text.is_empty() {
         return 0..0;
@@ -245,10 +246,6 @@ impl CollectSelection {
         }
     }
 
-    pub fn session(&self) -> &SessionKey {
-        &self.session
-    }
-
     pub fn push(&mut self, fragment: String) {
         if !fragment.is_empty() {
             self.fragments.push(fragment);
@@ -350,11 +347,6 @@ where
         self
     }
 
-    pub fn font(mut self, font: impl Into<Font>) -> Self {
-        self.font = Some(font.into());
-        self
-    }
-
     pub fn color(mut self, color: impl Into<Color>) -> Self {
         self.color = Some(color.into());
         self
@@ -362,11 +354,6 @@ where
 
     pub fn width(mut self, width: impl Into<Length>) -> Self {
         self.width = width.into();
-        self
-    }
-
-    pub fn height(mut self, height: impl Into<Length>) -> Self {
-        self.height = height.into();
         self
     }
 

@@ -6,19 +6,19 @@ use iced::widget::{column, row};
 
 /// A permission question: what the tool would do (Plan Mode Markdown card for `ExitPlanMode`,
 /// inline diff for file edits, highlighted command for Bash), and the action buttons.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn permission<'c, 'e>(
-    ctx: CardStateRef<'c>,
+    rcx: CardRenderCtx<'c, 'e>,
     request_id: &str,
     tool_name: &str,
     kind: ToolKind,
     input: &Value,
     suggestions: &Value,
     state: PermissionState,
-    cache: &FeedRenderCache,
-    agent_kind: AgentKind,
-    live_edit: Option<LivePermEdit<'e>>,
 ) -> El<'e> {
+    let ctx = rcx.state;
+    let cache = rcx.cache;
+    let agent_kind = rcx.agent_kind;
+    let live_edit = rcx.live_edit;
     let kind = kind.resolve(tool_name);
     let agent_name = agent_display_name(agent_kind);
     let state_line = match state {

@@ -4,24 +4,16 @@ use super::*;
 use iced::widget::{column, row};
 use iced::Color;
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn item<'c, 'e>(
-    ctx: CardStateRef<'c>,
-    idx: usize,
-    item: &Item,
-    cache: &FeedRenderCache,
-    agent_kind: AgentKind,
-    controls: bool,
-    live_edit: Option<LivePermEdit<'e>>,
-) -> El<'e> {
+pub(super) fn item<'c, 'e>(rcx: CardRenderCtx<'c, 'e>, idx: usize, item: &Item) -> El<'e> {
+    let ctx = rcx.state;
     match item {
         Item::User {
             text,
             uuid,
             attachments,
-        } => user(ctx, text, uuid, attachments, agent_accent(agent_kind)),
+        } => user(ctx, text, uuid, attachments, agent_accent(rcx.agent_kind)),
         Item::Text { text } => {
-            if let Some(parsed) = cache.md.get(&idx) {
+            if let Some(parsed) = rcx.cache.md.get(&idx) {
                 assistant_text(ctx, idx, parsed, text)
             } else {
                 let parsed = CachedMd::parse_with(text, highlight::code_block_spans);
@@ -39,18 +31,18 @@ pub(super) fn item<'c, 'e>(
             patch,
             substeps,
         } => tool(
-            ctx,
+            rcx,
             idx,
-            id,
-            name,
-            *kind,
-            input,
-            result.as_deref(),
-            *is_error,
-            patch,
-            substeps,
-            cache,
-            controls,
+            ToolCall {
+                id,
+                name,
+                kind: *kind,
+                input,
+                result: result.as_deref(),
+                is_error: *is_error,
+                patch,
+                substeps,
+            },
         ),
         Item::Permission {
             request_id,
@@ -61,16 +53,13 @@ pub(super) fn item<'c, 'e>(
             state,
             ..
         } => permission(
-            ctx,
+            rcx,
             request_id,
             tool_name,
             *kind,
             input,
             suggestions,
             *state,
-            cache,
-            agent_kind,
-            live_edit,
         ),
         Item::TurnEnd { cost_usd, error } => turn_end(*cost_usd, error.as_deref()),
         Item::Notice { text } => notice_line(text),

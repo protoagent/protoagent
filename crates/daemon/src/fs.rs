@@ -766,7 +766,7 @@ fn search_one_file(
 
 /// `SearchFiles`: searches UTF-8 text files under absolute directory `root` (or streams a single
 /// file when `root` points to a regular file, including files larger than 2 MiB).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn search_files(
     root: &str,
     query: &str,

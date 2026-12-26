@@ -3,23 +3,34 @@
 use super::*;
 use iced::widget::{column, row};
 
+/// Borrowed fields of a single [`Item::Tool`] entry passed to [`tool`].
+pub(super) struct ToolCall<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub kind: ToolKind,
+    pub input: &'a Value,
+    pub result: Option<&'a str>,
+    pub is_error: bool,
+    pub patch: &'a [PatchHunk],
+    pub substeps: &'a [SubStep],
+}
+
 /// A tool call: Edit/MultiEdit/Write render as a rich Unified/Split diff card; Bash highlights
 /// the shell command; Agent/Task shows aggregated substeps; others render as compact rows.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn tool<'c, 'e>(
-    ctx: CardStateRef<'c>,
-    idx: usize,
-    id: &str,
-    name: &str,
-    kind: ToolKind,
-    input: &Value,
-    result: Option<&str>,
-    is_error: bool,
-    patch: &[PatchHunk],
-    substeps: &[SubStep],
-    cache: &FeedRenderCache,
-    controls: bool,
-) -> El<'e> {
+pub(super) fn tool<'c, 'e>(rcx: CardRenderCtx<'c, 'e>, idx: usize, call: ToolCall<'_>) -> El<'e> {
+    let ctx = rcx.state;
+    let cache = rcx.cache;
+    let controls = rcx.controls;
+    let ToolCall {
+        id,
+        name,
+        kind,
+        input,
+        result,
+        is_error,
+        patch,
+        substeps,
+    } = call;
     let kind = kind.resolve(name);
     let state = match (result, is_error) {
         (None, _) => SessionState::Running,

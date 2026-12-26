@@ -33,7 +33,7 @@ fallbacks (e.g. `client/moves.rs`, the UI's `list_dirs`) have no name and keep
 try-then-fallback. Wrapping a new request in `lacks()` requires adding its `cap` constant and its
 name to `cap::ALL` first (pinned by `hello_ack_caps_wire_shape`).
 
-## Actual messages (v2, `crates/protocol/src/lib.rs`)
+## Actual messages (v2, `crates/protocol/src/{requests,types,wire}.rs`, re-exported from `lib.rs`)
 
 Request — JSON frame `{"id": N, "action": "<snake_case>", ...params}`:
 

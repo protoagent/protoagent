@@ -207,16 +207,12 @@ fn error_badge<'a>(errors: usize) -> Option<El<'a>> {
 /// Live Activity Card for a consecutive run of 2+ tool calls (and interleaved `Thinking` traces):
 /// shows a `Working` header, static `2px` progress bar, and `DEPTH` ticker while running;
 /// auto-collapses to a single `RAISED` summary line once settled.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn activity_group<'c, 'e>(
-    ctx: CardStateRef<'c>,
+    rcx: CardRenderCtx<'c, 'e>,
     base_idx: usize,
     group: &[Item],
-    cache: &FeedRenderCache,
-    agent_kind: AgentKind,
-    controls: bool,
-    live_edit: Option<LivePermEdit<'e>>,
 ) -> El<'e> {
+    let ctx = rcx.state;
     let stats = ActivityStats::from_slice(group);
     let state = stats.state();
     let is_running = state == SessionState::Running;
@@ -236,7 +232,7 @@ pub(super) fn activity_group<'c, 'e>(
         let children: Vec<El<'e>> = group
             .iter()
             .enumerate()
-            .map(|(k, i)| item(ctx, base_idx + k, i, cache, agent_kind, controls, live_edit))
+            .map(|(k, i)| item(rcx, base_idx + k, i))
             .collect();
         container(Column::with_children(children).spacing(SP1))
             .padding(Padding::ZERO.left(SP3))

@@ -156,19 +156,6 @@ impl Fleet {
         out
     }
 
-    /// Follows `nodes.json` (the CLI adds and removes nodes too): a tunnel per node in it.
-    /// Returns (added, removed, state changes as (id, before, now)).
-    #[allow(dead_code)]
-    pub fn sync(&mut self) -> Sync {
-        let mut out = match probe_nodes_file(crate::home(), self.nodes_key) {
-            Some(snap) => self.apply_nodes_snapshot(snap),
-            None => Sync::default(),
-        };
-        let states = self.sync_tunnel_states();
-        out.changed = states.changed;
-        out
-    }
-
     /// Is `node` reachable now? This machine always counts: its daemon being down has its own
     /// banner and its own start button.
     pub fn live(&self, node: &NodeId) -> bool {
@@ -176,7 +163,7 @@ impl Fleet {
     }
 }
 
-/// What `Fleet::sync` saw change.
+/// What a fleet nodes/tunnel refresh saw change.
 #[derive(Default)]
 pub struct Sync {
     pub added: Vec<NodeId>,
