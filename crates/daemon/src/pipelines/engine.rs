@@ -156,12 +156,14 @@ impl Engine {
 
     pub(super) fn run(mut self, rx: Receiver<Msg>) {
         self.recover();
+        let mut last_tick = std::time::Instant::now();
         loop {
             // drain worker completions first so state transitions land before ticks/events
             while let Ok(done) = self.done_rx.try_recv() {
                 self.on_done(done);
             }
             self.drain_pending_submits();
+            let mut due = false;
             crossbeam_channel::select! {
                 recv(self.done_rx) -> msg => match msg {
                     Ok(done) => self.on_done(done),
@@ -186,12 +188,15 @@ impl Engine {
                         let _ = reply.try_send(self.begin_replay(&path, step, feedback));
                     }
                     Ok(Msg::Delete(path, reply)) => self.begin_delete(path, reply),
-                    Ok(Msg::Wake) => {}
+                    Ok(Msg::Wake) => due = true,
                     Err(_) => return,
                 },
-                default(self.next_tick_timeout()) => {}
+                default(self.next_tick_timeout()) => due = true,
             }
-            self.tick();
+            if due || last_tick.elapsed() >= self.next_tick_timeout() {
+                self.tick();
+                last_tick = std::time::Instant::now();
+            }
         }
     }
 

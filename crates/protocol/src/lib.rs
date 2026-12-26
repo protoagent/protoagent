@@ -1326,7 +1326,10 @@ pub const MOVE_CHUNK_PACKED: usize = 2 * 1024 * 1024;
 pub fn pack_chunk(bytes: &[u8]) -> String {
     use base64::Engine;
     use std::io::Write;
-    let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut z = flate2::write::DeflateEncoder::new(
+        Vec::with_capacity(bytes.len() / 2),
+        flate2::Compression::fast(),
+    );
     // writing into a Vec cannot fail
     z.write_all(bytes).expect("deflate into memory");
     let z = z.finish().expect("deflate into memory");
@@ -1339,7 +1342,7 @@ pub fn unpack_chunk(s: &str) -> anyhow::Result<Vec<u8>> {
     use base64::Engine;
     use std::io::Read;
     let z = base64::engine::general_purpose::STANDARD.decode(s)?;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(z.len().saturating_mul(2).min(MOVE_CHUNK_PACKED));
     flate2::read::DeflateDecoder::new(&z[..])
         .take(MOVE_CHUNK_PACKED as u64 + 1)
         .read_to_end(&mut out)?;
