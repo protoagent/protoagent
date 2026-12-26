@@ -1,6 +1,7 @@
 //! Architecture guard ensuring transcript, activity, extraction, summary, spawn, watchdog,
-//! storage, and config-dir resolution route through `AgentBackend` / `AgentKind` helpers
-//! instead of branching on `AgentKind::*`.
+//! storage, config-dir, preflight, and UI launch/feed/resource/persistence modules route through
+//! `AgentBackend` / `AgentKind` / `AgentCaps` / `AgentUiSpec` helpers instead of branching on
+//! `AgentKind::*`.
 
 use std::path::{Path, PathBuf};
 
@@ -357,6 +358,11 @@ fn guarded_files_do_not_branch_on_agent_kind_variants() {
         "crates/core/src/activity/mod.rs",
         "crates/core/src/extract.rs",
         "crates/core/src/summary.rs",
+        "crates/core/src/pipeline/preflight.rs",
+        "crates/ui/src/views/feed/mod.rs",
+        "crates/ui/src/modal/launch.rs",
+        "crates/ui/src/views/inspector/resources.rs",
+        "crates/ui/src/persist.rs",
     ] {
         let path = root.join(rel);
         let src = std::fs::read_to_string(&path).expect("read guarded source file");

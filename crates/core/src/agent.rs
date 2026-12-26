@@ -3,7 +3,7 @@
 //! Resolution from a loaded [`Profile`] lives here because `Profile` is defined in `protoagent-core`.
 
 use crate::profiles::Profile;
-pub use protoagent_protocol::agent::{AgentCaps, AgentKind, PermissionFlags, PromptArg};
+pub use protoagent_protocol::agent::{AgentCaps, AgentKind, EffortArg, PermissionFlags, PromptArg};
 
 /// Resolves the agent family from a loaded [`Profile`], preferring an explicit [`Profile::family`],
 /// then `detect.kind`, and finally falling back to `AgentKind::from_name(&profile.name)`.
@@ -161,5 +161,73 @@ mod tests {
         assert_eq!(AgentKind::Codex.config_client_name(), "codex");
         assert_eq!(AgentKind::Opencode.config_client_name(), "opencode");
         assert_eq!(AgentKind::Generic.config_client_name(), "protoagent");
+    }
+
+    #[test]
+    fn effort_arg_and_reports_cost_match_agent_families() {
+        assert!(AgentKind::Claude.caps().reports_cost);
+        assert_eq!(
+            AgentKind::Claude.caps().effort_arg,
+            Some(EffortArg::Flag("--effort"))
+        );
+
+        assert!(!AgentKind::Agy.caps().reports_cost);
+        assert_eq!(
+            AgentKind::Agy.caps().effort_arg,
+            Some(EffortArg::Flag("--effort"))
+        );
+
+        assert!(!AgentKind::Codex.caps().reports_cost);
+        assert_eq!(
+            AgentKind::Codex.caps().effort_arg,
+            Some(EffortArg::ConfigPrefix("-c", "model_reasoning_effort="))
+        );
+
+        for kind in [AgentKind::Opencode, AgentKind::Generic] {
+            assert!(!kind.caps().reports_cost);
+            assert_eq!(kind.caps().effort_arg, None);
+        }
+    }
+
+    #[test]
+    fn accepts_model_and_effort_isolate_family_values() {
+        for kind in [
+            AgentKind::Claude,
+            AgentKind::Agy,
+            AgentKind::Codex,
+            AgentKind::Opencode,
+            AgentKind::Generic,
+        ] {
+            assert!(kind.accepts_model(""));
+            assert!(kind.accepts_effort(""));
+        }
+
+        assert!(AgentKind::Claude.accepts_model("opus"));
+        assert!(!AgentKind::Claude.accepts_model("gemini-4-neon"));
+        assert!(!AgentKind::Claude.accepts_model("gpt-5"));
+        assert!(!AgentKind::Claude.accepts_model("bad model"));
+        assert!(AgentKind::Claude.accepts_effort("xhigh"));
+        assert!(AgentKind::Claude.accepts_effort("max"));
+
+        assert!(AgentKind::Agy.accepts_model("gemini-4-neon"));
+        assert!(AgentKind::Agy.accepts_model("claude-opus-5-5"));
+        assert!(!AgentKind::Agy.accepts_model("opus"));
+        assert!(!AgentKind::Agy.accepts_model("gpt-5"));
+        assert!(!AgentKind::Agy.accepts_model("Gemini 4 Neon"));
+        assert!(AgentKind::Agy.accepts_effort("xhigh"));
+        assert!(AgentKind::Agy.accepts_effort("max"));
+
+        assert!(AgentKind::Codex.accepts_model("gpt-5-codex"));
+        assert!(!AgentKind::Codex.accepts_model("opus"));
+        assert!(!AgentKind::Codex.accepts_model("gemini-4-neon"));
+        assert!(!AgentKind::Codex.accepts_model("claude-opus-5-5"));
+        assert!(AgentKind::Codex.accepts_effort("high"));
+        assert!(!AgentKind::Codex.accepts_effort("xhigh"));
+        assert!(!AgentKind::Codex.accepts_effort("max"));
+
+        for kind in [AgentKind::Opencode, AgentKind::Generic] {
+            assert!(!kind.accepts_model("opus"));
+            assert!(!kind.accepts_model("gpt-5"));
+        }
     }
 }

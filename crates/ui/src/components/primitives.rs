@@ -338,6 +338,8 @@ const EFFORT_CODEX: &[(&str, &str)] = &[
 pub struct AgentUiSpec {
     /// Human-facing agent name (e.g. `"Claude"`, `"OpenCode"`, `"Agent"`).
     pub display_name: &'static str,
+    /// Inline agent name used in feed composer/permission copy (e.g. `"Claude"`, `"agent"`).
+    pub feed_name: &'static str,
     /// Bespoke 24x24 SVG agent mark.
     pub icon_svg: &'static str,
     /// Brand accent color (falls back to neutral `FG_2` for unbranded agents).
@@ -352,6 +354,7 @@ pub struct AgentUiSpec {
 
 const SPEC_CLAUDE: AgentUiSpec = AgentUiSpec {
     display_name: "Claude",
+    feed_name: "Claude",
     icon_svg: ICON_AGENT_CLAUDE,
     accent: AGENT_CLAUDE,
     branded: true,
@@ -361,6 +364,7 @@ const SPEC_CLAUDE: AgentUiSpec = AgentUiSpec {
 
 const SPEC_AGY: AgentUiSpec = AgentUiSpec {
     display_name: "Agy",
+    feed_name: "Agy",
     icon_svg: ICON_AGENT_AGY,
     accent: AGENT_AGY,
     branded: true,
@@ -370,6 +374,7 @@ const SPEC_AGY: AgentUiSpec = AgentUiSpec {
 
 const SPEC_CODEX: AgentUiSpec = AgentUiSpec {
     display_name: "Codex",
+    feed_name: "Codex",
     icon_svg: ICON_AGENT_GENERIC,
     accent: FG_2,
     branded: false,
@@ -379,6 +384,7 @@ const SPEC_CODEX: AgentUiSpec = AgentUiSpec {
 
 const SPEC_OPENCODE: AgentUiSpec = AgentUiSpec {
     display_name: "OpenCode",
+    feed_name: "OpenCode",
     icon_svg: ICON_AGENT_OPENCODE,
     accent: AGENT_OPENCODE,
     branded: true,
@@ -388,6 +394,7 @@ const SPEC_OPENCODE: AgentUiSpec = AgentUiSpec {
 
 const SPEC_GENERIC: AgentUiSpec = AgentUiSpec {
     display_name: "Agent",
+    feed_name: "agent",
     icon_svg: ICON_AGENT_GENERIC,
     accent: FG_2,
     branded: false,
@@ -1116,6 +1123,7 @@ mod tests {
             let caps = kind.caps();
 
             assert!(!spec.display_name.is_empty());
+            assert!(!spec.feed_name.is_empty());
             assert!(
                 names.insert(spec.display_name),
                 "duplicate display_name {:?}",
@@ -1166,11 +1174,25 @@ mod tests {
             for (val, label) in spec.effort_options {
                 assert!(!label.is_empty());
                 assert!(
+                    kind.accepts_effort(val),
+                    "effort option {val:?} rejected by {kind:?}::accepts_effort"
+                );
+                assert!(
                     seen_efforts.insert(*val),
                     "duplicate effort value {val:?} for {kind:?}"
                 );
             }
         }
+
+        assert_eq!(
+            super::agent_ui_spec(AgentKind::Generic).display_name,
+            "Agent"
+        );
+        assert_eq!(super::agent_ui_spec(AgentKind::Generic).feed_name, "agent");
+        assert_eq!(
+            super::agent_ui_spec(AgentKind::Opencode).feed_name,
+            "OpenCode"
+        );
 
         // Shell keeps its dedicated glyph outside AgentKind.
         assert_eq!(

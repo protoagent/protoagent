@@ -622,7 +622,7 @@ fn perm_or_bypass<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Perm, D::Err
     })
 }
 
-pub use protoagent_core::agent::{AgentCaps, AgentKind};
+pub use protoagent_core::agent::{AgentCaps, AgentKind, EffortArg};
 
 pub fn agent_caps(agent: &str) -> &'static AgentCaps {
     AgentKind::from_name(agent).caps()
@@ -687,9 +687,11 @@ impl LaunchOpts {
                 o.model = it.next().cloned().unwrap_or_default();
                 continue;
             }
-            if a == "--effort" && caps.supports_effort && it.peek().is_some() {
-                o.effort = it.next().cloned().unwrap_or_default();
-                continue;
+            if let Some(EffortArg::Flag(flag)) = caps.effort_arg {
+                if a == flag && it.peek().is_some() {
+                    o.effort = it.next().cloned().unwrap_or_default();
+                    continue;
+                }
             }
             if a == "--settings" && caps.supports_sub_roles {
                 if let Some(raw) = it.peek() {
@@ -713,14 +715,13 @@ impl LaunchOpts {
                     }
                 }
             }
-            let codex_effort = it
-                .peek()
-                .and_then(|v| v.strip_prefix("model_reasoning_effort="));
-            if a == "-c" && kind == AgentKind::Codex {
-                if let Some(v) = codex_effort {
-                    o.effort = v.to_string();
-                    it.next();
-                    continue;
+            if let Some(EffortArg::ConfigPrefix(flag, prefix)) = caps.effort_arg {
+                if a == flag {
+                    if let Some(v) = it.peek().and_then(|v| v.strip_prefix(prefix)) {
+                        o.effort = v.to_string();
+                        it.next();
+                        continue;
+                    }
                 }
             }
             rest.push(a.clone());
@@ -767,13 +768,14 @@ impl LaunchOpts {
             a.extend(["--model".into(), self.model.clone()]);
         }
         if kind.model_supports_effort(&self.model) && !self.effort.is_empty() {
-            if kind == AgentKind::Codex {
-                a.extend([
-                    "-c".into(),
-                    format!("model_reasoning_effort={}", self.effort),
-                ]);
-            } else {
-                a.extend(["--effort".into(), self.effort.clone()]);
+            match caps.effort_arg {
+                Some(EffortArg::ConfigPrefix(flag, prefix)) => {
+                    a.extend([flag.into(), format!("{prefix}{}", self.effort)]);
+                }
+                Some(EffortArg::Flag(flag)) => {
+                    a.extend([flag.into(), self.effort.clone()]);
+                }
+                None => {}
             }
         }
         if kind.model_has_sub_roles(&self.model)
@@ -805,35 +807,15 @@ impl LaunchOpts {
 
     /// Drops model / effort values that do not belong to `kind`.
     pub fn sanitize_for_kind(&mut self, kind: AgentKind) {
-        let model_bad = !self.model.is_empty()
-            && (self.model.chars().any(char::is_whitespace)
-                || match kind {
-                    AgentKind::Claude => {
-                        self.model.starts_with("gemini-") || self.model.starts_with("gpt-")
-                    }
-                    AgentKind::Agy => {
-                        matches!(self.model.as_str(), "opus" | "sonnet" | "haiku" | "fable")
-                            || self.model.starts_with("gpt-")
-                    }
-                    AgentKind::Codex => {
-                        matches!(self.model.as_str(), "opus" | "sonnet" | "haiku" | "fable")
-                            || self.model.starts_with("gemini-")
-                            || self.model.starts_with("claude-")
-                    }
-                    AgentKind::Opencode | AgentKind::Generic => true,
-                });
-        if model_bad {
+        if !kind.accepts_model(&self.model) {
             self.model.clear();
         }
-        if !kind.model_supports_effort(&self.model) {
+        if !kind.model_supports_effort(&self.model) || !kind.accepts_effort(&self.effort) {
             self.effort.clear();
         }
         if !kind.model_has_sub_roles(&self.model) {
             self.orchestrator_planner.clear();
             self.orchestrator_executor.clear();
-        }
-        if kind == AgentKind::Codex && matches!(self.effort.as_str(), "xhigh" | "max") {
-            self.effort.clear();
         }
     }
 
