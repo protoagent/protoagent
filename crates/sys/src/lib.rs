@@ -453,22 +453,64 @@ mod tests {
 
     #[test]
     fn session_members_match_the_full_walk() {
-        let me = std::process::id() as i32;
-        // SAFETY: getsid(0) reads this process's session id; no pointers involved.
-        let sid = unsafe { libc::getsid(0) };
-        let fast = super::session_members(sid);
-        assert!(fast.contains(&me), "{fast:?}");
-        let full: Vec<i32> = super::processes()
+        use std::os::unix::process::CommandExt;
+
+        /// Kills every process in the isolated session and reaps the leader even on panic.
+        struct SessionGuard {
+            child: std::process::Child,
+            sid: i32,
+        }
+        impl Drop for SessionGuard {
+            fn drop(&mut self) {
+                // Kill leader first so it cannot fork more children, then any descendants.
+                // SAFETY: kill takes plain integers; ESRCH is harmless if already gone.
+                unsafe { libc::kill(self.sid, libc::SIGKILL) };
+                for pid in super::session_members(self.sid) {
+                    if pid != self.sid {
+                        // SAFETY: kill takes plain integers; ESRCH is harmless if already gone.
+                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                    }
+                }
+                let _ = self.child.wait();
+            }
+        }
+
+        // Isolate the session from the test runner so parallel subprocess tests cannot
+        // spawn or reap transient PIDs inside the session between the two walks.
+        let mut leader = std::process::Command::new("sh");
+        leader
+            .args(["-c", "sleep 30 & wait"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        // SAFETY: setsid is async-signal-safe and runs between fork and exec.
+        unsafe {
+            leader.pre_exec(|| match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            })
+        };
+        let child = leader.spawn().expect("spawn session leader");
+        let sid = child.id() as i32;
+        let _guard = SessionGuard { child, sid };
+
+        let mut fast = Vec::new();
+        for _ in 0..100 {
+            fast = super::session_members(sid);
+            if fast.len() >= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(fast.contains(&sid) && fast.len() >= 2, "{fast:?}");
+        let mut full: Vec<i32> = super::processes()
             .into_iter()
             .filter(|p| p.sid == sid && !p.zombie)
             .map(|p| p.pid)
             .collect();
-        // a member can start or exit between the two walks; ours is in both
-        assert!(full.contains(&me));
-        assert!(
-            fast.iter().filter(|p| !full.contains(p)).count() <= 2,
-            "{fast:?} vs {full:?}"
-        );
+        fast.sort_unstable();
+        full.sort_unstable();
+        assert_eq!(fast, full, "session_members vs full walk for sid {sid}");
     }
 
     #[test]
