@@ -1024,7 +1024,7 @@ impl Connection {
         let _ = self.set_io_timeout(None);
         Ok(WatchStream {
             reader: self.reader,
-            recv_buf: Vec::new(),
+            recv_buf: self.recv_buf,
         })
     }
 
@@ -1035,7 +1035,7 @@ impl Connection {
         let _ = self.set_io_timeout(None);
         Ok(WatchDeltaStream {
             reader: self.reader,
-            recv_buf: Vec::new(),
+            recv_buf: self.recv_buf,
         })
     }
 
@@ -1071,7 +1071,7 @@ impl Connection {
         };
         Ok(WatchClient {
             reader: self.reader,
-            recv_buf: Vec::new(),
+            recv_buf: self.recv_buf,
             mode,
         })
     }

@@ -227,10 +227,11 @@ impl Store {
 
     pub fn list(&self) -> Result<Vec<Assignment>> {
         use std::collections::HashMap;
+        use std::os::unix::fs::MetadataExt;
         use std::sync::{Mutex, OnceLock};
         use std::time::{Duration, Instant, SystemTime};
 
-        type CacheEntry = ((SystemTime, u64), Assignment, Instant);
+        type CacheEntry = ((SystemTime, u64, u64), Assignment, Instant);
         const ASSIGNMENT_CACHE_MAX: usize = 2048;
         const ASSIGNMENT_CACHE_IDLE: Duration = Duration::from_secs(600);
         static ASSIGNMENT_CACHE: OnceLock<Mutex<HashMap<PathBuf, CacheEntry>>> = OnceLock::new();
@@ -255,7 +256,7 @@ impl Store {
             }
             let stamp = std::fs::metadata(&p)
                 .ok()
-                .and_then(|m| Some((m.modified().ok()?, m.len())));
+                .and_then(|m| Some((m.modified().ok()?, m.len(), m.ino())));
             if let Some(st) = stamp {
                 let mut map = cache.lock().unwrap();
                 if let Some((cached_stamp, cached_a, used)) = map.get_mut(&p) {
