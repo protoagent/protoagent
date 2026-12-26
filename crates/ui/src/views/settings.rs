@@ -300,6 +300,15 @@ fn appearance(app: &App) -> El<'_> {
     Column::with_children(groups).spacing(SP4).into()
 }
 
+const SCROLLBACK_PRESETS: &[(usize, &str)] = &[
+    (1_000, "1K"),
+    (5_000, "5K"),
+    (10_000, "10K"),
+    (25_000, "25K"),
+    (50_000, "50K"),
+    (100_000, "100K"),
+];
+
 fn terminal(app: &App) -> El<'_> {
     let font = snap_f32(app.prefs.term_font, &[13.0, 14.0, 15.0, 16.0, 18.0]);
     let feed_font = snap_f32(app.prefs.feed_font, &[13.0, 14.0, 15.0, 16.0, 18.0]);
@@ -325,6 +334,12 @@ fn terminal(app: &App) -> El<'_> {
                 &[(3, "3"), (5, "5"), (10, "10"), (20, "20"), (50, "50")],
                 |x| Msg::Pref(PrefMsg::SetCtrlScroll(x)),
             ),
+        ),
+        line(
+            "Scrollback lines",
+            choice(app.prefs.scrollback, SCROLLBACK_PRESETS, |x| {
+                Msg::Pref(PrefMsg::SetScrollback(x))
+            }),
         ),
     ];
     // the Option key exists on a Mac only
@@ -742,4 +757,30 @@ fn about<'a>(app: &'a App) -> El<'a> {
     column![hero, section("Project", details)]
         .spacing(SP4)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrollback_presets_are_ordered_clamped_and_include_default() {
+        assert!(SCROLLBACK_PRESETS
+            .iter()
+            .any(|(n, _)| *n == persist::default_scrollback()));
+        for &(lines, _) in SCROLLBACK_PRESETS {
+            assert!(
+                (500..=100_000).contains(&lines),
+                "preset out of range: {lines}"
+            );
+        }
+        for pair in SCROLLBACK_PRESETS.windows(2) {
+            assert!(pair[0].0 < pair[1].0, "presets not strictly ascending");
+        }
+        for &(lines, _) in SCROLLBACK_PRESETS {
+            let mut app = App::default();
+            let _ = app.update(Msg::Pref(PrefMsg::SetScrollback(lines)));
+            assert_eq!(app.prefs.scrollback, lines);
+        }
+    }
 }
