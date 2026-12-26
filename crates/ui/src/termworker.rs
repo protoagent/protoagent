@@ -261,6 +261,66 @@ struct Worker {
     outbox: Vec<u8>,
 }
 
+/// Pre-parses and syntax-highlights any uncached visible `Item::Text` entries outside
+/// `feed.lock()` so `views::feed::feed_pane` hits the cache on the UI thread instead of running
+/// `syntect` synchronously during `view()`.
+fn prewarm_feed_md(shared: &Mutex<TermShared>) {
+    let feed = {
+        let s = shared.lock().unwrap();
+        if s.feed_view == Some(false) {
+            return;
+        }
+        Arc::clone(&s.feed)
+    };
+    let (gen, skip, visible, md_misses) = {
+        let mut f = feed.lock().unwrap();
+        let (skip, visible) = f.visible_items(termw::FEED_CACHE_WINDOW);
+        let gen = f.gen();
+        let md_misses: Vec<usize> = visible
+            .iter()
+            .enumerate()
+            .filter_map(|(offset, it)| {
+                let idx = skip + offset;
+                (matches!(it, protoagent_core::feed::Item::Text { .. }) && !f.md.contains_key(&idx))
+                    .then_some(idx)
+            })
+            .collect();
+        (gen, skip, visible, md_misses)
+    };
+    if md_misses.is_empty() {
+        return;
+    }
+    let parsed: Vec<(usize, Arc<termw::CachedMd>)> = md_misses
+        .into_iter()
+        .filter_map(|idx| {
+            let protoagent_core::feed::Item::Text { text } = visible.get(idx - skip)? else {
+                return None;
+            };
+            let md = Arc::new(termw::CachedMd::parse_with(
+                text,
+                crate::views::feed::code_block_spans,
+            ));
+            Some((idx, md))
+        })
+        .collect();
+    if parsed.is_empty() {
+        return;
+    }
+    let mut f = feed.lock().unwrap();
+    if f.gen() == gen {
+        let min_idx = f
+            .feed()
+            .items
+            .len()
+            .saturating_sub(termw::FEED_CACHE_WINDOW);
+        for (idx, md) in parsed {
+            if idx >= min_idx {
+                f.md.entry(idx).or_insert(md);
+            }
+        }
+    }
+}
+
 /// A Gap: the full tail follows, so the screen is reset right away, before the next feed;
 /// the pane's own state (size, focus, visibility, pending resize) stays.
 fn on_gap(restoring: &mut Option<(u64, bool)>, shared: &Mutex<TermShared>) {
@@ -414,6 +474,7 @@ impl Worker {
             if !out.is_empty() {
                 fed += out.len();
                 termw::feed_chunks(shared, &out);
+                prewarm_feed_md(shared);
                 dirty = true;
                 let clip = shared.lock().unwrap().take_clipboard();
                 if let (true, Some(text)) = (live, clip) {
@@ -646,3 +707,40 @@ impl Drop for Unregister {
 #[cfg(test)]
 #[path = "termworker_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod prewarm_tests {
+    use super::*;
+
+    #[test]
+    fn prewarm_feed_md_caches_visible_text_and_skips_grid_panes() {
+        let line = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "text",
+                    "text": "Hello\n\n```rust\nfn main() {}\n```"
+                }]
+            }
+        })
+        .to_string()
+            + "\n";
+        let shared = Mutex::new(TermShared::new(80, 24));
+        shared.lock().unwrap().set_feed_view(true);
+        termw::feed_chunks(&shared, line.as_bytes());
+        prewarm_feed_md(&shared);
+        {
+            let s = shared.lock().unwrap();
+            let f = s.feed.lock().unwrap();
+            assert_eq!(f.md.len(), 1);
+            let cached = f.md.get(&0).expect("index 0 cached");
+            assert_eq!(cached.code_blocks.len(), 1);
+        }
+
+        // Grid panes skip pre-warming.
+        let grid = Mutex::new(TermShared::new(80, 24));
+        grid.lock().unwrap().set_feed_view(false);
+        prewarm_feed_md(&grid);
+        assert!(grid.lock().unwrap().feed.lock().unwrap().md.is_empty());
+    }
+}

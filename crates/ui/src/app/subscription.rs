@@ -2,6 +2,98 @@
 
 use crate::*;
 
+#[derive(Default)]
+struct WatchState {
+    closed: bool,
+    /// Pending outage (`Sessions(_, None)`); delivered before any newer `sessions` or `revisions`.
+    down: bool,
+    /// Latest session snapshot pushed since the last drain (or since the last outage).
+    sessions: Option<Vec<protoagent_protocol::SessionInfo>>,
+    /// Latest revision counters pushed since the last drain (or since the last outage).
+    revisions: Option<protoagent_protocol::WatchRevisions>,
+}
+
+/// Bounded, coalescing handoff from a `daemon_watch` thread to its async stream consumer.
+///
+/// Keeps at most one session snapshot and one revision counter in memory regardless of how
+/// long the UI stalls, while preserving outage notifications (`None`) ahead of any snapshot
+/// or revision pushed after reconnect.
+#[derive(Default)]
+struct WatchSlot {
+    state: std::sync::Mutex<WatchState>,
+    wake: tokio::sync::Notify,
+}
+
+impl WatchSlot {
+    fn is_closed(&self) -> bool {
+        self.state.lock().unwrap().closed
+    }
+
+    fn close(&self) {
+        self.state.lock().unwrap().closed = true;
+    }
+
+    fn push_sessions(&self, list: Vec<protoagent_protocol::SessionInfo>) -> bool {
+        let mut s = self.state.lock().unwrap();
+        if s.closed {
+            return false;
+        }
+        s.sessions = Some(list);
+        drop(s);
+        self.wake.notify_one();
+        true
+    }
+
+    fn push_revisions(&self, revs: protoagent_protocol::WatchRevisions) -> bool {
+        let mut s = self.state.lock().unwrap();
+        if s.closed {
+            return false;
+        }
+        s.revisions = Some(revs);
+        drop(s);
+        self.wake.notify_one();
+        true
+    }
+
+    fn push_down(&self) -> bool {
+        let mut s = self.state.lock().unwrap();
+        if s.closed {
+            return false;
+        }
+        // Discard stale snapshot/revisions from the dead connection; keep `down` set so a
+        // subsequent reconnect still delivers the outage reset before its fresh data.
+        s.down = true;
+        s.sessions = None;
+        s.revisions = None;
+        drop(s);
+        self.wake.notify_one();
+        true
+    }
+
+    fn take_batch(&self, node: &NodeId) -> [Option<Msg>; 3] {
+        let mut s = self.state.lock().unwrap();
+        let down = std::mem::take(&mut s.down)
+            .then(|| Msg::Daemon(DaemonMsg::Sessions(node.clone(), None)));
+        let sessions = s
+            .sessions
+            .take()
+            .map(|list| Msg::Daemon(DaemonMsg::Sessions(node.clone(), Some(list))));
+        let revisions = s
+            .revisions
+            .take()
+            .map(|rev| Msg::Daemon(DaemonMsg::Revisions(node.clone(), rev)));
+        [down, sessions, revisions]
+    }
+}
+
+struct CloseOnDrop(std::sync::Arc<WatchSlot>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 /// A node's session list as a stream: reconnects after a pause while its daemon is down.
 fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
     let daemon = Daemon::for_node(&node);
@@ -9,8 +101,11 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
         4,
         |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
             use iced::futures::SinkExt;
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
-            // the thread ends on the first send after the window closed (heartbeat ≤ 5 s), or
+            let slot = std::sync::Arc::new(WatchSlot::default());
+            let _close = CloseOnDrop(std::sync::Arc::clone(&slot));
+            let tx = std::sync::Arc::clone(&slot);
+            let watch_node = node.clone();
+            // the thread ends on the first check after the stream drops (heartbeat ≤ 5 s), or
             // at the next retry while the daemon is down
             let mut down_sent = false;
             std::thread::spawn(move || loop {
@@ -22,8 +117,8 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
                     // per connection: a restarted daemon counts from 0 again
                     let mut last_revs: Option<protoagent_protocol::WatchRevisions> = None;
                     while let Ok(ev) = w.next_event() {
-                        if !node.is_local() {
-                            if let Some(t) = daemon::tunnel(&node) {
+                        if !watch_node.is_local() {
+                            if let Some(t) = daemon::tunnel(&watch_node) {
                                 t.note_activity();
                             }
                         }
@@ -38,17 +133,13 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
                                 revisions,
                             } => {
                                 if let Some(list) = sessions {
-                                    let msg =
-                                        Msg::Daemon(DaemonMsg::Sessions(node.clone(), Some(list)));
-                                    if tx.send(msg).is_err() {
+                                    if !tx.push_sessions(list) {
                                         return;
                                     }
                                 }
                                 if last_revs != Some(revisions) {
                                     last_revs = Some(revisions);
-                                    let msg =
-                                        Msg::Daemon(DaemonMsg::Revisions(node.clone(), revisions));
-                                    if tx.send(msg).is_err() {
+                                    if !tx.push_revisions(revisions) {
                                         return;
                                     }
                                 }
@@ -57,18 +148,26 @@ fn daemon_watch(node: NodeId) -> impl iced::futures::Stream<Item = Msg> {
                     }
                 }
                 // once per outage: each one ran the whole update tail every 1.5 s
-                if !std::mem::replace(&mut down_sent, true)
-                    && tx
-                        .send(Msg::Daemon(DaemonMsg::Sessions(node.clone(), None)))
-                        .is_err()
-                {
+                if !std::mem::replace(&mut down_sent, true) && !tx.push_down() {
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1500));
             });
-            while let Some(msg) = rx.recv().await {
-                if out.send(msg).await.is_err() {
-                    return;
+            loop {
+                let notified = slot.wake.notified();
+                // Register waiter before draining so no wakeup can be lost.
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let batch = slot.take_batch(&node);
+                let mut sent = false;
+                for msg in batch.into_iter().flatten() {
+                    sent = true;
+                    if out.send(msg).await.is_err() {
+                        return;
+                    }
+                }
+                if !sent {
+                    notified.await;
                 }
             }
         },
@@ -231,5 +330,111 @@ impl App {
             subs.push(termworker::subscription(t));
         }
         Subscription::batch(subs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(name: &str, peak_kb: u64) -> protoagent_protocol::SessionInfo {
+        protoagent_protocol::SessionInfo {
+            name: name.into(),
+            peak_kb,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn watch_slot_coalesces_snapshots_and_revisions() {
+        let slot = WatchSlot::default();
+        let node = NodeId::local();
+        let rev1 = protoagent_protocol::WatchRevisions {
+            projects_gen: Some(1),
+            ..Default::default()
+        };
+        let rev2 = protoagent_protocol::WatchRevisions {
+            projects_gen: Some(5),
+            health_rev: Some(2),
+            ..Default::default()
+        };
+        assert!(slot.push_sessions(vec![info("a", 10)]));
+        assert!(slot.push_sessions(vec![info("a", 20), info("b", 30)]));
+        assert!(slot.push_revisions(rev1));
+        assert!(slot.push_revisions(rev2));
+
+        let [down, sessions, revisions] = slot.take_batch(&node);
+        assert!(down.is_none());
+        match sessions {
+            Some(Msg::Daemon(DaemonMsg::Sessions(n, Some(list)))) => {
+                assert_eq!(n, node);
+                assert_eq!(list, vec![info("a", 20), info("b", 30)]);
+            }
+            other => panic!("expected coalesced sessions, got {other:?}"),
+        }
+        match revisions {
+            Some(Msg::Daemon(DaemonMsg::Revisions(n, r))) => {
+                assert_eq!(n, node);
+                assert_eq!(r, rev2);
+            }
+            other => panic!("expected coalesced revisions, got {other:?}"),
+        }
+        assert!(slot.take_batch(&node).iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn watch_slot_preserves_down_before_reconnect_and_discards_stale_data() {
+        let slot = WatchSlot::default();
+        let node = NodeId::local();
+        let stale_rev = protoagent_protocol::WatchRevisions {
+            projects_gen: Some(9),
+            ..Default::default()
+        };
+        let fresh_rev = protoagent_protocol::WatchRevisions {
+            projects_gen: Some(1),
+            ..Default::default()
+        };
+
+        // Pre-outage snapshot/revisions are discarded when the connection drops.
+        assert!(slot.push_sessions(vec![info("stale", 1)]));
+        assert!(slot.push_revisions(stale_rev));
+        assert!(slot.push_down());
+        let [down, sessions, revisions] = slot.take_batch(&node);
+        assert!(matches!(
+            down,
+            Some(Msg::Daemon(DaemonMsg::Sessions(_, None)))
+        ));
+        assert!(sessions.is_none());
+        assert!(revisions.is_none());
+
+        // If reconnect pushes data before the consumer drains `down`, `down` is emitted first.
+        assert!(slot.push_down());
+        assert!(slot.push_sessions(vec![info("fresh", 2)]));
+        assert!(slot.push_revisions(fresh_rev));
+        let [down, sessions, revisions] = slot.take_batch(&node);
+        assert!(matches!(
+            down,
+            Some(Msg::Daemon(DaemonMsg::Sessions(_, None)))
+        ));
+        assert!(matches!(
+            sessions,
+            Some(Msg::Daemon(DaemonMsg::Sessions(_, Some(list)))) if list == vec![info("fresh", 2)]
+        ));
+        assert!(matches!(
+            revisions,
+            Some(Msg::Daemon(DaemonMsg::Revisions(_, r))) if r == fresh_rev
+        ));
+    }
+
+    #[test]
+    fn watch_slot_rejects_pushes_after_close() {
+        let slot = std::sync::Arc::new(WatchSlot::default());
+        let guard = CloseOnDrop(std::sync::Arc::clone(&slot));
+        assert!(!slot.is_closed());
+        drop(guard);
+        assert!(slot.is_closed());
+        assert!(!slot.push_sessions(vec![info("a", 1)]));
+        assert!(!slot.push_revisions(protoagent_protocol::WatchRevisions::default()));
+        assert!(!slot.push_down());
     }
 }
