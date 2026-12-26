@@ -299,67 +299,23 @@ pub(crate) fn model_chips(
     kind: crate::persist::AgentKind,
     models: &[protoagent_protocol::CatalogModel],
 ) -> Vec<(String, String)> {
-    use crate::persist::AgentKind;
-    let pairs = |s: &[(&str, &str)]| -> Vec<(String, String)> {
-        s.iter()
-            .map(|(v, l)| ((*v).to_string(), (*l).to_string()))
-            .collect()
-    };
     if !models.is_empty() {
         let mut out = vec![(String::new(), "Default".into())];
         out.extend(models.iter().map(|m| (m.id.clone(), m.label.clone())));
         return out;
     }
-    match kind {
-        AgentKind::Claude => pairs(&[
-            ("", "Default"),
-            ("opus", "Opus"),
-            ("sonnet", "Sonnet"),
-            ("haiku", "Haiku"),
-            ("fable", "Fable"),
-        ]),
-        AgentKind::Agy => {
-            let mut out = vec![(String::new(), "Default".into())];
-            out.extend(pairs(&[
-                ("gemini-4-neon", "Neon"),
-                ("gemini-4-carbon", "Carbon"),
-                ("gemini-4-argon", "Argon"),
-                ("gemini-3.8-flash", "Flash"),
-                ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
-                ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
-            ]));
-            out
-        }
-        AgentKind::Codex => pairs(&[
-            ("", "Default"),
-            ("gpt-5-codex", "GPT-5 Codex"),
-            ("gpt-5", "GPT-5"),
-        ]),
-        AgentKind::Opencode | AgentKind::Generic => Vec::new(),
-    }
+    components::agent_ui_spec(kind)
+        .default_models
+        .iter()
+        .map(|(v, l)| ((*v).to_string(), (*l).to_string()))
+        .collect()
 }
 
 /// Effort chips `(cli_value, label)` for an agent family.
 pub(crate) fn effort_chips(
     kind: crate::persist::AgentKind,
 ) -> &'static [(&'static str, &'static str)] {
-    use crate::persist::AgentKind;
-    match kind {
-        AgentKind::Codex => &[
-            ("", "Auto"),
-            ("low", "Low"),
-            ("medium", "Med"),
-            ("high", "High"),
-        ],
-        AgentKind::Claude | AgentKind::Agy | AgentKind::Opencode | AgentKind::Generic => &[
-            ("", "Auto"),
-            ("low", "Low"),
-            ("medium", "Med"),
-            ("high", "High"),
-            ("xhigh", "XHigh"),
-            ("max", "Max"),
-        ],
-    }
+    components::agent_ui_spec(kind).effort_options
 }
 
 /// One launch setting: its title, the options with the settings each one gives, and which one
