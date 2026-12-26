@@ -30,6 +30,7 @@ const WAKER_TOKEN: Token = Token(1);
 const FIRST_CONN_TOKEN: usize = 2;
 
 const WATCH_HEARTBEAT: Duration = Duration::from_secs(5);
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 const WATCH_DELTA_PING: &[u8] = br#"{"type":"ping"}"#;
 const ATTACH_WRITE_BACKPRESSURE: usize = 512 * 1024;
 const MAX_READ_BUF_KEEP: usize = 64 * 1024;
@@ -367,6 +368,82 @@ impl Drop for Conn {
     }
 }
 
+/// Per-loop index sets of active connections to avoid scanning all `conns` on every poll wakeup.
+#[derive(Default)]
+struct ConnSets {
+    unread: HashSet<Token>,
+    parked: HashSet<Token>,
+    handshake: HashSet<Token>,
+    pending_control: HashSet<Token>,
+    watch: HashSet<Token>,
+    watch_delta: HashSet<Token>,
+    attach: HashSet<Token>,
+    pending_write: HashSet<Token>,
+}
+
+impl ConnSets {
+    fn sync(&mut self, tok: Token, conn: &Conn) {
+        set_membership(&mut self.unread, tok, conn.unread);
+        set_membership(&mut self.parked, tok, conn.input_parked());
+        set_membership(
+            &mut self.handshake,
+            tok,
+            matches!(conn.state, ConnState::Handshake { .. }),
+        );
+        set_membership(
+            &mut self.pending_control,
+            tok,
+            matches!(conn.state, ConnState::Control { in_flight: None })
+                && !conn.read_buf.is_empty(),
+        );
+        set_membership(
+            &mut self.watch,
+            tok,
+            matches!(conn.state, ConnState::Watch { .. }),
+        );
+        set_membership(
+            &mut self.watch_delta,
+            tok,
+            matches!(conn.state, ConnState::WatchDelta { .. }),
+        );
+        set_membership(
+            &mut self.attach,
+            tok,
+            matches!(
+                conn.state,
+                ConnState::Attach {
+                    close_after_flush: false,
+                    ..
+                }
+            ),
+        );
+        set_membership(&mut self.pending_write, tok, !conn.write_queue.is_empty());
+    }
+
+    fn remove(&mut self, tok: Token) {
+        self.unread.remove(&tok);
+        self.parked.remove(&tok);
+        self.handshake.remove(&tok);
+        self.pending_control.remove(&tok);
+        self.watch.remove(&tok);
+        self.watch_delta.remove(&tok);
+        self.attach.remove(&tok);
+        self.pending_write.remove(&tok);
+    }
+
+    fn has_runnable_unread(&self) -> bool {
+        self.unread.iter().any(|tok| !self.parked.contains(tok))
+    }
+}
+
+fn set_membership(set: &mut HashSet<Token>, tok: Token, present: bool) {
+    if present {
+        set.insert(tok);
+    } else {
+        set.remove(&tok);
+    }
+}
+
 pub fn serve_listener(manager: Arc<Manager>, listener: UnixListener) -> anyhow::Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     serve_listener_with_timeouts(
@@ -429,18 +506,30 @@ pub fn serve_listener_with_timeouts(
             }
         })?;
 
-    let poll_timeout = Duration::from_millis(50)
+    let maintenance_interval = MAINTENANCE_INTERVAL
+        .min(handshake_timeout / 2)
         .min(write_timeout / 2)
+        .max(Duration::from_millis(5));
+    let poll_timeout = Duration::from_millis(50)
+        .min(maintenance_interval)
         .max(Duration::from_millis(5));
     let mut events = Events::with_capacity(256);
     let mut conns: HashMap<Token, Conn> = HashMap::new();
+    let mut sets = ConnSets::default();
     let mut ctl_listeners: HashMap<Token, (String, std::path::PathBuf, MioListener)> =
         HashMap::new();
     let mut ctl_by_session: HashMap<String, Token> = HashMap::new();
     let mut next_token: usize = FIRST_CONN_TOKEN;
     let mut last_watch_gen = manager.reg.generation();
+    let mut next_maintenance = Instant::now() + maintenance_interval;
     let mut accept_paused_until: Option<Instant> = None;
     let ping_bytes: Arc<[u8]> = Arc::from(WATCH_DELTA_PING);
+    let mut ctl_accept_ready = Vec::new();
+    let mut writable = Vec::new();
+    let mut dirty: HashSet<Token> = HashSet::new();
+    let mut attach_ready: Vec<Token> = Vec::new();
+    let mut scratch: Vec<Token> = Vec::new();
+    let mut to_close: HashSet<Token> = HashSet::new();
 
     let alloc_token =
         |next_token: &mut usize,
@@ -500,8 +589,11 @@ pub fn serve_listener_with_timeouts(
         }
 
         // a client read only in part has its turn again right after everyone else's
-        let unread = conns.values().any(|c| c.unread && !c.input_parked());
-        let timeout = if unread { Duration::ZERO } else { poll_timeout };
+        let timeout = if sets.has_runnable_unread() {
+            Duration::ZERO
+        } else {
+            poll_timeout
+        };
         if let Err(e) = poll.poll(&mut events, Some(timeout)) {
             if e.kind() == ErrorKind::Interrupted {
                 continue;
@@ -512,8 +604,11 @@ pub fn serve_listener_with_timeouts(
 
         let mut wake_fired = false;
         let mut accept_ready = false;
-        let mut ctl_accept_ready = Vec::new();
-        let mut writable = Vec::new();
+        ctl_accept_ready.clear();
+        writable.clear();
+        dirty.clear();
+        attach_ready.clear();
+        to_close.clear();
 
         for ev in &events {
             match ev.token() {
@@ -522,7 +617,10 @@ pub fn serve_listener_with_timeouts(
                 tok if ctl_listeners.contains_key(&tok) => ctl_accept_ready.push(tok),
                 tok => {
                     if let Some(conn) = conns.get_mut(&tok) {
-                        conn.unread |= ev.is_readable();
+                        if ev.is_readable() {
+                            conn.unread = true;
+                            sets.unread.insert(tok);
+                        }
                         conn.hung_up |= ev.is_read_closed();
                     }
                     if ev.is_writable() {
@@ -549,10 +647,9 @@ pub fn serve_listener_with_timeouts(
                             .register(&mut stream, tok, Interest::READABLE)
                             .is_ok()
                         {
-                            conns.insert(
-                                tok,
-                                Conn::new(stream, handshake_timeout, ClientRole::Human),
-                            );
+                            let conn = Conn::new(stream, handshake_timeout, ClientRole::Human);
+                            sets.sync(tok, &conn);
+                            conns.insert(tok, conn);
                         }
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -575,7 +672,7 @@ pub fn serve_listener_with_timeouts(
             }
         }
 
-        for ltok in ctl_accept_ready {
+        for &ltok in &ctl_accept_ready {
             while let Some((session, _, l)) = ctl_listeners.get(&ltok) {
                 let accepted = (session.clone(), l.accept());
                 match accepted.1 {
@@ -593,16 +690,15 @@ pub fn serve_listener_with_timeouts(
                             .register(&mut stream, tok, Interest::READABLE)
                             .is_ok()
                         {
-                            conns.insert(
-                                tok,
-                                Conn::new(
-                                    stream,
-                                    handshake_timeout,
-                                    ClientRole::Step {
-                                        session: accepted.0,
-                                    },
-                                ),
+                            let conn = Conn::new(
+                                stream,
+                                handshake_timeout,
+                                ClientRole::Step {
+                                    session: accepted.0,
+                                },
                             );
+                            sets.sync(tok, &conn);
+                            conns.insert(tok, conn);
                         }
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -628,6 +724,8 @@ pub fn serve_listener_with_timeouts(
                         if let ConnState::Control { in_flight } = &mut conn.state {
                             in_flight.take();
                             conn.enqueue_response(&resp);
+                            sets.sync(token, conn);
+                            dirty.insert(token);
                         }
                     }
                 }
@@ -693,146 +791,276 @@ pub fn serve_listener_with_timeouts(
                         if !conn.read_buf.is_empty() {
                             conn.unread = true;
                         }
+                        attach_ready.push(token);
                     }
+                    sets.sync(token, conn);
+                    dirty.insert(token);
                 }
             }
         }
 
-        let mut to_close: HashSet<Token> = HashSet::new();
-
-        for (&tok, conn) in &mut conns {
-            if conn.unread
-                && !conn.input_parked()
-                && !read_incoming(tok, conn, &manager, &pool, &wake_fn)
-            {
+        scratch.clear();
+        scratch.extend(
+            sets.unread
+                .iter()
+                .copied()
+                .filter(|tok| !sets.parked.contains(tok)),
+        );
+        for &tok in &scratch {
+            let Some(conn) = conns.get_mut(&tok) else {
+                sets.remove(tok);
+                continue;
+            };
+            if !read_incoming(tok, conn, &manager, &pool, &wake_fn) {
                 to_close.insert(tok);
+            } else {
+                sets.sync(tok, conn);
+                dirty.insert(tok);
             }
         }
 
-        for tok in writable {
+        for &tok in &writable {
             let Some(conn) = conns.get_mut(&tok) else {
                 continue;
             };
             if !conn.flush_writes(write_timeout) {
                 to_close.insert(tok);
+            } else {
+                sets.sync(tok, conn);
+                dirty.insert(tok);
+                if !wake_fired && sets.attach.contains(&tok) {
+                    attach_ready.push(tok);
+                }
             }
         }
 
-        // Process Control buffered frames (after an RPC completes), Watch updates/heartbeats,
-        // Attach live Hub events, handshake deadlines, and write stall timeouts.
+        // Process Control buffered frames (after an RPC completes), parked Attach input,
+        // Watch updates immediately on generation change, and periodic maintenance
+        // (handshake deadlines, watch heartbeats, write stall timeouts).
         let cur_watch_gen = manager.reg.generation();
         let watch_changed = cur_watch_gen != last_watch_gen;
         if watch_changed {
             last_watch_gen = cur_watch_gen;
         }
         let now = Instant::now();
-        let mut cur_snap: Option<Arc<WatchSnapshot>> = None;
-        let mut delta_cache: HashMap<u64, Option<Arc<[u8]>>> = HashMap::new();
-        let mut watch_n = 0usize;
-        let mut watch_delta_n = 0usize;
+        let run_maintenance = now >= next_maintenance;
+        if run_maintenance {
+            next_maintenance = now + maintenance_interval;
+        }
 
-        for (&tok, conn) in &mut conns {
-            if to_close.contains(&tok) {
-                continue;
+        if run_maintenance && !sets.handshake.is_empty() {
+            for &tok in &sets.handshake {
+                if to_close.contains(&tok) {
+                    continue;
+                }
+                if let Some(conn) = conns.get(&tok) {
+                    if matches!(conn.state, ConnState::Handshake { deadline } if now >= deadline) {
+                        to_close.insert(tok);
+                    }
+                }
             }
-            if matches!(conn.state, ConnState::Handshake { deadline } if now >= deadline) {
-                to_close.insert(tok);
-                continue;
+        }
+
+        if !sets.pending_control.is_empty() {
+            scratch.clear();
+            scratch.extend(sets.pending_control.iter().copied());
+            for &tok in &scratch {
+                if to_close.contains(&tok) {
+                    continue;
+                }
+                let Some(conn) = conns.get_mut(&tok) else {
+                    sets.remove(tok);
+                    continue;
+                };
+                if !process_incoming(tok, conn, &manager, &pool, &wake_fn) {
+                    to_close.insert(tok);
+                } else {
+                    sets.sync(tok, conn);
+                    dirty.insert(tok);
+                }
             }
-            if matches!(conn.state, ConnState::Control { in_flight: None })
-                && !conn.read_buf.is_empty()
-                && !process_incoming(tok, conn, &manager, &pool, &wake_fn)
-            {
-                to_close.insert(tok);
-                continue;
+        }
+
+        if !sets.parked.is_empty() {
+            scratch.clear();
+            scratch.extend(sets.parked.iter().copied());
+            for &tok in &scratch {
+                if to_close.contains(&tok) {
+                    continue;
+                }
+                let Some(conn) = conns.get_mut(&tok) else {
+                    sets.remove(tok);
+                    continue;
+                };
+                if !resume_input(tok, conn, &manager, &pool, &wake_fn) {
+                    to_close.insert(tok);
+                    continue;
+                }
+                // not reading pushes back on the client, but its hangup still counts
+                if conn.input_parked() && conn.hung_up {
+                    to_close.insert(tok);
+                    continue;
+                }
+                if !conn.input_parked() {
+                    sets.sync(tok, conn);
+                    dirty.insert(tok);
+                }
             }
-            if conn.input_parked() && !resume_input(tok, conn, &manager, &pool, &wake_fn) {
-                to_close.insert(tok);
-                continue;
-            }
-            // not reading pushes back on the client, but its hangup still counts
-            if conn.input_parked() && conn.hung_up {
-                to_close.insert(tok);
-                continue;
-            }
-            let watch_to_send: Option<Arc<[u8]>> = match &mut conn.state {
-                ConnState::Watch { last, last_written } => {
-                    watch_n += 1;
-                    let due_hb = now.duration_since(*last_written) >= WATCH_HEARTBEAT;
-                    if watch_changed || due_hb {
-                        let bytes = manager.watch_update(cur_watch_gen);
-                        if last.as_ref() != Some(&bytes) || due_hb {
-                            *last = Some(Arc::clone(&bytes));
-                            *last_written = now;
-                            Some(bytes)
+        }
+
+        if (watch_changed || run_maintenance)
+            && (!sets.watch.is_empty() || !sets.watch_delta.is_empty())
+        {
+            let mut cur_snap: Option<Arc<WatchSnapshot>> = None;
+            let mut delta_cache: HashMap<u64, Option<Arc<[u8]>>> = HashMap::new();
+
+            for &tok in &sets.watch {
+                if to_close.contains(&tok) {
+                    continue;
+                }
+                let Some(conn) = conns.get_mut(&tok) else {
+                    continue;
+                };
+                let watch_to_send = match &mut conn.state {
+                    ConnState::Watch { last, last_written } => {
+                        let due_hb = now.duration_since(*last_written) >= WATCH_HEARTBEAT;
+                        if watch_changed || due_hb {
+                            let bytes = manager.watch_update(cur_watch_gen);
+                            if last.as_ref() != Some(&bytes) || due_hb {
+                                *last = Some(Arc::clone(&bytes));
+                                *last_written = now;
+                                Some(bytes)
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
-                    } else {
-                        None
                     }
+                    _ => None,
+                };
+                if let Some(bytes) = watch_to_send {
+                    conn.enqueue_frame(&bytes, false);
+                    dirty.insert(tok);
                 }
-                ConnState::WatchDelta { last, last_written } => {
-                    watch_delta_n += 1;
-                    let due_hb = now.duration_since(*last_written) >= WATCH_HEARTBEAT;
-                    if watch_changed && last.gen != cur_watch_gen {
-                        let snap =
-                            cur_snap.get_or_insert_with(|| manager.watch_snapshot(cur_watch_gen));
-                        let prev_gen = last.gen;
-                        let delta_bytes = delta_cache
-                            .entry(prev_gen)
-                            .or_insert_with(|| {
-                                let (changed, removed) =
-                                    diff_sessions(&last.sessions, &snap.sessions);
-                                let rev_changed = last.revisions() != snap.revisions();
-                                if changed.is_empty() && removed.is_empty() && !rev_changed {
-                                    return None;
-                                }
-                                let frame = WatchDeltaFrame::Delta {
-                                    changed,
-                                    removed,
-                                    projects_gen: snap.projects_gen,
-                                    health_rev: snap.health_rev,
-                                    machine_rev: snap.machine_rev,
-                                    github_rev: snap.github_rev,
-                                    linear_rev: snap.linear_rev,
-                                };
-                                serde_json::to_vec(&frame).ok().map(Into::into)
-                            })
-                            .clone();
-                        *last = Arc::clone(snap);
-                        if let Some(bytes) = delta_bytes {
-                            *last_written = now;
-                            Some(bytes)
+            }
+
+            for &tok in &sets.watch_delta {
+                if to_close.contains(&tok) {
+                    continue;
+                }
+                let Some(conn) = conns.get_mut(&tok) else {
+                    continue;
+                };
+                let watch_to_send = match &mut conn.state {
+                    ConnState::WatchDelta { last, last_written } => {
+                        let due_hb = now.duration_since(*last_written) >= WATCH_HEARTBEAT;
+                        if watch_changed && last.gen != cur_watch_gen {
+                            let snap = cur_snap
+                                .get_or_insert_with(|| manager.watch_snapshot(cur_watch_gen));
+                            let prev_gen = last.gen;
+                            let delta_bytes = delta_cache
+                                .entry(prev_gen)
+                                .or_insert_with(|| {
+                                    let (changed, removed) =
+                                        diff_sessions(&last.sessions, &snap.sessions);
+                                    let rev_changed = last.revisions() != snap.revisions();
+                                    if changed.is_empty() && removed.is_empty() && !rev_changed {
+                                        return None;
+                                    }
+                                    let frame = WatchDeltaFrame::Delta {
+                                        changed,
+                                        removed,
+                                        projects_gen: snap.projects_gen,
+                                        health_rev: snap.health_rev,
+                                        machine_rev: snap.machine_rev,
+                                        github_rev: snap.github_rev,
+                                        linear_rev: snap.linear_rev,
+                                    };
+                                    serde_json::to_vec(&frame).ok().map(Into::into)
+                                })
+                                .clone();
+                            *last = Arc::clone(snap);
+                            if let Some(bytes) = delta_bytes {
+                                *last_written = now;
+                                Some(bytes)
+                            } else if due_hb {
+                                *last_written = now;
+                                Some(Arc::clone(&ping_bytes))
+                            } else {
+                                None
+                            }
                         } else if due_hb {
                             *last_written = now;
                             Some(Arc::clone(&ping_bytes))
                         } else {
                             None
                         }
-                    } else if due_hb {
-                        *last_written = now;
-                        Some(Arc::clone(&ping_bytes))
-                    } else {
-                        None
                     }
+                    _ => None,
+                };
+                if let Some(bytes) = watch_to_send {
+                    conn.enqueue_frame(&bytes, false);
+                    dirty.insert(tok);
                 }
-                _ => None,
-            };
-            if let Some(bytes) = watch_to_send {
-                conn.enqueue_frame(&bytes, false);
             }
-            let is_live_attach = matches!(
-                conn.state,
-                ConnState::Attach {
-                    close_after_flush: false,
-                    ..
-                }
-            );
-            if is_live_attach && !drain_attach_hub(conn) {
+        }
+
+        if wake_fired && !sets.attach.is_empty() {
+            scratch.clear();
+            scratch.extend(sets.attach.iter().copied());
+        } else {
+            scratch.clear();
+            scratch.append(&mut attach_ready);
+        }
+        for &tok in &scratch {
+            if to_close.contains(&tok) {
+                continue;
+            }
+            let Some(conn) = conns.get_mut(&tok) else {
+                continue;
+            };
+            let prev_write = conn.write_bytes;
+            if !drain_attach_hub(conn) {
                 to_close.insert(tok);
                 continue;
             }
+            let now_closing = matches!(
+                conn.state,
+                ConnState::Attach {
+                    close_after_flush: true,
+                    ..
+                }
+            );
+            if conn.write_bytes != prev_write || now_closing {
+                sets.sync(tok, conn);
+                dirty.insert(tok);
+            }
+        }
+
+        if run_maintenance && !sets.pending_write.is_empty() {
+            for &tok in &sets.pending_write {
+                if to_close.contains(&tok) {
+                    continue;
+                }
+                if let Some(conn) = conns.get(&tok) {
+                    if conn
+                        .write_since
+                        .is_some_and(|since| now.duration_since(since) >= write_timeout)
+                    {
+                        dirty.insert(tok);
+                    }
+                }
+            }
+        }
+
+        for &tok in &dirty {
+            if to_close.contains(&tok) {
+                continue;
+            }
+            let Some(conn) = conns.get_mut(&tok) else {
+                continue;
+            };
             if !conn.flush_writes(write_timeout) {
                 to_close.insert(tok);
                 continue;
@@ -849,6 +1077,7 @@ pub fn serve_listener_with_timeouts(
                 to_close.insert(tok);
                 continue;
             }
+            sets.sync(tok, conn);
             let want = conn.desired_interest();
             if want != conn.interest {
                 if poll
@@ -863,15 +1092,16 @@ pub fn serve_listener_with_timeouts(
             }
         }
 
-        watch_clients.store(watch_n, Ordering::Relaxed);
-        watch_delta_clients.store(watch_delta_n, Ordering::Relaxed);
-
         let closed_any = !to_close.is_empty();
-        for tok in to_close {
+        for &tok in &to_close {
+            sets.remove(tok);
             if let Some(mut conn) = conns.remove(&tok) {
                 let _ = poll.registry().deregister(&mut conn.stream);
             }
         }
+
+        watch_clients.store(sets.watch.len(), Ordering::Relaxed);
+        watch_delta_clients.store(sets.watch_delta.len(), Ordering::Relaxed);
 
         if let Some(until) = accept_paused_until {
             if closed_any || Instant::now() >= until {

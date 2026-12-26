@@ -1308,8 +1308,8 @@ pub fn diff_lines(tool: &str, input: &Value) -> Vec<(char, String)> {
 /// A line diff of `old` against `new`: the shared head and tail are kept as is, the middle
 /// is aligned by its longest common subsequence of lines.
 fn line_diff(old: &str, new: &str) -> Vec<(char, String)> {
-    // the LCS table is a × b cells; past this a changed block shows as removed then added
-    const MAX_CELLS: usize = 4_000_000;
+    // the LCS table is a × b u32 cells (2 MiB cap); past this a changed block shows as removed then added
+    const MAX_CELLS: usize = 500_000;
     let a: Vec<&str> = old.lines().collect();
     let b: Vec<&str> = new.lines().collect();
     let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
@@ -1400,6 +1400,19 @@ mod tests {
             [l('-', "a"), l('-', "b"), l('+', "c"), l('+', "d")]
         );
         assert_eq!(line_diff("", "x"), [l('+', "x")]);
+        // Above MAX_CELLS (500_000), fall back to removed then added without allocating the LCS table.
+        let old_big = (0..750)
+            .map(|i| format!("old-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let new_big = (0..750)
+            .map(|i| format!("new-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let diff_big = line_diff(&old_big, &new_big);
+        assert_eq!(diff_big.len(), 1500);
+        assert!(diff_big[..750].iter().all(|(c, _)| *c == '-'));
+        assert!(diff_big[750..].iter().all(|(c, _)| *c == '+'));
     }
 
     /// Compaction, API retries and the agent's stderr lines (as the daemon adds them).

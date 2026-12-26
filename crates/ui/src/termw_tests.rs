@@ -119,7 +119,15 @@ fn selection_dragged_out_autoscrolls() {
         position: Point::ORIGIN,
     });
     let redraw = |t: Instant| Event::Window(iced::window::Event::RedrawRequested(t));
-    let offset = || shared.lock().unwrap().term.grid().display_offset();
+    let offset = || {
+        shared
+            .lock()
+            .unwrap()
+            .term()
+            .unwrap()
+            .grid()
+            .display_offset()
+    };
 
     // press on the last row, drag above the pane
     let bottom = 100.0 + 2.5 * cell_h();
@@ -384,7 +392,7 @@ fn grid_follows_the_pty_size() {
 
 #[test]
 fn reset_keeps_pane_state() {
-    let cell = |s: &TermShared| s.term.grid()[GPoint::new(Line(0), Column(0))].c;
+    let cell = |s: &TermShared| s.term().unwrap().grid()[GPoint::new(Line(0), Column(0))].c;
     let mut s = TermShared::new(10, 3);
     s.feed(b"X");
     (s.focused, s.visible, s.pending_pty) = (false, false, Some((12, 4)));
@@ -438,7 +446,7 @@ fn wrapped_link_is_whole() {
 
 #[test]
 fn synchronized_update_is_applied_whole() {
-    let cell = |s: &TermShared| s.term.grid()[GPoint::new(Line(0), Column(0))].c;
+    let cell = |s: &TermShared| s.term().unwrap().grid()[GPoint::new(Line(0), Column(0))].c;
     let mut s = TermShared::new(10, 3);
     s.feed(b"\x1b[?2026hX");
     assert_eq!(cell(&s), ' ', "half-drawn frame must not show");
@@ -482,8 +490,42 @@ fn selection_copies_text() {
     let p = |c| GPoint::new(Line(0), Column(c));
     let mut sel = Selection::new(SelectionType::Simple, p(0), Side::Left);
     sel.update(p(4), Side::Right);
-    t.term.selection = Some(sel);
+    t.term_mut().selection = Some(sel);
     assert_eq!(t.selection_text().as_deref(), Some("hello"));
+}
+
+#[test]
+fn headless_feed_pane_never_retains_term() {
+    let shared = Mutex::new(TermShared::new(80, 24));
+    assert!(shared.lock().unwrap().term().is_none());
+
+    // Entering feed mode before any VT output never allocates Term.
+    shared.lock().unwrap().set_feed_view(true);
+    feed_chunks(
+        &shared,
+        b"{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n",
+    );
+    {
+        let mut s = shared.lock().unwrap();
+        assert!(s.term().is_none());
+        let mut snap = frame::Snapshot::default();
+        snap.capture(&s, s.rows());
+        assert!(snap.cells.is_empty());
+        assert!(!s.scroll_display(5));
+        assert!(!s.expire_sync());
+        assert!(s.selection_text().is_none());
+        assert!(s.link_at(0, 0).is_none());
+        s.resize(100, 30);
+        assert!(s.term().is_none());
+        assert_eq!(s.mode(), TermMode::empty());
+    }
+
+    // Output received before mode is known allocates Term lazily; switching to feed mode drops it.
+    let unknown = Mutex::new(TermShared::new(80, 24));
+    feed_chunks(&unknown, b"hello");
+    assert!(unknown.lock().unwrap().term().is_some());
+    unknown.lock().unwrap().set_feed_view(true);
+    assert!(unknown.lock().unwrap().term().is_none());
 }
 
 #[test]

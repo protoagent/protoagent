@@ -23,7 +23,7 @@ fn direct_frame(s: &TermShared, size: Size) -> Frame {
         cols: Vec<usize>,
     }
     let rows = s.rows().min((size.height / cell_h()) as usize + 1);
-    let rc = s.term.renderable_content();
+    let rc = s.term().expect("term allocated").renderable_content();
     let display_offset = rc.display_offset as i32;
     let sel = rc.selection;
     let mut lines: Vec<Vec<OldRun>> = (0..rows).map(|_| Vec::new()).collect();
@@ -747,7 +747,7 @@ fn alt_screen_damage_bench() {
             let _ = write!(setup, "\x1b[{top};{bottom}r");
         }
         shared.lock().unwrap().feed(setup.as_bytes());
-        shared.lock().unwrap().term.reset_damage();
+        shared.lock().unwrap().term_mut().reset_damage();
         let grid = Grid {
             shared: Arc::clone(&shared),
         };
@@ -776,7 +776,7 @@ fn alt_screen_damage_bench() {
             shown[r] = text.clone();
         }
         shared.lock().unwrap().feed(first.as_bytes());
-        shared.lock().unwrap().term.reset_damage();
+        shared.lock().unwrap().term_mut().reset_damage();
         let (mut damaged, mut full, mut frames) = (Vec::new(), 0usize, 0usize);
         let (mut draw, mut prep) = (Vec::new(), Vec::new());
         for i in 0..2000 {
@@ -813,11 +813,11 @@ fn alt_screen_damage_bench() {
             }
             let mut s = shared.lock().unwrap();
             s.feed(out.as_bytes());
-            match s.term.damage() {
+            match s.term_mut().damage() {
                 TermDamage::Full => full += 1,
                 TermDamage::Partial(it) => damaged.push(it.count() as f64),
             }
-            s.term.reset_damage();
+            s.term_mut().reset_damage();
             drop(s);
             frames += 1;
             let t = Instant::now();

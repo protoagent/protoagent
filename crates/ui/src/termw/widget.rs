@@ -139,10 +139,8 @@ pub(super) fn cell_at(p: Point, s: &TermShared) -> (usize, usize, Side) {
 }
 
 pub(super) fn grid_point(s: &TermShared, col: usize, row: usize) -> GPoint {
-    GPoint::new(
-        Line(row as i32 - s.term.grid().display_offset() as i32),
-        Column(col),
-    )
+    let offset = s.term().map_or(0, |t| t.grid().display_offset() as i32);
+    GPoint::new(Line(row as i32 - offset), Column(col))
 }
 
 impl TerminalWidget {
@@ -227,8 +225,10 @@ impl TerminalWidget {
         let (col, row, side) = cell_at(Point::new(p.x - bounds.x, p.y - bounds.y), &s);
         let point = grid_point(&s, col, row);
         st.sel_end = Some((point, side));
-        if let Some(sel) = s.term.selection.as_mut() {
-            sel.update(point, side);
+        if s.term().is_some() {
+            if let Some(sel) = s.term_mut().selection.as_mut() {
+                sel.update(point, side);
+            }
         }
         s.touch();
         Some(canvas::Action::publish(M::from(TermWidgetMsg::Changed)))
@@ -282,8 +282,11 @@ impl TerminalWidget {
             3 => SelectionType::Lines,
             _ => SelectionType::Simple,
         };
+        if s.term().is_none() {
+            return (Status::Captured, Some(TermWidgetMsg::Focus));
+        }
         let point = grid_point(s, col, row);
-        s.term.selection = Some(Selection::new(ty, point, side));
+        s.term_mut().selection = Some(Selection::new(ty, point, side));
         st.selecting = true;
         st.sel_end = Some((point, side));
         s.touch();
@@ -308,8 +311,10 @@ impl TerminalWidget {
                 return (Status::Captured, None);
             }
             st.sel_end = Some((point, side));
-            if let Some(sel) = s.term.selection.as_mut() {
-                sel.update(point, side);
+            if s.term().is_some() {
+                if let Some(sel) = s.term_mut().selection.as_mut() {
+                    sel.update(point, side);
+                }
             }
             s.touch();
             return (Status::Captured, Some(TermWidgetMsg::Changed));
@@ -428,8 +433,13 @@ pub(super) fn release(
     }
     if btn == Button::Left && st.selecting {
         st.selecting = false;
-        if s.term.selection.as_ref().is_some_and(|x| x.is_empty()) {
-            s.term.selection = None;
+        if s.term().is_some()
+            && s.term_mut()
+                .selection
+                .as_ref()
+                .is_some_and(|x| x.is_empty())
+        {
+            s.term_mut().selection = None;
             s.touch();
         }
         if let Some(text) = s.selection_text() {
@@ -616,27 +626,29 @@ fn draw_software_grid(frame: &mut canvas::Frame, s: &TermShared, size: Size) {
 
     // Cursor (visible when at bottom of scrollback and terminal has SHOW_CURSOR)
     if snap.display_offset == -(s.crop() as i32) {
-        let cursor = s.term.renderable_content().cursor;
-        if cursor.shape != alacritty_terminal::vte::ansi::CursorShape::Hidden {
-            let vrow = cursor.point.line.0 + snap.display_offset;
-            if vrow >= 0 && (vrow as usize) < rows {
-                let cx = PAD_X + cursor.point.column.0 as f32 * cw;
-                let cy = PAD_Y + vrow as f32 * ch;
-                frame.fill_rectangle(
-                    Point::new(cx, cy),
-                    Size::new(cw, ch),
-                    iced::Color {
-                        a: 0.45,
-                        ..crate::theme::FG
-                    },
-                );
+        if let Some(term) = s.term() {
+            let cursor = term.renderable_content().cursor;
+            if cursor.shape != alacritty_terminal::vte::ansi::CursorShape::Hidden {
+                let vrow = cursor.point.line.0 + snap.display_offset;
+                if vrow >= 0 && (vrow as usize) < rows {
+                    let cx = PAD_X + cursor.point.column.0 as f32 * cw;
+                    let cy = PAD_Y + vrow as f32 * ch;
+                    frame.fill_rectangle(
+                        Point::new(cx, cy),
+                        Size::new(cw, ch),
+                        iced::Color {
+                            a: 0.45,
+                            ..crate::theme::FG
+                        },
+                    );
+                }
             }
         }
     }
 }
 
 pub(super) fn draw_overlay(frame: &mut canvas::Frame, s: &TermShared, size: Size) {
-    let display_offset = s.term.grid().display_offset() as i32;
+    let display_offset = s.term().map_or(0, |t| t.grid().display_offset() as i32);
     // link under cursor (Ctrl): underline
     if let Some(l) = &s.hover_link {
         for &(row, start, end) in &l.segments {
@@ -655,7 +667,7 @@ pub(super) fn draw_overlay(frame: &mut canvas::Frame, s: &TermShared, size: Size
     }
 
     // scrollback scrollbar: visible when scrolled up
-    let history = s.term.grid().history_size();
+    let history = s.term().map_or(0, |t| t.grid().history_size());
     if display_offset > 0 && history > 0 {
         let total = (history + s.rows()) as f32;
         let h = (size.height * s.rows() as f32 / total).max(24.0);
