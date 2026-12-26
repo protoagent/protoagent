@@ -16,25 +16,134 @@ fn unregister_guard_disconnects_the_worker() {
 /// Two panes printing before the UI updates send one Output.
 #[test]
 fn output_is_coalesced_until_the_next_update() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(WORKER_CHAN_CAP);
+    let worker_tx = WorkerTx::new(tx);
     redraw_queued_done();
-    send_output(&tx, &SessionKey::local("a"));
-    send_output(&tx, &SessionKey::local("b"));
+    send_output(&worker_tx, &SessionKey::local("a"));
+    send_output(&worker_tx, &SessionKey::local("b"));
     assert!(rx.try_recv().is_ok());
+    worker_tx.mark_output_received();
     assert!(
         rx.try_recv().is_err(),
         "second pane rides on the queued redraw"
     );
     redraw_queued_done();
-    send_output(&tx, &SessionKey::local("b"));
+    send_output(&worker_tx, &SessionKey::local("b"));
     assert!(rx.try_recv().is_ok());
+    worker_tx.mark_output_received();
     // that Output is lost: no update clears the flag, a later pane sends anyway
     std::thread::sleep(std::time::Duration::from_millis(REDRAW_LOST_MS + 20));
-    send_output(&tx, &SessionKey::local("a"));
+    send_output(&worker_tx, &SessionKey::local("a"));
     assert!(
         rx.try_recv().is_ok(),
         "a lost redraw does not block the panes"
     );
+}
+
+#[test]
+fn output_burst_coalesces_to_one_and_preserves_lifecycle_messages() {
+    let key = SessionKey::local("burst");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(WORKER_CHAN_CAP);
+    let worker_tx = WorkerTx::new(tx);
+    redraw_queued_done();
+
+    // Even if REDRAW is cleared repeatedly before the forwarder drains rx, output_pending
+    // caps queued Output notifications to at most 1 so bursts cannot fill the bounded channel.
+    assert!(send_output(&worker_tx, &key));
+    for _ in 0..1000 {
+        redraw_queued_done();
+        assert!(!send_output(&worker_tx, &key));
+    }
+
+    // Lifecycle/control messages must never be dropped or starved behind the output burst.
+    assert!(worker_tx.send_control(Msg::Term(TermMsg::Conn(key.clone(), Conn::Connected))));
+    assert!(worker_tx.send_control(Msg::Term(TermMsg::TailEnd(key.clone()))));
+    assert!(worker_tx.send_control(Msg::Term(TermMsg::ResumeErr(key.clone(), None))));
+    assert!(worker_tx.send_control(Msg::Term(TermMsg::Clipboard("copied".into()))));
+
+    let mut outputs = 0;
+    let mut got_conn = false;
+    let mut got_tail_end = false;
+    let mut got_resume_err = false;
+    let mut got_clipboard = false;
+    while let Ok(msg) = rx.try_recv() {
+        match msg {
+            Msg::Term(TermMsg::Output(k)) if k == key => {
+                outputs += 1;
+                worker_tx.mark_output_received();
+            }
+            Msg::Term(TermMsg::Conn(k, Conn::Connected)) if k == key => got_conn = true,
+            Msg::Term(TermMsg::TailEnd(k)) if k == key => got_tail_end = true,
+            Msg::Term(TermMsg::ResumeErr(k, None)) if k == key => got_resume_err = true,
+            Msg::Term(TermMsg::Clipboard(s)) if s == "copied" => got_clipboard = true,
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+    assert_eq!(outputs, 1, "burst must coalesce to exactly one Output");
+    assert!(got_conn, "Conn must not be dropped");
+    assert!(got_tail_end, "TailEnd must not be dropped");
+    assert!(got_resume_err, "ResumeErr must not be dropped");
+    assert!(got_clipboard, "Clipboard must not be dropped");
+
+    // Once the forwarder dequeues Output, future output notifications resume.
+    redraw_queued_done();
+    assert!(send_output(&worker_tx, &key));
+    assert!(matches!(rx.try_recv(), Ok(Msg::Term(TermMsg::Output(k))) if k == key));
+    worker_tx.mark_output_received();
+
+    // Closing the receiver makes sends fail cleanly without panicking or leaving REDRAW stuck.
+    drop(rx);
+    redraw_queued_done();
+    assert!(!send_output(&worker_tx, &key));
+    assert!(!redraw_is_queued(), "closed send must release REDRAW");
+    assert!(!worker_tx.output_pending.load(Ordering::Acquire));
+    assert!(!worker_tx.send_control(Msg::Term(TermMsg::Conn(key, Conn::Lost))));
+}
+
+#[test]
+fn forward_worker_msgs_clears_output_pending_and_applies_backpressure() {
+    use iced::futures::StreamExt;
+
+    let key = SessionKey::local("fwd");
+    let (tx, rx) = tokio::sync::mpsc::channel(WORKER_CHAN_CAP);
+    let worker_tx = WorkerTx::new(tx);
+    let output_pending = Arc::clone(&worker_tx.output_pending);
+    let (out_tx, mut out_rx) = iced::futures::channel::mpsc::channel(WORKER_CHAN_CAP);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let fwd_task = rt.spawn(forward_worker_msgs(rx, output_pending, out_tx));
+
+    let total_controls = WORKER_CHAN_CAP + 12;
+    let sender_tx = worker_tx.clone();
+    let sender_key = key.clone();
+    let producer = std::thread::spawn(move || {
+        redraw_queued_done();
+        assert!(send_output(&sender_tx, &sender_key));
+        for i in 0..total_controls {
+            assert!(sender_tx.send_control(Msg::Term(TermMsg::Clipboard(format!("m{i}")))));
+        }
+    });
+
+    rt.block_on(async {
+        let mut saw_output = false;
+        let mut clips = Vec::new();
+        let target = total_controls + 1;
+        while clips.len() + usize::from(saw_output) < target {
+            match out_rx.next().await {
+                Some(Msg::Term(TermMsg::Output(k))) if k == key => saw_output = true,
+                Some(Msg::Term(TermMsg::Clipboard(s))) => clips.push(s),
+                other => panic!("unexpected forwarded message: {other:?}"),
+            }
+        }
+        assert!(saw_output);
+        assert_eq!(clips.len(), total_controls);
+        assert!(!worker_tx.output_pending.load(Ordering::Acquire));
+        drop(worker_tx);
+        fwd_task.await.unwrap();
+    });
+    producer.join().unwrap();
 }
 
 #[test]
@@ -134,7 +243,8 @@ fn a_resize_wake_leaves_an_exited_pane_alone() {
     let shared = Arc::new(Mutex::new(TermShared::new(10, 4)));
     shared.lock().unwrap().pending_pty = Some((12, 5));
     let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = tokio::sync::mpsc::channel(WORKER_CHAN_CAP);
+    let tx = WorkerTx::new(tx);
     cmd_tx.send(TermCmd::Wake).unwrap();
     drop(cmd_tx);
     let mut w = Worker {
@@ -166,7 +276,8 @@ fn a_message_to_an_exited_session_is_kept() {
     let node = crate::NodeId::new("box");
     let shared = Arc::new(Mutex::new(TermShared::new(10, 4)));
     let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = tokio::sync::mpsc::channel(WORKER_CHAN_CAP);
+    let tx = WorkerTx::new(tx);
     cmd_tx.send(TermCmd::Send(b"a\n".to_vec())).unwrap();
     cmd_tx.send(TermCmd::Send(b"b\n".to_vec())).unwrap();
     drop(cmd_tx);
@@ -229,12 +340,13 @@ fn the_stream_sleeps_until_the_frame_or_the_sync_deadline() {
 fn test_worker() -> (
     Worker,
     crossbeam_channel::Sender<TermCmd>,
-    tokio::sync::mpsc::UnboundedReceiver<Msg>,
+    tokio::sync::mpsc::Receiver<Msg>,
 ) {
     let node = crate::NodeId::new("box");
     let shared = Arc::new(Mutex::new(TermShared::new(10, 4)));
     let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, rx) = tokio::sync::mpsc::channel(WORKER_CHAN_CAP);
+    let tx = WorkerTx::new(tx);
     let w = Worker {
         daemon: Daemon::for_node(&node),
         key: SessionKey {

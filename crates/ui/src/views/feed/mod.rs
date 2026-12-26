@@ -306,7 +306,8 @@ pub(super) struct LivePermEdit<'e> {
     pub input_blocked: bool,
 }
 
-/// Dependency and payload for `iced::widget::lazy` isolating the feed card list from composer typing.
+/// Dependency and payload for `iced::widget::lazy` isolating settled feed cards from composer
+/// typing and streaming tail updates (`partial_md`, `live`, `queued_items`).
 struct FeedListDep {
     state: Arc<CardViewState>,
     has_draft: bool,
@@ -319,10 +320,6 @@ struct FeedListDep {
     items_rev: u64,
     skip: usize,
     visible: Arc<[Item]>,
-    partial_cached: Option<Arc<CachedMd>>,
-    partial_rev: u64,
-    live: LivePhase,
-    queued_items: Vec<(u64, String)>,
     cache: FeedRenderCache,
     cache_sig: u64,
 }
@@ -348,22 +345,6 @@ impl Hash for FeedListDep {
         self.gen.hash(h);
         self.items_rev.hash(h);
         self.skip.hash(h);
-        self.partial_cached.is_some().hash(h);
-        self.partial_rev.hash(h);
-        match &self.live {
-            LivePhase::Idle => 0u8.hash(h),
-            LivePhase::Requesting => 1u8.hash(h),
-            LivePhase::Compacting => 2u8.hash(h),
-            LivePhase::Thinking { tokens } => {
-                3u8.hash(h);
-                tokens.hash(h);
-            }
-            LivePhase::ToolInput { name } => {
-                4u8.hash(h);
-                name.hash(h);
-            }
-        }
-        self.queued_items.hash(h);
         self.cache_sig.hash(h);
     }
 }
@@ -510,7 +491,6 @@ pub(crate) fn feed_pane<'a>(
     let (
         gen,
         items_rev,
-        partial_rev,
         skip,
         visible,
         facts,
@@ -525,7 +505,6 @@ pub(crate) fn feed_pane<'a>(
         f.evict_before(skip);
         let gen = f.gen();
         let items_rev = f.items_rev();
-        let partial_rev = f.partial_md_rev();
         let facts = {
             let fd = f.feed();
             (
@@ -651,7 +630,6 @@ pub(crate) fn feed_pane<'a>(
         (
             gen,
             items_rev,
-            partial_rev,
             skip,
             visible,
             facts,
@@ -740,7 +718,6 @@ pub(crate) fn feed_pane<'a>(
         }
     }
 
-    let mut partial_rev = partial_rev;
     if !new_md.is_empty()
         || new_partial.is_some()
         || !new_diffs.is_empty()
@@ -754,7 +731,6 @@ pub(crate) fn feed_pane<'a>(
             }
             if let Some(p) = new_partial {
                 f.set_partial_md(p);
-                partial_rev = f.partial_md_rev();
             }
             for (idx, entry) in new_diffs {
                 f.diffs.insert(idx, entry);
@@ -768,11 +744,18 @@ pub(crate) fn feed_pane<'a>(
         }
     }
 
-    // Phase 3: build the card list with zero mutexes held, isolated from composer typing via
-    // `iced::widget::lazy` whenever no inline permission editor is active.
+    // Phase 3: build settled cards with zero mutexes held, isolated from composer typing and
+    // streaming tail updates (`partial_md`, `live`, `queued_items`) via `iced::widget::lazy`
+    // whenever no inline permission editor is active.
     let has_draft = has_pending_perm && !pane.draft.trim().is_empty();
-    let framed_col: El<'a> = if !pane.editing.is_empty() {
-        build_cards(
+    let has_settled = skip > 0 || !visible.is_empty();
+    let last_grouped_active = partial_cached.is_none()
+        && matches!(live, LivePhase::ToolInput { .. })
+        && last_group_is_active(&visible);
+    let settled_col: Option<El<'a>> = if !has_settled {
+        None
+    } else if !pane.editing.is_empty() {
+        Some(build_settled_cards(
             CardStateRef::Borrowed { pane, has_draft },
             agent_kind,
             caps.control_requests,
@@ -781,16 +764,13 @@ pub(crate) fn feed_pane<'a>(
             pane.feed_selection,
             skip,
             &visible,
-            partial_cached.as_deref(),
-            &live,
-            &queued_items,
             &cache,
             Some(LivePermEdit {
                 editing: &pane.editing,
                 keymap,
                 input_blocked,
             }),
-        )
+        ))
     } else {
         let cache_sig = cache_signature(&cache);
         let dep = FeedListDep {
@@ -805,15 +785,38 @@ pub(crate) fn feed_pane<'a>(
             items_rev,
             skip,
             visible,
-            partial_cached,
-            partial_rev,
-            live,
-            queued_items,
             cache,
             cache_sig,
         };
-        iced::widget::lazy(dep, build_cards_lazy).into()
+        Some(iced::widget::lazy(dep, build_settled_cards_lazy).into())
     };
+    let tail_col = build_streaming_tail(
+        &pane.session,
+        last_grouped_active,
+        partial_cached.as_deref(),
+        &live,
+        &queued_items,
+    );
+    let mut sections: Vec<El<'a>> = Vec::with_capacity(2);
+    if let Some(s) = settled_col {
+        sections.push(s);
+    }
+    if let Some(tail) = tail_col {
+        sections.push(tail);
+    }
+    let feed_col = Column::with_children(sections)
+        .spacing(SP3)
+        .width(Length::Fill);
+    let framed_col: El<'a> = container(container(feed_col).max_width(read_width()))
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .padding(Padding {
+            top: SP4,
+            right: SP4,
+            bottom: SP3,
+            left: SP4,
+        })
+        .into();
 
     let sel_key = pane.session.clone();
     let scroll_key = pane.session.clone();
@@ -859,8 +862,8 @@ pub(crate) fn feed_pane<'a>(
         .into()
 }
 
-fn build_cards_lazy(dep: &FeedListDep) -> El<'static> {
-    build_cards(
+fn build_settled_cards_lazy(dep: &FeedListDep) -> El<'static> {
+    build_settled_cards(
         CardStateRef::Owned {
             state: &dep.state,
             has_draft: dep.has_draft,
@@ -872,16 +875,33 @@ fn build_cards_lazy(dep: &FeedListDep) -> El<'static> {
         dep.selection,
         dep.skip,
         &dep.visible,
-        dep.partial_cached.as_deref(),
-        &dep.live,
-        &dep.queued_items,
         &dep.cache,
         None,
     )
 }
 
+/// Returns `true` when the trailing maximal run of activity items forms a grouped run
+/// (2+ tool calls) with at least one in-flight tool call.
+fn last_group_is_active(visible: &[Item]) -> bool {
+    let start = visible
+        .iter()
+        .rposition(|it| !is_activity_item(it))
+        .map_or(0, |i| i + 1);
+    let mut tool_count = 0usize;
+    let mut has_active = false;
+    for it in &visible[start..] {
+        if is_tool_item(it) {
+            tool_count += 1;
+            if matches!(it, Item::Tool { result: None, .. }) {
+                has_active = true;
+            }
+        }
+    }
+    tool_count >= 2 && has_active
+}
+
 #[allow(clippy::too_many_arguments)]
-fn build_cards<'c, 'e>(
+fn build_settled_cards<'c, 'e>(
     ctx: CardStateRef<'c>,
     agent_kind: AgentKind,
     controls: bool,
@@ -890,27 +910,22 @@ fn build_cards<'c, 'e>(
     selection: Option<selectable::SelectionRange>,
     skip: usize,
     visible: &[Item],
-    partial_cached: Option<&CachedMd>,
-    live: &LivePhase,
-    queued_items: &[(u64, String)],
     cache: &FeedRenderCache,
     live_edit: Option<LivePermEdit<'e>>,
 ) -> El<'e> {
-    // Re-apply thread-locals inside `build_cards` because `iced::widget::lazy` invokes its view
-    // closure during `diff()` after `feed_pane()` has already returned.
+    // Re-apply thread-locals inside `build_settled_cards` because `iced::widget::lazy` invokes
+    // its view closure during `diff()` after `feed_pane()` has already returned.
     LOOK.with(|l| l.set((font / theme::T_BODY, width)));
     FEED_SELECTION.with(|s| s.set(selection));
     #[cfg(test)]
     CARD_LIST_BUILDS.with(|c| c.set(c.get() + 1));
 
-    let session = ctx.session();
-    let mut rendered: Vec<El<'e>> = Vec::with_capacity(visible.len() + 4);
+    let mut rendered: Vec<El<'e>> = Vec::with_capacity(visible.len() + 1);
     if skip > 0 {
         rendered.push(t(format!("{skip} earlier items"), fs(T_META), FG_3).into());
     }
     // Focus View: fold consecutive runs of 2+ tool calls (with interleaved Thinking traces)
     // into a live activity card while running and a 1-line summary once settled.
-    let mut last_grouped_active = false;
     let mut rel = 0usize;
     while rel < visible.len() {
         if is_activity_item(&visible[rel]) {
@@ -923,13 +938,6 @@ fn build_cards<'c, 'e>(
                 rel += 1;
             }
             if tool_count >= 2 {
-                if rel == visible.len()
-                    && visible[start..rel]
-                        .iter()
-                        .any(|it| matches!(it, Item::Tool { result: None, .. }))
-                {
-                    last_grouped_active = true;
-                }
                 rendered.push(activity_group(
                     ctx,
                     skip + start,
@@ -958,12 +966,29 @@ fn build_cards<'c, 'e>(
         rendered.push(el);
         rel += 1;
     }
+
+    Column::with_children(rendered)
+        .spacing(SP3)
+        .width(Length::Fill)
+        .into()
+}
+
+/// Renders the volatile streaming tail (`partial_md`, live phase line, and queued user bubbles)
+/// outside `iced::widget::lazy` so streaming updates never rebuild settled cards.
+fn build_streaming_tail<'e>(
+    session: &SessionKey,
+    last_grouped_active: bool,
+    partial_cached: Option<&CachedMd>,
+    live: &LivePhase,
+    queued_items: &[(u64, String)],
+) -> Option<El<'e>> {
+    let mut tail: Vec<El<'e>> = Vec::with_capacity(queued_items.len() + 1);
     let suppress_live = last_grouped_active && matches!(live, LivePhase::ToolInput { .. });
     if let Some(partial) = partial_cached {
-        rendered.push(render_cached_blocks(&session.node, partial));
+        tail.push(render_cached_blocks(&session.node, partial));
     } else if !suppress_live {
         if let Some(live_line) = live_phase_line(live) {
-            rendered.push(live_line);
+            tail.push(live_line);
         }
     }
     for (id, q) in queued_items {
@@ -991,27 +1016,18 @@ fn build_cards<'c, 'e>(
         .padding(Padding::from([SP2, SP3]))
         .width(Length::FillPortion(4))
         .style(|_| surface(RAISED, LINE, R_L));
-        rendered.push(
+        tail.push(
             row![space::horizontal().width(Length::FillPortion(1)), bubble]
                 .width(Length::Fill)
                 .into(),
         );
     }
-
-    let feed_col = Column::with_children(rendered)
-        .spacing(SP3)
-        .width(Length::Fill);
-
-    container(container(feed_col).max_width(read_width()))
-        .width(Length::Fill)
-        .align_x(Alignment::Center)
-        .padding(Padding {
-            top: SP4,
-            right: SP4,
-            bottom: SP3,
-            left: SP4,
-        })
-        .into()
+    (!tail.is_empty()).then(|| {
+        Column::with_children(tail)
+            .spacing(SP3)
+            .width(Length::Fill)
+            .into()
+    })
 }
 
 /// Static status line while a turn streams before text arrives (`SYSTEM.md` §9: no animations).
@@ -1722,5 +1738,174 @@ mod tests {
             &cached_state,
             pane.card_state_cache.lock().unwrap().as_ref().unwrap()
         ));
+    }
+
+    #[test]
+    fn lazy_isolates_settled_cards_from_streaming_tail() {
+        let pk = ProjectKey::local("/proj");
+        let sk = pk.session("s-lazy-tail");
+        let mut pane = TermScreen::new(pk, sk);
+        let settled = serde_json::json!({
+            "type": "assistant",
+            "message": { "content": [{ "type": "text", "text": "Settled message." }] }
+        })
+        .to_string()
+            + "\n";
+        protoagent_ui_lib::termw::feed_chunks(&pane.shared, settled.as_bytes());
+
+        let kind = protoagent_core::agent::AgentKind::Claude;
+        let defaults = ComposerDefaults::default();
+        let keymap = crate::keys_table::Keymap::default();
+        let builds = || CARD_LIST_BUILDS.with(std::cell::Cell::get);
+        let partial_rev = |p: &TermScreen| {
+            p.shared
+                .lock()
+                .unwrap()
+                .feed
+                .lock()
+                .unwrap()
+                .partial_md_rev()
+        };
+
+        let mut tree = iced::advanced::widget::Tree::empty();
+        let mut frame = |p: &TermScreen| {
+            let el = feed_pane(p, false, kind, &defaults, 13.0, 820.0, &keymap, false);
+            tree.diff(el.as_widget());
+        };
+
+        let before = builds();
+        frame(&pane);
+        let after_mount = builds();
+        assert_eq!(
+            after_mount - before,
+            1,
+            "initial mount builds settled cards once"
+        );
+
+        let rev0 = partial_rev(&pane);
+        // Streaming text deltas advance partial_md_rev without rebuilding settled cards.
+        let delta1 = serde_json::json!({
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_delta",
+                "delta": { "type": "text_delta", "text": "Streaming line 1\n" }
+            }
+        })
+        .to_string()
+            + "\n";
+        protoagent_ui_lib::termw::feed_chunks(&pane.shared, delta1.as_bytes());
+        frame(&pane);
+        let rev1 = partial_rev(&pane);
+        assert!(rev1 > rev0, "first streaming delta updates partial_md_rev");
+        assert_eq!(
+            builds(),
+            after_mount,
+            "streaming partial_md must not rebuild settled cards"
+        );
+
+        let delta2 = serde_json::json!({
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_delta",
+                "delta": { "type": "text_delta", "text": "Streaming line 2\n" }
+            }
+        })
+        .to_string()
+            + "\n";
+        protoagent_ui_lib::termw::feed_chunks(&pane.shared, delta2.as_bytes());
+        frame(&pane);
+        let rev2 = partial_rev(&pane);
+        assert!(rev2 > rev1, "second streaming delta updates partial_md_rev");
+        assert_eq!(
+            builds(),
+            after_mount,
+            "repeated partial_md updates must not rebuild settled cards"
+        );
+
+        // Live thinking phase updates and queued user bubbles stay in the tail too.
+        let thinking = serde_json::json!({
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_delta",
+                "delta": { "type": "thinking_delta", "thinking": "considering options" }
+            }
+        })
+        .to_string()
+            + "\n";
+        protoagent_ui_lib::termw::feed_chunks(&pane.shared, thinking.as_bytes());
+        frame(&pane);
+        assert_eq!(
+            builds(),
+            after_mount,
+            "live phase updates must not rebuild settled cards"
+        );
+
+        pane.queued.push(crate::workspace::QueuedMessage {
+            id: 1,
+            text: "follow-up".into(),
+            at: 1,
+        });
+        frame(&pane);
+        assert_eq!(
+            builds(),
+            after_mount,
+            "queued tail bubbles must not rebuild settled cards"
+        );
+
+        // Committing a new settled item invalidates the lazy settled card list once.
+        let settled2 = serde_json::json!({
+            "type": "assistant",
+            "message": { "content": [{ "type": "text", "text": "Streaming line 1\nStreaming line 2" }] }
+        })
+        .to_string()
+            + "\n";
+        protoagent_ui_lib::termw::feed_chunks(&pane.shared, settled2.as_bytes());
+        frame(&pane);
+        assert_eq!(
+            builds() - after_mount,
+            1,
+            "new settled item must rebuild settled cards once"
+        );
+    }
+
+    #[test]
+    fn agy_streaming_delta_does_not_bump_items_rev() {
+        let mut buf = protoagent_ui_lib::termw::FeedBuf::default();
+        buf.set_kind(protoagent_core::agent::AgentKind::Agy);
+        let init_rev = buf.items_rev();
+        let delta = serde_json::json!({
+            "event": "step_update",
+            "type": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "state": "STREAMING",
+                "text_delta": "Hello "
+            }
+        })
+        .to_string()
+            + "\n";
+        buf.push(delta.as_bytes());
+        assert_eq!(
+            buf.items_rev(),
+            init_rev,
+            "Agy streaming delta must not bump items_rev"
+        );
+        let completed_state = "done".to_ascii_uppercase();
+        let completed = serde_json::json!({
+            "event": "step_update",
+            "type": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "state": completed_state,
+                "text_delta": "world"
+            }
+        })
+        .to_string()
+            + "\n";
+        buf.push(completed.as_bytes());
+        assert!(
+            buf.items_rev() > init_rev,
+            "Agy completed response must bump items_rev"
+        );
     }
 }

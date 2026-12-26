@@ -9,7 +9,7 @@ use protoagent_protocol::client::{AttachEvent, AttachStream};
 use protoagent_protocol::SessionInfo;
 use protoagent_ui_lib::termw::{self, TermShared};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone)]
@@ -182,16 +182,96 @@ pub(crate) fn queue_redraw_for_test() {
     REDRAW.store(now_ms(), Ordering::Relaxed);
 }
 
-/// Sends `Output` unless another pane's is already queued (and not lost).
-fn send_output(tx: &tokio::sync::mpsc::UnboundedSender<Msg>, key: &SessionKey) {
+/// Bounded capacity of each terminal worker's UI message channel.
+const WORKER_CHAN_CAP: usize = 64;
+
+/// Bounded sender from a terminal worker thread to the iced subscription stream.
+///
+/// Coalesces [`TermMsg::Output`] to at most one queued notification per worker via
+/// `output_pending` (cleared when the forwarder receives the message), so output bursts can
+/// never fill the channel or starve lifecycle/control messages. Control and lifecycle messages
+/// use [`Self::send_control`] so they are never dropped while the subscription is alive.
+#[derive(Clone)]
+struct WorkerTx {
+    tx: tokio::sync::mpsc::Sender<Msg>,
+    output_pending: Arc<AtomicBool>,
+}
+
+impl WorkerTx {
+    fn new(tx: tokio::sync::mpsc::Sender<Msg>) -> Self {
+        Self {
+            tx,
+            output_pending: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    /// Sends a lifecycle/control message without dropping it. Returns `false` if closed.
+    fn send_control(&self, msg: Msg) -> bool {
+        self.tx.blocking_send(msg).is_ok()
+    }
+
+    /// Clears this worker's pending-output flag when the forwarder dequeues an `Output`.
+    #[cfg(test)]
+    fn mark_output_received(&self) {
+        self.output_pending.store(false, Ordering::Release);
+    }
+}
+
+/// Sends `Output` unless this worker already has one queued or another pane's redraw is queued
+/// (and not lost). Never blocks the sender and never fails loudly on a full/closed channel.
+fn send_output(tx: &WorkerTx, key: &SessionKey) -> bool {
+    if tx.output_pending.load(Ordering::Acquire) {
+        return false;
+    }
     let (now, raised) = (now_ms(), REDRAW.load(Ordering::Relaxed));
     let free = raised == 0 || now.saturating_sub(raised) > REDRAW_LOST_MS;
-    if free
-        && REDRAW
-            .compare_exchange(raised, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
+    if !free {
+        return false;
+    }
+    if tx
+        .output_pending
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
     {
-        let _ = tx.send(Msg::Term(TermMsg::Output(key.clone())));
+        return false;
+    }
+    if REDRAW
+        .compare_exchange(raised, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        tx.output_pending.store(false, Ordering::Release);
+        return false;
+    }
+    match tx.tx.try_send(Msg::Term(TermMsg::Output(key.clone()))) {
+        Ok(()) => true,
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+        | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+            tx.output_pending.store(false, Ordering::Release);
+            let _ = REDRAW.compare_exchange(now, raised, Ordering::Relaxed, Ordering::Relaxed);
+            false
+        }
+    }
+}
+
+/// Forwards messages from a worker's bounded channel to the iced subscription sink, clearing
+/// `output_pending` before forwarding each `Output` so bursts coalesce without missed redraws.
+async fn forward_worker_msgs(
+    mut rx: tokio::sync::mpsc::Receiver<Msg>,
+    output_pending: Arc<AtomicBool>,
+    mut out: iced::futures::channel::mpsc::Sender<Msg>,
+) {
+    use iced::futures::SinkExt;
+    while let Some(msg) = rx.recv().await {
+        if matches!(msg, Msg::Term(TermMsg::Output(_))) {
+            output_pending.store(false, Ordering::Release);
+        }
+        if out.send(msg).await.is_err() {
+            return;
+        }
     }
 }
 
@@ -250,7 +330,7 @@ struct Worker {
     workdir: String,
     shared: Arc<Mutex<TermShared>>,
     cmd_rx: crossbeam_channel::Receiver<TermCmd>,
-    tx: tokio::sync::mpsc::UnboundedSender<Msg>,
+    tx: WorkerTx,
     /// Log offset to reattach after.
     cursor: u64,
     /// A key was typed: the next attach ensures the session first.
@@ -342,7 +422,7 @@ fn worker_loop(
     workdir: String,
     shared: Arc<Mutex<TermShared>>,
     cmd_rx: crossbeam_channel::Receiver<TermCmd>,
-    tx: tokio::sync::mpsc::UnboundedSender<Msg>,
+    tx: WorkerTx,
 ) {
     let mut w = Worker {
         daemon,
@@ -373,7 +453,8 @@ fn worker_loop(
             Phase::Exited(status) => w.exited(&status),
             Phase::Dormant => w.dormant(),
             Phase::Gone => {
-                let _ = w.tx.send(Msg::Pane(PaneMsg::Close(Some(w.key.clone()))));
+                let _ =
+                    w.tx.send_control(Msg::Pane(PaneMsg::Close(Some(w.key.clone()))));
                 return;
             }
             Phase::Done => return,
@@ -391,7 +472,7 @@ impl Worker {
             self.lost = self.attached;
             let _ = self
                 .tx
-                .send(Msg::Term(TermMsg::Conn(self.key.clone(), Conn::Lost)));
+                .send_control(Msg::Term(TermMsg::Conn(self.key.clone(), Conn::Lost)));
             return Phase::Backoff(RECONNECT);
         };
         if self.restart_ok {
@@ -399,7 +480,7 @@ impl Worker {
                 Ok(()) => self.clear_resume_err(),
                 Err(e) => {
                     self.restart_ok = false;
-                    let _ = self.tx.send(Msg::Term(TermMsg::ResumeErr(
+                    let _ = self.tx.send_control(Msg::Term(TermMsg::ResumeErr(
                         self.key.clone(),
                         Some(format!("{e:#}")),
                     )));
@@ -485,7 +566,7 @@ impl Worker {
                 dirty = true;
                 let clip = shared.lock().unwrap().take_clipboard();
                 if let (true, Some(text)) = (live, clip) {
-                    let _ = tx.send(Msg::Term(TermMsg::Clipboard(text)));
+                    let _ = tx.send_control(Msg::Term(TermMsg::Clipboard(text)));
                 }
             }
             match r {
@@ -500,13 +581,14 @@ impl Worker {
                             fed / 1024
                         );
                     }
-                    let _ = tx.send(Msg::Term(TermMsg::Conn(key.clone(), Conn::Connected)));
-                    let _ = tx.send(Msg::Term(TermMsg::TailEnd(key.clone())));
+                    let _ = tx.send_control(Msg::Term(TermMsg::Conn(key.clone(), Conn::Connected)));
+                    let _ = tx.send_control(Msg::Term(TermMsg::TailEnd(key.clone())));
                     if let Some((from, gap)) = self.restoring.take() {
                         // a Gap: the output between the old cursor and now is not replayed
                         let skipped = if gap { offset.saturating_sub(from) } else { 0 };
                         debug(|| format!("{}: restored, {skipped} bytes skipped", key.id));
-                        let _ = tx.send(Msg::Fleet(FleetMsg::Restored(key.clone(), skipped)));
+                        let _ =
+                            tx.send_control(Msg::Fleet(FleetMsg::Restored(key.clone(), skipped)));
                     }
                 }
                 Ok(Some(AttachEvent::Size { cols, rows })) => {
@@ -519,7 +601,7 @@ impl Worker {
                     on_gap(&mut self.restoring, shared);
                 }
                 Ok(Some(AttachEvent::Status { status, exit_code })) => {
-                    let _ = tx.send(Msg::Term(TermMsg::Conn(
+                    let _ = tx.send_control(Msg::Term(TermMsg::Conn(
                         key.clone(),
                         Conn::Exited {
                             status: status.clone(),
@@ -532,7 +614,7 @@ impl Worker {
                 Err(_) => {
                     self.lost = true;
                     debug(|| format!("{}: attach stream lost", key.id));
-                    let _ = tx.send(Msg::Term(TermMsg::Conn(key.clone(), Conn::Lost)));
+                    let _ = tx.send_control(Msg::Term(TermMsg::Conn(key.clone(), Conn::Lost)));
                     break Phase::Backoff(RECONNECT);
                 }
             }
@@ -621,7 +703,7 @@ impl Worker {
     fn clear_resume_err(&self) {
         let _ = self
             .tx
-            .send(Msg::Term(TermMsg::ResumeErr(self.key.clone(), None)));
+            .send_control(Msg::Term(TermMsg::ResumeErr(self.key.clone(), None)));
     }
 
     /// The agent exited: a key resumes it unless it failed; an outside Restart makes it
@@ -674,7 +756,7 @@ impl Worker {
                     self.restart_ok = true;
                     let _ = self
                         .tx
-                        .send(Msg::Term(TermMsg::Conn(self.key.clone(), Conn::Connecting)));
+                        .send_control(Msg::Term(TermMsg::Conn(self.key.clone(), Conn::Connecting)));
                     return Phase::Attach;
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
@@ -718,10 +800,11 @@ pub fn subscription(t: &crate::TermScreen) -> iced::Subscription<Msg> {
         let (key, path, shared) = (d.key.clone(), d.path.clone(), Arc::clone(&d.shared));
         let daemon = d.daemon.clone();
         iced::stream::channel(
-            64,
-            move |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
-                use iced::futures::SinkExt;
-                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
+            WORKER_CHAN_CAP,
+            move |out: iced::futures::channel::mpsc::Sender<Msg>| async move {
+                let (tx, rx) = tokio::sync::mpsc::channel::<Msg>(WORKER_CHAN_CAP);
+                let worker_tx = WorkerTx::new(tx);
+                let output_pending = Arc::clone(&worker_tx.output_pending);
                 let (ctx, crx) = crossbeam_channel::unbounded();
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -734,14 +817,10 @@ pub fn subscription(t: &crate::TermScreen) -> iced::Subscription<Msg> {
                 // wait returns Disconnected instead of sleeping out its timeout
                 let _guard = Unregister(key.clone(), id);
                 std::thread::spawn(move || {
-                    worker_loop(daemon, key.clone(), path, shared, crx, tx);
+                    worker_loop(daemon, key.clone(), path, shared, crx, worker_tx);
                     unregister(&mut CMD_TX.lock().unwrap(), &key, id);
                 });
-                while let Some(msg) = rx.recv().await {
-                    if out.send(msg).await.is_err() {
-                        return;
-                    }
-                }
+                forward_worker_msgs(rx, output_pending, out).await;
             },
         )
     })
