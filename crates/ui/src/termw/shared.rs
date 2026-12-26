@@ -384,13 +384,9 @@ impl FeedBuf {
     /// Output into the feed, returning newly encountered local image `Read` paths that should be
     /// probed off the UI thread and inserted into [`Self::image_probes`].
     pub fn push_and_collect_images(&mut self, data: &[u8]) -> Vec<String> {
-        let kind = self.stream.kind();
-        let mut maybe_items_changed = false;
-        let reset = self.stream.push_with(data, |ev| {
-            if !is_transient_stream_event(kind, ev) {
-                maybe_items_changed = true;
-            }
-        });
+        let prev_rev = self.stream.items_rev();
+        let reset = self.stream.push(data);
+        let items_changed = reset || self.stream.items_rev() != prev_rev;
         if reset {
             self.gen = self.gen.wrapping_add(1);
             self.items_rev = self.items_rev.wrapping_add(1);
@@ -403,7 +399,7 @@ impl FeedBuf {
             self.image_probes.clear();
             self.scanned_items = 0;
             self.visible_snapshot = None;
-        } else if maybe_items_changed {
+        } else if items_changed {
             self.items_rev = self.items_rev.wrapping_add(1);
             self.visible_snapshot = None;
             let skip = self
@@ -442,40 +438,6 @@ impl FeedBuf {
             self.scanned_items = items.len();
         }
         to_probe
-    }
-}
-
-/// Returns `true` when a parsed NDJSON event can only update transient streaming fields
-/// (`partial`, `live`) and cannot mutate `feed.items`.
-fn is_transient_stream_event(
-    kind: Option<protoagent_core::agent::AgentKind>,
-    ev: &serde_json::Value,
-) -> bool {
-    use protoagent_core::agent::AgentKind;
-    let is_agy = match kind {
-        Some(AgentKind::Agy) => true,
-        Some(_) => false,
-        None => ev["event"].is_string(),
-    };
-    if is_agy {
-        ev["type"] == "step_update" && {
-            let u = &ev["step_update"];
-            // Conservative: treat any completed-state step as possibly mutating `items`.
-            !u["state"]
-                .as_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case("done"))
-                && matches!(
-                    u["step_type"].as_str(),
-                    Some("agent_response" | "thinking" | "thought")
-                )
-        }
-    } else {
-        matches!(kind, Some(AgentKind::Claude) | None)
-            && match ev["type"].as_str() {
-                Some("stream_event") => true,
-                Some("system") => ev["subtype"] == "status",
-                _ => false,
-            }
     }
 }
 
