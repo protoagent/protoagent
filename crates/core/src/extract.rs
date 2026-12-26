@@ -2153,13 +2153,9 @@ pub enum TranscriptFormat {
 
 impl From<crate::agent::AgentKind> for TranscriptFormat {
     fn from(kind: crate::agent::AgentKind) -> Self {
-        match kind {
-            crate::agent::AgentKind::Agy => Self::Agy,
-            crate::agent::AgentKind::Codex => Self::Codex,
-            crate::agent::AgentKind::Claude
-            | crate::agent::AgentKind::Opencode
-            | crate::agent::AgentKind::Generic => Self::Claude,
-        }
+        crate::backend::backend(kind)
+            .transcript()
+            .map_or(Self::Claude, crate::backend::TranscriptAdapter::format)
     }
 }
 
@@ -3259,6 +3255,15 @@ mod transcript_tests {
             }
             fn new_artifact_parser(&self) -> Box<dyn TranscriptParser> {
                 Box::new(CustomParser)
+            }
+            fn new_activity_scanner(&self) -> Box<dyn crate::activity::ActivityScanner> {
+                crate::backend::backend(crate::agent::AgentKind::Claude)
+                    .transcript()
+                    .unwrap()
+                    .new_activity_scanner()
+            }
+            fn format(&self) -> TranscriptFormat {
+                TranscriptFormat::Claude
             }
             fn storage(&self) -> &'static dyn crate::storage::ClientStorage {
                 crate::backend::backend(crate::agent::AgentKind::Claude)

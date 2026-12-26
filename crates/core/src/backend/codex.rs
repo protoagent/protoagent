@@ -314,6 +314,14 @@ impl TranscriptAdapter for CodexTranscript {
         Box::new(CodexArtifactParser::default())
     }
 
+    fn new_activity_scanner(&self) -> Box<dyn activity::ActivityScanner> {
+        Box::new(activity::codex::CodexActivityScanner::default())
+    }
+
+    fn format(&self) -> crate::extract::TranscriptFormat {
+        crate::extract::TranscriptFormat::Codex
+    }
+
     fn storage(&self) -> &'static dyn ClientStorage {
         &CodexStorage
     }

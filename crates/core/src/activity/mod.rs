@@ -608,40 +608,24 @@ impl ClaudeActivityScanner {
     }
 }
 
-#[derive(Clone)]
-enum ActivityScannerInner {
-    Claude(ClaudeActivityScanner),
-    Agy(agy::AgyActivityScanner),
-    Codex(Box<codex::CodexActivityScanner>),
-    Empty,
+/// Incremental line-by-line parser producing an [`Activity`] feed.
+pub trait ActivityScanner: Send {
+    fn feed_lines(&mut self, data: &str);
+    fn snapshot(&self) -> Activity;
+    fn box_clone(&self) -> Box<dyn ActivityScanner>;
 }
 
-impl ActivityScannerInner {
-    fn for_kind(kind: crate::agent::AgentKind) -> Self {
-        match kind {
-            crate::agent::AgentKind::Claude => Self::Claude(ClaudeActivityScanner::new(false)),
-            crate::agent::AgentKind::Agy => Self::Agy(agy::AgyActivityScanner::default()),
-            crate::agent::AgentKind::Codex => Self::Codex(Box::default()),
-            crate::agent::AgentKind::Opencode | crate::agent::AgentKind::Generic => Self::Empty,
-        }
-    }
-
+impl ActivityScanner for ClaudeActivityScanner {
     fn feed_lines(&mut self, data: &str) {
-        match self {
-            Self::Claude(s) => s.feed_lines(data),
-            Self::Agy(s) => s.feed_lines(data),
-            Self::Codex(s) => s.feed_lines(data),
-            Self::Empty => {}
-        }
+        ClaudeActivityScanner::feed_lines(self, data);
     }
 
     fn snapshot(&self) -> Activity {
-        match self {
-            Self::Claude(s) => s.snapshot(),
-            Self::Agy(s) => s.snapshot(),
-            Self::Codex(s) => s.snapshot(),
-            Self::Empty => Activity::default(),
-        }
+        ClaudeActivityScanner::snapshot(self)
+    }
+
+    fn box_clone(&self) -> Box<dyn ActivityScanner> {
+        Box::new(self.clone())
     }
 }
 
@@ -649,22 +633,36 @@ impl ActivityScannerInner {
 ///
 /// Only newly appended bytes are read and parsed; truncation, inode replacement, or a changed
 /// file prefix resets the scanner and reads from byte 0.
-#[derive(Clone)]
 pub struct ActivityStream {
     kind: crate::agent::AgentKind,
-    inner: ActivityScannerInner,
+    scanner: Option<Box<dyn ActivityScanner>>,
     offset: u64,
     ino: u64,
     head: Vec<u8>,
+}
+
+impl Clone for ActivityStream {
+    fn clone(&self) -> Self {
+        Self {
+            kind: self.kind,
+            scanner: self.scanner.as_ref().map(|s| s.box_clone()),
+            offset: self.offset,
+            ino: self.ino,
+            head: self.head.clone(),
+        }
+    }
 }
 
 const ACTIVITY_HEAD_LEN: usize = 1024;
 
 impl ActivityStream {
     pub fn for_kind(kind: crate::agent::AgentKind) -> Self {
+        let scanner = crate::backend::backend(kind)
+            .transcript()
+            .map(crate::backend::TranscriptAdapter::new_activity_scanner);
         Self {
             kind,
-            inner: ActivityScannerInner::for_kind(kind),
+            scanner,
             offset: 0,
             ino: 0,
             head: Vec::new(),
@@ -676,6 +674,10 @@ impl ActivityStream {
         use std::io::{Read, Seek, SeekFrom};
         use std::os::unix::fs::{FileExt, MetadataExt};
 
+        if self.scanner.is_none() {
+            let _ = std::fs::File::open(path).ok()?;
+            return Some(Activity::default());
+        }
         let mut f = std::fs::File::open(path).ok()?;
         let md = f.metadata().ok()?;
         let head_changed = !self.head.is_empty() && {
@@ -693,17 +695,17 @@ impl ActivityStream {
         let done = tail.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
         let more = ACTIVITY_HEAD_LEN.saturating_sub(self.head.len()).min(done);
         self.head.extend_from_slice(&tail[..more]);
+        let scanner = self.scanner.as_mut()?;
         if done > 0 {
-            self.inner
-                .feed_lines(&String::from_utf8_lossy(&tail[..done]));
+            scanner.feed_lines(&String::from_utf8_lossy(&tail[..done]));
             self.offset += done as u64;
         }
         if done < tail.len() {
-            let mut view = self.inner.clone();
+            let mut view = scanner.box_clone();
             view.feed_lines(&String::from_utf8_lossy(&tail[done..]));
             Some(view.snapshot())
         } else {
-            Some(self.inner.snapshot())
+            Some(scanner.snapshot())
         }
     }
 }
