@@ -125,7 +125,7 @@ pub(super) fn move_task(
             move |mut out: iced::futures::channel::mpsc::Sender<Msg>| async move {
                 use iced::futures::SinkExt;
                 use protoagent_core::client::moves;
-                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<Msg>(64);
                 std::thread::spawn(move || {
                     let s = session.clone();
                     let tx2 = tx.clone();
@@ -146,7 +146,8 @@ pub(super) fn move_task(
                             to: &to_name,
                         };
                         let a = moves::move_session(&mut src, &mut dst, &m, |ph| {
-                            let _ = tx2.send(Msg::Session(SessionMsg::MoveStep(s.clone(), ph)));
+                            let _ = tx2
+                                .blocking_send(Msg::Session(SessionMsg::MoveStep(s.clone(), ph)));
                         })?;
                         let key = ProjectKey {
                             node: to.clone(),
@@ -154,7 +155,7 @@ pub(super) fn move_task(
                         };
                         Ok((key, a.id))
                     })();
-                    let _ = tx.send(Msg::Session(SessionMsg::Moved(
+                    let _ = tx.blocking_send(Msg::Session(SessionMsg::Moved(
                         session,
                         r.map_err(|e| format!("{e:#}")),
                     )));
