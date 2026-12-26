@@ -36,6 +36,7 @@ use diff::{
     inline_diff, precompute_numbered_diff, precompute_tool_diff, tool_diff_card,
     tool_diff_header_stats,
 };
+pub(crate) use highlight::code_block_spans;
 use highlight::{bash_spans, user_message_spans};
 use iced::widget::text::Wrapping;
 use iced::widget::{column, mouse_area, scrollable, space, Column};

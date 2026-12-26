@@ -93,6 +93,8 @@ pub struct TermShared {
     /// what the pane shows once the app knows: `Some(true)` the feed (the grid is not fed),
     /// `Some(false)` the grid (the feed is not kept); until then both are fed
     pub feed_view: Option<bool>,
+    /// scrollback history lines kept in widget memory for this pane (clamped to `500..=100_000`)
+    scrollback: usize,
 }
 
 /// Largest number of trailing feed items rendered and cached per pane.
@@ -415,14 +417,17 @@ impl FeedBuf {
 }
 
 impl TermShared {
-    fn fresh_term(dim: &Dim, clip: &Clip) -> Term<Clip> {
-        let config = TermConfig {
-            scrolling_history: SCROLLBACK,
+    fn term_config(scrollback: usize) -> TermConfig {
+        TermConfig {
+            scrolling_history: scrollback,
             // off by default in alacritty: `CSI > flags u` would be ignored, keys stay legacy
             kitty_keyboard: true,
             ..TermConfig::default()
-        };
-        Term::new(config, dim, clip.clone())
+        }
+    }
+
+    fn fresh_term(dim: &Dim, clip: &Clip, scrollback: usize) -> Term<Clip> {
+        Term::new(Self::term_config(scrollback), dim, clip.clone())
     }
 
     pub fn new(cols: usize, rows: usize) -> Self {
@@ -443,6 +448,21 @@ impl TermShared {
             visible: true,
             feed: Default::default(),
             feed_view: None,
+            scrollback: SCROLLBACK,
+        }
+    }
+
+    /// Configures this pane's scrollback history limit (clamped to `500..=100_000`).
+    /// Updates any already-allocated VT grid immediately and is reused on future allocations/resets.
+    pub fn set_scrollback(&mut self, lines: usize) {
+        let clamped = lines.clamp(500, 100_000);
+        if self.scrollback == clamped {
+            return;
+        }
+        self.scrollback = clamped;
+        if let Some(term) = self.term.as_mut() {
+            term.set_options(Self::term_config(clamped));
+            self.touch();
         }
     }
 
@@ -456,8 +476,9 @@ impl TermShared {
     pub fn term_mut(&mut self) -> &mut Term<Clip> {
         let dim = self.dim;
         let clip = &self.clip;
+        let scrollback = self.scrollback;
         self.term
-            .get_or_insert_with(|| Self::fresh_term(&dim, clip))
+            .get_or_insert_with(|| Self::fresh_term(&dim, clip, scrollback))
     }
 
     /// Sets whether this pane renders the structured headless feed (`true`) or the VT grid (`false`).
@@ -488,7 +509,7 @@ impl TermShared {
         if self.feed_view == Some(true) {
             self.term = None;
         } else if self.term.is_some() {
-            self.term = Some(Self::fresh_term(&self.dim, &self.clip));
+            self.term = Some(Self::fresh_term(&self.dim, &self.clip, self.scrollback));
         }
         self.parser = Processor::new();
         self.hover_link = None;
@@ -610,9 +631,10 @@ impl TermShared {
         let t = Instant::now();
         let dim = self.dim;
         let clip = &self.clip;
+        let scrollback = self.scrollback;
         let term = self
             .term
-            .get_or_insert_with(|| Self::fresh_term(&dim, clip));
+            .get_or_insert_with(|| Self::fresh_term(&dim, clip, scrollback));
         self.parser.advance(term, data);
         prof::add(&prof::FEED_NS, t);
         prof::FEED_BYTES.fetch_add(data.len() as u64, prof::R);
@@ -884,5 +906,39 @@ pub fn feed_chunks(shared: &Mutex<TermShared>, data: &[u8]) {
         if chunks.peek().is_some() {
             std::thread::sleep(FEED_YIELD);
         }
+    }
+}
+
+#[cfg(test)]
+mod scrollback_tests {
+    use super::*;
+
+    #[test]
+    fn set_scrollback_clamps_and_updates_term() {
+        let mut s = TermShared::new(80, 24);
+        assert_eq!(s.scrollback, SCROLLBACK);
+
+        s.set_scrollback(10);
+        assert_eq!(s.scrollback, 500);
+        assert_eq!(s.gen, 0);
+
+        s.set_scrollback(500_000);
+        assert_eq!(s.scrollback, 100_000);
+
+        // No-op when value does not change.
+        s.feed(b"hi");
+        let gen_before = s.gen;
+        s.set_scrollback(100_000);
+        assert_eq!(s.gen, gen_before);
+
+        // Updating an allocated term applies the new history limit and bumps gen.
+        s.set_scrollback(1_200);
+        assert_eq!(s.scrollback, 1_200);
+        assert_eq!(s.gen, gen_before.wrapping_add(1));
+
+        // Reset preserves configured scrollback.
+        s.reset();
+        assert_eq!(s.scrollback, 1_200);
+        assert!(s.term().is_some());
     }
 }

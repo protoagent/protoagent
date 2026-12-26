@@ -268,6 +268,7 @@ fn ui_state_prefs_keep_flat_keys() {
         feed_font: default_feed_font(),
         feed_width: default_feed_width(),
         ctrl_scroll: 20,
+        scrollback: default_scrollback(),
         density: protoagent_ui_lib::theme::Density::Compact,
         notify: true,
         option_as_meta: false,
@@ -363,4 +364,52 @@ fn ui_state_prefs_keep_flat_keys() {
         no_confirm_json.get("confirm_delete"),
         Some(&serde_json::Value::Bool(false))
     );
+}
+
+#[test]
+fn scrollback_defaults_roundtrips_and_clamps() {
+    assert_eq!(Prefs::default().scrollback, 10_000);
+
+    // Old ui.json without scrollback deserializes to 10_000 and omits default on save.
+    let old: UiState = serde_json::from_str(r#"{"scale":1.0}"#).expect("old ui.json");
+    assert_eq!(old.prefs.scrollback, 10_000);
+    let old_json = serde_json::to_value(&old).unwrap();
+    assert!(old_json.get("scrollback").is_none());
+
+    // Custom in-range value roundtrips cleanly.
+    let custom: UiState = serde_json::from_str(r#"{"scrollback":25000}"#).unwrap();
+    assert_eq!(custom.prefs.scrollback, 25_000);
+    let custom_json = serde_json::to_value(&custom).unwrap();
+    assert_eq!(
+        custom_json.get("scrollback"),
+        Some(&serde_json::json!(25_000))
+    );
+    let roundtrip: UiState = serde_json::from_value(custom_json).unwrap();
+    assert_eq!(roundtrip.prefs.scrollback, 25_000);
+
+    // Out-of-range values clamp to 500..=100_000 on sanitized().
+    for raw in [0, 100, 499] {
+        let p = Prefs {
+            scrollback: raw,
+            ..Prefs::default()
+        }
+        .sanitized();
+        assert_eq!(p.scrollback, 500, "raw={raw}");
+    }
+    for raw in [500, 10_000, 100_000] {
+        let p = Prefs {
+            scrollback: raw,
+            ..Prefs::default()
+        }
+        .sanitized();
+        assert_eq!(p.scrollback, raw, "raw={raw}");
+    }
+    for raw in [100_001, 999_999] {
+        let p = Prefs {
+            scrollback: raw,
+            ..Prefs::default()
+        }
+        .sanitized();
+        assert_eq!(p.scrollback, 100_000, "raw={raw}");
+    }
 }

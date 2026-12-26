@@ -65,6 +65,29 @@ pub const SAFETY_TICKS: u32 = 15;
 /// An unfocused window runs one Tick in this many (every 10 s at the 2 s period).
 pub const BG_TICKS: u32 = 5;
 
+/// Returns true if any session referenced by `st` differs between `st.daemon_status` and
+/// `new_sessions` (comparing via `st.info_of` so direct test mutations are also respected).
+fn project_sessions_differ(
+    st: &ProjectState,
+    new_sessions: &std::sync::Arc<Vec<protoagent_protocol::SessionInfo>>,
+    new_index: &HashMap<String, usize>,
+) -> bool {
+    if std::sync::Arc::ptr_eq(&st.daemon_status, new_sessions) {
+        return false;
+    }
+    let differs = |id: &str| st.info_of(id) != new_index.get(id).and_then(|&i| new_sessions.get(i));
+    if st.assignments.iter().any(|a| differs(&a.id)) {
+        return true;
+    }
+    if st.peaks.keys().any(|id| differs(id)) {
+        return true;
+    }
+    st.runs.iter().any(|run| {
+        (0..run.steps.len())
+            .any(|i| protoagent_ui_lib::pipeline_view::step_session(run, i).is_some_and(differs))
+    })
+}
+
 impl App {
     /// Colours picked before the node kept them (local entries from `ui.json`, remote entries
     /// kept in memory for this window): once per watch, the ones the node lacks go to it.
@@ -256,30 +279,53 @@ impl App {
                         r.last_machine_rev = None;
                     }
                 }
-                if let Some(l) = &list {
-                    for id in crate::termworker::newly_running(&n.sessions, l) {
-                        let key = SessionKey {
-                            node: node.clone(),
-                            id,
-                        };
-                        crate::term_cmd(&key, crate::TermCmd::Recheck);
+                let sessions_changed = match &list {
+                    Some(l) => n.sessions.as_slice() != l.as_slice(),
+                    None => node.is_local() && !n.sessions.is_empty(),
+                };
+                if sessions_changed {
+                    if let Some(l) = &list {
+                        for id in crate::termworker::newly_running(&n.sessions, l) {
+                            let key = SessionKey {
+                                node: node.clone(),
+                                id,
+                            };
+                            crate::term_cmd(&key, crate::TermCmd::Recheck);
+                        }
                     }
                 }
                 // a node away keeps its last known sessions (FLEET-DESIGN decision 4); the
                 // local daemon down has none
                 match list {
-                    Some(l) => n.sessions = std::sync::Arc::new(l),
-                    None if node.is_local() => n.sessions = Default::default(),
+                    Some(l) if sessions_changed => n.sessions = std::sync::Arc::new(l),
+                    Some(_) => {}
+                    None if node.is_local() => {
+                        if sessions_changed {
+                            n.sessions = Default::default();
+                        }
+                    }
                     None => return Task::none(),
                 }
-                self.notify_transitions(&node);
+                if sessions_changed {
+                    self.notify_transitions(&node);
+                }
                 let Some(n) = self.nodes.get_mut(&node) else {
                     return Task::none();
                 };
-                let index = crate::data::index_sessions(&n.sessions);
-                let states = self.states.iter_mut().filter(|(k, _)| k.node == node);
-                for st in states.map(|(_, st)| st).chain([&mut n.live]) {
-                    st.set_sessions_with_index(&n.sessions, &index);
+                let index = if !sessions_changed
+                    && std::sync::Arc::ptr_eq(&n.live.daemon_status, &n.sessions)
+                    && n.live.session_index_len == n.sessions.len()
+                {
+                    std::sync::Arc::clone(&n.live.session_index)
+                } else {
+                    let idx = crate::data::index_sessions(&n.sessions);
+                    n.live.set_sessions_with_index(&n.sessions, &idx);
+                    idx
+                };
+                for (_, st) in self.states.iter_mut().filter(|(k, _)| k.node == node) {
+                    if project_sessions_differ(st, &n.sessions, &index) {
+                        st.set_sessions_with_index(&n.sessions, &index);
+                    }
                 }
                 if !self.rail.tab_colors.is_empty() {
                     let live = &n.live;
@@ -519,5 +565,112 @@ mod tests {
         // the push reloads only open projects
         app.screen = Screen::Home;
         assert_eq!(app.refresh_unpushed(&p).units(), 1);
+    }
+
+    #[test]
+    fn unchanged_project_skips_redundant_session_update() {
+        let mut app = App::default();
+        let local = NodeId::local();
+        let info = |name: &str, peak_kb| protoagent_protocol::SessionInfo {
+            name: name.into(),
+            peak_kb,
+            ..Default::default()
+        };
+        let assign = |id: &str| protoagent_core::store::Assignment {
+            id: id.into(),
+            ..Default::default()
+        };
+        let key_a = ProjectKey::local("/a");
+        let key_b = ProjectKey::local("/b");
+        let key_c = ProjectKey::local("/c");
+        app.states.insert(
+            key_a.clone(),
+            ProjectState {
+                node: local.clone(),
+                path: "/a".into(),
+                assignments: vec![assign("s-a")],
+                ..Default::default()
+            },
+        );
+        app.states.insert(
+            key_b.clone(),
+            ProjectState {
+                node: local.clone(),
+                path: "/b".into(),
+                assignments: vec![assign("s-b")],
+                ..Default::default()
+            },
+        );
+        let run: protoagent_core::pipeline::Run = serde_json::from_str(
+            r#"{
+              "v": 1, "id": "r1",
+              "pipeline": {"name": "check", "step": [{"id": "test", "run": "cargo test"}]},
+              "roles": [], "workdir": "/c", "state": "running", "cursor": 0,
+              "steps": [{"attempt": 0, "state": "running", "assignment": "s-c", "since": "2026-12-26T00:00:00Z"}],
+              "history": [], "created_at": "2026-12-26T00:00:00Z"
+            }"#,
+        )
+        .expect("valid run fixture");
+        app.states.insert(
+            key_c.clone(),
+            ProjectState {
+                node: local.clone(),
+                path: "/c".into(),
+                runs: vec![run],
+                ..Default::default()
+            },
+        );
+
+        let list1 = vec![info("s-a", 10), info("s-b", 20), info("s-c", 30)];
+        let _ = app.handle_daemon(DaemonMsg::Sessions(local.clone(), Some(list1.clone())));
+        let arc_v1 = std::sync::Arc::clone(&app.local().sessions);
+        assert!(std::sync::Arc::ptr_eq(
+            &app.states[&key_a].daemon_status,
+            &arc_v1
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &app.states[&key_b].daemon_status,
+            &arc_v1
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &app.states[&key_c].daemon_status,
+            &arc_v1
+        ));
+
+        // Identical snapshot: keeps existing Arc on node and every project.
+        let _ = app.handle_daemon(DaemonMsg::Sessions(local.clone(), Some(list1)));
+        assert!(std::sync::Arc::ptr_eq(&app.local().sessions, &arc_v1));
+
+        // Only project A's session changes: B and C keep pointing at arc_v1.
+        let list2 = vec![info("s-a", 15), info("s-b", 20), info("s-c", 30)];
+        let _ = app.handle_daemon(DaemonMsg::Sessions(local.clone(), Some(list2)));
+        let arc_v2 = std::sync::Arc::clone(&app.local().sessions);
+        assert!(!std::sync::Arc::ptr_eq(&arc_v1, &arc_v2));
+        assert!(std::sync::Arc::ptr_eq(
+            &app.states[&key_a].daemon_status,
+            &arc_v2
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &app.states[&key_b].daemon_status,
+            &arc_v1
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &app.states[&key_c].daemon_status,
+            &arc_v1
+        ));
+        assert_eq!(app.states[&key_a].peaks.get("s-a"), Some(&15));
+
+        // Only project C's pipeline step session changes: C updates, B still stays on arc_v1.
+        let list3 = vec![info("s-a", 15), info("s-b", 20), info("s-c", 99)];
+        let _ = app.handle_daemon(DaemonMsg::Sessions(local, Some(list3)));
+        let arc_v3 = std::sync::Arc::clone(&app.local().sessions);
+        assert!(std::sync::Arc::ptr_eq(
+            &app.states[&key_c].daemon_status,
+            &arc_v3
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &app.states[&key_b].daemon_status,
+            &arc_v1
+        ));
     }
 }

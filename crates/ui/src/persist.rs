@@ -159,6 +159,12 @@ pub struct Prefs {
     /// lines per wheel notch with Ctrl held (Settings window)
     #[serde(default = "default_ctrl_scroll")]
     pub ctrl_scroll: u32,
+    /// scrollback lines kept per terminal pane in memory
+    #[serde(
+        default = "default_scrollback",
+        skip_serializing_if = "is_default_scrollback"
+    )]
+    pub scrollback: usize,
     #[serde(default)]
     pub density: protoagent_ui_lib::theme::Density,
     /// desktop notifications (settings); off by default while "waiting for input" misfires.
@@ -323,6 +329,7 @@ impl Default for Prefs {
             feed_font: default_feed_font(),
             feed_width: default_feed_width(),
             ctrl_scroll: default_ctrl_scroll(),
+            scrollback: default_scrollback(),
             density: Default::default(),
             notify: false,
             option_as_meta: true,
@@ -365,6 +372,7 @@ impl Prefs {
                 w => w.clamp(600.0, 4000.0),
             },
             ctrl_scroll: self.ctrl_scroll.clamp(1, 200),
+            scrollback: self.scrollback.clamp(500, 100_000),
             editor,
             ..self
         }
@@ -471,6 +479,14 @@ fn is_default_keys(k: &crate::keys_table::KeysConfig) -> bool {
 
 pub fn default_ctrl_scroll() -> u32 {
     10
+}
+
+pub fn default_scrollback() -> usize {
+    10_000
+}
+
+fn is_default_scrollback(n: &usize) -> bool {
+    *n == default_scrollback()
 }
 
 fn default_pr_viewer_mod() -> String {
@@ -895,10 +911,12 @@ pub fn ui_state_path() -> std::path::PathBuf {
 }
 
 pub fn load_ui_state() -> UiState {
-    std::fs::read(ui_state_path())
+    let mut state: UiState = std::fs::read(ui_state_path())
         .ok()
         .and_then(|d| serde_json::from_slice(&d).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    state.prefs = state.prefs.sanitized();
+    state
 }
 
 pub fn save_ui_state(s: &UiState) {
