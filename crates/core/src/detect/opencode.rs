@@ -58,11 +58,14 @@ fn with_cached_ro_conn<T>(
 }
 
 pub(crate) fn session_exists(db: &str, session_id: &str) -> bool {
+    use rusqlite::OptionalExtension;
     with_cached_ro_conn(db, |c| {
         c.query_row("SELECT 1 FROM session WHERE id = ?1", [session_id], |_| {
             Ok(())
         })
+        .optional()
     })
+    .flatten()
     .is_some()
 }
 
@@ -83,6 +86,7 @@ pub(crate) fn snapshot(db_path: &str, workdir: &str) -> Marker {
 }
 
 pub(crate) fn probe(workdir: &str, before: &Marker) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
     let Marker::Sqlite { db_path, time } = before else {
         return Ok(None);
     };
@@ -92,7 +96,9 @@ pub(crate) fn probe(workdir: &str, before: &Marker) -> Result<Option<String>> {
             rusqlite::params![workdir, time],
             |r| r.get(0),
         )
-    });
+        .optional()
+    })
+    .flatten();
     Ok(id)
 }
 

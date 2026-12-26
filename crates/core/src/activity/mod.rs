@@ -300,7 +300,7 @@ pub fn subagents_for(kind: crate::agent::AgentKind, path: &std::path::Path) -> V
 type FileStamp = Option<(std::time::SystemTime, u64)>;
 
 struct SubagentCacheEntry {
-    jsonl: FileStamp,
+    jsonl: (std::time::SystemTime, u64),
     meta: FileStamp,
     sub: Subagent,
     used: std::time::Instant,
@@ -336,7 +336,7 @@ pub fn subagents(path: &std::path::Path) -> Vec<Subagent> {
             {
                 let mut map = cache.lock().unwrap();
                 if let Some(entry) = map.get_mut(p) {
-                    if entry.jsonl == Some(jsonl_stamp) && entry.meta == meta_stamp {
+                    if entry.jsonl == jsonl_stamp && entry.meta == meta_stamp {
                         entry.used = Instant::now();
                         return Some(entry.sub.clone());
                     }
@@ -357,7 +357,7 @@ pub fn subagents(path: &std::path::Path) -> Vec<Subagent> {
                 map.insert(
                     p.clone(),
                     SubagentCacheEntry {
-                        jsonl: Some(jsonl_stamp),
+                        jsonl: jsonl_stamp,
                         meta: meta_stamp,
                         sub: sub.clone(),
                         used: Instant::now(),

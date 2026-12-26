@@ -690,6 +690,9 @@ pub fn serve_listener_with_timeouts(
                             parked: None,
                             close_after_flush: false,
                         };
+                        if !conn.read_buf.is_empty() {
+                            conn.unread = true;
+                        }
                     }
                 }
             }
