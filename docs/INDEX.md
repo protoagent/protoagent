@@ -74,6 +74,7 @@ depend on `daemon`.
 |---|---|
 | Installation and quick start | `../README.md` |
 | Vision, principles, specification, data formats, milestones | `PLAN.md` |
+| Ideas backlog (unscheduled) | `IDEAS.md` |
 | Development rules (summary) | `ARCHITECTURE.md` |
 | Development workflow (tracks, skills, checks) | `WORKFLOW.md` |
 | Factory (plan) | `FACTORY.md` |
