@@ -4,19 +4,47 @@
 
 # protoagent
 
-A native desktop app for managing sessions of CLI coding agents: **Claude Code** (`claude`),
-**Antigravity CLI** (`agy`), **opencode** and **Codex**. A daemon (`protoagentd`) owns the agents'
-PTY sessions; the window (`protoagent-ui`, iced with a GPU terminal) and the CLI (`protoagent`) are
-views over a unix socket. Sessions outlive the window: close it, reopen it, and you reconnect to the
-live session with its output history. On top of sessions: pipelines of steps
-(agent → check → human decision) and remote nodes over SSH.
+**Run parallel CLI coding agents locally or on remote Linux nodes — from one native Rust app.**
 
-Written in Rust. Website & downloads: [protoagent.app](https://protoagent.app). GPL-3.0-only license, see [`LICENSE`](LICENSE) (bundled JetBrains Mono and Geist fonts are under SIL OFL 1.1).
+Manage **Claude Code** (`claude`), **Codex**, **opencode**, and **Antigravity CLI** (`agy`) in
+isolated git worktrees with a GPU-accelerated terminal, a daemon that keeps sessions alive when you
+close the window, built-in PR & diff review, and repeatable step pipelines.
+
+Written in Rust (no Electron). Website & downloads: [protoagent.app](https://protoagent.app).
+GPL-3.0-only license, see [`LICENSE`](LICENSE) (bundled JetBrains Mono and Geist fonts are under SIL OFL 1.1).
+
+## Why protoagent
+
+- **Sessions outlive the window:** A lightweight daemon (`protoagentd`) owns the agents' PTY and
+  headless sessions; the desktop app (`protoagent-ui`) and CLI (`protoagent`) are views over a Unix
+  socket. Close the window, reopen it, or attach from a terminal with full output history.
+- **macOS & Linux desktop → remote Linux nodes over SSH:** Drive a fleet of agents running on remote
+  Linux servers from your laptop, or move live sessions between nodes.
+- **Multi-agent & structured visibility:** One interface for `claude`, `codex`, `opencode`, `agy`, and
+  `shell` with real-time *busy / idle / waiting* state tracking, plus a structured headless feed
+  (messages, tool diffs, permission prompts) for Claude Code.
+- **Worktrees, diffs & PR review built in:** Spawn agents in isolated `pa/<name>` git worktrees,
+  review diffs/CI checks in the built-in PR viewer, and surface GitHub PR and Linear issue status
+  next to each session.
+- **Step pipelines:** Orchestrate repeatable `agent → check → human decision` workflows with
+  parallel fan-out/fan-in and review verdicts.
+- **Native Rust, GPU terminal:** Built with `iced` and a `wgpu` GPU terminal renderer — fast
+  startup, low memory footprint, no browser runtime.
+
+## How it compares
+
+| | protoagent | `tmux` / `zellij` + raw CLIs | Electron / web wrappers |
+|---|---|---|---|
+| **Sessions survive UI close** | Yes (`protoagentd` daemon) | Yes | Usually no |
+| **Multi-agent (`claude`, `codex`, `opencode`, `agy`)** | Yes | Manual | Often single-vendor |
+| **Native UI + GPU terminal (no Electron)** | Yes (Rust / `iced` + `wgpu`) | Terminal only | No |
+| **Remote Linux nodes over SSH** | Built-in fleet & session move | Manual SSH per pane | Rare |
+| **Worktrees, PR viewer & pipelines** | Built-in | Manual scripts | Varies |
 
 ## Platforms
 
-- **Linux** (primary).
-- **macOS**: supported in code and built in CI; manual acceptance on a Mac is not done yet.
+- **Linux** (desktop + headless remote node)
+- **macOS** (desktop + CLI; commonly used to drive both local sessions and remote Linux nodes over SSH)
 
 ## Install
 
