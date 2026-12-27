@@ -190,3 +190,66 @@ Claude Desktop.
   implemented for Claude in `crates/core/src/feed.rs` and `crates/ui/src/views/feed/`.
 - **Built-in PR viewer & Linear issue cards** *(Emdash, Conductor)*: Already implemented
   ([`components/pr-viewer.md`](components/pr-viewer.md), `crates/core/src/linear.rs`).
+
+## Source: Ghostty Linux review (December 2026)
+
+Reference: [Ghostty replaced every terminal I used on Linux (How-To Geek)](https://www.howtogeek.com/ghostty-replaced-every-terminal-i-used-on-linux/)
+(see also [`research/ghostty-1.4-render.md`](research/ghostty-1.4-render.md) for renderer-specific
+analysis).
+
+### Tier 1 — High ROI, low risk
+
+22. **Split pane zoom (`toggle_split_zoom`)**
+    - **Where:** `crates/ui/src/workspace/`, `crates/ui/src/keys_table/action.rs`,
+      `crates/ui/src/app/panes.rs`
+    - **Idea:** Temporarily maximize the focused split pane to the full workspace area without
+      destroying the split tree, and toggle back to the previous layout.
+
+23. **Unfocused split dimming**
+    - **Where:** `crates/ui/src/termw/gpu/pipeline.rs` (or `views/terminal.rs`),
+      `crates/ui/src/persist.rs`
+    - **Idea:** Optional subtle opacity/dimming on inactive split panes so the focused pane is
+      obvious at a glance when 4–6 agents are split on screen.
+
+24. **Terminal scrollback search**
+    - **Where:** `crates/ui/src/termw/`, `crates/ui/src/views/terminal.rs`,
+      `crates/ui/src/keys_table/action.rs`
+    - **Idea:** In-pane text/regex search over `alacritty_terminal` scrollback with match
+      highlights and Next/Prev navigation (currently `Action::Search` only opens the global
+      palette).
+
+25. **Configurable terminal font family and ANSI color palettes**
+    - **Where:** `crates/ui/src/persist.rs`, `crates/ui/src/termw/metrics.rs`,
+      `crates/ui/src/theme.rs`
+    - **Idea:** Allow picking a system monospace font family (currently `term_font` only stores
+      size) and built-in ANSI palette presets for the terminal area only, preserving the B4 app
+      chrome.
+
+### Tier 2 — Larger design, high value
+
+26. **Shell integration / OSC 133 semantic prompt marks**
+    - **Where:** `crates/ui/src/termw/`, `crates/daemon/src/turn.rs`
+    - **Idea:** Track prompt/command/output boundaries (OSC 133) to enable jumping between commands
+      in scrollback (`jump_to_prompt`), selecting a single command's output, and more accurate
+      command-completion + exit-code signals in `shell` sessions.
+
+27. **Separate user prefs/keys from ephemeral window state (`ui.json` split)**
+    - **Where:** `crates/ui/src/persist.rs`, `docs/components/keys.md`
+    - **Idea:** Split human-editable, dotfiles/git-friendly config (`prefs`/`keys`, with
+      hot-reload) from frequently rewritten runtime UI state (window tabs, split ratios, recents)
+      so manual edits are not overwritten while the UI runs.
+
+28. **Built-in Terminal Inspector (dev/debug overlay)**
+    - **Where:** `crates/ui/src/termw/` (gated behind a debug flag/action)
+    - **Idea:** Live overlay inspecting VT modes (DEC/Kitty keyboard/mouse), grid metrics, escape
+      sequences, and key-event encoding to speed up debugging agent TUI issues.
+
+### Already covered / deferred
+
+- **Core terminal stack & protocols:** GPU terminal rendering (`wgpu`), native splits/tabs/multi-window,
+  Kitty keyboard protocol (`termw/input.rs`), DEC 2026 synchronized output, OSC 8/52, and
+  configurable keybindings ([`components/keys.md`](components/keys.md)) are already implemented.
+- **Kitty graphics protocol & `libghostty-vt` migration:** Already evaluated and deferred in
+  [`research/ghostty-1.4-render.md`](research/ghostty-1.4-render.md).
+- **Out of scope / low priority:** Native GTK4 UI, font ligatures (would complicate the per-cell
+  glyph atlas hot path), custom decorative GLSL shaders, and Quake drop-down quick terminal.
