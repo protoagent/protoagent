@@ -53,7 +53,7 @@ in create/ensure/fork is under `Manager::spawn_lock`.
 
 | Thread | Responsibility | Budget |
 |---|---|---|
-| `out-<name>` (per session) | read(pty) → log + screen + hub (under log lock) → extractor | 8KB buffer; one `Arc<[u8]>` per read, shared across subscribers |
+| `out-mux-<k>` (lazily-started pool, `clamp(cores, 2, 4)`) | multiplexes non-blocking PTY/pipe reads across sessions round-robin via `nix::poll::poll` + wake pipe (`reader.rs`) → log + screen + hub (under log lock) → extractor; non-blocking EOF exit wait (`PendingExit`) | 8KB read buffer, 64KB per-turn budget per session; one `Arc<[u8]>` per read, shared across subscribers |
 | `input-mux` (single, from first input) | multiplexes queued input writes across all sessions' non-blocking PTYs / stdin pipes via `nix::poll::poll` (`input.rs`); one agent that does not read its input never stalls others | queue `MAX_QUEUED_INPUT` (4 MB) per session |
 | `discover-<name>` (per session without id) | discover agent session id → sessions.json + assignment file | while running (500ms/2s/5s backoff) |
 | `reaper` (single) | blocking `waitpid(-1)`; ECHILD → sleep 500ms | exit code → `exits`; leader exited → SIGTERM to group, after 1s SIGKILL; ZOMBIES=0 |

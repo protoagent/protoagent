@@ -206,7 +206,7 @@ impl Session {
     ///
     /// On a cold cache (`self.feed` is `None`), flushes and snapshots the segment list under
     /// `session.log`, releases `session.log` while reading and parsing up to 256 MiB from disk
-    /// (preventing stalls in the `out-<name>` reader thread), then re-acquires `session.log`,
+    /// (preventing stalls in the `out-mux-<k>` reader shard), then re-acquires `session.log`,
     /// replays only delta bytes written concurrently (or falls back to `HEADLESS_TAIL` if a
     /// rotation deleted a segment mid-read), serializes `&s.feed` without cloning, and subscribes.
     pub fn attach_feed_snapshot(&self) -> (Vec<u8>, u64, (u64, crate::hub::HubRx)) {
@@ -877,6 +877,17 @@ impl Registry {
             .codes
             .insert(pid, (code, std::time::Instant::now()));
         self.exits.1.notify_all();
+    }
+
+    /// The exit code the reaper recorded for `pid`, without blocking.
+    pub fn try_exit(&self, pid: i32) -> Option<i32> {
+        self.exits
+            .0
+            .lock()
+            .unwrap()
+            .codes
+            .get(&pid)
+            .map(|&(code, _)| code)
     }
 
     /// The exit code the reaper recorded for `pid`, waiting up to `timeout` for it.
