@@ -7,15 +7,25 @@ TASK_FILE="${PROTOAGENT_TASK:-$RUN_DIR/task.md}"
 BASE_SHA="${PROTOAGENT_BASE:-unknown}"
 TREE_SHA="${PROTOAGENT_TREE:-unknown}"
 
-# Derive title from first non-empty line of handoff-implement.md (English per CLAUDE.md),
-# falling back to task.md, then the branch name.
-TITLE=""
-for src in "$RUN_DIR/handoff-implement.md" "$TASK_FILE"; do
-    if [ -f "$src" ]; then
-        TITLE="$(awk 'NF { sub(/^#+[[:space:]]*/, ""); print; exit }' "$src")"
-        if [ -n "$TITLE" ]; then
-            break
-        fi
+PR_FILE="$RUN_DIR/pr.md"
+HANDOFF_FILE="$RUN_DIR/handoff-implement.md"
+
+# First non-empty line of a file, without a Markdown heading mark or a "Handoff:" label.
+first_line() {
+    [ -f "$1" ] || return 0
+    awk 'NF { sub(/^#+[[:space:]]*/, ""); sub(/^[Hh]andoff:[[:space:]]*/, ""); print; exit }' "$1"
+}
+
+# Title: line 1 of pr.md (written by the implement step), else line 1 of the task when it is a
+# conventional commit title in ASCII (titles are English per CLAUDE.md, a task may not be), else
+# the handoff, the task as it is, the branch name.
+TITLE="$(first_line "$PR_FILE")"
+if [ -z "$TITLE" ]; then
+    TITLE="$(first_line "$TASK_FILE" | LC_ALL=C grep -E '^[a-z]+(\([^)]*\))?!?: [ -~]+$' || true)"
+fi
+for src in "$HANDOFF_FILE" "$TASK_FILE"; do
+    if [ -z "$TITLE" ]; then
+        TITLE="$(first_line "$src")"
     fi
 done
 if [ -z "$TITLE" ]; then
@@ -29,7 +39,9 @@ fi
 # Commit changes if the worktree is dirty (safe inside isolated pipeline run worktree).
 if [ -n "$(git status --porcelain)" ]; then
     git add -A
-    git commit -m "$TITLE"
+    # the project's commit identity, whatever the machine's git config says
+    git -c user.name="Mike Shukshin" -c user.email="mikeshukshin@users.noreply.github.com" \
+        commit -m "$TITLE"
 fi
 
 git push -u origin HEAD
@@ -42,20 +54,25 @@ fi
 
 BODY_FILE="$RUN_DIR/pr-body.md"
 {
-    echo "## Summary"
-    echo ""
-    if [ -f "$RUN_DIR/handoff-implement.md" ]; then
-        cat "$RUN_DIR/handoff-implement.md"
+    if [ -n "$(first_line "$PR_FILE")" ]; then
+        # everything after the title
+        awk 'seen { print } NF { seen = 1 }' "$PR_FILE"
         echo ""
     else
-        echo "_See commits and task in pipeline run._"
+        echo "## Summary"
         echo ""
-    fi
-    if [ -f "$RUN_DIR/handoff-review.md" ]; then
-        echo "## Review"
+        if [ -f "$HANDOFF_FILE" ]; then
+            cat "$HANDOFF_FILE"
+        else
+            echo "_See commits and task in pipeline run._"
+        fi
         echo ""
-        cat "$RUN_DIR/handoff-review.md"
-        echo ""
+        if [ -f "$RUN_DIR/handoff-review.md" ]; then
+            echo "## Review"
+            echo ""
+            cat "$RUN_DIR/handoff-review.md"
+            echo ""
+        fi
     fi
     echo "---"
     echo "Pipeline: \`feature-wave\` · Base: \`${BASE_SHA:0:12}\` · Tree: \`${TREE_SHA:0:12}\`"

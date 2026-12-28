@@ -71,7 +71,8 @@ output) after actually running `verify`.
    snapshots) and `CLAUDE.md` engineering lessons. Wait for owner sign-off before coding. Once
    approved:
    - Generate `$PACK_DIR/wave-<N>.md` for the next wave (or all planned waves):
-     - **Line 1:** concise PR/commit title (used automatically by `.protoagent/steps/pr.sh`).
+     - **Line 1:** English conventional commit title, e.g. `feat(ui): …` (the `implement` step keeps it as
+       line 1 of `pr.md`, which `.protoagent/steps/pr.sh` uses as the PR and commit title).
      - **Body:** wave goal, exact paths to `$PACK_DIR/spec.md` and `$PACK_DIR/contract.json`,
        criterion IDs (`C*`) to close, and their exact `verify` commands.
    - **Explicitly offer to launch the wave in the `feature-wave` pipeline**
