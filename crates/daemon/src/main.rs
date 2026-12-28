@@ -1,3 +1,8 @@
+//! `protoagentd` daemon binary entrypoint.
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--version") {
         println!("protoagentd {}", protoagent_protocol::VERSION);
