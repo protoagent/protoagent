@@ -994,7 +994,12 @@ impl Engine {
                     .steps
                     .iter()
                     .position(|s| s.id == from)
-                    .and_then(|i| step_assignment(&run.steps[i]));
+                    // going back has already reset the failed step to `Pending`: its session is in
+                    // `prev_assignment`
+                    .and_then(|i| {
+                        let s = &run.steps[i];
+                        step_assignment(s).or_else(|| s.prev_assignment.clone())
+                    });
                 let file = Path::new(&pipeline::run_dir(run)).join(format!(
                     "feedback-{}-{attempt}.md",
                     run.pipeline.steps[step].id

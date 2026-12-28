@@ -133,7 +133,7 @@ run = "echo x >> count"
 
 [[step]]
 id = "check"
-run = "test $(wc -l < count) -ge 2"
+run = "echo check-says-$(wc -l < count); test $(wc -l < count) -ge 2"
 on_fail = "fix"
 
 [[step]]
@@ -203,6 +203,8 @@ fn pipeline_flow() {
     assert_eq!(r["steps"][1]["attempt"], 1);
     let feedback = std::fs::read_to_string(dir.join("feedback-fix-1.md")).unwrap();
     assert!(feedback.contains("exit code 1"), "{feedback}");
+    // the output of the failed step, not only its exit code
+    assert!(feedback.contains("check-says-1"), "{feedback}");
     let started = |r: &Value, step: &str| {
         r["history"]
             .as_array()
