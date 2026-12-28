@@ -548,7 +548,12 @@ impl App {
     /// (VT100 vs headless feed) with explicit dialect dispatch before first render.
     pub(crate) fn sync_feed_views(&self) {
         let scrollback = self.prefs.scrollback;
-        for (key, t) in &self.ws.terms {
+        for (key, t) in self
+            .ws
+            .terms
+            .iter()
+            .chain(self.runs.feed.iter().map(|t| (&t.session, t)))
+        {
             if let Some((feed_on, kind)) = self.known_feed_spec(key) {
                 let feed_buf = {
                     let mut s = t.shared.lock().unwrap();
@@ -567,7 +572,7 @@ impl App {
 
     pub(crate) fn apply_term_prefs(&self) {
         let scrollback = self.prefs.scrollback;
-        for t in self.ws.terms.values() {
+        for t in self.ws.terms.values().chain(self.runs.feed.iter()) {
             t.shared.lock().unwrap().set_scrollback(scrollback);
         }
     }

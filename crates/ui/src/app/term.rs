@@ -407,7 +407,7 @@ impl App {
                 Task::none()
             }
             TermMsg::FeedSelect(session, range) => {
-                if let Some(t) = self.ws.terms.get_mut(&session) {
+                if let Some(t) = self.run_feed_pane_mut(&session) {
                     t.feed_selection = range;
                 }
                 Task::none()

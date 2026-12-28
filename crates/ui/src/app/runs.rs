@@ -96,6 +96,8 @@ pub enum RunMsg {
     },
     /// Run screen finished-state tab switcher (`Summary | Step | Retro | Docs | History`)
     OverTab(OverTab),
+    /// Switch between live formatted feed and raw JSON tail on a headless run step.
+    RawView(bool),
     /// Toggle inline New run composer drawer on the run screen (`prefill` replaces task editor).
     ToggleNewRun {
         prefill: Option<String>,
@@ -274,6 +276,11 @@ pub struct RunsUi {
     pub doc_open: Option<(String, String)>,
     /// Loaded contents of `doc_open`; `None` while loading.
     pub doc_body: Option<Result<String, String>>,
+    /// Live feed preview pane for the currently displayed headless pipeline step (when not already
+    /// open as a terminal tab in `self.ws.terms`).
+    pub feed: Option<crate::TermScreen>,
+    /// Show raw JSON/terminal tail instead of the formatted feed on headless steps.
+    pub raw_view: bool,
 }
 
 impl Default for RunsUi {
@@ -304,6 +311,8 @@ impl Default for RunsUi {
             new_run_open: false,
             doc_open: None,
             doc_body: None,
+            feed: None,
+            raw_view: false,
         }
     }
 }
@@ -948,6 +957,14 @@ impl App {
                 }
                 Task::none()
             }
+            RunMsg::RawView(raw) => {
+                self.runs.raw_view = raw;
+                if raw {
+                    self.run_tail_poll()
+                } else {
+                    Task::none()
+                }
+            }
             RunMsg::ToggleNewRun { prefill } => {
                 if let Some(text) = prefill {
                     self.runs.new_run_open = true;
@@ -1538,26 +1555,87 @@ impl App {
         }
     }
 
-    /// Called on every tick: the last lines of the session of the step the run panel shows.
+    /// Returns the `TermScreen` backing a pipeline step's feed: the open terminal tab if present,
+    /// otherwise the run screen's transient feed preview.
+    pub(crate) fn run_feed_pane(&self, session: &SessionKey) -> Option<&crate::TermScreen> {
+        self.ws
+            .terms
+            .get(session)
+            .or_else(|| self.runs.feed.as_ref().filter(|t| &t.session == session))
+    }
+
+    /// Mutable counterpart to [`Self::run_feed_pane`].
+    pub(crate) fn run_feed_pane_mut(
+        &mut self,
+        session: &SessionKey,
+    ) -> Option<&mut crate::TermScreen> {
+        self.ws
+            .terms
+            .get_mut(session)
+            .or_else(|| self.runs.feed.as_mut().filter(|t| &t.session == session))
+    }
+
+    /// Called on every tick: the last lines of the session of the step the run panel shows,
+    /// or a live feed preview for headless pipeline steps.
     pub(crate) fn run_tail_poll(&mut self) -> Task<Msg> {
         use protoagent_ui_lib::pipeline_view::step_session;
-        let Some((p, r, sel)) = self.run_shown() else {
-            return Task::none();
+        let (pk, id, alive) = {
+            let Some((p, r, sel)) = self.run_shown() else {
+                self.runs.feed = None;
+                return Task::none();
+            };
+            let (i, _) = protoagent_ui_lib::pipeline_view::panel(r, sel);
+            let id = step_session(r, i).map(str::to_string);
+            let alive = id.as_ref().and_then(|id| p.info_of(id)).is_some_and(|s| {
+                matches!(
+                    s.status,
+                    protoagent_protocol::Status::Running | protoagent_protocol::Status::Restarting
+                )
+            });
+            (p.key(), id, alive)
         };
-        let (i, _) = protoagent_ui_lib::pipeline_view::panel(r, sel);
-        let id = step_session(r, i).map(str::to_string);
-        // a session that is not alive has a fixed screen: read it once
-        let alive = id.as_ref().and_then(|id| p.info_of(id)).is_some_and(|s| {
-            matches!(
-                s.status,
-                protoagent_protocol::Status::Running | protoagent_protocol::Status::Restarting
-            )
-        });
-        let d = Daemon::for_node(&p.key().node);
         let Some(id) = id else {
+            self.runs.feed = None;
             self.runs.tail = Default::default();
             return Task::none();
         };
+        let sk = pk.session(&id);
+        if self.shows_feed(&sk) {
+            let kind = self
+                .known_feed_spec(&sk)
+                .map(|(_, k)| k)
+                .unwrap_or(protoagent_core::agent::AgentKind::Claude);
+            if self.ws.terms.contains_key(&sk) {
+                self.runs.feed = None;
+            } else if self.runs.feed.as_ref().map(|t| &t.session) != Some(&sk) {
+                let t = crate::TermScreen::new(pk.clone(), sk);
+                let scrollback = self.prefs.scrollback;
+                let feed_buf = {
+                    let mut s = t.shared.lock().unwrap();
+                    s.set_scrollback(scrollback);
+                    s.set_feed_view(true);
+                    std::sync::Arc::clone(&s.feed)
+                };
+                feed_buf.lock().unwrap().set_kind(kind);
+                self.runs.feed = Some(t);
+            } else if let Some(t) = &self.runs.feed {
+                let feed_buf = {
+                    let mut s = t.shared.lock().unwrap();
+                    if s.feed_view != Some(true) {
+                        s.set_feed_view(true);
+                    }
+                    std::sync::Arc::clone(&s.feed)
+                };
+                feed_buf.lock().unwrap().set_kind(kind);
+            }
+            if !self.runs.raw_view {
+                self.runs.tail = Default::default();
+                return Task::none();
+            }
+        } else {
+            self.runs.feed = None;
+        }
+        let d = Daemon::for_node(&pk.node);
         if !alive && !views::tail_stale(&self.runs.tail, &id, self.runs.tail_tries) {
             return Task::none();
         }
@@ -2039,5 +2117,88 @@ mod tests {
         let out = decode_doc_bytes(&big);
         assert!(out.starts_with("aaaa"));
         assert!(out.ends_with("… (truncated at 64 KB)"));
+    }
+
+    #[test]
+    fn run_tail_poll_manages_headless_feed_preview() {
+        use protoagent_core::pipeline::{Run, StepState};
+        use protoagent_core::store::Assignment;
+
+        let mut app = App::default();
+        let mut run: Run = serde_json::from_str(include_str!(
+            "../../../core/tests/fixtures/pipeline/run-running.json"
+        ))
+        .expect("run-running.json parses");
+        run.id = "r1".into();
+        run.cursor = 0;
+        run.steps[0].state = StepState::Running {
+            assignment: "step-headless".into(),
+            since: "2026-11-05T10:00:00Z".into(),
+        };
+
+        let headless = Assignment {
+            id: "step-headless".into(),
+            agent: "claude".into(),
+            headless: true,
+            ..Default::default()
+        };
+        let pty = Assignment {
+            id: "step-pty".into(),
+            agent: "claude".into(),
+            headless: false,
+            ..Default::default()
+        };
+
+        let st = ProjectState {
+            path: "/proj".into(),
+            assignments: vec![headless, pty],
+            runs: vec![run],
+            ..Default::default()
+        };
+        let pk = st.key();
+        app.states.insert(pk.clone(), st);
+        app.screen = Screen::Run(pk.clone(), "r1".into());
+        app.runs.tail = ("old".into(), vec![("line".into(), false)]);
+
+        // Headless step in Feed mode populates `runs.feed` and clears `runs.tail`.
+        let _ = app.run_tail_poll();
+        let sk_headless = pk.session("step-headless");
+        assert_eq!(
+            app.runs.feed.as_ref().map(|t| &t.session),
+            Some(&sk_headless)
+        );
+        assert!(app.runs.tail.0.is_empty() && app.runs.tail.1.is_empty());
+        assert_eq!(
+            app.runs
+                .feed
+                .as_ref()
+                .expect("feed preview initialized")
+                .shared
+                .lock()
+                .unwrap()
+                .feed_view,
+            Some(true)
+        );
+
+        // Switching to a non-headless step clears `runs.feed`.
+        app.states.get_mut(&pk).expect("project exists").runs[0].steps[0].state =
+            StepState::Running {
+                assignment: "step-pty".into(),
+                since: "2026-11-05T10:00:00Z".into(),
+            };
+        let _ = app.run_tail_poll();
+        assert!(app.runs.feed.is_none());
+
+        // Leaving the run screen clears `runs.feed`.
+        app.states.get_mut(&pk).expect("project exists").runs[0].steps[0].state =
+            StepState::Running {
+                assignment: "step-headless".into(),
+                since: "2026-11-05T10:00:00Z".into(),
+            };
+        let _ = app.run_tail_poll();
+        assert!(app.runs.feed.is_some());
+        app.screen = Screen::Project(pk);
+        let _ = app.run_tail_poll();
+        assert!(app.runs.feed.is_none());
     }
 }
