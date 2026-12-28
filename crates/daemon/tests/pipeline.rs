@@ -133,7 +133,7 @@ run = "echo x >> count"
 
 [[step]]
 id = "check"
-run = "echo check-says-$(wc -l < count); test $(wc -l < count) -ge 2"
+run = "echo check-says-$(($(wc -l < count))); test $(wc -l < count) -ge 2"
 on_fail = "fix"
 
 [[step]]
