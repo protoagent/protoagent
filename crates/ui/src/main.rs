@@ -2,6 +2,9 @@
 //! Look: docs/ui/mockup/b4.html, rules: docs/ui/SYSTEM.md.
 //! IO runs only in `Task::perform` / worker threads; update/view never block.
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod app;
 mod arrange;
 mod daemon;
@@ -27,7 +30,7 @@ mod workspace;
 
 use app::{
     DaemonMsg, DragMsg, FilesMsg, FleetMsg, LayoutMsg, ModalMsg, NavMsg, PaletteMsg, PaneMsg,
-    PrMsg, PrViewerMsg, RoleMsg, RunMsg, SessionMsg, TermMsg, ViewMsg, WindowMsg, BG_TICKS,
+    PrMsg, PrViewerMsg, RoleMsg, RunMsg, SessionMsg, TermMsg, ViewMsg, WindowMsg,
 };
 use daemon::Daemon;
 use data::{HomeData, ProjectState};
@@ -256,8 +259,6 @@ pub struct App {
     pub window_focused: bool,
     /// `DaemonMsg::Tick`s so far: the safety reload runs every `SAFETY_TICKS`-th
     pub ticks: u32,
-    /// Ticks seen while unfocused: only every `BG_TICKS`-th runs (#224).
-    pub bg_ticks: u32,
     pub insp: app::InspectorUi,
     /// transcript turns by session, for the inspector's Activity tab
     pub activity: HashMap<SessionKey, ActivityFeed>,
@@ -320,7 +321,6 @@ impl Default for App {
             keys: app::KeysUi::default(),
             window_focused: true,
             ticks: 0,
-            bg_ticks: 0,
             insp: app::InspectorUi::default(),
             activity: HashMap::new(),
             activity_lru: std::collections::VecDeque::new(),
@@ -676,14 +676,6 @@ impl App {
             return self.handle(msg);
         }
         let tick = matches!(msg, Msg::Daemon(DaemonMsg::Tick));
-        // a window in the background polls 5x less: nobody looks at what the Tick refreshes;
-        // the timer itself stays, so a focus change does not restart its period
-        if tick && !self.window_focused {
-            self.bg_ticks = self.bg_ticks.wrapping_add(1);
-            if !self.bg_ticks.is_multiple_of(BG_TICKS) {
-                return Task::none();
-            }
-        }
         let open = self.open_projects();
         let mut task = self.handle(msg);
         // a push reloads only the open projects: one shown again may have missed some

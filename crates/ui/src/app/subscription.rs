@@ -221,13 +221,28 @@ fn lsp_watch(handle: &crate::app::files::LspSubHandle) -> impl iced::futures::St
     )
 }
 
+/// Focused `DaemonMsg::Tick` timer interval.
+const TICK_FOCUSED: std::time::Duration = std::time::Duration::from_secs(2);
+/// Unfocused `DaemonMsg::Tick` timer interval: avoids waking the UI thread 30 times/minute.
+const TICK_UNFOCUSED: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Returns the `DaemonMsg::Tick` subscription interval for the window's focus state.
+pub(crate) fn tick_interval(window_focused: bool) -> std::time::Duration {
+    if window_focused {
+        TICK_FOCUSED
+    } else {
+        TICK_UNFOCUSED
+    }
+}
+
 impl App {
     pub(crate) fn subscription(&self) -> Subscription<Msg> {
         let mut subs = vec![
             // GitHub, inspector tail and peek poll; projects reload on the daemon's push
-            // (`DaemonMsg::ProjectsChanged`), with a slow safety reload (`App::reload_due`)
-            // (an unfocused window skips most Ticks, `App::update`)
-            iced::time::every(std::time::Duration::from_secs(2))
+            // (`DaemonMsg::ProjectsChanged`), with a slow safety reload (`App::reload_due_nodes`).
+            // Unfocused windows back off the timer from 2 s to 30 s so the UI thread does not
+            // wake 30 times/minute while in the background.
+            iced::time::every(tick_interval(self.window_focused))
                 .map(|_| Msg::Daemon(DaemonMsg::Tick)),
             // the layout's width is the main window's
             iced::window::resize_events()
@@ -346,6 +361,12 @@ mod tests {
             peak_kb,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn tick_interval_backs_off_when_unfocused() {
+        assert_eq!(tick_interval(true), std::time::Duration::from_secs(2));
+        assert_eq!(tick_interval(false), std::time::Duration::from_secs(30));
     }
 
     #[test]

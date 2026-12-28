@@ -29,6 +29,160 @@ fn new_session_dialog() {
     check("new-session-setup", &app);
 }
 
+/// The new-session dialog with multiple fleet nodes, machine CPU/RAM telemetry, long project
+/// paths, and the multi-row agy model picker.
+#[test]
+fn new_session_fleet() {
+    use protoagent_core::agent::AgentKind;
+    use protoagent_core::client::nodes::{Node, NodeState};
+    use protoagent_protocol::{AgentCatalog, CatalogModel, Machine};
+    let mut app = live(Screen::Home);
+    let place = NodeId::new("place");
+    let alf = NodeId::new("alf");
+    let machine = |cpu: f32, used_pct: f64| Machine {
+        cpu_pct: cpu,
+        cores: 16,
+        mem_used: (used_pct * 1_000_000_000.0) as u64,
+        mem_total: 100_000_000_000,
+        disk_used: 414_464_344_064,
+        disk_total: 1_922_000_000_000,
+        disk_path: "/home/mike/.protoagent".into(),
+        load1: 0.4,
+        uptime_s: 86_400,
+        agents: 6,
+    };
+    app.fl.fleet.local_machine = Some(machine(7.0, 42.0));
+    app.fl.fleet.nodes.push(fleet::Remote {
+        node: Node {
+            id: "place".into(),
+            host: "Place".into(),
+            socket: "/s".into(),
+            ..Default::default()
+        },
+        state: NodeState::Connected,
+        latency_ms: 12,
+        machine: Some(machine(3.0, 57.0)),
+        seen: 0,
+        busy: false,
+        last_polled: None,
+        last_machine_rev: None,
+    });
+    app.fl.fleet.nodes.push(fleet::Remote {
+        node: Node {
+            id: "alf".into(),
+            host: "Alf".into(),
+            socket: "/s".into(),
+            ..Default::default()
+        },
+        state: NodeState::Connected,
+        latency_ms: 28,
+        machine: Some(machine(11.0, 39.0)),
+        seen: 0,
+        busy: false,
+        last_polled: None,
+        last_machine_rev: None,
+    });
+    let card = |node: &NodeId, name: &str, path: &str, general: bool| data::HomeCard {
+        node: node.clone(),
+        name: name.into(),
+        path: path.into(),
+        general,
+        ..Default::default()
+    };
+    let place_node = app.nodes.entry(place.clone()).or_default();
+    place_node.ok = true;
+    place_node.home.cards = vec![
+        card(&place, "General", "/home/mike", true),
+        card(
+            &place,
+            "obs",
+            "/home/mike/projects/mike/virtual-face",
+            false,
+        ),
+        card(&place, "Cancore", "/home/mike/projects/cancore/meta", false),
+        card(
+            &place,
+            "protoagent",
+            "/home/mike/projects/mike/protoagent",
+            false,
+        ),
+        card(&place, "xyro", "/home/mike/projects/xyro", false),
+        card(
+            &place,
+            "streamdeck",
+            "/home/mike/projects/mike/streamdeck",
+            false,
+        ),
+    ];
+    let alf_node = app.nodes.entry(alf.clone()).or_default();
+    alf_node.ok = true;
+    alf_node.home.cards = vec![
+        card(&alf, "General", "/home/mike", true),
+        card(&alf, "protoagent", "/home/mike/projects/protoagent", false),
+        card(&alf, "Cancore", "/home/mike/projects/cancore/meta", false),
+    ];
+    let avail_profiles = ["claude", "agy", "opencode", "shell"];
+    for st in app.states.values_mut() {
+        for name in ["agy", "opencode"] {
+            if !st.profiles.iter().any(|p| p.name == name) {
+                st.profiles.push(data::ProfileInfo {
+                    name: name.into(),
+                    mem_max: None,
+                    detects: true,
+                    forks: false,
+                    pickable: true,
+                });
+            }
+        }
+    }
+    for n in [NodeId::local(), place.clone(), alf.clone()] {
+        if !n.is_local() {
+            let pk = ProjectKey {
+                node: n.clone(),
+                path: "/home/mike".into(),
+            };
+            app.states.entry(pk).or_default().profiles = avail_profiles
+                .iter()
+                .map(|name| data::ProfileInfo {
+                    name: (*name).into(),
+                    mem_max: None,
+                    detects: true,
+                    forks: false,
+                    pickable: true,
+                })
+                .collect();
+        }
+        app.launch.catalogs.entry(n).or_default().insert(
+            AgentKind::Agy,
+            AgentCatalog {
+                kind: AgentKind::Agy,
+                models: [
+                    ("neon", "Gemini Neon"),
+                    ("carbon", "Gemini Carbon"),
+                    ("helium", "Gemini Helium"),
+                    ("hydrogen", "Gemini Hydrogen"),
+                    ("orch-neon", "Orchestrator (Neon)"),
+                    ("orch-carbon", "Orchestrator (Carbon)"),
+                    ("opus-5.5", "Opus 5.5"),
+                    ("sonnet-5.5", "Sonnet 5.5"),
+                ]
+                .into_iter()
+                .map(|(id, label)| CatalogModel {
+                    id: id.into(),
+                    label: label.into(),
+                    efforts: vec![],
+                })
+                .collect(),
+                custom_agents: vec![],
+            },
+        );
+    }
+    app.launch.agent = "agy".into();
+    let _ = app.update(Msg::Fleet(crate::FleetMsg::NewOpen));
+    let _ = app.update(Msg::Fleet(crate::FleetMsg::NewPickNode(place)));
+    check("new-session-fleet", &app);
+}
+
 /// The halt popover while sessions run.
 #[test]
 fn halt_menu() {

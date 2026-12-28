@@ -26,6 +26,8 @@ mod roles;
 mod runs;
 mod sessions;
 mod subscription;
+#[cfg(test)]
+pub(crate) use subscription::tick_interval;
 mod term;
 mod ui_state;
 mod view;
@@ -34,7 +36,7 @@ pub(crate) mod windows;
 pub(crate) use windows::OsWindows;
 
 pub(crate) use config::{ConfigMsg, ConfigSection, ConfigUi, NewTemplateKind};
-pub(crate) use daemon::{DaemonMsg, NodeView, BG_TICKS};
+pub(crate) use daemon::{DaemonMsg, NodeView};
 pub(crate) use drag::{DragMsg, RailUi};
 pub(crate) use files::{
     can_format_config, open_url_msg, DiffOverlay, DiffViewMode, EditorDivider, EditorMsg, FileDrag,
