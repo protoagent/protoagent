@@ -882,6 +882,24 @@ mod tests {
         (entry, tx, session)
     }
 
+    /// Waits for the shard's counters. The shard updates them after it finalizes a session, so a
+    /// test that has just seen the session's status change can still read the old values.
+    fn wait_counts(shard: &OutMuxShard, active: usize, pending: usize, deadline: Instant) {
+        loop {
+            let got = (shard.active_count(), shard.pending_exit_count());
+            if got == (active, pending) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{}: (active, pending) is {got:?}, want {:?}",
+                shard.thread_name,
+                (active, pending)
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// A pending screen is built from the log before the new bytes are appended: they show once.
     #[test]
     fn a_pending_screen_sees_new_output_once() {
@@ -1210,14 +1228,7 @@ mod tests {
             assert_eq!(String::from_utf8_lossy(&log), format!("hello-{i}\n"));
         }
         for s in &started {
-            while s.active_count() != 0 || s.pending_exit_count() != 0 {
-                assert!(
-                    Instant::now() < deadline,
-                    "shard {} did not drain cleanly",
-                    s.thread_name
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            wait_counts(s, 0, 0, deadline);
         }
         pool.shutdown_and_join();
         let _ = std::fs::remove_dir_all(&home);
@@ -1291,8 +1302,7 @@ mod tests {
             flood_session.out_bytes.load(Ordering::Relaxed),
             (CHUNK_LEN * CHUNKS) as u64
         );
-        assert_eq!(shard.active_count(), 0);
-        assert_eq!(shard.pending_exit_count(), 0);
+        wait_counts(&shard, 0, 0, deadline);
 
         shard.shutdown_and_join();
         let _ = std::fs::remove_dir_all(&home);
@@ -1320,19 +1330,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(s1.snapshot().exit_code, 0);
-        assert_eq!(shard.active_count(), 1);
-        assert_eq!(shard.pending_exit_count(), 0);
+        wait_counts(&shard, 1, 0, deadline);
 
         // Close s2 before its exit code is recorded; it moves to pending_exits without blocking s3.
         tx2.write_all(b"two").unwrap();
         drop(tx2);
-        while shard.active_count() != 0 || shard.pending_exit_count() != 1 {
-            assert!(
-                Instant::now() < deadline,
-                "s2 did not move to pending_exits"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_counts(&shard, 0, 1, deadline);
 
         reg.record_exit(30_003, 0);
         let (e3, mut tx3, s3) = pipe_entry("s3", 30_003, &home, &reg);
@@ -1362,8 +1365,7 @@ mod tests {
         }
         assert_eq!(s2.snapshot().exit_code, 42);
         assert_eq!(s3.snapshot().exit_code, 0);
-        assert_eq!(shard.active_count(), 0);
-        assert_eq!(shard.pending_exit_count(), 0);
+        wait_counts(&shard, 0, 0, deadline);
 
         shard.shutdown_and_join();
         let _ = std::fs::remove_dir_all(&home);
