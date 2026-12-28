@@ -77,3 +77,8 @@ its lessons wait for a human merge but already apply.
 - Stacked PRs: retarget child PRs to `main` (`gh pr edit <child> --base main`) before
   `gh pr merge --delete-branch` on the base PR; deleting the base branch auto-closes child PRs
   and GraphQL refuses to retarget a closed PR.
+- Red CI while Actions does run: read the failed job's log of every PR, also when a known flake
+  explains it. #909 looked like the reader race and was a new assert that BSD `wc` padding broke
+  on macOS; local Linux checks cannot show that, so wait for the macOS job.
+- A test that fails only on the merged tree: run it alone and on the tree without the PR before
+  blaming the PR. `run_over_summary` renders local time: off CI, run the suite with `TZ=UTC`.
