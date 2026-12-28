@@ -8,7 +8,111 @@ use iced::widget::column;
 pub(super) const NEW_ROWS: usize = 6;
 
 /// Width of the new-session dialog on step 1.
-const NEW_DIALOG_W: f32 = 780.0;
+const NEW_DIALOG_W: f32 = 820.0;
+
+/// Height of the unified split body so all 6 project rows fit cleanly without clipping.
+const PANEL_MIN_H: f32 = 388.0;
+
+/// Width of the selection pill on a selected project row (SYSTEM.md §3).
+const SEL_PILL_W: f32 = 3.0;
+
+/// Inset from top and bottom of the selected project row pill.
+const SEL_PILL_INSET: f32 = 6.0;
+
+/// A project row inside the New session dialog: neutral `OVERLAY` selection card with an inset
+/// `3px` `FG` left pill (SYSTEM.md §3) and measured ellipsis truncation on title and path.
+fn project_row<'a>(
+    icon: El<'a>,
+    name: String,
+    path: String,
+    right: Option<El<'a>>,
+    on: bool,
+    live: bool,
+    msg: Option<Msg>,
+) -> El<'a> {
+    let fg = if live { FG } else { FG_3 };
+    let text_col = column![
+        components::fit(name, T_BODY, fg, theme::SANS_SEMI),
+        components::fit(path, T_META, FG_3, MONO),
+    ]
+    .spacing(2)
+    .width(Length::Fill);
+
+    let mut content = row![container(icon).center_x(20), text_col]
+        .spacing(SP2)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+    if let Some(r) = right {
+        content = content.push(r);
+    }
+
+    let inner = container(content)
+        .padding(Padding {
+            top: SP_S,
+            right: SP2,
+            bottom: SP_S,
+            left: SP2 + SEL_PILL_W + SP1,
+        })
+        .width(Length::Fill);
+
+    let body: El<'a> = if on {
+        let pill = container(
+            container(space::vertical())
+                .width(SEL_PILL_W)
+                .height(Length::Fill)
+                .style(|_| components::surface(FG, FG, theme::R_PILL)),
+        )
+        .padding(Padding {
+            top: SEL_PILL_INSET,
+            right: 0.0,
+            bottom: SEL_PILL_INSET,
+            left: SP1,
+        })
+        .height(Length::Fill);
+        iced::widget::Stack::with_children([inner.into(), pill.into()]).into()
+    } else {
+        inner.into()
+    };
+
+    let btn_style = move |_: &iced::Theme, s: iced::widget::button::Status| {
+        let hot = matches!(s, iced::widget::button::Status::Hovered);
+        let bg = if on {
+            OVERLAY
+        } else if hot {
+            theme::HOVER
+        } else {
+            iced::Color::TRANSPARENT
+        };
+        let border_col = if on { LINE_2 } else { iced::Color::TRANSPARENT };
+        iced::widget::button::Style {
+            background: Some(iced::Background::Color(bg)),
+            border: components::edge(border_col, R_M),
+            ..Default::default()
+        }
+    };
+    match msg {
+        Some(m) => iced::widget::button(body)
+            .padding(0)
+            .width(Length::Fill)
+            .style(btn_style)
+            .on_press(m)
+            .into(),
+        None => container(body).width(Length::Fill).into(),
+    }
+}
+
+fn node_telemetry(app: &App, node: &NodeId) -> Option<String> {
+    let m = if node.is_local() {
+        app.fl.fleet.local_machine.as_ref()
+    } else {
+        app.fl.fleet.get(node).and_then(|v| v.machine.as_ref())
+    }?;
+    Some(format!(
+        "{:.0}% CPU · {:.0}% RAM",
+        m.cpu_pct,
+        pct(m.mem_used, m.mem_total)
+    ))
+}
 
 fn more_btn<'a>(label: &'a str, enabled: bool) -> El<'a> {
     iced::widget::button(t(label.to_string(), T_META, FG_3))
@@ -128,9 +232,14 @@ pub(super) fn new_session<'a>(
     .on_input(|s| Msg::Fleet(FleetMsg::NewFilter(s)))
     .on_submit(f(FleetMsg::Enter));
 
-    let where_bar = row![semi("Where", T_META, FG_3), node_pills(app, &node)]
+    let mut where_bar = row![semi("Where", T_META, FG_3), node_pills(app, &node)]
         .spacing(SP2)
         .align_y(Alignment::Center);
+    if let Some(stats) = node_telemetry(app, &node) {
+        where_bar = where_bar
+            .push(space::horizontal())
+            .push(t(stats, T_META, FG_3));
+    }
 
     // Projects on the active node, keeping global indices into `rows` for `NewPick`.
     let node_rows: Vec<(usize, &_)> = rows
@@ -145,40 +254,19 @@ pub(super) fn new_session<'a>(
     let mut list: Vec<El> = Vec::new();
     for (local_i, (global_i, w)) in node_rows.iter().enumerate().skip(first).take(NEW_ROWS) {
         let lk = look(app, &w.project.node);
-        let right = if !w.live {
-            node_word(lk.why.clone(), lk.tone).into()
-        } else {
-            match app
-                .fl
-                .fleet
-                .get(&w.project.node)
-                .and_then(|v| v.machine.as_ref())
-            {
-                Some(m) => t(
-                    format!(
-                        "{:.0}% CPU · {:.0}% RAM",
-                        m.cpu_pct,
-                        pct(m.mem_used, m.mem_total)
-                    ),
-                    T_META,
-                    FG_3,
-                )
-                .into(),
-                None => space::horizontal().width(0).into(),
-            }
-        };
+        let right = (!w.live).then(|| node_word(lk.why.clone(), lk.tone).into());
         let icon: El = if local_i < 9 {
             kbd(&format!("{}", local_i + 1))
         } else {
             space::horizontal().width(0).into()
         };
-        let fg = if w.live { FG } else { FG_3 };
-        list.push(pick_row(
+        list.push(project_row(
             icon,
-            semi(w.name.clone(), T_BODY, fg).into(),
-            id_text(tilde_remote(&w.project.path, &w.project.node)).into(),
+            w.name.clone(),
+            tilde_remote(&w.project.path, &w.project.node),
             right,
             *global_i == sel,
+            w.live,
             w.live.then(|| f(FleetMsg::NewPick(*global_i))),
         ));
     }
@@ -189,7 +277,17 @@ pub(super) fn new_session<'a>(
                 .into(),
         );
     }
-    let left = container(components::boxed_list(list)).width(Length::FillPortion(5));
+    let proj_head = row![
+        semi("Projects", T_META, FG_3),
+        space::horizontal(),
+        t(format!("{}", node_rows.len()), T_META, FG_3),
+    ]
+    .align_y(Alignment::Center);
+    let left_card = column![proj_head, column(list).spacing(SP1)].spacing(SP2);
+    let left = container(left_card)
+        .padding(SP3)
+        .width(Length::FillPortion(5))
+        .height(Length::Fill);
 
     let mut card =
         column![column![semi("Agent", T_META, FG_3), agent_list(app, &node)].spacing(SP1)]
@@ -249,6 +347,7 @@ pub(super) fn new_session<'a>(
     }
     card = card.push(column![semi("Options", T_META, FG_3), toggles.wrap()].spacing(SP1));
     card = card.push(column![semi("Context", T_META, FG_3), context_bar(app)].spacing(SP1));
+    card = card.push(space::vertical());
     card = card.push(
         row![
             space::horizontal(),
@@ -257,12 +356,24 @@ pub(super) fn new_session<'a>(
         .align_y(Alignment::Center),
     );
 
-    let right = container(components::boxed_list(vec![container(card)
+    let right = container(card)
         .padding(SP3)
-        .into()]))
-    .width(Length::FillPortion(6));
+        .width(Length::FillPortion(6))
+        .height(Length::Fill);
 
-    let body = column![omni, where_bar, row![left, right].spacing(SP3)].spacing(SP3);
+    let vline = container(space::vertical())
+        .width(1)
+        .height(Length::Fill)
+        .style(|_| components::surface(LINE, LINE, 0.0));
+    let split = boxed(
+        row![left, vline, right].height(PANEL_MIN_H),
+        RAISED,
+        LINE,
+        R_L,
+    )
+    .width(Length::Fill);
+
+    let body = column![omni, where_bar, split].spacing(SP3);
     let foot = row![
         hints(&[
             ("↑↓", "project"),
