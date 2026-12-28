@@ -148,3 +148,31 @@ fn verdicts_stale_skips_and_prefix_grouped_failures() {
     assert_eq!(m.failures["timeout"], 1);
     assert_eq!(m.failures["no verdict"], 1);
 }
+
+#[test]
+fn ticket_pr_and_cost_aggregates_serialize() {
+    let mut r1 = fixtures().into_iter().next().expect("a fixture");
+    r1.ticket = "https://github.com/o/r/issues/10".into();
+    r1.links
+        .insert("pr".into(), "https://github.com/o/r/pull/20".into());
+    r1.steps[0].spend.cost_usd = 1.50;
+
+    let mut r2 = fixtures().into_iter().next().expect("a fixture");
+    r2.ticket.clear();
+    r2.links.clear();
+    r2.steps[0].spend.cost_usd = 0.50;
+
+    let m = aggregate(&[r1, r2]);
+    assert_eq!(m.runs, 2);
+    assert_eq!(m.ticket_runs, 1);
+    assert_eq!(m.pr_runs, 1);
+    assert_eq!(m.total_micro_usd, 2_000_000);
+    assert_eq!(m.avg_micro_usd, 1_000_000);
+    assert!((m.total_usd() - 2.0).abs() < 1e-9);
+    assert!((m.avg_usd() - 1.0).abs() < 1e-9);
+
+    let json = serde_json::to_value(&m).expect("serialize metrics");
+    assert_eq!(json["ticket_runs"], 1);
+    assert_eq!(json["pr_runs"], 1);
+    assert_eq!(json["total_micro_usd"], 2_000_000);
+}

@@ -1,15 +1,14 @@
-# Research: Code Factory and Multi-Agent Workflows in protoagent (2026-12-13)
+# Research: Code Factory and Multi-Agent Workflows in protoagent (2026-12-23)
 
 Origin: research into how to build a "code factory" and compose workflows from multiple agents inside `protoagent`,
 what market peers are doing (2025–2026), and how to apply those findings to multiply the product's leverage.
 
-Basis: code audit of `main` (`4501e34`) across crates `core`, `daemon`, `protocol`, `sys`, `ui`;
+Basis: code audit of `main` (`2950c3c`, v0.8.28+; originally audited at `4501e34`) across crates `core`, `daemon`, `protocol`, `sys`, `ui`;
 cross-checked against [`../ARCHITECTURE.md`](../ARCHITECTURE.md), [`../ui/SYSTEM.md`](../ui/SYSTEM.md),
-[`../FACTORY.md`](../FACTORY.md) v0.3, [`../components/pipeline.md`](../components/pipeline.md),
+[`../FACTORY.md`](../FACTORY.md) v0.4, [`../components/pipeline.md`](../components/pipeline.md),
 [`../components/verification.md`](../components/verification.md), [`../components/orchestration.md`](../components/orchestration.md).
 
-Status: **research and proposals on top of `FACTORY.md` v0.3** (decisions not yet promoted to the plan —
-see open questions in §7).
+Status: **Wave 1 (`A1–A10`, `V1–V6`, `A5` sandbox/`ctl.sock`, repo pipelines) and part of Wave 2 (parallel fan-out/fan-in, `Step.model`, `Finding` clustering, `preflight.rs`, Pipeline Studio preset creator & step inspector, merged findings panel, workspace tabs for runs) are shipped through PRs #853–#874.** Remaining proposals are tracked below — see open decisions in §7.
 
 ---
 
@@ -44,33 +43,36 @@ orchestrators over issue trackers, local swarms, cloud event-driven runners, and
 
 ---
 
-## 2. `protoagent` Audit: Hidden Strengths and Real Gaps
+## 2. `protoagent` Audit: Shipped Foundations and Remaining Gaps
 
-The audit of `main` (`4501e34`) showed that the codebase already contains strong primitives that are not yet wired into the factory:
+Updated against `main` (`2950c3c`, PRs #853–#874, v0.8.28+).
 
-### 2.1. What Already Exists in Code (Underutilized Assets)
+### 2.1. Already Shipped (including PRs #853–#874)
 
-- **Interactive `stream-json` runtime + rich feed UI** (`daemon/src/manager/{spawn.rs, reader.rs}`, `core/src/feed.rs`, `ui/src/views/feed.rs::feed_pane`):
-  - `PtyChild::spawn_pipes`, `HeadlessStreamScanner` (`Init`, `TurnStart`, `TurnEnd`, `Ask`, `Cancel`, `Reply`), `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=true`.
-  - Interactive permission cards (`AnswerPermission`), control requests (`interrupt`, `set_model`, `set_permission_mode`, `rewind_files`), inline diffs (`POS`/`NEG`), `Fork` by UUID.
-  - **Gap:** in `core/src/pipeline/next.rs:464-467`, a step with `headless = true` does not set `NewAssignment.headless = true` — it launches through PTY with one-shot `-p` and uses neither `spawn_pipes`, nor `feed_pane`, nor `rewind_files`.
-- **Native GitHub + Linear in daemon** (`core/src/github/`, `core/src/linear.rs`, `ui/src/components/pr.rs`):
-  - Batched GraphQL, `pr_detail`, `mergePullRequest` with `expectedHeadOid`, failed CI log download (`ci_log`), `LINEAR_API_KEY` from `<project>/.env.proto`, ready-made widgets `pr_row`, `pr_bar`, `issue_row`, `linear_row`, `verdict`.
-  - **Gap:** polling is pull-driven only (from links in existing sessions); no `list_issues` / `list_prs` by labels and no proactive intake stream.
-- **Cost and token parser** (`core/src/activity/{mod.rs, agy.rs}`, `core/src/pipeline/run.rs::step_result`):
-  - For Claude, `cost-state` already provides exact `totalCostUSD` and `modelUsage`; for `agy`, per-model tokens are already extracted, but `cost_usd` is hardcoded to `0.0` (no pricing table).
-- **Ready-made `Halt` kill switch** (`Request::Halt`, `spawn.rs::refuse_if_halted`, `views/fleet/node.rs`).
-- **Workspace `pane_grid` + File browser + `CodeEditor` (with Vim) + Markdown `Preview|Split|Source`** (`views/{terminal,files,files_editor}.rs`).
-  - **Gap:** no dedicated built-in **Git/PR Diff Viewer** (main UX gap versus Conductor / Superset / Vibe Kanban).
-- **SSH Fleet + `MoveSession` (`git bundle` + 2 MB deflate chunks)** (`core/src/client/moves.rs`).
-- **Worktree trust re-verification before a `run` step** (`trust.rs::snapshot_in`, `daemon/src/pipelines/workers.rs::reverify_run_trust`).
+- **Hardened pipeline engine & verification (`A1–A10`, `V1–V6`, PR #853)**:
+  - Step env (`PROTOAGENT_RUN_DIR/STEP/ATTEMPT/TASK/BRANCH/BASE/TREE`), `{base}` substitution, existing `{handoff}` resolution (`A1`).
+  - Reliable handoff with `idle && !waiting` auto-close / single reminder and sync CLI ack (`A2`), terminal session cleanup (`A3`), waiting clock pause (`A6`), orphan reuse (`A7`), concurrent non-worktree warning (`A10`).
+  - Full trust snapshot covering `agents.d` profiles and `roles.json` (`A4`), Claude sibling worktree trust note (`A8`).
+  - Per-session `ctl.sock` with role-scoped enforcement and OS sandbox `crates/sys/src/sandbox.rs` (`bwrap` on Linux, Seatbelt + separate `~/.protoagent/gh-token` on macOS, profile-driven writable paths and env allowlist; `A5` / `O0–O2`).
+  - `Step.requires`, `Step.verdict`, worktree tree fingerprint (`tree.rs`), structured verdicts (`verdict.rs`), and verification metrics (`V1–V6`).
+- **Parallel fan-out/fan-in & Pipeline Studio (PRs #859, #860, #862, #863, #873, #874)**:
+  - Parallel group execution, `Step.model`, `Finding` clustering, and `preflight.rs` (#859).
+  - Pipeline Studio 1B preset creator and 2B step inspector with cached preflight (#862).
+  - 3B merged findings panel with consensus filters and triage on the run screen (#863).
+  - Project and pipeline run views opened as workspace tabs (#873), deferred CR submit for interactive PTY steps (#874).
+- **Repo pipelines & step scripts (PRs #857, #858, `2950c3c`)**:
+  - `.protoagent/pipelines/feature-wave.toml`, `issue.toml`, and `pr-merge.toml` with critical path gate.
+  - `.protoagent/steps/{critical,gate,merge,pr-checkout,pr}.sh`.
+  - Conditional prompt blocks (`{?feedback}...{/feedback}`) and sandboxed bash/shell fixes (`2950c3c`).
+- **Existing platform assets still ready to leverage**:
+  - Interactive `stream-json` runtime (`spawn_pipes`, `HeadlessStreamScanner`, `AnswerPermission`, `rewind_files`, `feed_pane`), native GitHub + Linear clients (`core/src/github/`, `core/src/linear.rs`), `Halt` kill switch, `pane_grid` + `CodeEditor` + Markdown viewer, SSH Fleet + `MoveSession` (`git bundle`).
 
-### 2.2. Top Gaps Right Now
+### 2.2. Current Remaining Gaps
 
-1. The `protoagent` repo itself still has no `.protoagent/pipelines/` — automation runs via ad-hoc roles `Issue Loop` and `PR Merger` in `.protoagent/roles.json` (`/loop 15m` with `--dangerously-skip-permissions`).
-2. Agent heterogeneity in `core/src/agent.rs` is asymmetric: `claude` and `agy` work fully in pipelines; `codex` lacks `headless`, `pipeline_add_dir`, and session ID auto-detection (`DetectKind::None`); `opencode` has `user_prompt = false`.
-3. `crates/sys` has no OS sandbox (no Seatbelt / bubblewrap), and `server.rs` has no `ctl.sock` or client role separation (`ERR_DENIED` is reserved in `protocol/src/lib.rs:1158`, but unused).
-4. `core/src/pipeline/metrics.rs` metrics are written, but not displayed anywhere in UI/CLI; `needs-me` only sees gates/pauses for already-loaded projects.
+1. **Headless pipeline steps still run through PTY `-p`** rather than `spawn_pipes` + `feed_pane` + Human Takeover ("Open in terminal" / `rewind_files` clean retry).
+2. **`codex` and `opencode` lack parity in `AgentCaps`**, and `agy` / `codex` lack a USD price table (`pricing.rs` — `cost_usd` is still `0.0` for `agy`).
+3. **No standalone built-in Git/PR Diff Viewer tab** (`Request::GitDiff`) for reviewing changes directly inside `pane_grid` / `Gate` steps.
+4. **Remaining Phase B items (`B2–B9`, `B11`)**: `Run.ticket`/PR links (`B3`), cost & `runs --stats` (`B4`), `max_usd` (`B5`), no-progress stop (`B6`), ticket intake / `triggers.toml` + `Refinery` (`B2`/`B7`), `StepCache`, hidden checks (`B8`), fleet-wide `NeedItem` inbox (`O4`), and retiring `Issue Loop` (`B11`) after the first 10 manual runs of `issue.toml` / `pr-merge.toml`.
 
 ---
 
@@ -146,24 +148,24 @@ All proposals below are designed to comply with [`ARCHITECTURE.md`](../ARCHITECT
 
 ## 5. Priority Matrix and Rollout Plan
 
-| Priority | Block | Product Impact | Complexity |
+| Priority | Block | Status | Product Impact / Notes |
 |---|---|---|---|
-| **P0** | `A1–A3` (`env`, reliable handoff, cleanup) + `V1–V3` (`tree` + `requires`) | Reliable core without hangs, leaked processes, or stale checks | Low–medium |
-| **P0** | `A5` (`ctl.sock` + `sys/src/sandbox.rs`) + `A4` (full trust) | Real secret and permission isolation ("Safe Outputs") | Medium |
-| **P0** | `V4` (`verdict`) + dogfood `.protoagent/pipelines/{issue,pr-merge}.toml` | Live factory on `protoagent` itself, retiring ad-hoc `/loop` | Low |
-| **P1** | Wiring headless steps with `spawn_pipes` + `feed_pane` + Human Takeover | Biggest UX leap (90% of code already written!) | Medium |
-| **P1** | `AgentCaps` parity (`codex`, `opencode`, `pricing.rs`) + `parallel_group` | Killer feature: cross-model pipelines and parallel review council | Medium |
-| **P1** | Built-in Run/PR Diff Viewer + Proof-of-Work PR | Closes top UX gap; review a PR in 30 seconds | Medium |
-| **P1** | "Init Factory" presets + UI metrics + fleet-wide `NeedItem` (`O4`) | 2-minute onboarding + controllable Mission Control | Low–medium |
-| **P2** | `triggers.toml` (GitHub + Linear) + `Refinery` + `StepCache` | 24/7 autonomous factory without merge conflicts | Medium |
-| **P2–P3** | Fleet steps (`node = "..."`) + Holdout tests (`B8`) + `Retro` loop | Unique moat: distributed self-tuning factory | Medium–high |
+| **P0** | `A1–A3`, `A4`, `A6–A10` (`env`, handoff, cleanup, trust, waiting clock, orphan reuse, warnings) + `V1–V3` (`tree` + `requires`) | **Done (#853)** | Reliable core without hangs, leaked processes, or stale checks |
+| **P0** | `A5` (`ctl.sock` + `crates/sys/src/sandbox.rs`) | **Done (#853)** | Real secret and permission isolation ("Safe Outputs") |
+| **P0** | `V4`, `V6` (`verdict`, verification metrics) + repo pipelines (`feature-wave.toml`, `issue.toml`, `pr-merge.toml`) | **Done (#853, #857, #858)** | First 10 manual runs & retiring `Issue Loop` (`B11`) still in progress |
+| **P1** | Parallel fan-out/fan-in, `Step.model`, `Finding` clustering, `preflight.rs` + Pipeline Studio (1B/2B/3B) + run workspace tabs | **Done (#859, #862, #863, #873)** | Presets, step inspector, merged findings, parallel review execution |
+| **P1** | Wiring headless steps with `spawn_pipes` + `feed_pane` + Human Takeover | **Next** | Biggest remaining UX leap (90% of runtime/UI already exists) |
+| **P1** | `AgentCaps` parity (`codex`, `opencode`) + `pricing.rs` (`agy`/`codex` USD) + `B3–B5` (`Run.ticket`, `runs --stats`, `max_usd`) | **Next** | Full cross-model pipelines + unified cost tracking and spending caps |
+| **P1** | Built-in Run/PR Diff Viewer (`Request::GitDiff`) + Proof-of-Work PR report | **Next** | Closes top UX gap; review a PR in 30 seconds |
+| **P1** | UI metrics bar (`B9`) + fleet-wide `NeedItem` inbox (`O4`) | **Next** | Controllable Mission Control across all projects and nodes |
+| **P2** | `triggers.toml` (GitHub + Linear) + `Refinery` (serial merge queue) + `StepCache` | Planned | 24/7 autonomous factory without merge conflicts |
+| **P2–P3** | Fleet steps (`node = "..."`) + Holdout tests (`B8`) + `Retro` loop | Planned | Unique moat: distributed self-tuning factory |
 
-### Recommended First Vertical Slice
-1. Close `A1–A3`, `V1–V3` in `core::pipeline` and `daemon::pipelines`.
-2. Wire `spawn_pipes` + `feed_pane` + "Take over in terminal" for headless pipeline steps.
-3. Implement `ctl.sock` + `crates/sys/src/sandbox.rs` (`A5`) and `verdict = true` (`V4`).
-4. Add `.protoagent/pipelines/issue.toml` and `pr-merge.toml` to this repository and run the first 10 real tickets.
-5. Using collected metrics (`runs --stats`), layer on `AgentCaps` parity + `parallel_group`, `Diff Viewer`, and `triggers.toml` + `Refinery`.
+### Updated Next Vertical Slice (Remaining P1 → P2)
+1. Complete the first 10 manual runs on `issue.toml` / `pr-merge.toml` (`B1`, `B10`) and retire `Issue Loop` (`B11`).
+2. Add `Run.ticket` / PR links (`B3`), `pricing.rs` + `runs --stats` (`B4`), and `max_usd` (`B5`).
+3. Pick the first high-leverage UX/capability upgrade from Remaining P1: `spawn_pipes`/`feed_pane` + Takeover, `codex`/`opencode` parity, or built-in `Diff Viewer`.
+4. Layer on `triggers.toml` + `Refinery` + `StepCache` (`P2`) based on real run metrics.
 
 ---
 
@@ -178,7 +180,7 @@ All proposals below are designed to comply with [`ARCHITECTURE.md`](../ARCHITECT
 
 ## 7. Open Decisions (Revisit Point)
 
-When returning to this topic, three decisions need approval (then promote to `FACTORY.md` v0.4 and cut issues):
-1. **P1 order after P0:** what comes first — wiring `spawn_pipes`/`feed_pane` + Takeover, cross-model support (`codex` + `parallel_group`), or the built-in `Diff Viewer`?
+Sandbox/OS isolation (`O0`, `ctl.sock`, `crates/sys/src/sandbox.rs`) shipped in PR #853. Three remaining decisions need approval as we move into the rest of P1/P2:
+1. **First remaining P1 pick:** what comes first — wiring `spawn_pipes`/`feed_pane` + Human Takeover, `codex`/`opencode` parity + `pricing.rs`, or the built-in `Diff Viewer` (`Request::GitDiff`)?
 2. **`triggers.toml` format:** keep trigger rules in a separate `.protoagent/triggers.toml` file or as a `[trigger]` section directly inside `.protoagent/pipelines/<name>.toml`?
-3. **Linux/macOS sandbox (`O0`):** whether to require `bwrap` (package requirement vs fallback warning) and how to handle macOS Keychain access for Claude login vs `gh` token.
+3. **`StepCache` timing:** add fingerprint-based check caching before or alongside `triggers.toml` + `Refinery`?

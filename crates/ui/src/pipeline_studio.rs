@@ -598,6 +598,8 @@ mod tests {
             headless: false,
             replay_base_usd: 0.0,
             replay_stale: vec![],
+            ticket: String::new(),
+            links: std::collections::BTreeMap::new(),
         }
     }
 

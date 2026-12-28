@@ -357,7 +357,8 @@ mod frame_tests {
                     "project_secrets",
                     "node_config",
                     "handoff_verdict",
-                    "run_replay"
+                    "run_replay",
+                    "run_link"
                 ]
             })
         );
@@ -849,6 +850,69 @@ mod frame_tests {
                 verdict: Some(HandoffVerdict { ok: false, ref findings }),
                 ..
             } if findings == &["bug at x.rs:4"]
+        ));
+    }
+
+    #[test]
+    fn run_start_ticket_and_run_link_wire_shape() {
+        assert!(cap::ALL.contains(&cap::RUN_LINK));
+
+        let plain = Request::RunStart {
+            workdir: "/p".into(),
+            pipeline: "issue".into(),
+            task: "t".into(),
+            trust: false,
+            headless: false,
+            ticket: String::new(),
+        };
+        let pv = serde_json::to_value(&plain).unwrap();
+        assert!(pv.get("ticket").is_none());
+
+        let legacy: Request = serde_json::from_value(serde_json::json!({
+            "action": "run_start",
+            "workdir": "/p",
+            "pipeline": "issue",
+            "task": "t",
+        }))
+        .unwrap();
+        assert!(matches!(legacy, Request::RunStart { ref ticket, .. } if ticket.is_empty()));
+
+        let with_ticket = Request::RunStart {
+            workdir: "/p".into(),
+            pipeline: "issue".into(),
+            task: "t".into(),
+            trust: true,
+            headless: true,
+            ticket: "https://github.com/o/r/issues/42".into(),
+        };
+        let tv = serde_json::to_value(&with_ticket).unwrap();
+        assert_eq!(tv["ticket"], "https://github.com/o/r/issues/42");
+        let back: Request = serde_json::from_value(tv).unwrap();
+        assert!(matches!(
+            back,
+            Request::RunStart { ref ticket, .. } if ticket == "https://github.com/o/r/issues/42"
+        ));
+
+        let link = Request::RunLink {
+            name: "s1".into(),
+            key: "pr".into(),
+            value: "https://github.com/o/r/pull/99".into(),
+        };
+        let lv = serde_json::to_value(&link).unwrap();
+        assert_eq!(
+            lv,
+            serde_json::json!({
+                "action": "run_link",
+                "name": "s1",
+                "key": "pr",
+                "value": "https://github.com/o/r/pull/99",
+            })
+        );
+        let back: Request = serde_json::from_value(lv).unwrap();
+        assert!(matches!(
+            back,
+            Request::RunLink { ref name, ref key, ref value }
+                if name == "s1" && key == "pr" && value == "https://github.com/o/r/pull/99"
         ));
     }
 }

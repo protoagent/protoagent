@@ -4,12 +4,30 @@
 
 use super::run::Run;
 use crate::time::secs;
+use serde::Serialize;
 use std::collections::BTreeMap;
 
+const MICRO_USD: f64 = 1_000_000.0;
+
+fn to_micro_usd(usd: f64) -> u64 {
+    if !usd.is_finite() || usd <= 0.0 {
+        return 0;
+    }
+    (usd * MICRO_USD).round() as u64
+}
+
 /// Aggregate over a set of runs of one or more pipelines.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Metrics {
     pub runs: usize,
+    /// runs linked to a ticket (`!Run::ticket.is_empty()`)
+    pub ticket_runs: usize,
+    /// runs that recorded a `pr` link in `Run::links`
+    pub pr_runs: usize,
+    /// cumulative estimated cost across all runs in micro-USD (`1 USD = 1_000_000`)
+    pub total_micro_usd: u64,
+    /// average estimated cost per run in micro-USD
+    pub avg_micro_usd: u64,
     /// run state (`done`, `failed`, ...) → number of runs
     pub states: BTreeMap<String, usize>,
     /// step id → figures for that step over all runs
@@ -29,14 +47,26 @@ pub struct Metrics {
     pub paused_secs: i64,
 }
 
+impl Metrics {
+    /// Total cost across all runs in USD.
+    pub fn total_usd(&self) -> f64 {
+        self.total_micro_usd as f64 / MICRO_USD
+    }
+
+    /// Average cost per run in USD.
+    pub fn avg_usd(&self) -> f64 {
+        self.avg_micro_usd as f64 / MICRO_USD
+    }
+}
+
 /// Counts of review verdict outcomes for one step.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct VerdictMetrics {
     pub ok: usize,
     pub rejected: usize,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct StepMetrics {
     /// runs in which the step left `pending`
     pub runs: usize,
@@ -82,6 +112,15 @@ pub fn aggregate(runs: &[Run]) -> Metrics {
         ..Metrics::default()
     };
     for run in runs {
+        if !run.ticket.is_empty() {
+            m.ticket_runs += 1;
+        }
+        if run.links.contains_key("pr") {
+            m.pr_runs += 1;
+        }
+        m.total_micro_usd = m
+            .total_micro_usd
+            .saturating_add(to_micro_usd(run.total_usd()));
         let state = serde_json::to_value(run.state).ok();
         let state = state.as_ref().and_then(|v| v.as_str()).unwrap_or("?");
         *m.states.entry(state.into()).or_default() += 1;
@@ -150,6 +189,9 @@ pub fn aggregate(runs: &[Run]) -> Metrics {
         if let (Some(p), Some(now)) = (paused_at, secs(&run.now)) {
             m.paused_secs += now - p;
         }
+    }
+    if m.runs > 0 {
+        m.avg_micro_usd = m.total_micro_usd / m.runs as u64;
     }
     m
 }

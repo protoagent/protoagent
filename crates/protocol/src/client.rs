@@ -878,12 +878,26 @@ impl Connection {
         trust: bool,
         headless: bool,
     ) -> Result<serde_json::Value> {
+        self.run_start_with_ticket(workdir, pipeline, task, trust, headless, "")
+    }
+
+    /// Starts a run linked to an optional `ticket` URL or identifier.
+    pub fn run_start_with_ticket(
+        &mut self,
+        workdir: &str,
+        pipeline: &str,
+        task: &str,
+        trust: bool,
+        headless: bool,
+        ticket: &str,
+    ) -> Result<serde_json::Value> {
         let resp = self.call(&Request::RunStart {
             workdir: workdir.into(),
             pipeline: pipeline.into(),
             task: task.into(),
             trust,
             headless,
+            ticket: ticket.into(),
         })?;
         Ok(resp.data.unwrap_or_default())
     }
@@ -997,6 +1011,24 @@ impl Connection {
             blocked,
             verdict,
         })
+    }
+
+    /// Attaches or updates a metadata link (`key` -> `value`) on the run owning step session `name`.
+    pub fn run_link(&mut self, name: &str, key: &str, value: &str) -> Result<()> {
+        const OLD: &str =
+            "this daemon does not support run links; update it with `protoagent daemon --restart`";
+        if self.caps.is_none() || self.lacks(crate::cap::RUN_LINK) {
+            bail!(OLD);
+        }
+        let r = self.call_ok(&Request::RunLink {
+            name: name.into(),
+            key: key.into(),
+            value: value.into(),
+        });
+        match r {
+            Err(e) if super::is_unknown_request(&e) => bail!(OLD),
+            r => r,
+        }
     }
 
     /// Sends signal `sig` to the session's process.

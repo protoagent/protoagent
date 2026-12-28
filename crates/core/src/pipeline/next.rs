@@ -364,6 +364,17 @@ impl Step {
             Event::Tree(hash) => {
                 self.r.tree = hash.clone();
             }
+            Event::Link { key, value } => {
+                if super::run::validate_link(key, value).is_err() {
+                    return;
+                }
+                let can_insert =
+                    self.r.links.contains_key(key) || self.r.links.len() < super::run::MAX_LINKS;
+                if can_insert && self.r.links.get(key) != Some(value) {
+                    self.r.links.insert(key.clone(), value.clone());
+                    self.log(None, "linked", &format!("{key}={value}"));
+                }
+            }
             Event::Verdict {
                 assignment,
                 verdict,

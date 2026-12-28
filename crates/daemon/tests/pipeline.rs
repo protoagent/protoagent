@@ -1324,6 +1324,12 @@ gate = "Approve?"
         .expect_err("main socket handoff must be denied");
     assert!(protoagent_protocol::is_denied(&e), "got: {e:#}");
 
+    // Main daemon socket rejects RunLink for a live step session.
+    let e = conn(&s)
+        .run_link(&a0, "pr", "https://github.com/o/r/pull/1")
+        .expect_err("main socket run_link must be denied");
+    assert!(protoagent_protocol::is_denied(&e), "got: {e:#}");
+
     let mut ctl = ctl_conn(&s, &a0);
     // Privileged requests over ctl.sock return ERR_DENIED.
     assert_denied(
@@ -1351,6 +1357,7 @@ gate = "Approve?"
             task: "x".into(),
             trust: true,
             headless: false,
+            ticket: String::new(),
         }),
         "RunStart(trust=true)",
     );
@@ -1376,6 +1383,23 @@ gate = "Approve?"
         .handoff("other-session", None)
         .expect_err("foreign handoff must be denied");
     assert!(protoagent_protocol::is_denied(&e), "got: {e:#}");
+
+    // RunLink for another session name over this step's ctl.sock is denied.
+    let e = ctl
+        .run_link("other-session", "pr", "https://github.com/o/r/pull/1")
+        .expect_err("foreign run_link must be denied");
+    assert!(protoagent_protocol::is_denied(&e), "got: {e:#}");
+
+    // Own RunLink over ctl.sock persists on the run.
+    ctl.run_link(&a0, "pr", "https://github.com/o/r/pull/42")
+        .unwrap();
+    let linked = wait_run(&s, &id, "link persisted", |r| {
+        r["links"]["pr"].as_str() == Some("https://github.com/o/r/pull/42")
+    });
+    assert_eq!(
+        linked["links"]["pr"].as_str(),
+        Some("https://github.com/o/r/pull/42")
+    );
 
     // Own handoff over ctl.sock succeeds and advances to gate.
     ctl.handoff(&a0, None).unwrap();

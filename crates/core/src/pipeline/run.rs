@@ -4,7 +4,7 @@
 use super::spec::Pipeline;
 use crate::roles::Role;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// State of one run (`run.json`, `"v": 1`).
 ///
@@ -74,6 +74,36 @@ pub struct Run {
     /// what they still report was spent before it and goes to `replay_base_usd`
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replay_stale: Vec<String>,
+    /// ticket URL or identifier passed at run start (`--ticket`)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ticket: String,
+    /// structured links attached to the run via `protoagent run link <key> <value>` (e.g. `pr`, `merge_commit`)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub links: BTreeMap<String, String>,
+}
+
+/// Maximum number of distinct keys stored in [`Run::links`].
+pub const MAX_LINKS: usize = 32;
+/// Maximum byte length of a key in [`Run::links`].
+pub const MAX_LINK_KEY_BYTES: usize = 32;
+/// Maximum byte length of a value in [`Run::links`].
+pub const MAX_LINK_VALUE_BYTES: usize = 1024;
+
+/// Validates a `key` / `value` pair for [`Run::links`].
+pub fn validate_link(key: &str, value: &str) -> Result<(), &'static str> {
+    if key.is_empty() || key.len() > MAX_LINK_KEY_BYTES {
+        return Err("link key must be 1..=32 ASCII bytes");
+    }
+    if !key
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        return Err("link key must match [a-z0-9_-]+");
+    }
+    if value.trim().is_empty() || value.len() > MAX_LINK_VALUE_BYTES {
+        return Err("link value must be non-empty and at most 1024 bytes");
+    }
+    Ok(())
 }
 
 fn is_zero_usd(v: &f64) -> bool {

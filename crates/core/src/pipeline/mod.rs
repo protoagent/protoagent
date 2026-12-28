@@ -17,8 +17,8 @@ pub use next::{
     group_range, headless, next, render_prompt, run_dir, HEADLESS_CONTRACT, STEP_CONTRACT,
 };
 pub use run::{
-    read_spend, step_result, step_results, HistoryItem, Reading, Run, RunState, StepResult,
-    StepRun, StepSpend, StepState,
+    read_spend, step_result, step_results, validate_link, HistoryItem, Reading, Run, RunState,
+    StepResult, StepRun, StepSpend, StepState, MAX_LINKS, MAX_LINK_KEY_BYTES, MAX_LINK_VALUE_BYTES,
 };
 pub use spec::{
     duration_opt, list, mtimes, parse, resolve_roles, JoinPolicy, Pipeline, SpecError, Step,
@@ -81,6 +81,11 @@ pub enum Event {
     Now(String),
     /// latest worktree content fingerprint captured by the engine
     Tree(String),
+    /// attach or update a metadata link (`pr`, `merge_commit`, ...) on the run
+    Link {
+        key: String,
+        value: String,
+    },
     /// the daemon restarted; re-issue what a crash may have lost
     Recover,
 }
