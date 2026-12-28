@@ -8,8 +8,9 @@ use std::collections::BTreeMap;
 /// Daemon messages, `Msg::Daemon`.
 #[derive(Debug, Clone)]
 pub enum DaemonMsg {
-    /// the 2 s timer; reloads projects only from a daemon that does not push changes, and
-    /// every `SAFETY_TICKS` ticks in a focused window (agent transcripts, branches)
+    /// the 2 s timer (30 s when unfocused); reloads projects only from a daemon that does not
+    /// push changes, and every `SAFETY_TICKS` ticks in a focused window (agent transcripts,
+    /// branches)
     Tick,
     /// a node's daemon changed project data (`SessionsUpdate::projects_gen`)
     ProjectsChanged(NodeId, u64),
@@ -59,11 +60,8 @@ pub struct NodeView {
     pub colors_pushed: bool,
 }
 
-/// Ticks (2 s each) between safety reloads of a daemon that pushes changes: 30 s.
+/// Ticks (2 s each when focused) between safety reloads of a daemon that pushes changes: 30 s.
 pub const SAFETY_TICKS: u32 = 15;
-
-/// An unfocused window runs one Tick in this many (every 10 s at the 2 s period).
-pub const BG_TICKS: u32 = 5;
 
 /// Returns true if any session referenced by `st` differs between `st.daemon_status` and
 /// `new_sessions` (comparing via `st.info_of` so direct test mutations are also respected).

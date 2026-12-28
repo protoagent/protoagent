@@ -142,7 +142,7 @@ impl App {
                     return self.check_active_tab_external();
                 }
                 // layout changes come from the user, i.e. while focused; unfocused the Tick
-                // slows to 10 s, so a crash or logout then would lose them without this
+                // slows to 30 s, so a crash or logout then would lose them without this
                 if !on {
                     return self.save_ui();
                 }
