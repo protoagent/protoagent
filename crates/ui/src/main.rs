@@ -2,6 +2,9 @@
 //! Look: docs/ui/mockup/b4.html, rules: docs/ui/SYSTEM.md.
 //! IO runs only in `Task::perform` / worker threads; update/view never block.
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod app;
 mod arrange;
 mod daemon;
