@@ -76,7 +76,7 @@ pub(in crate::views) fn panel<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     )
 }
 
-fn view<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
+pub(super) fn view<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     let pk = p.key();
     let ui = app.config_of(&pk);
     let cfg = &p.config;
@@ -808,7 +808,7 @@ pub(crate) fn project_entities_card<'a>(p: &'a ProjectState) -> Option<El<'a>> {
             Kind::Quiet,
             true,
             None,
-            Msg::Config(ConfigMsg::Open(p.key())),
+            Msg::View(ViewMsg::ProjectTab(ProjectTab::Config)),
         ),
     ]
     .align_y(Alignment::Center);
