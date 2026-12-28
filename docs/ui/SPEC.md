@@ -131,7 +131,7 @@ Header: breadcrumb, name, path. Tabs (`ProjectTab`): **Sessions · Roles · Pipe
   from its node on each new mention. Toolbar: `/ Skills` and `@ Files` type the character at the
   cursor, `From file…` opens the system file picker (in `.protoagent/changes/` when it exists) and
   loads a UTF-8 file of this machine up to 256 KB; text already typed stays, the file goes in at the
-  cursor. `Run` or Ctrl Enter (`start_run`) starts when the task is not blank; plain Enter is a new line.
+  cursor, a blank line apart from text on the same line. `Run` or Ctrl Enter (`start_run`) starts when the task is not blank; plain Enter is a new line.
 - **Config** (`views/project/config.rs`, `app/config.rs`): clicking the `Config` tab in the Project
   bar (or `Open Config` in Pipelines) opens a per-project `:config:<path>` `Workspace` tool tab
   with independent state (`App::configs`). 2-column layout with a `204px` category sidebar

@@ -61,6 +61,24 @@ impl RunsUi {
         }
     }
 
+    /// Adds a loaded file at the cursor as paragraphs of its own: a blank line keeps it apart from
+    /// the text on either side, so `fix` and `# Wave 1` do not become `fix# Wave 1`.
+    fn insert_file(&mut self, text: &str) {
+        self.drop_selection();
+        let pos = self.task_editor.cursor().position;
+        let (before, after) = (self.task_editor.line(pos.line))
+            .and_then(|l| {
+                let (before, after) = l.text.split_at_checked(pos.column)?;
+                Some((!before.trim().is_empty(), !after.trim().is_empty()))
+            })
+            .unwrap_or_default();
+        let gap = |needed: bool| if needed { "\n\n" } else { "" };
+        let text = format!("{}{text}{}", gap(before), gap(after));
+        let paste = Action::Edit(Edit::Paste(text.into()));
+        self.task_editor.perform(paste);
+        self.reset_completion();
+    }
+
     /// The token at the cursor and what the popover offers for it in `p`; no candidates — the
     /// popover is closed.
     pub(crate) fn task_completion(&self, p: &ProjectState) -> Option<(Query, Vec<Candidate>)> {
@@ -224,10 +242,7 @@ impl App {
                     self.runs.set_task(&text);
                 } else {
                     // what is already typed stays
-                    self.runs.drop_selection();
-                    let paste = Action::Edit(Edit::Paste(text.into()));
-                    self.runs.task_editor.perform(paste);
-                    self.runs.reset_completion();
+                    self.runs.insert_file(&text);
                 }
                 iced::widget::operation::focus(task_editor_id())
             }
@@ -413,13 +428,24 @@ mod tests {
         app.runs.set_task("typed");
         let _ = app.handle_task(TaskMsg::FileLoaded(Err("cancelled".into())));
         assert_eq!(app.runs.task_editor.text(), "typed");
-        let _ = app.handle_task(TaskMsg::FileLoaded(Ok("loaded ".into())));
-        assert_eq!(app.runs.task_editor.text(), "loaded typed");
+        let _ = app.handle_task(TaskMsg::FileLoaded(Ok("# Wave 1".into())));
+        assert_eq!(app.runs.task_editor.text(), "# Wave 1\n\ntyped");
         // a selected task is kept too: the file goes after it
         app.runs.set_task("typed");
-        let _ = app.handle_task(TaskMsg::Edit(key, Action::SelectAll));
-        let _ = app.handle_task(TaskMsg::FileLoaded(Ok(" loaded".into())));
-        assert_eq!(app.runs.task_editor.text(), "typed loaded");
+        let _ = app.handle_task(TaskMsg::Edit(key.clone(), Action::SelectAll));
+        let _ = app.handle_task(TaskMsg::FileLoaded(Ok("# Wave 1".into())));
+        assert_eq!(app.runs.task_editor.text(), "typed\n\n# Wave 1");
+        // in the middle of a line it is kept apart on both sides; on an empty line nothing is added
+        app.runs.set_task("ab");
+        let right = Action::Move(Motion::Right);
+        let _ = app.handle_task(TaskMsg::Edit(key.clone(), right));
+        let _ = app.handle_task(TaskMsg::FileLoaded(Ok("# Wave 1".into())));
+        assert_eq!(app.runs.task_editor.text(), "a\n\n# Wave 1\n\nb");
+        app.runs.set_task("typed\n");
+        let end = Action::Move(Motion::DocumentEnd);
+        let _ = app.handle_task(TaskMsg::Edit(key, end));
+        let _ = app.handle_task(TaskMsg::FileLoaded(Ok("# Wave 1".into())));
+        assert_eq!(app.runs.task_editor.text(), "typed\n# Wave 1");
     }
 
     #[test]
