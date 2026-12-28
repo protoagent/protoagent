@@ -47,6 +47,7 @@ Do not modify repository files; write concise notes only to {run_dir}/handoff-au
 id = "audit-agy"
 agent = "agy"
 headless = true
+args = ["--dangerously-skip-permissions"]
 parallel = "audit"
 join = "all_ok"
 sandbox = true
