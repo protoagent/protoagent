@@ -15,13 +15,29 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+/// Maximum bytes read when previewing a run document inline in the `Docs` tab.
+const MAX_INLINE_DOC_BYTES: u64 = 64 * 1024;
+
+/// Decodes raw document bytes for inline preview, truncating over `MAX_INLINE_DOC_BYTES`.
+fn decode_doc_bytes(raw: &[u8]) -> String {
+    let truncated = raw.len() as u64 > MAX_INLINE_DOC_BYTES;
+    let slice = &raw[..raw.len().min(MAX_INLINE_DOC_BYTES as usize)];
+    let mut text = String::from_utf8_lossy(slice).into_owned();
+    if truncated {
+        text.push_str("\n\n… (truncated at 64 KB)");
+    }
+    text
+}
+
 /// Active sub-tab on a finished/aborted/failed run screen.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OverTab {
     #[default]
     Summary,
+    Step,
     Retro,
     Docs,
+    History,
 }
 
 /// Filter pill for the runs list on the Pipelines tab.
@@ -78,8 +94,23 @@ pub enum RunMsg {
         project: ProjectKey,
         pipeline: Option<String>,
     },
-    /// Run screen finished-state tab switcher (`Summary | Retro | Docs`)
+    /// Run screen finished-state tab switcher (`Summary | Step | Retro | Docs | History`)
     OverTab(OverTab),
+    /// Toggle inline New run composer drawer on the run screen (`prefill` replaces task editor).
+    ToggleNewRun {
+        prefill: Option<String>,
+    },
+    /// Open a run document inline inside the `Docs` tab.
+    OpenDoc {
+        project: ProjectKey,
+        name: String,
+        path: String,
+    },
+    /// Async result of loading a run document for inline preview.
+    DocLoaded {
+        path: String,
+        result: Result<String, String>,
+    },
     /// Pipelines tab run filter pill (`All | Active | Finished`)
     FilterRuns(RunFilter),
     /// Writes `summary.md` (when `retro == false`) or launches a background retro session (`retro == true`).
@@ -235,6 +266,12 @@ pub struct RunsUi {
     /// Run ids currently generating `retro.md` mapped to their spawned session id
     /// (`None` while `AssignmentNew` is still in flight).
     pub retro_generating: BTreeMap<String, Option<String>>,
+    /// Whether the inline New run composer drawer is open on the run screen.
+    pub new_run_open: bool,
+    /// Document currently opened inline in the `Docs` tab: `(filename, absolute_path)`.
+    pub doc_open: Option<(String, String)>,
+    /// Loaded contents of `doc_open`; `None` while loading.
+    pub doc_body: Option<Result<String, String>>,
 }
 
 impl Default for RunsUi {
@@ -261,6 +298,9 @@ impl Default for RunsUi {
             over_tab: OverTab::default(),
             run_filter: RunFilter::default(),
             retro_generating: BTreeMap::new(),
+            new_run_open: false,
+            doc_open: None,
+            doc_body: None,
         }
     }
 }
@@ -713,6 +753,13 @@ impl App {
         match msg {
             RunMsg::Pick(i) => {
                 self.runs.sel = i;
+                match i {
+                    Some(_) => self.runs.over_tab = OverTab::Step,
+                    None if self.runs.over_tab == OverTab::Step => {
+                        self.runs.over_tab = OverTab::Summary;
+                    }
+                    None => {}
+                }
                 self.run_tail_poll()
             }
             RunMsg::Action {
@@ -893,6 +940,67 @@ impl App {
             }
             RunMsg::OverTab(tab) => {
                 self.runs.over_tab = tab;
+                if tab == OverTab::Summary {
+                    self.runs.sel = None;
+                }
+                Task::none()
+            }
+            RunMsg::ToggleNewRun { prefill } => {
+                if let Some(text) = prefill {
+                    self.runs.new_run_open = true;
+                    self.runs.set_task(&text);
+                } else {
+                    self.runs.new_run_open = !self.runs.new_run_open;
+                }
+                Task::none()
+            }
+            RunMsg::OpenDoc {
+                project,
+                name,
+                path,
+            } => {
+                self.runs.over_tab = OverTab::Docs;
+                if self
+                    .runs
+                    .doc_open
+                    .as_ref()
+                    .is_some_and(|(_, open_path)| open_path == &path)
+                    && self.runs.doc_body.is_some()
+                {
+                    return Task::none();
+                }
+                self.runs.doc_open = Some((name, path.clone()));
+                self.runs.doc_body = None;
+                let load_path = path.clone();
+                let is_local = project.node.is_local();
+                let d = Daemon::for_node(&project.node);
+                perform(
+                    move || {
+                        let mut raw = Vec::new();
+                        if is_local {
+                            std::fs::File::open(&load_path)
+                                .and_then(|f| {
+                                    f.take(MAX_INLINE_DOC_BYTES + 1).read_to_end(&mut raw)
+                                })
+                                .map_err(|e| format!("{e}"))?;
+                        } else {
+                            d.with_conn(|c| c.read_file(&load_path, &mut raw))
+                                .map_err(|e| format!("{e:#}"))?;
+                        }
+                        Ok(decode_doc_bytes(&raw))
+                    },
+                    move |result| Msg::Run(RunMsg::DocLoaded { path, result }),
+                )
+            }
+            RunMsg::DocLoaded { path, result } => {
+                if self
+                    .runs
+                    .doc_open
+                    .as_ref()
+                    .is_some_and(|(_, open_path)| open_path == &path)
+                {
+                    self.runs.doc_body = Some(result);
+                }
                 Task::none()
             }
             RunMsg::FilterRuns(filter) => {
@@ -1099,6 +1207,7 @@ impl App {
                 match result {
                     Ok(id) => {
                         self.runs.set_task("");
+                        self.runs.new_run_open = false;
                         self.push_event(&format!("started a {pipeline} run"), None);
                         let refresh = self.refresh(&project);
                         Task::done(Msg::View(ViewMsg::OpenRun(project, id))).chain(refresh)
@@ -1852,5 +1961,65 @@ mod tests {
         );
 
         assert!(retro_args("opencode", &run, "/tmp/run", Some(logs)).is_empty());
+    }
+
+    #[test]
+    fn pick_and_over_tab_stay_in_sync() {
+        let mut app = App::default();
+        let _ = app.handle_runs(RunMsg::Pick(Some(2)));
+        assert_eq!(app.runs.sel, Some(2));
+        assert_eq!(app.runs.over_tab, OverTab::Step);
+
+        let _ = app.handle_runs(RunMsg::Pick(None));
+        assert_eq!(app.runs.sel, None);
+        assert_eq!(app.runs.over_tab, OverTab::Summary);
+
+        let _ = app.handle_runs(RunMsg::Pick(Some(1)));
+        let _ = app.handle_runs(RunMsg::OverTab(OverTab::Summary));
+        assert_eq!(app.runs.sel, None);
+        assert_eq!(app.runs.over_tab, OverTab::Summary);
+    }
+
+    #[test]
+    fn toggle_new_run_prefills_and_toggles() {
+        let mut app = App::default();
+        assert!(!app.runs.new_run_open);
+
+        let _ = app.handle_runs(RunMsg::ToggleNewRun {
+            prefill: Some("Fix flaky test".into()),
+        });
+        assert!(app.runs.new_run_open);
+        assert_eq!(app.runs.task_editor.text().trim(), "Fix flaky test");
+
+        let _ = app.handle_runs(RunMsg::ToggleNewRun { prefill: None });
+        assert!(!app.runs.new_run_open);
+    }
+
+    #[test]
+    fn doc_loaded_ignores_stale_path() {
+        let mut app = App::default();
+        app.runs.doc_open = Some(("b.md".into(), "/tmp/b.md".into()));
+        app.runs.doc_body = None;
+
+        let _ = app.handle_runs(RunMsg::DocLoaded {
+            path: "/tmp/a.md".into(),
+            result: Ok("stale".into()),
+        });
+        assert!(app.runs.doc_body.is_none());
+
+        let _ = app.handle_runs(RunMsg::DocLoaded {
+            path: "/tmp/b.md".into(),
+            result: Ok("fresh".into()),
+        });
+        assert_eq!(app.runs.doc_body.as_ref(), Some(&Ok("fresh".into())));
+    }
+
+    #[test]
+    fn decode_doc_bytes_truncates_over_limit() {
+        assert_eq!(decode_doc_bytes(b"hello"), "hello");
+        let big = vec![b'a'; (MAX_INLINE_DOC_BYTES + 10) as usize];
+        let out = decode_doc_bytes(&big);
+        assert!(out.starts_with("aaaa"));
+        assert!(out.ends_with("… (truncated at 64 KB)"));
     }
 }

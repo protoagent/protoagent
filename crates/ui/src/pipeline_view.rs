@@ -6,9 +6,15 @@ use protoagent_core::pipeline::{Pipeline, Run, RunState, Step, StepKind, StepSpe
 use protoagent_core::roles::Role;
 use protoagent_core::time::secs;
 
-pub const NODE_W: f32 = 136.0;
-pub const NODE_H: f32 = 76.0;
+pub const NODE_W: f32 = 168.0;
+pub const NODE_H: f32 = 82.0;
 pub const NODE_GAP: f32 = 24.0;
+/// Distance from the bottom of a column to the first loop-back arc lane.
+pub const ARC_FIRST_DROP: f32 = 24.0;
+/// Vertical pitch between stacked loop-back arc lanes so pill labels never collide.
+pub const ARC_LANE_GAP: f32 = 28.0;
+/// Breathing room below the deepest arc lane (room for the lower half of its pill label).
+pub const ARC_BOTTOM_PAD: f32 = 20.0;
 
 /// Gap beside a `parallel` column: room for its frame and for the edges to fork and join.
 const FORK_GAP: f32 = 48.0;
@@ -136,7 +142,7 @@ pub fn layout(nodes: &[NodeView]) -> Layout {
 pub fn graph_height(h: f32, arcs: usize) -> f32 {
     match arcs {
         0 => h,
-        n => h + 20.0 + (n - 1) as f32 * 14.0 + 24.0,
+        n => h + ARC_FIRST_DROP + (n - 1) as f32 * ARC_LANE_GAP + ARC_BOTTOM_PAD,
     }
 }
 
@@ -719,17 +725,24 @@ mod tests {
     #[test]
     fn a_pipeline_without_groups_is_one_row() {
         // a group of one has nothing to run beside it: no frame
+        let step_pitch = NODE_W + NODE_GAP;
         for groups in [[None, None, None], [None, Some("solo"), None]] {
             let l = layout(&grouped(&groups));
-            assert_eq!(l.nodes, [(0.0, 0.0), (160.0, 0.0), (320.0, 0.0)]);
-            assert_eq!((l.w, l.h), (456.0, NODE_H));
+            assert_eq!(
+                l.nodes,
+                [(0.0, 0.0), (step_pitch, 0.0), (step_pitch * 2.0, 0.0)]
+            );
+            assert_eq!((l.w, l.h), (NODE_W * 3.0 + NODE_GAP * 2.0, NODE_H));
             assert_eq!(l.foot, [NODE_H; 3]);
             assert!(l.frames.is_empty());
             assert!(l.edges.iter().all(|e| e.start.1 == e.end.1));
             assert_eq!(l.edges.len(), 2);
         }
-        assert_eq!(graph_height(NODE_H, 0), 76.0);
-        assert_eq!(graph_height(NODE_H, 3), 148.0);
+        assert_eq!(graph_height(NODE_H, 0), NODE_H);
+        assert_eq!(
+            graph_height(NODE_H, 3),
+            NODE_H + ARC_FIRST_DROP + 2.0 * ARC_LANE_GAP + ARC_BOTTOM_PAD
+        );
     }
 
     #[test]
@@ -738,7 +751,11 @@ mod tests {
         let l = layout(&grouped(&[None, g, g, g, None]));
         assert_eq!(l.columns, [0..1, 1..4, 4..5]);
         let x: Vec<f32> = l.nodes.iter().map(|n| n.0).collect();
-        assert_eq!(x, [0.0, 184.0, 184.0, 184.0, 368.0]);
+        let fork_pitch = NODE_W + FORK_GAP;
+        assert_eq!(
+            x,
+            [0.0, fork_pitch, fork_pitch, fork_pitch, fork_pitch * 2.0]
+        );
         assert_eq!(l.nodes[2].1 - l.nodes[1].1, NODE_H + ROW_GAP);
         assert_eq!(l.nodes[0].1, l.nodes[2].1, "level with the middle member");
         // three edges fork to the members, three join on the last step
