@@ -332,6 +332,8 @@ fn handoff(
     if blocked.is_some() && has_verdict_input {
         bail!("cannot combine --blocked with --verdict, --finding, or --findings-file");
     }
+    // what the ack below stands for: the daemon took it, not that the step was still waiting
+    let mut sent = if blocked.is_some() { "blocked" } else { "done" }.to_string();
     let wire_verdict = if has_verdict_input {
         let run_dir = std::env::var_os("PROTOAGENT_RUN_DIR")
             .filter(|v| !v.is_empty())
@@ -342,6 +344,11 @@ fn handoff(
             &findings,
             file_arg,
         )?;
+        sent = if v.ok {
+            "verdict ok".into()
+        } else {
+            format!("verdict reject, findings: {}", v.findings.len())
+        };
         Some(protoagent_protocol::HandoffVerdict {
             ok: v.ok,
             findings: v.findings,
@@ -363,9 +370,11 @@ fn handoff(
         );
     });
     match rx.recv_timeout(HANDOFF_TIMEOUT) {
-        Ok(res) => res,
+        Ok(res) => res?,
         Err(_) => anyhow::bail!("handoff timed out waiting for daemon ack (5s)"),
     }
+    println!("handoff received by the daemon ({sent})");
+    Ok(())
 }
 
 /// An old daemon cannot parse pipeline requests: say what to do instead of serde's text.

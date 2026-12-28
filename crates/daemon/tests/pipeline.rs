@@ -1575,6 +1575,84 @@ requires = ["review"]
     assert!(s.proj.join("MERGED").exists());
 }
 
+/// After a loop-back the reopened review session gets the "do it again" message, not only the
+/// verdict reminder.
+#[test]
+fn a_reopened_review_is_told_to_review_again() {
+    let toml = r#"
+name = "again"
+
+[[step]]
+id = "code"
+agent = "fake"
+
+[[step]]
+id = "review"
+agent = "reader"
+verdict = true
+on_fail = "code"
+max_attempts = 2
+"#;
+    let s = setup("pa-pipe-again", "again", toml);
+    std::fs::write(
+        s.proj.join(".protoagent/agents.d/reader.toml"),
+        "name = \"reader\"\nlaunch = \"while read l; do echo \\\"$l\\\" >> \\\"$PROTOAGENT_RUN_DIR/in.log\\\"; done\"\n\n[detect]\nkind = \"none\"\n",
+    )
+    .unwrap();
+    let _d = start(&s);
+    let r = conn(&s)
+        .run_start(&s.wd, "again", "t", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let input = || {
+        std::fs::read_to_string(s.proj.join(format!(".protoagent/runs/{id}/in.log")))
+            .unwrap_or_default()
+    };
+    let stop = |a: &str| {
+        conn(&s)
+            .call(&protoagent_protocol::Request::Notify {
+                name: a.into(),
+                kind: protoagent_protocol::NotifyKind::Stop,
+                message: String::new(),
+                worker: false,
+            })
+            .unwrap();
+    };
+
+    let r = wait_run(&s, &id, "code running", |r| step_state(r, 0) == "running");
+    let code = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+    ctl_conn(&s, &code).handoff(&code, None).unwrap();
+    let r = wait_run(&s, &id, "review running", |r| step_state(r, 1) == "running");
+    let review = r["steps"][1]["assignment"].as_str().unwrap().to_string();
+    ctl_conn(&s, &review)
+        .handoff_with_verdict(
+            &review,
+            None,
+            Some(protoagent_protocol::HandoffVerdict {
+                ok: false,
+                findings: vec!["bug".into()],
+            }),
+        )
+        .unwrap();
+    wait_run(&s, &id, "back to code", |r| {
+        r["steps"][0]["attempt"] == 1 && step_state(r, 0) == "running"
+    });
+    stop(&review); // its turn ends after the verdict, as in a real session
+    ctl_conn(&s, &code).handoff(&code, None).unwrap();
+    wait_run(&s, &id, "review running again", |r| {
+        step_state(r, 1) == "running"
+    });
+    wait_for("the message", T, || {
+        input().contains("Do step `review` again")
+    });
+    std::thread::sleep(Duration::from_millis(2500));
+    let got = input();
+    assert!(
+        !got.contains("Reminder:"),
+        "no reminder in that turn: {got}"
+    );
+}
+
 /// E2E: two parallel audit steps run concurrently and pass combined `{handoffs}` and `{findings}`
 /// to the fan-in step in deterministic step order.
 #[test]

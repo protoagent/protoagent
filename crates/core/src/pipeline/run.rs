@@ -257,7 +257,8 @@ pub struct StepRun {
     pub attempt: u32,
     #[serde(flatten)]
     pub state: StepState,
-    /// feedback for the step's session; `next` sends it as `Input` once the session is idle
+    /// message for the step's reopened session (feedback, or that the step runs again); `next`
+    /// sends it as `Input` once the session is idle
     /// and not waiting, then clears it
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_input: Option<String>,

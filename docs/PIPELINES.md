@@ -117,8 +117,11 @@ Key behaviors:
 - **`{handoff}`** resolves to the most recent **existing** `handoff-<step>.md` on disk. Steps
   that did not write a handoff file (for example a `test` run step) are skipped automatically.
 - **Handoff reliability:** `protoagent handoff` waits up to 5 seconds for daemon ack and exits
-  non-zero on failure. If an agent ends a turn without calling `handoff`, `IdleTrack` triggers
+  non-zero on failure; on success it prints what the daemon received. If an agent ends a turn without calling `handoff`, `IdleTrack` triggers
   auto-handoff or sends at most one reminder per turn.
+- **Reopened steps:** when a failed step sends the run back, the sessions of the later agent steps
+  are reopened as well. Each gets a message that the files may have changed and that the step has to
+  be done again, so a reviewer does not repeat its old verdict. `Retry` does the same.
 
 ---
 
