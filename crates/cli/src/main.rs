@@ -186,6 +186,9 @@ enum TriggersCmd {
     /// parse the file, check that the pipelines it names exist, and print whether it is trusted;
     /// exits 1 if the file is missing or wrong. Works without a daemon
     Check,
+    /// confirm the file as it is now, so that the daemon starts runs from it; an edit needs
+    /// a new confirmation. For the human: refused inside a protoagent session
+    Trust,
 }
 
 #[derive(Subcommand)]
@@ -406,10 +409,16 @@ fn replay_cmd(conn: &mut Connection, wd: &str, args: &[String]) -> Result<()> {
     conn.run_replay(wd, run, i, feedback).map_err(pipeline_err)
 }
 
-/// `protoagent triggers check`: the text that is parsed is the one whose trust is reported.
-/// `wd` is canonical, as it keys the trust record.
-fn triggers_check(home: &Path, wd: &Path) -> Result<()> {
+/// `protoagent triggers check | trust`: the text that is parsed is the one whose trust is
+/// reported or confirmed. `wd` is canonical, as it keys the trust record.
+fn triggers_cmd(home: &Path, wd: &Path, cmd: &TriggersCmd) -> Result<()> {
     use protoagent_core::pipeline::{self, triggers, trust};
+    let confirm = matches!(cmd, TriggersCmd::Trust);
+    let in_session = std::env::var_os("PROTOAGENT_SESSION").is_some_and(|s| !s.is_empty())
+        || protoagent_protocol::client::ctl_sock_path().is_some();
+    if confirm && in_session {
+        bail!("triggers trust is for the human: run it outside a protoagent session");
+    }
     let snap = trust::snapshot_triggers(wd)?;
     let cfg = triggers::parse(&snap.toml)?;
     // only the names matter here; `protoagent pipelines` reports what is wrong inside them
@@ -421,6 +430,11 @@ fn triggers_check(home: &Path, wd: &Path) -> Result<()> {
         .collect();
     if !missing.is_empty() {
         bail!("{}", missing.join("\n"));
+    }
+    if confirm {
+        // the human sees what is confirmed
+        println!("{}", snap.toml.trim_end());
+        trust::trust_triggers(home, &snap)?;
     }
     let trusted = trust::triggers_trusted(home, &snap);
     println!(
@@ -937,9 +951,7 @@ fn run(cli: Cli) -> Result<()> {
             findings_file,
         } => handoff(blocked, verdict, findings, findings_file),
         Cmd::Pipelines => print_json(&connect()?.pipelines(&wd).map_err(pipeline_err)?),
-        Cmd::Triggers {
-            cmd: TriggersCmd::Check,
-        } => triggers_check(&home, Path::new(&abs_path(&wd)?)),
+        Cmd::Triggers { cmd } => triggers_cmd(&home, Path::new(&abs_path(&wd)?), &cmd),
         Cmd::Runs { stats } => {
             let v = connect()?.runs(&wd).map_err(pipeline_err)?;
             if stats {
@@ -1439,6 +1451,7 @@ mod tests {
             &["notify"],
             &["handoff"],
             &["triggers", "check"],
+            &["triggers", "trust"],
             &["node", "ls"],
             &["node-info"],
             &["daemon"],
