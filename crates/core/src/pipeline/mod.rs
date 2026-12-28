@@ -11,6 +11,7 @@ pub mod preflight;
 pub mod run;
 pub mod spec;
 pub mod tree;
+pub mod triggers;
 pub mod trust;
 pub mod verdict;
 

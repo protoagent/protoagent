@@ -189,13 +189,17 @@ pub fn parse_response(
             (t.key(), entry)
         })
         .collect();
+    (entries, parse_rate(&v))
+}
+
+/// `rateLimit { cost remaining resetAt }` of a response.
+pub(super) fn parse_rate(v: &Value) -> Option<Rate> {
     let r = &v["data"]["rateLimit"];
-    let rate = r["remaining"].as_u64().map(|remaining| Rate {
+    r["remaining"].as_u64().map(|remaining| Rate {
         cost: r["cost"].as_u64().unwrap_or_default(),
         remaining,
         reset_at: r["resetAt"].as_str().unwrap_or_default().to_string(),
-    });
-    (entries, rate)
+    })
 }
 
 /// Seconds between refreshes of an entry, None = never again (github.md §5).

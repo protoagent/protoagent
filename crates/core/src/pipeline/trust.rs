@@ -1,6 +1,7 @@
 //! Trust in a pipeline's commands (§7 of `docs/components/pipeline.md`): `RunStart` runs `run`
 //! steps only when the TOML and the `.protoagent/steps/` scripts they name match, byte for byte,
-//! the copy the human confirmed, stored in `<home>/trusted/<key>.json`.
+//! the copy the human confirmed, stored in `<home>/trusted/<key>.json`. `triggers.toml` is
+//! confirmed the same way, in a record of its own.
 
 use crate::paths::atomic_write;
 use anyhow::{Context, Result};
@@ -250,10 +251,10 @@ fn command_refs(cmd: &str) -> impl Iterator<Item = &str> {
         .filter(|rel| !rel.split('/').any(|seg| seg == ".."))
 }
 
-fn record(home: &Path, t: &Trusted) -> PathBuf {
+fn record(home: &Path, path: &Path) -> PathBuf {
     // FNV-1a: stable across Rust releases, unlike `DefaultHasher`; no crypto needed for a file name
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in t.path.as_os_str().as_encoded_bytes() {
+    for b in path.as_os_str().as_encoded_bytes() {
         h = (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
     }
     home.join("trusted").join(format!("{h:016x}.json"))
@@ -261,7 +262,7 @@ fn record(home: &Path, t: &Trusted) -> PathBuf {
 
 /// The human confirmed exactly this snapshot. A missing or unreadable record is "no".
 pub fn trusted(home: &Path, t: &Trusted) -> bool {
-    std::fs::read(record(home, t))
+    std::fs::read(record(home, &t.path))
         .ok()
         .and_then(|b| serde_json::from_slice::<Trusted>(&b).ok())
         .is_some_and(|saved| saved == *t)
@@ -269,7 +270,36 @@ pub fn trusted(home: &Path, t: &Trusted) -> bool {
 
 /// Remembers the snapshot as confirmed, replacing the previous one for this pipeline.
 pub fn trust(home: &Path, t: &Trusted) -> Result<()> {
-    atomic_write(&record(home, t), &serde_json::to_vec_pretty(t)?)
+    atomic_write(&record(home, &t.path), &serde_json::to_vec_pretty(t)?)
+}
+
+/// What the human confirms for `.protoagent/triggers.toml`: its text. The pipelines it names are
+/// not part of it; each keeps its own [`Trusted`] record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedTriggers {
+    /// absolute path of the TOML; the key of the record
+    pub path: PathBuf,
+    pub toml: String,
+}
+
+/// Reads `<workdir>/.protoagent/triggers.toml`; an error if there is none.
+pub fn snapshot_triggers(workdir: &Path) -> Result<TrustedTriggers> {
+    let path = std::path::absolute(super::triggers::file(workdir))?;
+    let toml = std::fs::read_to_string(&path).with_context(|| path.display().to_string())?;
+    Ok(TrustedTriggers { path, toml })
+}
+
+/// The human confirmed exactly this text. A missing or unreadable record is "no".
+pub fn triggers_trusted(home: &Path, t: &TrustedTriggers) -> bool {
+    std::fs::read(record(home, &t.path))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<TrustedTriggers>(&b).ok())
+        .is_some_and(|saved| saved == *t)
+}
+
+/// Remembers the text as confirmed, replacing the previous one for this project.
+pub fn trust_triggers(home: &Path, t: &TrustedTriggers) -> Result<()> {
+    atomic_write(&record(home, &t.path), &serde_json::to_vec_pretty(t)?)
 }
 
 #[cfg(test)]
@@ -308,6 +338,29 @@ mod tests {
         assert!(!trusted(&home, &t));
         trust(&home, &t).expect("trust");
         assert!(trusted(&home, &snapshot(&wd, "p").expect("snapshot")));
+    }
+
+    #[test]
+    fn triggers_untrusted_until_confirmed_and_after_an_edit() {
+        let (_d, home, wd) = setup("triggers");
+        assert!(snapshot_triggers(&wd).is_err(), "no file, no snapshot");
+        let file = wd.join(".protoagent/triggers.toml");
+        std::fs::write(&file, "[limits]\ndaily_max_usd = 5\n").expect("write");
+        let t = snapshot_triggers(&wd).expect("snapshot");
+        assert!(!triggers_trusted(&home, &t));
+        trust_triggers(&home, &t).expect("trust");
+        assert!(triggers_trusted(
+            &home,
+            &snapshot_triggers(&wd).expect("snapshot")
+        ));
+        // a comment is an edit too: the comparison is on bytes
+        std::fs::write(&file, "[limits]\ndaily_max_usd = 5\n#\n").expect("write");
+        assert!(!triggers_trusted(
+            &home,
+            &snapshot_triggers(&wd).expect("snapshot")
+        ));
+        // the pipelines' records are separate
+        assert!(!trusted(&home, &snapshot(&wd, "p").expect("snapshot")));
     }
 
     #[test]

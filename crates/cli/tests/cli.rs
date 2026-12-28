@@ -297,6 +297,49 @@ fn node_flag_on_a_local_command_fails() {
     assert!(!t.proj().join(".protoagent").exists());
 }
 
+/// Parse errors and missing pipelines exit 1; a good file reports its trust. No daemon starts.
+#[test]
+fn triggers_check_reports_spec_pipelines_and_trust() {
+    use protoagent_core::pipeline::trust;
+    let t = Cleanup::new("triggers");
+    let proj = t.proj();
+    let check = || t.run(&proj, &["triggers", "check"]);
+    let fails = |needle: &str| {
+        let out = check();
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+        let err = text(&out.stderr);
+        assert!(err.starts_with("error: ") && err.contains(needle), "{err}");
+    };
+    std::fs::create_dir_all(proj.join(".protoagent/pipelines")).unwrap();
+    fails("triggers.toml");
+    let write = |interval: &str| {
+        let toml = format!(
+            "[[trigger]]\nid = \"a\"\nsource = \"github_issues\"\ninterval = \"{interval}\"\n\
+             pipeline = \"p\"\nroute_by_label = {{ bug = \"fix\" }}\n"
+        );
+        std::fs::write(proj.join(".protoagent/triggers.toml"), toml).unwrap();
+    };
+    write("5s");
+    fails("trigger `a`: interval");
+    write("1m");
+    std::fs::write(proj.join(".protoagent/pipelines/p.toml"), "").unwrap();
+    fails("trigger `a`: no pipeline `fix`");
+    std::fs::write(proj.join(".protoagent/pipelines/fix.toml"), "").unwrap();
+    let trusted = || {
+        let out = check();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        text(&out.stdout)
+    };
+    assert!(trusted().ends_with("trusted: no\n"));
+    // the canonical project path keys the record
+    let snap = trust::snapshot_triggers(&proj.canonicalize().unwrap()).unwrap();
+    trust::trust_triggers(&t.home(), &snap).unwrap();
+    assert!(trusted().ends_with("trusted: yes\n"));
+    write("2m");
+    assert!(trusted().ends_with("trusted: no\n"));
+    assert!(!t.home().join("daemon.sock").exists());
+}
+
 #[test]
 fn node_ls_on_an_empty_home() {
     let t = Cleanup::new("nodels");

@@ -158,7 +158,7 @@ pub enum SpecError {
 
 const KINDS: [&str; 4] = ["role", "agent", "run", "gate"];
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id
             .bytes()
