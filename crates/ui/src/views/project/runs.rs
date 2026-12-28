@@ -149,7 +149,7 @@ pub(in crate::views) fn run_row_opt<'a>(
     .spacing(SP3)
     .align_y(Alignment::Center)
     .padding([SP2, SP3]);
-    if with_delete && is_over {
+    if with_delete && (is_over || r.state == RunState::Paused) {
         main = main.push(components::icon_btn_s(
             components::ICON_TRASH,
             components::Kind::Quiet,
