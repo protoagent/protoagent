@@ -116,13 +116,22 @@ Header: breadcrumb, name, path. Tabs (`ProjectTab`): **Sessions · Roles · Pipe
   entity pills (skills, hooks, model, effort, worktree) and red missing-reference diagnostics.
 - **Pipelines** (`views/run.rs`): master-detail. Sidebar (250px, own scroll): `+ New`, search, and a
   row per pipeline — name, step count, mark of its last run, or `invalid TOML` with the error mark.
-  Detail: `Edit TOML`, clickable entity cross-links for resolved roles/skills/hooks, task input and
-  `Run`, the graph, list of runs, commands, and a `Project entities` card linking to `Config` and
+  Detail: `Edit TOML`, clickable entity cross-links for resolved roles/skills/hooks, the task composer,
+  the graph, list of runs, commands, and a `Project entities` card linking to `Config` and
   individual files; `+ New` shows the Create panel there. A click on a step opens the Step
   Inspector: client, model (free text and catalog chips), timeout, on fail, verdict, sandbox,
   parallel group, and join; `Save` writes the changed fields into the TOML, `Revert` drops them.
   A file changed on disk since the step was picked is not overwritten: the error says to pick it again.
   Empty — "No pipelines yet" beside the sidebar.
+  Task composer (`views/run/task.rs`, `app/runs/task.rs`): a full-width `--raised` card with a
+  multiline editor, 2 lines (48px) at rest, growing with the text to 10 lines and scrolling after
+  that. `/skill` and `@file` are highlighted as in the feed and open the same popover
+  (`views/prompt.rs`; ↑ ↓, Tab / Enter — pick, Esc — close), which floats over the graph: `/` lists
+  the project's skills and commands plus the user's `.claude/` ones, `@` the project's files, asked
+  from its node on each new mention. Toolbar: `/ Skills` and `@ Files` type the character at the
+  cursor, `From file…` opens the system file picker (in `.protoagent/changes/` when it exists) and
+  loads a UTF-8 file of this machine up to 256 KB; text already typed stays, the file goes in at the
+  cursor. `Run` or Ctrl Enter (`start_run`) starts when the task is not blank; plain Enter is a new line.
 - **Config** (`views/project/config.rs`, `app/config.rs`): clicking the `Config` tab in the Project
   bar (or `Open Config` in Pipelines) opens a per-project `:config:<path>` `Workspace` tool tab
   with independent state (`App::configs`). 2-column layout with a `204px` category sidebar

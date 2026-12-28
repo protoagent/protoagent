@@ -21,7 +21,7 @@ App keybindings are configured in config and Settings rather than hardcoded. OS 
 
 ## Model
 
-- **`Action`** — a single table for all actions (35). The enum, `ALL` order, and config id are
+- **`Action`** — a single table for all actions (39). The enum, `ALL` order, and config id are
   declared by one `actions!` macro, so an action cannot be omitted from `ALL` or lack an
   id. `Keymap` stores bindings in an array indexed by `Action as usize`: editing replaces the
   entry without duplicating or losing it. Covers table B4, former `HOTKEYS`, and the digit

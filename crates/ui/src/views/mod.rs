@@ -27,6 +27,7 @@ mod home;
 mod inspector;
 mod pr_viewer;
 mod project;
+pub(crate) mod prompt;
 mod prs;
 mod queue;
 mod rail;

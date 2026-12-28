@@ -31,6 +31,7 @@ use components::{
     Kind, ICON_CLOSE, ICON_COPY, ICON_EDIT, ICON_EXTERNAL, ICON_FILE, ICON_IMAGE, ICON_SEARCH,
     ICON_SPARK, ICON_STOP, ICON_SYMLINK, ICON_TERM,
 };
+pub(in crate::views) use diff::split_path;
 pub(crate) use diff::tool_diff_copy_text;
 use diff::{
     inline_diff, precompute_numbered_diff, precompute_tool_diff, tool_diff_card,
@@ -38,6 +39,7 @@ use diff::{
 };
 pub(crate) use highlight::code_block_spans;
 use highlight::{bash_spans, user_message_spans};
+pub(in crate::views) use highlight::{composer_format, ComposerHighlighter};
 use iced::widget::text::Wrapping;
 use iced::widget::{column, mouse_area, scrollable, space, Column};
 use iced::{Background, Border, Padding};

@@ -35,11 +35,11 @@ PR row (like a GitHub list item): state icon · title 600 and CI icon · `#97 op
 
 PR Viewer (`views/pr_viewer/*`): solid `GH_*` state pill, branch pills (`base ← head`), 5-block diffstat bar, underline tabs with octicons and count pills (`Overview · Commits · Checks · Files · Status`), an Overview status/merge banner, framed cards with `OVERLAY` header bars, and a collapsible right sidebar (`Reviewers`, `Checks & Merge`, `Labels`, `Participants`) toggled by a quiet `ICON_PANEL_R` button in the tab bar. PR Viewer avatars are fetched asynchronously by the UI (`core::favicon::github_avatar`), cached in `~/.protoagent/avatars/`, circular-masked, and fall back to initials circles while loading, offline, or in snapshots.
 
-**Verification:** in `crates/ui/src` this is enforced by `theme::tests::tokens_stay_in_their_owners`: state colors only in StateMark / StateWord / StateBlock / banner, `GH_*` only in PR components, `DIFF_*` and `SYN_*` only in `views/feed/*`. Justified exceptions (irreversible action button, selection, and link in terminal) live in its `EXCEPTIONS` list.
+**Verification:** in `crates/ui/src` this is enforced by `theme::tests::tokens_stay_in_their_owners`: state colors only in StateMark / StateWord / StateBlock / banner, `GH_*` only in PR components, `DIFF_*` and `SYN_*` only in `views/feed/*`, the shared diff and Markdown components, and (`SYN_*`) `views/prompt.rs`. Justified exceptions (irreversible action button, selection, and link in terminal) live in its `EXCEPTIONS` list.
 
 ### 1b. Exception: Headless Feed (diff, code and command highlighting)
 
-Inside the headless feed (`views/feed/*`), code, Bash commands, `/slash` commands, `@file` mentions, and diff lines use a restrained syntax palette `SYN_*` (`SYN_KW`, `SYN_FN`, `SYN_STR`, `SYN_NUM`, `SYN_TYPE`, `SYN_COMMENT`, `SYN_OP`, `SYN_CMD_BG`, `SYN_FILE_BG`) and diff background tints `DIFF_*` (`DIFF_POS_BG`, `DIFF_POS_GUTTER`, `DIFF_POS_WORD`, `DIFF_NEG_BG`, `DIFF_NEG_GUTTER`, `DIFF_NEG_WORD`, `DIFF_HUNK_BG`). The send button and user-turn marker in the feed use the warm `AGENT_CLAUDE` accent. Outside `views/feed/*`, `DIFF_*` and `SYN_*` tokens are forbidden.
+Inside the headless feed (`views/feed/*`), code, Bash commands, `/slash` commands, `@file` mentions, and diff lines use a restrained syntax palette `SYN_*` (`SYN_KW`, `SYN_FN`, `SYN_STR`, `SYN_NUM`, `SYN_TYPE`, `SYN_COMMENT`, `SYN_OP`, `SYN_CMD_BG`, `SYN_FILE_BG`) and diff background tints `DIFF_*` (`DIFF_POS_BG`, `DIFF_POS_GUTTER`, `DIFF_POS_WORD`, `DIFF_NEG_BG`, `DIFF_NEG_GUTTER`, `DIFF_NEG_WORD`, `DIFF_HUNK_BG`). The send button and user-turn marker in the feed use the warm `AGENT_CLAUDE` accent. The `/command` and `@file` tokens look the same in the Pipelines task composer: its editor uses the feed's highlighter, and the completion popover both share (`views/prompt.rs`) uses `SYN_KW` and `SYN_FN`. Outside `views/feed/*`, `views/prompt.rs`, and the shared diff and Markdown components, `DIFF_*` and `SYN_*` tokens are forbidden.
 
 Across rendered Markdown surfaces (Headless Feed, PR Viewer, and Files Preview), links use desaturated slate `MD_LINK` (`#8eaec9`) with soft resting underline `MD_LINK_UNDERLINE` (`rgba(142,174,201,0.42)`, full `MD_LINK` on hover in `SelectableRich`), inline code uses borderless `MD_CODE_BG` (`rgba(255,255,255,0.055)`) with `MD_CODE_FG` (`--fg-2`), and feed text selection uses `SELECTION_BG` (`rgba(142,174,201,0.22)`).
 
@@ -177,7 +177,7 @@ has its own preset (`components/keys.md`).
 | Selected session | Space — peek; Enter — its terminal; Ctrl I — inspector; Esc |
 | Peek | 1 2 3 — answer; Enter — send |
 | PR | M — merge; R — review; L — send CI log; Enter — open |
-| App | Ctrl T — new terminal in current project; Ctrl N — new session (agent and settings); Ctrl ⇧ N — projects (open, pick folder, or create); Ctrl P — search; ? — cheatsheet |
+| App | Ctrl T — new terminal in current project; Ctrl N — new session (agent and settings); Ctrl ⇧ N — projects (open, pick folder, or create); Ctrl P — search; Ctrl Enter — run the pipeline with the typed task (Pipelines tab); ? — cheatsheet |
 
 Space and Enter for the selected session only work on the screen: inside peek and on a PR row, focus captures
 them (Enter — send / open PR).

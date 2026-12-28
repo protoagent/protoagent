@@ -6,26 +6,29 @@
 //! - Integrated bottom toolbar: permission mode, model, `/` & `@` triggers, context meter,
 //!   and Stop (`■`) / warm terracotta Send (`↑`) controls.
 
-use super::diff::split_path;
 use super::fs;
 use super::highlight::{composer_format, ComposerHighlighter};
+use crate::views::prompt::{
+    active_query, complete, completion_popup, match_commands, match_files, popup_key, Candidate,
+    PopupKey, Query,
+};
 use crate::views::El;
 use crate::workspace::{ModelOpt, SlashCmd, TermScreen};
 use crate::{Msg, TermMsg};
 use iced::keyboard::{self, key};
 use iced::widget::text_editor::{self, Binding, KeyPress};
 use iced::widget::{
-    button, container, mouse_area, pick_list, row, space, text_editor as editor_widget, Column, Row,
+    button, container, pick_list, row, space, text_editor as editor_widget, Column, Row,
 };
 use iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector};
 use protoagent_ui_lib::components::{
     btn, edge, icon, icon_btn_s, t, Kind, ICON_ARROW_UP, ICON_AT, ICON_CLOSE, ICON_FILE,
-    ICON_FILE_CODE, ICON_IMAGE, ICON_SHIELD, ICON_SLASH, ICON_SPARK, ICON_STOP,
+    ICON_IMAGE, ICON_SHIELD, ICON_SLASH, ICON_SPARK, ICON_STOP,
 };
 use protoagent_ui_lib::theme::{
     BTN_BG, CANVAS, DECOR, FG, FG_2, FG_3, HOVER, H_CTL, LINE_2, MONO, MONO_SEMI, NEG, OVERLAY,
-    PICKED, POS, RAISED, R_L, R_M, R_PILL, R_S, SANS, SANS_SEMI, SCRIM, SP1, SP2, SP3, SP_S, SP_XS,
-    SYN_FN, SYN_KW, T_BODY, T_CAP, T_META,
+    PICKED, POS, RAISED, R_L, R_M, R_PILL, R_S, SANS, SANS_SEMI, SCRIM, SP1, SP2, SP3, SP_XS,
+    SYN_FN, T_BODY, T_CAP, T_META,
 };
 
 /// Base permission modes the picker offers; `auto` is added when the model catalog supports it.
@@ -55,9 +58,6 @@ const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("help", "Show available slash commands and shortcuts", ""),
 ];
 
-/// Max completion candidates shown in the floating popover.
-const MAX_POPUP_ITEMS: usize = 7;
-
 /// Next permission mode in the `Shift+Tab` cycle.
 pub(crate) fn next_mode(current: &str, supports_auto: bool) -> &'static str {
     let modes: &[&str] = if supports_auto {
@@ -69,89 +69,10 @@ pub(crate) fn next_mode(current: &str, supports_auto: bool) -> &'static str {
     modes[(idx + 1) % modes.len()]
 }
 
-/// An active `/command` or `@file` completion token at the composer cursor.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Query {
-    Slash {
-        line: usize,
-        start: usize,
-        end: usize,
-        prefix: String,
-    },
-    File {
-        line: usize,
-        start: usize,
-        end: usize,
-        prefix: String,
-    },
-}
-
-impl Query {
-    pub(crate) fn raw_key(&self) -> String {
-        match self {
-            Self::Slash { prefix, .. } => format!("/{prefix}"),
-            Self::File { prefix, .. } => format!("@{prefix}"),
-        }
-    }
-}
-
-/// Detect whether the cursor sits at the end of a `/prefix` or `@prefix` token.
-pub(crate) fn active_query(content: &text_editor::Content) -> Option<Query> {
-    let cursor = content.cursor();
-    let line_idx = cursor.position.line;
-    let col = cursor.position.column;
-    let line = content.line(line_idx)?;
-    let line_str = line.text;
-    let end = col.min(line_str.len());
-    if !line_str.is_char_boundary(end) {
-        return None;
-    }
-    let before = &line_str[..end];
-    let token_start = before.rfind(char::is_whitespace).map_or(0, |i| {
-        i + before[i..].chars().next().map_or(1, char::len_utf8)
-    });
-    let token = &before[token_start..];
-    if let Some(rest) = token.strip_prefix('/') {
-        if !rest.contains('/') {
-            return Some(Query::Slash {
-                line: line_idx,
-                start: token_start,
-                end,
-                prefix: rest.to_string(),
-            });
-        }
-    } else if let Some(rest) = token.strip_prefix('@') {
-        return Some(Query::File {
-            line: line_idx,
-            start: token_start,
-            end,
-            prefix: rest.to_string(),
-        });
-    }
-    None
-}
-
-/// A rendered item inside the completion popover.
-#[derive(Debug, Clone)]
-enum Candidate {
-    Command(SlashCmd),
-    File(String),
-}
-
-impl Candidate {
-    fn replacement(&self) -> String {
-        match self {
-            Self::Command(c) => format!("/{} ", c.name),
-            Self::File(path) => format!("@{path} "),
-        }
-    }
-}
-
 /// Build the merged, filtered list of completion candidates for `pane`.
 fn candidates(pane: &TermScreen, feed_cmds: &[String], query: &Query) -> Vec<Candidate> {
     match query {
         Query::Slash { prefix, .. } => {
-            let needle = prefix.to_ascii_lowercase();
             let mut merged: Vec<SlashCmd> = pane.commands.clone();
             for name in feed_cmds {
                 if !merged.iter().any(|c| c.name == *name) {
@@ -179,47 +100,9 @@ fn candidates(pane: &TermScreen, feed_cmds: &[String], query: &Query) -> Vec<Can
                     });
                 }
             }
-            let mut filtered: Vec<SlashCmd> = merged
-                .into_iter()
-                .filter(|c| {
-                    needle.is_empty()
-                        || c.name.to_ascii_lowercase().contains(&needle)
-                        || c.description.to_ascii_lowercase().contains(&needle)
-                })
-                .collect();
-            filtered.sort_by_key(|c| {
-                let low = c.name.to_ascii_lowercase();
-                (!low.starts_with(&needle), low)
-            });
-            filtered
-                .into_iter()
-                .take(MAX_POPUP_ITEMS)
-                .map(Candidate::Command)
-                .collect()
+            match_commands(merged, prefix)
         }
-        Query::File { prefix, .. } => {
-            let needle = prefix.to_ascii_lowercase();
-            let mut matched: Vec<String> = pane
-                .files
-                .iter()
-                .filter(|f| needle.is_empty() || f.to_ascii_lowercase().contains(&needle))
-                .cloned()
-                .collect();
-            matched.sort_by_key(|f| {
-                let (_, name) = split_path(f);
-                let name_low = name.to_ascii_lowercase();
-                (
-                    !name_low.starts_with(&needle),
-                    !name_low.contains(&needle),
-                    f.len(),
-                )
-            });
-            matched
-                .into_iter()
-                .take(MAX_POPUP_ITEMS)
-                .map(Candidate::File)
-                .collect()
-        }
+        Query::File { prefix, .. } => match_files(&pane.files, prefix),
     }
 }
 
@@ -246,29 +129,10 @@ pub(crate) fn candidate_count(pane: &TermScreen) -> usize {
 
 /// Replace the active `/prefix` or `@prefix` token in `pane.draft_editor` with `replacement`.
 pub(crate) fn apply_completion(pane: &mut TermScreen, replacement: &str) {
-    let Some(q) = active_query(&pane.draft_editor) else {
+    if !complete(&mut pane.draft_editor, replacement) {
         return;
-    };
-    let (target_line, start, end) = match q {
-        Query::Slash {
-            line, start, end, ..
-        }
-        | Query::File {
-            line, start, end, ..
-        } => (line, start, end),
-    };
-    let mut lines: Vec<String> = pane
-        .draft_editor
-        .lines()
-        .map(|l| l.text.to_string())
-        .collect();
-    if let Some(l) = lines.get_mut(target_line) {
-        if start <= end && end <= l.len() {
-            l.replace_range(start..end, replacement);
-        }
     }
-    let joined = lines.join("\n");
-    pane.set_draft(&joined);
+    pane.draft = pane.draft_editor.text();
     pane.complete_idx = 0;
     pane.complete_dismissed = None;
 }
@@ -355,117 +219,94 @@ pub(crate) fn composer<'a>(
 
     let k_bind = key.clone();
     let accept_ghost = ghost_suggestion.clone();
-    let editor =
-        editor_widget(&pane.draft_editor)
-            .id(feed_composer_id(key))
-            .placeholder(placeholder_text)
-            .font(SANS)
-            .size(fs(T_BODY))
-            .padding(Padding::from([SP2, SP3]))
-            .height(Length::Shrink)
-            .min_height(46.0)
-            .max_height(180.0)
-            .on_action({
-                let k = key.clone();
-                move |a| Msg::Term(TermMsg::FeedEditorAction(k.clone(), a))
-            })
-            .highlight_with::<ComposerHighlighter>((), composer_format)
-            .key_binding(move |kp: KeyPress| {
-                if input_blocked || !matches!(kp.status, text_editor::Status::Focused { .. }) {
-                    return None;
-                }
-                if is_app_hotkey(keymap, &kp) {
-                    return None;
-                }
-                let named = match kp.key.as_ref() {
-                    keyboard::Key::Named(n) => Some(n),
-                    _ => None,
+    let editor = editor_widget(&pane.draft_editor)
+        .id(feed_composer_id(key))
+        .placeholder(placeholder_text)
+        .font(SANS)
+        .size(fs(T_BODY))
+        .padding(Padding::from([SP2, SP3]))
+        .height(Length::Shrink)
+        .min_height(46.0)
+        .max_height(180.0)
+        .on_action({
+            let k = key.clone();
+            move |a| Msg::Term(TermMsg::FeedEditorAction(k.clone(), a))
+        })
+        .highlight_with::<ComposerHighlighter>((), composer_format)
+        .key_binding(move |kp: KeyPress| {
+            if input_blocked || !matches!(kp.status, text_editor::Status::Focused { .. }) {
+                return None;
+            }
+            if is_app_hotkey(keymap, &kp) {
+                return None;
+            }
+            let named = match kp.key.as_ref() {
+                keyboard::Key::Named(n) => Some(n),
+                _ => None,
+            };
+            if popup_open {
+                let k = k_bind.clone();
+                let msg = match popup_key(&kp) {
+                    Some(PopupKey::Move(d)) => Some(TermMsg::FeedCompleteMove(k, d)),
+                    Some(PopupKey::Pick) => selected_replacement
+                        .clone()
+                        .map(|rep| TermMsg::FeedCompletePick(k, rep)),
+                    Some(PopupKey::Dismiss) => Some(TermMsg::FeedCompleteDismiss(k)),
+                    None => None,
                 };
-                if popup_open {
+                if let Some(msg) = msg {
+                    return Some(Binding::Custom(Msg::Term(msg)));
+                }
+            } else {
+                if named == Some(key::Named::Tab) && kp.modifiers.is_empty() {
+                    if let Some(sug) = &accept_ghost {
+                        return Some(Binding::Custom(Msg::Term(TermMsg::FeedDraft(
+                            k_bind.clone(),
+                            sug.clone(),
+                        ))));
+                    }
+                }
+                if can_history && kp.modifiers.is_empty() {
                     match named {
                         Some(key::Named::ArrowUp) => {
-                            return Some(Binding::Custom(Msg::Term(TermMsg::FeedCompleteMove(
+                            return Some(Binding::Custom(Msg::Term(TermMsg::FeedHistory(
                                 k_bind.clone(),
                                 -1,
                             ))));
                         }
                         Some(key::Named::ArrowDown) => {
-                            return Some(Binding::Custom(Msg::Term(TermMsg::FeedCompleteMove(
+                            return Some(Binding::Custom(Msg::Term(TermMsg::FeedHistory(
                                 k_bind.clone(),
                                 1,
                             ))));
                         }
-                        Some(key::Named::Tab) => {
-                            if let Some(rep) = &selected_replacement {
-                                return Some(Binding::Custom(Msg::Term(
-                                    TermMsg::FeedCompletePick(k_bind.clone(), rep.clone()),
-                                )));
-                            }
-                        }
-                        Some(key::Named::Enter) if !kp.modifiers.shift() => {
-                            if let Some(rep) = &selected_replacement {
-                                return Some(Binding::Custom(Msg::Term(
-                                    TermMsg::FeedCompletePick(k_bind.clone(), rep.clone()),
-                                )));
-                            }
-                        }
-                        Some(key::Named::Escape) => {
-                            return Some(Binding::Custom(Msg::Term(TermMsg::FeedCompleteDismiss(
-                                k_bind.clone(),
-                            ))));
-                        }
                         _ => {}
                     }
-                } else {
-                    if named == Some(key::Named::Tab) && kp.modifiers.is_empty() {
-                        if let Some(sug) = &accept_ghost {
-                            return Some(Binding::Custom(Msg::Term(TermMsg::FeedDraft(
-                                k_bind.clone(),
-                                sug.clone(),
-                            ))));
-                        }
-                    }
-                    if can_history && kp.modifiers.is_empty() {
-                        match named {
-                            Some(key::Named::ArrowUp) => {
-                                return Some(Binding::Custom(Msg::Term(TermMsg::FeedHistory(
-                                    k_bind.clone(),
-                                    -1,
-                                ))));
-                            }
-                            Some(key::Named::ArrowDown) => {
-                                return Some(Binding::Custom(Msg::Term(TermMsg::FeedHistory(
-                                    k_bind.clone(),
-                                    1,
-                                ))));
-                            }
-                            _ => {}
-                        }
-                    }
                 }
-                if named == Some(key::Named::Enter) && !kp.modifiers.shift() {
-                    return Some(Binding::Custom(Msg::Term(TermMsg::FeedSend(
-                        k_bind.clone(),
-                    ))));
-                }
-                if kp.modifiers.command()
-                    && !kp.modifiers.alt()
-                    && matches!(kp.physical_key, key::Physical::Code(key::Code::KeyV))
-                {
-                    return Some(Binding::Custom(Msg::Term(TermMsg::Paste)));
-                }
-                match Binding::from_key_press(kp) {
-                    Some(Binding::Paste) => Some(Binding::Custom(Msg::Term(TermMsg::Paste))),
-                    other => other,
-                }
-            })
-            .style(|_, _| text_editor::Style {
-                background: Color::TRANSPARENT.into(),
-                border: Border::default(),
-                placeholder: FG_3,
-                value: FG,
-                selection: PICKED,
-            });
+            }
+            if named == Some(key::Named::Enter) && !kp.modifiers.shift() {
+                return Some(Binding::Custom(Msg::Term(TermMsg::FeedSend(
+                    k_bind.clone(),
+                ))));
+            }
+            if kp.modifiers.command()
+                && !kp.modifiers.alt()
+                && matches!(kp.physical_key, key::Physical::Code(key::Code::KeyV))
+            {
+                return Some(Binding::Custom(Msg::Term(TermMsg::Paste)));
+            }
+            match Binding::from_key_press(kp) {
+                Some(Binding::Paste) => Some(Binding::Custom(Msg::Term(TermMsg::Paste))),
+                other => other,
+            }
+        })
+        .style(|_, _| text_editor::Style {
+            background: Color::TRANSPARENT.into(),
+            border: Border::default(),
+            placeholder: FG_3,
+            value: FG,
+            selection: PICKED,
+        });
 
     let catalog: &[ModelOpt] = if !pane.models.is_empty() {
         &pane.models
@@ -850,13 +691,19 @@ pub(crate) fn composer<'a>(
         });
 
     let popup_slot: El<'a> = if popup_open {
-        container(completion_popup(key, &items, selected_idx, query.as_ref()))
-            .padding(Padding {
-                bottom: SP1,
-                ..Default::default()
-            })
-            .width(Length::Fill)
-            .into()
+        container(completion_popup(
+            &items,
+            selected_idx,
+            query.as_ref(),
+            fs(1.0),
+            |rep| Msg::Term(TermMsg::FeedCompletePick(key.clone(), rep)),
+        ))
+        .padding(Padding {
+            bottom: SP1,
+            ..Default::default()
+        })
+        .width(Length::Fill)
+        .into()
     } else if pane.mcp_open && !mcp_servers.is_empty() {
         container(mcp_popup(mcp_servers))
             .padding(Padding {
@@ -955,122 +802,6 @@ fn mcp_popup<'a>(servers: &[protoagent_core::feed::McpServer]) -> El<'a> {
         .into()
 }
 
-/// Floating autocomplete menu for `/` slash commands and `@` file mentions.
-fn completion_popup<'a>(
-    key: &crate::SessionKey,
-    items: &[Candidate],
-    selected: usize,
-    query: Option<&Query>,
-) -> El<'a> {
-    let title = match query {
-        Some(Query::Slash { .. }) => "Commands",
-        Some(Query::File { .. }) => "Files",
-        None => "",
-    };
-    let mut rows: Vec<El<'a>> = Vec::with_capacity(items.len() + 1);
-    rows.push(
-        container(
-            row![
-                t(title.to_string(), fs(T_CAP), FG_3).font(SANS_SEMI),
-                space::horizontal(),
-                t("Tab to complete", fs(T_CAP), FG_3),
-            ]
-            .align_y(Alignment::Center),
-        )
-        .padding([SP1, SP2 + SP_XS])
-        .into(),
-    );
-
-    for (idx, item) in items.iter().enumerate() {
-        let is_sel = idx == selected;
-        let rep = item.replacement();
-        let row_body: El<'a> = match item {
-            Candidate::Command(cmd) => {
-                let mut r = row![t(format!("/{}", cmd.name), fs(T_META), SYN_KW).font(MONO_SEMI)]
-                    .spacing(SP2)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fill);
-                if !cmd.argument_hint.is_empty() {
-                    r = r.push(t(cmd.argument_hint.clone(), fs(T_CAP), FG_3).font(MONO));
-                }
-                if !cmd.description.is_empty() {
-                    let desc = crate::views::short(cmd.description.trim(), 68);
-                    r = r.push(
-                        container(
-                            t(desc, fs(T_CAP), if is_sel { FG_2 } else { FG_3 })
-                                .wrapping(iced::widget::text::Wrapping::None),
-                        )
-                        .width(Length::Fill)
-                        .align_x(Alignment::End)
-                        .clip(true),
-                    );
-                }
-                r.into()
-            }
-            Candidate::File(path) => {
-                let (dir, name) = split_path(path);
-                let mut r = row![
-                    icon(ICON_FILE_CODE, 13.0, SYN_FN),
-                    t(name.to_string(), fs(T_META), FG).font(MONO_SEMI),
-                ]
-                .spacing(SP2)
-                .align_y(Alignment::Center)
-                .width(Length::Fill);
-                if !dir.is_empty() {
-                    r = r.push(
-                        container(
-                            t(dir.to_string(), fs(T_CAP), FG_3)
-                                .font(MONO)
-                                .wrapping(iced::widget::text::Wrapping::None),
-                        )
-                        .width(Length::Fill)
-                        .clip(true),
-                    );
-                }
-                r.into()
-            }
-        };
-
-        let item_el = mouse_area(
-            container(row_body)
-                .padding([SP_S, SP2 + SP_XS])
-                .width(Length::Fill)
-                .clip(true)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(if is_sel {
-                        PICKED
-                    } else {
-                        Color::TRANSPARENT
-                    })),
-                    border: Border {
-                        radius: R_S.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
-        )
-        .on_press(Msg::Term(TermMsg::FeedCompletePick(key.clone(), rep)))
-        .interaction(iced::mouse::Interaction::Pointer);
-
-        rows.push(item_el.into());
-    }
-
-    container(Column::with_children(rows).spacing(1.0).padding(SP1))
-        .width(Length::Fill)
-        .clip(true)
-        .style(|_| container::Style {
-            background: Some(Background::Color(OVERLAY)),
-            border: edge(LINE_2, R_M),
-            shadow: Shadow {
-                color: SCRIM,
-                offset: Vector::new(0.0, -2.0),
-                blur_radius: 12.0,
-            },
-            ..Default::default()
-        })
-        .into()
-}
-
 fn send_button<'a>(key: crate::SessionKey, active: bool, accent: Color) -> El<'a> {
     let (bg, fg) = if active {
         (accent, CANVAS)
@@ -1128,33 +859,6 @@ fn short_model(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn detects_slash_and_file_queries_at_cursor() {
-        let mut c = text_editor::Content::with_text("/com");
-        c.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
-        assert_eq!(
-            active_query(&c),
-            Some(Query::Slash {
-                line: 0,
-                start: 0,
-                end: 4,
-                prefix: "com".into(),
-            })
-        );
-
-        let mut c2 = text_editor::Content::with_text("check @src/main");
-        c2.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
-        assert_eq!(
-            active_query(&c2),
-            Some(Query::File {
-                line: 0,
-                start: 6,
-                end: 15,
-                prefix: "src/main".into(),
-            })
-        );
-    }
 
     #[test]
     fn cycles_permission_modes_with_and_without_auto() {

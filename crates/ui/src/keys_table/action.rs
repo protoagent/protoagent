@@ -103,6 +103,7 @@ actions! {
     NewSession = "new_session",
     Projects = "projects",
     Search = "search",
+    StartRun = "start_run",
     KeySheet = "key_sheet",
     OpenSettings = "open_settings",
     ToggleRail = "toggle_rail",
@@ -150,6 +151,7 @@ impl Action {
             NewSession => "new session: agent and settings",
             Projects => "projects: open, browse or create",
             Search => "search",
+            StartRun => "run the pipeline with the typed task",
             KeySheet => "this list",
             OpenSettings => "settings & shortcuts",
             ToggleRail => "show / hide sessions rail",
@@ -177,7 +179,7 @@ impl Action {
             OpenPeek | OpenTerminal | ToggleInspector | Close => Group::Selected,
             PickAnswer | SendReply => Group::Peek,
             Merge | Review | SendCiLog | OpenPr => Group::Pr,
-            NewTerminal | NewSession | Projects | Search | KeySheet => Group::App,
+            NewTerminal | NewSession | Projects | Search | StartRun | KeySheet => Group::App,
             OpenSettings | ToggleRail | ToggleFiles => Group::Window,
             SplitRight | SplitDown | ClosePane | TabNext | TabPrev | FocusLeft | FocusRight
             | FocusUp | FocusDown | SessionNextGlobal | SessionPrevGlobal | Copy | Paste => {
@@ -193,6 +195,8 @@ impl Action {
             | NewTerminal | NewSession | Projects | Search => EVERYWHERE,
             SessionPrev | SessionNext | Close | KeySheet => OFF_TERMINAL,
             OpenPeek | OpenTerminal => ON_SCREEN,
+            // the Pipelines tab; its editor reads the key itself, also in a workspace tab
+            StartRun => &[InScreen],
             PickAnswer | SendReply => &[InPeek],
             Merge | Review | SendCiLog | OpenPr => &[InPr],
             OpenSettings | ToggleRail | ToggleFiles | TabNext | TabPrev | SessionNextGlobal
@@ -233,6 +237,7 @@ impl Action {
             NewSession => &["Ctrl+N"],
             Projects => &["Ctrl+Shift+N"],
             Search => &["Ctrl+P"],
+            StartRun => &["Ctrl+Enter"],
             KeySheet => &["?"],
             OpenSettings => &["Ctrl+,"],
             ToggleRail => &["Ctrl+B"],

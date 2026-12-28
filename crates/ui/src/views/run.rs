@@ -1,5 +1,7 @@
 //! The run screen and the project's Pipelines tab (docs/ui/mockup/pipeline.html).
 
+mod task;
+
 use super::project::{run_row_opt, run_state, run_title};
 use super::*;
 use crate::app::RunMsg;
@@ -1068,26 +1070,7 @@ fn pipeline<'a>(app: &'a App, p: &'a ProjectState, name: &str, spec: &Pipeline) 
         pipeline: name.to_string(),
         trust: false,
     });
-    let ready = !app.runs.task.trim().is_empty() && !app.runs.starting;
-    let task = text_input("Task for the next run", &app.runs.task)
-        .on_input(|x| Msg::Run(RunMsg::Task(x)))
-        .on_submit_maybe(ready.then(|| start.clone()))
-        .size(T_BODY)
-        .padding([SP1, SP3])
-        .width(320)
-        .style(|_, s| components::input_style(s));
-    let run = btn(
-        if app.runs.starting {
-            "Starting…"
-        } else {
-            "Run"
-        },
-        Kind::Normal,
-        false,
-        None,
-        start.clone(),
-    )
-    .on_press_maybe(ready.then_some(start));
+    let (composer, popup) = task::composer(app, p, start);
     let head_acts = row![
         edit,
         btn(
@@ -1124,25 +1107,6 @@ fn pipeline<'a>(app: &'a App, p: &'a ProjectState, name: &str, spec: &Pipeline) 
     ]
     .spacing(SP3)
     .align_y(Alignment::Center);
-    let bar = boxed(
-        row![
-            t("New run", T_BODY, FG_2),
-            container(task).width(Length::Fill),
-            run,
-        ]
-        .spacing(SP2)
-        .align_y(Alignment::Center),
-        RAISED,
-        iced::Color::TRANSPARENT,
-        R_L,
-    )
-    .padding(Padding {
-        top: SP2,
-        right: SP2,
-        bottom: SP2,
-        left: SP3,
-    })
-    .width(Length::Fill);
     let graph = components::pipeline_graph(
         &pv::preview_nodes(spec, &p.roles),
         &pv::preview_arcs(spec),
@@ -1276,19 +1240,29 @@ fn pipeline<'a>(app: &'a App, p: &'a ProjectState, name: &str, spec: &Pipeline) 
                 .align_y(Alignment::Center),
         );
     }
-    out = out.push(bar).push(components::scroll_x(graph));
+    let mut below = column![components::scroll_x(graph)].spacing(SP4);
     if let Some(inspector) = app
         .runs
         .preview_sel
         .and_then(|idx| preview_inspector(app, p, name, spec, idx))
     {
-        out = out.push(inspector);
+        below = below.push(inspector);
     }
-    out = out.push(runs_section).push(side);
+    below = below.push(runs_section).push(side);
     if let Some(entities) = super::project::config::project_entities_card(p) {
-        out = out.push(entities);
+        below = below.push(entities);
     }
-    out.into()
+    // the popover floats over the graph; the empty slot keeps the widget tree the same
+    let popup: El = match popup {
+        Some(menu) => iced::widget::opaque(menu),
+        None => space::horizontal().width(0).height(0).into(),
+    };
+    let below = iced::widget::stack![
+        container(below).padding(Padding::ZERO.top(SP4)),
+        container(popup).padding(Padding::ZERO.top(SP1)),
+    ]
+    .width(Length::Fill);
+    out.push(column![composer, below]).into()
 }
 
 /// Compact deterministic facts pulled from a finished/aborted/failed run.

@@ -935,30 +935,50 @@ fn modal_focus() -> Task<Msg> {
 
 // ——— helpers ———
 
-/// The native folder panel (NSOpenPanel); rfd runs it on the main thread for us.
+/// What `pick_path` lets the user choose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickKind {
+    Folder,
+    File,
+}
+
+/// The native open panel (NSOpenPanel); rfd runs it on the main thread for us.
 #[cfg(target_os = "macos")]
-async fn pick_folder(title: &'static str, start_dir: Option<String>) -> Result<String, String> {
+async fn pick_path(
+    title: &'static str,
+    start_dir: Option<String>,
+    kind: PickKind,
+) -> Result<String, String> {
     let mut dialog = rfd::AsyncFileDialog::new()
         .set_title(title)
-        .set_can_create_directories(true);
+        .set_can_create_directories(kind == PickKind::Folder);
     if let Some(dir) = start_dir {
         let p = std::path::PathBuf::from(dir);
         if p.is_dir() {
             dialog = dialog.set_directory(p);
         }
     }
-    dialog
-        .pick_folder()
-        .await
+    let picked = match kind {
+        PickKind::Folder => dialog.pick_folder().await,
+        PickKind::File => dialog.pick_file().await,
+    };
+    picked
         .map(|f| f.path().display().to_string())
         .ok_or_else(|| "cancelled".into())
 }
 
 #[cfg(not(target_os = "macos"))]
-async fn pick_folder(title: &'static str, start_dir: Option<String>) -> Result<String, String> {
+async fn pick_path(
+    title: &'static str,
+    start_dir: Option<String>,
+    kind: PickKind,
+) -> Result<String, String> {
     let out = tokio::task::spawn_blocking(move || {
         let mut cmd = std::process::Command::new("zenity");
-        cmd.args(["--file-selection", "--directory", "--title", title]);
+        cmd.args(["--file-selection", "--title", title]);
+        if kind == PickKind::Folder {
+            cmd.arg("--directory");
+        }
         if let Some(dir) = start_dir {
             let p = std::path::Path::new(&dir);
             if p.is_dir() {
@@ -984,7 +1004,7 @@ async fn pick_folder(title: &'static str, start_dir: Option<String>) -> Result<S
             }
         }
         Ok(_) => Err("cancelled".into()),
-        Err(e) => Err(format!("folder dialog (zenity): {e}")),
+        Err(e) => Err(format!("file dialog (zenity): {e}")),
     }
 }
 

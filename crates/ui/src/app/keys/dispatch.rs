@@ -49,6 +49,7 @@ impl App {
             Action::Projects => Some(Msg::Fleet(FleetMsg::ProjectsOpen)),
             Action::ToggleInspector => Some(Msg::Layout(LayoutMsg::ToggleInspector)),
             Action::Search => Some(Msg::Palette(PaletteMsg::Open)),
+            Action::StartRun => self.start_shown_pipeline(),
             Action::KeySheet => Some(Msg::Modal(ModalMsg::ToggleKeys)),
             Action::Merge | Action::Review | Action::SendCiLog | Action::OpenPr => {
                 self.pr_key(h.action)

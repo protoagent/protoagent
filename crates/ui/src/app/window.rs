@@ -192,13 +192,14 @@ impl App {
                     // `trust:<path>#<pipeline>`: Run on the Pipelines tab, the daemon asks to trust
                     Ok(d) if d.starts_with("trust:") => {
                         let (path, name) = d["trust:".len()..].split_once('#').unwrap_or(("", ""));
-                        Task::done(Msg::Run(RunMsg::Task("fixture task".into()))).chain(Task::done(
-                            Msg::Run(RunMsg::Start {
-                                project: shot_key(path),
-                                pipeline: name.into(),
-                                trust: false,
-                            }),
-                        ))
+                        Task::done(Msg::Run(RunMsg::Task(crate::app::TaskMsg::Set(
+                            "fixture task".into(),
+                        ))))
+                        .chain(Task::done(Msg::Run(RunMsg::Start {
+                            project: shot_key(path),
+                            pipeline: name.into(),
+                            trust: false,
+                        })))
                     }
                     // `pipelines:<path>[#<pipeline>]`: the Pipelines tab on that pipeline
                     Ok(d) if d.starts_with("pipelines:") => {

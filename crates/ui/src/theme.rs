@@ -414,6 +414,7 @@ mod tests {
         "views/feed/highlight.rs",
         "views/feed/diff.rs",
         "views/feed/composer.rs",
+        "views/prompt.rs",
     ];
     /// `--ok` ● (system healthy): the header, and since M6 the node marks of NodeHeader,
     /// Step and the node screen (FLEET-DESIGN.md § Components), all through `state::node_mark`.

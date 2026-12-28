@@ -82,8 +82,9 @@ Similarly grouped: `Layout`, `PrsUi`, `RolesUi`, `QueueUi`, `RunsUi`, `FleetUi`;
 projects are addressed via typed keys `NodeId` / `ProjectKey` / `SessionKey` (`ids.rs`), and UI communicates
 with any node's daemon only through `daemon.rs` (`Daemon::for_node`).
 
-Pipelines: project Pipelines tab (sidebar and detail pane, each with its own scroll; Step
-Inspector), run screen (step graph, step panel, spend, findings, approve/reject/replay/… actions; `pipeline_view.rs`, `views/run.rs`, `components/pipeline.rs`); `untrusted`
+Pipelines: project Pipelines tab (sidebar and detail pane, each with its own scroll; task composer
+`views/run/task.rs` + `app/runs/task.rs`, its `/` and `@` completion shared with the feed composer in
+`views/prompt.rs`; Step Inspector), run screen (step graph, step panel, spend, findings, approve/reject/replay/… actions; `pipeline_view.rs`, `views/run.rs`, `components/pipeline.rs`); `untrusted`
 response on start — command confirmation dialog. Model and requests — pipeline.md.
 
 Notifications (`notify.rs`): session exited/failed, finished a turn, or started waiting for the user
