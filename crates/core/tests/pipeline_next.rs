@@ -25,6 +25,7 @@ fn step(id: &str, kind: StepKind) -> Step {
         parallel: None,
         join: protoagent_core::pipeline::JoinPolicy::Collect,
         model: None,
+        cacheable: false,
     }
 }
 
@@ -92,6 +93,7 @@ fn new_run(steps: Vec<Step>) -> Run {
                 skipped: false,
                 verdict: None,
                 spend: Default::default(),
+                last_feedback_hash: String::new(),
             };
             n
         ],
@@ -1405,6 +1407,7 @@ fn parallel_group_fans_out_waits_for_join_and_aggregates_handoffs_and_findings()
         parallel: None,
         join: protoagent_core::pipeline::JoinPolicy::Collect,
         model: Some("opus".into()),
+        cacheable: false,
     };
     let r = new_run(vec![a0, a1, fix]);
     let (r, acts) = next(&r, &Event::Recover);
@@ -1882,4 +1885,135 @@ fn link_event_validates_overwrites_and_caps_keys() {
         updated.links.get("pr").map(String::as_str),
         Some("https://github.com/o/r/pull/3")
     );
+}
+
+fn cache_hit(step: usize) -> Event {
+    Event::CacheHit {
+        step,
+        from_run: "r0".into(),
+        verdict: None,
+    }
+}
+
+#[test]
+fn cache_hit_closes_a_pending_step_and_advances() {
+    use protoagent_core::pipeline::verdict::Verdict;
+    let mut review = agent("review");
+    review.verdict = true;
+    let mut merge = cmd("merge", "m");
+    merge.requires = vec!["review".into()];
+    let mut r = new_run(vec![review, merge]);
+    r.tree = "t1".into();
+    let (r, _) = next(&r, &Event::Recover); // CreateStep issued, step still Pending
+    let ev = Event::CacheHit {
+        step: 0,
+        from_run: "r0".into(),
+        verdict: Some(Verdict {
+            ok: true,
+            findings: vec![],
+        }),
+    };
+    let (hit, acts) = next(&r, &ev);
+    assert_eq!(
+        hit.steps[0].state,
+        StepState::Done {
+            assignment: None,
+            ended_at: T0.into()
+        }
+    );
+    assert_eq!(hit.steps[0].tree, "t1");
+    assert!(hit.steps[0].verdict.as_ref().is_some_and(|v| v.ok));
+    // `requires` accepts the restored result
+    assert_eq!(kinds(&acts), ["create"]);
+    assert_eq!(hit.cursor, 1);
+    let h = hit.history.iter().find(|h| h.event == "cached");
+    assert_eq!(h.map(|h| h.detail.as_str()), Some("from run r0"));
+
+    // no effect on a step with a session, on another step, or in a paused run
+    let (live, _) = drive(&r, Event::Recover);
+    assert_eq!(next(&live, &ev), (live.clone(), vec![]));
+    assert_eq!(next(&r, &cache_hit(1)), (r.clone(), vec![]));
+    let (paused, _) = next(&r, &Event::Pause);
+    assert_eq!(next(&paused, &ev), (paused.clone(), vec![]));
+    replay_check(&[(r, ev)]);
+}
+
+#[test]
+fn cache_hits_join_a_parallel_group() {
+    let member = |id: &str| {
+        let mut s = cmd(id, "x");
+        s.parallel = Some("g".into());
+        s
+    };
+    let r = new_run(vec![member("a"), member("b"), cmd("end", "e")]);
+    let (r, _) = next(&r, &Event::Recover);
+    let (r, acts) = next(&r, &cache_hit(0));
+    assert!(acts.is_empty(), "waits for the other member: {acts:?}");
+    let (r, acts) = next(&r, &cache_hit(1));
+    assert_eq!(kinds(&acts), ["create"]);
+    assert_eq!(r.cursor, 2);
+}
+
+fn reject(finding: &str) -> Event {
+    Event::Verdict {
+        assignment: a(1),
+        verdict: protoagent_core::pipeline::verdict::Verdict {
+            ok: false,
+            findings: vec![finding.into()],
+        },
+    }
+}
+
+/// B6: the same findings after a retry pause the run, new ones send it back again.
+#[test]
+fn identical_feedback_pauses_and_new_feedback_loops() {
+    let mut review = on_fail(agent("review"), "code", 5);
+    review.verdict = true;
+    let r = new_run(vec![agent("code"), review]);
+    let (r, _) = drive(&r, Event::Recover);
+    let round = |r: &Run, finding: &str| {
+        let (r, _) = drive(r, handoff(0));
+        let (r, _) = next(&r, &reject(finding));
+        drive(&r, handoff(1))
+    };
+    let (r, _) = round(&r, "x.rs:1 bug");
+    let (r, _) = round(&r, "x.rs:2 other bug");
+    assert_eq!((r.state, r.steps[0].attempt), (RunState::Running, 2));
+
+    let (p, acts) = round(&r, "x.rs:2  other bug ");
+    assert_eq!(p.state, RunState::Paused);
+    assert_eq!(p.steps[0].attempt, 2, "not returned");
+    assert!(matches!(p.steps[1].state, StepState::Failed { .. }));
+    assert_eq!(kinds(&acts), ["notify"]);
+    let last = p.history.last().expect("history");
+    assert_eq!(
+        (last.event.as_str(), last.detail.as_str()),
+        ("paused", "no progress: identical failure feedback")
+    );
+    // the human decides: Retry runs the failed step again, a replay starts the count anew
+    assert_eq!(kinds(&next(&p, &Event::Retry).1), ["open"]);
+    let replay = Event::Replay {
+        step: 0,
+        feedback: String::new(),
+        now: T0.into(),
+    };
+    assert!(next(&p, &replay).0.steps[0].last_feedback_hash.is_empty());
+}
+
+/// B6: every failure of a command reads `exit code 1`, so the tree tells whether the retry
+/// changed anything.
+#[test]
+fn a_failed_command_is_no_progress_only_on_the_same_tree() {
+    let r = new_run(vec![agent("code"), on_fail(cmd("test", "t"), "code", 5)]);
+    let (r, _) = drive(&r, Event::Recover);
+    let round = |r: &Run, tree: &str| {
+        let (r, _) = next(r, &Event::Tree(tree.into()));
+        let (r, _) = drive(&r, handoff(0));
+        drive(&r, exited(1, 1)).0
+    };
+    let r = round(&r, "t1");
+    let r = round(&r, "t2");
+    assert_eq!((r.state, r.steps[0].attempt), (RunState::Running, 2));
+    let r = round(&r, "t2");
+    assert_eq!((r.state, r.steps[0].attempt), (RunState::Paused, 2));
 }

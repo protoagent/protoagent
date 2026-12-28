@@ -461,6 +461,7 @@ const GITIGNORE: &str = "\
 /assignments/
 /runs/
 /worktrees/
+/step-cache.json
 *.bad
 *.tmp.*
 ";

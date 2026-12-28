@@ -179,6 +179,7 @@ impl Manager {
                     skipped: false,
                     verdict: None,
                     spend: Default::default(),
+                    last_feedback_hash: String::new(),
                 };
                 spec.steps.len()
             ],

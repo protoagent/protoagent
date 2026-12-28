@@ -59,6 +59,41 @@ pub struct Trusted {
     pub roles: BTreeMap<String, Option<TrustedRole>>,
 }
 
+impl Trusted {
+    /// The text of every step script `cmd` names; None if one of them is not here or unreadable.
+    pub(crate) fn scripts_of(&self, cmd: &str) -> Option<BTreeMap<String, &str>> {
+        command_refs(cmd)
+            .map(|rel| {
+                let text = self.scripts.get(rel)?.as_deref()?;
+                Some((rel.to_owned(), text))
+            })
+            .collect()
+    }
+
+    /// The project profile files of `agent`.
+    pub(crate) fn profiles_of(&self, agent: &str) -> BTreeMap<&str, Option<&str>> {
+        self.profiles
+            .iter()
+            .filter(|(rel, text)| {
+                profile_names(rel, text.as_deref())
+                    .iter()
+                    .flatten()
+                    .any(|n| n == agent)
+            })
+            .map(|(rel, text)| (rel.as_str(), text.as_deref()))
+            .collect()
+    }
+}
+
+/// The names an `agents.d` file answers to: its `name` key and its file stem.
+fn profile_names(file: &str, text: Option<&str>) -> [Option<String>; 2] {
+    let parsed = text
+        .and_then(|t| t.parse::<toml::Table>().ok())
+        .and_then(|t| t.get("name")?.as_str().map(str::to_owned));
+    let stem = Path::new(file).file_stem().and_then(|s| s.to_str());
+    [parsed, stem.map(str::to_owned)]
+}
+
 /// Reads `<workdir>/.protoagent/pipelines/<name>.toml` and the scripts under
 /// `.protoagent/steps/` that its `run` steps mention.
 pub fn snapshot(workdir: &Path, name: &str) -> Result<Trusted> {
@@ -179,15 +214,10 @@ fn snapshot_profiles_and_roles(
                 origin_workdir.join(&rel)
             };
             let text = std::fs::read_to_string(&path).ok();
-            let parsed_name = text
-                .as_deref()
-                .and_then(|t| t.parse::<toml::Table>().ok())
-                .and_then(|t| t.get("name")?.as_str().map(str::to_owned));
-            let stem = Path::new(&file_name).file_stem().and_then(|s| s.to_str());
-            let matches_agent = parsed_name
-                .as_deref()
-                .is_some_and(|n| agent_names.contains(n))
-                || stem.is_some_and(|s| agent_names.contains(s));
+            let matches_agent = profile_names(&file_name, text.as_deref())
+                .iter()
+                .flatten()
+                .any(|n| agent_names.contains(n));
             if matches_agent {
                 profiles_snap.insert(rel, text);
             }
@@ -209,12 +239,15 @@ fn step_refs(toml: &str) -> Vec<String> {
         .into_iter()
         .flatten();
     let runs = steps.filter_map(|s| s.get("run")?.as_str());
-    runs.flat_map(|cmd| cmd.split(|c: char| c.is_whitespace() || "'\";&|()<>`".contains(c)))
+    runs.flat_map(command_refs).map(str::to_owned).collect()
+}
+
+/// `.protoagent/steps/...` tokens in one command.
+fn command_refs(cmd: &str) -> impl Iterator<Item = &str> {
+    cmd.split(|c: char| c.is_whitespace() || "'\";&|()<>`".contains(c))
         .filter_map(|tok| tok.find(STEPS).map(|i| &tok[i..]))
         // `..` could point outside steps/; such a token is not a step script
         .filter(|rel| !rel.split('/').any(|seg| seg == ".."))
-        .map(str::to_owned)
-        .collect()
 }
 
 fn record(home: &Path, t: &Trusted) -> PathBuf {

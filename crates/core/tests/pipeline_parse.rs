@@ -238,6 +238,11 @@ requires = ["plan", "check"]
             format!("{head}[[step]]\nid = \"a\"\nrun = \"exit 0\"\nmodel = \"opus\"\n"),
             SpecError::ModelNotAgent(s("a")),
         ),
+        // cacheable on a gate
+        (
+            format!("{head}[[step]]\nid = \"a\"\ngate = \"ok?\"\ncacheable = true\n"),
+            SpecError::CacheableGate(s("a")),
+        ),
         // invalid parallel group name
         (
             format!("{head}[[step]]\nid = \"a\"\nrun = \"exit 0\"\nparallel = \"Bad_Name\"\n"),
@@ -330,4 +335,15 @@ fn max_usd_is_optional_and_positive() {
             "{bad}"
         );
     }
+}
+
+#[test]
+fn cacheable_is_opt_in_and_absent_from_json_by_default() {
+    let toml = "name = \"p\"\n[[step]]\nid = \"a\"\nrun = \"x\"\ncacheable = true\n\
+                [[step]]\nid = \"b\"\nrun = \"y\"\n";
+    let p = parse(toml, &[]).expect("parse");
+    assert!(p.steps[0].cacheable && !p.steps[1].cacheable);
+    let v = serde_json::to_value(&p).expect("json");
+    assert_eq!(v["step"][0]["cacheable"], true);
+    assert!(v["step"][1].get("cacheable").is_none());
 }

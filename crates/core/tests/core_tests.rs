@@ -1005,6 +1005,7 @@ fn project_gitignore_keeps_local_state_out() {
     protoagent_core::store::project_init(&proj.to_string_lossy(), "", "").unwrap();
     let text = std::fs::read_to_string(&p).unwrap();
     assert!(text.contains("/assignments/") && text.contains("/runs/"));
+    assert!(text.contains("/step-cache.json"));
     assert!(!text.contains("roles.json") && !text.contains("pipelines"));
     // the user's edits survive the next open
     std::fs::write(&p, "mine\n").unwrap();

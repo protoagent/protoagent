@@ -82,7 +82,7 @@ pub struct StepMetrics {
 
 /// History events that end a span opened by `started` / `gate`.
 const CLOSE: &[&str] = &[
-    "handoff", "exited", "approved", "rejected", "failed", "skipped",
+    "handoff", "exited", "approved", "rejected", "failed", "skipped", "cached",
 ];
 
 /// Groups a failure detail by its prefix before `:` (or normalized `exit code` / `timeout` /

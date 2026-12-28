@@ -21,7 +21,8 @@ impl Drop for TempIndex {
 }
 
 /// Computes the git tree SHA-1 representing `worktree`'s tracked and non-ignored untracked files
-/// without modifying the worktree's real git index.
+/// without modifying the worktree's real git index. The step cache file is left out: it is written
+/// after a step passes, and a project whose `.gitignore` predates it would see the tree change.
 pub fn fingerprint(worktree: &Path) -> Result<String> {
     use std::os::unix::fs::PermissionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -38,38 +39,39 @@ pub fn fingerprint(worktree: &Path) -> Result<String> {
         dir,
     };
 
+    let git = |args: &[&str]| -> Result<String> {
+        let what = args.join(" ");
+        let out = protoagent_sys::output(
+            Command::new("git")
+                .arg("-C")
+                .arg(worktree)
+                .args(args)
+                .env("GIT_INDEX_FILE", &tmp.path),
+        )
+        .with_context(|| format!("git {what} in {}", worktree.display()))?;
+        ensure!(
+            out.status.success(),
+            "git {what} failed in {}: {}",
+            worktree.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+
     // Populate the temporary index; git leaves the file absent when the tree has zero entries.
-    let add = protoagent_sys::output(
-        Command::new("git")
-            .arg("-C")
-            .arg(worktree)
-            .args(["add", "-A"])
-            .env("GIT_INDEX_FILE", &tmp.path),
-    )
-    .with_context(|| format!("git add -A in {}", worktree.display()))?;
-    ensure!(
-        add.status.success(),
-        "git add -A failed in {}: {}",
-        worktree.display(),
-        String::from_utf8_lossy(&add.stderr).trim()
-    );
-
-    let wt = protoagent_sys::output(
-        Command::new("git")
-            .arg("-C")
-            .arg(worktree)
-            .arg("write-tree")
-            .env("GIT_INDEX_FILE", &tmp.path),
-    )
-    .with_context(|| format!("git write-tree in {}", worktree.display()))?;
-    ensure!(
-        wt.status.success(),
-        "git write-tree failed in {}: {}",
-        worktree.display(),
-        String::from_utf8_lossy(&wt.stderr).trim()
-    );
-
-    let hash = String::from_utf8_lossy(&wt.stdout).trim().to_string();
+    git(&["add", "-A"])?;
+    // not an exclude pathspec of `git add`: that fails when the path is git-ignored
+    let cache = format!(":(glob){}*", super::cache::CACHE_FILE);
+    git(&[
+        "rm",
+        "-q",
+        "-f",
+        "--cached",
+        "--ignore-unmatch",
+        "--",
+        &cache,
+    ])?;
+    let hash = git(&["write-tree"])?;
     if hash.is_empty() {
         bail!(
             "git write-tree produced empty hash in {}",
@@ -158,6 +160,46 @@ mod tests {
         // Gitignored file leaves the hash unchanged.
         std::fs::write(repo.0.join("ignored.log"), "noise\n").expect("ignored");
         assert_eq!(fingerprint(&repo.0).expect("with ignored"), h_dirty);
+    }
+
+    #[test]
+    fn the_step_cache_file_is_not_part_of_the_tree() {
+        let repo = init_repo("step-cache");
+        // a project in a subdirectory of the repository
+        let proj = repo.0.join("app");
+        std::fs::create_dir_all(proj.join(".protoagent")).expect("mkdir");
+        std::fs::write(proj.join(".protoagent/project.json"), "{}").expect("project");
+        std::fs::write(repo.0.join("top.txt"), "v1").expect("top");
+        let h = fingerprint(&proj).expect("before");
+        super::super::cache::StepCache::default()
+            .save(&proj)
+            .expect("save");
+        assert_eq!(fingerprint(&proj).expect("with cache"), h);
+        std::fs::write(repo.0.join("top.txt"), "v2").expect("edit top");
+        assert_ne!(fingerprint(&proj).expect("whole repo"), h);
+    }
+
+    /// git refuses a pathspec that names an ignored path, even to exclude it.
+    #[test]
+    fn an_ignored_step_cache_or_protoagent_dir_still_gives_a_fingerprint() {
+        for (tag, ignore) in [
+            ("cache-ignored", "/.protoagent/step-cache.json\n"),
+            ("dir-ignored", ".protoagent/\n"),
+        ] {
+            let repo = init_repo(tag);
+            std::fs::create_dir_all(repo.0.join(".protoagent")).expect("mkdir");
+            std::fs::write(repo.0.join(".protoagent/project.json"), "{}").expect("project");
+            std::fs::write(repo.0.join(".gitignore"), ignore).expect("gitignore");
+            std::fs::write(repo.0.join("a.txt"), "v1").expect("a");
+            let h = fingerprint(&repo.0).expect("no cache file yet");
+            let cache = super::super::cache::StepCache::default();
+            cache.save(&repo.0).expect("save");
+            assert_eq!(fingerprint(&repo.0).expect("with cache"), h, "{tag}");
+            let file = repo.0.join(super::super::cache::CACHE_FILE);
+            assert!(file.exists(), "{tag}: the file stays on disk");
+            std::fs::write(repo.0.join("a.txt"), "v2").expect("edit a");
+            assert_ne!(fingerprint(&repo.0).expect("edited"), h, "{tag}");
+        }
     }
 
     #[test]

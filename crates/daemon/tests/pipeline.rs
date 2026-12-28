@@ -1904,3 +1904,138 @@ headless = true
     let a = r["steps"][0]["assignment"].as_str().unwrap().to_string();
     wait_for("the session stops", T, || !session_running(&s, &a));
 }
+
+/// Starts `pipeline` and waits until the run is done.
+fn run_to_done(s: &Setup, pipeline: &str) -> Value {
+    let r = conn(s)
+        .run_start(&s.wd, pipeline, "t", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    wait_run(s, &id, "done", |r| r["state"] == "done")
+}
+
+fn cached_from(r: &Value, step: &str) -> Option<String> {
+    let h = r["history"].as_array().unwrap().iter();
+    h.filter(|h| h["step"] == step && h["event"] == "cached")
+        .map(|h| h["detail"].as_str().unwrap().to_string())
+        .next()
+}
+
+/// A `cacheable` step that passed is closed from the cache by the next run on the same tree,
+/// without a session; a replay runs it, and so does an edited script.
+#[test]
+fn cacheable_step_is_reused_until_its_script_changes() {
+    let toml = r#"
+name = "cached"
+
+[[step]]
+id = "gate"
+run = "sh .protoagent/steps/gate.sh"
+cacheable = true
+
+[[step]]
+id = "end"
+run = "true"
+requires = ["gate"]
+"#;
+    let s = setup("pa-pipe-cache", "cached", toml);
+    let pa = s.proj.join(".protoagent");
+    // as written before the cache existed: git sees the cache file; `steps/` is out of the tree,
+    // so the script below changes the key by its text alone
+    std::fs::write(
+        pa.join(".gitignore"),
+        "/assignments/\n/runs/\n/steps/\n*.tmp.*\n",
+    )
+    .unwrap();
+    let count = pa.join("runs/count");
+    let script = format!("echo x >> {}\n", count.display());
+    std::fs::write(pa.join("steps/gate.sh"), &script).unwrap();
+    init_git_repo(&s.proj);
+    let _d = start(&s);
+    let ran = || std::fs::read_to_string(&count).unwrap().lines().count();
+
+    let first = run_to_done(&s, "cached");
+    assert_eq!(cached_from(&first, "gate"), None);
+    assert!(pa.join("step-cache.json").exists());
+    let first_id = first["id"].as_str().unwrap();
+
+    let second = run_to_done(&s, "cached");
+    let second_id = second["id"].as_str().unwrap();
+    assert_eq!(
+        first["tree"], second["tree"],
+        "the cache is not in the tree"
+    );
+    assert_eq!(
+        cached_from(&second, "gate"),
+        Some(format!("from run {first_id}"))
+    );
+    assert_eq!(ran(), 1, "the script did not run again");
+    assert!(second["steps"][0]["assignment"].is_null(), "{second}");
+    assert_eq!(second["steps"][0]["tree"], second["tree"]);
+    let gate = format!("cached·{}: gate", &second_id[..4]);
+    assert_eq!(sessions_named(&s, second_id, &gate).0, 0, "no assignment");
+
+    // the user asks for the step itself: it runs
+    conn(&s).run_replay(&s.wd, second_id, 0, "").unwrap();
+    wait_run(&s, second_id, "replayed", |r| {
+        r["state"] == "done" && r["steps"][0]["assignment"].is_string()
+    });
+    assert_eq!(ran(), 2);
+
+    std::fs::write(pa.join("steps/gate.sh"), format!("{script}# edited\n")).unwrap();
+    let third = run_to_done(&s, "cached");
+    assert_eq!(third["tree"], first["tree"]);
+    assert_eq!(cached_from(&third, "gate"), None);
+    assert_eq!(ran(), 3);
+}
+
+/// A step that changes the tree is not cached: a hit would lose its changes.
+#[test]
+fn cacheable_step_that_edits_the_tree_runs_every_time() {
+    let toml = r#"
+name = "gen"
+
+[[step]]
+id = "gen"
+run = "echo x >> out.txt"
+cacheable = true
+"#;
+    let s = setup("pa-pipe-cache-gen", "gen", toml);
+    init_git_repo(&s.proj);
+    let _d = start(&s);
+    for n in 1..=2 {
+        assert_eq!(cached_from(&run_to_done(&s, "gen"), "gen"), None);
+        let out = std::fs::read_to_string(s.proj.join("out.txt")).unwrap();
+        assert_eq!(out.lines().count(), n);
+    }
+}
+
+/// The cache works, and the tree stays known, with the `.gitignore` the daemon writes (it ignores
+/// the cache file) and in a repository that ignores `.protoagent/` as a whole.
+#[test]
+fn cacheable_step_is_reused_when_git_ignores_the_cache_file() {
+    let toml = r#"
+name = "ign"
+
+[[step]]
+id = "gate"
+run = "echo x >> .protoagent/runs/count"
+cacheable = true
+"#;
+    for root_ignore in ["", ".protoagent/\n"] {
+        let s = setup("pa-pipe-cache-ign", "ign", toml);
+        std::fs::write(s.proj.join(".gitignore"), root_ignore).unwrap();
+        init_git_repo(&s.proj);
+        let _d = start(&s);
+        let first = run_to_done(&s, "ign");
+        let own = std::fs::read_to_string(s.proj.join(".protoagent/.gitignore")).unwrap();
+        assert!(own.contains("/step-cache.json"), "{own}");
+        let second = run_to_done(&s, "ign");
+        assert!(!second["tree"].as_str().unwrap_or("").is_empty());
+        assert_eq!(first["tree"], second["tree"]);
+        let from = format!("from run {}", first["id"].as_str().unwrap());
+        assert_eq!(cached_from(&second, "gate"), Some(from), "{root_ignore:?}");
+        let count = std::fs::read_to_string(s.proj.join(".protoagent/runs/count")).unwrap();
+        assert_eq!(count.lines().count(), 1);
+    }
+}

@@ -50,6 +50,7 @@ it is visible in the built-in terminal, can be attached to, and survives a daemo
 | `Event`, `Action` | `core/src/pipeline/mod.rs` |
 | State machine `next`, `render_prompt`, `STEP_CONTRACT`, `HANDOFF_ALLOW` | `core/src/pipeline/next.rs` |
 | Trust | `core/src/pipeline/trust.rs` |
+| Step cache: `CacheKey`, `StepCache` | `core/src/pipeline/cache.rs` |
 | Retro metrics `aggregate` | `core/src/pipeline/metrics.rs` |
 | Requests, engine thread, watcher | `daemon/src/pipelines.rs` |
 | Step assignments (`assignment_new_step`), `sh` profile | `daemon/src/assignments.rs`, `core/src/profiles.rs` |
@@ -129,6 +130,8 @@ Exactly one of `role` / `agent` / `run` / `gate` specifies the step kind.
   `protoagent handoff --verdict ok|reject --finding "…"` or `--findings-file <run_dir>/findings.json`
   (strictly validated), `handoff` without a verdict fails with `no verdict`, and findings go into
   back-edge feedback;
+- `cacheable = true` — agent, role and run steps, off by default: a pass is reused by later runs
+  (§4.3); on a gate it is a `CacheableGate` error;
 - `sandbox = true|false` — **implemented** (O1b/A5): overrides the profile's `sandbox: Option<bool>`.
 
 **What counts as a step failure:**
@@ -137,7 +140,9 @@ Exactly one of `role` / `agent` / `run` / `gate` specifies the step kind.
 - gate: Reject;
 - any step: an engine action error (`CreateStep`, `OpenStep`, …) becomes `Event::Blocked`.
 
-Failure with `on_fail` loops the run back (target attempt + 1). Without `on_fail`, or when
+Failure with `on_fail` loops the run back (target attempt + 1), unless it repeats the failure of the
+last return to that target: then the run pauses with `no progress: identical failure feedback` (B6,
+§5). Without `on_fail`, or when
 `max_attempts` is exhausted, the run **pauses** (rather than failing): the human chooses retry, skip, or
 abort. Exceeding `max_minutes` (plus held time, §4) marks the run `Failed`, and the current step
 is stopped.
@@ -352,6 +357,35 @@ opencode give tokens and no cost. Therefore `max_usd` works live only for headle
 When `total_usd() - replay_base_usd` exceeds `max_usd`, the run becomes `Failed` with
 `run cost $X exceeded max_usd $Y` in History and its sessions stop.
 
+### 4.3. Step Cache
+
+A step with `cacheable = true` that passed is not run again by a later run (of any pipeline of the
+project) when nothing that decides its result changed. The results are in
+`<project>/.protoagent/step-cache.json`: at most 512, the least recently used dropped first, read
+and written only by the engine thread. A missing or damaged file is an empty cache.
+
+- **Key** (`CacheKey`): the step's `id`, kind (with `agent`, `args`, `prompt`, `mem_max` or the
+  command), `model`, `verdict`, `headless` and `sandbox`; the text of the `.protoagent/steps/`
+  scripts its command names; its role from the run's snapshot; the project `agents.d` file of its
+  agent; `Run.tree` and `Run.base`. The fields that only place the step in its pipeline (`on_fail`,
+  `max_attempts`, `requires`, `timeout`, `parallel`, `join`) are left out, so `issue` and `pr-merge`
+  can share one `gate`. No tree fingerprint or an unreadable script: no key, the step runs.
+- **Not in the key:** the task text, handoffs, environment, tool versions, and profiles outside the
+  project. Do not mark a step whose result depends on them, e.g. a review against `{task}` that must
+  be repeated for another task.
+- **Hit:** before executing `CreateStep` the engine looks the key up and feeds `Event::CacheHit`.
+  `next` closes the step as `Done` without an assignment, on the current tree, with the saved
+  verdict, and logs `cached` / `from run <id>`. `requires` accepts it. It leaves no
+  `handoff-<step>.md`, so later prompts get no `{handoff}` from it.
+- **Record:** when the step's session closes it successfully (a `verdict` step: with `ok`; a human
+  `Skip` does not count). The key is taken as the session is opened and again at the end; if they
+  differ, the step or someone else changed the tree and nothing is saved. A step under way when the
+  daemon restarts is not saved either.
+- **Always runs:** a step the run returned to via `on_fail` (it has feedback, which the key does not
+  cover), and the step a replay starts from.
+- The tree fingerprint leaves the cache file out. New projects ignore it in `.protoagent/.gitignore`;
+  add `/step-cache.json` there in a project created earlier.
+
 ---
 
 ## 5. Types (`core::pipeline`)
@@ -360,7 +394,7 @@ Source of truth is the code: `spec.rs`, `run.rs`, `mod.rs`. Below is what you ne
 `run.json`.
 
 - `Pipeline { name, description, worktree, max_minutes, max_usd, steps }`, `Step { id, kind, timeout,
-  on_fail, max_attempts }`, `StepKind::{Role, Agent, Run, Gate}` (`untagged`).
+  on_fail, max_attempts, cacheable, … }`, `StepKind::{Role, Agent, Run, Gate}` (`untagged`).
 - `parse(toml, roles)` — two passes: first `toml::Table` (errors name the step and field), then
   serde and defaults. `SpecError`: `Toml`, `NoSteps`, `BadId`, `DuplicateId`, `NoKind`, `ManyKinds`,
   `OnFailForward`, `UnknownRole`, `BadTimeout`.
@@ -368,13 +402,13 @@ Source of truth is the code: `spec.rs`, `run.rs`, `mod.rs`. Below is what you ne
   steps, history (≤ 500), created_at, now, held_secs, held_since, replay_base_usd,
   replay_stale }`.
 - `RunState`: `running`, `paused`, `done`, `failed`, `aborted`.
-- `StepRun { attempt, state, pending_input, prev_assignment, spend }`; `StepState` (`state` tag):
+- `StepRun { attempt, state, pending_input, prev_assignment, spend, last_feedback_hash }`; `StepState` (`state` tag):
   `pending`, `starting`, `running`, `gate`, `done`, `failed`.
 - `HistoryItem { at, step, attempt, event, detail }`; events: `started`, `handoff`, `exited`,
   `failed`, `gate`, `approved`, `rejected`, `returned`, `retry`, `skipped`, `paused`, `resumed`,
-  `aborted`, `replayed`, `done`.
+  `aborted`, `replayed`, `cached`, `done`.
 - `Event`: `Handoff`, `Blocked`, `Session`, `Approve`, `Reject`, `Retry`, `Skip`, `Pause`, `Resume`,
-  `Abort`, `Now`, `Recover`, `Replay`, `Spend`. `Action`: `CreateWorktree`, `CreateStep`, `OpenStep`, `Input`, `Stop`,
+  `Abort`, `Now`, `Recover`, `Replay`, `Spend`, `CacheHit`. `Action`: `CreateWorktree`, `CreateStep`, `OpenStep`, `Input`, `Stop`,
   `WriteFeedback`, `Notify`.
 - `next(&Run, &Event) -> (Run, Vec<Action>)` — pure function: no IO or clock access. An event not for
   the current step is a no-op; repeating an event yields the same result as a single event.
@@ -383,6 +417,15 @@ Loop-back on `on_fail`: `WriteFeedback`, steps between the target and current st
 assignment is saved in `prev_assignment`, and restarting re-opens it rather than creating a new one.
 If the target is an agent step, the text "Step `x` failed … Read feedback, fix it, then run `protoagent handoff`"
 is placed into `pending_input`.
+
+**No progress (B6).** The target keeps the hash of the failure that returned the run to it
+(`last_feedback_hash`; whitespace is normalized). When it has been returned to before and the same
+failure comes again, the run pauses instead, with the failed step left for Retry, Skip, or a replay
+with feedback. The reason of a failed `run` step is only `exit code N`, the same for every failure,
+so there the hash covers `Run.tree` too: the run pauses only when the retry changed no file. Without
+a tree (not a git repository) a `run` step is limited by `max_attempts` alone.
+Any other reason is compared by its text alone, so a gate rejected twice with the same (or no) reason
+also pauses the run, even if the tree changed.
 
 ---
 
@@ -518,7 +561,7 @@ run = "git diff --quiet -- .protoagent/ && test -z \"$(git ls-files --others --e
 | Risk | Mitigation |
 |---|---|
 | Agent says "done" but did the wrong thing | verification run steps, exit code decides; gate; later `requires` and `verdict` (verification.md) |
-| Infinite loop | `max_attempts` (default 3), step `timeout`, run `max_minutes` |
+| Infinite loop | `max_attempts` (default 3), pause on identical feedback (§5), step `timeout`, run `max_minutes` |
 | Handoff lost (crash) | durable ack: reply after writing `run.json`; `Recover` |
 | Handoff did not arrive (queue full, agent forgot to call) | **open**: CLI exits 0 silently, no file check — step hangs until timeout (G5, G6 → A2) |
 | Double step start | two-phase `Starting`; `next` ignores events not for the current step; `ensure` under `spawn_lock` |

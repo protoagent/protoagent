@@ -561,6 +561,7 @@ mod tests {
                 skipped: false,
                 verdict: None,
                 spend: Default::default(),
+                last_feedback_hash: String::new(),
             })
             .collect();
         steps[1].verdict = Some(Verdict {

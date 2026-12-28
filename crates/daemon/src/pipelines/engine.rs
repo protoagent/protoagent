@@ -7,6 +7,7 @@ use super::{read_run, Msg};
 use crate::manager::Manager;
 use crate::registry::Status;
 use crossbeam_channel::{unbounded, Receiver, Sender, TrySendError};
+use protoagent_core::pipeline::cache::{CacheEntry, CacheKey, StepCache};
 use protoagent_core::pipeline::{
     self, next, Action, Event, Reading, Run, RunState, StepKind, StepRun, StepState,
 };
@@ -119,6 +120,9 @@ pub(super) struct Engine {
     pending_submits: Vec<(Instant, String)>,
     /// in-memory per-run auto-handoff / reminder tracking for the active agent step
     idle_track: HashMap<PathBuf, IdleTrack>,
+    /// run.json path → keys of its `cacheable` steps as their sessions were opened, by step. Lost
+    /// with the daemon: a step under way then ends without a cache entry
+    cache_starts: HashMap<PathBuf, HashMap<usize, CacheKey>>,
     next_gen: u64,
     runs_json: PathBuf,
     /// internal completion channel (unbounded: bounded by `active` + `deleting` workers)
@@ -146,6 +150,7 @@ impl Engine {
             settling: HashMap::new(),
             pending_submits: Vec::new(),
             idle_track: HashMap::new(),
+            cache_starts: HashMap::new(),
             next_gen: 1,
             runs_json,
             done_rx,
@@ -655,17 +660,80 @@ impl Engine {
             return;
         };
         let (new, acts) = next(run, &ev);
+        let passed = newly_passed(run, &new);
         self.save(path, new);
         if let Some(ack) = ack {
             let _ = ack.try_send(());
+        }
+        for step in passed {
+            self.record_pass(path, step);
         }
         self.dispatch_actions(path, acts);
         if self.active.get(path).is_some_and(over) {
             self.active.remove(path);
             self.idle_track.remove(path);
+            self.cache_starts.remove(path);
             self.settling
                 .insert(path.to_path_buf(), Instant::now() + SETTLE);
             self.save_index();
+        }
+    }
+
+    /// The result of a `cacheable` step about to start, if an earlier run has it.
+    fn cache_hit(&self, path: &Path, step: usize) -> Option<Event> {
+        let run = self.active.get(path)?;
+        if replayed_from(run, step) {
+            return None;
+        }
+        let key = cache_key(run, step)?;
+        let workdir = Path::new(&run.workdir);
+        let mut cache = StepCache::load(workdir);
+        let hit = cache.get(&key)?.clone();
+        if run.pipeline.steps[step].verdict && !hit.verdict.as_ref().is_some_and(|v| v.ok) {
+            return None;
+        }
+        // keeps the new order; without it the entry is only evicted earlier
+        if let Err(e) = cache.save(workdir) {
+            dwarn!("engine", "step cache: {e:#}");
+        }
+        Some(Event::CacheHit {
+            step,
+            from_run: hit.run_id,
+            verdict: hit.verdict,
+        })
+    }
+
+    /// Remembers what a `cacheable` step starts from, see `record_pass`.
+    fn note_cache_start(&mut self, path: &Path, step: usize) {
+        let key = self.active.get(path).and_then(|r| cache_key(r, step));
+        let starts = self.cache_starts.entry(path.to_path_buf()).or_default();
+        match key {
+            Some(k) => starts.insert(step, k),
+            None => starts.remove(&step),
+        };
+    }
+
+    /// Caches a step that passed, unless the tree or its script changed while it ran: the result
+    /// then belongs to neither state, and a hit would lose the step's own changes.
+    fn record_pass(&mut self, path: &Path, step: usize) {
+        let start = (self.cache_starts.get_mut(path)).and_then(|s| s.remove(&step));
+        let (Some(start), Some(run)) = (start, self.active.get(path)) else {
+            return;
+        };
+        if cache_key(run, step).as_ref() != Some(&start) {
+            return;
+        }
+        let workdir = Path::new(&run.workdir);
+        let mut cache = StepCache::load(workdir);
+        cache.insert(CacheEntry {
+            key: start.as_str().to_string(),
+            run_id: run.id.clone(),
+            step_id: run.pipeline.steps[step].id.clone(),
+            verdict: run.steps[step].verdict.clone(),
+            recorded_at: now_rfc3339(),
+        });
+        if let Err(e) = cache.save(workdir) {
+            dwarn!("engine", "step cache: {e:#}");
         }
     }
 
@@ -884,6 +952,16 @@ impl Engine {
         act: Action,
         queued: VecDeque<Action>,
     ) -> StartOutcome {
+        match &act {
+            Action::CreateStep { step, .. } => {
+                if let Some(hit) = self.cache_hit(path, *step) {
+                    self.feed(path, hit);
+                    return StartOutcome::Skipped;
+                }
+            }
+            Action::OpenStep { step, .. } => self.note_cache_start(path, *step),
+            _ => {}
+        }
         let Some(run) = self.active.get(path) else {
             return StartOutcome::Skipped;
         };
@@ -1286,6 +1364,7 @@ impl Engine {
         let run = match self.active.remove(&path) {
             Some(r) => {
                 self.idle_track.remove(&path);
+                self.cache_starts.remove(&path);
                 r
             }
             None => match read_run(&path) {
@@ -1348,6 +1427,54 @@ fn meter_job(path: &Path, run: &Run) -> Option<StepJob> {
         workdir: run.workdir.clone(),
         sessions,
     })
+}
+
+/// The cache key of a `cacheable` step on the run's current tree. None for a step the run went
+/// back to: it has feedback to work on, which the key does not cover.
+fn cache_key(run: &Run, step: usize) -> Option<CacheKey> {
+    if !run.pipeline.steps[step].cacheable || run.steps[step].attempt > 0 {
+        return None;
+    }
+    let exec_dir = if run.worktree.is_empty() {
+        &run.workdir
+    } else {
+        &run.worktree
+    };
+    let snap = pipeline::trust::snapshot_in(
+        Path::new(&run.workdir),
+        Path::new(exec_dir),
+        &run.pipeline.name,
+    )
+    .ok()?;
+    CacheKey::new(run, step, &snap)
+}
+
+/// The user replayed the run from this step, so it has to run again.
+fn replayed_from(run: &Run, step: usize) -> bool {
+    let id = &run.pipeline.steps[step].id;
+    (run.history.iter().rev())
+        .find(|h| h.step == *id && h.event != "started")
+        .is_some_and(|h| h.event == "replayed")
+}
+
+/// `cacheable` steps whose session closed them successfully in the transition `old` → `new`.
+fn newly_passed(old: &Run, new: &Run) -> Vec<usize> {
+    (0..new.steps.len())
+        .filter(|&i| {
+            let s = &new.steps[i];
+            new.pipeline.steps[i].cacheable
+                && !s.skipped
+                && matches!(
+                    s.state,
+                    StepState::Done {
+                        assignment: Some(_),
+                        ..
+                    }
+                )
+                && !matches!(old.steps[i].state, StepState::Done { .. })
+                && (!new.pipeline.steps[i].verdict || s.verdict.as_ref().is_some_and(|v| v.ok))
+        })
+        .collect()
 }
 
 fn needs_tree_capture(ev: &Event) -> bool {
