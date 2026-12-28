@@ -656,6 +656,55 @@ fn retro_agent(r: &protoagent_core::pipeline::Run, fallback: &str) -> String {
     }
 }
 
+/// CLI arguments for a background retro session: Claude runs in `acceptEdits` mode,
+/// gets `--add-dir` for the run directory and run worktree (when distinct from `workdir`),
+/// and gets `--allowedTools Read(//...)` strictly for this run's step log files on local nodes.
+fn retro_args(
+    agent: &str,
+    r: &protoagent_core::pipeline::Run,
+    dir: &str,
+    logs_dir: Option<&std::path::Path>,
+) -> Vec<String> {
+    let kind = AgentKind::from_name(agent);
+    let caps = kind.caps();
+    let mut args = Vec::new();
+    if kind == AgentKind::Claude {
+        args.extend(["--permission-mode".into(), "acceptEdits".into()]);
+    }
+    if caps.pipeline_add_dir {
+        args.extend(["--add-dir".into(), dir.to_string()]);
+        if !r.worktree.is_empty() && r.worktree != r.workdir && r.worktree != dir {
+            args.extend(["--add-dir".into(), r.worktree.clone()]);
+        }
+    }
+    if caps.pipeline_allowed_tools {
+        if let Some(logs) = logs_dir {
+            let mut seen = std::collections::BTreeSet::new();
+            for step in &r.steps {
+                for id in [step.state.assignment(), step.prev_assignment.as_deref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if !id.is_empty() && seen.insert(id) {
+                        let path = logs
+                            .join(format!("{id}.log"))
+                            .to_string_lossy()
+                            .into_owned();
+                        let rule = if path.starts_with('/') {
+                            // Claude Code uses `//` to anchor an absolute path rule.
+                            format!("Read(/{path})")
+                        } else {
+                            format!("Read({path})")
+                        };
+                        args.extend(["--allowedTools".into(), rule]);
+                    }
+                }
+            }
+        }
+    }
+    args
+}
+
 /// Lines of a step session's tail on the run screen.
 const TAIL: u16 = 8;
 
@@ -921,11 +970,11 @@ impl App {
                     let run_id = run.clone();
                     let agent = retro_agent(&r, &self.launch.agent);
                     let headless = AgentKind::from_name(&agent) == AgentKind::Claude;
-                    let args = if headless {
-                        vec!["--permission-mode".into(), "acceptEdits".into()]
-                    } else {
-                        Vec::new()
-                    };
+                    let logs = project
+                        .node
+                        .is_local()
+                        .then(|| protoagent_core::paths::logs_dir(&protoagent_core::paths::home()));
+                    let args = retro_args(&agent, &r, &dir, logs.as_deref());
                     perform(
                         move || {
                             let spec = protoagent_protocol::NewAssignment {
@@ -1742,5 +1791,66 @@ mod tests {
         no_agent.pipeline.steps.clear();
         assert_eq!(retro_agent(&no_agent, "opencode"), "opencode");
         assert_eq!(retro_agent(&no_agent, ""), "claude");
+    }
+
+    #[test]
+    fn retro_args_grants_run_dir_to_claude_only() {
+        let mut run: protoagent_core::pipeline::Run = serde_json::from_str(include_str!(
+            "../../../core/tests/fixtures/pipeline/run-running.json"
+        ))
+        .expect("run-running.json parses");
+        // Include a duplicate and a prev_assignment to verify deduplication and ordering.
+        run.steps[0].prev_assignment = Some("a-prev".into());
+        run.steps[2].prev_assignment = Some("a-plan".into());
+        let logs = std::path::Path::new("/home/user/.protoagent/logs");
+
+        assert_eq!(
+            retro_args("claude", &run, "/tmp/run", Some(logs)),
+            vec![
+                "--permission-mode",
+                "acceptEdits",
+                "--add-dir",
+                "/tmp/run",
+                "--add-dir",
+                "/home/user/proj/.protoagent/worktrees/pa-add-json-flag",
+                "--allowedTools",
+                "Read(//home/user/.protoagent/logs/a-plan.log)",
+                "--allowedTools",
+                "Read(//home/user/.protoagent/logs/a-prev.log)",
+                "--allowedTools",
+                "Read(//home/user/.protoagent/logs/a-code.log)",
+                "--allowedTools",
+                "Read(//home/user/.protoagent/logs/a-lint.log)",
+                "--allowedTools",
+                "Read(//home/user/.protoagent/logs/a-test.log)",
+            ]
+        );
+
+        // Remote node: no local log Read rules.
+        assert_eq!(
+            retro_args("claude", &run, "/tmp/run", None),
+            vec![
+                "--permission-mode",
+                "acceptEdits",
+                "--add-dir",
+                "/tmp/run",
+                "--add-dir",
+                "/home/user/proj/.protoagent/worktrees/pa-add-json-flag",
+            ]
+        );
+
+        // Empty or workdir-equal worktree is not passed as a redundant --add-dir.
+        run.worktree.clear();
+        assert_eq!(
+            retro_args("claude", &run, "/tmp/run", None),
+            vec!["--permission-mode", "acceptEdits", "--add-dir", "/tmp/run"]
+        );
+        run.worktree = run.workdir.clone();
+        assert_eq!(
+            retro_args("claude", &run, "/tmp/run", None),
+            vec!["--permission-mode", "acceptEdits", "--add-dir", "/tmp/run"]
+        );
+
+        assert!(retro_args("opencode", &run, "/tmp/run", Some(logs)).is_empty());
     }
 }

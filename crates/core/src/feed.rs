@@ -243,6 +243,29 @@ fn parse_attached_line(line: &str) -> Option<UserAttachment> {
     })
 }
 
+/// Unwraps Claude's slash-command XML envelope (`<command-message>…</command-message>`,
+/// `<command-name>/cmd</command-name>`, optional `<command-args>…</command-args>`) into
+/// the plain `/cmd args` text shown in the feed. Only triggers when the trimmed text starts
+/// with `<command-message>` or `<command-name>`.
+fn unwrap_command_xml(text: &str) -> Option<String> {
+    let trimmed = text.trim_start();
+    if !(trimmed.starts_with("<command-message>") || trimmed.starts_with("<command-name>")) {
+        return None;
+    }
+    let tag = |name: &str| {
+        let open = format!("<{name}>");
+        let start = trimmed.find(&open)? + open.len();
+        let end = trimmed[start..].find(&format!("</{name}>"))? + start;
+        Some(trimmed[start..end].trim())
+    };
+    let name = tag("command-name")?;
+    if name.is_empty() {
+        return None;
+    }
+    let args = tag("command-args").unwrap_or_default();
+    Some(format!("{name} {args}").trim().to_string())
+}
+
 fn decoded_base64_len(b64: &str) -> u64 {
     let clean: usize = b64.bytes().filter(|b| !b.is_ascii_whitespace()).count();
     if clean == 0 {
@@ -572,8 +595,9 @@ impl Feed {
                     }
                     Value::String(text) => {
                         let (clean, attachments) = extract_attached_lines(text);
+                        let text = unwrap_command_xml(clean).unwrap_or_else(|| clean.to_string());
                         self.push_item(Item::User {
-                            text: clean.to_string(),
+                            text,
                             uuid: s(&ev["uuid"]),
                             attachments,
                         });
@@ -583,7 +607,7 @@ impl Feed {
                             .or_else(|| parse_structured_patch(&ev["toolUseResult"]))
                             .unwrap_or_default();
                         let mut last_tool_use_id: Option<&str> = None;
-                        let mut user_texts: Vec<&str> = Vec::new();
+                        let mut user_texts: Vec<std::borrow::Cow<'_, str>> = Vec::new();
                         let mut user_attachments: Vec<UserAttachment> = Vec::new();
                         for b in blocks {
                             match b["type"].as_str() {
@@ -619,7 +643,10 @@ impl Feed {
                                         let (clean, atts) = extract_attached_lines(text);
                                         user_attachments.extend(atts);
                                         if !clean.is_empty() {
-                                            user_texts.push(clean);
+                                            user_texts.push(unwrap_command_xml(clean).map_or(
+                                                std::borrow::Cow::Borrowed(clean),
+                                                std::borrow::Cow::Owned,
+                                            ));
                                         }
                                     }
                                 }
@@ -892,7 +919,8 @@ impl Feed {
             STDERR_TYPE => self.push_item(Item::Notice {
                 text: s(&ev["text"]),
             }),
-            "system" | "stream_event" | "control_response" | "rate_limit_event" => {}
+            "system" | "stream_event" | "control_response" | "rate_limit_event"
+            | "tool_progress" => {}
             _ => self.push_item(Item::Unknown(line.to_string())),
         }
     }
@@ -2035,5 +2063,78 @@ mod tests {
         let snap_bytes = stream.snapshot();
         assert!(stream.push(&snap_bytes));
         assert!(stream.items_rev() > before_snap);
+    }
+
+    #[test]
+    fn unwraps_claude_command_xml_in_user_events() {
+        let mut feed = Feed::default();
+        let envelope = "<command-message>pr-merger</command-message>\n<command-name>/pr-merger</command-name>\n<command-args>слей все открытые пр</command-args>";
+
+        // String content form
+        feed.apply(
+            &serde_json::json!({
+                "type": "user",
+                "uuid": "u1",
+                "message": { "content": envelope }
+            })
+            .to_string(),
+        );
+        // Array content form
+        feed.apply(
+            &serde_json::json!({
+                "type": "user",
+                "uuid": "u2",
+                "message": { "content": [{ "type": "text", "text": envelope }] }
+            })
+            .to_string(),
+        );
+        // Without <command-args>
+        feed.apply(
+            &serde_json::json!({
+                "type": "user",
+                "uuid": "u3",
+                "message": { "content": "<command-name>/effort</command-name>" }
+            })
+            .to_string(),
+        );
+        // Empty <command-name> is left untouched
+        let empty = "<command-name></command-name>";
+        feed.apply(
+            &serde_json::json!({
+                "type": "user",
+                "uuid": "u4",
+                "message": { "content": empty }
+            })
+            .to_string(),
+        );
+        // Plain prose mentioning <command-name> is untouched
+        let prose = "why did it print <command-name>/pr-merger</command-name>?";
+        feed.apply(
+            &serde_json::json!({
+                "type": "user",
+                "uuid": "u5",
+                "message": { "content": prose }
+            })
+            .to_string(),
+        );
+
+        let texts: Vec<&str> = feed
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::User { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "/pr-merger слей все открытые пр",
+                "/pr-merger слей все открытые пр",
+                "/effort",
+                empty,
+                prose,
+            ]
+        );
     }
 }
