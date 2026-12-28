@@ -663,7 +663,6 @@ impl OutMuxShard {
                     finish_entry(entry, &mut pending_exits);
                 }
                 #[cfg(test)]
-                #[cfg(test)]
                 active.store(entries.len(), Ordering::Release);
             }
 
