@@ -73,6 +73,18 @@ BODY_FILE="$RUN_DIR/pr-body.md"
             cat "$RUN_DIR/handoff-review.md"
             echo ""
         fi
+        if [ -f "$RUN_DIR/handoff-audit-claude.md" ]; then
+            echo "## Audit (Claude)"
+            echo ""
+            cat "$RUN_DIR/handoff-audit-claude.md"
+            echo ""
+        fi
+        if [ -f "$RUN_DIR/handoff-audit-agy.md" ]; then
+            echo "## Audit (Agy)"
+            echo ""
+            cat "$RUN_DIR/handoff-audit-agy.md"
+            echo ""
+        fi
     fi
     echo "---"
     echo "Pipeline: \`feature-wave\` · Base: \`${BASE_SHA:0:12}\` · Tree: \`${TREE_SHA:0:12}\`"

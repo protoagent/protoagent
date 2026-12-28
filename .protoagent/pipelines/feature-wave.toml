@@ -1,5 +1,5 @@
 name = "feature-wave"
-description = "implement -> gate (CI) -> review (verdict) -> approve -> PR"
+description = "implement -> gate (CI) -> parallel audit (claude + agy) -> approve -> PR"
 worktree = true
 max_minutes = 180
 
@@ -25,10 +25,12 @@ on_fail = "implement"
 max_attempts = 3
 
 [[step]]
-id = "review"
+id = "audit-claude"
 agent = "claude"
 headless = true
 args = ["--model", "opus", "--permission-mode", "bypassPermissions"]
+parallel = "audit"
+join = "all_ok"
 sandbox = true
 verdict = true
 requires = ["gate"]
@@ -39,16 +41,34 @@ prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md
 Review `git diff {base}` against {task} and {handoff} in two passes:
 Pass 1 (spec & scope): task/contract solved, no scope creep, affected docs updated, no dead code.
 Pass 2 (invariants & lessons): lock order, turn.rs single owner, protocol wire tests / is_unknown_request / serde(default), non-lock unwrap(), unsafe soundness (not just comment presence), regression tests, UI tokens/snapshots.
-Do not modify repository files; write concise notes only to {run_dir}/handoff-review.md, then finish with `protoagent handoff --verdict ok` or `protoagent handoff --verdict reject --finding "..."`."""
+Do not modify repository files; write concise notes only to {run_dir}/handoff-audit-claude.md, then finish with `protoagent handoff --verdict ok` or `protoagent handoff --verdict reject --finding "..."`."""
+
+[[step]]
+id = "audit-agy"
+agent = "agy"
+headless = true
+parallel = "audit"
+join = "all_ok"
+sandbox = true
+verdict = true
+requires = ["gate"]
+timeout = "30m"
+on_fail = "implement"
+max_attempts = 2
+prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md.
+Review `git diff {base}` against {task} and {handoff} in two passes:
+Pass 1 (spec & scope): task/contract solved, no scope creep, affected docs updated, no dead code.
+Pass 2 (invariants & lessons): lock order, turn.rs single owner, protocol wire tests / is_unknown_request / serde(default), non-lock unwrap(), unsafe soundness (not just comment presence), regression tests, UI tokens/snapshots.
+Do not modify repository files; write concise notes only to {run_dir}/handoff-audit-agy.md, then finish with `protoagent handoff --verdict ok` or `protoagent handoff --verdict reject --finding "..."`."""
 
 [[step]]
 id = "approve"
-gate = "CI gate and review verdict are green. Approve to commit, push, and open a PR?"
-requires = ["gate", "review"]
+gate = "CI gate and both audits (claude + agy) are green. Approve to commit, push, and open a PR?"
+requires = ["gate", "audit-claude", "audit-agy"]
 
 [[step]]
 id = "pr"
 run = ".protoagent/steps/pr.sh"
 sandbox = false
-requires = ["gate", "review", "approve"]
+requires = ["gate", "audit-claude", "audit-agy", "approve"]
 timeout = "5m"
