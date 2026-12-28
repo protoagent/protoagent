@@ -152,7 +152,23 @@ const IDLE_DETACH: std::time::Duration = std::time::Duration::from_secs(300);
 /// next `update` (each update is followed by a view, which draws every pane's current state).
 /// Panes printing at once then wake the UI once per frame, not once per pane.
 /// Holds when it was raised (ms since `EPOCH`, + 1), 0 = clear.
+#[cfg(not(test))]
 static REDRAW: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(not(test))]
+fn redraw_flag() -> &'static AtomicU64 {
+    &REDRAW
+}
+
+/// Each test thread has its own flag: the tests run in parallel, and one that raised or cleared
+/// a shared flag failed the others.
+#[cfg(test)]
+fn redraw_flag() -> &'static AtomicU64 {
+    thread_local! {
+        static FLAG: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+    }
+    FLAG.with(|f| *f)
+}
 
 /// A queued redraw older than this is taken as lost (its pane closed with the message in
 /// flight): the next pane sends its own instead of waiting for an unrelated message.
@@ -169,17 +185,17 @@ fn now_ms() -> u64 {
 
 /// Called on redraw/frame paths: the view after it draws what the workers fed so far.
 pub fn redraw_queued_done() {
-    REDRAW.store(0, Ordering::Relaxed);
+    redraw_flag().store(0, Ordering::Relaxed);
 }
 
 #[cfg(test)]
 pub(crate) fn redraw_is_queued() -> bool {
-    REDRAW.load(Ordering::Relaxed) != 0
+    redraw_flag().load(Ordering::Relaxed) != 0
 }
 
 #[cfg(test)]
 pub(crate) fn queue_redraw_for_test() {
-    REDRAW.store(now_ms(), Ordering::Relaxed);
+    redraw_flag().store(now_ms(), Ordering::Relaxed);
 }
 
 /// Bounded capacity of each terminal worker's UI message channel.
@@ -227,7 +243,7 @@ fn send_output(tx: &WorkerTx, key: &SessionKey) -> bool {
     if tx.output_pending.load(Ordering::Acquire) {
         return false;
     }
-    let (now, raised) = (now_ms(), REDRAW.load(Ordering::Relaxed));
+    let (now, raised) = (now_ms(), redraw_flag().load(Ordering::Relaxed));
     let free = raised == 0 || now.saturating_sub(raised) > REDRAW_LOST_MS;
     if !free {
         return false;
@@ -239,7 +255,7 @@ fn send_output(tx: &WorkerTx, key: &SessionKey) -> bool {
     {
         return false;
     }
-    if REDRAW
+    if redraw_flag()
         .compare_exchange(raised, now, Ordering::Relaxed, Ordering::Relaxed)
         .is_err()
     {
@@ -251,7 +267,8 @@ fn send_output(tx: &WorkerTx, key: &SessionKey) -> bool {
         Err(tokio::sync::mpsc::error::TrySendError::Full(_))
         | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
             tx.output_pending.store(false, Ordering::Release);
-            let _ = REDRAW.compare_exchange(now, raised, Ordering::Relaxed, Ordering::Relaxed);
+            let _ =
+                redraw_flag().compare_exchange(now, raised, Ordering::Relaxed, Ordering::Relaxed);
             false
         }
     }

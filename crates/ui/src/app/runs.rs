@@ -1,5 +1,9 @@
 //! Pipeline runs: the run screen's actions and the Pipelines tab. Daemon calls run in `perform`.
 
+mod task;
+pub(crate) use task::task_editor_id;
+pub use task::TaskMsg;
+
 use crate::*;
 use protoagent_core::agent::AgentKind;
 use protoagent_core::pipeline::Pipeline;
@@ -105,8 +109,8 @@ pub enum RunMsg {
     Select(String),
     /// Pipelines tab: the sidebar's search
     Filter(String),
-    /// Pipelines tab: the task of the next run
-    Task(String),
+    /// Pipelines tab: the composer of the next run's task
+    Task(TaskMsg),
     /// `trust`: the human confirmed the commands of the trust modal
     Start {
         project: ProjectKey,
@@ -196,7 +200,14 @@ pub struct RunsUi {
     pub pipeline: Option<String>,
     /// search text of the pipelines sidebar
     pub filter: String,
-    pub task: String,
+    /// the next run's task
+    pub task_editor: iced::widget::text_editor::Content,
+    /// the selected row of the task's `/` and `@` popover
+    pub task_complete_idx: usize,
+    /// the token whose popover Esc closed (`Query::raw_key`)
+    pub task_dismissed: Option<String>,
+    /// what `@` offers: a project and its files, empty until they are listed
+    pub task_files: Option<(ProjectKey, Vec<String>)>,
     /// a `RunStart` is on its way
     pub starting: bool,
     /// the last lines of the step session the run screen shows: (session id, lines)
@@ -232,7 +243,10 @@ impl Default for RunsUi {
             sel: None,
             pipeline: None,
             filter: String::new(),
-            task: String::new(),
+            task_editor: Default::default(),
+            task_complete_idx: 0,
+            task_dismissed: None,
+            task_files: None,
             starting: false,
             tail: (String::new(), Vec::new()),
             tail_tries: 0,
@@ -992,10 +1006,7 @@ impl App {
                 self.runs.filter = q;
                 Task::none()
             }
-            RunMsg::Task(t) => {
-                self.runs.task = t;
-                Task::none()
-            }
+            RunMsg::Task(m) => self.handle_task(m),
             RunMsg::Start {
                 project,
                 pipeline,
@@ -1003,7 +1014,10 @@ impl App {
             } => {
                 self.modal = None;
                 self.runs.starting = true;
-                let (d, task) = (Daemon::for_node(&project.node), self.runs.task.clone());
+                let (d, task) = (
+                    Daemon::for_node(&project.node),
+                    self.runs.task_editor.text(),
+                );
                 let (path, name) = (project.path.clone(), pipeline.clone());
                 let headless = self.prefs.headless_steps;
                 perform(
@@ -1035,7 +1049,7 @@ impl App {
                 self.runs.starting = false;
                 match result {
                     Ok(id) => {
-                        self.runs.task.clear();
+                        self.runs.set_task("");
                         self.push_event(&format!("started a {pipeline} run"), None);
                         let refresh = self.refresh(&project);
                         Task::done(Msg::View(ViewMsg::OpenRun(project, id))).chain(refresh)

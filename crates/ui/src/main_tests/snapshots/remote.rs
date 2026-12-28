@@ -202,6 +202,42 @@ fn project_pipelines() {
     check("project-pipelines-parallel", &app);
 }
 
+/// The task composer with a grown editor, and with its `/` popover over the graph.
+#[test]
+fn project_pipelines_composer() {
+    use crate::app::TaskMsg;
+    let mut app = live(Screen::Home);
+    let (p, _) = busiest(&app);
+    if let Some(st) = app.states.get_mut(&p) {
+        st.pipelines = vec![("parallel-audit".into(), Ok(audit()))];
+        st.config.skills.clear();
+        st.commands = [
+            ("design", "Interactive UI design work"),
+            ("epic-spec", "Plan and track a multi-PR feature"),
+            ("release", "Prepare, merge, tag, and publish a release"),
+        ]
+        .map(
+            |(name, description)| protoagent_core::project::ProjectCommand {
+                name: name.into(),
+                kind: "skill".into(),
+                description: description.into(),
+                ..Default::default()
+            },
+        )
+        .into();
+    }
+    app.project_tab = ProjectTab::Pipelines;
+    app.screen = Screen::Project(p.clone());
+    let text = "Follow /epic-spec for @crates/ui/src/views/run.rs:\n\n\
+                - keep the graph above the fold\n- add tests\n\n";
+    let _ = app.handle(Msg::Run(RunMsg::Task(TaskMsg::FileLoaded(Ok(text.into())))));
+    let end =
+        iced::widget::text_editor::Action::Move(iced::widget::text_editor::Motion::DocumentEnd);
+    let _ = app.handle(Msg::Run(RunMsg::Task(TaskMsg::Edit(p.clone(), end))));
+    let _ = app.handle(Msg::Run(RunMsg::Task(TaskMsg::Insert(p, '/'))));
+    check("project-pipelines-composer", &app);
+}
+
 /// The parallel audit preset with a limit.
 fn audit() -> protoagent_core::pipeline::Pipeline {
     use protoagent_ui_lib::pipeline_studio::PipelinePreset;

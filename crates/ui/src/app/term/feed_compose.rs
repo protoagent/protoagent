@@ -26,11 +26,11 @@ impl App {
                         t.complete_idx = 0;
                         t.complete_dismissed = None;
                     }
-                    let q = crate::views::feed::composer::active_query(&t.draft_editor);
-                    let wm = matches!(q, Some(crate::views::feed::composer::Query::Slash { .. }))
+                    let q = crate::views::prompt::active_query(&t.draft_editor);
+                    let wm = matches!(q, Some(crate::views::prompt::Query::Slash { .. }))
                         && t.models.is_empty()
                         && t.commands.is_empty();
-                    let wf = matches!(q, Some(crate::views::feed::composer::Query::File { .. }))
+                    let wf = matches!(q, Some(crate::views::prompt::Query::File { .. }))
                         && !t.files_loaded;
                     if wf {
                         t.files_loaded = true;
@@ -64,9 +64,7 @@ impl App {
                 if let Some(t) = self.ws.terms.get_mut(&session) {
                     let count = crate::views::feed::composer::candidate_count(t);
                     if count > 0 {
-                        let cur = t.complete_idx.min(count - 1) as isize;
-                        let next = (cur + delta as isize).rem_euclid(count as isize) as usize;
-                        t.complete_idx = next;
+                        t.complete_idx = crate::views::prompt::step(t.complete_idx, count, delta);
                     }
                 }
                 Task::none()
@@ -86,8 +84,7 @@ impl App {
             TermMsg::FeedCompleteDismiss(session) => {
                 if let Some(t) = self.ws.terms.get_mut(&session) {
                     t.complete_dismissed =
-                        crate::views::feed::composer::active_query(&t.draft_editor)
-                            .map(|q| q.raw_key());
+                        crate::views::prompt::active_query(&t.draft_editor).map(|q| q.raw_key());
                 }
                 Task::none()
             }

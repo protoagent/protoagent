@@ -232,9 +232,10 @@ impl App {
             }
             NavMsg::PickFolder => {
                 let start = self.default_project_parent();
-                Task::perform(pick_folder("Open project folder", Some(start)), |r| {
-                    Msg::Nav(NavMsg::FolderPicked(r))
-                })
+                Task::perform(
+                    pick_path("Open project folder", Some(start), PickKind::Folder),
+                    |r| Msg::Nav(NavMsg::FolderPicked(r)),
+                )
             }
             // a folder of this machine
             NavMsg::FolderPicked(Ok(path)) => {
