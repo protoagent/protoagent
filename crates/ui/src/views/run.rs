@@ -59,6 +59,15 @@ fn term<'a>(lines: &[(String, bool)]) -> El<'a> {
 }
 
 pub(super) fn run_screen<'a>(app: &'a App, p: &'a ProjectState, run: &str) -> El<'a> {
+    run_screen_opt(app, p, run, true)
+}
+
+/// Renders a pipeline run inline inside the project's `Pipelines` tab (no outer scroll/padding).
+pub(super) fn run_inline<'a>(app: &'a App, p: &'a ProjectState, run: &str) -> El<'a> {
+    run_screen_opt(app, p, run, false)
+}
+
+fn run_screen_opt<'a>(app: &'a App, p: &'a ProjectState, run: &str, wrap_scroll: bool) -> El<'a> {
     let back = Msg::Nav(NavMsg::OpenProject(p.key()));
     let Some(r) = p.runs.iter().find(|r| r.id == run) else {
         return state_block(Block::Empty {
@@ -76,7 +85,7 @@ pub(super) fn run_screen<'a>(app: &'a App, p: &'a ProjectState, run: &str) -> El
             Msg::Run(RunMsg::Back {
                 project: p.key(),
                 pipeline: r.pipeline.name.clone(),
-            })
+            }),
         ),
         t("/", T_META, FG_3),
         id(r.pipeline.name.clone(), FG_3),
@@ -173,7 +182,12 @@ pub(super) fn run_screen<'a>(app: &'a App, p: &'a ProjectState, run: &str) -> El
     if let Some(mf) = merged_findings_card(app, p, r) {
         col = col.push(mf);
     }
-    components::scroll(col.push(now_row).padding(SP5).width(Length::Fill))
+    let col = col.push(now_row).width(Length::Fill);
+    if wrap_scroll {
+        components::scroll(col.padding(SP5))
+    } else {
+        col.into()
+    }
 }
 
 /// Pipeline Studio `3B`: Merged Findings panel with consensus/client filter chips and triage.

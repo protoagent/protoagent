@@ -235,6 +235,8 @@ pub struct RunsUi {
     /// Run ids currently generating `retro.md` mapped to their spawned session id
     /// (`None` while `AssignmentNew` is still in flight).
     pub retro_generating: BTreeMap<String, Option<String>>,
+    /// Pipeline run rendered inline inside the project's `Pipelines` tab.
+    pub open_run: Option<(ProjectKey, String)>,
 }
 
 impl Default for RunsUi {
@@ -261,6 +263,7 @@ impl Default for RunsUi {
             over_tab: OverTab::default(),
             run_filter: RunFilter::default(),
             retro_generating: BTreeMap::new(),
+            open_run: None,
         }
     }
 }
@@ -1041,6 +1044,7 @@ impl App {
             },
             RunMsg::Back { project, pipeline } => {
                 self.project_tab = ProjectTab::Pipelines;
+                self.runs.open_run = None;
                 self.runs.clear_preview();
                 self.runs.pipeline = Some(pipeline);
                 Task::done(Msg::Nav(NavMsg::OpenProject(project)))
@@ -1362,9 +1366,23 @@ impl App {
             return Some((p, p.runs.iter().find(|r| r.id == *id)?));
         }
         if self.screen == Screen::Terminal {
-            let (key, id) = self.ws.focused_key()?.run_key()?;
-            let p = self.states.get(&key)?;
-            return Some((p, p.runs.iter().find(|r| r.id == id)?));
+            if let Some((key, id)) = self.ws.focused_key().and_then(SessionKey::run_key) {
+                let p = self.states.get(&key)?;
+                return Some((p, p.runs.iter().find(|r| r.id == id)?));
+            }
+        }
+        if self.project_tab == ProjectTab::Pipelines {
+            if let Some((ref rk, ref rid)) = self.runs.open_run {
+                let active_proj = match &self.screen {
+                    Screen::Project(k) => Some(k.clone()),
+                    Screen::Terminal => self.ws.focused_key().and_then(SessionKey::project_key),
+                    _ => None,
+                };
+                if active_proj.as_ref() == Some(rk) {
+                    let p = self.states.get(rk)?;
+                    return Some((p, p.runs.iter().find(|r| r.id == *rid)?));
+                }
+            }
         }
         None
     }
