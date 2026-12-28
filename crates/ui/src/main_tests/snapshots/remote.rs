@@ -625,6 +625,150 @@ fn run_over_summary() {
     check("run-over-summary", &app);
 }
 
+#[test]
+fn run_detail_selected() {
+    use protoagent_core::pipeline::StepResult;
+
+    let mut app = live(Screen::Home);
+    let (p, _) = busiest(&app);
+    let run = aborted_feature_wave();
+    let id = run.id.clone();
+    if let Some(st) = app.states.get_mut(&p) {
+        st.run_files.insert(
+            id.clone(),
+            data::RunFiles {
+                task: "Implement feature wave".into(),
+                handoff: String::new(),
+                summary: String::new(),
+                retro: String::new(),
+                docs: vec![
+                    (
+                        "handoff-implement.md".into(),
+                        "/tmp/run/handoff-implement.md".into(),
+                    ),
+                    (
+                        "handoff-review.md".into(),
+                        "/tmp/run/handoff-review.md".into(),
+                    ),
+                    ("task.md".into(), "/tmp/run/task.md".into()),
+                ],
+            },
+        );
+        st.step_results.insert(
+            "fw-impl".into(),
+            StepResult {
+                subtype: "success".into(),
+                is_error: false,
+                cost_usd: 12.8517,
+                turns: 12,
+                secs: 210,
+                denials: 0,
+            },
+        );
+        st.step_results.insert(
+            "fw-rev".into(),
+            StepResult {
+                subtype: "success".into(),
+                is_error: false,
+                cost_usd: 4.5303,
+                turns: 8,
+                secs: 480,
+                denials: 0,
+            },
+        );
+        st.runs = vec![run];
+    }
+    app.runs.sel = Some(0);
+    app.runs.tail = (
+        "fw-impl".into(),
+        vec![
+            ("$ cargo test -p protoagent-core".into(), false),
+            (
+                "test pipeline::tests::replay_from_step ... ok".into(),
+                false,
+            ),
+            ("test result: ok. 42 passed; 0 failed".into(), true),
+        ],
+    );
+    app.screen = Screen::Run(p, id);
+    check("run-detail-selected", &app);
+}
+
+#[test]
+fn run_live_monitoring() {
+    use protoagent_core::pipeline::Run;
+
+    let mut app = live(Screen::Home);
+    let (p, _) = busiest(&app);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../core/tests/fixtures/pipeline/run-running.json");
+    let text = std::fs::read_to_string(&path).expect("run-running.json fixture exists");
+    let active: Run = serde_json::from_str(&text).expect("run-running.json parses");
+    let active_id = active.id.clone();
+    let mut prev = aborted_feature_wave();
+    prev.pipeline.name = active.pipeline.name.clone();
+    if let Some(st) = app.states.get_mut(&p) {
+        st.run_files.insert(
+            active_id.clone(),
+            data::RunFiles {
+                task: "Add --json flag to status".into(),
+                handoff: String::new(),
+                summary: String::new(),
+                retro: String::new(),
+                docs: vec![
+                    ("task.md".into(), "/tmp/run/task.md".into()),
+                    ("handoff-plan.md".into(), "/tmp/run/handoff-plan.md".into()),
+                ],
+            },
+        );
+        st.runs = vec![active, prev];
+    }
+    app.screen = Screen::Run(p, active_id);
+    check("run-live-monitoring", &app);
+}
+
+#[test]
+fn run_docs_inline() {
+    let mut app = live(Screen::Home);
+    let (p, _) = busiest(&app);
+    let run = aborted_feature_wave();
+    let id = run.id.clone();
+    if let Some(st) = app.states.get_mut(&p) {
+        st.run_files.insert(
+            id.clone(),
+            data::RunFiles {
+                task: "Implement feature wave".into(),
+                handoff: String::new(),
+                summary: String::new(),
+                retro: String::new(),
+                docs: vec![
+                    (
+                        "handoff-implement.md".into(),
+                        "/tmp/run/handoff-implement.md".into(),
+                    ),
+                    (
+                        "handoff-review.md".into(),
+                        "/tmp/run/handoff-review.md".into(),
+                    ),
+                    ("task.md".into(), "/tmp/run/task.md".into()),
+                ],
+            },
+        );
+        st.runs = vec![run];
+    }
+    app.runs.over_tab = crate::app::OverTab::Docs;
+    app.runs.doc_open = Some((
+        "handoff-implement.md".into(),
+        "/tmp/run/handoff-implement.md".into(),
+    ));
+    app.runs.doc_body = Some(Ok(
+        "# Handoff: implement\n\n## What changed\n- Enlarged PipelineGraph nodes to 168x82.\n- Added pill-backed on_fail return arcs with 28px lane spacing.\n- Unified live and finished run workspace tabs with inline document preview.\n\n## Tests\n- cargo test -p protoagent-ui --bin protoagent-ui snapshots\n"
+            .into(),
+    ));
+    app.screen = Screen::Run(p, id);
+    check("run-docs-inline", &app);
+}
+
 /// Pipelines tab with one active run and two finished/aborted runs piling up.
 #[test]
 fn project_pipelines_cleanup() {

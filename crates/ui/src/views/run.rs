@@ -1,6 +1,7 @@
 //! The run screen and the project's Pipelines tab (docs/ui/mockup/pipeline.html).
 
 mod task;
+mod workspace;
 
 use super::project::{run_row_opt, run_state, run_title};
 use super::*;
@@ -20,8 +21,6 @@ use theme::{
     FG, FG_2, FG_3, RAISED, R_L, SP1, SP2, SP3, SP4, SP5, SP_S, T_BODY, T_META, T_PAGE, T_TITLE,
 };
 
-/// Width of the history column beside the panel (`.now` of the mockup).
-const SIDE_W: f32 = 360.0;
 /// Width of the pipelines sidebar.
 const LIST_W: f32 = 250.0;
 /// Width of a field's name in the Step Inspector.
@@ -69,7 +68,7 @@ pub(super) fn run_screen<'a>(app: &'a App, p: &'a ProjectState, run: &str) -> El
     };
     let now = data::now_secs();
     let v = pv::run_view(r, now);
-    let crumb = row![
+    let mut crumb = row![
         components::area(
             t("Pipelines", T_META, FG_3),
             false,
@@ -83,6 +82,9 @@ pub(super) fn run_screen<'a>(app: &'a App, p: &'a ProjectState, run: &str) -> El
     ]
     .spacing(SP2)
     .align_y(Alignment::Center);
+    if let Some(switcher) = workspace::run_switcher(p, r, now) {
+        crumb = crumb.push(space::horizontal()).push(switcher);
+    }
     let st = run_state(v.state);
     let mut meta = row![
         row![
@@ -137,6 +139,35 @@ pub(super) fn run_screen<'a>(app: &'a App, p: &'a ProjectState, run: &str) -> El
         RunState::Done | RunState::Aborted | RunState::Failed
     );
     if is_over {
+        if let Some(task_text) = p
+            .run_files
+            .get(&r.id)
+            .map(|f| f.task.trim())
+            .filter(|t| !t.is_empty())
+        {
+            acts = acts.push(btn(
+                "Run again",
+                Kind::Quiet,
+                false,
+                None,
+                Msg::Run(RunMsg::ToggleNewRun {
+                    prefill: Some(task_text.to_string()),
+                }),
+            ));
+        }
+    }
+    acts = acts.push(btn(
+        if app.runs.new_run_open {
+            "Close composer"
+        } else {
+            "+ New run"
+        },
+        Kind::Quiet,
+        false,
+        None,
+        Msg::Run(RunMsg::ToggleNewRun { prefill: None }),
+    ));
+    if is_over {
         acts = acts.push(btn(
             "Delete run…",
             Kind::Danger,
@@ -157,23 +188,82 @@ pub(super) fn run_screen<'a>(app: &'a App, p: &'a ProjectState, run: &str) -> El
     .spacing(SP3);
 
     let nodes = pv::nodes(r, now);
-    let graph = components::pipeline_graph(&nodes, &pv::arcs(r), app.runs.sel, |i| {
+    let arcs = pv::arcs(r);
+    let total_returns: u32 = arcs.iter().map(|a| a.returns).sum();
+    let graph = components::pipeline_graph(&nodes, &arcs, app.runs.sel, |i| {
         // a second click on the picked node goes back to the run's own step
         Msg::Run(RunMsg::Pick((app.runs.sel != Some(i)).then_some(i)))
     });
-    let now_row = row![
-        container(panel(app, p, r, &nodes, app.runs.sel, false)).width(Length::Fill),
-        container(history(p, r)).width(SIDE_W),
-    ]
-    .spacing(SP5);
-    let mut col = column![crumb, head, components::scroll_x(graph)].spacing(SP4);
-    if is_over {
-        col = col.push(outcome_strip(p, r, &v));
+    let graph_meta = if total_returns > 0 {
+        format!(
+            "{} steps · {} {}",
+            nodes.len(),
+            total_returns,
+            if total_returns == 1 {
+                "return"
+            } else {
+                "returns"
+            }
+        )
+    } else {
+        format!("{} steps", nodes.len())
+    };
+    let graph_card = boxed(
+        column![
+            container(
+                row![
+                    label("Pipeline graph"),
+                    t(graph_meta, T_META, FG_3),
+                    space::horizontal(),
+                    t(
+                        if app.runs.sel.is_some() {
+                            "Click selected step to reset"
+                        } else {
+                            "Click any step to inspect"
+                        },
+                        T_META,
+                        FG_3
+                    ),
+                ]
+                .spacing(SP2)
+                .align_y(Alignment::Center)
+            )
+            .padding([SP2, SP3]),
+            components::hline(),
+            container(components::scroll_x(container(graph).padding([SP3, SP4])))
+                .width(Length::Fill)
+                .style(|_| iced::widget::container::Style {
+                    background: Some(iced::Background::Color(theme::CANVAS)),
+                    border: iced::Border {
+                        color: iced::Color::TRANSPARENT,
+                        width: 0.0,
+                        radius: iced::border::Radius {
+                            top_left: 0.0,
+                            top_right: 0.0,
+                            bottom_right: R_L,
+                            bottom_left: R_L,
+                        },
+                    },
+                    ..Default::default()
+                }),
+        ],
+        RAISED,
+        theme::LINE,
+        R_L,
+    )
+    .width(Length::Fill);
+    let body = workspace::workspace_tabs(app, p, r, &nodes, is_over);
+    let mut col = column![crumb, head].spacing(SP4);
+    if app.runs.new_run_open {
+        col = col.push(workspace::new_run_drawer(app, p, &r.pipeline.name));
     }
+    col = col
+        .push(graph_card)
+        .push(workspace::status_strip(app, p, r, &v, &nodes, is_over));
     if let Some(mf) = merged_findings_card(app, p, r) {
         col = col.push(mf);
     }
-    components::scroll(col.push(now_row).padding(SP5).width(Length::Fill))
+    components::scroll(col.push(body).padding(SP5).width(Length::Fill))
 }
 
 /// Pipeline Studio `3B`: Merged Findings panel with consensus/client filter chips and triage.
@@ -402,22 +492,61 @@ pub(super) fn panel<'a>(
     let mut c = Column::new().spacing(SP3);
     match kind {
         Panel::Running | Panel::Step => {
+            let is_step = kind == Panel::Step;
             let (mark, word) = match n.look {
                 pv::Look::Current(s) => (Some(s), Some(s)),
                 pv::Look::Done => (Some(SessionState::Done), None),
                 pv::Look::Pending => (None, None),
             };
-            c = c.push(ph3(
+            let mut inner = Column::new().spacing(SP3);
+            inner = inner.push(ph3(
                 mark,
                 n.id.clone(),
                 word,
                 format!("{}{attempt}", n.line2),
             ));
-            let what = match pv::spend_text(&r.steps[i].spend) {
-                Some(spend) => format!("{} · {spend}", n.line3),
-                None => n.line3.clone(),
-            };
-            c = c.push(t(what, T_BODY, FG_2));
+            let mut facts: Vec<String> = vec![n.line3.clone()];
+            if let Some(model) = &n.model {
+                facts.push(model.clone());
+            }
+            if let Some(spend) = pv::spend_text(&r.steps[i].spend) {
+                facts.push(spend);
+            }
+            if let Some((ok, count)) = n.verdict_label {
+                facts.push(if ok {
+                    "verdict ok".into()
+                } else {
+                    format!("verdict rejected ({count})")
+                });
+            }
+            if let Some(res) = session.and_then(|s| p.step_results.get(s)) {
+                let mut extra = vec![format!("{} turns", res.turns)];
+                if res.denials > 0 {
+                    extra.push(format!("{} denied", res.denials));
+                }
+                if res.is_error {
+                    extra.push(res.subtype.clone());
+                }
+                if pv::spend_text(&r.steps[i].spend).is_none() && res.cost_usd > 0.0 {
+                    extra.insert(0, format!("${:.4}", res.cost_usd));
+                }
+                facts.push(extra.join(" · "));
+            }
+            inner = inner.push(t(facts.join(" · "), T_META, FG_2));
+            let handoff_name = format!("handoff-{}.md", n.id);
+            if let Some((doc_name, doc_path)) = workspace::run_docs(p, r)
+                .iter()
+                .find(|(nm, _)| nm == &handoff_name)
+            {
+                inner = inner.push(
+                    row![
+                        t("Handoff", T_META, FG_3),
+                        workspace::doc_chip(p, doc_name, doc_path),
+                    ]
+                    .spacing(SP2)
+                    .align_y(Alignment::Center),
+                );
+            }
             let mut acts = Row::new().spacing(SP2);
             if let Some(s) = session {
                 acts = acts.push(btn(
@@ -449,17 +578,34 @@ pub(super) fn panel<'a>(
                 ));
             }
             if sel.is_some() {
+                let back_label = if matches!(
+                    r.state,
+                    RunState::Done | RunState::Aborted | RunState::Failed
+                ) {
+                    "Back to summary"
+                } else {
+                    "Back to the current step"
+                };
                 acts = acts.push(btn(
-                    "Back to the current step",
+                    back_label,
                     Kind::Quiet,
                     false,
                     None,
                     Msg::Run(RunMsg::Pick(None)),
                 ));
             }
-            c = c.push(acts);
+            inner = inner.push(acts);
             if !tail.is_empty() {
-                c = c.push(term(tail));
+                inner = inner.push(term(tail));
+            }
+            if is_step {
+                c = c.push(
+                    boxed(inner, theme::CANVAS, theme::LINE, R_L)
+                        .padding(SP4)
+                        .width(Length::Fill),
+                );
+            } else {
+                c = c.push(inner);
             }
         }
         Panel::Gate => {
@@ -576,47 +722,10 @@ pub(super) fn panel<'a>(
             ));
         }
         Panel::Over => {
-            c = c.push(summary_tabs(app, p, r));
+            c = c.push(workspace::workspace_tabs(app, p, r, nodes, true));
         }
     }
     c.into()
-}
-
-/// `.hist`: what happened, oldest first: time, step (`run` for the run itself), event. A
-/// headless step's last handoff or failure also says what its `claude -p` reported.
-fn history<'a>(p: &ProjectState, r: &Run) -> El<'a> {
-    let reported = |step: &str| {
-        let i = r.pipeline.steps.iter().position(|s| s.id == step)?;
-        p.step_results.get(r.steps[i].state.assignment()?)
-    };
-    let last_end = |step: &str| {
-        (r.history.iter())
-            .rposition(|h| h.step == step && matches!(h.event.as_str(), "handoff" | "failed"))
-    };
-    let rows = r.history.iter().enumerate().map(|(n, h)| -> El<'a> {
-        let mut what = if h.detail.is_empty() {
-            h.event.clone()
-        } else {
-            format!("{} · {}", h.event, h.detail)
-        };
-        if let Some(res) = reported(&h.step).filter(|_| last_end(&h.step) == Some(n)) {
-            what = format!("{what} · {}", step_result_text(res));
-        }
-        let step: El = if h.step.is_empty() {
-            t("run", T_META, FG_2).into()
-        } else {
-            id(h.step.clone(), FG_2).into()
-        };
-        row![
-            container(t(data::clock(&h.at), T_META, FG_3)).width(44),
-            container(step).width(104),
-            components::fit(what, T_META, FG, theme::SANS),
-        ]
-        .spacing(SP2)
-        .padding([SP1, 0.0])
-        .into()
-    });
-    column![label("History"), column(rows)].spacing(SP2).into()
 }
 
 /// `$0.0054 · 7 turns · 1 denied`
@@ -1263,297 +1372,6 @@ fn pipeline<'a>(app: &'a App, p: &'a ProjectState, name: &str, spec: &Pipeline) 
     ]
     .width(Length::Fill);
     out.push(column![composer, below]).into()
-}
-
-/// Compact deterministic facts pulled from a finished/aborted/failed run.
-struct RunSummaryFacts {
-    done: Vec<String>,
-    issues: Vec<String>,
-    passed: usize,
-    total: usize,
-    retries: u32,
-}
-
-fn run_summary_facts(r: &Run) -> RunSummaryFacts {
-    let mut done = Vec::new();
-    let mut issues = Vec::new();
-    let mut passed = 0usize;
-    let total = r.pipeline.steps.len();
-    let mut retries = 0u32;
-
-    for (step, sr) in r.pipeline.steps.iter().zip(&r.steps) {
-        if sr.attempt > 1 {
-            retries += sr.attempt - 1;
-        }
-        match &sr.state {
-            protoagent_core::pipeline::StepState::Done { .. } => {
-                passed += 1;
-                let mut parts = vec![step.id.clone()];
-                if sr.attempt > 1 {
-                    parts.push(format!("{}/{} attempts", sr.attempt, sr.attempt));
-                }
-                if sr.spend.cost_usd > 0.0 {
-                    parts.push(format!("${:.2}", sr.spend.cost_usd));
-                }
-                if let Some(v) = &sr.verdict {
-                    parts.push(if v.ok {
-                        "verdict ok".into()
-                    } else {
-                        "verdict rejected".into()
-                    });
-                }
-                done.push(parts.join(" · "));
-            }
-            protoagent_core::pipeline::StepState::Failed { reason, .. } => {
-                issues.push(format!("{} failed — {reason}", step.id));
-            }
-            _ => {}
-        }
-    }
-    for h in &r.history {
-        if h.event == "returned" && !h.detail.is_empty() {
-            issues.push(format!("Returned to {} from {}", h.step, h.detail));
-        }
-    }
-    RunSummaryFacts {
-        done,
-        issues,
-        passed,
-        total,
-        retries,
-    }
-}
-
-fn run_docs<'a>(p: &'a ProjectState, r: &Run) -> &'a [(String, String)] {
-    p.run_files.get(&r.id).map_or(&[], |f| f.docs.as_slice())
-}
-
-fn doc_chip<'a>(name: &str, path: &str) -> El<'a> {
-    components::area(
-        boxed(
-            row![
-                components::icon(components::ICON_FILE, theme::ICON_BTN_S, FG_3),
-                id(name.to_string(), FG_2),
-            ]
-            .spacing(SP1)
-            .align_y(Alignment::Center),
-            theme::OVERLAY,
-            theme::LINE,
-            theme::R_M,
-        )
-        .padding([SP1, SP2]),
-        false,
-        Msg::Window(WindowMsg::OpenUrl(path.to_string())),
-    )
-    .into()
-}
-
-/// Concise outcome bar below the graph on finished/aborted/failed runs.
-fn outcome_strip<'a>(p: &'a ProjectState, r: &'a Run, v: &pv::RunView) -> El<'a> {
-    let f = run_summary_facts(r);
-    let (mark, heading) = match r.state {
-        RunState::Done => (SessionState::Done, "Run finished".to_string()),
-        RunState::Aborted => {
-            let step = r.pipeline.steps.get(r.cursor).map_or("", |s| s.id.as_str());
-            if step.is_empty() {
-                (SessionState::Done, "Run aborted".to_string())
-            } else {
-                (SessionState::Error, format!("Aborted at {step}"))
-            }
-        }
-        _ => {
-            let step = r.pipeline.steps.get(r.cursor).map_or("", |s| s.id.as_str());
-            if step.is_empty() {
-                (SessionState::Error, "Run failed".to_string())
-            } else {
-                (SessionState::Error, format!("Failed at {step}"))
-            }
-        }
-    };
-    let why = r
-        .history
-        .iter()
-        .rev()
-        .find(|h| h.step.is_empty() && !h.detail.is_empty())
-        .map_or("", |h| h.detail.as_str());
-    let mut parts = Vec::new();
-    if !why.is_empty() {
-        parts.push(why.to_string());
-    }
-    parts.push(format!("{}/{} passed", f.passed, f.total));
-    if let Some(cost) = &v.cost {
-        parts.push(cost.clone());
-    }
-    if f.retries > 0 {
-        parts.push(format!("{} retries", f.retries));
-    }
-    let mut inner = row![
-        components::state_mark(mark),
-        semi(heading, T_BODY, FG),
-        t(parts.join(" · "), T_META, FG_2),
-        space::horizontal(),
-    ]
-    .spacing(SP3)
-    .align_y(Alignment::Center);
-    let docs = run_docs(p, r);
-    if let Some((doc_name, doc_path)) = docs
-        .iter()
-        .find(|(n, _)| n.starts_with("handoff-"))
-        .or_else(|| docs.first())
-    {
-        inner = inner.push(doc_chip(doc_name, doc_path));
-    }
-    boxed(inner, RAISED, theme::LINE_2, R_L)
-        .padding([SP2, SP3])
-        .width(Length::Fill)
-        .into()
-}
-
-/// Segmented Summary / Retro / Docs tabs inside the left panel beside History.
-fn summary_tabs<'a>(app: &'a App, p: &'a ProjectState, r: &'a Run) -> El<'a> {
-    use crate::app::OverTab;
-    let f = run_summary_facts(r);
-    let docs = run_docs(p, r);
-    let rf = p.run_files.get(&r.id);
-    let tabs = components::seg(vec![
-        (
-            "Summary".into(),
-            app.runs.over_tab == OverTab::Summary,
-            Msg::Run(RunMsg::OverTab(OverTab::Summary)),
-        ),
-        (
-            "Retro".into(),
-            app.runs.over_tab == OverTab::Retro,
-            Msg::Run(RunMsg::OverTab(OverTab::Retro)),
-        ),
-        (
-            format!("Docs ({})", docs.len()),
-            app.runs.over_tab == OverTab::Docs,
-            Msg::Run(RunMsg::OverTab(OverTab::Docs)),
-        ),
-    ]);
-    let mut card = column![tabs, components::hline()].spacing(SP3);
-    match app.runs.over_tab {
-        OverTab::Summary => {
-            let mut body = column![label("Completed steps")].spacing(SP1);
-            if f.done.is_empty() {
-                body = body.push(t("No completed steps.", T_META, FG_3));
-            } else {
-                for line in f.done {
-                    body = body.push(
-                        row![
-                            components::state_mark(SessionState::Done),
-                            t(line, T_META, FG_2),
-                        ]
-                        .spacing(SP2)
-                        .align_y(Alignment::Center),
-                    );
-                }
-            }
-            let mut issues = column![label("Failure & retries")].spacing(SP1);
-            if f.issues.is_empty() {
-                issues = issues.push(t("No failures or retries.", T_META, FG_3));
-            } else {
-                for line in f.issues {
-                    issues = issues.push(
-                        row![
-                            components::state_mark(SessionState::Error),
-                            t(line, T_META, FG_2),
-                        ]
-                        .spacing(SP2)
-                        .align_y(Alignment::Center),
-                    );
-                }
-            }
-            card = card.push(body).push(issues);
-            if let Some(s) = rf.filter(|x| !x.summary.is_empty()) {
-                card = card.push(components::hline()).push(
-                    t(s.summary.clone(), T_META, FG_2)
-                        .font(theme::MONO)
-                        .wrapping(iced::widget::text::Wrapping::Word),
-                );
-            }
-            let foot = row![
-                btn(
-                    "Generate summary",
-                    Kind::Primary,
-                    true,
-                    None,
-                    Msg::Run(RunMsg::GeneratePostRun {
-                        project: p.key(),
-                        run: r.id.clone(),
-                        retro: false,
-                    }),
-                ),
-                btn(
-                    "Open retro",
-                    Kind::Quiet,
-                    true,
-                    None,
-                    Msg::Run(RunMsg::OverTab(OverTab::Retro)),
-                ),
-            ]
-            .spacing(SP2)
-            .align_y(Alignment::Center);
-            card = card.push(components::hline()).push(foot);
-        }
-        OverTab::Retro => {
-            let generating = app.runs.retro_generating.contains_key(&r.id);
-            if let Some(ret) = rf.filter(|x| !x.retro.is_empty()) {
-                card = card.push(
-                    t(ret.retro.clone(), T_META, FG_2)
-                        .font(theme::MONO)
-                        .wrapping(iced::widget::text::Wrapping::Word),
-                );
-            } else if generating {
-                card = card.push(t(
-                    "Generating retro.md in background (matching task.md language)...",
-                    T_META,
-                    FG_2,
-                ));
-            } else {
-                card = card.push(t(
-                    "Generate retro.md in the background from this run's handoffs, retries, and failures (matching task.md language).",
-                    T_META,
-                    FG_2,
-                ));
-            }
-            card = card.push(components::hline()).push(btn(
-                if generating {
-                    "Generating retro..."
-                } else {
-                    "Generate retro"
-                },
-                Kind::Primary,
-                !generating,
-                None,
-                Msg::Run(RunMsg::GeneratePostRun {
-                    project: p.key(),
-                    run: r.id.clone(),
-                    retro: true,
-                }),
-            ));
-        }
-        OverTab::Docs => {
-            if docs.is_empty() {
-                card = card.push(t(
-                    "No run documents found on disk yet (task.md, handoff-*.md, summary.md, retro.md).",
-                    T_META,
-                    FG_3,
-                ));
-            } else {
-                let mut list = column![].spacing(SP2);
-                for (name, path) in docs {
-                    list = list.push(doc_chip(name, path));
-                }
-                card = card.push(list);
-            }
-        }
-    }
-    boxed(card, RAISED, theme::LINE_2, R_L)
-        .padding(SP4)
-        .width(Length::Fill)
-        .into()
 }
 
 #[cfg(test)]
