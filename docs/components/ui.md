@@ -92,7 +92,7 @@ Notifications (`notify.rs`): session exited/failed, finished a turn, or started 
 - IO — via `Task::perform` and worker threads; only ready `Msg` values enter the UI thread.
   No blocking calls in update/view.
 - Session list is pushed by the daemon (`watch` stream, reconnect after 1.5s). Tick — every 2s when focused and
-  every 10s in background: GitHub, inspector tail, peek; projects (`data::load_home`) — on `projects_gen`
+  every 30s when unfocused (adaptive subscription timer): GitHub, inspector tail, peek; projects (`data::load_home`) — on `projects_gen`
   bump, plus a fallback reload every 15 ticks when focused (`app/daemon.rs`);
   a reachable daemon without `projects_gen` — every Tick; an unreachable node is not polled (its watch
   sends the generation on reconnect), and the watch stream emits "node unreachable" once per failure.

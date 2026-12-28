@@ -400,22 +400,80 @@ fn ui_state_is_saved_on_close_and_focus_loss() {
     assert_eq!(app.saved, app.ui_state(), "Close writes it");
 }
 
-/// An unfocused window runs one Tick in `BG_TICKS`; focus does not reset the timer (#224).
+/// Unfocused windows back off the Tick subscription timer to 30 s and execute each arriving
+/// Tick without double-throttling; regaining focus restores the 2 s cadence without firing a
+/// duplicate Tick.
 #[test]
-fn unfocused_window_skips_most_ticks() {
+fn tick_handling_adapts_across_focus_transitions() {
     let mut app = App::default();
-    let _ = app.update(Msg::View(ViewMsg::WindowFocused(false)));
+    let s = SessionKey::local("s1");
+    let t = workspace::TermScreen::new(ProjectKey::local("/p"), s.clone());
+    let shared = std::sync::Arc::clone(&t.shared);
+    app.ws.terms.insert(s, t);
+
+    // Focused: 2 s cadence and every tick runs.
+    assert!(app.window_focused);
+    assert_eq!(
+        crate::app::tick_interval(app.window_focused),
+        std::time::Duration::from_secs(2)
+    );
     let _ = app.update(Msg::Layout(LayoutMsg::ToggleRail));
-    for _ in 1..BG_TICKS {
-        let _ = app.update(Msg::Daemon(DaemonMsg::Tick));
-    }
-    assert_ne!(
+    let _ = app.update(Msg::Daemon(DaemonMsg::Tick));
+    assert_eq!(app.ticks, 1);
+    assert_eq!(app.saved, app.ui_state(), "focused Tick saves ui.json");
+
+    // Losing focus backs off the timer to 30 s and flushes ui.json immediately.
+    let _ = app.update(Msg::Layout(LayoutMsg::ToggleRail));
+    let _ = app.update(Msg::View(ViewMsg::WindowFocused(false)));
+    assert!(!app.window_focused);
+    assert_eq!(
+        crate::app::tick_interval(app.window_focused),
+        std::time::Duration::from_secs(30)
+    );
+    assert_eq!(app.saved, app.ui_state(), "focus loss flushes ui.json");
+
+    // Each Tick that arrives while unfocused runs directly (no secondary BG_TICKS drop).
+    let _ = app.update(Msg::Layout(LayoutMsg::ToggleRail));
+    let _ = app.update(Msg::Daemon(DaemonMsg::Tick));
+    assert_eq!(app.ticks, 2);
+    assert_eq!(
         app.saved,
         app.ui_state(),
-        "skipped Ticks do not write ui.json"
+        "unfocused 30 s Tick runs directly and saves ui.json"
     );
-    let _ = app.update(Msg::Daemon(DaemonMsg::Tick));
-    assert_eq!(app.saved, app.ui_state(), "the BG_TICKS-th runs");
+
+    // Pushing daemon still skips safety reloads while unfocused.
+    let local = NodeId::local();
+    let _ = app.handle_daemon(DaemonMsg::Sessions(local.clone(), Some(Vec::new())));
+    let _ = app.handle_daemon(DaemonMsg::ProjectsChanged(local.clone(), 1));
+    app.ticks = crate::app::SAFETY_TICKS - 1;
+    assert!(
+        app.reload_due_nodes().is_empty(),
+        "unfocused pushing daemon skips safety reload"
+    );
+
+    // Regaining focus restores the 2 s cadence and preserves PTY resize without a duplicate Tick.
+    let ticks_before_focus = app.ticks;
+    let _ = app.update(Msg::View(ViewMsg::WindowFocused(true)));
+    assert!(app.window_focused);
+    assert_eq!(
+        crate::app::tick_interval(app.window_focused),
+        std::time::Duration::from_secs(2)
+    );
+    assert_eq!(
+        app.ticks, ticks_before_focus,
+        "regaining focus does not trigger a duplicate Tick"
+    );
+    assert_eq!(shared.lock().unwrap().pending_pty, Some((80, 24)));
+
+    // Focused cadence resumes safety reloads on SAFETY_TICKS.
+    app.ticks = crate::app::SAFETY_TICKS - 1;
+    assert_eq!(
+        app.reload_due_nodes(),
+        vec![local],
+        "focused pushing daemon runs safety reload on SAFETY_TICKS"
+    );
+    assert_eq!(app.ticks, crate::app::SAFETY_TICKS);
 }
 
 /// A terminal's Output skips the update tail; the next message still runs it.
