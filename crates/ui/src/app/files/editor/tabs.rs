@@ -254,6 +254,7 @@ impl App {
                 let label = match self.project_tab {
                     ProjectTab::Roles => "Roles",
                     ProjectTab::Pipelines => "Pipelines",
+                    ProjectTab::Config => "Config",
                     ProjectTab::History => "History",
                     ProjectTab::Sessions => "Sessions",
                 };
@@ -291,6 +292,7 @@ impl App {
                     match self.project_tab {
                         ProjectTab::Roles => "Roles",
                         ProjectTab::Pipelines => "Pipelines",
+                        ProjectTab::Config => "Config",
                         ProjectTab::History => "History",
                         ProjectTab::Sessions => "Sessions",
                     }

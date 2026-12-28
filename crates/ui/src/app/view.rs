@@ -241,6 +241,9 @@ impl App {
                 self.runs.open_run = Some((project, run));
                 self.runs.sel = None;
                 self.runs.over_tab = crate::app::OverTab::Summary;
+                self.runs.doc_open = None;
+                self.runs.doc_body = None;
+                self.runs.new_run_open = false;
                 self.run_tail_poll()
             }
             ViewMsg::AgentCatalogLoaded { node, catalogs } => {

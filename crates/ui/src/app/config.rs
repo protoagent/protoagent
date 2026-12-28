@@ -599,6 +599,37 @@ mod tests {
     }
 
     #[test]
+    fn project_config_tab_open_file_and_go_back() {
+        let mut app = App::default();
+        let p = ProjectKey::local("/proj-a");
+        app.screen = Screen::Project(p.clone());
+
+        let _ = app.handle(Msg::View(ViewMsg::ProjectTab(ProjectTab::Config)));
+        assert_eq!(app.project_tab, ProjectTab::Config);
+        assert_eq!(app.screen, Screen::Project(p.clone()));
+
+        let _ = app.handle_config(ConfigMsg::OpenFile(
+            p.node.clone(),
+            "/proj-a/.claude/skills/s/SKILL.md".into(),
+        ));
+        assert_eq!(app.screen, Screen::Terminal);
+        assert_eq!(app.ws.focused_key(), Some(&SessionKey::files()));
+        assert!(!app.files.editor.sidebar_open);
+        assert_eq!(
+            app.files
+                .editor
+                .return_to
+                .as_ref()
+                .map(|r| r.label.as_str()),
+            Some("Config")
+        );
+
+        let _ = app.handle_files(FilesMsg::Editor(app::EditorMsg::GoBack));
+        assert_eq!(app.screen, Screen::Project(p));
+        assert_eq!(app.project_tab, ProjectTab::Config);
+    }
+
+    #[test]
     fn config_open_file_hides_browser_and_open_folder_shows_it() {
         let mut app = App::default();
         let node = NodeId::local();

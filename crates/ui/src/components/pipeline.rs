@@ -5,13 +5,15 @@
 
 use super::primitives::surface;
 use super::state::{state_mark, state_word};
-use super::text::{cut, fit, t};
+use super::text::{cut, fit, t, text_width};
 use crate::model::SessionState;
-use crate::pipeline_view::{graph_height, layout, Arc, Edge, Layout, Look, NodeKind, NodeView};
-use crate::pipeline_view::{NODE_H, NODE_W, ROW_GAP};
+use crate::pipeline_view::{
+    graph_height, layout, Arc, Edge, Layout, Look, NodeKind, NodeView, ARC_FIRST_DROP,
+    ARC_LANE_GAP, NODE_H, NODE_W, ROW_GAP,
+};
 use crate::theme::{
-    CANVAS, DECOR, ERR, FG, FG_2, FG_3, LINE, LINE_2, MONO, RAISED, RUN, R_L, SANS, SANS_SEMI, SP1,
-    SP2, SP3, SP_S, T_BODY, T_META, WAIT,
+    CANVAS, DECOR, ERR, FG, FG_2, FG_3, LINE, LINE_2, MONO, OVERLAY, RAISED, RUN, R_L, R_PILL,
+    SANS, SANS_SEMI, SP1, SP2, SP3, SP_S, T_BODY, T_META, WAIT,
 };
 use iced::widget::{button, canvas, column, container, row, space, stack};
 use iced::{
@@ -99,10 +101,10 @@ fn node<'a, M: Clone + 'a>(n: &NodeView, sel: bool, msg: M) -> Element<'a, M> {
         head = head.push(t(s, T_META, FG_2));
     }
     let status: Element<'a, M> = match n.look {
-        Look::Pending => t(n.line2.clone(), T_META, FG_3).into(),
+        Look::Pending => fit(n.line2.clone(), T_META, FG_3, SANS),
         Look::Done => row![
             state_mark(SessionState::Done),
-            t(done_line(n), T_META, FG_3)
+            fit(done_line(n), T_META, FG_3, SANS)
         ]
         .spacing(SP_S)
         .align_y(Alignment::Center)
@@ -110,7 +112,7 @@ fn node<'a, M: Clone + 'a>(n: &NodeView, sel: bool, msg: M) -> Element<'a, M> {
         Look::Current(s) => row![
             state_mark(s),
             state_word(s),
-            t(n.line2.clone(), T_META, FG_3)
+            fit(n.line2.clone(), T_META, FG_3, SANS)
         ]
         .spacing(SP_S)
         .align_y(Alignment::Center)
@@ -135,8 +137,8 @@ fn node<'a, M: Clone + 'a>(n: &NodeView, sel: bool, msg: M) -> Element<'a, M> {
     }
     let body = column![
         head,
-        container(status).height(16).align_y(Alignment::Center),
-        container(line3).height(16).align_y(Alignment::Center),
+        container(status).height(18).align_y(Alignment::Center),
+        container(line3).height(18).align_y(Alignment::Center),
     ]
     .spacing(SP1);
 
@@ -145,7 +147,8 @@ fn node<'a, M: Clone + 'a>(n: &NodeView, sel: bool, msg: M) -> Element<'a, M> {
         Look::Current(SessionState::Waiting) => (RAISED, WAIT),
         Look::Current(SessionState::Error) => (RAISED, ERR),
         Look::Current(_) => (RAISED, DECOR),
-        _ => (CANVAS, LINE),
+        Look::Done => (RAISED, LINE_2),
+        Look::Pending => (CANVAS, LINE),
     };
     let mut face = stack![container(body).padding([SP2, SP3])];
     if n.look == Look::Current(SessionState::Running) {
@@ -168,17 +171,22 @@ fn node<'a, M: Clone + 'a>(n: &NodeView, sel: bool, msg: M) -> Element<'a, M> {
         .padding(0)
         .style(move |_, s| {
             let hover = matches!(s, button::Status::Hovered | button::Status::Pressed);
-            let (bg, line) = if hover && bg == CANVAS {
-                (RAISED, LINE_2)
+            let (bg, line) = if sel {
+                (if bg == CANVAS { RAISED } else { OVERLAY }, FG)
+            } else if hover {
+                if bg == CANVAS {
+                    (RAISED, LINE_2)
+                } else {
+                    (OVERLAY, if line == LINE_2 { DECOR } else { line })
+                }
             } else {
                 (bg, line)
             };
             button::Style {
                 background: Some(Background::Color(bg)),
                 text_color: FG,
-                // shortcut: iced has no box-shadow, so the picked ring replaces the frame
                 border: Border {
-                    color: if sel { FG } else { line },
+                    color: line,
                     width: 1.0,
                     radius: R_L.into(),
                 },
@@ -283,15 +291,15 @@ impl<M> canvas::Program<M> for Wires {
         // deeper for later arcs, the targets spread so that shared ones stay apart
         let n = self.arcs.len() as f32;
         for (k, (a, label)) in self.arcs.iter().enumerate() {
-            let spread = (k as f32 - (n - 1.0) / 2.0) * 16.0;
+            let spread = (k as f32 - (n - 1.0) / 2.0) * 20.0;
             let (Some(from), Some(to)) = (self.l.nodes.get(a.from), self.l.nodes.get(a.to)) else {
                 continue;
             };
             let xa = from.0 + NODE_W / 2.0;
             let xb = to.0 + NODE_W / 2.0 + spread;
             let (ya, yb) = (self.l.foot[a.from] + 2.0, self.l.foot[a.to] + 2.0);
-            let y1 = self.l.h + 20.0 + k as f32 * 14.0;
-            let c = if self.live { FG_3 } else { LINE_2 };
+            let y1 = self.l.h + ARC_FIRST_DROP + k as f32 * ARC_LANE_GAP;
+            let c = if self.live { FG_3 } else { DECOR };
             let path = Path::new(|p| {
                 p.move_to(Point::new(xa, ya));
                 p.line_to(Point::new(xa, y1 - 8.0));
@@ -311,13 +319,24 @@ impl<M> canvas::Program<M> for Wires {
                 c,
             );
             if !label.is_empty() {
+                let cx = (xa + xb) / 2.0;
+                let pill_h = 18.0;
+                let pill_w = text_width(label, T_META, SANS) + SP2 * 2.0;
+                let pill = Path::rounded_rectangle(
+                    Point::new(cx - pill_w / 2.0, y1 - pill_h / 2.0),
+                    Size::new(pill_w, pill_h),
+                    R_PILL.into(),
+                );
+                f.fill(&pill, CANVAS);
+                f.stroke(&pill, Stroke::default().with_color(LINE_2).with_width(1.0));
                 f.fill_text(canvas::Text {
                     content: label.clone(),
-                    position: Point::new((xa + xb) / 2.0, y1 + 4.0),
+                    position: Point::new(cx, y1),
                     color: if self.live { FG_2 } else { FG_3 },
                     size: T_META.into(),
                     font: SANS,
                     align_x: iced::advanced::text::Alignment::Center,
+                    align_y: iced::alignment::Vertical::Center,
                     ..Default::default()
                 });
             }
