@@ -486,14 +486,12 @@ impl OutMuxShard {
         let pending_loop = Arc::clone(&pending_exits);
         #[cfg(test)]
         let stored_name = thread_name.clone();
-        let (tid_tx, tid_rx) = crossbeam_channel::bounded(1);
 
         // Keep the default thread stack size because extractor regexes and headless JSON parsing
         // can recurse deeper than a shrunk 512 KiB stack.
         let handle = std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
-                let _ = tid_tx.send(std::thread::current().id());
                 Self::run(
                     &mut wake_rx,
                     loop_inbox,
@@ -504,14 +502,10 @@ impl OutMuxShard {
                 );
             })?;
 
-        let thread_id = tid_rx
-            .recv()
-            .map_err(|_| std::io::Error::new(ErrorKind::BrokenPipe, "out-mux failed to start"))?;
+        #[cfg(test)]
+        let thread_id = handle.thread().id();
         #[cfg(not(test))]
-        {
-            let _ = thread_id;
-            drop(handle);
-        }
+        drop(handle);
 
         Ok(Self {
             inbox,
