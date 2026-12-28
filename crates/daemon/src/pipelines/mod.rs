@@ -387,6 +387,18 @@ fn untrusted_text(name: &str, p: &pipeline::Pipeline, t: &trust::Trusted) -> Str
         let state = if text.is_some() { "" } else { " (missing)" };
         s += &format!("\n  script {path}{state}");
     }
+    for step in &p.steps {
+        if let Some(dir) = &step.holdout_dir {
+            let path = match t.holdouts.get(dir) {
+                Some(Some(p)) => p.display().to_string(),
+                _ => format!("{dir} (missing)"),
+            };
+            s += &format!(
+                "\n  holdout {path}: mounted read-only for step {}, hidden from agent steps",
+                step.id
+            );
+        }
+    }
     for (path, text) in &t.profiles {
         let state = if text.is_some() { "" } else { " (missing)" };
         s += &format!("\n  profile {path}{state}");

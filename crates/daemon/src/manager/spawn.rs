@@ -1,6 +1,8 @@
 //! Session start: profile command line, PTY spawn and session id discovery.
 
 use super::*;
+use crate::holdout::Holdout;
+use anyhow::Context;
 
 impl Manager {
     pub(super) fn spawn_session(
@@ -64,14 +66,42 @@ impl Manager {
         let mut step_run_dir: Option<std::path::PathBuf> = None;
         let mut ctl_sock: Option<std::path::PathBuf> = None;
         let mut read_only_workdir = false;
+        let user_home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| self.reg.home.clone());
+        // by the session's name alone: an agent may be able to write its assignment and `run.json`
+        let holdout = Holdout::load(&self.reg.home, name)?;
+        if let Some(h) = &holdout {
+            let runs = Path::new(workdir).join(".protoagent/runs");
+            h.check(&[
+                Path::new(workdir),
+                Path::new(&cwd),
+                &runs,
+                &self.reg.home,
+                &user_home,
+            ])?;
+            if let Some(dir) = &h.read_only {
+                merged_env.insert(
+                    "PROTOAGENT_HOLDOUT_DIR".into(),
+                    dir.to_string_lossy().into_owned(),
+                );
+            }
+        }
         if let Some(a) = assignment.as_ref().filter(|a| !a.run.is_empty()) {
             let run_dir = std::path::Path::new(&a.workdir)
                 .join(".protoagent/runs")
                 .join(&a.run);
-            let run: Option<protoagent_core::pipeline::Run> =
-                std::fs::read(run_dir.join("run.json"))
-                    .ok()
-                    .and_then(|b| serde_json::from_slice(&b).ok());
+            // it also says whether the step may write the worktree
+            let run_file = run_dir.join("run.json");
+            let run: Option<protoagent_core::pipeline::Run> = std::fs::read(&run_file)
+                .map_err(anyhow::Error::from)
+                .and_then(|b| Ok(Some(serde_json::from_slice(&b)?)))
+                .with_context(|| format!("read {}", run_file.display()))?;
+            anyhow::ensure!(
+                holdout.is_some()
+                    || (run.as_ref()).is_none_or(|r| r.pipeline.holdout_dirs().next().is_none()),
+                "the pipeline has a holdout_dir, but no record of what this step may do with it"
+            );
             let step_id = if !a.step.is_empty() {
                 a.step.clone()
             } else {
@@ -125,15 +155,13 @@ impl Manager {
             ctl_sock = Some(ctl);
         }
 
-        let sandboxed = assignment
-            .as_ref()
-            .and_then(|a| a.sandbox)
-            .or(profile.sandbox)
-            .unwrap_or(false);
+        let sandboxed = holdout.as_ref().is_some_and(|h| h.needs_sandbox)
+            || assignment
+                .as_ref()
+                .and_then(|a| a.sandbox)
+                .or(profile.sandbox)
+                .unwrap_or(false);
         let sandbox_policy = sandboxed.then(|| {
-            let user_home = std::env::var_os("HOME")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| self.reg.home.clone());
             let mut writable_paths = Vec::new();
             let mut readonly_paths = Vec::new();
             for cache in [".cargo", ".rustup", ".npm", ".cache"] {
@@ -176,6 +204,8 @@ impl Manager {
                 readonly_paths,
                 extra_env_allowlist: profile.sandbox_env.clone(),
                 read_only_workdir,
+                ro_mounts: holdout.iter().filter_map(|h| h.read_only.clone()).collect(),
+                deny_paths: holdout.as_ref().map(Holdout::hidden).unwrap_or_default(),
                 bwrap_bin: None,
             }
         });

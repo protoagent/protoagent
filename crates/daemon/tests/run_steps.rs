@@ -67,6 +67,16 @@ fn run_step_assignments() {
         assert_eq!(a.step, name);
         manager.assignment_open(wd, &a.id).unwrap()
     };
+    for run in ["run1", "run2"] {
+        let dir = proj.join(".protoagent/runs").join(run);
+        std::fs::create_dir_all(&dir).unwrap();
+        let json = format!(
+            r#"{{"v": 1, "id": "{run}", "pipeline": {{"name": "p", "step": []}}, "roles": [],
+                "workdir": "{wd}", "state": "running", "cursor": 0, "steps": [], "history": [],
+                "created_at": "2026-12-28T10:00:00Z"}}"#
+        );
+        std::fs::write(dir.join("run.json"), json).unwrap();
+    }
     let status = |id: &str| manager.reg.get(id).unwrap().snapshot();
 
     // one role, two runs: both live at once

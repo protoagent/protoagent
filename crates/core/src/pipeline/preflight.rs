@@ -82,7 +82,7 @@ pub fn check_pipeline(
             }
         }
 
-        if step_sandbox == Some(true) {
+        if step_sandbox == Some(true) || pipeline.holdout_needs_sandbox(step) {
             if let Err(reason) = &sandbox_ok {
                 issues.push(PreflightIssue {
                     level: PreflightLevel::Error,

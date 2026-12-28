@@ -369,7 +369,7 @@ is written into `pipeline.md` (A9) and followed in the factory's `steps/*.sh`.
 | B5 | Per-run spending cap (`max_usd`, checked on engine tick; soft: current turn may exceed) | B4 | waiting for B4 data |
 | B6 | Stop on "no progress": back-edge feedback matches the previous one → pause instead of another attempt | B1 | **done** (`StepRun.last_feedback_hash`, `components/pipeline.md` §5) |
 | B7 | Scheduled worker (`launchd`/`systemd` + `flock`) | B2, A5 | waiting for B1 |
-| B8 | Hidden checks (H1): tests outside the worktree and outside agent visibility, executed by a run step | B1 | needs spec: where they live, who writes them, how to prevent context leakage |
+| B8 | Hidden checks (H1): tests outside the worktree and outside agent visibility, executed by a run step | B1 | mechanism **done**: `holdout_dir` (`components/pipeline.md` §3.6); no pipeline of this repository uses it yet, who writes the checks is open |
 | B9 | UI: factory as a run filter + metrics in the pipeline inspector | B4 | later |
 | B10 | `pr-merge` pipeline and `steps/` (pr-checkout, policy, merge) (§5.3); manual runs on 10 PRs | V1–V4 (verification.md), A5 | pipeline & steps merged (#858: `pr-merge.toml`, `pr-checkout/gate/critical/merge.sh`); manual runs on 10 PRs in progress |
 | B11 | Retire the `Issue Loop` role: tickets go through `issue`, merges go through `pr-merge` | B1, B10 | **done** (`Issue Loop` and `PR Merger` removed from `.protoagent/roles.json`) |

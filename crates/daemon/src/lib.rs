@@ -3,6 +3,7 @@ pub mod dlog;
 pub mod assignments;
 pub mod fs;
 pub mod git_diff;
+pub(crate) mod holdout;
 pub mod hooks;
 pub mod hub;
 pub mod input;

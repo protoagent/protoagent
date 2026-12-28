@@ -176,6 +176,7 @@ mod tests {
             )]
             .into(),
             roles: BTreeMap::new(),
+            holdouts: BTreeMap::new(),
         }
     }
 

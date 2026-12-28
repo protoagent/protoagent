@@ -247,6 +247,7 @@ impl Manager {
         let proj_lock = self.assign_lock.for_project(&store.workdir);
         let _guard = proj_lock.lock().unwrap();
         let mut gone = store.delete(&a.id)?;
+        crate::holdout::Holdout::remove(&self.reg.home, &a.id);
         match kept {
             Some(why) => dwarn!(
                 "daemon",

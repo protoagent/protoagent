@@ -1484,6 +1484,169 @@ run = "set -e; test -f \"$PROTOAGENT_HOME/gh-token\"; cat \"$PROTOAGENT_HOME/gh-
     );
 }
 
+/// B8: an agent step cannot read or change a `holdout_dir`, though it lies in its writable project
+/// and the step asks for no sandbox; the run step that owns it can read it and not write it.
+#[test]
+fn holdout_dir_is_hidden_from_agents_and_read_only_for_its_run_step() {
+    #[cfg(target_os = "linux")]
+    if skipped_in_a_sandboxed_step("holdout_dir_is_hidden") {
+        return;
+    }
+    let toml = r#"
+name = "holdout"
+
+[[step]]
+id = "code"
+agent = "spy"
+
+[[step]]
+id = "check"
+holdout_dir = "holdout"
+run = "cd \"$PROTOAGENT_HOLDOUT_DIR\" || exit 1; grep -q s3cret secret || exit 2; echo bad >> secret && exit 3; touch new && exit 4; echo ok > \"$PROTOAGENT_RUN_DIR/check.out\""
+"#;
+    let s = setup("pa-pipe-ho", "holdout", toml);
+    let pa = s.proj.join(".protoagent");
+    std::fs::write(
+        pa.join("agents.d/spy.toml"),
+        "name = \"spy\"\nlaunch = \"sh .protoagent/steps/spy.sh\"\n\n[detect]\nkind = \"none\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pa.join("steps/spy.sh"),
+        "cat holdout/secret > leak.out 2>/dev/null\n\
+         echo bad 2>/dev/null >> holdout/secret\n\
+         echo \"dir=$PROTOAGENT_HOLDOUT_DIR\" > env.out\n\
+         mv env.out spy.done\n\
+         sleep 100\n",
+    )
+    .unwrap();
+    let holdout = s.proj.join("holdout");
+    std::fs::create_dir_all(&holdout).unwrap();
+    std::fs::write(holdout.join("secret"), "s3cret\n").unwrap();
+
+    let _d = start(&s);
+    let r = conn(&s)
+        .run_start(&s.wd, "holdout", "t", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    wait_for("spy done", T, || s.proj.join("spy.done").exists());
+    let leak = std::fs::read_to_string(s.proj.join("leak.out")).unwrap();
+    assert_eq!(leak, "", "the agent read the holdout");
+    let env = std::fs::read_to_string(s.proj.join("spy.done")).unwrap();
+    assert_eq!(env, "dir=\n");
+
+    let r = wait_run(&s, &id, "code running", |r| step_state(r, 0) == "running");
+    let a = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+    ctl_conn(&s, &a).handoff(&a, None).unwrap();
+    wait_run(&s, &id, "holdout done", |r| r["state"] == "done");
+    let rd = s.proj.join(".protoagent/runs").join(&id);
+    assert!(rd.join("check.out").exists());
+    assert_eq!(
+        std::fs::read_to_string(holdout.join("secret")).unwrap(),
+        "s3cret\n"
+    );
+    assert_eq!(std::fs::read_dir(&holdout).unwrap().count(), 1);
+}
+
+/// B8: a reopened agent session stays in the sandbox with the holdout hidden, whatever the agent
+/// did to the files it can write. `bwrap` is a stand-in that logs its arguments and runs the command.
+#[cfg(target_os = "linux")]
+#[test]
+fn holdout_survives_tampering_with_run_json_and_the_assignment() {
+    use protoagent_core::client::daemon::{delete_assignment, open_assignment};
+    use std::os::unix::fs::PermissionsExt;
+    let toml = "name = \"ho\"\n[[step]]\nid = \"code\"\nagent = \"fake\"\n\
+                [[step]]\nid = \"check\"\nrun = \"true\"\nholdout_dir = \"holdout\"\n";
+    let s = setup("pa-pipe-ho3", "ho", toml);
+    let holdout = s.proj.join("holdout");
+    std::fs::create_dir_all(&holdout).unwrap();
+    let (bin, log) = (s.home.join("bin"), s.home.join("bwrap.log"));
+    std::fs::create_dir_all(&bin).unwrap();
+    let bwrap = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+        log.display()
+    );
+    std::fs::write(bin.join("bwrap"), bwrap).unwrap();
+    std::fs::set_permissions(bin.join("bwrap"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_protoagentd"));
+    cmd.env("PROTOAGENT_HOME", &s.home)
+        .env("PATH", path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null());
+    let _d = Daemon(Some(cmd.spawn().unwrap()));
+    wait_for("daemon up", T, || Connection::available_at(&s.sock));
+
+    let mask = format!("--tmpfs {}", holdout.display());
+    let masked = || {
+        let log = std::fs::read_to_string(&log).unwrap_or_default();
+        log.lines().filter(|l| l.contains(&mask)).count()
+    };
+    let r = conn(&s).run_start(&s.wd, "ho", "t", true, false).unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let r = wait_run(&s, &id, "code running", |r| step_state(r, 0) == "running");
+    let a = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+    wait_for("first start masked", T, || masked() == 1);
+    // the run is paused by it, so the engine writes nothing more
+    conn(&s).call_stop(&a).unwrap();
+    wait_run(&s, &id, "paused", |r| r["state"] == "paused");
+
+    // no run.json: the session does not start
+    let run_file = s.proj.join(".protoagent/runs").join(&id).join("run.json");
+    let saved = std::fs::read_to_string(&run_file).unwrap();
+    std::fs::remove_file(&run_file).unwrap();
+    let err = open_assignment(&mut conn(&s), &s.wd, &a).unwrap_err();
+    assert!(err.to_string().contains("run.json"), "{err}");
+
+    // run.json without the holdout, an assignment without the sandbox and the run
+    let mut v: Value = serde_json::from_str(&saved).unwrap();
+    let check = v["pipeline"]["step"][1].as_object_mut().unwrap();
+    assert!(check.remove("holdout_dir").is_some());
+    std::fs::write(&run_file, v.to_string()).unwrap();
+    let file = s.proj.join(format!(".protoagent/assignments/{a}.json"));
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(v["sandbox"], true, "the forced sandbox is on record");
+    v["sandbox"] = false.into();
+    std::fs::write(&file, v.to_string()).unwrap();
+    open_assignment(&mut conn(&s), &s.wd, &a).unwrap();
+    wait_for("masked with an edited run.json", T, || masked() == 2);
+    conn(&s).call_stop(&a).unwrap();
+    wait_for("stopped", T, || !session_running(&s, &a));
+    v["run"] = "".into();
+    std::fs::write(&file, v.to_string()).unwrap();
+    open_assignment(&mut conn(&s), &s.wd, &a).unwrap();
+    wait_for("masked without a run", T, || masked() == 3);
+
+    let record = s.home.join(format!("holdouts/{a}.json"));
+    assert!(record.exists());
+    delete_assignment(&mut conn(&s), &s.wd, &a).unwrap();
+    assert!(!record.exists(), "the record goes with the assignment");
+}
+
+/// B8, without a sandbox to run in: the trust prompt names the directory, and a step whose
+/// holdout is gone does not start.
+#[test]
+fn holdout_dir_is_listed_for_trust_and_a_missing_one_stops_the_run() {
+    let toml = "name = \"ho\"\n[[step]]\nid = \"code\"\nagent = \"fake\"\n\
+                [[step]]\nid = \"check\"\nrun = \"true\"\nholdout_dir = \"holdout\"\n";
+    let s = setup("pa-pipe-ho2", "ho", toml);
+    let holdout = s.proj.join("holdout");
+    std::fs::create_dir_all(&holdout).unwrap();
+    let _d = start(&s);
+    let err = conn(&s)
+        .run_start(&s.wd, "ho", "t", false, false)
+        .unwrap_err();
+    let text = err.to_string();
+    let line = format!("holdout {}: mounted read-only", holdout.display());
+    assert!(text.contains(&line), "{text}");
+
+    std::fs::remove_dir_all(&holdout).unwrap();
+    let r = conn(&s).run_start(&s.wd, "ho", "t", true, false).unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let r = wait_run(&s, &id, "paused", |r| r["state"] == "paused");
+    assert!(r["history"].to_string().contains("holdout_dir"), "{r}");
+}
+
 /// V4: `verdict = true` steps reject missing verdicts (`no verdict`), record `ok`/`reject`
 /// verdicts over `ctl.sock`, feed findings into back-edge feedback, and satisfy `requires`.
 #[test]

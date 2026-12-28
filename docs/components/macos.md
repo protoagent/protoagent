@@ -49,6 +49,11 @@ All OS-dependent process, syscall, and session-sandbox code: `src/linux.rs`, `sr
     Keychain stays usable, while denying `protoagent_home`, `~/.protoagent/gh-token` (separate
     `0600` file for trusted unsandboxed steps), `~/.ssh`, `~/.config/gh`, and cloud credential dirs,
     and re-allowing `ctl_sock`, `workdir`, `run_dir`, and caches.
+  - Holdout directories (`pipeline.md` §3.6) come after all other rules. `deny_paths`: `--tmpfs` on
+    Linux, `deny file-read* file-write*` on macOS. `ro_mounts`: `--ro-bind` on Linux,
+    `allow file-read*` and `deny file-write*` on macOS. For both, macOS adds
+    `deny file-write-unlink` on every parent, since Seatbelt matches paths and a renamed parent
+    would take the content out of the rules. A missing directory is a `NotFound` error.
   - Environment passes through a secret-free allowlist (`GH_TOKEN`, `GITHUB_TOKEN`,
     `SSH_AUTH_SOCK`, and cloud keys are stripped). `#[cfg(target_os)]` outside `sys` appears only in UI (Wayland
 `application_id` and `shell_env` in `main.rs`, `rfd` and the folder dialog, keys/font) and one test

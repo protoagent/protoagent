@@ -359,6 +359,7 @@ fn resolve_refs_extracts_entities_flags_broken_and_used_by() {
             join: crate::pipeline::JoinPolicy::Collect,
             model: None,
             cacheable: false,
+            holdout_dir: None,
         }],
     };
 

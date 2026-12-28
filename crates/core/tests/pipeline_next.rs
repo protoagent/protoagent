@@ -26,6 +26,7 @@ fn step(id: &str, kind: StepKind) -> Step {
         join: protoagent_core::pipeline::JoinPolicy::Collect,
         model: None,
         cacheable: false,
+        holdout_dir: None,
     }
 }
 
@@ -1408,6 +1409,7 @@ fn parallel_group_fans_out_waits_for_join_and_aggregates_handoffs_and_findings()
         join: protoagent_core::pipeline::JoinPolicy::Collect,
         model: Some("opus".into()),
         cacheable: false,
+        holdout_dir: None,
     };
     let r = new_run(vec![a0, a1, fix]);
     let (r, acts) = next(&r, &Event::Recover);
