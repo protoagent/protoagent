@@ -34,7 +34,8 @@ pub(super) fn is_fast_request(req: &Request) -> bool {
         | Request::Notify { .. }
         | Request::Hook { .. }
         | Request::Screen { .. }
-        | Request::Handoff { .. } => true,
+        | Request::Handoff { .. }
+        | Request::RunLink { .. } => true,
         Request::Create { .. }
         | Request::Ensure { .. }
         | Request::Stop { .. }

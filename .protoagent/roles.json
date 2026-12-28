@@ -1,43 +1,5 @@
 [
   {
-    "id": "aee721b4",
-    "name": "Issue Loop",
-    "agent": "claude",
-    "prompt": "/loop 15m /issue-loop",
-    "args": [
-      "--dangerously-skip-permissions",
-      "--model",
-      "opus",
-      "--effort",
-      "medium",
-      "--settings",
-      ".protoagent/hooks/reflect.json"
-    ],
-    "worktree": true,
-    "mem_max": "",
-    "star": false,
-    "last_run_at": "2026-11-07T06:59:34+00:00"
-  },
-  {
-    "id": "f0c3e028",
-    "name": "PR Merger",
-    "agent": "claude",
-    "prompt": "/loop 15m /pr-merger",
-    "args": [
-      "--dangerously-skip-permissions",
-      "--model",
-      "opus",
-      "--effort",
-      "medium",
-      "--settings",
-      ".protoagent/hooks/reflect.json"
-    ],
-    "worktree": true,
-    "mem_max": "",
-    "star": false,
-    "last_run_at": "2026-11-07T06:40:38+00:00"
-  },
-  {
     "id": "d7f0b92a",
     "name": "Designer",
     "agent": "claude",
@@ -56,13 +18,13 @@
   {
     "id": "a4f7c2e1",
     "name": "Release",
-    "agent": "claude",
+    "agent": "agy",
     "prompt": "/release",
     "args": [
+      "--mode",
+      "auto",
       "--model",
-      "opus",
-      "--effort",
-      "high"
+      "gemini-pro-orchestrator-neon"
     ],
     "worktree": false,
     "mem_max": "",

@@ -114,6 +114,8 @@ pub mod cap {
     pub const HANDOFF_VERDICT: &str = "handoff_verdict";
     /// `Request::RunReplay`; without it a client says to update the daemon.
     pub const RUN_REPLAY: &str = "run_replay";
+    /// `Request::RunLink` and `Request::RunStart { ticket }`.
+    pub const RUN_LINK: &str = "run_link";
 
     /// Everything this build's daemon reports.
     pub const ALL: &[&str] = &[
@@ -143,6 +145,7 @@ pub mod cap {
         NODE_CONFIG,
         HANDOFF_VERDICT,
         RUN_REPLAY,
+        RUN_LINK,
     ];
 }
 

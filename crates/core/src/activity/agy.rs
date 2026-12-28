@@ -231,7 +231,7 @@ pub struct AgyActivityScanner {
     turns: Vec<Turn>,
     last_at: Vec<String>,
     usage: Usage,
-    by_model: HashMap<String, (u64, u64)>,
+    by_model: HashMap<String, (u64, u64, u64)>,
     latest_model: String,
     latest_context: u64,
     // Pending tool steps waiting for their corresponding `GENERIC` or `SYSTEM_MESSAGE` result.
@@ -298,8 +298,9 @@ impl AgyActivityScanner {
                         if !model.is_empty() {
                             *latest_model = model.to_string();
                             let entry = by_model.entry(model.to_string()).or_default();
-                            entry.0 += input;
-                            entry.1 += output;
+                            entry.0 += uncached;
+                            entry.1 += cache_read;
+                            entry.2 += output;
                         }
                     }
                     let Some(turn_idx) = turns.len().checked_sub(1) else {
@@ -520,17 +521,21 @@ impl AgyActivityScanner {
         let mut models: Vec<ModelUsage> = self
             .by_model
             .iter()
-            .map(|(name, (input, output))| ModelUsage {
+            .map(|(name, (uncached, cache_read, output))| ModelUsage {
                 name: name.clone(),
-                cost_usd: 0.0,
-                input: *input,
+                cost_usd: super::pricing::estimate_usd(name, *uncached, *cache_read, *output),
+                input: *uncached + *cache_read,
                 output: *output,
             })
             .collect();
         models.sort_by_key(|a| std::cmp::Reverse(a.input + a.output));
+        let mut usage = self.usage;
+        if usage.cost_usd == 0.0 {
+            usage.cost_usd = models.iter().map(|m| m.cost_usd).sum();
+        }
         Activity {
             turns,
-            usage: self.usage,
+            usage,
             models,
             context: self.latest_context,
             model: self.latest_model.clone(),
@@ -549,17 +554,21 @@ impl AgyActivityScanner {
         let mut models: Vec<ModelUsage> = self
             .by_model
             .into_iter()
-            .map(|(name, (input, output))| ModelUsage {
+            .map(|(name, (uncached, cache_read, output))| ModelUsage {
+                cost_usd: super::pricing::estimate_usd(&name, uncached, cache_read, output),
                 name,
-                cost_usd: 0.0,
-                input,
+                input: uncached + cache_read,
                 output,
             })
             .collect();
         models.sort_by_key(|a| std::cmp::Reverse(a.input + a.output));
+        let mut usage = self.usage;
+        if usage.cost_usd == 0.0 {
+            usage.cost_usd = models.iter().map(|m| m.cost_usd).sum();
+        }
         Activity {
             turns: std::mem::take(&mut self.turns),
-            usage: self.usage,
+            usage,
             models,
             context: self.latest_context,
             model: self.latest_model,

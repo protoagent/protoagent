@@ -102,13 +102,17 @@ enum Cmd {
     Pipelines,
     /// `run <pipeline> "<task>"` (or `--task-file F`) starts a run;
     /// `run <approve|reject|retry|skip|pause|resume|abort|rm> <run> [reason]` acts on one;
-    /// `run replay <run> <step> [feedback]` runs a paused or finished one again from that step
+    /// `run replay <run> <step> [feedback]` runs a paused or finished one again from that step;
+    /// `run link <key> <value>` (from a step session) attaches metadata such as `pr`
     Run {
         #[arg(required = true, num_args = 1..=4)]
         args: Vec<String>,
         /// read the task from this file
         #[arg(long)]
         task_file: Option<String>,
+        /// link the new run to a ticket URL or identifier
+        #[arg(long)]
+        ticket: Option<String>,
         /// confirm the pipeline's commands
         #[arg(long)]
         trust: bool,
@@ -117,7 +121,11 @@ enum Cmd {
         headless: bool,
     },
     /// runs of the project
-    Runs,
+    Runs {
+        /// print aggregated metrics across the project's runs
+        #[arg(long)]
+        stats: bool,
+    },
     /// from a pipeline step: the step is done (its handoff file is written), blocked, or
     /// carries a structured review verdict (`--verdict ok|reject`). Waits up to 5 s for daemon
     /// ack and exits non-zero on failure.
@@ -392,12 +400,30 @@ fn run_cmd(
     wd: &str,
     args: &[String],
     task_file: Option<String>,
+    ticket: Option<String>,
     trust: bool,
     headless: bool,
 ) -> Result<()> {
     let verb = args[0].as_str();
     if verb == "replay" {
         return replay_cmd(conn, wd, args);
+    }
+    if verb == "link" {
+        let (Some(key), Some(value)) = (args.get(1), args.get(2)) else {
+            bail!("usage: protoagent run link <key> <value>");
+        };
+        if args.len() > 3 {
+            bail!("usage: protoagent run link <key> <value>");
+        }
+        let session = std::env::var("PROTOAGENT_SESSION")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "PROTOAGENT_SESSION is not set (run `protoagent run link` inside a pipeline step session)"
+                )
+            })?;
+        return conn.run_link(&session, key, value).map_err(pipeline_err);
     }
     if args.len() > 3 {
         bail!("too many arguments; quote the task or the reason");
@@ -421,7 +447,14 @@ fn run_cmd(
         _ => bail!("usage: protoagent run <pipeline> \"<task>\" | --task-file F"),
     };
     let r = conn
-        .run_start(wd, verb, &task, trust, headless)
+        .run_start_with_ticket(
+            wd,
+            verb,
+            &task,
+            trust,
+            headless,
+            ticket.as_deref().unwrap_or(""),
+        )
         .map_err(pipeline_err)?;
     if let Some(items) = r["history"].as_array() {
         for item in items {
@@ -796,7 +829,7 @@ impl Cmd {
             | Cmd::Halt { .. }
             | Cmd::Pipelines
             | Cmd::Run { .. }
-            | Cmd::Runs => true,
+            | Cmd::Runs { .. } => true,
             Cmd::Init { .. }
             | Cmd::Notify { .. }
             | Cmd::Hook { .. }
@@ -865,13 +898,31 @@ fn run(cli: Cli) -> Result<()> {
             findings_file,
         } => handoff(blocked, verdict, findings, findings_file),
         Cmd::Pipelines => print_json(&connect()?.pipelines(&wd).map_err(pipeline_err)?),
-        Cmd::Runs => print_json(&connect()?.runs(&wd).map_err(pipeline_err)?),
+        Cmd::Runs { stats } => {
+            let v = connect()?.runs(&wd).map_err(pipeline_err)?;
+            if stats {
+                let runs: Vec<protoagent_core::pipeline::Run> = serde_json::from_value(v)?;
+                let m = protoagent_core::pipeline::metrics::aggregate(&runs);
+                print_json(&serde_json::to_value(m)?)
+            } else {
+                print_json(&v)
+            }
+        }
         Cmd::Run {
             args,
             task_file,
+            ticket,
             trust,
             headless,
-        } => run_cmd(&mut connect()?, &wd, &args, task_file, trust, headless),
+        } => run_cmd(
+            &mut connect()?,
+            &wd,
+            &args,
+            task_file,
+            ticket,
+            trust,
+            headless,
+        ),
         Cmd::Move { name, from, dest } => move_cmd(&home, given_wd, &name, &from, dest),
         Cmd::Node { cmd } => node_cmd(&home, cmd),
         Cmd::NodeInfo => node_info(),

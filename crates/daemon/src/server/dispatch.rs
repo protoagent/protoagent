@@ -39,6 +39,13 @@ pub(super) fn check_role(
                 blocked,
                 verdict,
             }),
+            Request::RunLink { name, key, value } if name.is_empty() || name == *session => {
+                Ok(Request::RunLink {
+                    name: session.clone(),
+                    key,
+                    value,
+                })
+            }
             Request::Notify {
                 name,
                 kind,
@@ -61,19 +68,42 @@ pub(super) fn check_role(
             )))),
         },
         ClientRole::Human => {
-            if let Request::Handoff { ref name, .. } = req {
-                let is_step = manager.ctl.has(name)
-                    || manager.reg.get(name).ok().is_some_and(|s| {
-                        let wd = s.workdir.to_string_lossy();
-                        protoagent_core::store::read_assignment(std::path::Path::new(&*wd), name)
+            match req {
+                Request::Handoff { ref name, .. } => {
+                    let is_step = manager.ctl.has(name)
+                        || manager.reg.get(name).ok().is_some_and(|s| {
+                            let wd = s.workdir.to_string_lossy();
+                            protoagent_core::store::read_assignment(
+                                std::path::Path::new(&*wd),
+                                name,
+                            )
                             .is_some_and(|a| !a.run.is_empty())
-                    });
-                if is_step {
-                    return Err(error_response(&anyhow::Error::new(PermissionDenied(
-                        "handoff from a step session is not allowed over the main daemon socket; use PROTOAGENT_CTL"
-                            .into(),
-                    ))));
+                        });
+                    if is_step {
+                        return Err(error_response(&anyhow::Error::new(PermissionDenied(
+                            "handoff from a step session is not allowed over the main daemon socket; use PROTOAGENT_CTL"
+                                .into(),
+                        ))));
+                    }
                 }
+                Request::RunLink { ref name, .. } => {
+                    let is_step = manager.ctl.has(name)
+                        || manager.reg.get(name).ok().is_some_and(|s| {
+                            let wd = s.workdir.to_string_lossy();
+                            protoagent_core::store::read_assignment(
+                                std::path::Path::new(&*wd),
+                                name,
+                            )
+                            .is_some_and(|a| !a.run.is_empty())
+                        });
+                    if is_step {
+                        return Err(error_response(&anyhow::Error::new(PermissionDenied(
+                            "run_link from a step session is not allowed over the main daemon socket; use PROTOAGENT_CTL"
+                                .into(),
+                        ))));
+                    }
+                }
+                _ => {}
             }
             Ok(req)
         }
@@ -188,6 +218,7 @@ fn sessions(
             blocked,
             verdict,
         } => wrap_ok(manager.handoff(&name, blocked, verdict)),
+        Request::RunLink { name, key, value } => wrap_ok(manager.run_link(&name, key, value)),
         other => return ControlFlow::Continue(other),
     };
     ControlFlow::Break(resp)
@@ -565,7 +596,8 @@ fn pipelines(
             task,
             trust,
             headless,
-        } => answer(manager.run_start(&workdir, &pipeline, &task, trust, headless)),
+            ticket,
+        } => answer(manager.run_start(&workdir, &pipeline, &task, trust, headless, &ticket)),
         Request::Runs { workdir } => answer(manager.runs(&workdir)),
         Request::RunAction {
             workdir,

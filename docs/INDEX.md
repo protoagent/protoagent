@@ -32,7 +32,7 @@ depend on `daemon`.
 - `backend/` — static `&'static dyn AgentBackend` facade and sub-traits (`CliAdapter`, `ConversationStore`, `MoveBundle`, `TranscriptAdapter`, `HeadlessProtocol`, `HookAdapter`) per agent family (`claude`, `agy`, `codex`, `opencode`, `generic`)
 - `profiles.rs` — agent profiles (TOML, layers); `roles.rs` — project roles (`roles.json`); `project_config/` (`mod`, `cache`, `scan`, `edit`) — 5-category agent configuration scanner, multi-file skill bundles, reference resolver, and write-only `.env.proto` integrations
 - `detect/` — agent session id detection, history and live sessions (`claude`, `agy`, `codex`, `opencode`, `live`); `extract/` (`mod`, `pty`, `transcript`, `merge`) — artifacts from output (ANSI-strip + regex + OSC 8/9/99/777/7501)
-- `activity/` — Claude, `agy`, and Codex transcripts by turns and notable steps (Activity tab); `summary.rs` — session summaries
+- `activity/` — Claude, `agy`, and Codex transcripts by turns and notable steps (Activity tab), plus `pricing.rs` (model token pricing estimates); `summary.rs` — session summaries
 - `budgets.rs` — cgroups/prlimit; `stats.rs` — resource accounting; `time.rs`, `paths.rs`, `menu.rs`
 - `pipeline/` — `spec.rs` (pipeline TOML), `run.rs` (`run.json`, step spend), `next.rs` (pure transition
   function, parallel fan-out/fan-in), `tree.rs` (worktree content fingerprint), `trust.rs`

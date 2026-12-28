@@ -103,6 +103,8 @@ fn new_run(steps: Vec<Step>) -> Run {
         headless: false,
         replay_base_usd: 0.0,
         replay_stale: vec![],
+        ticket: String::new(),
+        links: std::collections::BTreeMap::new(),
     }
 }
 
@@ -1793,4 +1795,91 @@ fn spend_adds_up_over_agent_processes_and_trips_max_usd() {
     assert!((r.total_usd() - 3.05).abs() < 1e-9);
     let (r, _) = next(&r, &spend(1, 2.9));
     assert_eq!(r.state, RunState::Failed);
+}
+
+#[test]
+fn link_event_validates_overwrites_and_caps_keys() {
+    use protoagent_core::pipeline::MAX_LINKS;
+
+    let r = new_run(vec![agent("code")]);
+    let (r, _) = drive(&r, Event::Recover);
+
+    let (r, _) = next(
+        &r,
+        &Event::Link {
+            key: "pr".into(),
+            value: "https://github.com/o/r/pull/1".into(),
+        },
+    );
+    assert_eq!(
+        r.links.get("pr").map(String::as_str),
+        Some("https://github.com/o/r/pull/1")
+    );
+    assert_eq!(r.history.last().expect("history").event, "linked");
+
+    // overwrite existing key is allowed
+    let (r, _) = next(
+        &r,
+        &Event::Link {
+            key: "pr".into(),
+            value: "https://github.com/o/r/pull/2".into(),
+        },
+    );
+    assert_eq!(
+        r.links.get("pr").map(String::as_str),
+        Some("https://github.com/o/r/pull/2")
+    );
+
+    // invalid keys/values are ignored
+    let (bad, _) = next(
+        &r,
+        &Event::Link {
+            key: "BAD KEY".into(),
+            value: "v".into(),
+        },
+    );
+    assert_eq!(bad, r);
+    let (bad, _) = next(
+        &r,
+        &Event::Link {
+            key: "empty".into(),
+            value: "   ".into(),
+        },
+    );
+    assert_eq!(bad, r);
+    let (bad, _) = next(
+        &r,
+        &Event::Link {
+            key: "huge".into(),
+            value: "x".repeat(1025),
+        },
+    );
+    assert_eq!(bad, r);
+
+    // fill up to MAX_LINKS, then verify an extra new key is rejected while overwrite still works
+    let mut cur = r;
+    for i in 0..MAX_LINKS {
+        cur = next(
+            &cur,
+            &Event::Link {
+                key: format!("k{i}"),
+                value: format!("v{i}"),
+            },
+        )
+        .0;
+    }
+    assert_eq!(cur.links.len(), MAX_LINKS);
+    assert!(!cur.links.contains_key(&format!("k{}", MAX_LINKS - 1)));
+    let (updated, _) = next(
+        &cur,
+        &Event::Link {
+            key: "pr".into(),
+            value: "https://github.com/o/r/pull/3".into(),
+        },
+    );
+    assert_eq!(updated.links.len(), MAX_LINKS);
+    assert_eq!(
+        updated.links.get("pr").map(String::as_str),
+        Some("https://github.com/o/r/pull/3")
+    );
 }

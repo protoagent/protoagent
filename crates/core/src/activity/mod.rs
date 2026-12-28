@@ -9,6 +9,7 @@
 
 pub(crate) mod agy;
 pub(crate) mod codex;
+pub mod pricing;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

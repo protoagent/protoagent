@@ -111,6 +111,7 @@ impl Manager {
         task: &str,
         trust: bool,
         headless: bool,
+        ticket: &str,
     ) -> anyhow::Result<serde_json::Value> {
         anyhow::ensure!(
             !name.is_empty() && !name.contains(['/', '\\']) && name != "..",
@@ -197,6 +198,8 @@ impl Manager {
             headless,
             replay_base_usd: 0.0,
             replay_stale: vec![],
+            ticket: ticket.trim().to_string(),
+            links: std::collections::BTreeMap::new(),
         };
         // the engine does not know this path yet, so it is not a second writer
         let path = dir.join("run.json");
@@ -317,6 +320,27 @@ impl Manager {
         self.engine.send(Msg::Durable(path, ev, tx))?;
         rx.recv_timeout(Duration::from_secs(30))
             .map_err(|_| anyhow::anyhow!("pipeline engine did not record the handoff"))
+    }
+
+    /// `protoagent run link <key> <value>` from step session `name`: attaches or updates metadata
+    /// on the owning run and waits until the engine persists it.
+    pub fn run_link(&self, name: &str, key: String, value: String) -> anyhow::Result<()> {
+        let value = value.trim().to_string();
+        pipeline::validate_link(&key, &value).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let s = self.reg.get(name)?;
+        let a = Store::open_in(&self.reg.home, &s.workdir.to_string_lossy())?.get(name)?;
+        anyhow::ensure!(
+            !a.run.is_empty(),
+            "session \"{name}\" is not a pipeline step"
+        );
+        let path = runs_dir(Path::new(&a.workdir))
+            .join(&a.run)
+            .join("run.json");
+        let (tx, rx) = bounded(1);
+        self.engine
+            .send(Msg::Durable(path, Event::Link { key, value }, tx))?;
+        rx.recv_timeout(Duration::from_secs(30))
+            .map_err(|_| anyhow::anyhow!("pipeline engine did not record the run link"))
     }
 
     /// Starts the engine and its watcher; call once, after `resume_on_start`.

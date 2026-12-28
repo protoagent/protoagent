@@ -547,22 +547,31 @@ impl CodexCore {
         for (turn, end) in turns.iter_mut().zip(self.last_at.iter()) {
             turn.secs = super::secs_between(&turn.at, end).unwrap_or(0);
         }
-        let models = if !self.latest_model.is_empty()
-            && (self.usage.input_total() > 0 || self.usage.output > 0)
-        {
-            vec![ModelUsage {
-                name: self.latest_model.clone(),
-                cost_usd: 0.0,
-                input: self.usage.input_total(),
-                output: self.usage.output,
-            }]
-        } else {
-            Vec::new()
-        };
+        let mut usage = self.usage;
+        let models =
+            if !self.latest_model.is_empty() && (usage.input_total() > 0 || usage.output > 0) {
+                let est = super::pricing::estimate_usd(
+                    &self.latest_model,
+                    usage.input,
+                    usage.cache_read,
+                    usage.output,
+                );
+                if usage.cost_usd == 0.0 {
+                    usage.cost_usd = est;
+                }
+                vec![ModelUsage {
+                    name: self.latest_model.clone(),
+                    cost_usd: est,
+                    input: usage.input_total(),
+                    output: usage.output,
+                }]
+            } else {
+                Vec::new()
+            };
 
         Activity {
             turns,
-            usage: self.usage,
+            usage,
             models,
             context: self.latest_context,
             model: self.latest_model.clone(),

@@ -611,13 +611,14 @@ pub enum Request {
     ///
     /// ```
     /// # use protoagent_protocol::Request;
-    /// let r = Request::RunStart { workdir: "/p".into(), pipeline: "fix".into(), task: "t".into(), trust: false, headless: false };
+    /// let r = Request::RunStart { workdir: "/p".into(), pipeline: "fix".into(), task: "t".into(), trust: false, headless: false, ticket: String::new() };
     /// let v = serde_json::to_value(&r).unwrap();
     /// assert_eq!(v, serde_json::json!({"action": "run_start", "workdir": "/p", "pipeline": "fix", "task": "t", "trust": false}));
     /// let old = serde_json::json!({"action": "run_start", "workdir": "/p", "pipeline": "fix", "task": "t"});
     /// assert_eq!(serde_json::to_value(serde_json::from_value::<Request>(old).unwrap()).unwrap(), v);
-    /// let h = Request::RunStart { workdir: "/p".into(), pipeline: "fix".into(), task: "t".into(), trust: false, headless: true };
+    /// let h = Request::RunStart { workdir: "/p".into(), pipeline: "fix".into(), task: "t".into(), trust: false, headless: true, ticket: "https://github.com/o/r/issues/1".into() };
     /// assert_eq!(serde_json::to_value(&h).unwrap()["headless"], true);
+    /// assert_eq!(serde_json::to_value(&h).unwrap()["ticket"], "https://github.com/o/r/issues/1");
     /// ```
     RunStart {
         workdir: String,
@@ -627,6 +628,8 @@ pub enum Request {
         trust: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         headless: bool,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        ticket: String,
     },
     /// The project's runs (`Vec<core::pipeline::Run>`).
     ///
@@ -703,6 +706,19 @@ pub enum Request {
         blocked: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         verdict: Option<HandoffVerdict>,
+    },
+    /// Attach or update a metadata link (`pr`, `merge_commit`, ...) on the run that owns step
+    /// session `name`. On a step's `ctl.sock`, the daemon binds `name` to the socket's session.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::RunLink { name: "s1".into(), key: "pr".into(), value: "https://github.com/o/r/pull/1".into() }).unwrap();
+    /// assert_eq!(v, serde_json::json!({"action": "run_link", "name": "s1", "key": "pr", "value": "https://github.com/o/r/pull/1"}));
+    /// ```
+    RunLink {
+        name: String,
+        key: String,
+        value: String,
     },
     /// Move, step 1 on the source node: what moving assignment `key` would carry
     /// ([`MovePlan`]). Changes nothing. An old daemon rejects it, as it does every move request.

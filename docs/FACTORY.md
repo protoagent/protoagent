@@ -1,12 +1,17 @@
 # protoagent factory — "code factory" plan
 
-Version: 0.3 (2026-11-07) · Status: plan; pipeline engine is ready, no factory on top of it yet
+Version: 0.4 (2026-12-23) · Status: Phase A (`A1–A10`), verification (`V1–V6`), parallel fan-out/fan-in + Pipeline Studio, and repo pipelines are merged; Phase B operational rollout (10 manual runs, intake, cost/stats, retiring `Issue Loop`) is in progress
 Links: [`components/pipeline.md`](components/pipeline.md) (engine on which the factory is built),
 [`components/verification.md`](components/verification.md) (fingerprint, `requires`, verdicts),
 [`components/orchestration.md`](components/orchestration.md) (agent/human boundary, attention,
 supervisor), [`research/code-factory.md`](research/code-factory.md) (2026 market research and ideas
-for enhancements on top of v0.3: `spawn_pipes`/`feed_pane`, `parallel_group`, `Diff Viewer`, `triggers.toml` +
+for enhancements on top of v0.4: `spawn_pipes`/`feed_pane`, `codex`/`opencode` parity + `pricing.rs`, `Diff Viewer`, `triggers.toml` +
 `Refinery`, `StepCache`, Fleet steps), `PLAN.md` §1 (vision: factory added to it 2026-11-07).
+
+**Changes vs 0.3:**
+- Phase A (`A1–A10`), verification primitives (`V1–V6`), per-session `ctl.sock`, and OS sandbox (`crates/sys/src/sandbox.rs`) merged in PR #853 (Wave 6);
+- parallel fan-out/fan-in, `Step.model`, `Finding` clustering, `preflight.rs`, and Pipeline Studio (preset creator, step inspector, merged findings panel, workspace tabs for runs) merged in PRs #859, #862, #863, #873;
+- repo pipelines and step scripts added: `feature-wave.toml` (#857), `issue.toml`, and `pr-merge.toml` with critical path gate (#858), plus sandboxed bash/conditional prompt fixes (`2950c3c`).
 
 **Changes vs 0.2:**
 - auto-merge is a v1 goal: a separate `pr-merge` pipeline verifies the PR and merges it if everything passes (§5.3);
@@ -357,17 +362,17 @@ is written into `pipeline.md` (A9) and followed in the factory's `steps/*.sh`.
 
 | # | What | Depends on | Status |
 |---|---|---|---|
-| B1 | `issue.toml` and `steps/` (red-check, gate, critical, pr) in this repository; manual runs on 10 tickets | A1, A2, A3, A8 | not started |
+| B1 | `issue.toml` and `steps/` (red-check, gate, critical, pr) in this repository; manual runs on 10 tickets | A1, A2, A3, A8 | pipelines & steps merged (#857, #858: `feature-wave.toml`, `issue.toml`, `gate/critical/pr.sh`); manual runs on 10 tickets in progress |
 | B2 | Ticket intake on top of `protoagent run`: branch claim, outcome labels, branch in `RunStart` | B1 | not started |
-| B3 | `Run.ticket` and run PR | — | not started |
-| B4 | Cost from transcripts + `runs --stats` | B3 | not started |
+| B3 | `Run.ticket` and run PR | — | **done** (`Run.ticket`, `Run.links`, `Request::RunLink`, `protoagent run link`) |
+| B4 | Cost from transcripts + `runs --stats` | B3 | **done** (`activity/pricing.rs`, `Metrics` micro-USD/ticket/PR aggregates, `protoagent runs --stats`) |
 | B5 | Per-run spending cap (`max_usd`, checked on engine tick; soft: current turn may exceed) | B4 | waiting for B4 data |
 | B6 | Stop on "no progress": back-edge feedback matches the previous one → pause instead of another attempt | B1 | waiting for B1 data |
 | B7 | Scheduled worker (`launchd`/`systemd` + `flock`) | B2, A5 | waiting for B1 |
 | B8 | Hidden checks (H1): tests outside the worktree and outside agent visibility, executed by a run step | B1 | needs spec: where they live, who writes them, how to prevent context leakage |
 | B9 | UI: factory as a run filter + metrics in the pipeline inspector | B4 | later |
-| B10 | `pr-merge` pipeline and `steps/` (pr-checkout, policy, merge) (§5.3); manual runs on 10 PRs | V1–V4 (verification.md), A5 | not started |
-| B11 | Retire the `Issue Loop` role: tickets go through `issue`, merges go through `pr-merge` | B1, B10 | not started |
+| B10 | `pr-merge` pipeline and `steps/` (pr-checkout, policy, merge) (§5.3); manual runs on 10 PRs | V1–V4 (verification.md), A5 | pipeline & steps merged (#858: `pr-merge.toml`, `pr-checkout/gate/critical/merge.sh`); manual runs on 10 PRs in progress |
+| B11 | Retire the `Issue Loop` role: tickets go through `issue`, merges go through `pr-merge` | B1, B10 | **done** (`Issue Loop` and `PR Merger` removed from `.protoagent/roles.json`) |
 
 Order: A1 → A2 → A3, in parallel A4, A5, A6, A8 and V1 → V2 → V3 (verification.md) → V4 (after A2,
 A5) → B1 (first runs manually) → B10 → B11 → B3 → B4 → B2 → the rest driven by data. A5 and A8
