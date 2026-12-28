@@ -8,7 +8,6 @@ use protoagent_core::profiles::{load_all, Profile};
 use protoagent_core::store::Assignment;
 use protoagent_protocol::{NotifyKind, SessionInfo};
 use std::collections::{BTreeMap, HashMap};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

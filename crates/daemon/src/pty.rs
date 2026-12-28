@@ -364,6 +364,24 @@ impl PtyChild {
         }
     }
 
+    /// The non-blocking output file for multiplexed `poll` readers; a pipe's is given out once.
+    pub fn take_reader_file(&self) -> std::io::Result<std::fs::File> {
+        match &self.io {
+            Io::Pty(m) => match PolledIo::of_pty(&**m.lock().unwrap()) {
+                Ok(io) => Ok(io.into_file()),
+                Err(e) => Err(std::io::Error::other(e)),
+            },
+            Io::Pipe(p) => match p.lock().unwrap().take() {
+                Some(out) => {
+                    let file = std::fs::File::from(OwnedFd::from(out));
+                    set_nonblocking(&file)?;
+                    Ok(file)
+                }
+                None => Err(std::io::Error::other("the stdout pipe is already taken")),
+            },
+        }
+    }
+
     pub fn terminate(&self) {
         (self.terminate)();
     }
