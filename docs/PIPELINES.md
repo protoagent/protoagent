@@ -181,6 +181,23 @@ Validation rules:
 - Older daemons without `cap::HANDOFF_VERDICT` are rejected cleanly by the CLI so verdicts are
   never silently dropped.
 
+**No progress.** When a retry via `on_fail` ends in the same failure as the one before it (the same
+findings, or a failed command on an unchanged tree), the run pauses instead of looping again.
+
+### Reusing a Pass (`cacheable = true`)
+
+```toml
+[[step]]
+id = "gate"
+run = ".protoagent/steps/gate.sh"
+cacheable = true
+```
+
+A pass is reused by later runs of any pipeline in the project while the tree, base commit, step,
+script, role, and model stay the same; History shows `cached · from run <id>`. The task text is not
+compared, so do not set it on a review that must judge each task. Details:
+[`components/pipeline.md`](components/pipeline.md) §4.3.
+
 ---
 
 ## 7. OS Sandbox (`sandbox = true`) and Per-Session `ctl.sock`

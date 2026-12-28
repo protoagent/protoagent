@@ -88,6 +88,9 @@ pub struct Step {
     /// Optional model override passed to the agent backend's `CliAdapter::model_args`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// a pass is reused by later runs on the same tree, base, spec, script and role ([`super::cache`])
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cacheable: bool,
 }
 
 /// Exactly one of `role` / `agent` / `run` / `gate`; validated by `parse`.
@@ -147,6 +150,8 @@ pub enum SpecError {
     },
     #[error("step `{0}`: model is only valid on agent/role steps")]
     ModelNotAgent(String),
+    #[error("step `{0}`: cacheable is not supported on a gate")]
+    CacheableGate(String),
     #[error("invalid max_usd `{0}`, expected a number > 0")]
     BadMaxUsd(String),
 }
@@ -267,6 +272,9 @@ pub fn parse(toml: &str, roles: &[Role]) -> Result<Pipeline, SpecError> {
         }
         if t.contains_key("model") && !t.contains_key("role") && !t.contains_key("agent") {
             return Err(SpecError::ModelNotAgent(id.into()));
+        }
+        if t.get("cacheable").and_then(|v| v.as_bool()) == Some(true) && t.contains_key("gate") {
+            return Err(SpecError::CacheableGate(id.into()));
         }
         let step_group = match t.get("parallel") {
             Some(v) => {

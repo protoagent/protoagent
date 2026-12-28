@@ -106,9 +106,10 @@ idempotent, `run.json` has a single writer thread.
 ### 5.1. Loops — already exist, missing stop conditions
 
 A "work until check passes" loop = agent step + run step with `on_fail`. No new construct is
-needed. Three stop conditions are missing:
+needed. Stop conditions beyond those limits:
 - **cost cap** — `max_usd` per run (B5, waits on cost tracking B4);
-- **no-progress cap** — return feedback matches the previous one → pause instead of another attempt (B6);
+- **no-progress cap** — return feedback matches the previous one → pause instead of another attempt
+  (B6, done: `pipeline.md` §5);
 - **global fuse** — limit on live sessions per daemon (like 1000 agents per run in
   Claude Code workflows), so a supervisor (§6) cannot spawn runs endlessly.
 

@@ -398,7 +398,7 @@ impl Step {
                             let reason = v.format_reason();
                             self.fail_at(idx, &reason);
                         }
-                        _ => self.finish_at(idx, Some(assignment.clone()), "handoff"),
+                        _ => self.finish_at(idx, Some(assignment.clone()), "handoff", ""),
                     }
                 }
             }
@@ -442,7 +442,7 @@ impl Step {
                 self.release_step_wait(idx);
                 let is_run = matches!(self.r.pipeline.steps[idx].kind, StepKind::Run { .. });
                 match (is_run, exit_code) {
-                    (true, Some(0)) => self.finish_at(idx, Some(assignment.clone()), "exited"),
+                    (true, Some(0)) => self.finish_at(idx, Some(assignment.clone()), "exited", ""),
                     (true, Some(c)) => self.fail_at(idx, &format!("exit code {c}")),
                     (true, None) => self.fail_at(idx, "exited without exit code"),
                     (false, _) => self.fail_at(idx, "session exited without handoff"),
@@ -552,6 +552,19 @@ impl Step {
                     self.check_budget();
                 }
             }
+            Event::CacheHit {
+                step,
+                from_run,
+                verdict,
+            } => {
+                if running
+                    && self.group().contains(step)
+                    && self.r.steps[*step].state == StepState::Pending
+                {
+                    self.r.steps[*step].verdict = verdict.clone();
+                    self.finish_at(*step, None, "cached", &format!("from run {from_run}"));
+                }
+            }
             // handled above
             Event::Replay { .. } => {}
         }
@@ -603,6 +616,7 @@ impl Step {
             s.tree.clear();
             s.skipped = false;
             s.verdict = None;
+            s.last_feedback_hash.clear();
         }
         // a session at work would go on changing the worktree under the replayed step
         self.acts.extend(
@@ -694,10 +708,10 @@ impl Step {
 
     /// The current step succeeded. While paused the run holds; Resume advances it.
     fn finish(&mut self, assignment: Option<String>, event: &str) {
-        self.finish_at(self.r.cursor, assignment, event);
+        self.finish_at(self.r.cursor, assignment, event, "");
     }
 
-    fn finish_at(&mut self, i: usize, assignment: Option<String>, event: &str) {
+    fn finish_at(&mut self, i: usize, assignment: Option<String>, event: &str, detail: &str) {
         self.release_step_wait(i);
         self.r.steps[i].state = StepState::Done {
             assignment,
@@ -705,7 +719,7 @@ impl Step {
         };
         self.r.steps[i].tree = self.r.tree.clone();
         self.r.steps[i].skipped = false;
-        self.log(Some(i), event, "");
+        self.log(Some(i), event, detail);
         if self.r.state == RunState::Running {
             if self.is_parallel_group() {
                 self.resolve_group_join();
@@ -1040,9 +1054,38 @@ impl Step {
         self.notify(format!("step `{id}` failed: {reason}"));
     }
 
-    /// Loop back from step `i` to earlier step `t` (§9 T3).
+    /// Hash of the failure that sends the run back, equal when it repeats. The reason of a failed
+    /// command is only its exit code, the same for every failure, so there the tree counts too:
+    /// no progress means the retry changed nothing. None: a failed command without a tree.
+    fn feedback_hash(&self, reason: &str) -> Option<String> {
+        let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+        let command = self.group().any(|idx| {
+            matches!(self.r.pipeline.steps[idx].kind, StepKind::Run { .. })
+                && matches!(self.r.steps[idx].state, StepState::Failed { .. })
+        });
+        let text = match (command, self.r.tree.as_str()) {
+            (false, _) => reason,
+            (true, "") => return None,
+            (true, tree) => format!("{reason}\n{tree}"),
+        };
+        Some(super::cache::stable_hash(text.as_bytes()))
+    }
+
+    /// Loop back from step `i` to earlier step `t` (§9 T3), or pause when the last return to `t`
+    /// was for the same failure.
     fn go_back_from(&mut self, i: usize, t: usize, reason: &str) {
         let from = self.id(i);
+        let hash = self.feedback_hash(reason).unwrap_or_default();
+        let target = &mut self.r.steps[t];
+        if target.attempt >= 1 && !hash.is_empty() && target.last_feedback_hash == hash {
+            let detail = "no progress: identical failure feedback";
+            self.r.state = RunState::Paused;
+            self.hold();
+            self.log(None, "paused", detail);
+            self.notify(format!("step `{from}` failed: {detail}"));
+            return;
+        }
+        target.last_feedback_hash = hash;
         self.r.steps[t].attempt += 1;
         let attempt = self.r.steps[t].attempt;
         self.acts.push(Action::WriteFeedback {

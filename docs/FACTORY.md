@@ -367,7 +367,7 @@ is written into `pipeline.md` (A9) and followed in the factory's `steps/*.sh`.
 | B3 | `Run.ticket` and run PR | — | **done** (`Run.ticket`, `Run.links`, `Request::RunLink`, `protoagent run link`) |
 | B4 | Cost from transcripts + `runs --stats` | B3 | **done** (`activity/pricing.rs`, `Metrics` micro-USD/ticket/PR aggregates, `protoagent runs --stats`) |
 | B5 | Per-run spending cap (`max_usd`, checked on engine tick; soft: current turn may exceed) | B4 | waiting for B4 data |
-| B6 | Stop on "no progress": back-edge feedback matches the previous one → pause instead of another attempt | B1 | waiting for B1 data |
+| B6 | Stop on "no progress": back-edge feedback matches the previous one → pause instead of another attempt | B1 | **done** (`StepRun.last_feedback_hash`, `components/pipeline.md` §5) |
 | B7 | Scheduled worker (`launchd`/`systemd` + `flock`) | B2, A5 | waiting for B1 |
 | B8 | Hidden checks (H1): tests outside the worktree and outside agent visibility, executed by a run step | B1 | needs spec: where they live, who writes them, how to prevent context leakage |
 | B9 | UI: factory as a run filter + metrics in the pipeline inspector | B4 | later |

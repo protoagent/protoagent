@@ -2,7 +2,9 @@
 //! the run header and the graph geometry. Pure code, no iced types; the canvas draws from it.
 
 use crate::model::SessionState;
-use protoagent_core::pipeline::{Pipeline, Run, RunState, Step, StepKind, StepSpend, StepState};
+use protoagent_core::pipeline::{
+    Pipeline, Run, RunState, Step, StepKind, StepRun, StepSpend, StepState,
+};
 use protoagent_core::roles::Role;
 use protoagent_core::time::secs;
 
@@ -273,6 +275,7 @@ pub fn nodes(run: &Run, now: i64) -> Vec<NodeView> {
                     Look::Done,
                     match (&n.kind, assignment) {
                         (NodeKind::Gate, _) => "approved".into(),
+                        (_, None) if cached(run, step, sr) => "cached".into(),
                         (_, None) => "skipped".into(),
                         _ => took(run, i, ended_at),
                     },
@@ -324,6 +327,11 @@ fn took(run: &Run, i: usize, ended_at: &str) -> String {
         (Some(a), Some(b)) => dur(b - a),
         _ => String::new(),
     }
+}
+
+/// The step's result came from an earlier run (`cacheable`), so it has no session.
+fn cached(run: &Run, step: &Step, sr: &StepRun) -> bool {
+    !sr.skipped && (run.history.iter()).any(|h| h.step == step.id && h.event == "cached")
 }
 
 /// What the panel under the graph shows.
@@ -602,6 +610,29 @@ mod tests {
             let state = &name["run-step-".len()..name.len() - ".json".len()];
             assert_eq!(node_in(&fixture(name), state).look, look, "{name}");
         }
+    }
+
+    #[test]
+    fn a_step_without_a_session_reads_cached_or_skipped() {
+        let mut r = fixture("run-running.json");
+        let i = (r.pipeline.steps.iter())
+            .position(|s| !matches!(s.kind, StepKind::Gate { .. }))
+            .expect("a step with a session");
+        r.steps[i].state = StepState::Done {
+            assignment: None,
+            ended_at: "2026-11-05T10:44:00Z".into(),
+        };
+        assert_eq!(nodes(&r, 0)[i].line2, "skipped");
+        r.history.push(HistoryItem {
+            at: "2026-11-05T10:44:00Z".into(),
+            step: r.pipeline.steps[i].id.clone(),
+            attempt: 0,
+            event: "cached".into(),
+            detail: "from run r0".into(),
+        });
+        assert_eq!(nodes(&r, 0)[i].line2, "cached");
+        r.steps[i].skipped = true;
+        assert_eq!(nodes(&r, 0)[i].line2, "skipped", "skipped after a replay");
     }
 
     #[test]

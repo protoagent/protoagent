@@ -36,7 +36,7 @@ depend on `daemon`.
 - `budgets.rs` — cgroups/prlimit; `stats.rs` — resource accounting; `time.rs`, `paths.rs`, `menu.rs`
 - `pipeline/` — `spec.rs` (pipeline TOML), `run.rs` (`run.json`, step spend), `next.rs` (pure transition
   function, parallel fan-out/fan-in), `tree.rs` (worktree content fingerprint), `trust.rs`
-  (command/profile/role trust, `triggers.toml` trust), `triggers.rs` (`triggers.toml` spec), `verdict.rs` (validated review verdicts & consensus clustering),
+  (command/profile/role trust, `triggers.toml` trust), `triggers.rs` (`triggers.toml` spec), `cache.rs` (results of `cacheable` steps reused across runs), `verdict.rs` (validated review verdicts & consensus clustering),
   `preflight.rs` (pre-run profile/binary/sandbox checks), `metrics.rs`
 - `github/` — `auth`, `query` (batched GraphQL + cache), `status`, `poller`, `queue` (oldest open issues / PRs of a repository), `actions` (merge, CI log), `target`
 - `favicon.rs` — site icons for link rows (cache `~/.protoagent/favicons/`)

@@ -4,6 +4,7 @@
 //! This module is the shared contract (§5 of the plan): the spec ([`spec`]), the on-disk run
 //! state ([`run`]), the engine's [`Event`]s and [`Action`]s, and the pure transition [`next`].
 
+pub mod cache;
 pub mod metrics;
 mod next;
 pub mod preflight;
@@ -86,6 +87,12 @@ pub enum Event {
     Link {
         key: String,
         value: String,
+    },
+    /// a pending `cacheable` step already passed in run `from_run` on the same inputs
+    CacheHit {
+        step: usize,
+        from_run: String,
+        verdict: Option<verdict::Verdict>,
     },
     /// the daemon restarted; re-issue what a crash may have lost
     Recover,

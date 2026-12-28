@@ -283,6 +283,10 @@ pub struct StepRun {
     /// cost and tokens of the step's sessions
     #[serde(default, skip_serializing_if = "StepSpend::is_zero")]
     pub spend: StepSpend,
+    /// hash of the failure that last returned the run to this step; the same one again pauses
+    /// the run (no progress)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_feedback_hash: String,
 }
 
 /// Times are RFC 3339.
@@ -302,7 +306,7 @@ pub enum StepState {
     Gate {
         since: String,
     },
-    /// `assignment` is None for a gate or a skipped step
+    /// `assignment` is None for a gate, a cached step or a skipped one
     Done {
         assignment: Option<String>,
         ended_at: String,
