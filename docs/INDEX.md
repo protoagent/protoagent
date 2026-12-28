@@ -36,12 +36,12 @@ depend on `daemon`.
 - `budgets.rs` — cgroups/prlimit; `stats.rs` — resource accounting; `time.rs`, `paths.rs`, `menu.rs`
 - `pipeline/` — `spec.rs` (pipeline TOML), `run.rs` (`run.json`, step spend), `next.rs` (pure transition
   function, parallel fan-out/fan-in), `tree.rs` (worktree content fingerprint), `trust.rs`
-  (command/profile/role trust), `verdict.rs` (validated review verdicts & consensus clustering),
+  (command/profile/role trust, `triggers.toml` trust), `triggers.rs` (`triggers.toml` spec), `verdict.rs` (validated review verdicts & consensus clustering),
   `preflight.rs` (pre-run profile/binary/sandbox checks), `metrics.rs`
-- `github/` — `auth`, `query` (batched GraphQL + cache), `status`, `poller`, `actions` (merge, CI log), `target`
+- `github/` — `auth`, `query` (batched GraphQL + cache), `status`, `poller`, `queue` (oldest open issues / PRs of a repository), `actions` (merge, CI log), `target`
 - `favicon.rs` — site icons for link rows (cache `~/.protoagent/favicons/`)
 - `feed.rs` — Claude headless session feed: stream-json lines → `Item` (messages, tool calls, permission questions, end of turn); single function for live stream and re-read log
-- `linear.rs` — Linear issue status from artifact links (key — `LINEAR_API_KEY` in `<project>/.env.proto`)
+- `linear.rs` — Linear issue status from artifact links, and a team's issues by workflow state (key — `LINEAR_API_KEY` in `<project>/.env.proto`)
 - `client/` — `daemon.rs` (connecting to an up-to-date daemon), `nodes.rs` (`nodes.json`), `tunnel.rs` (SSH tunnel), `moves.rs` (moving a session between nodes)
 
 **daemon** (`crates/daemon/src/`)

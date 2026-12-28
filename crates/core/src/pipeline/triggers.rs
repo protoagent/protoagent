@@ -1,0 +1,444 @@
+//! Trigger spec: `.protoagent/triggers.toml`, which queues of a project start which pipelines
+//! and within what limits. Only parsing and validation; `trust` confirms the file, and nothing
+//! here polls a queue or starts a run.
+
+use super::metrics::{to_micro_usd, MICRO_USD};
+use super::spec::{duration_opt, valid_id};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Shortest `interval` of a trigger.
+pub const MIN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// `<workdir>/.protoagent/triggers.toml`.
+pub fn file(workdir: &Path) -> PathBuf {
+    workdir.join(".protoagent/triggers.toml")
+}
+
+/// The whole file. Unknown keys are errors: a misspelled limit must not mean "no limit".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriggersConfig {
+    #[serde(default)]
+    pub limits: TriggerLimits,
+    #[serde(default, rename = "trigger")]
+    pub triggers: Vec<TriggerSpec>,
+}
+
+/// Guardrails shared by all triggers of the project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TriggerLimits {
+    pub max_concurrent_runs: usize,
+    /// `daily_max_usd` in the file, a number of USD; None = no limit
+    #[serde(
+        rename = "daily_max_usd",
+        with = "usd_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub daily_max_micro_usd: Option<u64>,
+    pub max_consecutive_failures: u32,
+}
+
+impl Default for TriggerLimits {
+    fn default() -> Self {
+        Self {
+            max_concurrent_runs: 2,
+            daily_max_micro_usd: None,
+            max_consecutive_failures: 3,
+        }
+    }
+}
+
+/// Where a trigger takes its work from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerKind {
+    GithubIssues,
+    GithubPrs,
+    LinearIssues,
+    Cron,
+}
+
+/// How an item is claimed before its run starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimMode {
+    #[default]
+    None,
+    /// by creating the item's branch on the remote
+    Branch,
+}
+
+/// One `[[trigger]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriggerSpec {
+    /// unique in the file, `[a-z0-9-]+`
+    pub id: String,
+    pub source: TriggerKind,
+    /// time between polls, at least [`MIN_INTERVAL`]; required unless `source` is `cron`
+    #[serde(
+        default,
+        with = "duration_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub interval: Option<Duration>,
+    /// only items with this label
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Linear team key ("CAN"); required for `linear_issues`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
+    /// Linear workflow state name; required for `linear_issues`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// required for `cron`; its syntax is not checked here
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    /// pipeline to start when no label of the item is in `route_by_label`
+    pub pipeline: String,
+    /// item label → pipeline
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub route_by_label: BTreeMap<String, String>,
+    /// Refinery mode: one run of this trigger at a time
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub serial: bool,
+    #[serde(default)]
+    pub claim: ClaimMode,
+}
+
+impl TriggerSpec {
+    /// Every pipeline this trigger may start; may repeat a name.
+    pub fn pipelines(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(&self.pipeline)
+            .chain(self.route_by_label.values())
+            .map(String::as_str)
+    }
+}
+
+/// Why `triggers.toml` was rejected. Trigger variants name the trigger.
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
+pub enum TriggerSpecError {
+    #[error("cannot read {path}: {reason}")]
+    Read { path: String, reason: String },
+    #[error("invalid triggers TOML: {0}")]
+    Toml(String),
+    #[error("no [[trigger]] is defined")]
+    NoTriggers,
+    #[error("limits: invalid daily_max_usd `{0}`, expected a number > 0")]
+    BadDailyMaxUsd(String),
+    #[error("limits: {0} must be at least 1")]
+    ZeroLimit(&'static str),
+    #[error("trigger `{0}`: invalid id, expected [a-z0-9-]+")]
+    BadId(String),
+    #[error("trigger `{0}`: duplicate id")]
+    DuplicateId(String),
+    #[error("trigger `{trigger}`: {reason}")]
+    Invalid { trigger: String, reason: String },
+    #[error("trigger `{trigger}`: interval {secs}s is too short, expected at least 30s")]
+    ShortInterval { trigger: String, secs: u64 },
+    #[error("trigger `{trigger}`: `{field}` is required for this source")]
+    MissingField {
+        trigger: String,
+        field: &'static str,
+    },
+}
+
+fn toml_err(e: toml::de::Error) -> TriggerSpecError {
+    TriggerSpecError::Toml(e.to_string().trim_end().to_owned())
+}
+
+/// Parses and validates the text of `triggers.toml`. Triggers are read one by one, so that serde's
+/// errors (an unknown source or key, a wrong type) can name theirs.
+pub fn parse(toml: &str) -> Result<TriggersConfig, TriggerSpecError> {
+    let mut table: toml::Table = toml.parse().map_err(toml_err)?;
+    let raw = match table.remove("trigger") {
+        None => Vec::new(),
+        Some(toml::Value::Array(a)) => a,
+        Some(_) => {
+            return Err(TriggerSpecError::Toml(
+                "`trigger` must be an array of tables".into(),
+            ))
+        }
+    };
+    let raw_usd = (table.get("limits"))
+        .and_then(|l| l.get("daily_max_usd"))
+        .map(ToString::to_string);
+    let mut cfg: TriggersConfig = toml::Value::Table(table).try_into().map_err(toml_err)?;
+    // `to_micro_usd` maps everything that is not a positive finite amount to 0
+    if cfg.limits.daily_max_micro_usd == Some(0) {
+        return Err(TriggerSpecError::BadDailyMaxUsd(
+            raw_usd.unwrap_or_default(),
+        ));
+    }
+    if cfg.limits.max_concurrent_runs == 0 {
+        return Err(TriggerSpecError::ZeroLimit("max_concurrent_runs"));
+    }
+    if cfg.limits.max_consecutive_failures == 0 {
+        return Err(TriggerSpecError::ZeroLimit("max_consecutive_failures"));
+    }
+    if raw.is_empty() {
+        return Err(TriggerSpecError::NoTriggers);
+    }
+    for (i, v) in raw.into_iter().enumerate() {
+        let id = (v.get("id").and_then(|id| id.as_str()))
+            .ok_or_else(|| {
+                TriggerSpecError::Toml(format!("trigger #{}: missing string `id`", i + 1))
+            })?
+            .to_owned();
+        if !valid_id(&id) {
+            return Err(TriggerSpecError::BadId(id));
+        }
+        if cfg.triggers.iter().any(|t| t.id == id) {
+            return Err(TriggerSpecError::DuplicateId(id));
+        }
+        let t: TriggerSpec =
+            v.try_into()
+                .map_err(|e: toml::de::Error| TriggerSpecError::Invalid {
+                    trigger: id,
+                    reason: e.to_string().trim_end().to_owned(),
+                })?;
+        validate(&t)?;
+        cfg.triggers.push(t);
+    }
+    Ok(cfg)
+}
+
+fn validate(t: &TriggerSpec) -> Result<(), TriggerSpecError> {
+    if let Some(d) = t.interval.filter(|d| *d < MIN_INTERVAL) {
+        return Err(TriggerSpecError::ShortInterval {
+            trigger: t.id.clone(),
+            secs: d.as_secs(),
+        });
+    }
+    let interval = ("interval", t.interval.is_some());
+    let set = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let required: &[(&'static str, bool)] = match t.source {
+        TriggerKind::GithubIssues | TriggerKind::GithubPrs => &[interval],
+        TriggerKind::LinearIssues => &[interval, ("team", set(&t.team)), ("state", set(&t.state))],
+        TriggerKind::Cron => &[("schedule", set(&t.schedule))],
+    };
+    match required.iter().find(|(_, present)| !present) {
+        Some((field, _)) => Err(TriggerSpecError::MissingField {
+            trigger: t.id.clone(),
+            field,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// The project's triggers; None when it has no `triggers.toml`. Code that acts on them parses the
+/// text of a trusted `trust::snapshot_triggers` instead: a second read could see another file.
+pub fn load(workdir: &Path) -> Result<Option<TriggersConfig>, TriggerSpecError> {
+    let path = file(workdir);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => parse(&text).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(TriggerSpecError::Read {
+            path: path.display().to_string(),
+            reason: e.to_string(),
+        }),
+    }
+}
+
+/// Serde for micro-USD in memory as a number of USD in the file.
+mod usd_opt {
+    use super::{to_micro_usd, MICRO_USD};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(micro) => s.serialize_some(&(*micro as f64 / MICRO_USD)),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+        Ok(Option::<f64>::deserialize(d)?.map(to_micro_usd))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ISSUES: &str =
+        "[[trigger]]\nid = \"a\"\nsource = \"github_issues\"\ninterval = \"30s\"\npipeline = \"p\"\n";
+
+    fn err(toml: &str) -> TriggerSpecError {
+        parse(toml).expect_err(toml)
+    }
+
+    #[test]
+    fn valid_config() {
+        let text = r#"
+[limits]
+max_concurrent_runs = 4
+daily_max_usd = 12.5
+
+[[trigger]]
+id = "ready-issues"
+source = "github_issues"
+interval = "2m"
+label = "ready"
+pipeline = "feature"
+route_by_label = { bug = "fix" }
+claim = "branch"
+
+[[trigger]]
+id = "refinery"
+source = "github_prs"
+interval = "30s"
+pipeline = "pr-merge"
+serial = true
+
+[[trigger]]
+id = "linear"
+source = "linear_issues"
+interval = "1h"
+team = "CAN"
+state = "Ready"
+pipeline = "feature"
+
+[[trigger]]
+id = "nightly"
+source = "cron"
+schedule = "0 3 * * *"
+pipeline = "audit"
+"#;
+        let c = parse(text).expect("valid");
+        assert_eq!(
+            c.limits,
+            TriggerLimits {
+                max_concurrent_runs: 4,
+                daily_max_micro_usd: Some(12_500_000),
+                max_consecutive_failures: 3,
+            }
+        );
+        let [issues, prs, linear, cron] = &c.triggers[..] else {
+            panic!("{c:?}");
+        };
+        assert_eq!(issues.source, TriggerKind::GithubIssues);
+        assert_eq!(issues.interval, Some(Duration::from_secs(120)));
+        assert_eq!(issues.label.as_deref(), Some("ready"));
+        assert_eq!(issues.claim, ClaimMode::Branch);
+        assert_eq!(issues.pipelines().collect::<Vec<_>>(), ["feature", "fix"]);
+        assert!(prs.serial && !issues.serial);
+        assert_eq!(prs.claim, ClaimMode::None);
+        assert_eq!(linear.team.as_deref(), Some("CAN"));
+        assert_eq!(cron.interval, None);
+        // what is written back parses to the same config
+        let again = toml::to_string(&c).expect("serialize");
+        assert_eq!(parse(&again).expect(&again), c);
+    }
+
+    #[test]
+    fn limits_have_defaults() {
+        let limits = parse(ISSUES).expect("valid").limits;
+        assert_eq!(limits, TriggerLimits::default());
+        assert_eq!(
+            (limits.max_concurrent_runs, limits.max_consecutive_failures),
+            (2, 3)
+        );
+        assert_eq!(limits.daily_max_micro_usd, None);
+    }
+
+    #[test]
+    fn invalid_limits() {
+        for bad in ["0", "0.0", "-1", "nan", "inf", "-inf", "0.0000001"] {
+            let e = err(&format!("[limits]\ndaily_max_usd = {bad}\n{ISSUES}"));
+            assert!(
+                matches!(e, TriggerSpecError::BadDailyMaxUsd(_)),
+                "{bad}: {e}"
+            );
+        }
+        let whole = parse(&format!("[limits]\ndaily_max_usd = 5\n{ISSUES}")).expect("integer");
+        assert_eq!(whole.limits.daily_max_micro_usd, Some(5_000_000));
+        for key in ["max_concurrent_runs", "max_consecutive_failures"] {
+            let e = err(&format!("[limits]\n{key} = 0\n{ISSUES}"));
+            assert_eq!(e, TriggerSpecError::ZeroLimit(key));
+        }
+        let typo = err(&format!("[limits]\ndaily_max_us = 5\n{ISSUES}"));
+        assert!(typo.to_string().contains("daily_max_us"), "{typo}");
+    }
+
+    #[test]
+    fn ids_are_valid_and_unique() {
+        assert_eq!(
+            err(&format!("{ISSUES}{ISSUES}")),
+            TriggerSpecError::DuplicateId("a".into())
+        );
+        assert_eq!(
+            err(&ISSUES.replace("\"a\"", "\"A b\"")),
+            TriggerSpecError::BadId("A b".into())
+        );
+        let e = err(&ISSUES.replace("id = \"a\"\n", ""));
+        assert!(e.to_string().contains("trigger #1"), "{e}");
+    }
+
+    #[test]
+    fn interval_is_at_least_30s() {
+        assert_eq!(
+            err(&ISSUES.replace("30s", "29s")),
+            TriggerSpecError::ShortInterval {
+                trigger: "a".into(),
+                secs: 29
+            }
+        );
+        let e = err(&ISSUES.replace("30s", "soon"));
+        assert!(e.to_string().starts_with("trigger `a`: "), "{e}");
+    }
+
+    #[test]
+    fn empty_triggers() {
+        for text in ["", "trigger = []\n", "[limits]\nmax_concurrent_runs = 1\n"] {
+            assert_eq!(err(text), TriggerSpecError::NoTriggers, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_source_and_key_name_the_trigger() {
+        for (bad, word) in [
+            (ISSUES.replace("github_issues", "jira"), "jira"),
+            (format!("{ISSUES}serail = true\n"), "serail"),
+        ] {
+            let e = err(&bad).to_string();
+            assert!(e.starts_with("trigger `a`: ") && e.contains(word), "{e}");
+        }
+    }
+
+    #[test]
+    fn each_source_needs_its_fields() {
+        let missing = |toml: &str| match err(toml) {
+            TriggerSpecError::MissingField { field, .. } => field,
+            e => panic!("{e}"),
+        };
+        assert_eq!(
+            missing(&ISSUES.replace("interval = \"30s\"\n", "")),
+            "interval"
+        );
+        let linear = ISSUES.replace("github_issues", "linear_issues");
+        assert_eq!(missing(&linear), "team");
+        assert_eq!(missing(&format!("{linear}team = \"CAN\"\n")), "state");
+        assert_eq!(
+            missing(&ISSUES.replace("github_issues", "cron")),
+            "schedule"
+        );
+    }
+
+    #[test]
+    fn load_tells_a_missing_file_from_a_bad_one() {
+        let wd = std::env::temp_dir().join(format!("pa-triggers-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&wd);
+        std::fs::create_dir_all(wd.join(".protoagent")).expect("mkdir");
+        assert_eq!(load(&wd), Ok(None));
+        std::fs::write(file(&wd), ISSUES).expect("write");
+        assert_eq!(load(&wd), parse(ISSUES).map(Some));
+        std::fs::write(file(&wd), [0xff]).expect("write");
+        assert!(matches!(load(&wd), Err(TriggerSpecError::Read { .. })));
+        let _ = std::fs::remove_dir_all(&wd);
+    }
+}

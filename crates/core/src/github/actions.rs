@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// A GraphQL string literal: JSON escaping is valid there, so values can't break out.
-fn lit(s: &str) -> String {
+pub(super) fn lit(s: &str) -> String {
     serde_json::to_string(s).expect("a string serializes")
 }
 
@@ -81,7 +81,7 @@ fn failed_job(commit: &Value) -> Option<u64> {
         .and_then(|r| r["databaseId"].as_u64())
 }
 
-fn graphql_error(v: &Value) -> Option<String> {
+pub(super) fn graphql_error(v: &Value) -> Option<String> {
     let e = v["errors"].as_array()?.first()?;
     Some(e["message"].as_str().unwrap_or("error").to_string())
 }
