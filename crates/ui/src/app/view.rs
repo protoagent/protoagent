@@ -231,11 +231,14 @@ impl App {
             }
             ViewMsg::ProjectTab(t) => {
                 self.project_tab = t;
+                self.runs.open_run = None;
                 Task::none()
             }
             ViewMsg::OpenRun(project, run) => {
-                let key = SessionKey::run(&project, &run);
+                let key = SessionKey::project(&project);
                 self.open_tool_tab(&project, &key);
+                self.project_tab = ProjectTab::Pipelines;
+                self.runs.open_run = Some((project, run));
                 self.runs.sel = None;
                 self.runs.over_tab = crate::app::OverTab::Summary;
                 self.runs.doc_open = None;

@@ -155,6 +155,8 @@ Header: breadcrumb, name, path. Tabs (`ProjectTab`): **Sessions · Roles · Pipe
 ### 4.3 Run (pipeline run screen)
 Mockup `docs/ui/mockup/pipeline.html`, code `views/run.rs`, `components/pipeline.rs`,
 `pipeline_view.rs`, `app/runs.rs`.
+- Opens inline inside the project's `Pipelines` tab (`RunsUi::open_run`), keeping the project
+  header and tab strip visible above the run screen without opening a separate workspace tab.
 - Breadcrumb `Pipelines / <pipeline>`, run metadata with the spend (`$1.23 of $5.00`), `Pause` /
   `Abort`.
 - Graph: one column per step (agent, command, gate); the members of a `parallel` group are stacked in

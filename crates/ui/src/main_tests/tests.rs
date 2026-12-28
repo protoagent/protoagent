@@ -764,23 +764,33 @@ fn project_and_run_open_as_workspace_tabs() {
 
     let _ = app.update(Msg::View(ViewMsg::OpenRun(p.clone(), "ddce93d4".into())));
     assert_eq!(app.screen, Screen::Terminal);
-    assert_eq!(app.ws.focused_key(), Some(&run_tab));
+    assert_eq!(app.ws.focused_key(), Some(&proj_tab));
+    assert_eq!(app.project_tab, ProjectTab::Pipelines);
+    assert_eq!(app.runs.open_run, Some((p.clone(), "ddce93d4".into())));
     assert_eq!(app.current_project(), Some(p.clone()));
     assert!(!views::show_inspector(&app));
 
-    // Background refresh keeps the run tab focused.
+    // Background refresh keeps the inline run open inside the project tab.
     let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(
         state("/proj", vec![]),
         false,
     )));
-    assert_eq!(app.ws.focused_key(), Some(&run_tab));
-
-    // Explicit navigation (Esc, Pipelines breadcrumb, rail click) switches back to the project tab.
-    let _ = app.update(Msg::Nav(NavMsg::ProjectLoaded(
-        state("/proj", vec![]),
-        true,
-    )));
     assert_eq!(app.ws.focused_key(), Some(&proj_tab));
+    assert_eq!(app.runs.open_run, Some((p.clone(), "ddce93d4".into())));
+
+    // Explicit Back clears the inline run and returns to the Pipelines list.
+    let _ = app.update(Msg::Run(RunMsg::Back {
+        project: p.clone(),
+        pipeline: "parallel-audit".into(),
+    }));
+    assert_eq!(app.ws.focused_key(), Some(&proj_tab));
+    assert_eq!(app.runs.open_run, None);
+
+    // Switching project tabs also clears the inline run.
+    let _ = app.update(Msg::View(ViewMsg::OpenRun(p.clone(), "ddce93d4".into())));
+    assert_eq!(app.runs.open_run, Some((p, "ddce93d4".into())));
+    let _ = app.update(Msg::View(ViewMsg::ProjectTab(ProjectTab::Pipelines)));
+    assert_eq!(app.runs.open_run, None);
 }
 
 /// A push reloads only the open projects, so a tab of another project reads its own again.

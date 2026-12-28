@@ -98,40 +98,49 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
         components::hline(),
     ];
 
-    let body: El = match cur {
-        ProjectTab::Sessions => sessions(app, p),
-        ProjectTab::Roles => roles(app, p),
-        ProjectTab::Pipelines => super::run::pipelines(app, p),
-        ProjectTab::Config => config::view(app, p),
-        ProjectTab::History if p.history.is_empty() && p.closed.is_empty() => {
-            state_block(Block::Empty {
-                title: "No agent sessions here".into(),
-                why:
-                    "Conversations from the claude / opencode stores for this folder show up here."
-                        .into(),
-                action: None,
-            })
-        }
-        ProjectTab::History => {
-            let mut inner = column![].spacing(0);
-            for (i, r) in history(p, &app.rail.expanded_runs, usize::MAX)
-                .into_iter()
-                .enumerate()
-            {
-                if i > 0 {
-                    inner = inner.push(components::hline());
-                }
-                inner = inner.push(r);
+    let inline_run = (cur == ProjectTab::Pipelines)
+        .then_some(app.runs.open_run.as_ref())
+        .flatten()
+        .filter(|(rk, _)| rk == &key)
+        .map(|(_, rid)| rid.as_str());
+    let body: El = if let Some(rid) = inline_run {
+        super::run::run_inline(app, p, rid)
+    } else {
+        match cur {
+            ProjectTab::Sessions => sessions(app, p),
+            ProjectTab::Roles => roles(app, p),
+            ProjectTab::Pipelines => super::run::pipelines(app, p),
+            ProjectTab::Config => config::view(app, p),
+            ProjectTab::History if p.history.is_empty() && p.closed.is_empty() => {
+                state_block(Block::Empty {
+                    title: "No agent sessions here".into(),
+                    why:
+                        "Conversations from the claude / opencode stores for this folder show up here."
+                            .into(),
+                    action: None,
+                })
             }
-            boxed(inner, RAISED, Color::TRANSPARENT, R_L)
-                .padding(SP1)
-                .width(Length::Fill)
-                .into()
+            ProjectTab::History => {
+                let mut inner = column![].spacing(0);
+                for (i, r) in history(p, &app.rail.expanded_runs, usize::MAX)
+                    .into_iter()
+                    .enumerate()
+                {
+                    if i > 0 {
+                        inner = inner.push(components::hline());
+                    }
+                    inner = inner.push(r);
+                }
+                boxed(inner, RAISED, Color::TRANSPARENT, R_L)
+                    .padding(SP1)
+                    .width(Length::Fill)
+                    .into()
+            }
         }
     };
 
     // the Pipelines tab scrolls its list and its detail apart
-    if cur == ProjectTab::Pipelines {
+    if cur == ProjectTab::Pipelines && inline_run.is_none() {
         return column![title, tabs, body]
             .spacing(SP4)
             .padding(SP5)
