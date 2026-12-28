@@ -910,7 +910,6 @@ impl Step {
         }
     }
 
-    /// Start step `i` again, reusing its session when it had one.
     fn is_agent(&self, i: usize) -> bool {
         matches!(
             self.r.pipeline.steps[i].kind,
@@ -943,6 +942,7 @@ impl Step {
         })
     }
 
+    /// Start step `i` again, reusing its session when it had one.
     fn restart(&mut self, i: usize) {
         self.r.cursor = i;
         self.restart_single(i);
