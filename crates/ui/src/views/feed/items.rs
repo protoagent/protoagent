@@ -65,6 +65,8 @@ pub(super) fn item<'c, 'e>(rcx: CardRenderCtx<'c, 'e>, idx: usize, item: &Item) 
         Item::Notice { text } => notice_line(text),
         Item::Unknown(raw) => t(raw.chars().take(200).collect::<String>(), fs(T_CAP), FG_3)
             .font(MONO)
+            .wrapping(Wrapping::WordOrGlyph)
+            .width(Length::Fill)
             .into(),
     }
 }

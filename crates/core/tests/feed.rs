@@ -92,6 +92,7 @@ fn noise_is_skipped_and_unknown_events_kept() {
         "not json",
         r#"{"type":"system","subtype":"init"}"#,
         r#"{"type":"stream_event","event":{}}"#,
+        r#"{"type":"tool_progress","tool_use_id":"toolu_1-heartbeat-0","tool_name":"Bash"}"#,
         r#"{"type":"brand_new","x":1}"#,
     ]);
     assert_eq!(
