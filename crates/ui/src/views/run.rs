@@ -81,7 +81,7 @@ fn run_screen_opt<'a>(app: &'a App, p: &'a ProjectState, run: &str, wrap_scroll:
     };
     let now = data::now_secs();
     let v = pv::run_view(r, now);
-    let mut crumb = row![
+    let crumb = row![
         components::area(
             t("Pipelines", T_META, FG_3),
             false,
@@ -95,9 +95,6 @@ fn run_screen_opt<'a>(app: &'a App, p: &'a ProjectState, run: &str, wrap_scroll:
     ]
     .spacing(SP2)
     .align_y(Alignment::Center);
-    if let Some(switcher) = workspace::run_switcher(p, r, now) {
-        crumb = crumb.push(space::horizontal()).push(switcher);
-    }
     let st = run_state(v.state);
     let mut meta = row![
         row![
@@ -180,22 +177,23 @@ fn run_screen_opt<'a>(app: &'a App, p: &'a ProjectState, run: &str, wrap_scroll:
         None,
         Msg::Run(RunMsg::ToggleNewRun { prefill: None }),
     ));
-    if is_over {
-        acts = acts.push(btn(
-            "Delete run…",
-            Kind::Danger,
-            false,
-            None,
-            Msg::Run(RunMsg::DeleteOpen {
-                project: p.key(),
-                run: r.id.clone(),
-            }),
-        ));
-    }
+    acts = acts.push(btn(
+        "Delete run…",
+        Kind::Danger,
+        false,
+        None,
+        Msg::Run(RunMsg::DeleteOpen {
+            project: p.key(),
+            run: r.id.clone(),
+        }),
+    ));
     let head = row![
-        column![semi(run_title(p, r).to_string(), T_PAGE, FG), meta]
-            .spacing(SP1)
-            .width(Length::Fill),
+        column![
+            components::fit(run_title(p, r), T_PAGE, FG, theme::SANS_SEMI),
+            meta
+        ]
+        .spacing(SP1)
+        .width(Length::Fill),
         acts,
     ]
     .spacing(SP3);

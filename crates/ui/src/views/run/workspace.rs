@@ -1,7 +1,7 @@
-//! Run screen workspace chrome: sibling run switcher, inline `New run` drawer, unified live and
+//! Run screen workspace chrome: inline `New run` drawer, unified live and
 //! finished status strip, tabbed workspace card, inline document preview, and clickable history.
 
-use super::{act, panel, run_state, step_result_text, task, terminal};
+use super::{act, panel, step_result_text, task, terminal};
 use crate::app::RunMsg;
 use crate::data::SessionState;
 use crate::views::*;
@@ -10,14 +10,10 @@ use iced::widget::column;
 use protoagent_core::pipeline::{Run, RunState, StepState};
 use protoagent_protocol::RunVerb;
 use protoagent_ui_lib::pipeline_view as pv;
-use theme::{FG, FG_2, FG_3, RAISED, R_L, SP1, SP2, SP3, SP4, SP5, SP_S, T_BODY, T_META};
+use theme::{FG, FG_2, FG_3, RAISED, R_L, SP1, SP2, SP3, SP4, SP5, T_BODY, T_META};
 
 /// Width of the document list inside the inline `Docs` viewer.
 const DOC_LIST_W: f32 = 220.0;
-/// Maximum number of sibling run pills shown in the breadcrumb switcher.
-const MAX_SWITCHER_RUNS: usize = 5;
-/// Maximum character length of a branch label inside a run switcher pill.
-const MAX_BRANCH_CHARS: usize = 20;
 
 /// Compact deterministic facts pulled from a run.
 struct RunSummaryFacts {
@@ -105,69 +101,6 @@ pub(super) fn doc_chip<'a>(p: &'a ProjectState, name: &str, path: &str) -> El<'a
         }),
     )
     .into()
-}
-
-/// Character-safe label for a run switcher pill (never slices mid-codepoint on Unicode branches).
-fn short_branch_label(branch: &str, id: &str) -> String {
-    match branch.strip_prefix("pa/") {
-        Some(b) if !b.is_empty() => {
-            let mut chars = b.chars();
-            let head: String = chars.by_ref().take(MAX_BRANCH_CHARS).collect();
-            if chars.next().is_some() {
-                format!("{head}…")
-            } else {
-                head
-            }
-        }
-        _ => id.chars().take(8).collect(),
-    }
-}
-
-/// Compact switcher pills for sibling runs of the same pipeline (active first, up to 5).
-pub(super) fn run_switcher<'a>(p: &'a ProjectState, current: &'a Run, now: i64) -> Option<El<'a>> {
-    let mut siblings: Vec<&Run> = p
-        .runs
-        .iter()
-        .filter(|x| x.pipeline.name == current.pipeline.name)
-        .collect();
-    if siblings.len() < 2 {
-        return None;
-    }
-    siblings.sort_by_key(|x| {
-        (
-            !matches!(x.state, RunState::Running | RunState::Paused),
-            x.id != current.id,
-        )
-    });
-    siblings.truncate(MAX_SWITCHER_RUNS);
-    let mut pills = Row::new().spacing(SP1).align_y(Alignment::Center);
-    for other in siblings {
-        let active = other.id == current.id;
-        let st = run_state(pv::run_view(other, now).state);
-        let label_text = short_branch_label(&other.branch, &other.id);
-        let face = boxed(
-            row![
-                components::state_mark(st),
-                id(label_text, if active { FG } else { FG_2 }),
-            ]
-            .spacing(SP_S)
-            .align_y(Alignment::Center),
-            if active { theme::OVERLAY } else { RAISED },
-            if active { theme::DECOR } else { theme::LINE },
-            theme::R_M,
-        )
-        .padding([SP1, SP2]);
-        if active {
-            pills = pills.push(face);
-        } else {
-            pills = pills.push(components::area(
-                face,
-                false,
-                Msg::View(ViewMsg::OpenRun(p.key(), other.id.clone())),
-            ));
-        }
-    }
-    Some(pills.into())
 }
 
 /// Inline New run composer drawer right below the run screen header.
@@ -736,24 +669,4 @@ pub(super) fn workspace_tabs<'a>(
         .padding(SP4)
         .width(Length::Fill)
         .into()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn short_branch_label_handles_utf8_and_long_names() {
-        assert_eq!(short_branch_label("pa/fix-bug", "1234567890"), "fix-bug");
-        assert_eq!(
-            short_branch_label("pa/abcdefghijklmnopqrstuvwxyz", "1234567890"),
-            "abcdefghijklmnopqrst…"
-        );
-        assert_eq!(
-            short_branch_label("pa/фича-прогона-с-очень-длинным-именем", "1234567890"),
-            "фича-прогона-с-очень…"
-        );
-        assert_eq!(short_branch_label("", "abcdef123456"), "abcdef12");
-        assert_eq!(short_branch_label("pa/", "abcdef123456"), "abcdef12");
-    }
 }
