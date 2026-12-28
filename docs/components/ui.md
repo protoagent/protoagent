@@ -46,8 +46,8 @@ and show "daemon unreachable".
 
 - Screens: `Screen { Home, Project(ProjectKey), Terminal, Prs(ProjectKey, SessionKey),
   Node(NodeId), Run(ProjectKey, run_id) }`; project tabs —
-  `ProjectTab { Sessions, Roles, Pipelines, History }` (clicking `Config` opens the
-  `:config:<path>` workspace tool tab; `Settings` opens the `:settings` workspace tool tab);
+  `ProjectTab { Sessions, Roles, Pipelines, Config, History }` (`Settings` opens the
+  `:settings` workspace tool tab);
   terminal tabs and panes — in
   `Workspace` (`workspace.rs`, `pane_grid`): one session in at most one pane;
   closing a pane = detach, agent keeps running in the daemon.

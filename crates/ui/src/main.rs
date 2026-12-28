@@ -101,6 +101,7 @@ pub enum ProjectTab {
     Sessions,
     Roles,
     Pipelines,
+    Config,
     History,
 }
 
