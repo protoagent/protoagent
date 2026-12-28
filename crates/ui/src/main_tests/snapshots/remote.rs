@@ -804,3 +804,97 @@ fn project_pipelines_cleanup() {
     app.screen = Screen::Project(p);
     check("project-pipelines-cleanup", &app);
 }
+
+#[test]
+fn run_step_feed() {
+    use protoagent_core::pipeline::{RunState, StepSpend, StepState};
+
+    let mut app = live(Screen::Home);
+    let (p, _) = busiest(&app);
+    let mut run = aborted_feature_wave();
+    run.id = "9d23c8d8".into();
+    run.state = RunState::Running;
+    run.cursor = 0;
+    run.branch = "pa/feature-wave-9d23c8d8".into();
+    run.base = "5ac3fca".into();
+    run.tree = "5bffd00".into();
+    run.steps[0].state = StepState::Running {
+        assignment: "fw-impl".into(),
+        since: "2026-11-05T10:00:00Z".into(),
+    };
+    run.steps[0].spend = StepSpend {
+        input: 1_800_000,
+        output: 35_000,
+        ..Default::default()
+    };
+    for s in &mut run.steps[1..] {
+        s.state = StepState::Pending;
+    }
+    let id = run.id.clone();
+    if let Some(st) = app.states.get_mut(&p) {
+        st.assignments.push(protoagent_core::store::Assignment {
+            id: "fw-impl".into(),
+            agent: "claude".into(),
+            headless: true,
+            ..Default::default()
+        });
+        st.run_files.insert(
+            id.clone(),
+            data::RunFiles {
+                task: "# Wave 4.1: Opt-in `StepCache` and `B6` no-progress pause".into(),
+                handoff: String::new(),
+                summary: String::new(),
+                retro: String::new(),
+                docs: vec![("task.md".into(), "/tmp/run/task.md".into())],
+            },
+        );
+        st.runs = vec![run];
+    }
+    app.runs.tail = (
+        "fw-impl".into(),
+        vec![
+            (r#"{"type":"stream_event","event":{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"pipeline/next."}},"session_id":"db8f6f62-710c-4934-9a78-8e9db8aeba4d"}"#.into(), false),
+            (r#"{"type":"stream_event","event":{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"rs"}},"session_id":"db8f6f62-710c-4934-9a78-8e9db8aeba4d"}"#.into(), false),
+            (r#"{"type":"stream_event","event":{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"\"}}"},"session_id":"db8f6f62-710c-4934-9a78-8e9db8aeba4d"}"#.into(), false),
+            (r#"{"type":"assistant","message":{"model":"claude-opus-5-6","id":"msg_011CiUdC7nAhDGdx1iKYVPX3","type":"message","role":"assistant","content":[{"type":"tool_use","id":"toolu_01UrFsciuKX9oNDWT7JuT6xB","name":"Read"}]}}"#.into(), false),
+            (r#"{"type":"stream_event","event":{"type":"content_block_stop","index":3},"session_id":"db8f6f62-710c-4934-9a78-8e9db8aeba4d","parent_tool_use_id":null}"#.into(), false),
+            (r#"{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,"container":null}}}"#.into(), false),
+            (r#"{"type":"stream_event","event":{"type":"message_stop"},"session_id":"db8f6f62-710c-4934-9a78-8e9db8aeba4d","parent_tool_use_id":null,"uuid":"7f5f180a"}"#.into(), false),
+            (r#"{"type":"tool_progress","tool_use_id":"toolu_01UrFsciuKX9oNDWT7JuT6xB-heartbeat-0","tool_name":"Bash","parent_tool_use_id":"toolu_01UrFsciuKX9oNDWT7JuT6xB"}"#.into(), false),
+        ],
+    );
+    let sk = p.session("fw-impl");
+    let feed_pane = workspace::TermScreen::new(p.clone(), sk);
+    {
+        let mut s = feed_pane.shared.lock().unwrap();
+        s.set_feed_view(true);
+        s.feed
+            .lock()
+            .unwrap()
+            .set_kind(protoagent_core::agent::AgentKind::Claude);
+    }
+    let stream = concat!(
+        r#"{"type":"system","subtype":"init","model":"claude-opus-5-6","permissionMode":"acceptEdits"}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"r1","name":"Read","input":{"file_path":"crates/core/src/pipeline/next.rs"}}]}}"#,
+        "\n",
+        r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"r1","type":"tool_result","content":"pub fn next_step(...)","is_error":false}]}}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"g1","name":"Grep","input":{"pattern":"StepCache","path":"crates/core/src"}}]}}"#,
+        "\n",
+        r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"g1","type":"tool_result","content":"crates/core/src/pipeline/cache.rs:14:pub struct StepCache","is_error":false}]}}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Found the step transition loop in `crates/core/src/pipeline/next.rs`. Wiring opt-in `StepCache` lookup before spawning the step runner, and pausing with `B6` after two identical failures with no file diff."}]}}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"crates/core/src/pipeline/next.rs","old_string":"let outcome = run_step(step)?;","new_string":"let outcome = match cache.get(step) {\n    Some(hit) => hit,\n    None => run_step(step)?,\n};"}}]}}"#,
+        "\n",
+        r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"e1","type":"tool_result","content":"Updated crates/core/src/pipeline/next.rs","is_error":false}]},"tool_use_result":{"structuredPatch":[{"oldStart":118,"newStart":118,"lines":[" fn execute(step: &Step) -> Result<Outcome> {","-    let outcome = run_step(step)?;","+    let outcome = match cache.get(step) {","+        Some(hit) => hit,","+        None => run_step(step)?,","+    };","     if no_progress.stalled(&outcome) {"]}]}}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"cargo test -p protoagent-core pipeline::next"}}]}} "#,
+        "\n",
+    );
+    protoagent_ui_lib::termw::feed_chunks(&feed_pane.shared, stream.as_bytes());
+    app.runs.feed = Some(feed_pane);
+    app.screen = Screen::Run(p, id);
+    check("run-step-feed", &app);
+}
