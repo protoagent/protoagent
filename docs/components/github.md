@@ -155,6 +155,16 @@ fragment Issue on Issue {
   break the rest — GraphQL returns `errors[]` with the path.
 - URL → (owner, repo, number) reuses the existing `PR_RE`/`ISSUE_RE` regexes.
 
+### Queue Queries (`github/queue.rs`)
+
+`list_open_issues` and `list_open_prs` read one repository's open issues or PRs (drafts included),
+oldest first, optionally with one label: number, title, body, URL, labels, and for PRs
+`head_ref` / `head_oid`. One request of up to 100 items, not cached. They take a `&Client`: the
+caller clones it from the poller and releases the lock before the request. The answer carries
+`rateLimit`; when fewer than `RATE_FLOOR` (100) points are left, `Queue::pause_until` gives the
+`resetAt` before which the caller must send no other query. A GraphQL error is an `Err`, never an
+empty queue. No code calls them yet; they are for `triggers.toml` intake (core.md, "Triggers").
+
 ---
 
 ## 5. Cache and Refresh

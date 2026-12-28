@@ -7,9 +7,9 @@ use crate::time::secs;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-const MICRO_USD: f64 = 1_000_000.0;
+pub(crate) const MICRO_USD: f64 = 1_000_000.0;
 
-fn to_micro_usd(usd: f64) -> u64 {
+pub(crate) fn to_micro_usd(usd: f64) -> u64 {
     if !usd.is_finite() || usd <= 0.0 {
         return 0;
     }

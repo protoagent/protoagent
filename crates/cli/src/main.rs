@@ -100,6 +100,11 @@ enum Cmd {
     },
     /// pipelines of the project, with parse errors
     Pipelines,
+    /// the project's `.protoagent/triggers.toml`
+    Triggers {
+        #[command(subcommand)]
+        cmd: TriggersCmd,
+    },
     /// `run <pipeline> "<task>"` (or `--task-file F`) starts a run;
     /// `run <approve|reject|retry|skip|pause|resume|abort|rm> <run> [reason]` acts on one;
     /// `run replay <run> <step> [feedback]` runs a paused or finished one again from that step;
@@ -174,6 +179,13 @@ enum Cmd {
         #[arg(long)]
         version: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum TriggersCmd {
+    /// parse the file, check that the pipelines it names exist, and print whether it is trusted;
+    /// exits 1 if the file is missing or wrong. Works without a daemon
+    Check,
 }
 
 #[derive(Subcommand)]
@@ -392,6 +404,32 @@ fn replay_cmd(conn: &mut Connection, wd: &str, args: &[String]) -> Result<()> {
     };
     let feedback = args.get(3).map_or("", String::as_str);
     conn.run_replay(wd, run, i, feedback).map_err(pipeline_err)
+}
+
+/// `protoagent triggers check`: the text that is parsed is the one whose trust is reported.
+/// `wd` is canonical, as it keys the trust record.
+fn triggers_check(home: &Path, wd: &Path) -> Result<()> {
+    use protoagent_core::pipeline::{self, triggers, trust};
+    let snap = trust::snapshot_triggers(wd)?;
+    let cfg = triggers::parse(&snap.toml)?;
+    // only the names matter here; `protoagent pipelines` reports what is wrong inside them
+    let known = pipeline::list(wd, &[]);
+    let missing: Vec<String> = (cfg.triggers.iter())
+        .flat_map(|t| t.pipelines().map(move |p| (t, p)))
+        .filter(|(_, p)| !known.iter().any(|(name, _)| name == p))
+        .map(|(t, p)| format!("trigger `{}`: no pipeline `{p}`", t.id))
+        .collect();
+    if !missing.is_empty() {
+        bail!("{}", missing.join("\n"));
+    }
+    let trusted = trust::triggers_trusted(home, &snap);
+    println!(
+        "{}: ok, {} trigger(s)",
+        snap.path.display(),
+        cfg.triggers.len()
+    );
+    println!("trusted: {}", if trusted { "yes" } else { "no" });
+    Ok(())
 }
 
 /// `protoagent run …`: a verb first acts on a run, anything else names a pipeline.
@@ -835,6 +873,7 @@ impl Cmd {
             | Cmd::Hook { .. }
             | Cmd::Handoff { .. }
             | Cmd::Move { .. }
+            | Cmd::Triggers { .. }
             | Cmd::Node { .. }
             | Cmd::NodeInfo
             | Cmd::Daemon { .. }
@@ -898,6 +937,9 @@ fn run(cli: Cli) -> Result<()> {
             findings_file,
         } => handoff(blocked, verdict, findings, findings_file),
         Cmd::Pipelines => print_json(&connect()?.pipelines(&wd).map_err(pipeline_err)?),
+        Cmd::Triggers {
+            cmd: TriggersCmd::Check,
+        } => triggers_check(&home, Path::new(&abs_path(&wd)?)),
         Cmd::Runs { stats } => {
             let v = connect()?.runs(&wd).map_err(pipeline_err)?;
             if stats {
@@ -1396,6 +1438,7 @@ mod tests {
             &["init"][..],
             &["notify"],
             &["handoff"],
+            &["triggers", "check"],
             &["node", "ls"],
             &["node-info"],
             &["daemon"],

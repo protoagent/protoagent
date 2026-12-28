@@ -18,7 +18,7 @@ A library with no tokio dependencies (runs in CLI, daemon, and UI, tested synchr
 stores (assignments/index/recents/project), agent profiles, session id detectors,
 artifact extraction, resource accounting, budgets, daemon client helpers.
 
-Node modules (alongside the daemon): `paths`, `store`, `project` (what the daemon serves to clients via `projects` / `project`), `project_config` (project-scoped 5-category agent configuration scanner with bounded recursive multi-file skill bundles, pure `resolve_role_refs` / `resolve_pipeline_refs` cross-reference resolver that also sees user-home skills/hooks, `IntegrationStatus` registry, atomic `0600` `.env.proto` updater `set_project_secret`, plus node-level `InstalledClient`, `NodeAgentConfig`, `probe_installed_clients`, and `scan_node_config`), `backend` (static `&'static dyn AgentBackend` sub-trait facade per `AgentKind`: `CliAdapter`, `ConversationStore`, `MoveBundle`, `TranscriptAdapter`, `HeadlessProtocol`, `HookAdapter`), `profiles`, `detect`, `extract`, `stats`, `budgets`, `roles`, `menu`, `github`, `pipeline` (pipelines contract: spec, `run.json`, pure state machine `next`, trust, metrics — pipeline.md), `time`.
+Node modules (alongside the daemon): `paths`, `store`, `project` (what the daemon serves to clients via `projects` / `project`), `project_config` (project-scoped 5-category agent configuration scanner with bounded recursive multi-file skill bundles, pure `resolve_role_refs` / `resolve_pipeline_refs` cross-reference resolver that also sees user-home skills/hooks, `IntegrationStatus` registry, atomic `0600` `.env.proto` updater `set_project_secret`, plus node-level `InstalledClient`, `NodeAgentConfig`, `probe_installed_clients`, and `scan_node_config`), `backend` (static `&'static dyn AgentBackend` sub-trait facade per `AgentKind`: `CliAdapter`, `ConversationStore`, `MoveBundle`, `TranscriptAdapter`, `HeadlessProtocol`, `HookAdapter`), `profiles`, `detect`, `extract`, `stats`, `budgets`, `roles`, `menu`, `github`, `pipeline` (pipelines contract: spec, `run.json`, pure state machine `next`, trust, triggers spec, metrics — pipeline.md), `time`.
 Client modules (`client::`, talk to the daemon over a socket): `daemon`, `nodes`, `tunnel`. Node modules do not depend on `client::` (see `lib.rs`).
 
 ## Stores
@@ -31,6 +31,7 @@ Client modules (`client::`, talk to the daemon over a socket): `daemon`, `nodes`
 | Project | `<dir>/.protoagent/project.json` | `{name, description}` |
 | Roles | `<dir>/.protoagent/roles.json` | `roles.rs` |
 | Pipelines | `<dir>/.protoagent/pipelines/*.toml` | spec, pipeline.md |
+| Triggers | `<dir>/.protoagent/triggers.toml` | see "Triggers" below |
 | Runs | `<dir>/.protoagent/runs/<run>/run.json` (+ step `handoff-<step>.md`) | `"v": 1`, written only by the daemon engine; pipeline.md |
 | Git | `<dir>/.protoagent/.gitignore` | written once (`store::ensure_gitignore`): `assignments/`, `runs/`, `worktrees/` — local; `project.json`, `roles.json`, `pipelines/`, `steps/`, `agents.d/` — tracked in git |
 | Recents | `~/.protoagent/recent.json` | cap 20, dedup by path |
@@ -191,6 +192,41 @@ via `AgentBackend::{catalog, catalog_stale, refresh_catalog}` and `backend::agen
 daemon serves its own host's catalogs over `Request::AgentCatalog`.
 `project::activity(home, workdir, key)` serves the `activity` request: the assignment's
 transcript through its profile's `detect.dir`, re-parsed when its (mtime, size) changes.
+
+## Triggers (`pipeline/triggers.rs`)
+
+`.protoagent/triggers.toml` says which queues start which pipelines. So far it is only parsed,
+validated and trusted: nothing in the daemon polls a queue or starts a run from it.
+
+```toml
+[limits]                        # optional, defaults shown
+max_concurrent_runs = 2
+max_consecutive_failures = 3
+# daily_max_usd = 20.0          # no limit when absent
+
+[[trigger]]                     # at least one
+id = "ready-issues"             # unique, [a-z0-9-]+
+source = "github_issues"        # github_issues | github_prs | linear_issues | cron
+interval = "2m"                 # >= 30s; required except for cron
+label = "ready"                 # optional filter
+pipeline = "feature"
+route_by_label = { bug = "fix" }  # item label -> another pipeline
+serial = false                  # true: one run of this trigger at a time (Refinery)
+claim = "branch"                # none (default) | branch
+```
+
+- `linear_issues` also requires `team` (key, "CAN") and `state` (workflow state name); `cron`
+  requires `schedule`, whose syntax is not checked yet.
+- Unknown keys are errors, so a misspelled limit cannot silently mean "no limit". `daily_max_usd`
+  must be finite and > 0 and is held as `daily_max_micro_usd`; the other limits must be at least 1.
+- `TriggerSpecError` names the trigger. `load` returns `None` when there is no file.
+- Trust (`pipeline/trust.rs`): `snapshot_triggers` / `triggers_trusted` / `trust_triggers` compare
+  the text byte for byte with the copy in `~/.protoagent/trusted/`. Code that acts on triggers
+  parses the text of the trusted snapshot rather than reading the file again. The pipelines a
+  trigger names are not in this snapshot: each has its own trust record.
+- Queues: `github::list_open_issues` / `list_open_prs` (github.md §4) and
+  `linear::list_issues_by_state` (the oldest issues, up to 100, with the key from
+  `linear::project_key`).
 
 ## Resources and budgets (`stats.rs`, `budgets.rs`)
 

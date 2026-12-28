@@ -1,6 +1,6 @@
 //! Live status of Linear issues linked from sessions: title, workflow state, comments,
 //! sub-issues and attachments, fetched by the node with one batched GraphQL query per
-//! project key. The key is `LINEAR_API_KEY` in `<project>/.env.proto`; it stays in this
+//! project key; and the open work queue of a team's workflow state. The key is `LINEAR_API_KEY` in `<project>/.env.proto`; it stays in this
 //! process: never logged, never sent to clients. Blocking: call off the UI thread.
 
 use serde::{Deserialize, Serialize};
@@ -101,7 +101,8 @@ pub fn key_from(text: &str) -> Option<String> {
     })
 }
 
-fn project_key(dir: &str) -> Option<String> {
+/// The key of the project in `dir`.
+pub fn project_key(dir: &str) -> Option<String> {
     key_from(&std::fs::read_to_string(Path::new(dir).join(ENV_FILE)).ok()?)
 }
 
@@ -286,6 +287,43 @@ fn fetch(key: &str, chunk: &[(String, String)], now: u64) -> Vec<(String, Entry)
         .collect()
 }
 
+/// An issue of a work queue: what a run needs to start on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueIssue {
+    /// "CAN-3361"
+    pub identifier: String,
+    pub title: String,
+    pub body: String,
+    pub url: String,
+    pub labels: Vec<String>,
+}
+
+/// The oldest issues of team `team_key` ("CAN") in the workflow state named `state_name`; `limit`
+/// is clamped to 1..=100. One request, no cache and no lock.
+pub fn list_issues_by_state(
+    api_key: &str,
+    team_key: &str,
+    state_name: &str,
+    limit: u32,
+) -> Result<Vec<QueueIssue>, String> {
+    parse_queue(&post(api_key, &queue_query(team_key, state_name, limit))?)
+}
+
+fn queue_query(team_key: &str, state_name: &str, limit: u32) -> String {
+    // a JSON string is a valid GraphQL string literal: names can't break out of the quotes
+    let lit = |s: &str| serde_json::to_string(s).expect("a string serializes");
+    // `last` lists oldest first, `first` newest first; 50 labels keep 100 issues under
+    // Linear's complexity cap
+    format!(
+        "query {{ issues(last: {}, orderBy: createdAt, filter: {{ \
+         team: {{ key: {{ eq: {} }} }}, state: {{ name: {{ eq: {} }} }} }}) {{ \
+         nodes {{ identifier title description url labels(first: 50) {{ nodes {{ name }} }} }} }} }}",
+        limit.clamp(1, 100),
+        lit(team_key),
+        lit(state_name)
+    )
+}
+
 fn post(key: &str, query: &str) -> Result<String, String> {
     static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
         ureq::Agent::config_builder()
@@ -344,6 +382,41 @@ struct IssueRaw {
     comments: Nodes<serde::de::IgnoredAny>,
     children: Nodes<Child>,
     attachments: Nodes<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct LabelRaw {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct QueueIssueRaw {
+    identifier: String,
+    title: String,
+    /// null for an issue without a description
+    description: Option<String>,
+    url: String,
+    labels: Nodes<LabelRaw>,
+}
+
+fn parse_queue(body: &str) -> Result<Vec<QueueIssue>, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("Linear: bad response: {e}"))?;
+    if let Some(e) = v["errors"].get(0) {
+        let msg = e["message"].as_str().unwrap_or("error");
+        return Err(format!("Linear: {msg}"));
+    }
+    let raw = Nodes::<QueueIssueRaw>::deserialize(&v["data"]["issues"])
+        .map_err(|e| format!("Linear: bad issues: {e}"))?;
+    Ok((raw.nodes.into_iter())
+        .map(|r| QueueIssue {
+            identifier: r.identifier,
+            title: r.title,
+            body: r.description.unwrap_or_default(),
+            url: r.url,
+            labels: r.labels.nodes.into_iter().map(|l| l.name).collect(),
+        })
+        .collect())
 }
 
 /// The issues of a response to `query` with `n` aliases; an alias with no data is "not found".
@@ -445,6 +518,42 @@ mod tests {
         assert_eq!(v[1], Err("not found in Linear".into()));
         let bad = parse(r#"{"errors": [{"message": "Authentication required"}]}"#, 1);
         assert_eq!(bad, Err("Linear: Authentication required".into()));
+    }
+
+    #[test]
+    fn queue_query_escapes_and_clamps() {
+        let q = queue_query("CAN", r#"Re"ady"#, 500);
+        assert!(q.contains("issues(last: 100, orderBy: createdAt"), "{q}");
+        assert!(q.contains(r#"team: { key: { eq: "CAN" } }"#), "{q}");
+        assert!(q.contains(r#"state: { name: { eq: "Re\"ady" } }"#), "{q}");
+        assert!(queue_query("CAN", "Ready", 0).contains("last: 1,"));
+    }
+
+    #[test]
+    fn queue_from_a_response() {
+        let body = r#"{"data": {"issues": {"nodes": [
+            {"identifier": "CAN-1", "title": "Fix it", "description": "Steps",
+             "url": "https://linear.app/w/issue/CAN-1/fix-it",
+             "labels": {"nodes": [{"name": "bug"}]}},
+            {"identifier": "CAN-2", "title": "T", "description": null, "url": "u",
+             "labels": {"nodes": []}}]}}}"#;
+        let v = parse_queue(body).unwrap();
+        assert_eq!(
+            v[0],
+            QueueIssue {
+                identifier: "CAN-1".into(),
+                title: "Fix it".into(),
+                body: "Steps".into(),
+                url: "https://linear.app/w/issue/CAN-1/fix-it".into(),
+                labels: vec!["bug".into()],
+            }
+        );
+        assert_eq!((v.len(), v[1].body.as_str()), (2, ""));
+        assert_eq!(
+            parse_queue(r#"{"data": null, "errors": [{"message": "Rate limit"}]}"#),
+            Err("Linear: Rate limit".into())
+        );
+        assert!(parse_queue(r#"{"data": {}}"#).is_err());
     }
 
     #[test]
