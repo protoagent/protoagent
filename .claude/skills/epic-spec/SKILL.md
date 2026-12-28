@@ -24,7 +24,8 @@ PACK_DIR="$COMMON_ROOT/.protoagent/changes/<slug>"
 ```
 
 `.protoagent/changes/` is gitignored (never committed; enforced by `ARCH-05` in
-`scripts/arch-check.sh`). Each pack contains at most **2 files**:
+`scripts/arch-check.sh`). Each pack contains **2 core files** (`spec.md`, `contract.json`) plus
+generated wave task files (`wave-<N>.md`) for pipeline runs:
 
 1. **`spec.md`** (<= 150 lines):
    - **Goal & Non-goals** — what is built and what is explicitly out of scope.
@@ -67,8 +68,19 @@ output) after actually running `verify`.
 2. **Draft** — Create `$PACK_DIR/spec.md` and `$PACK_DIR/contract.json`.
 3. **Analyze** — Cross-check the draft against `docs/ARCHITECTURE.md` (crate boundaries, no `tokio`
    in `core`/`daemon`, `target_os` in `crates/sys`, lock order, frozen v1 formats, UI tokens and
-   snapshots) and `CLAUDE.md` engineering lessons. Wait for owner sign-off before coding.
-4. **Execute by Waves** — Implement one wave per worktree/PR in a fresh context:
+   snapshots) and `CLAUDE.md` engineering lessons. Wait for owner sign-off before coding. Once
+   approved:
+   - Generate `$PACK_DIR/wave-<N>.md` for the next wave (or all planned waves):
+     - **Line 1:** concise PR/commit title (used automatically by `.protoagent/steps/pr.sh`).
+     - **Body:** wave goal, exact paths to `$PACK_DIR/spec.md` and `$PACK_DIR/contract.json`,
+       criterion IDs (`C*`) to close, and their exact `verify` commands.
+   - **Explicitly offer to launch the wave in the `feature-wave` pipeline**
+     (`protoagent run feature-wave --task-file "$PACK_DIR/wave-<N>.md"`) instead of asking the
+     owner to paste prompts into the UI.
+4. **Execute by Waves** — Default path: launch `$PACK_DIR/wave-<N>.md` in the `feature-wave`
+   pipeline (`protoagent run feature-wave --task-file "$PACK_DIR/wave-<N>.md"`; pass `--trust`
+   only with explicit owner approval). Each wave runs in a fresh worktree and context. When running
+   a wave interactively instead of via pipeline:
    - Work as `/rust-engineer`: read `spec.md` and `contract.json` from `$PACK_DIR`.
    - Run every wave criterion's `verify` command (`env -u CLAUDE_CODE_SESSION_ID` for Cargo tests;
      wgpu tests with `--nocapture` and confirm no `"skipped"` line; if touching `crates/core`,
