@@ -295,9 +295,12 @@ pub struct SessionInfo {
     /// When the last turn ended (RFC 3339); "" = none in this run.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub idle_since: String,
-    /// Claude Code subagents of this session: transcripts total / written to in the last ~10 s
+    /// Subagents of this session, finished ones included (Claude Code: transcripts; `agy`:
+    /// conversations that were not killed).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub subagents_total: u64,
+    /// Those at work (Claude Code: transcript written to in the last ~10 s; `agy`: running, or
+    /// waiting for their own subagents).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub subagents_active: u64,
     /// a Claude Code `/loop` (cron or self-paced wakeup) is scheduled in this session

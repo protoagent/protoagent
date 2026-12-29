@@ -121,9 +121,12 @@ enum Cmd {
         /// confirm the pipeline's commands
         #[arg(long)]
         trust: bool,
-        /// experimental: steps marked `headless` run without their TUI (`claude -p`)
-        #[arg(long)]
+        /// kept for backwards compatibility; headless mode is now on by default
+        #[arg(long, hide = true)]
         headless: bool,
+        /// run headless-capable steps in a PTY terminal instead of headless mode
+        #[arg(long)]
+        no_headless: bool,
     },
     /// runs of the project
     Runs {
@@ -976,7 +979,8 @@ fn run(cli: Cli) -> Result<()> {
             task_file,
             ticket,
             trust,
-            headless,
+            headless: _,
+            no_headless,
         } => run_cmd(
             &mut connect()?,
             &wd,
@@ -984,7 +988,7 @@ fn run(cli: Cli) -> Result<()> {
             task_file,
             ticket,
             trust,
-            headless,
+            !no_headless,
         ),
         Cmd::Move { name, from, dest } => move_cmd(&home, given_wd, &name, &from, dest),
         Cmd::Node { cmd } => node_cmd(&home, cmd),

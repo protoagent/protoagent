@@ -273,7 +273,7 @@ fn a_run_step_works_on_the_transferred_tree_and_its_result_comes_back() {
 set -e
 test "$(cat kept)" = 2; test "$(cat ahead)" = a; test "$(cat new)" = n
 test ! -e .env.proto; test -z "$(git log --format=%s | grep pipeline)"
-test "$(git status --porcelain | wc -l)" = 2
+test "$(git status --porcelain | grep -c .)" = 2
 test "$(cat "$PROTOAGENT_TASK")" = "the task"
 echo "mac: not run" > "$PROTOAGENT_RUN_DIR/unverified-$PROTOAGENT_STEP.txt"
 echo "from the node" > "$PROTOAGENT_RUN_DIR/handoff-$PROTOAGENT_STEP.md"

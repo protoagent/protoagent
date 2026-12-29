@@ -176,6 +176,10 @@ fn starts_a_run_with_its_ticket_once() {
     let runs = s.runs();
     assert_eq!(runs.len(), 1, "still in the queue, not started again");
     assert_eq!(runs[0].ticket, "https://github.com/o/r/issues/1");
+    assert!(
+        runs[0].headless,
+        "triggers start runs in headless mode by default"
+    );
     assert_eq!(runs[0].pipeline.name, "fix", "routed by label");
     let task = s.wd.join(".protoagent/runs").join(&runs[0].id);
     let task = std::fs::read_to_string(task.join("task.md")).expect("task");
