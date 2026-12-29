@@ -89,3 +89,5 @@ its lessons wait for a human merge but already apply.
 - A PR that changes how a child's output is read or ended: compile the old and the new module into
   a small harness and run each ~100 times with output after the marker and a child that stays
   alive. #933 was green everywhere and still lost the environment in 20-30% of such starts.
+- A PR that changes where a field of a cached result comes from: check that the cache key covers
+  that source. #937 read "finished" from agy's database behind a cache keyed on transcript files.
