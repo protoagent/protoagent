@@ -91,3 +91,5 @@ its lessons wait for a human merge but already apply.
   alive. #933 was green everywhere and still lost the environment in 20-30% of such starts.
 - A PR that changes where a field of a cached result comes from: check that the cache key covers
   that source. #937 read "finished" from agy's database behind a cache keyed on transcript files.
+- The owner orders a merge that needs a human: finish conflicts, checks and review first, then ask once,
+  naming the PRs. After the answer fetch again: merge if the tree hash equals the tested one, else retest.
