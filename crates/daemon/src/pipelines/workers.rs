@@ -1,12 +1,12 @@
 //! Bounded background worker pools for blocking pipeline actions.
 
 use super::engine::step_assignment;
-use super::{CLEANUP_WORKERS, STEP_WORKERS, WORKER_QUEUE};
-use crate::holdout::Holdout;
+use super::transport::{self, Polled};
+use super::{received, CLEANUP_WORKERS, STEP_WORKERS, WORKER_QUEUE};
 use crate::manager::Manager;
 use crate::registry::Status;
 use crossbeam_channel::{bounded, Sender, TrySendError};
-use protoagent_core::pipeline::{read_spend, trust, Reading, Run};
+use protoagent_core::pipeline::{read_spend, trust, Pipeline, Reading, Run};
 use protoagent_core::store::Assignment;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,9 @@ pub(super) struct CreateStepJob {
     pub(super) worktree: String,
     pub(super) branch: String,
     pub(super) sandbox: Option<bool>,
+    /// a step with `node`: that node and the run to hand over (`pipeline::hand_over`). No run is an
+    /// error of the step: it must never run here instead
+    pub(super) remote: Option<(String, Option<Run>)>,
     pub(super) spec: protoagent_protocol::NewAssignment,
 }
 
@@ -60,6 +63,13 @@ pub(super) enum StepJob {
         path: PathBuf,
         workdir: String,
         sessions: Vec<(String, bool)>,
+    },
+    /// look at a step on another node; brings its result here once it ended
+    PollNode {
+        path: PathBuf,
+        assignment: String,
+        run_dir: PathBuf,
+        step_id: String,
     },
 }
 
@@ -109,6 +119,11 @@ pub(super) enum Done {
         path: PathBuf,
         readings: Vec<(String, Reading)>,
     },
+    NodePolled {
+        path: PathBuf,
+        assignment: String,
+        polled: Polled,
+    },
     /// a `Stop` job ended: the session is down (or was not running)
     Stopped(String),
     Deleted(PathBuf),
@@ -116,14 +131,21 @@ pub(super) enum Done {
 
 /// Lazy fixed-size pool for step lifecycle jobs (`CreateWorktree`, `CreateStep`, `OpenStep`).
 pub(super) struct StepPool {
+    /// thread name prefix
+    name: &'static str,
     tx: Option<Sender<StepJob>>,
     m: Arc<Manager>,
     done: Sender<Done>,
 }
 
 impl StepPool {
-    pub(super) fn new(m: Arc<Manager>, done: Sender<Done>) -> Self {
-        Self { tx: None, m, done }
+    pub(super) fn new(name: &'static str, m: Arc<Manager>, done: Sender<Done>) -> Self {
+        Self {
+            name,
+            tx: None,
+            m,
+            done,
+        }
     }
 
     pub(super) fn send(&mut self, job: StepJob) -> Result<(), TrySendError<StepJob>> {
@@ -134,7 +156,7 @@ impl StepPool {
                 let m = Arc::clone(&self.m);
                 let done = self.done.clone();
                 std::thread::Builder::new()
-                    .name(format!("engine-step-{i}"))
+                    .name(format!("{}-{i}", self.name))
                     .spawn(move || {
                         while let Ok(job) = rx.recv() {
                             let ev = run_step_job(&m, job);
@@ -200,49 +222,11 @@ fn run_step_job(m: &Manager, job: StepJob) -> Done {
             Done::Worktree { path, gen, result }
         }
         StepJob::CreateStep(job) => {
-            let CreateStepJob {
-                path,
-                gen,
-                step,
-                step_id,
-                pipeline_name,
-                workdir,
-                run_id,
-                worktree,
-                branch,
-                sandbox,
-                spec,
-            } = *job;
-            let result = reverify_run_trust(&m.reg.home, &workdir, &worktree, &pipeline_name)
-                .and_then(|snap| {
-                    // from the confirmed text, not from `run.json`, which an agent can write
-                    let holdout =
-                        Holdout::new(&snap.pipeline()?, &step_id, Path::new(&workdir), &worktree)?;
-                    let store = protoagent_core::store::Store::open_in(&m.reg.home, &workdir)?;
-                    if let Some(existing) = store.list()?.into_iter().find(|a| {
-                        a.run == run_id
-                            && (a.step == step_id || (a.step.is_empty() && a.name == spec.name))
-                    }) {
-                        dinfo!(
-                            "engine",
-                            "reusing unrecorded assignment {} for run {} step {}",
-                            existing.id,
-                            run_id,
-                            step_id
-                        );
-                        if let Some(h) = &holdout {
-                            h.save(&m.reg.home, &existing.id)?;
-                        }
-                        return Ok(existing.id);
-                    }
-                    let a = m.assignment_new_step(
-                        &workdir, spec, &run_id, &step_id, &worktree, &branch, sandbox,
-                    )?;
-                    if let Some(h) = &holdout {
-                        h.save(&m.reg.home, &a.id)?;
-                    }
-                    Ok(a.id)
-                });
+            let (path, gen, step) = (job.path.clone(), job.gen, job.step);
+            let result = confirmed_pipeline(&m.reg.home, &job).and_then(|pipeline| {
+                let node = job.remote.as_ref().map(|(node, _)| node.as_str());
+                transport::for_step(node).create(m, *job, &pipeline)
+            });
             Done::StepCreated {
                 path,
                 gen,
@@ -266,7 +250,7 @@ fn run_step_job(m: &Manager, job: StepJob) -> Done {
             let settled = stale.filter(|_| !alive()).map(|headless| {
                 read_spend(&m.reg.home, &workdir, &assignment, headless).unwrap_or_default()
             });
-            let result = m.assignment_open(&workdir, &assignment).map(|_| ());
+            let result = transport::for_assignment(&assignment).open(m, &workdir, &assignment);
             Done::StepOpened {
                 path,
                 gen,
@@ -285,15 +269,13 @@ fn run_step_job(m: &Manager, job: StepJob) -> Done {
                 from,
                 reason,
             } = *job;
-            let tail = from_assignment
-                .and_then(|a| m.reg.get(&a).ok())
-                .map(|s| {
-                    let raw = s.log.lock().unwrap().tail(256 * 1024);
-                    let text = protoagent_core::extract::strip_ansi(&raw);
-                    let lines: Vec<&str> = text.lines().collect();
-                    lines[lines.len().saturating_sub(200)..].join("\n")
-                })
-                .unwrap_or_default();
+            let tail = match (from_assignment, file.parent()) {
+                (Some(a), Some(run_dir)) if transport::on_node(&a).is_some() => {
+                    transport::saved_output(run_dir, &from)
+                }
+                (Some(a), _) => output_tail(m, &a),
+                (None, _) => String::new(),
+            };
             let body = if from.is_empty() {
                 format!("# Feedback from the user\n\n{reason}\n")
             } else {
@@ -315,35 +297,61 @@ fn run_step_job(m: &Manager, job: StepJob) -> Done {
                 .collect();
             Done::Metered { path, readings }
         }
+        StepJob::PollNode {
+            path,
+            assignment,
+            run_dir,
+            step_id,
+        } => {
+            let polled = transport::poll(m, &assignment, &run_dir, &step_id);
+            Done::NodePolled {
+                path,
+                assignment,
+                polled,
+            }
+        }
     }
 }
 
-/// The snapshot the step runs from, if the human confirmed it.
-fn reverify_run_trust(
-    home: &Path,
-    workdir: &str,
-    worktree: &str,
-    pipeline_name: &str,
-) -> anyhow::Result<trust::Trusted> {
+/// The pipeline the step runs from, if the human confirmed it, here or on the node that sent it.
+fn confirmed_pipeline(home: &Path, job: &CreateStepJob) -> anyhow::Result<Pipeline> {
+    let (workdir, worktree, name) = (&job.workdir, &job.worktree, &job.pipeline_name);
+    if let Some(p) = received::pipeline_of(home, &job.run_id, workdir, worktree) {
+        return Ok(p);
+    }
     let exec_dir = if worktree.is_empty() {
         Path::new(workdir)
     } else {
         Path::new(worktree)
     };
-    let snap = trust::snapshot_in(Path::new(workdir), exec_dir, pipeline_name)?;
+    let snap = trust::snapshot_in(Path::new(workdir), exec_dir, name)?;
     if !trust::trusted(home, &snap) {
         anyhow::bail!(
-            "pipeline \"{pipeline_name}\" is no longer trusted (modified in {})",
+            "pipeline \"{name}\" is no longer trusted (modified in {})",
             exec_dir.display()
         );
     }
-    Ok(snap)
+    snap.pipeline()
+}
+
+/// The last 200 lines session `assignment` printed; empty when there is no such session.
+pub(super) fn output_tail(m: &Manager, assignment: &str) -> String {
+    let Ok(s) = m.reg.get(assignment) else {
+        return String::new();
+    };
+    let raw = s.log.lock().unwrap().tail(256 * 1024);
+    let text = protoagent_core::extract::strip_ansi(&raw);
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(200)..].join("\n")
 }
 
 fn run_cleanup_job(m: &Manager, done: &Sender<Done>, job: CleanupJob) {
     match job {
         CleanupJob::Stop { assignment } => {
-            let _ = m.stop(&assignment);
+            let r = transport::for_assignment(&assignment).stop(m, &assignment);
+            if let (Err(e), Some(_)) = (r, transport::on_node(&assignment)) {
+                dwarn!("engine", "stop step {assignment}: {e:#}");
+            }
             let _ = done.send(Done::Stopped(assignment));
         }
         CleanupJob::Delete(job) => {
@@ -370,23 +378,26 @@ pub(super) fn delete_run_files(
     extra_worktree: Option<(String, String)>,
 ) -> anyhow::Result<()> {
     let mut seen = HashSet::new();
-    for s in &run.steps {
-        for a in [step_assignment(s), s.prev_assignment.clone()]
-            .into_iter()
-            .flatten()
-        {
-            if seen.insert(a.clone()) {
-                if let Err(e) = m.assignment_delete(&run.workdir, &a) {
-                    dwarn!("engine", "delete step {a}: {e:#}");
-                }
-            }
+    let assignments = (run.steps.iter())
+        .flat_map(|s| [step_assignment(s), s.prev_assignment.clone()])
+        .chain([extra_assignment])
+        .flatten();
+    for a in assignments {
+        if !seen.insert(a.clone()) {
+            continue;
         }
-    }
-    if let Some(a) = extra_assignment.filter(|a| seen.insert(a.clone())) {
-        if let Err(e) = m.assignment_delete(&run.workdir, &a) {
+        let r = if transport::on_node(&a).is_some() {
+            let r = transport::for_assignment(&a).stop(m, &a);
+            transport::forget(m, &a);
+            r
+        } else {
+            m.assignment_delete(&run.workdir, &a).map(drop)
+        };
+        if let Err(e) = r {
             dwarn!("engine", "delete step {a}: {e:#}");
         }
     }
+    received::forget(&m.reg.home, &run.id);
     let (worktree, branch) = if !run.worktree.is_empty() {
         (run.worktree.clone(), run.branch.clone())
     } else if let Some((wt, br)) = extra_worktree {
@@ -394,7 +405,8 @@ pub(super) fn delete_run_files(
     } else {
         (String::new(), String::new())
     };
-    if !worktree.is_empty() {
+    // a step of another node may have lost it already (`step_drop`)
+    if !worktree.is_empty() && Path::new(&worktree).exists() {
         let a = Assignment {
             workdir: run.workdir.clone(),
             worktree: worktree.clone(),

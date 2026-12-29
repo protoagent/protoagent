@@ -2,7 +2,7 @@
 
 use crate::types::{
     default_diff_context, AssignmentPatch, AttachMode, GithubHead, HandoffVerdict, LinearItem,
-    MovePackage, NewAssignment, NotifyKind, RunVerb,
+    MovePackage, NewAssignment, NotifyKind, RunVerb, StepPackage,
 };
 use crate::{PermissionDecision, SessionControl};
 use serde::{Deserialize, Serialize};
@@ -826,6 +826,24 @@ pub enum Request {
     MoveImport {
         workdir: String,
         package: MovePackage,
+    },
+    /// Runs one pipeline step for another node: unpacks `package` into a new worktree of the
+    /// project with the same `origin` and starts the step there. Repeating it changes nothing.
+    StepStart {
+        package: StepPackage,
+    },
+    /// How far step `token` is ([`StepReport`](crate::StepReport)). Once it ended, its session is
+    /// stopped and the result packed for `MoveRead`.
+    StepPoll {
+        token: String,
+    },
+    /// The asking node is done with step `token`. `discard`: it has the result, so the run, its
+    /// worktree and branch are deleted; otherwise the run is aborted and stays for the user of
+    /// this node. An unknown token is fine.
+    StepDrop {
+        token: String,
+        #[serde(default)]
+        discard: bool,
     },
     /// Saves (adds or updates) a project role in `<workdir>/.protoagent/roles.json`; answers
     /// with the role's id.

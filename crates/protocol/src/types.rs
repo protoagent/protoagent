@@ -116,6 +116,9 @@ pub mod cap {
     pub const RUN_REPLAY: &str = "run_replay";
     /// `Request::RunLink` and `Request::RunStart { ticket }`.
     pub const RUN_LINK: &str = "run_link";
+    /// `Request::StepStart`, `StepPoll` and `StepDrop`: a pipeline step for another node; without
+    /// it the step of the asking node is blocked with a hint to update this one.
+    pub const STEP_START: &str = "step_start";
 
     /// Everything this build's daemon reports.
     pub const ALL: &[&str] = &[
@@ -146,6 +149,7 @@ pub mod cap {
         HANDOFF_VERDICT,
         RUN_REPLAY,
         RUN_LINK,
+        STEP_START,
     ];
 }
 
@@ -413,6 +417,58 @@ pub struct MovePackage {
 pub struct MoveFile {
     pub name: String,
     pub size: u64,
+}
+
+/// A pipeline step for another node ([`Request::StepStart`]). Its files are already in the
+/// package folder `token` of that node (`MoveWrite`): `repo.bundle` with
+/// `refs/protoagent/steps/<token>`, and the run directory's texts under `run/`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StepPackage {
+    /// names the package, and the step in `StepPoll` / `StepDrop`
+    pub token: String,
+    /// `origin` URL without credentials: the node finds its checkout by it
+    pub remote: String,
+    /// commit checked out where the pipeline runs
+    pub head: String,
+    /// commit on top of `head` with the uncommitted changes; equal to the bundled ref
+    pub snapshot: String,
+    /// the step as a one-step `core::pipeline::Run` (`hand_over`)
+    pub run: serde_json::Value,
+}
+
+/// How far a step on another node is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepPhase {
+    #[default]
+    Working,
+    Done,
+    Failed,
+}
+
+/// The answer to [`Request::StepPoll`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StepReport {
+    pub phase: StepPhase,
+    /// the agent waits for an answer of the user on that node
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
+    /// why it failed
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<HandoffVerdict>,
+    /// what its session spent so far
+    #[serde(default)]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+    /// the result, to read with `MoveRead` once it is not `Working`: `repo.bundle` (only when
+    /// something changed), `handoff.md`, `unverified.txt`, `output.txt`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<MoveFile>,
 }
 
 /// One row of a [`Request::Screen`] answer: adjacent cells with the same style are one segment.

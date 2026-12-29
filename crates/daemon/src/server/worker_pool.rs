@@ -96,6 +96,9 @@ pub(super) fn is_fast_request(req: &Request) -> bool {
         | Request::MoveReadPacked { .. }
         | Request::MoveWritePacked { .. }
         | Request::MoveImport { .. }
+        | Request::StepStart { .. }
+        | Request::StepPoll { .. }
+        | Request::StepDrop { .. }
         | Request::RoleSave { .. }
         | Request::RoleDelete { .. }
         | Request::RoleStar { .. }

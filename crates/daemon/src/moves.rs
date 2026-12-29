@@ -17,7 +17,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// The branch as a git bundle; absent when the branch has nothing beyond `origin`.
-const BUNDLE: &str = "repo.bundle";
+pub(crate) const BUNDLE: &str = "repo.bundle";
 /// The conversation payload inside a move package.
 const CONVO: &str = "convo";
 /// A package nobody finished with is removed after this long.
@@ -42,13 +42,13 @@ pub(crate) struct MoveSizes {
 }
 
 /// How long each step of a move took, for one daemon log line: `stop 0.10s, bundle 0.31s`.
-struct Laps {
+pub(crate) struct Laps {
     at: Instant,
     done: Vec<String>,
 }
 
 impl Laps {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Laps {
             at: Instant::now(),
             done: Vec::new(),
@@ -118,16 +118,7 @@ impl Manager {
         }
         bundle.export(&profile, a.cwd(), &a.agent_session_id, &dir.join(CONVO))?;
         laps.lap("conversation");
-        let files = walk(&dir)
-            .into_iter()
-            .map(|f| -> anyhow::Result<MoveFile> {
-                let name = f.strip_prefix(&dir)?.to_string_lossy().to_string();
-                Ok(MoveFile {
-                    name,
-                    size: std::fs::metadata(&f)?.len(),
-                })
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let files = package_files(&dir)?;
         let bytes: u64 = files.iter().map(|f| f.size).sum();
         dinfo!(
             "daemon",
@@ -270,7 +261,7 @@ impl Manager {
         );
         bundle.ensure_target_absent(&profile, &cwd, sid)?;
         if let Some((p, _)) = &path {
-            import_branch(&store.workdir, &dir, &pkg, p, &mut laps)
+            import_branch(&store.workdir, &dir, &pkg, &branch, p, &mut laps)
                 .map_err(|e| anyhow::anyhow!("branch {branch}: {e:#}"))?;
         }
         bundle.import(&profile, &cwd, sid, &dir.join(CONVO))?;
@@ -300,8 +291,7 @@ impl Manager {
         };
         store.save(&a)?;
         drop(creating);
-        let _ = std::fs::remove_dir_all(&dir);
-        self.move_sizes.lock().unwrap().packages.remove(&pkg.token);
+        self.drop_package(&pkg.token);
         let r = self.assignment_open(workdir, &a.id);
         laps.lap("start");
         dinfo!("daemon", "move import into {workdir}: {laps}");
@@ -357,8 +347,25 @@ impl Manager {
         }
     }
 
+    /// An empty folder for package `token`.
+    pub(crate) fn new_package(&self, token: &str) -> anyhow::Result<PathBuf> {
+        self.prune_stale_moves();
+        self.drop_package(token);
+        let dir = self.package_dir(token)?;
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    /// Removes package `token` with its files.
+    pub(crate) fn drop_package(&self, token: &str) {
+        if let Ok(dir) = self.package_dir(token) {
+            let _ = std::fs::remove_dir_all(dir);
+            self.move_sizes.lock().unwrap().packages.remove(token);
+        }
+    }
+
     /// The folder of package `token`; the token comes from a client, so it may not leave `moves`.
-    fn package_dir(&self, token: &str) -> anyhow::Result<PathBuf> {
+    pub(crate) fn package_dir(&self, token: &str) -> anyhow::Result<PathBuf> {
         anyhow::ensure!(
             !token.is_empty() && token.chars().all(|c| c.is_ascii_alphanumeric()),
             "bad move token \"{token}\""
@@ -408,6 +415,19 @@ fn plan_of(a: &Assignment, profile: &Profile, bundle: &dyn MoveBundle) -> anyhow
     })
 }
 
+/// The files of the package at `dir`, named from it.
+pub(crate) fn package_files(dir: &Path) -> anyhow::Result<Vec<MoveFile>> {
+    walk(dir)
+        .into_iter()
+        .map(|f| {
+            Ok(MoveFile {
+                name: f.strip_prefix(dir)?.to_string_lossy().to_string(),
+                size: std::fs::metadata(&f)?.len(),
+            })
+        })
+        .collect()
+}
+
 /// Files under `dir`, recursively (skipping symlinks); nothing when it does not exist.
 fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -435,12 +455,14 @@ fn valid_session_id(sid: &str) -> bool {
 }
 
 /// Brings `pkg.plan.branch` at `pkg.head` into the repo of `workdir` and checks it out in a
-/// new worktree at `path`. Fetches `origin` only when the bundle's prerequisites (or the head,
-/// without a bundle) are missing; git refuses a branch that exists here with other commits.
-fn import_branch(
+/// new worktree at `path`; `from` is the branch's ref in the bundle. Fetches `origin` only when the
+/// bundle's prerequisites (or the head, without a bundle) are missing; git refuses a branch that
+/// exists here with other commits.
+pub(crate) fn import_branch(
     workdir: &Path,
     dir: &Path,
     pkg: &MovePackage,
+    from: &str,
     path: &Path,
     laps: &mut Laps,
 ) -> anyhow::Result<()> {
@@ -472,7 +494,8 @@ fn import_branch(
         laps.lap("fetch origin");
     }
     if bundle.exists() {
-        git(workdir, &["fetch", "-q", &bundle_s, &format!("{b}:{b}")])?;
+        let spec = format!("{from}:refs/heads/{b}");
+        git(workdir, &["fetch", "-q", &bundle_s, &spec])?;
     } else {
         match git(
             workdir,

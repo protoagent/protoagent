@@ -95,12 +95,40 @@ fn expand_conditional(template: &str, name: &str, value: &str) -> String {
 /// The prompt of agent step `step` (§3.2): its template with paths substituted, plus
 /// [`STEP_CONTRACT`]. Empty for run and gate steps.
 pub fn render_prompt(run: &Run, step: usize) -> String {
-    let template = match &run.pipeline.steps[step].kind {
-        StepKind::Role { role } => find_role(&run.roles, role).map_or("", |r| r.prompt.as_str()),
-        StepKind::Agent { prompt, .. } => prompt.as_str(),
-        StepKind::Run { .. } | StepKind::Gate { .. } => return String::new(),
-    };
     let dir = run_dir(run);
+    let Some(body) = render_body(run, step, &dir) else {
+        return String::new();
+    };
+    let id = &run.pipeline.steps[step].id;
+    let mut contract = STEP_CONTRACT
+        .replace("{run_dir}", &dir)
+        .replace("{step}", id);
+    if run.pipeline.steps[step].verdict {
+        contract = format!(
+            "{contract} This step requires a verdict: run `protoagent handoff --verdict ok` or \
+             `protoagent handoff --verdict reject --finding \"<issue>\"` \
+             (or `--findings-file {dir}/findings.json`)."
+        );
+    }
+    if run.pipeline.worktree {
+        contract = format!(
+            "{contract} Stay in the worktree directory; read and write files in `{dir}` by path without changing the shell working directory."
+        );
+    }
+    if headless(run, step) {
+        contract = format!("{contract} {HEADLESS_CONTRACT}");
+    }
+    if body.is_empty() {
+        contract
+    } else {
+        format!("{body}\n\n{contract}")
+    }
+}
+
+/// The template of agent step `step` with its substitutions, for a run directory at `dir`; None
+/// for run and gate steps.
+fn render_body(run: &Run, step: usize, dir: &str) -> Option<String> {
+    let template = template(run, step)?;
     let id = &run.pipeline.steps[step].id;
     // the nearest earlier step that ended with a session (a gate leaves no handoff)
     // and whose handoff file exists (or was not yet checked on disk)
@@ -171,37 +199,124 @@ pub fn render_prompt(run: &Run, step: usize) -> String {
     let body = expand_conditional(&body, "handoff", &handoff);
     let body = expand_conditional(&body, "handoffs", &handoffs);
     let body = expand_conditional(&body, "findings", &findings);
-    let body = body
-        .replace("{task}", &format!("{dir}/task.md"))
-        .replace("{handoffs}", &handoffs)
-        .replace("{handoff}", &handoff)
-        .replace("{findings}", &findings)
-        .replace("{feedback}", &feedback)
-        .replace("{run_dir}", &dir)
-        .replace("{base}", &run.base);
-    let mut contract = STEP_CONTRACT
-        .replace("{run_dir}", &dir)
-        .replace("{step}", id);
-    if run.pipeline.steps[step].verdict {
-        contract = format!(
-            "{contract} This step requires a verdict: run `protoagent handoff --verdict ok` or \
-             `protoagent handoff --verdict reject --finding \"<issue>\"` \
-             (or `--findings-file {dir}/findings.json`)."
-        );
+    Some(
+        body.replace("{task}", &format!("{dir}/task.md"))
+            .replace("{handoffs}", &handoffs)
+            .replace("{handoff}", &handoff)
+            .replace("{findings}", &findings)
+            .replace("{feedback}", &feedback)
+            .replace("{run_dir}", dir)
+            .replace("{base}", &run.base),
+    )
+}
+
+/// The prompt of agent step `step` as written; None for run and gate steps.
+fn template(run: &Run, step: usize) -> Option<&str> {
+    match &run.pipeline.steps[step].kind {
+        StepKind::Role { role } => {
+            Some(find_role(&run.roles, role).map_or("", |r| r.prompt.as_str()))
+        }
+        StepKind::Agent { prompt, .. } => Some(prompt),
+        StepKind::Run { .. } | StepKind::Gate { .. } => None,
     }
-    if run.pipeline.worktree {
-        contract = format!(
-            "{contract} Stay in the worktree directory; read and write files in `{dir}` by path without changing the shell working directory."
-        );
-    }
-    if headless(run, step) {
-        contract = format!("{contract} {HEADLESS_CONTRACT}");
-    }
-    if body.is_empty() {
-        contract
-    } else {
-        format!("{body}\n\n{contract}")
-    }
+}
+
+/// Step `step` as a run of its own, for the node that executes it. It carries what decides the
+/// work; the limits, returns and order stay with `run`. The prompt is final except for
+/// `{run_dir}`, which that node fills in, together with the id and the paths of the run. None for
+/// a gate or an unknown role.
+pub fn hand_over(run: &Run, step: usize) -> Option<Run> {
+    let src = &run.pipeline.steps[step];
+    let kind = match &src.kind {
+        StepKind::Gate { .. } => return None,
+        StepKind::Run { run } => StepKind::Run { run: run.clone() },
+        StepKind::Role { .. } | StepKind::Agent { .. } => {
+            let (agent, args, mem_max) = match &src.kind {
+                StepKind::Agent {
+                    agent,
+                    args,
+                    mem_max,
+                    ..
+                } => (agent, args, mem_max),
+                StepKind::Role { role } => {
+                    let r = find_role(&run.roles, role)?;
+                    (&r.agent, &r.args, &r.mem_max)
+                }
+                _ => return None,
+            };
+            let mut prompt = render_body(run, step, "{run_dir}")?;
+            let attempt = run.steps[step].attempt;
+            // a session of this machine would get it as a message
+            if attempt > 0 && !template(run, step)?.contains("{feedback}") {
+                prompt += &format!(
+                    "\n\nThe run came back to this step: read {{run_dir}}/feedback-{}-{attempt}.md \
+                     and fix what it reports.",
+                    src.id
+                );
+            }
+            StepKind::Agent {
+                agent: agent.clone(),
+                args: args.clone(),
+                prompt,
+                mem_max: mem_max.clone(),
+            }
+        }
+    };
+    let spec = super::spec::Step {
+        kind,
+        on_fail: None,
+        max_attempts: None,
+        requires: Vec::new(),
+        join: JoinPolicy::Collect,
+        cacheable: false,
+        holdout_dir: None,
+        node: None,
+        ..src.clone()
+    };
+    Some(Run {
+        v: run.v,
+        id: String::new(),
+        pipeline: super::Pipeline {
+            name: run.pipeline.name.clone(),
+            description: String::new(),
+            worktree: true,
+            max_minutes: run.pipeline.max_minutes,
+            max_usd: None,
+            steps: vec![spec],
+        },
+        roles: Vec::new(),
+        workdir: String::new(),
+        worktree: String::new(),
+        branch: String::new(),
+        base: run.base.clone(),
+        tree: String::new(),
+        state: RunState::Running,
+        cursor: 0,
+        steps: vec![super::StepRun {
+            attempt: run.steps[step].attempt,
+            state: StepState::Pending,
+            pending_input: None,
+            prev_assignment: None,
+            has_handoff: None,
+            waiting_since: String::new(),
+            tree: String::new(),
+            skipped: false,
+            verdict: None,
+            spend: Default::default(),
+            last_feedback_hash: String::new(),
+            unverified: Vec::new(),
+        }],
+        history: Vec::new(),
+        created_at: String::new(),
+        now: String::new(),
+        held_secs: 0,
+        held_since: String::new(),
+        headless: run.headless,
+        replay_base_usd: 0.0,
+        replay_stale: Vec::new(),
+        ticket: String::new(),
+        links: Default::default(),
+    })
 }
 
 /// Pure transition: no IO, no clock. Same `(run, event)` gives the same result, and an event
@@ -611,6 +726,7 @@ impl Step {
             let id = self.id(i);
             let dir = run_dir(&self.r);
             let submit = self.submit_text(i);
+            let reopens = is_agent && !self.on_node(i);
             let s = &mut self.r.steps[i];
             if let StepState::Starting { assignment } | StepState::Running { assignment, .. } =
                 &s.state
@@ -622,7 +738,7 @@ impl Step {
             }
             let with_feedback = i == t && !feedback.is_empty();
             s.attempt = u32::from(with_feedback);
-            s.pending_input = (is_agent && s.prev_assignment.is_some()).then(|| {
+            s.pending_input = (reopens && s.prev_assignment.is_some()).then(|| {
                 if with_feedback {
                     format!(
                         "The run goes back to step `{id}` with feedback. Read \
@@ -910,7 +1026,16 @@ impl Step {
             return;
         }
         if let Some(assignment) = self.r.steps[i].prev_assignment.take() {
-            return self.reopen_at(i, assignment);
+            if !self.on_node(i) {
+                return self.reopen_at(i, assignment);
+            }
+            // ended there, or lost with the connection: then it may still work
+            self.acts.push(Action::Stop { assignment });
+        }
+        if self.on_node(i) {
+            // another session, whose cost starts at zero
+            self.r.steps[i].spend.seen_usd = 0.0;
+            self.r.steps[i].unverified.clear();
         }
         self.r.steps[i].state = StepState::Pending;
         match self.spec(i) {
@@ -934,6 +1059,12 @@ impl Step {
             self.r.pipeline.steps[i].kind,
             StepKind::Role { .. } | StepKind::Agent { .. }
         )
+    }
+
+    /// Step `i` runs on another node: each pass is a new session there, with the feedback in its
+    /// prompt (`hand_over`), so there is nothing to reopen or to send a message to.
+    fn on_node(&self, i: usize) -> bool {
+        self.r.pipeline.steps[i].node.is_some()
     }
 
     /// How the agent of step `i` closes it.
@@ -975,6 +1106,10 @@ impl Step {
             _ => None,
         };
         match assignment {
+            Some(assignment) if self.on_node(i) => {
+                self.r.steps[i].prev_assignment = Some(assignment);
+                self.start_single(i);
+            }
             Some(assignment) => self.reopen_at(i, assignment),
             None => self.start_single(i),
         }
@@ -1181,7 +1316,8 @@ impl Step {
             self.id(t)
         );
         for idx in t + 1..=end {
-            self.r.steps[idx].pending_input = if self.r.steps[idx].prev_assignment.is_some() {
+            let reopens = self.r.steps[idx].prev_assignment.is_some() && !self.on_node(idx);
+            self.r.steps[idx].pending_input = if reopens {
                 self.again_text(idx, &why)
             } else {
                 None

@@ -7,7 +7,9 @@
 //! Workers never write `run.json` or `runs.json`: they send completions back to the engine.
 
 mod engine;
+mod received;
 mod report;
+mod transport;
 mod workers;
 
 use crate::manager::Manager;
@@ -22,6 +24,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const ENGINE_QUEUE: usize = 256;
+/// How often a step on another node is looked at.
+pub(super) const NODE_POLL: Duration = Duration::from_secs(2);
+/// How long it may be `Polled::Lost`: a client restarts a tunnel that broke, and git lets go of a
+/// locked index.
+pub(super) const NODE_AWAY: Duration = Duration::from_secs(120);
 pub(super) const WORKER_QUEUE: usize = 256;
 pub(super) const STEP_WORKERS: usize = 4;
 pub(super) const CLEANUP_WORKERS: usize = 2;
@@ -407,7 +414,8 @@ fn untrusted_text(name: &str, p: &pipeline::Pipeline, t: &trust::Trusted) -> Str
     );
     for step in &p.steps {
         if let StepKind::Run { run } = &step.kind {
-            s += &format!("\n  {}: {run}", step.id);
+            let node = step.node.as_ref().map(|n| format!(" (on node {n})"));
+            s += &format!("\n  {}{}: {run}", step.id, node.unwrap_or_default());
         }
     }
     for (path, text) in &t.scripts {

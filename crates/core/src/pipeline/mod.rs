@@ -18,7 +18,8 @@ pub mod unverified;
 pub mod verdict;
 
 pub use next::{
-    group_range, headless, next, render_prompt, run_dir, HEADLESS_CONTRACT, STEP_CONTRACT,
+    group_range, hand_over, headless, next, render_prompt, run_dir, HEADLESS_CONTRACT,
+    STEP_CONTRACT,
 };
 pub use run::{
     read_spend, step_result, step_results, validate_link, HistoryItem, Reading, Run, RunState,

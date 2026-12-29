@@ -360,6 +360,7 @@ fn resolve_refs_extracts_entities_flags_broken_and_used_by() {
             model: None,
             cacheable: false,
             holdout_dir: None,
+            node: None,
         }],
     };
 
