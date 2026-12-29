@@ -1,8 +1,8 @@
 //! Antigravity CLI (`agy`) backend implementation.
 
 use super::{
-    format_default_cmd_suffix, walk_files, AgentBackend, CliAdapter, ConversationStore,
-    HeadlessEvent, HeadlessProtocol, MoveBundle, TranscriptAdapter,
+    format_default_cmd_suffix, walk_files, ActivityInputs, AgentBackend, CliAdapter,
+    ConversationStore, HeadlessEvent, HeadlessProtocol, MoveBundle, TranscriptAdapter,
 };
 use crate::activity::{self, Activity, Subagent};
 use crate::agent::{AgentCaps, AgentKind};
@@ -516,10 +516,8 @@ impl TranscriptAdapter for AgyTranscript {
         agy_artifact_files(path)
     }
 
-    fn activity_files(&self, path: &Path) -> Vec<PathBuf> {
-        let mut v = vec![path.to_path_buf()];
-        v.extend(activity::agy::subagent_transcript_paths(path));
-        v
+    fn activity_inputs(&self, path: &Path) -> ActivityInputs {
+        activity::agy::activity_inputs(path)
     }
 
     fn subagent_counts(
@@ -527,13 +525,12 @@ impl TranscriptAdapter for AgyTranscript {
         _transcript: &Path,
         detect_db: &str,
         session_id: &str,
-        active_within: std::time::Duration,
+        _active_within: std::time::Duration,
     ) -> Option<(u64, u64)> {
         let db = detect::agy_data_dir_from_db(detect_db).join("conversation_summaries.db");
         Some(detect::agy_subagent_counts(
             &db.to_string_lossy(),
             session_id,
-            active_within,
         ))
     }
 
