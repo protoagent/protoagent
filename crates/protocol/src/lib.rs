@@ -44,10 +44,10 @@ pub use types::{
     GitFileDiffResult, GitFileStatus, GitLineChange, GitLineKind, GitRepoStatusResult, GithubHead,
     HandoffVerdict, Health, Hello, HelloAck, LinearItem, Machine, MoveFile, MovePackage, MovePlan,
     NewAssignment, NotifyKind, ReplaceFilesResult, Response, RunVerb, ScreenLine,
-    SearchFilesResult, Segment, SessionInfo, SessionsUpdate, Status, StorageEntry, StorageKind,
-    TermColor, WatchDeltaFrame, WatchRevisions, ERR_CONFLICT, ERR_DENIED, ERR_NOT_FOUND,
-    ERR_TOO_LARGE, ERR_UNTRUSTED, FIND_FILES_LIMIT, GIT_DIFF_MAX_LINES, LIST_FILES_LIMIT,
-    MAX_WRITE_FILE, READ_CHUNK, SEARCH_FILES_LIMIT,
+    SearchFilesResult, Segment, SessionInfo, SessionsUpdate, Status, StepPackage, StepPhase,
+    StepReport, StorageEntry, StorageKind, TermColor, WatchDeltaFrame, WatchRevisions,
+    ERR_CONFLICT, ERR_DENIED, ERR_NOT_FOUND, ERR_TOO_LARGE, ERR_UNTRUSTED, FIND_FILES_LIMIT,
+    GIT_DIFF_MAX_LINES, LIST_FILES_LIMIT, MAX_WRITE_FILE, READ_CHUNK, SEARCH_FILES_LIMIT,
 };
 pub use wire::{
     foreign_session_vars, is_foreign_session_var, now_rfc3339, pack_chunk, read_frame,

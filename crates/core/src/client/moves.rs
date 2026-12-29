@@ -3,9 +3,11 @@
 //! each other (docs/components/fleet.md, "Session transfer").
 
 use crate::store::Assignment;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use protoagent_protocol::client::Connection;
-use protoagent_protocol::{AssignmentPatch, MovePackage, MovePlan, Request};
+use protoagent_protocol::{AssignmentPatch, MoveFile, MovePackage, MovePlan, Request};
+use std::io::{Read, Write};
+use std::path::Path;
 
 /// What [`move_session`] is doing, for a progress line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +77,93 @@ pub fn this_node_name() -> String {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "this machine".into())
+}
+
+/// Sends `files` of the local folder `dir` into package `token` of node `node`.
+pub fn upload(
+    dst: &mut Connection,
+    token: &str,
+    dir: &Path,
+    files: &[MoveFile],
+    node: &str,
+) -> Result<()> {
+    let mut packed = !dst.lacks(protoagent_protocol::cap::MOVE_PACKED);
+    for (i, f) in files.iter().enumerate() {
+        let mut src =
+            std::fs::File::open(dir.join(&f.name)).with_context(|| format!("read {}", f.name))?;
+        let mut off = 0;
+        loop {
+            let mut data = Vec::new();
+            (&mut src)
+                .take(protoagent_protocol::MOVE_CHUNK_PACKED as u64)
+                .read_to_end(&mut data)?;
+            // an empty file still has to exist there
+            if data.is_empty() && off > 0 {
+                break;
+            }
+            let n = data.len() as u64;
+            let chunk = Chunk {
+                file: i,
+                off,
+                data,
+                packed: None,
+            };
+            write_chunk(dst, &mut packed, token, &f.name, &chunk, node)?;
+            off += n;
+            if n == 0 {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads `files` of package `token` of node `node` into the local folder `dir`, which must exist.
+/// The caller checks the names and the sizes: they come from the node.
+pub fn download(
+    src: &mut Connection,
+    token: &str,
+    files: &[MoveFile],
+    dir: &Path,
+    node: &str,
+) -> Result<()> {
+    let mut packed = !src.lacks(protoagent_protocol::cap::MOVE_PACKED);
+    for f in files {
+        let mut out = std::fs::File::create(dir.join(&f.name))
+            .with_context(|| format!("write {}", f.name))?;
+        let mut off = 0;
+        while off < f.size {
+            let (data, _) = read_chunk(src, &mut packed, token, &f.name, off, node)?;
+            anyhow::ensure!(!data.is_empty(), "{node}: {} ended early", f.name);
+            off += data.len() as u64;
+            anyhow::ensure!(off <= f.size, "{node}: {} is longer than told", f.name);
+            out.write_all(&data)?;
+        }
+    }
+    Ok(())
+}
+
+/// An `origin` URL without the user and password of `https://user:token@host/…`: it goes to
+/// another node. An ssh URL keeps its user, which is part of the address.
+pub fn without_credentials(url: &str) -> String {
+    let http = url
+        .split_once("://")
+        .filter(|(scheme, _)| scheme.to_ascii_lowercase().starts_with("http"));
+    let Some((scheme, rest)) = http else {
+        return url.to_string();
+    };
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    format!("{scheme}://{host}{path}")
+}
+
+/// The project of this machine's daemon home `home` whose checkout has `remote` as its `origin`.
+pub fn local_project_for_remote(home: &Path, remote: &str) -> Option<String> {
+    crate::project::summaries(home)
+        .into_iter()
+        .filter(|p| !p.general)
+        .map(|p| p.path)
+        .find(|path| origin_of(path).is_some_and(|o| same_remote(&without_credentials(&o), remote)))
 }
 
 fn origin_of(dir: &str) -> Option<String> {
@@ -305,6 +394,24 @@ pub fn move_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_in_the_origin_url_stays_here() {
+        for (url, want) in [
+            (
+                "https://me:tok@github.com/o/r.git",
+                "https://github.com/o/r.git",
+            ),
+            ("https://tok@github.com/o/r", "https://github.com/o/r"),
+            ("HTTP://a:b@c@host:80/x", "HTTP://host:80/x"),
+            ("https://github.com/o/r@v1", "https://github.com/o/r@v1"),
+            ("git@github.com:o/r.git", "git@github.com:o/r.git"),
+            ("ssh://git@host/o/r", "ssh://git@host/o/r"),
+            ("/srv/git/r.git", "/srv/git/r.git"),
+        ] {
+            assert_eq!(without_credentials(url), want);
+        }
+    }
 
     #[test]
     fn same_remote_across_ssh_https_and_suffixes() {

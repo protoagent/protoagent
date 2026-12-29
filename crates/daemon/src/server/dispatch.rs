@@ -612,6 +612,19 @@ fn pipelines(
             feedback,
         } => wrap_ok(manager.run_replay(&workdir, &run, step, &feedback)),
         Request::RunDelete { workdir, run } => wrap_ok(manager.run_delete(&workdir, &run)),
+        Request::StepStart { package } => {
+            let token = package.token.clone();
+            let r = manager.step_start(package);
+            dinfo!("daemon", "step {token} of another node: {}", outcome(&r));
+            manager.reg.projects_changed();
+            wrap_ok(r)
+        }
+        Request::StepPoll { token } => answer(manager.step_poll(&token)),
+        Request::StepDrop { token, discard } => {
+            let r = manager.step_drop(&token, discard);
+            manager.reg.projects_changed();
+            wrap_ok(r)
+        }
         other => return ControlFlow::Continue(other),
     };
     ControlFlow::Break(resp)

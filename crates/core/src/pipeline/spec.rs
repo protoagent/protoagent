@@ -95,6 +95,9 @@ pub struct Step {
     /// hidden from the agents of the pipeline. A relative path starts at the project directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holdout_dir: Option<String>,
+    /// fleet node that runs this agent or run step (`docs/components/fleet.md`); None: this machine
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
 }
 
 impl Pipeline {
@@ -181,6 +184,12 @@ pub enum SpecError {
     HoldoutCacheable(String),
     #[error("step `{0}`: sandbox = false is not allowed here, the pipeline has a holdout_dir")]
     HoldoutUnsandboxed(String),
+    #[error("step `{step}`: invalid node `{value}`, expected [a-zA-Z0-9_-]+")]
+    BadNode { step: String, value: String },
+    #[error("step `{0}`: node is not supported on a gate")]
+    NodeGate(String),
+    #[error("step `{0}`: node is not allowed here, holdout_dir is enforced only on this machine")]
+    NodeHoldout(String),
     #[error("invalid max_usd `{0}`, expected a number > 0")]
     BadMaxUsd(String),
 }
@@ -192,6 +201,13 @@ pub(crate) fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn valid_node(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Attempts of a step with `on_fail` and no `max_attempts`.
@@ -327,6 +343,17 @@ pub fn parse(toml: &str, roles: &[Role]) -> Result<Pipeline, SpecError> {
                 return Err(SpecError::HoldoutCacheable(id.into()));
             }
         }
+        if let Some(v) = t.get("node") {
+            if t.contains_key("gate") {
+                return Err(SpecError::NodeGate(id.into()));
+            }
+            if !v.as_str().is_some_and(valid_node) {
+                return Err(SpecError::BadNode {
+                    step: id.into(),
+                    value: v.as_str().map_or_else(|| v.to_string(), str::to_owned),
+                });
+            }
+        }
         let step_group = match t.get("parallel") {
             Some(v) => {
                 let g = v.as_str().ok_or_else(|| SpecError::BadParallel {
@@ -377,6 +404,9 @@ pub fn parse(toml: &str, roles: &[Role]) -> Result<Pipeline, SpecError> {
         (p.steps.iter()).find(|s| s.sandbox == Some(false) && p.holdout_needs_sandbox(s))
     {
         return Err(SpecError::HoldoutUnsandboxed(s.id.clone()));
+    }
+    if let Some(s) = (p.steps.iter()).find(|s| s.node.is_some() && p.holdout_needs_sandbox(s)) {
+        return Err(SpecError::NodeHoldout(s.id.clone()));
     }
     for s in &mut p.steps {
         if s.on_fail.is_some() && s.max_attempts.is_none() {
@@ -631,6 +661,63 @@ mod tests {
         let v = serde_json::to_value(&p).expect("json");
         assert_eq!(v["step"][1]["holdout_dir"], "h");
         assert!(v["step"][0].get("holdout_dir").is_none());
+    }
+
+    #[test]
+    fn node_is_an_id_on_agent_and_run_steps() {
+        use super::{parse, SpecError};
+        let one = |step: &str, node: &str| {
+            let toml = format!("name = \"p\"\n[[step]]\nid = \"s\"\n{step}\nnode = {node}\n");
+            parse(&toml, &[])
+        };
+        for node in ["gpu", "Mac_mini-2"] {
+            for kind in ["run = \"make\"", "agent = \"claude\""] {
+                let p = one(kind, &format!("\"{node}\"")).expect(node);
+                assert_eq!(p.steps[0].node.as_deref(), Some(node));
+                let v = serde_json::to_value(&p).expect("json");
+                assert_eq!(v["step"][0]["node"], node);
+            }
+        }
+        for node in ["", " ", "a b", "a/b", "../x", "a.b", "a:b", "хост"] {
+            assert_eq!(
+                one("run = \"make\"", &format!("\"{node}\"")),
+                Err(SpecError::BadNode {
+                    step: "s".into(),
+                    value: node.into()
+                }),
+                "{node:?}"
+            );
+        }
+        assert!(matches!(
+            one("run = \"make\"", "1"),
+            Err(SpecError::BadNode { .. })
+        ));
+        assert_eq!(
+            one("gate = \"ok?\"", "\"gpu\""),
+            Err(SpecError::NodeGate("s".into()))
+        );
+        let p =
+            parse("name = \"p\"\n[[step]]\nid = \"s\"\nrun = \"make\"\n", &[]).expect("no node");
+        let v = serde_json::to_value(&p).expect("json");
+        assert!(v["step"][0].get("node").is_none());
+    }
+
+    /// The holdout is hidden by the sandbox of this machine; another node would show it.
+    #[test]
+    fn node_does_not_mix_with_a_holdout() {
+        use super::{parse, SpecError};
+        let toml = |code: &str, check: &str, pr: &str| {
+            format!(
+                "name = \"p\"\n[[step]]\nid = \"code\"\nagent = \"claude\"\n{code}\n\
+                 [[step]]\nid = \"check\"\nrun = \"make\"\nholdout_dir = \"h\"\n{check}\n\
+                 [[step]]\nid = \"pr\"\nrun = \"gh\"\n{pr}\n"
+            )
+        };
+        let node = "node = \"gpu\"";
+        for (t, id) in [(toml(node, "", ""), "code"), (toml("", node, ""), "check")] {
+            assert_eq!(parse(&t, &[]), Err(SpecError::NodeHoldout(id.into())));
+        }
+        assert!(parse(&toml("", "", node), &[]).is_ok());
     }
 
     #[test]

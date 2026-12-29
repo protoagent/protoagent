@@ -3,20 +3,113 @@
 //! worktree, leaving the worktree's real `.git/index` untouched.
 
 use anyhow::{bail, ensure, Context, Result};
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_IDX: AtomicU64 = AtomicU64::new(1);
 
-struct TempIndex {
+/// Files that hold keys of this machine, at any depth: [`snapshot`] never adds or updates them.
+const SECRETS: [&str; 3] = [".env", ".env.local", ".env.proto"];
+
+/// A git index outside the worktree, removed on drop.
+struct TempIndex<'a> {
+    worktree: &'a Path,
     dir: PathBuf,
     path: PathBuf,
 }
 
-impl Drop for TempIndex {
+impl Drop for TempIndex<'_> {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl<'a> TempIndex<'a> {
+    fn new(worktree: &'a Path) -> Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let seq = NEXT_IDX.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("pa-tree-{}-{nanos}-{seq}", std::process::id()));
+        std::fs::create_dir(&dir).with_context(|| format!("create temp dir {}", dir.display()))?;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        Ok(Self {
+            worktree,
+            path: dir.join("index"),
+            dir,
+        })
+    }
+
+    fn git(&self, args: &[&str]) -> Result<String> {
+        let out = self.git_raw(args)?;
+        Ok(String::from_utf8_lossy(&out).trim().to_string())
+    }
+
+    fn git_raw(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let what = args.join(" ");
+        let out = protoagent_sys::output(
+            Command::new("git")
+                .arg("-C")
+                .arg(self.worktree)
+                .args(args)
+                .env("GIT_INDEX_FILE", &self.path),
+        )
+        .with_context(|| format!("git {what} in {}", self.worktree.display()))?;
+        ensure!(
+            out.status.success(),
+            "git {what} failed in {}: {}",
+            self.worktree.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        Ok(out.stdout)
+    }
+
+    /// The files that differ between trees `a` and `b`.
+    fn differing(&self, a: &str, b: &str) -> Result<BTreeSet<PathBuf>> {
+        let args = ["diff-tree", "-r", "-z", "--no-renames", "--name-only", a, b];
+        let out = self.git_raw(&args)?;
+        Ok(out
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| PathBuf::from(OsStr::from_bytes(p)))
+            .collect())
+    }
+
+    /// Runs git command `args` on exactly the files `paths`.
+    fn git_on<'p>(&self, args: &[&str], paths: impl Iterator<Item = &'p PathBuf>) -> Result<()> {
+        let mut list = Vec::new();
+        for p in paths {
+            list.extend_from_slice(p.as_os_str().as_bytes());
+            list.push(0);
+        }
+        if list.is_empty() {
+            return Ok(());
+        }
+        let file = self.dir.join("paths");
+        std::fs::write(&file, list)?;
+        let from = format!("--pathspec-from-file={}", file.display());
+        let literal = ["--literal-pathspecs"];
+        self.git(&[&literal[..], args, &[&from, "--pathspec-file-nul"]].concat())?;
+        Ok(())
+    }
+
+    fn write_tree(&self) -> Result<String> {
+        let hash = self.git(&["write-tree"])?;
+        if hash.is_empty() {
+            bail!(
+                "git write-tree produced empty hash in {}",
+                self.worktree.display()
+            );
+        }
+        Ok(hash)
     }
 }
 
@@ -24,45 +117,12 @@ impl Drop for TempIndex {
 /// without modifying the worktree's real git index. The step cache file is left out: it is written
 /// after a step passes, and a project whose `.gitignore` predates it would see the tree change.
 pub fn fingerprint(worktree: &Path) -> Result<String> {
-    use std::os::unix::fs::PermissionsExt;
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let seq = NEXT_IDX.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("pa-tree-{}-{nanos}-{seq}", std::process::id()));
-    std::fs::create_dir(&dir).with_context(|| format!("create temp dir {}", dir.display()))?;
-    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    let tmp = TempIndex {
-        path: dir.join("index"),
-        dir,
-    };
-
-    let git = |args: &[&str]| -> Result<String> {
-        let what = args.join(" ");
-        let out = protoagent_sys::output(
-            Command::new("git")
-                .arg("-C")
-                .arg(worktree)
-                .args(args)
-                .env("GIT_INDEX_FILE", &tmp.path),
-        )
-        .with_context(|| format!("git {what} in {}", worktree.display()))?;
-        ensure!(
-            out.status.success(),
-            "git {what} failed in {}: {}",
-            worktree.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    };
-
+    let index = TempIndex::new(worktree)?;
     // Populate the temporary index; git leaves the file absent when the tree has zero entries.
-    git(&["add", "-A"])?;
+    index.git(&["add", "-A"])?;
     // not an exclude pathspec of `git add`: that fails when the path is git-ignored
     let cache = format!(":(glob){}*", super::cache::CACHE_FILE);
-    git(&[
+    index.git(&[
         "rm",
         "-q",
         "-f",
@@ -71,14 +131,57 @@ pub fn fingerprint(worktree: &Path) -> Result<String> {
         "--",
         &cache,
     ])?;
-    let hash = git(&["write-tree"])?;
-    if hash.is_empty() {
-        bail!(
-            "git write-tree produced empty hash in {}",
-            worktree.display()
-        );
+    index.write_tree()
+}
+
+/// The tree to send to another node: `HEAD` plus the changed and the non-ignored untracked files
+/// of the whole repository. `.env`, `.env.local`, `.env.proto`, the run directories and the step
+/// cache keep their `HEAD` version, or stay out when `HEAD` does not have them.
+pub fn snapshot(worktree: &Path) -> Result<String> {
+    let index = TempIndex::new(worktree)?;
+    // from HEAD, not from an empty index: a tracked file may be ignored
+    index.git(&["read-tree", "HEAD"])?;
+    index.git(&["add", "-A"])?;
+    let mut args: Vec<String> = ["reset", "-q", "HEAD", "--"].map(str::to_owned).into();
+    args.extend(SECRETS.map(|f| format!(":(top,glob)**/{f}")));
+    args.push(":(top,glob)**/.protoagent/runs/**".into());
+    args.push(format!(":(top,glob)**/{}*", super::cache::CACHE_FILE));
+    index.git(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+    index.write_tree()
+}
+
+/// Tree `base` with the changes of `patch`; the files of the repository at `top` stay as they are.
+pub fn patched(top: &Path, base: &str, patch: &Path) -> Result<String> {
+    let index = TempIndex::new(top)?;
+    index.git(&["read-tree", base])?;
+    if std::fs::metadata(patch)?.len() > 0 {
+        let patch = patch.to_string_lossy();
+        index.git(&["apply", "--cached", "--whitespace=nowarn", &patch])?;
     }
-    Ok(hash)
+    index.write_tree()
+}
+
+/// How far the worktree at `top` is on the way from tree `from` to tree `to`: `from`, with the
+/// files that differ in `to` as they are on disk. A file that is as in neither is an error.
+pub fn progress(top: &Path, from: &str, to: &str) -> Result<String> {
+    let index = TempIndex::new(top)?;
+    let changing = index.differing(from, to)?;
+    index.git(&["read-tree", from])?;
+    index.git_on(
+        &["rm", "-q", "-r", "-f", "--cached", "--ignore-unmatch"],
+        changing.iter(),
+    )?;
+    let on_disk = |p: &&PathBuf| {
+        let md = top.join(p).symlink_metadata();
+        md.is_ok_and(|m| !m.is_dir())
+    };
+    index.git_on(&["add", "-f"], changing.iter().filter(on_disk))?;
+    let now = index.write_tree()?;
+    let moved = index.differing(from, &now)?;
+    if let Some(p) = index.differing(&now, to)?.intersection(&moved).next() {
+        bail!("{} was changed here", p.display());
+    }
+    Ok(now)
 }
 
 #[cfg(test)]
@@ -120,6 +223,79 @@ mod tests {
         std::fs::create_dir_all(&d).expect("mkdir");
         git(&d, &["init", "-q", "-b", "main"]);
         Dir(d)
+    }
+
+    #[test]
+    fn snapshot_has_the_work_but_not_the_secrets() {
+        let repo = init_repo("snapshot");
+        let d = &repo.0;
+        std::fs::create_dir_all(d.join("sub/.protoagent/runs/r1")).expect("mkdir");
+        std::fs::write(d.join(".gitignore"), "*.log\n").expect("write");
+        std::fs::write(d.join("kept.log"), "tracked though ignored\n").expect("write");
+        std::fs::write(d.join("sub/.env"), "OLD=1\n").expect("write");
+        std::fs::write(d.join("a"), "1\n").expect("write");
+        git(d, &["add", "-f", "."]);
+        git(d, &["commit", "-q", "-m", "init"]);
+        std::fs::write(d.join("a"), "2\n").expect("write");
+        std::fs::write(d.join("new"), "n\n").expect("write");
+        std::fs::write(d.join("x.log"), "ignored\n").expect("write");
+        std::fs::write(d.join("sub/.env"), "KEY=secret\n").expect("write");
+        for f in [".env.proto", ".env.local", "sub/.env.proto"] {
+            std::fs::write(d.join(f), "KEY=secret\n").expect("write");
+        }
+        std::fs::write(d.join("sub/.protoagent/runs/r1/run.json"), "{}").expect("write");
+        let status = git(d, &["status", "--porcelain"]);
+
+        // from a subfolder too: the whole repository goes
+        for from in [d.clone(), d.join("sub")] {
+            let tree = snapshot(&from).expect("snapshot");
+            assert_eq!(
+                git(d, &["ls-tree", "-r", "--name-only", &tree]),
+                ".gitignore\na\nkept.log\nnew\nsub/.env"
+            );
+            assert_eq!(git(d, &["show", &format!("{tree}:a")]), "2");
+            assert_eq!(git(d, &["show", &format!("{tree}:sub/.env")]), "OLD=1");
+        }
+        assert_eq!(git(d, &["status", "--porcelain"]), status, "real index");
+    }
+
+    #[test]
+    fn progress_tells_done_files_from_open_and_foreign_ones() {
+        let repo = init_repo("progress");
+        let d = &repo.0;
+        let write = |f: &str, text: &str| std::fs::write(d.join(f), text).expect("write");
+        std::fs::create_dir_all(d.join("dir")).expect("mkdir");
+        write("dir/x", "x\n");
+        write("gone", "g\n");
+        write("a[1]", "1\n");
+        write("other", "o\n");
+        write(".gitignore", "*.log\n");
+        git(d, &["add", "."]);
+        git(d, &["commit", "-q", "-m", "from"]);
+        let from = snapshot(d).expect("from");
+        // a folder becomes a file, and an ignored file is new
+        std::fs::remove_dir_all(d.join("dir")).expect("rm");
+        std::fs::remove_file(d.join("gone")).expect("rm");
+        write("dir", "file\n");
+        write("a[1]", "2\n");
+        write("new.log", "n\n");
+        git(d, &["add", "-A"]);
+        git(d, &["add", "-f", "new.log"]);
+        let to = git(d, &["write-tree"]);
+        assert_eq!(progress(d, &from, &to).expect("done"), to);
+
+        git(d, &["reset", "-q", "--hard"]);
+        assert_eq!(progress(d, &from, &to).expect("not begun"), from);
+
+        // stopped half way; a file that is not part of the change does not matter
+        write("a[1]", "2\n");
+        write("other", "mine\n");
+        let half = progress(d, &from, &to).expect("half");
+        assert_eq!(git(d, &["diff", "--name-only", &from, &half]), "a[1]");
+
+        write("new.log", "mine\n");
+        let e = progress(d, &from, &to).expect_err("neither").to_string();
+        assert_eq!(e, "new.log was changed here");
     }
 
     #[test]

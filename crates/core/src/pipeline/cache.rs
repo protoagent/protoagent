@@ -37,6 +37,9 @@ struct KeyInput<'a> {
     verdict: bool,
     headless: bool,
     sandbox: Option<bool>,
+    /// left out when None: the keys of local steps stay as they were
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node: Option<&'a str>,
     role: Option<TrustedRole>,
     scripts: BTreeMap<String, &'a str>,
     profiles: BTreeMap<&'a str, Option<&'a str>>,
@@ -74,6 +77,7 @@ impl CacheKey {
             verdict: s.verdict,
             headless: s.headless,
             sandbox: s.sandbox,
+            node: s.node.as_deref(),
             role: role.map(TrustedRole::from),
             scripts,
             profiles,

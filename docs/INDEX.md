@@ -42,12 +42,12 @@ depend on `daemon`.
 - `favicon.rs` — site icons for link rows (cache `~/.protoagent/favicons/`)
 - `feed.rs` — Claude headless session feed: stream-json lines → `Item` (messages, tool calls, permission questions, end of turn); single function for live stream and re-read log
 - `linear.rs` — Linear issue status from artifact links, and a team's issues by workflow state (key — `LINEAR_API_KEY` in `<project>/.env.proto`)
-- `client/` — `daemon.rs` (connecting to an up-to-date daemon), `nodes.rs` (`nodes.json`), `tunnel.rs` (SSH tunnel), `moves.rs` (moving a session between nodes)
+- `client/` — `daemon.rs` (connecting to an up-to-date daemon), `nodes.rs` (`nodes.json`), `tunnel.rs` (SSH tunnel), `moves.rs` (moving a session between nodes, package upload / download)
 
 **daemon** (`crates/daemon/src/`)
 - `server.rs` — connections and requests; `server/ctl.rs` — per-session `ctl.sock` listeners and `ClientRole`; `server/dispatch.rs` — control request routing by domain (sessions, fs, assignments, projects, GitHub/Linear, pipelines, moves): each handler answers its own `Request` variants and returns others; `fs.rs` — file helpers for the file browser and project picker (`read_chunk`, `list_files`, `write_fs_file`, `find_files`, `search_files`, `replace_in_files`, `git_file_diff`, `git_repo_status`, `git_revert_file`, `list_dirs`, `create_project`, …); `registry.rs` — session registry (lock order in `Registry` doc comment; `Session` lock order checked in debug via `lock_order.rs`); `turn.rs` — busy / idle / waiting: single state owner, `SessionInfo` is its projection; `hooks.rs` — agent hook JSON → `turn.rs` events; `holdout.rs` — which `holdout_dir` directories a step session may use, kept in the daemon home
 - `manager/` — `mod.rs` (create/ensure/fork/stop), `spawn.rs`, `reader.rs` (sharded `out-mux-<k>` PTY/pipe readers → log/screen/hub), `watchdog.rs` (subreaper, metrics)
-- `assignments.rs` — sole writer of assignment files; `pipelines/` — pipeline engine; `triggers.rs` — `trigger-loop`: ticket / PR / cron intake, limits, Refinery; `moves.rs` — session move (bundle, unpack); `summarizer.rs` — session summary queue
+- `assignments.rs` — sole writer of assignment files; `pipelines/` — pipeline engine (`engine`, `workers`; `transport` — where a step runs: here or on a fleet node; `received` — steps other nodes sent here; `report` — texts a step left); `triggers.rs` — `trigger-loop`: ticket / PR / cron intake, limits, Refinery; `moves.rs` — session move (bundle, unpack); `summarizer.rs` — session summary queue
 - `hub.rs` — subscriber fanout; `input.rs` — per-session input queue multiplexed on the shared `input-mux` writer thread; `log.rs` — rotating log; `screen.rs` — screen mirror; `pty.rs` (PTY or headless session pipes)
 
 **ui** (`crates/ui/src/`)
@@ -85,7 +85,7 @@ depend on `daemon`.
 | UI: iced rules, redesign decisions | `ui/REDESIGN.md` |
 | Terminal and its GPU renderer | `components/terminal.md`, `components/terminal-render.md` |
 | Keys | `components/keys.md` |
-| Remote nodes (fleet) | `components/fleet.md`, `ui/FLEET-DESIGN.md` |
+| Remote nodes (fleet), pipeline steps on a node | `components/fleet.md`, `ui/FLEET-DESIGN.md` |
 | macOS, `sys` crate | `components/macos.md` |
 | GitHub | `components/github.md`, `components/pr-viewer.md` |
 | Pipelines (usage & nuances) | `PIPELINES.md` |

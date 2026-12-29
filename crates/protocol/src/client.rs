@@ -952,6 +952,39 @@ impl Connection {
         }
     }
 
+    /// Starts a pipeline step on this node; see `Request::StepStart`. A daemon without
+    /// [`crate::cap::STEP_START`] gets no fallback request, only a clear error.
+    pub fn step_start(&mut self, package: crate::StepPackage) -> Result<()> {
+        let r = self.step_support();
+        r.and_then(|()| self.call_ok(&Request::StepStart { package }))
+            .map_err(step_error)
+    }
+
+    /// Fails when this daemon says it cannot run steps of other nodes; ask before packing one.
+    pub fn step_support(&self) -> Result<()> {
+        if self.lacks(crate::cap::STEP_START) {
+            bail!(NO_STEPS);
+        }
+        Ok(())
+    }
+
+    /// How far a step started with [`step_start`](Self::step_start) is; see `Request::StepPoll`.
+    pub fn step_poll(&mut self, token: &str) -> Result<crate::StepReport> {
+        self.call_as(&Request::StepPoll {
+            token: token.into(),
+        })
+        .map_err(step_error)
+    }
+
+    /// Ends a step started with [`step_start`](Self::step_start); see `Request::StepDrop`.
+    pub fn step_drop(&mut self, token: &str, discard: bool) -> Result<()> {
+        self.call_ok(&Request::StepDrop {
+            token: token.into(),
+            discard,
+        })
+        .map_err(step_error)
+    }
+
     /// Drops a project from the node's recents; see `Request::ProjectForget`.
     pub fn project_forget(&mut self, workdir: &str) -> Result<()> {
         self.call_ok(&Request::ProjectForget {
@@ -1231,6 +1264,16 @@ impl std::fmt::Display for StreamClosed {
 }
 
 impl std::error::Error for StreamClosed {}
+
+const NO_STEPS: &str = "it cannot run pipeline steps of other nodes: update protoagent there";
+
+fn step_error(e: anyhow::Error) -> anyhow::Error {
+    if super::is_unknown_request(&e) {
+        anyhow::anyhow!(NO_STEPS)
+    } else {
+        e
+    }
+}
 
 /// True when `err` came from an [`AttachStream`] closing cleanly (reader disconnected / EOF).
 pub fn is_connection_closed(err: &anyhow::Error) -> bool {
@@ -1663,6 +1706,32 @@ mod tests {
             .list()
             .unwrap()
             .is_empty());
+    }
+
+    /// A daemon from before the step requests: named in the caps, or only seen by its answer.
+    #[test]
+    fn step_requests_tell_an_old_daemon_apart() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut conn = test_conn(a);
+        std::thread::spawn(move || {
+            let mut r = BufReader::new(b.try_clone().unwrap());
+            let mut w = b;
+            while let Ok(req) = read_json::<_, serde_json::Value>(&mut r) {
+                let error = format!("unknown variant `{}`", req["action"].as_str().unwrap());
+                let resp = serde_json::json!({"id": req["id"], "ok": false, "error": error});
+                write_json(&mut w, &resp).unwrap();
+            }
+        });
+        assert!(conn.step_support().is_ok(), "caps unknown: try it");
+        for e in [
+            conn.step_start(Default::default()).unwrap_err(),
+            conn.step_poll("t").unwrap_err(),
+            conn.step_drop("t", true).unwrap_err(),
+        ] {
+            assert_eq!(e.to_string(), NO_STEPS);
+        }
+        conn.caps = Some(vec![]);
+        assert_eq!(conn.step_support().unwrap_err().to_string(), NO_STEPS);
     }
 
     /// The daemon stops reading a client whose session does not read its input: the client

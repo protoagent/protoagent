@@ -47,6 +47,11 @@ pub fn check_pipeline(
             StepKind::Run { .. } | StepKind::Gate { .. } => None,
         };
 
+        // its profile, binary and sandbox are those of the node
+        if step.node.is_some() {
+            continue;
+        }
+
         let mut step_sandbox = step.sandbox;
         if let Some(agent) = agent_name {
             match resolve(profiles, agent) {
@@ -146,6 +151,15 @@ agent = "definitely-missing-cli-xyz"
         assert!(issues
             .iter()
             .any(|i| i.step == "review" && i.level == PreflightLevel::Error));
+    }
+
+    #[test]
+    fn a_step_of_another_node_is_not_checked_here() {
+        let toml = "name = \"pf\"\n[[step]]\nid = \"s\"\nagent = \"only-there\"\n";
+        let local = parse(toml, &[]).expect("parse");
+        assert_eq!(check_pipeline(&local, &[], &[]).len(), 1);
+        let remote = parse(&format!("{toml}node = \"gpu\"\n"), &[]).expect("parse");
+        assert!(check_pipeline(&remote, &[], &[]).is_empty());
     }
 
     #[test]
