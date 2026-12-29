@@ -588,6 +588,33 @@ pub fn agent_chip<'a, M: Clone + 'a>(agent: &str, on: bool, msg: Option<M>) -> E
         .into()
 }
 
+/// Square `H_CTL` 1-click agent launch button showing the agent emblem with a tooltip name.
+pub fn agent_icon_btn<'a, M: Clone + 'a>(agent: &str, msg: M) -> Element<'a, M> {
+    let btn = button(ag(agent))
+        .width(H_CTL)
+        .height(H_CTL)
+        .padding(0)
+        .style(|_, s| {
+            let hot = matches!(s, button::Status::Hovered);
+            button::Style {
+                background: Some(Background::Color(if hot { HOVER } else { CANVAS })),
+                border: edge(if hot { DECOR } else { LINE }, R_S),
+                ..Default::default()
+            }
+        })
+        .on_press(msg);
+    let tip = boxed(
+        container(t(agent.to_string(), T_META, FG)).padding([SP1, SP2]),
+        OVERLAY,
+        LINE_2,
+        R_M,
+    );
+    iced::widget::tooltip(btn, tip, iced::widget::tooltip::Position::Bottom)
+        .gap(SP1)
+        .snap_within_viewport(true)
+        .into()
+}
+
 /// Node selector chip with status mark and monospace host label. When `msg` is `None`, the
 /// node is rendered dimmed and non-interactive (e.g. offline).
 pub fn node_chip<'a, M: Clone + 'a>(

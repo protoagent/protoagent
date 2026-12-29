@@ -35,6 +35,8 @@ pub enum SessionMsg {
         project: ProjectKey,
         agent: String,
     },
+    /// open or close the rail project header's `+` 1-click client strip
+    ToggleQuickLaunch(ProjectKey),
     /// launch a project entity (skill/command/agent) on the user's default agent
     RunEntity {
         project: ProjectKey,
@@ -333,7 +335,16 @@ impl App {
                     move |r| open_new(&project, after, r),
                 )
             }
+            SessionMsg::ToggleQuickLaunch(project) => {
+                self.rail.quick_launch = if self.rail.quick_launch.as_ref() == Some(&project) {
+                    None
+                } else {
+                    Some(project)
+                };
+                Task::none()
+            }
             SessionMsg::NewAdhoc { project, agent } => {
+                self.rail.quick_launch = None;
                 let after = self.current_in(&project);
                 self.push_event(&format!("starting {agent}…"), None);
                 let mut opts = self.launch.opts.clone();
