@@ -30,6 +30,7 @@ pub(super) fn item<'c, 'e>(rcx: CardRenderCtx<'c, 'e>, idx: usize, item: &Item) 
             is_error,
             patch,
             substeps,
+            ..
         } => tool(
             rcx,
             idx,

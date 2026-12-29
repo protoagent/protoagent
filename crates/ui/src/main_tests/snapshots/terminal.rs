@@ -195,10 +195,11 @@ fn feed_subagents() {
 {"type":"assistant","parent_tool_use_id":"ag1","message":{"content":[{"type":"tool_use","id":"a1s3","name":"Bash","input":{"command":"cargo test -p protoagent-daemon"}}]}}
 {"type":"assistant","parent_tool_use_id":"ag1","message":{"content":[{"type":"tool_use","id":"a1s4","name":"Edit","input":{"file_path":"crates/daemon/src/retro.rs"}}]}}
 {"type":"user","message":{"role":"user","content":[{"tool_use_id":"ag1","type":"tool_result","content":"ok","is_error":false}]}}
-{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"ag2","name":"Agent","input":{"description":"Fix parallel pipeline steps"}}]}}
+{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"ag2","name":"Agent","input":{"description":"Fix parallel pipeline steps","run_in_background":true}}]}}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"ag2","type":"tool_result","content":"Async agent launched successfully.\nagentId: a7f2c1","is_error":false}]},"tool_use_result":{"isAsync":true,"status":"async_launched","agentId":"a7f2c1"}}
 {"type":"assistant","parent_tool_use_id":"ag2","message":{"content":[{"type":"tool_use","id":"a2s1","name":"Grep","input":{"pattern":"parallel_steps"}}]}}
 {"type":"assistant","parent_tool_use_id":"ag2","message":{"content":[{"type":"tool_use","id":"a2s2","name":"Read","input":{"file_path":"crates/daemon/src/pipeline.rs"}}]}}
-{"type":"assistant","parent_tool_use_id":"ag2","message":{"content":[{"type":"tool_use","id":"a2s3","name":"Edit","input":{"file_path":"crates/daemon/src/pipeline.rs"}}]}}
+{"type":"system","subtype":"task_progress","task_id":"a7f2c1","last_tool_name":"Edit","description":"crates/daemon/src/pipeline.rs"}
 {"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"ag3","name":"Agent","input":{"description":"Verify CI checks"}}]}}
 {"type":"assistant","parent_tool_use_id":"ag3","message":{"content":[{"type":"tool_use","id":"a3s1","name":"Bash","input":{"command":"cargo clippy --workspace -- -D warnings"}}]}}
 {"type":"assistant","parent_tool_use_id":"ag3","message":{"content":[{"type":"tool_use","id":"a3s2","name":"Read","input":{"file_path":"target/ci.log"}}]}}

@@ -488,6 +488,7 @@ struct FeedListOutput<'a> {
 /// lazy settled cards, streaming tail, and bottom-anchored selectable scrollable list.
 fn build_feed_list<'a>(
     pane: &'a TermScreen,
+    busy: bool,
     agent_kind: AgentKind,
     look: FeedLook,
     keymap: &'a crate::keys_table::Keymap,
@@ -543,7 +544,7 @@ fn build_feed_list<'a>(
         let feed_mcps = f.feed().mcp_servers.clone();
         let suggestion = f.feed().prompt_suggestion.clone();
         let live = f.feed().live.clone();
-        let subagents = collect_subagents(&f.feed().items);
+        let subagents = collect_subagents(&f.feed().items, busy);
         const PARTIAL_MD_INTERVAL: std::time::Duration = std::time::Duration::from_millis(80);
         if !f.feed().partial.is_empty() {
             if let Some((ref raw, last_parsed, ref arc)) = f.partial_md {
@@ -887,7 +888,7 @@ pub(crate) fn feed_pane<'a>(
     input_blocked: bool,
 ) -> El<'a> {
     let caps = agent_kind.caps();
-    let out = build_feed_list(pane, agent_kind, look, keymap, input_blocked);
+    let out = build_feed_list(pane, busy, agent_kind, look, keymap, input_blocked);
     let mcps = if pane.mcp_servers.is_empty() {
         &out.feed_mcps
     } else {
@@ -935,7 +936,7 @@ pub(crate) fn feed_preview<'a>(
     input_blocked: bool,
     height: f32,
 ) -> El<'a> {
-    let out = build_feed_list(pane, agent_kind, look, keymap, input_blocked);
+    let out = build_feed_list(pane, false, agent_kind, look, keymap, input_blocked);
     let body: El<'a> = if out.empty {
         container(t("Waiting for output…", T_META, FG_3))
             .width(Length::Fill)
@@ -1210,6 +1211,8 @@ mod tests {
             is_error: false,
             patch: Vec::new(),
             substeps: Vec::new(),
+            subagent_status: None,
+            subagent_task_id: None,
         };
         let items = [
             Item::Thinking {
@@ -1267,6 +1270,8 @@ mod tests {
             is_error,
             patch: Vec::new(),
             substeps: Vec::new(),
+            subagent_status: None,
+            subagent_task_id: None,
         };
         let running = [mk(Some("ok"), true), mk(Some("ok"), false), mk(None, false)];
         let rs = ActivityStats::from_slice(&running);
@@ -1303,6 +1308,8 @@ mod tests {
             is_error: true,
             patch: Vec::new(),
             substeps: Vec::new(),
+            subagent_status: None,
+            subagent_task_id: None,
         }];
         let es = ActivityStats::from_slice(&failed_edit);
         assert_eq!(es.edits, 1);
@@ -1322,6 +1329,8 @@ mod tests {
             is_error: false,
             patch: Vec::new(),
             substeps: Vec::new(),
+            subagent_status: None,
+            subagent_task_id: None,
         };
         let (ic, name, arg) = compact_step_target(&read_it, "/work/");
         assert!(ic.is_some());
@@ -1338,6 +1347,8 @@ mod tests {
             is_error: false,
             patch: Vec::new(),
             substeps: Vec::new(),
+            subagent_status: None,
+            subagent_task_id: None,
         };
         let (_, _, sibling_arg) = compact_step_target(&sibling_it, "/work");
         assert_eq!(sibling_arg, "/work-other/src/main.rs");
@@ -1352,6 +1363,8 @@ mod tests {
             is_error: false,
             patch: Vec::new(),
             substeps: Vec::new(),
+            subagent_status: None,
+            subagent_task_id: None,
         };
         let (_, _, root_arg) = compact_step_target(&root_it, "/work");
         assert_eq!(root_arg, "/work");
@@ -1366,6 +1379,8 @@ mod tests {
             is_error: false,
             patch: Vec::new(),
             substeps: Vec::new(),
+            subagent_status: None,
+            subagent_task_id: None,
         };
         let (_, _, truncated) = compact_step_target(&cmd_it, "/work");
         assert_eq!(truncated.chars().count(), 64);

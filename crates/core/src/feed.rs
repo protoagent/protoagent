@@ -25,6 +25,17 @@ pub struct SubStep {
     pub summary: String,
 }
 
+/// Lifecycle state of a background subagent (`Agent`/`Task` launched asynchronously) or an
+/// unfinished subagent cut off when a session resumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentStatus {
+    Running,
+    Completed,
+    Failed,
+    Stopped,
+}
+
 /// Current static streaming phase while a turn is running before final text arrives.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LivePhase {
@@ -323,6 +334,12 @@ pub enum Item {
         /// Tool steps executed by a subagent under this `Agent`/`Task` call.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         substeps: Vec<SubStep>,
+        /// Lifecycle state for background subagents or subagents cut off by session resume.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_status: Option<SubagentStatus>,
+        /// Background agent/task identifier (`agentId` / `task_id`) matched against notifications.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_task_id: Option<String>,
     },
     /// A `can_use_tool` question from the CLI.
     Permission {
@@ -594,6 +611,14 @@ impl Feed {
                         self.attach_image_note(None, text.clone());
                     }
                     Value::String(text) => {
+                        if text.trim_start().starts_with("<task-notification>") {
+                            let tid = xml_tag(text, "tool-use-id").unwrap_or_default();
+                            let task_id = xml_tag(text, "task-id").unwrap_or_default();
+                            let status = parse_subagent_status(
+                                xml_tag(text, "status").unwrap_or("completed"),
+                            );
+                            self.resolve_subagent(tid, task_id, status);
+                        }
                         let (clean, attachments) = extract_attached_lines(text);
                         let text = unwrap_command_xml(clean).unwrap_or_else(|| clean.to_string());
                         self.push_item(Item::User {
@@ -603,9 +628,12 @@ impl Feed {
                         });
                     }
                     Value::Array(blocks) => {
-                        let patch = parse_structured_patch(&ev["tool_use_result"])
-                            .or_else(|| parse_structured_patch(&ev["toolUseResult"]))
-                            .unwrap_or_default();
+                        let tur = if !ev["tool_use_result"].is_null() {
+                            &ev["tool_use_result"]
+                        } else {
+                            &ev["toolUseResult"]
+                        };
+                        let patch = parse_structured_patch(tur).unwrap_or_default();
                         let mut last_tool_use_id: Option<&str> = None;
                         let mut user_texts: Vec<std::borrow::Cow<'_, str>> = Vec::new();
                         let mut user_attachments: Vec<UserAttachment> = Vec::new();
@@ -618,6 +646,7 @@ impl Feed {
                                         content_text(&b["content"]),
                                         b["is_error"].as_bool().unwrap_or(false),
                                         patch.clone(),
+                                        tur,
                                     );
                                     if !tid.is_empty() {
                                         last_tool_use_id = Some(tid);
@@ -700,6 +729,8 @@ impl Feed {
                                 is_error: false,
                                 patch: Vec::new(),
                                 substeps: Vec::new(),
+                                subagent_status: None,
+                                subagent_task_id: None,
                             }
                         }
                         _ => continue,
@@ -794,6 +825,9 @@ impl Feed {
                 _ => {}
             },
             "system" if ev["subtype"] == "init" => {
+                // Any subagent still marked running before a new `system/init` was cut off by
+                // restart/resume and can no longer receive a completion notification.
+                self.stop_unfinished_subagents();
                 self.model = s(&ev["model"]);
                 self.permission_mode = s(&ev["permissionMode"]);
                 let cwd = s(&ev["cwd"]);
@@ -868,6 +902,32 @@ impl Feed {
                     cost_usd: ev["total_cost_usd"].as_f64().unwrap_or(0.0),
                     error: (sub != "success").then_some(sub),
                 });
+            }
+            "system" if ev["subtype"] == "task_notification" => {
+                let tid = s(&ev["tool_use_id"]);
+                let task_id = s(&ev["task_id"]);
+                let status = parse_subagent_status(ev["status"].as_str().unwrap_or("completed"));
+                self.resolve_subagent(&tid, &task_id, status);
+            }
+            "system" if ev["subtype"] == "task_progress" => {
+                let last_tool = s(&ev["last_tool_name"]);
+                if !last_tool.is_empty() {
+                    let summary = s(&ev["description"])
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(120)
+                        .collect();
+                    self.push_substep_by_ref(
+                        &s(&ev["tool_use_id"]),
+                        &s(&ev["task_id"]),
+                        SubStep {
+                            name: last_tool,
+                            summary,
+                        },
+                    );
+                }
             }
             // shapes from the Agent SDK's sdk.d.ts (SDKCompactBoundaryMessage, SDKAPIRetryMessage)
             "system" if ev["subtype"] == "compact_boundary" => {
@@ -998,12 +1058,86 @@ impl Feed {
 
     /// Append a subagent tool call onto its parent `Item::Tool`.
     fn push_substep(&mut self, parent_id: &str, step: SubStep) {
-        self.ensure_index();
+        self.push_substep_by_ref(parent_id, "", step);
+    }
+
+    /// Append a subagent progress step matched by `tool_use_id` or background `task_id`.
+    fn push_substep_by_ref(&mut self, tool_use_id: &str, task_id: &str, step: SubStep) {
+        let Some(idx) = self.find_tool_idx(tool_use_id, task_id) else {
+            return;
+        };
+        if let Some(Item::Tool { substeps, .. }) = self.items.get_mut(idx) {
+            substeps.push(step);
+            self.bump_items_rev();
+        }
+    }
+
+    /// Locate a tool item by `tool_use_id` (O(1) via index) or by `subagent_task_id`.
+    fn find_tool_idx(&mut self, tool_use_id: &str, task_id: &str) -> Option<usize> {
+        if !tool_use_id.is_empty() {
+            self.ensure_index();
+            if let Some(&idx) = self.index.tool_idx.get(tool_use_id) {
+                if matches!(self.items.get(idx), Some(Item::Tool { id, .. }) if id == tool_use_id) {
+                    return Some(idx);
+                }
+            }
+        }
+        if !task_id.is_empty() {
+            return self.items.iter().rposition(|item| {
+                matches!(
+                    item,
+                    Item::Tool {
+                        subagent_task_id: Some(tid),
+                        ..
+                    } if tid == task_id
+                )
+            });
+        }
+        None
+    }
+
+    /// Update a subagent's lifecycle state from a completion/failure/stop notification.
+    fn resolve_subagent(&mut self, tool_use_id: &str, task_id: &str, status: SubagentStatus) {
+        let Some(idx) = self.find_tool_idx(tool_use_id, task_id) else {
+            return;
+        };
         let mut changed = false;
-        if let Some(&idx) = self.index.tool_idx.get(parent_id) {
-            if let Some(Item::Tool { id, substeps, .. }) = self.items.get_mut(idx) {
-                if id == parent_id {
-                    substeps.push(step);
+        if let Some(Item::Tool {
+            name,
+            kind,
+            is_error,
+            subagent_status,
+            ..
+        }) = self.items.get_mut(idx)
+        {
+            if kind.resolve(name) == ToolKind::Subagent {
+                *subagent_status = Some(status);
+                *is_error = status == SubagentStatus::Failed;
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump_items_rev();
+        }
+    }
+
+    /// Mark any subagent still running before a session resume (`system/init`) as stopped.
+    fn stop_unfinished_subagents(&mut self) {
+        let mut changed = false;
+        for item in &mut self.items {
+            if let Item::Tool {
+                name,
+                kind,
+                result,
+                subagent_status,
+                ..
+            } = item
+            {
+                if kind.resolve(name) == ToolKind::Subagent
+                    && (*subagent_status == Some(SubagentStatus::Running)
+                        || (subagent_status.is_none() && result.is_none()))
+                {
+                    *subagent_status = Some(SubagentStatus::Stopped);
                     changed = true;
                 }
             }
@@ -1020,6 +1154,7 @@ impl Feed {
         text: String,
         error: bool,
         patch_hunks: Vec<PatchHunk>,
+        tool_use_result: &Value,
     ) {
         let mut changed = false;
         if let Some(state) = self.permission_by_tool(tool_use_id) {
@@ -1032,13 +1167,32 @@ impl Feed {
         if let Some(&idx) = self.index.tool_idx.get(tool_use_id) {
             if let Some(Item::Tool {
                 id,
+                name,
+                kind,
                 result,
                 is_error,
                 patch,
+                subagent_status,
+                subagent_task_id,
                 ..
             }) = self.items.get_mut(idx)
             {
                 if id == tool_use_id {
+                    let is_async_launch = !error
+                        && kind.resolve(name) == ToolKind::Subagent
+                        && is_async_subagent_launch(tool_use_result, &text);
+                    if is_async_launch {
+                        *subagent_status = Some(SubagentStatus::Running);
+                        let agent_id = tool_use_result["agentId"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or_else(|| parse_agent_id(&text));
+                        if agent_id.is_some() {
+                            *subagent_task_id = agent_id;
+                        }
+                    }
                     *result = Some(text);
                     *is_error = error;
                     if !patch_hunks.is_empty() {
@@ -1142,6 +1296,51 @@ fn content_text(v: &Value) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         _ => String::new(),
+    }
+}
+
+/// Detect a background subagent launch whose immediate `tool_result` confirms start, not completion.
+fn is_async_subagent_launch(tool_use_result: &Value, text: &str) -> bool {
+    tool_use_result["isAsync"].as_bool() == Some(true)
+        || tool_use_result["status"].as_str() == Some("async_launched")
+        || text
+            .trim_start()
+            .starts_with("Async agent launched successfully")
+}
+
+/// Extract `agentId: <token>` from a background agent launch message.
+fn parse_agent_id(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("agentId:") {
+            let tok = rest
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches(['.', ',', ';', ')']);
+            if !tok.is_empty() {
+                return Some(tok.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extract the text inside `<tag>...</tag>` from a `<task-notification>` message.
+fn xml_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = text.find(&open)? + open.len();
+    let end = text[start..].find(&close)? + start;
+    let val = text[start..end].trim();
+    (!val.is_empty()).then_some(val)
+}
+
+/// Map a notification status string to [`SubagentStatus`].
+fn parse_subagent_status(raw: &str) -> SubagentStatus {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "failed" | "error" => SubagentStatus::Failed,
+        "stopped" | "killed" | "cancelled" | "canceled" | "aborted" => SubagentStatus::Stopped,
+        _ => SubagentStatus::Completed,
     }
 }
 
@@ -2136,5 +2335,113 @@ mod tests {
                 prose,
             ]
         );
+    }
+
+    #[test]
+    fn background_subagent_launch_progress_and_notifications() {
+        let mut f = Feed::from_lines([
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"bg1","name":"Agent","input":{"description":"Fix parallel","run_in_background":true}}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"bg1","type":"tool_result","content":"Async agent launched successfully.\nagentId: a7f2c1","is_error":false}]},"tool_use_result":{"isAsync":true,"status":"async_launched","agentId":"a7f2c1"}}"#,
+            r#"{"type":"system","subtype":"task_progress","task_id":"a7f2c1","last_tool_name":"Read","description":"crates/daemon/src/pipeline.rs"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"bg2","name":"Agent","input":{"description":"Check CI","run_in_background":true}}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"bg2","type":"tool_result","content":"Async agent launched successfully.\nagentId: b9e3d4","is_error":false}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"sh1","name":"Bash","input":{"command":"sleep 10","run_in_background":true}}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"sh1","type":"tool_result","content":"Command running in background","is_error":false}]}}"#,
+        ]);
+
+        // bg1 stays Running even after its immediate async launch tool_result.
+        let Item::Tool {
+            subagent_status,
+            subagent_task_id,
+            substeps,
+            ..
+        } = &f.items[0]
+        else {
+            panic!("expected bg1 tool");
+        };
+        assert_eq!(*subagent_status, Some(SubagentStatus::Running));
+        assert_eq!(subagent_task_id.as_deref(), Some("a7f2c1"));
+        assert_eq!(substeps.len(), 1);
+        assert_eq!(substeps[0].name, "Read");
+        assert_eq!(substeps[0].summary, "crates/daemon/src/pipeline.rs");
+
+        // bg2 detected via fallback text + agentId parsing.
+        let Item::Tool {
+            subagent_status,
+            subagent_task_id,
+            ..
+        } = &f.items[1]
+        else {
+            panic!("expected bg2 tool");
+        };
+        assert_eq!(*subagent_status, Some(SubagentStatus::Running));
+        assert_eq!(subagent_task_id.as_deref(), Some("b9e3d4"));
+
+        // Non-subagent Bash stays untouched by task_notification.
+        f.apply(r#"{"type":"system","subtype":"task_notification","tool_use_id":"sh1","status":"completed"}"#);
+        let Item::Tool {
+            subagent_status, ..
+        } = &f.items[2]
+        else {
+            panic!("expected sh1 tool");
+        };
+        assert_eq!(*subagent_status, None);
+
+        // system/task_notification matches bg1 by task_id and marks it Completed.
+        f.apply(r#"{"type":"system","subtype":"task_notification","task_id":"a7f2c1","status":"completed"}"#);
+        let Item::Tool {
+            subagent_status,
+            is_error,
+            ..
+        } = &f.items[0]
+        else {
+            panic!("expected bg1 tool");
+        };
+        assert_eq!(*subagent_status, Some(SubagentStatus::Completed));
+        assert!(!is_error);
+
+        // <task-notification> user message matches bg2 by <tool-use-id> and marks it Failed.
+        f.apply(
+            r#"{"type":"user","uuid":"n1","message":{"role":"user","content":"<task-notification>\n<tool-use-id>bg2</tool-use-id>\n<status>failed</status>\n</task-notification>"}}"#,
+        );
+        let Item::Tool {
+            subagent_status,
+            is_error,
+            ..
+        } = &f.items[1]
+        else {
+            panic!("expected bg2 tool");
+        };
+        assert_eq!(*subagent_status, Some(SubagentStatus::Failed));
+        assert!(*is_error);
+    }
+
+    #[test]
+    fn subagents_cut_off_by_init_resume_become_stopped() {
+        let mut f = Feed::from_lines([
+            r#"{"type":"system","subtype":"init","model":"claude-sonnet-5-5"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"s_none","name":"Agent","input":{"description":"Killed midway"}}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"s_bg","name":"Agent","input":{"description":"Background running","run_in_background":true}}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"s_bg","type":"tool_result","content":"Async agent launched successfully.\nagentId: bg9","is_error":false}]},"tool_use_result":{"isAsync":true,"status":"async_launched","agentId":"bg9"}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"s_done","name":"Agent","input":{"description":"Finished before crash"}}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"s_done","type":"tool_result","content":"ok","is_error":false}]}}"#,
+        ]);
+
+        // Session resumes with a new system/init event.
+        f.apply(r#"{"type":"system","subtype":"init","model":"claude-sonnet-5-5"}"#);
+
+        let status = |id: &str| {
+            f.items.iter().find_map(|it| match it {
+                Item::Tool {
+                    id: tid,
+                    subagent_status,
+                    ..
+                } if tid == id => Some(*subagent_status),
+                _ => None,
+            })
+        };
+        assert_eq!(status("s_none"), Some(Some(SubagentStatus::Stopped)));
+        assert_eq!(status("s_bg"), Some(Some(SubagentStatus::Stopped)));
+        assert_eq!(status("s_done"), Some(None));
     }
 }
