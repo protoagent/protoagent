@@ -26,7 +26,7 @@ Markers: **[verified]** (observed live or read from `crates/core/src/backend/agy
 
 ## 5. Session Storage, Transcripts & Resume/Fork **[verified]**
 - **Paths (`~/.gemini/antigravity-cli/`):**
-  - `conversation_summaries.db` (SQLite: `snapshot`, `probe`, `list_sessions`, `session_titles`, `agy_subagents`, `agy_subagent_counts`, `summary_fallback`)
+  - `conversation_summaries.db` (SQLite: `snapshot`, `probe`, `list_sessions`, `session_titles`, `agy_subagents`, `agy_subagent_counts`, `summary_fallback`). A subagent is at work when `status` is `CASCADE_RUN_STATUS_RUNNING` or `not_fully_idle` is set (its turn ended, it waits for its own subagents); `killed = 0` alone also matches finished ones
   - `conversations/<sid>.db`
   - `brain/<sid>/.system_generated/logs/transcript.jsonl` (`PLANNER_RESPONSE`, `GENERIC`, `SYSTEM_MESSAGE`, `USER_INPUT`) + subagent transcripts & artifacts
 - **`MoveBundle` (`AgyMoveBundle`):** exports/imports `conversations/<sid>.db` + `brain/<sid>/**` + `summary.json` for cross-node session migration!

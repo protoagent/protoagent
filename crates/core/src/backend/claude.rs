@@ -1,8 +1,8 @@
 //! Claude Code backend implementation.
 
 use super::{
-    format_default_cmd_suffix, walk_files, AgentBackend, CliAdapter, ConversationStore,
-    HeadlessEvent, HeadlessProtocol, HookAdapter, MoveBundle, TranscriptAdapter,
+    format_default_cmd_suffix, walk_files, ActivityInputs, AgentBackend, CliAdapter,
+    ConversationStore, HeadlessEvent, HeadlessProtocol, HookAdapter, MoveBundle, TranscriptAdapter,
 };
 use crate::activity::{self, Activity, Subagent};
 use crate::agent::{AgentCaps, AgentKind};
@@ -448,8 +448,11 @@ impl TranscriptAdapter for ClaudeTranscript {
         transcript_files(path).into_iter().skip(1).collect()
     }
 
-    fn activity_files(&self, path: &Path) -> Vec<PathBuf> {
-        transcript_files(path)
+    fn activity_inputs(&self, path: &Path) -> ActivityInputs {
+        ActivityInputs {
+            files: transcript_files(path),
+            ..Default::default()
+        }
     }
 
     fn subagent_counts(

@@ -187,6 +187,15 @@ pub trait MoveBundle: Sync {
     fn import(&self, profile: &Profile, cwd: &str, sid: &str, from_dir: &Path) -> Result<()>;
 }
 
+/// The inputs of a cached [`Activity`]: it is current while none of them changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActivityInputs {
+    /// Compared by `(mtime, size)`; the main transcript comes first.
+    pub files: Vec<PathBuf>,
+    /// `(title, running)` of each subagent, for a backend that keeps them outside `files`.
+    pub subagents: Vec<(String, bool)>,
+}
+
 /// Transcript parsing, activity feed, subagent listing, and disk-storage measurement.
 pub trait TranscriptAdapter: Sync {
     fn read_activity(&self, data: &str) -> Activity;
@@ -216,13 +225,17 @@ pub trait TranscriptAdapter: Sync {
         Vec::new()
     }
 
-    /// Files whose `(mtime, size)` changes invalidate the cached [`Activity`] for `path`.
-    fn activity_files(&self, path: &Path) -> Vec<PathBuf> {
-        vec![path.to_path_buf()]
+    /// What invalidates the cached [`Activity`] for `path`.
+    fn activity_inputs(&self, path: &Path) -> ActivityInputs {
+        ActivityInputs {
+            files: vec![path.to_path_buf()],
+            ..Default::default()
+        }
     }
 
-    /// Returns `(total, active)` subagent counts updated within `active_within`,
-    /// or `None` if this backend does not track subagent counts for the watchdog.
+    /// Returns `(total, active)` subagent counts, or `None` if this backend does not
+    /// track subagent counts for the watchdog. `active_within` is the recency window for a backend
+    /// that knows activity only by file writes (Claude); `agy` records the state itself.
     fn subagent_counts(
         &self,
         _transcript: &Path,
