@@ -363,12 +363,12 @@ is written into `pipeline.md` (A9) and followed in the factory's `steps/*.sh`.
 | # | What | Depends on | Status |
 |---|---|---|---|
 | B1 | `issue.toml` and `steps/` (red-check, gate, critical, pr) in this repository; manual runs on 10 tickets | A1, A2, A3, A8 | pipelines & steps merged (#857, #858: `feature-wave.toml`, `issue.toml`, `gate/critical/pr.sh`); manual runs on 10 tickets in progress |
-| B2 | Ticket intake on top of `protoagent run`: branch claim, outcome labels, branch in `RunStart` | B1 | not started |
+| B2 | Ticket intake on top of `protoagent run`: branch claim, outcome labels, branch in `RunStart` | B1 | **partly done**: `triggers.toml` + daemon `trigger-loop` (GitHub issues and PRs, Linear, cron), branch claim, limits, serial Refinery (`components/daemon.md`, "Triggers"); no outcome labels, no branch in `RunStart` |
 | B3 | `Run.ticket` and run PR | — | **done** (`Run.ticket`, `Run.links`, `Request::RunLink`, `protoagent run link`) |
 | B4 | Cost from transcripts + `runs --stats` | B3 | **done** (`activity/pricing.rs`, `Metrics` micro-USD/ticket/PR aggregates, `protoagent runs --stats`) |
 | B5 | Per-run spending cap (`max_usd`, checked on engine tick; soft: current turn may exceed) | B4 | waiting for B4 data |
 | B6 | Stop on "no progress": back-edge feedback matches the previous one → pause instead of another attempt | B1 | **done** (`StepRun.last_feedback_hash`, `components/pipeline.md` §5) |
-| B7 | Scheduled worker (`launchd`/`systemd` + `flock`) | B2, A5 | waiting for B1 |
+| B7 | Scheduled worker (`launchd`/`systemd` + `flock`) | B2, A5 | covered by the daemon's `trigger-loop` with `source = "cron"` (B2) |
 | B8 | Hidden checks (H1): tests outside the worktree and outside agent visibility, executed by a run step | B1 | needs spec: where they live, who writes them, how to prevent context leakage |
 | B9 | UI: factory as a run filter + metrics in the pipeline inspector | B4 | later |
 | B10 | `pr-merge` pipeline and `steps/` (pr-checkout, policy, merge) (§5.3); manual runs on 10 PRs | V1–V4 (verification.md), A5 | pipeline & steps merged (#858: `pr-merge.toml`, `pr-checkout/gate/critical/merge.sh`); manual runs on 10 PRs in progress |
@@ -429,3 +429,5 @@ F8 → B7; F9 → handled by the engine; F10 → B9; S1 → B4; H1 → B8.
 - 2026-11-07: A5 = per-session `ctl.sock` + OS sandbox; peer pid check, container, and separate
   uid rejected (orchestration.md §6.1).
 - 2026-11-07: factory is part of the protoagent vision (PLAN v1.6 §1); milestones: M8 — pipelines, M9 — factory.
+- 2026-12-28: ticket intake (B2) is a daemon thread driven by a trusted `.protoagent/triggers.toml`,
+  not a script or an external scheduler; it works only through `run_start`.

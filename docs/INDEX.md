@@ -36,7 +36,7 @@ depend on `daemon`.
 - `budgets.rs` — cgroups/prlimit; `stats.rs` — resource accounting; `time.rs`, `paths.rs`, `menu.rs`
 - `pipeline/` — `spec.rs` (pipeline TOML), `run.rs` (`run.json`, step spend), `next.rs` (pure transition
   function, parallel fan-out/fan-in), `tree.rs` (worktree content fingerprint), `trust.rs`
-  (command/profile/role trust, `triggers.toml` trust), `triggers.rs` (`triggers.toml` spec), `cache.rs` (results of `cacheable` steps reused across runs), `verdict.rs` (validated review verdicts & consensus clustering),
+  (command/profile/role trust, `triggers.toml` trust), `triggers.rs` (`triggers.toml` spec), `cron.rs` (cron schedules), `cache.rs` (results of `cacheable` steps reused across runs), `verdict.rs` (validated review verdicts & consensus clustering),
   `preflight.rs` (pre-run profile/binary/sandbox checks), `metrics.rs`
 - `github/` — `auth`, `query` (batched GraphQL + cache), `status`, `poller`, `queue` (oldest open issues / PRs of a repository), `actions` (merge, CI log), `target`
 - `favicon.rs` — site icons for link rows (cache `~/.protoagent/favicons/`)
@@ -47,7 +47,7 @@ depend on `daemon`.
 **daemon** (`crates/daemon/src/`)
 - `server.rs` — connections and requests; `server/ctl.rs` — per-session `ctl.sock` listeners and `ClientRole`; `server/dispatch.rs` — control request routing by domain (sessions, fs, assignments, projects, GitHub/Linear, pipelines, moves): each handler answers its own `Request` variants and returns others; `fs.rs` — file helpers for the file browser and project picker (`read_chunk`, `list_files`, `write_fs_file`, `find_files`, `search_files`, `replace_in_files`, `git_file_diff`, `git_repo_status`, `git_revert_file`, `list_dirs`, `create_project`, …); `registry.rs` — session registry (lock order in `Registry` doc comment; `Session` lock order checked in debug via `lock_order.rs`); `turn.rs` — busy / idle / waiting: single state owner, `SessionInfo` is its projection; `hooks.rs` — agent hook JSON → `turn.rs` events
 - `manager/` — `mod.rs` (create/ensure/fork/stop), `spawn.rs`, `reader.rs` (sharded `out-mux-<k>` PTY/pipe readers → log/screen/hub), `watchdog.rs` (subreaper, metrics)
-- `assignments.rs` — sole writer of assignment files; `pipelines.rs` — pipeline engine; `moves.rs` — session move (bundle, unpack); `summarizer.rs` — session summary queue
+- `assignments.rs` — sole writer of assignment files; `pipelines/` — pipeline engine; `triggers.rs` — `trigger-loop`: ticket / PR / cron intake, limits, Refinery; `moves.rs` — session move (bundle, unpack); `summarizer.rs` — session summary queue
 - `hub.rs` — subscriber fanout; `input.rs` — per-session input queue multiplexed on the shared `input-mux` writer thread; `log.rs` — rotating log; `screen.rs` — screen mirror; `pty.rs` (PTY or headless session pipes)
 
 **ui** (`crates/ui/src/`)
