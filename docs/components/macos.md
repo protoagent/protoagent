@@ -56,7 +56,7 @@ All OS-dependent process, syscall, and session-sandbox code: `src/linux.rs`, `sr
     would take the content out of the rules. A missing directory is a `NotFound` error.
   - Environment passes through a secret-free allowlist (`GH_TOKEN`, `GITHUB_TOKEN`,
     `SSH_AUTH_SOCK`, and cloud keys are stripped). `#[cfg(target_os)]` outside `sys` appears only in UI (Wayland
-`application_id` and `shell_env` in `main.rs`, `rfd` and the folder dialog, keys/font) and one test
+`application_id` in `main.rs`, `rfd` and the folder dialog, keys/font) and one test
 `core_tests.rs`. A separate crate rather than a `core` module because `protocol` also needs it, and
 `protocol` sits below `core` in the dependency graph (`protocol` ← `core` ← `daemon`/`cli`/`ui`). No
 trait — each build has a single implementation, free functions with identical signatures.
@@ -169,10 +169,10 @@ should change (verify; if not, also compare `mtime`).
   check visually for tearing.
 - **Environment from Finder.** An app launched from Finder/Dock inherits launchd's environment:
   stripped PATH, no `LANG` and no keys from `.zshrc`. On UI startup, a single `$SHELL -lic 'env -0'`
-  (`ui/src/shell_env.rs`: 10 s timeout — on timeout, `~/.local/bin`,
-  `/opt/homebrew/bin`, `/usr/local/bin` are appended to PATH; output after marker) imports PATH,
+  (`ui/src/shell_env.rs`: 10 s timeout — on timeout or no output, `~/.local/bin`,
+  `/opt/homebrew/bin`, `/usr/local/bin` are appended to PATH; output between markers) imports PATH,
   LANG/LC_*, and missing variables — before the first `spawn_daemon` (the daemon inherits the
-  environment).
+  environment). Linux does the same for a start from a desktop launcher.
 - **`host_of`:** Terminal, iTerm2, Ghostty, Warp, VS Code, Cursor, Zed — identified by `.app` in the
   ancestor binary path (`sys::exe_path`), rather than `comm` (truncated to 16 bytes).
 - Retina (scale 2.0) and Metal — checklist from `terminal-render.md`.
