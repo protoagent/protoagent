@@ -337,6 +337,25 @@ fn triggers_check_reports_spec_pipelines_and_trust() {
     assert!(trusted().ends_with("trusted: yes\n"));
     write("2m");
     assert!(trusted().ends_with("trusted: no\n"));
+    // an agent's session cannot confirm its own edit
+    for var in ["PROTOAGENT_SESSION", "PROTOAGENT_CTL"] {
+        let out = hermetic(env!("CARGO_BIN_EXE_protoagent"))
+            .args(["triggers", "trust"])
+            .current_dir(&proj)
+            .env("PROTOAGENT_HOME", t.home())
+            .env("HOME", &t.root)
+            .env(var, "/nonexistent")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{var}");
+        assert!(text(&out.stderr).contains("for the human"), "{var}");
+    }
+    assert!(trusted().ends_with("trusted: no\n"));
+    let out = t.run(&proj, &["triggers", "trust"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let shown = text(&out.stdout);
+    assert!(shown.contains("interval = \"2m\"") && shown.ends_with("trusted: yes\n"));
+    assert!(trusted().ends_with("trusted: yes\n"));
     assert!(!t.home().join("daemon.sock").exists());
 }
 

@@ -460,7 +460,7 @@ fn discovery_poll_interval(elapsed: Duration) -> Duration {
 }
 
 /// Sleeps for `wait` in 100 ms steps; returns `true` immediately if `stop` triggers.
-fn sleep_unless_stopped(wait: Duration, stop: &mut impl FnMut() -> bool) -> bool {
+pub(crate) fn sleep_unless_stopped(wait: Duration, stop: &mut impl FnMut() -> bool) -> bool {
     let deadline = std::time::Instant::now() + wait;
     loop {
         if stop() {

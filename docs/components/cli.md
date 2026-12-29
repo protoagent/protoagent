@@ -29,6 +29,7 @@ protoagent halt [on|off]                         # stop all sessions and disallo
 protoagent notify [--kind wait|stop|clear] [message]   # from agent hook: session is waiting for user / not
 protoagent pipelines                             # project pipelines with parse errors (JSON)
 protoagent triggers check                        # .protoagent/triggers.toml: spec, pipeline names, trust status
+protoagent triggers trust                        # same checks, then confirms the file: the daemon starts runs from it
 protoagent run <pipeline> "<task>" | --task-file F [--trust] [--headless]   # start run (JSON); --headless — headless steps without TUI (experimental)
 protoagent run <approve|reject|retry|skip|pause|resume|abort|rm> <run> [reason]
 protoagent run replay <run> <step> [feedback]    # run a paused or finished run again from step id <step>
@@ -57,6 +58,9 @@ Pipelines, runs, and steps — see `pipeline.md`.
 `triggers check` reads the local project without a daemon. A missing file, a spec error, or a
 pipeline name with no file in `.protoagent/pipelines/` exits 1; a good file prints
 `trusted: yes|no` and exits 0 either way. Whether the named pipelines parse is `pipelines`' job.
+`triggers trust` makes the same checks, prints the file and confirms that text; an edit needs a new
+confirmation. It exits 1 inside a protoagent session (`PROTOAGENT_SESSION` or `PROTOAGENT_CTL` is set).
+It does not trust the pipelines the file names: start each once with `run <pipeline> --trust`.
 The format is in `core.md`, "Triggers".
 
 Exit codes: 0 ok, 1 operation error (`error: …` on stderr), 2 usage (clap).
@@ -93,7 +97,7 @@ command; attach uses a dedicated connection.
   temp home (separate `PROTOAGENT_HOME` and `HOME` per test via `Command::env`): `init`,
   `new -a <fake> --no-attach` → `ls` / `ls --json` → `rm`, `new` without `init`, `--node` on a local
   command, `node ls` on an empty home, `sync`, `run` of a nonexistent pipeline (error names the file),
-  `triggers check` (spec error, missing pipeline, trust before and after an edit; no daemon starts),
+  `triggers check` (spec error, missing pipeline, trust before and after an edit; no daemon starts), `triggers trust` (refused in a session),
   `handoff` (always 0; gives up quickly without daemon and does not spawn it). Agent is a fake profile (`[detect] kind = "none"`,
   `sleep`). The test builds the daemon (`cargo build -p protoagent-daemon`, next to CLI) and starts it itself;
   a `Cleanup` guard terminates it with SIGTERM. `tests/recent.rs` — `init` writes the project to `recent.json`.

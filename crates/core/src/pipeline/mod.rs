@@ -5,6 +5,7 @@
 //! state ([`run`]), the engine's [`Event`]s and [`Action`]s, and the pure transition [`next`].
 
 pub mod cache;
+pub mod cron;
 pub mod metrics;
 mod next;
 pub mod preflight;
