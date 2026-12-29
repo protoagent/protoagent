@@ -92,8 +92,8 @@ depend on `daemon`.
 | Pipelines (engine internals) | `components/pipeline.md` |
 | Built-in agent skill & CLI ergonomics (plan) | `components/agent-skill.md` |
 | Verification, orchestration (plans) | `components/verification.md`, `components/orchestration.md` |
-| Research (signals, UI, output) | `research/agent-signals.md` (signals & hooks), `research/context-permissions.md` (scoped permissions), `research/structured-output.md` (structured JSON output), `research/ghostty-1.4-render.md` (GPU renderer), `research/feed-text-selection.md` (feed text selection) |
-| Research (architecture & factory) | `research/remote-node-delegation.md` (remote subagent delegation), `research/code-factory.md` (code factory & multi-agent workflows), `research/scalability-and-extensibility-audit.md` (extensibility, scalability & perf audit), `research/protocol-v3-feature-plan.md` (Protocol v3 Option 1 implementation plan) |
+| Research (signals, UI, output) | `research/agent-signals.md` (signals & hooks), `research/context-permissions.md` (scoped permissions), `research/structured-output.md` (structured JSON output), `research/acp-cli-matrix.md` (ACP/RPC/hooks matrix across 13 CLIs), `research/cli-agents/{agy,auggie,cline,codex,copilot,cursor,gemini,goose,kimi,opencode,pi,qwen,vibe}.md` (per-agent deep dossiers), `research/ghostty-1.4-render.md` (GPU renderer), `research/feed-text-selection.md` (feed text selection) |
+| Research (architecture & factory) | `research/remote-node-delegation.md` (remote subagent delegation), `research/code-factory.md` (code factory & multi-agent workflows), `research/scalability-and-extensibility-audit.md` (extensibility, scalability & perf audit), `research/protocol-v3-feature-plan.md` (Protocol v3 Option 1 implementation plan), `research/acp-integration-plan.md` (13-agent ACP & RPC integration plan) |
 
 ## Commands
 
