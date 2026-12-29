@@ -174,7 +174,7 @@ All proposals below are designed to comply with [`ARCHITECTURE.md`](../ARCHITECT
 1. **No visual drag-and-drop graph builder** — TOML + presets + `Edit TOML` + static `pipeline_graph`.
 2. **No rewriting `run.json` into an arbitrary DAG (`v: 2`)** — `parallel_group` + child runs (`Run.parent`) + serial `Refinery` are enough for now.
 3. **No container runner in core** — OS sandbox in `crates/sys/src/sandbox.rs`; Docker remains a choice for a specific `steps/gate.sh`.
-4. **No ACP right now** — cheaper and more reliable to extend the existing `stream-json` support to `codex` / `opencode`.
+4. ~~No ACP right now~~ — **Superseded (`2026-12-29`)** by [`acp-integration-plan.md`](acp-integration-plan.md) (`AcpDriver` #928 + `CodexAppServerDriver` #927) after empirical 13-agent testing showed native ACP / app-server delivers structured approvals, live diffs, steering, and clean turn boundaries superior to PTY `-p` / `stream-json`.
 
 ---
 

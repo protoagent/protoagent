@@ -1,6 +1,6 @@
 # Implementation Plan: Integrating All 13 CLI Agents into `protoagent` via ACP & Unified Headless RPC
 
-> **Status:** Finalized architecture sign-off (`2026-12-29`) — ready for Wave 0–5 execution.
+> **Status:** Systems-engineering + AI-engineering + Product architecture sign-off (`2026-12-29`) — ready for Wave 0–5 execution.
 
 Detailed, crate-by-crate engineering plan for connecting all 13 researched coding CLI agents (**11 native ACP** + **`codex app-server`** + **`pi --mode rpc`**) into `protoagent`, tracked by [protoagent#928](https://github.com/protoagent/protoagent/issues/928) (`AcpBackend`) and [protoagent#927](https://github.com/protoagent/protoagent/issues/927) (`CodexAppServer`).
 
@@ -76,15 +76,21 @@ Today's headless pipeline (`crates/core/src/feed.rs` + `crates/daemon/src/manage
    - `HostCall::TerminalCreate` **must NOT** use `protoagent_sys::spawn_own` (skipped by `watchdog.rs`'s `wait_if_own(pid)`). Spawn via `SandboxedCommand` + `setpgid(0, 0)` + non-blocking pipe on `out-mux-<k>` (`4 MiB` ring × `8` per session) and reap via the existing process-wide `reaper` → `ExitsState` → `DriverMailbox::host_replies`.
    - `LoadReconciler` persists `TurnRecoveryState` (`base_turn_idx`, 32 × 128-bit `turn_fingerprints`, `in_progress_turn`) in session metadata (O(1) startup load, immune to `.log.3` rotation) and emits `CanonicalEvent::TurnReplace { turn_idx }` when recovering a partial turn after `SIGKILL`.
    - Offline golden conformance suite (`crates/core/tests/driver_conformance.rs`, `< 5 ms`) + periodic live drift probe (`acp-lab/probe.py --phase handshake --diff-baseline`).
+7. **Pure-`core` AI-Engineering & Agentic Control Plane (zero extra locks, threads, or `tokio`; `< 5 µs` hot-path overhead):**
+   - `CanonicalEnvelope::ts_ms: u64` + structured `TokenUsage` (`cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens`) + `PricingCatalog` make `max_usd` (`orchestration.md` B4/B5), TTFT, and prompt-cache hit-ratio tracking work across all 13 agents.
+   - `CanonicalEvent::Compaction` + `SessionControl::Compact` + 80% window handoff trigger manage long-context degradation.
+   - `PermissionScope` + pure `PermissionPolicy` (reusing `crates/core/src/activity::read_only`) unify safe auto-approvals and wide-scope warnings across all 13 agents.
+   - `TurnErrorKind` taxonomy + bounded semantic `LoopDetector` circuit breaker handle rate limits, context overflows, and tool-thrashing loops deterministically.
+   - `ModelIntent`/`EffortTier` aliases, `drops_mcp_servers` fail-fast preflight, and cross-agent `PortableHandoff` (stripping raw `ThoughtDelta`) let pipelines orchestrate any pair of agents safely.
 
-### 13-Agent Classification Matrix
+### 13-Agent Classification Matrix (Product Support Tiers)
 
-| Tier | Agents | Count | Transport | Rollout Wave | Notes |
+| Support Tier | Agents | Count | Transport | Rollout Wave | Notes |
 |---|---|---:|---|---|---|
-| **Tier A** — First-Wave Native ACP | `agy`, `opencode`, `gemini`, `qwen`, `kimi` | 5 | `AcpDriver` | Wave 2 | High-value ecosystems; clean handshake; covers all major option/hook/callback shapes |
-| **Tier B** — Second-Wave Native ACP | `cursor`, `cline`, `vibe`, `goose`/`goose-acp`, `copilot`, `auggie` | 6 | `AcpDriver` | Wave 3 | Extra quirks (`agentInfo: null`, `4.2s` cold start, `-32603` auth, URI mode IDs, upstream bugs) |
-| **Tier C** — Non-ACP Stateful RPC | `codex` (`codex app-server`) | 1 | `CodexAppServerDriver` (or external `codex-acp` via `[acp]`) | Wave 4 | Flagship #927; omits `"jsonrpc": "2.0"`, 111/88/10 v2 schema, 14 hooks; `MultiplexedPeer` candidate |
-| **Tier D** — Non-ACP Minimalist RPC | `pi` (`pi --mode rpc`) | 1 | `PiRpcDriver` (or external `pi-acp` via `[acp]`) | Wave 4 (optional) | Tiny JSONL state machine (`189 ms`), strict LF framing, `agent_settled` |
+| **First-Class Supported** *(alongside existing `claude`)* | `agy`, `opencode`, `gemini`, `kimi`, `cursor` | 5 | `AcpDriver` | Wave 2A | Full UI/pipeline parity, `preflight.rs` version/auth/MCP checks, smoke-tested per release |
+| **First-Class Supported** — Non-ACP Stateful RPC | `codex` (`codex app-server`) | 1 | `CodexAppServerDriver` (or external `codex-acp` via `[acp]`) | Wave 2B (`DedicatedPipe`) → Wave 4 (`MultiplexedPeer`) | Flagship #927 — moved ahead of Generic ACP! Omits `"jsonrpc": "2.0"`, 111/88/10 v2 schema, 14 hooks |
+| **Generic / Community ACP Profiles** | `cline`, `vibe`, `goose`/`goose-acp`, `copilot`, `auggie`, `qwen` | 6 | `AcpDriver` | Wave 3 | TOML `[acp]` out-of-the-box; no per-release SLA for upstream CLI bugs (`qwen` easily promoted if demand warrants) |
+| **Generic / Community** — Minimalist RPC | `pi` (`pi --mode rpc`) | 1 | `PiRpcDriver` (or external `pi-acp` via `[acp]`) | Wave 4 (optional) | Tiny JSONL state machine (`189 ms`), strict LF framing, `agent_settled` |
 
 ---
 
@@ -187,7 +193,7 @@ Defensive normalization runs unconditionally inside `AcpDriver` for every agent.
 ### Tier C — Non-ACP Stateful RPC
 
 #### 12. `codex` (`0.180.0` — [`cli-agents/codex.md`](cli-agents/codex.md), Issue #927)
-- **Primary Transport (Wave 4):** **`CodexAppServerDriver`** (`codex app-server --listen stdio://`), emitting canonical `protoagent_acp_v1`. Eligible for `MultiplexedPeer` under matching `MultiplexKey`.
+- **Primary Transport (Wave 2B on `DedicatedPipe` → Wave 4 `MultiplexedPeer`):** **`CodexAppServerDriver`** (`codex app-server --listen stdio://`), emitting canonical `protoagent_acp_v1`. Promoted ahead of Generic ACP profiles so all 4 product flagships (`claude`, `codex`, `opencode`, `agy` + `gemini`) ship first.
   - **MUST tolerate missing `"jsonrpc": "2.0"`** on every inbound frame (`schemas/codex/JSONRPCMessage.json` omits it completely).
   - Mapping: `initialize` → `initialized` → `thread/start|resume|fork` (`lastTurnId`); `turn/start` → `turn/started` (`Submit`) → `turn/completed` (`TurnEnd`); `turn/steer` (`expectedTurnId`) / `turn/interrupt`; `item/agentMessage/delta` → `TextDelta`; `item/reasoning/*Delta` → `ThoughtDelta`; `turn/diff/updated` → inline patch (or `BlobRef`); `turn/plan/updated` → `Plan`; `thread/tokenUsage/updated` → `Usage`; `item/{commandExecution,fileChange,permissions}/requestApproval` → `PermissionRequest`; `item/tool/requestUserInput` → `ElicitationRequest`; `serverRequest/resolved` → `PermissionResolved`; nested subagent threads populate `CanonicalEnvelope::scope_id`.
 - **Zero-code fallback:** External `codex-acp` adapter works via TOML `[acp]`.
@@ -215,10 +221,12 @@ Defensive normalization runs unconditionally inside `AcpDriver` for every agent.
    - Define `ACP_CAPS` (`headless: true`, `control_requests: true`, `echoes_input: false`, `has_transcript: false`, `movable: false`, `supports_model: true`, `supports_effort: true`, `default_bypass: false`).
    - Add `HeadlessTransport` (`StreamJson`, `Acp`, `CodexAppServer`, `PiRpc`).
 2. **`crates/protocol/src/control.rs`:** (backwards-compatible serde additions)
+   - Add `PermissionScope` (`Once`, `CommandPrefix`, `ToolKindSession`, `WorkspacePersistent`, `UnknownWide`) on `PermissionOption` so UI and `PermissionPolicy` distinguish session-prefix grants from persistent wildcard grants.
    - Extend `PermissionDecision` with `SelectOption { option_id: String }`.
    - Extend `SessionControl` with:
      - `SetConfigOption { config_id: String, value: serde_json::Value }`
      - `Steer { text: String }`
+     - `Compact`
      - `Authenticate { method_id: String }`
      - `ElicitationReply { request_id: String, action: String, content: Option<serde_json::Value> }`
      - **`ExtCommand { namespace: String, kind: String, payload: Box<serde_json::value::RawValue> }`** (bidirectional action path from interactive `ExtCardRenderer` widgets back to `SessionDriver`).
@@ -240,7 +248,11 @@ Defensive normalization runs unconditionally inside `AcpDriver` for every agent.
    - Add symmetric blob transfer requests (gated by `cap::ACP` with `is_unknown_request` fallback for older remote daemons, per `ARCHITECTURE.md` §2.3):
      - **`Request::BlobPut { session: String, mime: String, data_b64: String }`** — raw payload `<= 2 MiB` so base64 stays safely under `MAX_FRAME = 4 MiB` (`crates/protocol/src/wire.rs`); returns `BlobRef`. Enables remote UI clients (`Daemon::for_node` over SSH) to attach images to `SessionPrompt`.
      - **`Request::BlobGet { session: String, sha256: String, offset: u64, limit: u32 }`** — `limit <= 1_048_576`; returns chunk bytes so large tool outputs, diffs, and media stay well under `MAX_FRAME = 4 MiB`.
+     - **Protocol v3 upgrade path (`#810`):** both `BlobGet` and `BlobPut` preserve the same logical contract on v2 (chunked RPC, Wave 1B) and transparently upgrade on Protocol v3 to binary streams (`FLAG_BINARY | FLAG_COMPRESSED | FLAG_FIN` on the low-priority lane — zero base64 overhead, `zstd` compression, zero HoL blocking against `high_tx`).
    - Add wire-shape tests for all three new requests.
+4. **`crates/protocol/src/events.rs` *(new — shared wire DTOs for Protocol v3, SDKs, & Plugins)*:**
+   - Houses the frozen v1 canonical wire DTOs (`CanonicalEnvelope`, `CanonicalEvent`, `SessionCapabilities`, `TokenUsage`, `UsageScope`, `TurnErrorKind`, `PermissionScope`, plus hand-written zero-buffering `Deserialize`/`Serialize` with `Box<RawValue>` and `IgnoredAny` → `CanonicalEvent::Unknown`) directly in **`crates/protocol`**, obeying `ARCH-01` (zero `protocol → core` dependency).
+   - Enables Protocol v3 Phase 4 (`#812` optional `schemars` feature), external SDKs, Web UI (Phase 5), and out-of-process Plugins to consume one single typed contract alongside `daemon` and `ui`.
 
 ### 3.2 `crates/core` (Pure Synchronous, Zero `tokio`)
 
@@ -351,13 +363,15 @@ pub fn create_driver(transport: HeadlessTransport, cfg: &AcpProfileCfg) -> Box<d
 }
 ```
 
-#### `crates/core/src/feed/acp.rs` *(new — Flat `CanonicalEnvelope` with Manual `Deserialize`, `scope_id`, `SessionCapabilities`, & `TurnReplace`)*
+#### `crates/core/src/feed/acp.rs` *(new — pure feed consumer over `protoagent_protocol::events` DTOs)*
+
+> **DTO ownership (`ARCH-01`):** `CanonicalEnvelope`, `CanonicalEvent`, `SessionCapabilities`, `TokenUsage`, `UsageScope`, `TurnErrorKind`, and `PermissionScope` are defined in **`crates/protocol/src/events.rs`** (so Protocol v3 `#812` `schemars`, SDKs, and out-of-process Plugins consume them with zero `protocol → core` dependency). `crates/core/src/feed/acp.rs` imports those DTOs and owns the pure synchronous feed consumer (`Feed::apply_event`, `Feed::apply`, `Feed::apply_for`, and Core graduation read-shims). Type shapes shown below document that wire contract:
 
 Wire format (flat, zero `serde_json` `Content` buffering):
 ```json
-{"v":1,"proto":"acp","event":"tool_update","data":{"id":"t1","status":"completed"}}
-{"v":1,"proto":"acp","scope_id":"sub-2","event":"text_delta","data":{"text":"hi"}}
-{"v":1,"proto":"acp","event":"ext","data":{"namespace":"qwen","kind":"a2ui","payload":{"...":1}}}
+{"v":1,"proto":"acp","ts_ms":1735480000000,"event":"tool_update","data":{"id":"t1","status":"completed"}}
+{"v":1,"proto":"acp","ts_ms":1735480000120,"scope_id":"sub-2","event":"text_delta","data":{"text":"hi"}}
+{"v":1,"proto":"acp","ts_ms":1735480000250,"event":"ext","data":{"namespace":"qwen","kind":"a2ui","payload":{"...":1}}}
 ```
 
 ```rust
@@ -399,12 +413,17 @@ pub struct SessionCapabilities {
     pub supports_subagents: bool,
     #[serde(default)]
     pub has_approval_gate: bool,
+    #[serde(default)]
+    pub can_compact: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct CanonicalEnvelope {
     pub v: u8,
     pub proto: String,
+    /// Unix epoch milliseconds stamped once per emitted burst (`0` for older logs).
+    /// Powers TTFT, tool latency, approval-wait time, and cross-agent eval benchmarks.
+    pub ts_ms: u64,
     /// Optional subagent scope ID (`None` for root session; omitted on wire when `None`).
     /// Routes nested OpenCode / Cursor / Codex events, permissions, and collapsible branches.
     pub scope_id: Option<String>,
@@ -490,10 +509,11 @@ pub enum CanonicalEvent {
     CommandsUpdate {
         commands: Vec<SlashCommandInfo>,
     },
-    Usage {
-        used: Option<u64>,
-        size: Option<u64>,
-        cost_usd: Option<f64>,
+    Usage(TokenUsage),
+    Compaction {
+        before_tokens: Option<u64>,
+        after_tokens: Option<u64>,
+        summary: Option<String>,
     },
     Notice {
         severity: String,
@@ -510,7 +530,8 @@ pub enum CanonicalEvent {
     TurnEnd {
         stop_reason: String,
         error: Option<String>,
-        usage: Option<serde_json::Value>,
+        error_kind: Option<TurnErrorKind>,
+        usage: Option<TokenUsage>,
     },
     Stderr {
         text: String,
@@ -591,6 +612,14 @@ pub struct AcpProfileCfg {
     pub enable_fs_callbacks: bool,
     #[serde(default)]
     pub enable_terminal_callbacks: bool,
+    /// Maps portable pipeline `ModelIntent` / `EffortTier` values to agent-specific
+    /// `configId` / option values.
+    #[serde(default)]
+    pub intents: ModelIntentMap,
+    /// True for CLIs that silently drop `mcpServers` in `session/new` (e.g. Cline `3.0.77`),
+    /// letting pipelines fail fast before burning the first token.
+    #[serde(default)]
+    pub drops_mcp_servers: bool,
 }
 ```
 
@@ -643,13 +672,15 @@ pub struct AcpProfileCfg {
 - **Hot-path single-batch execution (`driver_runtime.rs`):**
   1. If any `DriverAction::SpillBlob { spill_id, .. }` was emitted, dispatch raw `Vec<u8>` to `FsWorkerPool` and hold **only that session's** subsequent `EmitFeed` events in a bounded, `DeltaCoalescer`-backed per-session pending FIFO (`MAX_PENDING_SPILL_EVENTS = 256`, `4 MiB` RAM cap, max `8` concurrent spills per session) until `HostReply::BlobPersisted { spill_id, blob }` arrives (sibling sessions on the shard continue at full speed; zero dangling `BlobRef`s on `SIGKILL`; zero SHA-256 CPU stalls on `out-mux-<k>`). On `HostReply::BlobFailed { spill_id, reason }` (e.g., `ENOSPC`), immediately release the held event using its inline `preview`, emit `CanonicalEvent::Notice` (`"blob persistence failed: {reason}"`), and drain the pending FIFO so the session never stalls.
   2. Pass ready `EmitFeed` events through `DeltaCoalescer` (merges adjacent `TextDelta` / `ThoughtDelta` with matching `(scope_id, message_id)`).
-  3. Serialize the burst's coalesced `CanonicalEnvelope`s into one reusable `scratch: Vec<u8>` buffer.
-  4. Lock `session.log` **once**:
-     - `log.append(&scratch)` (and explicit `log.flush()` + persist `TurnRecoveryState` on semantic boundaries: `Init`, `PermissionRequest`, `TurnEnd`, `TurnReplace`, `FeedReset`).
+  3. Stamp `ts_ms` once per burst and run the in-shard AI guards (`PermissionPolicy::evaluate` auto-answering `AutoAllow` / `AutoDeny` with zero UI round-trip, `PricingCatalog::estimate_usd` updating `max_usd` spend, and `LoopDetector::observe` triggering soft `Steer` or hard `session/cancel`).
+  4. Serialize the burst's coalesced `CanonicalEnvelope`s into one reusable `scratch: Vec<u8>` buffer.
+  5. Lock `session.log` **once**:
+     - `log.append(&scratch)` (and explicit `log.flush()` + persist `TurnRecoveryState` on semantic boundaries: `Init`, `PermissionRequest`, `Compaction`, `TurnEnd`, `TurnReplace`, `FeedReset`).
      - Call `feed::acp::apply_event(&mut feed, scope_id.as_deref(), &ev)` directly in memory (**zero double JSON parsing**).
      - Call `hub.broadcast_output(&scratch)` **once** (preserving atomic tail+subscribe consistency with `attach_stream`).
      - Drop `session.log`.
-  5. Execute non-log side-effects (`WriteStdin` via `SessionChannel`, `Turn` → `Session::on_turn`, `SessionId` → `assignments.rs`, `HostCall` → async `FsWorkerPool` or `HostTerminal`, `CloseStdin`).
+  6. Execute non-log side-effects (`WriteStdin` via `SessionChannel`, `Turn` → `Session::on_turn`, `SessionId` → `assignments.rs`, `HostCall` → async `FsWorkerPool` or `HostTerminal`, `CloseStdin`).
+  7. In `pipelines.rs`: run pre-flight `required_mcp_transports` check (failing fast when `drops_mcp_servers == true` or capability is missing), dispatch `TurnErrorKind` reactions (backoff retry on `RateLimit`, fallback profile on `ProviderOverloaded`, compact/handoff on `ContextOverflow`, human gate on `Auth`), enforce `max_usd` from `TokenUsage`, and build `PortableHandoff` for cross-agent `context = "handoff:<step>"` or unsupported `fork:<step>`.
 
 #### Concrete Performance & Memory Budgets (Per Session)
 
@@ -726,8 +757,11 @@ pub struct MultiplexKey {
 
 - **`crates/ui/src/app/term/feed_strategy.rs`:** Add `AcpFeedStrategy` (selected for `HeadlessTransport::Acp | CodexAppServer | PiRpc`). Reads `SessionCapabilities` from `Init` + `config_options` + `commands_update`; handles `TurnReplace` and `FeedReset`; groups nested events by `scope_id`; fetches full payloads lazily via `Request::BlobGet`; uploads image attachments via `Request::BlobPut`.
 - **`crates/ui/src/views/feed/ext.rs` *(new)*:** Static `ExtCardRenderer` registry (see §3.5) with `FallbackExtCard` for unknown `(namespace, kind)` pairs and outbound `SessionControl::ExtCommand` dispatch.
-- **`crates/ui/src/views/feed/permission.rs` & `items.rs`:** Render dynamic `options: Vec<PermissionOption>` buttons (`allow_once` Primary, `allow_always` Normal, `reject_*` subtle/danger), `Item::Elicitation`, `Item::AuthRequired`, and `Item::Plan` using existing `theme.rs` tokens (`docs/ui/SYSTEM.md`).
-- **`crates/ui/src/modal/launch.rs`:** Group installed vs missing ACP profiles via `NodeConfig` binary discovery.
+- **`crates/ui/src/views/feed/permission.rs` & `items.rs`:** Render dynamic `options: Vec<PermissionOption>` buttons (`allow_once` Primary, `allow_always` Normal with explicit **`PermissionScope`** risk badge on `ToolKindSession`/`WorkspacePersistent`/`UnknownWide`, `reject_*` subtle/danger), `Item::Elicitation`, `Item::AuthRequired`, `Item::Plan`, `CanonicalEvent::Compaction` divider, `LoopDetector` warning banner, and a header token / `cache_hit_ratio` / estimated-`cost_usd` pill using existing `theme.rs` tokens (`docs/ui/SYSTEM.md`).
+- **`crates/ui/src/modal/launch.rs`:** Group installed vs missing ACP profiles via `NodeConfig` binary discovery, showing First-Class profiles first and Generic / Community ACP profiles folded below.
+- **Fleet-wide `NeedItem` Inbox (`O4`) & Human Takeover (`crates/ui/src/app/`):** Route `PermissionRequest`, `ElicitationRequest`, `AuthRequired`, `LoopAborted`, and `BudgetExceeded` into the fleet-wide `NeedItem` attention inbox (`docs/research/code-factory.md` §2.2), and support **Human Takeover** on headless pipeline steps (attaching directly to the live `feed_pane` or opening in terminal).
+- **Preflight integration (`crates/core/src/pipeline/preflight.rs` + `crates/ui/src/app/runs.rs`):** Extend existing `check_pipeline` / `PreflightIssue` (zero parallel preflight system) with binary presence, minimum CLI version (e.g., `cursor-agent >= 2026.12`), basic auth/env readiness, and `required_mcp_transports` / `drops_mcp_servers` checks so Launch Modal and Pipeline Studio display `Ready` / `Login needed` / `Outdated CLI` / `Not installed` before spawn.
+- **Cross-node `MoveSession` via `PortableHandoff` (`crates/daemon/src/moves.rs`):** Keep `MoveBundle` for native DBs (`ClaudeMoveBundle`, `AgyMoveBundle`), and fall back to **`PortableHandoff` + session `blobs/`** for agents without portable local stores (e.g., Cursor's `acp-sessions/`), unlocking cross-node moves across Mac ↔ remote Linux SSH nodes for all 13 agents.
 - **`crates/cli/src/main.rs`:** Support `protoagent new -a <profile> --headless`, `protoagent prompt <session> <text>`, and `protoagent doctor` (dumping redacted `WireRing` diagnostics).
 
 ### 3.5 Extensibility Architecture (Scaling Beyond 13 Agents & ACP v1)
@@ -766,16 +800,125 @@ Four concrete Rust contracts prevent architectural decay as new agents, ACP v2, 
 4. **Symmetric Out-of-Band Binary / Multimodal Transport (`BlobRef` + `BlobStore` + `BlobPut`/`BlobGet`):**
    - Both inbound agent payloads (`> 256 KiB` spilled via `FsWorkerPool`) and outbound remote UI attachments (`Request::BlobPut`, `<= 2 MiB` raw on `"rpc-io"`) share one content-addressed, pinned, LRU-bounded store — ready for future screenshots, audio chunks, A2UI assets, and MCP binary resources without touching NDJSON framing or `Hub::LAG_LIMIT`.
 
-### 3.6 Conformance & Drift Verification Harness
+### 3.6 AI-Engineering & Agentic Control Plane (`crates/core`)
+
+Six pure synchronous `crates/core` primitives close the LLM-semantics gap on top of the untouched systems layer (zero new workspace crates, zero locks, zero threads, zero `tokio`):
+
+1. **Prompt-Cache & Cost Econometrics (`crates/core/src/pricing.rs`):**
+   ```rust
+   #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+   pub enum UsageScope {
+       #[default]
+       TurnDelta,
+       SessionCumulative,
+   }
+
+   #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+   pub struct TokenUsage {
+       /// Strictly excludes `cache_read_tokens` and `cache_write_tokens`.
+       /// OpenAI/Codex and Gemini drivers subtract `cached_tokens` during normalization
+       /// so cached prompt tokens are never double-counted.
+       #[serde(default)] pub uncached_input_tokens: u64,
+       #[serde(default)] pub output_tokens: u64,
+       #[serde(default)] pub cache_read_tokens: u64,
+       #[serde(default)] pub cache_write_tokens: u64,
+       #[serde(default)] pub reasoning_tokens: u64,
+       #[serde(default)] pub scope: UsageScope,
+       #[serde(default)] pub context_used: Option<u64>,
+       #[serde(default)] pub context_window: Option<u64>,
+       #[serde(default)] pub cost_usd: Option<f64>,
+       /// True when `cost_usd` was estimated by `PricingCatalog` instead of reported by the CLI.
+       #[serde(default)] pub cost_estimated: bool,
+   }
+
+   impl TokenUsage {
+       pub fn cache_hit_ratio(&self) -> Option<f64> {
+           let denom = self.uncached_input_tokens + self.cache_read_tokens + self.cache_write_tokens;
+           (denom > 0).then(|| self.cache_read_tokens as f64 / denom as f64)
+       }
+       pub fn context_fill_ratio(&self) -> Option<f64> {
+           Some(self.context_used? as f64 / self.context_window?.max(1) as f64)
+       }
+   }
+   ```
+   `PricingCatalog::estimate_usd(model, &usage)` (built-in rate table + optional `~/.protoagent/pricing.toml` override) makes `max_usd` (`docs/components/orchestration.md` B4/B5) work across all 13 agents — not just `auggie`. `max_usd` aggregation **must** honor `UsageScope` (replacing the running total on `SessionCumulative` and summing on `TurnDelta`, preventing quadratic overcounting on `codex`/`auggie`). Combined with `CanonicalEnvelope::ts_ms`, it powers TTFT, tool latency, approval-wait time, and prompt-cache invalidation alerts.
+
+2. **Context-Window Lifecycle (`Compaction` & 80% Handoff Trigger):**
+   - `CanonicalEvent::Compaction { before_tokens, after_tokens, summary }` records every auto- or manual compaction (e.g., `opencode` `session.compaction`, `codex`, `kimi`) so users and orchestrators spot lost invariants immediately.
+   - `SessionControl::Compact` (gated by `SessionCapabilities::can_compact`) triggers manual compaction.
+   - When `context_fill_ratio() > 0.80`, pipelines prefer a fresh `PortableHandoff` over letting the model degrade at 95% window fill.
+
+3. **Semantic `PermissionScope` & Pure `PermissionPolicy` (`crates/core/src/policy.rs`):**
+   ```rust
+   #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+   pub enum PermissionScope {
+       Once,
+       CommandPrefix,
+       ToolKindSession,
+       WorkspacePersistent,
+       UnknownWide,
+   }
+
+   #[derive(Debug, Clone, PartialEq, Eq)]
+   pub enum PolicyVerdict {
+       AutoAllow { option_id: String },
+       AutoDeny { reason: &'static str },
+       AskHuman,
+   }
+   ```
+   `PermissionPolicy::evaluate(req, options, ctx)` is strictly **allowlist-first (default `AskHuman`)**:
+   - `AutoAllow` applies **only** to cleanly parsed read-only commands without subshells or interpreter pipes (reusing `crates/core/src/activity::read_only(cmd)`) and explicitly allowed paths inside `cwd`.
+   - Opaque or unparsed inputs (e.g., `"Run command"` with no structured command/path) **always** return `AskHuman`.
+   - Denylist patterns (`git push --force`, `rm -rf`, `curl | sh`) strictly upgrade `AskHuman` → `AutoDeny` for unattended pipelines.
+   - `max_auto_scope` never auto-selects `WorkspacePersistent` or `UnknownWide`.
+   Implements `orchestration.md` §7 (*"only risky actions go to human"*) uniformly across all 13 agents.
+
+4. **`TurnErrorKind` Taxonomy & Semantic `LoopDetector` (`crates/core/src/driver/guard.rs`):**
+   ```rust
+   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+   #[serde(tag = "kind", rename_all = "snake_case")]
+   pub enum TurnErrorKind {
+       Auth,
+       RateLimit { retry_after_ms: Option<u64> },
+       ProviderOverloaded,
+       ContextOverflow,
+       ToolFailure,
+       LoopAborted,
+       BudgetExceeded,
+       Cancelled,
+       ProtocolFatal,
+   }
+   ```
+   - **Deterministic pipeline reactions:** `RateLimit` → backoff retry; `ProviderOverloaded` → fallback profile; `ContextOverflow` → `Compact` or `PortableHandoff`; `Auth` / `BudgetExceeded` → pause for human; `LoopAborted` → escalate with trace.
+   - **`LoopDetector` (TDD-safe):** bounded 16-call sliding window tracking `(tool_kind, normalized_input_hash_64, error_output_hash_64)` (where `error_output_hash_64` hashes the first 512 normalized bytes of the error output) plus `tool_calls_in_turn`. Any successful `Edit`/`Write` between runs resets the identical-failure counter so healthy TDD cycles (`cargo test` → edit → `cargo test` with new errors) never trip falsely. Soft threshold (`3` identical failing calls with the same error hash) emits `Notice` + auto-`Steer` when `SessionCapabilities::can_steer == true` (degrading cleanly to `Notice` in UI or `session/cancel` + recovery prompt in pipelines when `can_steer == false`). Hard cap (`4` identical failures or `150` tool calls/turn, configurable per pipeline step) emits `session/cancel` + `TurnEnd { error_kind: Some(TurnErrorKind::LoopAborted) }`.
+
+5. **Portable `ModelIntent`/`EffortTier`, MCP Fail-Fast, & Deliverable Extraction:**
+   - `ModelIntent` (`Fast` | `Balanced` | `Deep`) and `EffortTier` (`Low` | `Medium` | `High` | `Max`) resolve via `AcpProfileCfg::intents`, so pipelines swap Codex ↔ Gemini ↔ OpenCode ↔ Kimi without vendor-specific `configId` strings.
+   - **MCP fail-fast preflight:** before sending the first prompt, pipelines check `required_mcp_transports` against negotiated `mcp_capabilities` and `AcpProfileCfg::drops_mcp_servers` (e.g., Cline `3.0.77`), preventing silent tool-drop hallucinations.
+   - **Deliverable extraction:** pure helper separates interim tool chatter from the final deliverable (assistant text produced after the last tool call), feeding existing `crates/core/src/pipeline/verdict.rs` and `Finding` clustering rather than creating a parallel output format.
+
+6. **Cross-Agent `PortableHandoff` (`crates/core/src/handoff.rs` — extends existing `{handoff}` & `moves.rs`):**
+   - Pure `build_handoff(events: &[CanonicalEnvelope], opts: &HandoffOpts) -> PortableHandoff` enforces **`HandoffOpts::max_bytes`** (default `16 KiB` / `~4k` tokens) with deterministic priority truncation: (1) task goal + constraints, (2) final deliverable, (3) modified file list + `git diff --stat`, (4) last failing test snippet, (5) `BlobRef` pointers for large diffs — while **stripping raw `ThoughtDelta` reasoning** (obeying `orchestration.md` P4).
+   - Pairs chat events with optional workspace `git status --short` / `git diff --stat` ground truth (reusing `crates/daemon/src/git_diff.rs`) so shell-modified files (`cargo fmt`, codegen, `mv`) are never missed.
+   - Directly extends existing `{handoff}` (`A1`/`A2`) in `crates/daemon/src/pipelines.rs` (zero duplicate handoff plumbing), satisfies `O11` (`context = "fork/handoff:<step>"`) across **any** pair of the 13 agents (e.g., Codex → Gemini), and unlocks cross-node `MoveSession` fallback in `crates/daemon/src/moves.rs`.
+
+**Direct Closure of `docs/research/code-factory.md` §2.2 Phase B Items:**
+- **`B4` (cost & `runs --stats`) / `B5` (`max_usd`):** closed by `TokenUsage` + `PricingCatalog` (fixing `cost_usd == 0.0` on `agy` and `codex`).
+- **`B6` (no-progress stop):** closed by TDD-safe `LoopDetector`.
+- **`P4` (independent review) / `O11` (`fork`/`handoff`):** closed by `PortableHandoff` (stripping `ThoughtDelta`).
+- **`O4` (fleet-wide attention inbox):** wired directly from `PermissionRequest`, `ElicitationRequest`, `AuthRequired`, `LoopAborted`, and `BudgetExceeded`.
+
+### 3.7 Conformance & Drift Verification Harness
 
 1. **Offline Golden Conformance Suite (every PR, `< 5 ms`, zero subprocesses):**
    - Sanitized real CLI captures checked into `crates/core/tests/fixtures/acp/*.json` (all 13 agents).
    - `crates/core/tests/driver_conformance.rs` verifies:
-     - Flat `CanonicalEnvelope` manual `Deserialize` / `Serialize` (including out-of-order `"data"` before `"event"`, `scope_id`, zero-allocation `Box<RawValue>` `Ext`, and `IgnoredAny` → `Unknown`).
+     - Flat `CanonicalEnvelope` manual `Deserialize` / `Serialize` (including `ts_ms`, out-of-order `"data"` before `"event"`, `scope_id`, zero-allocation `Box<RawValue>` `Ext`, and `IgnoredAny` → `Unknown`).
      - Split-UTF-8 boundaries, strict-LF (`U+2028`/`U+2029`), `LineSplitter` `DiscardUntilNewline` recovery, and `shrink_to(16 KiB)` after an `> 8 MiB` line.
      - `DeltaCoalescer` grouping by `(scope_id, message_id)` & `TurnFingerprinter` `LoadReconciler` (chunking mismatch, repeated `"end_turn"`, `in_progress_turn == true` emitting `TurnReplace`, divergence emitting `FeedReset`).
      - `BlobSpillPolicy` spillover at `> 256 KiB` with UTF-8-safe previews & durable-before-emit ordering until `HostReply::BlobPersisted`.
      - `AcpDriver` `Initializing → V1 | V2` transition, `ExtCommand` round-trip, `cancel` + `permission_request` race, slow `4.5s` Vibe handshake tick, Goose `-32603` auth matcher, Auggie numeric `optionId` matching.
+     - **AI-engineering plane tests:** `TokenUsage` (`uncached_input_tokens` OpenAI/Gemini subtraction, `cache_hit_ratio` incl. `cache_write_tokens`, `UsageScope` `TurnDelta` vs `SessionCumulative`) + `PricingCatalog`, `PermissionPolicy` (allowlist-first default `AskHuman`, `read_only` auto-allow, opaque-input `AskHuman`, denylist → `AutoDeny`, `max_auto_scope`), `LoopDetector` (TDD edit reset & distinct `error_output_hash_64`, `can_steer == false` degradation, hard abort at 4 identical errors / 150 calls), `TurnErrorKind` classification, `drops_mcp_servers` fail-fast, and `PortableHandoff` (`max_bytes` priority truncation, `git_diff.rs` ground truth, raw `ThoughtDelta` stripped).
 2. **Periodic Live Drift Probe (manual / scheduled outside PR CI):**
    - `acp-lab/probe.py --phase handshake --diff-baseline` compares live CLI capabilities, flags, latencies, and auth error codes against checked-in baseline expectations.
 
@@ -800,13 +943,17 @@ Four concrete Rust contracts prevent architectural decay as new agents, ACP v2, 
 
 ## 5. Phased Implementation Roadmap (Waves 0–5)
 
+> **Prioritization note:** Wave 1 is split into a thin vertical slice (**Wave 1A**) and a non-blocking follow-up (**Wave 1B**) to reach live agents in 1–2 weeks. **`CodexAppServerDriver` (#927) is promoted to Wave 2B** (on `DedicatedPipe`) ahead of Generic ACP profiles and `MultiplexedPeer`. Wave 4–5 must **not** block shipping the 6 First-Class flagships (`claude`, `codex`, `agy`, `opencode`, `gemini`, `kimi`/`cursor`).
+
 | Wave | Scope | Key Files | Verification & Exit Criteria |
 |---|---|---|---|
-| **Wave 0** — Protocol, Flat `CanonicalEnvelope` & Sans-I/O `core` | `AgentKind::Acp`, `HeadlessTransport`, `cap::ACP`, `BlobRef`, `Request::SessionPrompt`, `Request::BlobPut`, `Request::BlobGet`, `PermissionDecision::SelectOption`, `SessionControl` variants (incl. `ExtCommand`); promote `sha2` to `[workspace.dependencies]`; `driver/common.rs` (`LineSplitter` + `DiscardUntilNewline` + `shrink_to`, `RpcCorrelationTable`, `DeltaCoalescer`, `TurnFingerprinter`, `BlobSpillPolicy`); `AcpProtocolState` (`Initializing → V1 \| V2`), `create_driver(transport, cfg)`, `DriverError` (`thiserror`), `SessionCapabilities`, flat `CanonicalEnvelope` (manual `Deserialize`, `scope_id`, `Box<RawValue>`, `IgnoredAny` → `Unknown`, `TurnReplace`); `TurnRecoveryState`; minimal `AcpProfileCfg`; `Feed::apply_event` + mixed-transport `"proto":"acp"` dispatch in `Feed::apply_for` | `Cargo.toml`, `crates/protocol/src/{agent,control,types,requests}.rs`, `crates/core/src/{acp.rs,driver/{mod,common,acp}.rs,profiles.rs,feed.rs,feed/acp.rs,backend/{acp,mod}.rs}`, `crates/core/tests/{fixtures/acp/*.json,driver_conformance.rs}` | `driver_conformance.rs` passes offline in `< 5 ms` across all 13 sanitized captures + out-of-order manual `Deserialize` / `IgnoredAny` + `scope_id` + `DiscardUntilNewline`/`shrink_to` + `DeltaCoalescer` + `TurnRecoveryState` partial-turn `TurnReplace` + `BlobSpillPolicy` + `AcpProtocolState` + mixed `stream-json`/`acp` `.log` replay via `Feed::apply_for` |
-| **Wave 1** — Single-Owner Shard Actor, `DriverMailbox`, `BlobStore`, `FsWorkerPool` & `WireRing` | **No `lock_order.rs` edit!** Single-owner `ShardSession::driver`, priority-separated `DriverMailbox` (`shutdown`/`tick` atomic, `host_replies[32]`, `commands[16]`), single-batch `driver_runtime.rs` (bounded coalesced pending FIFO `MAX_PENDING_SPILL_EVENTS = 256` / `4 MiB` for `SpillBlob` with `BlobFailed` unblock, `DeltaCoalescer`, `log.flush()` + `TurnRecoveryState` persist on semantic boundaries, direct `Feed::apply_event`), `SessionChannel::DedicatedPipe` aligned with `input.rs` (`InputQueue::reserve_up_to`, `MuxEntry::stalled_since`, `4 MiB` cap, `2 MiB` user soft limit, `2 MiB` RPC reserve, `STDIN_STALL_TIMEOUT_MS = 30s`, **never stop `stdout` `POLLIN`**), `BlobStore` (`<logs_dir>/<session>.blobs/`, active-session pin, `512 MiB` stopped-only GC) + `BlobGet`/`BlobPut` on `"rpc-io"`, `FsWorkerPool` (`2..=4` threads, `bounded(64)`, off-shard SHA-256), case-insensitive redacted `WireRing` (`256 KiB` RAM / `2 MiB` disk), `protoagent doctor` | `crates/daemon/src/{input.rs,channel.rs,driver_runtime.rs,blobs.rs,fs_workers.rs,registry.rs,manager/{spawn,reader,mod,watchdog}.rs,server/{dispatch,worker_pool}.rs}`, `crates/cli/src/main.rs` | Synthetic mock-ACP E2E proving strict FIFO, `HostReply`/`Shutdown` never starved by full `commands[16]`, deadlock-free `stdin` reserve (`reserve_up_to`) + `stalled_since` timeout under simultaneous `stdout`+`stdin` flood, `BlobPut`+`BlobGet` on `"rpc-io"`, zero dangling `BlobRef` on kill-9, `BlobFailed` (`ENOSPC`) FIFO unblock, off-shard SHA-256, case-insensitive `WireRing` redaction, and `inv_*.rs` |
-| **Wave 2** — Capability-Driven UI Feed + `ExtCardRenderer` + **Tier A (5 Agents)** | `AcpFeedStrategy` (strictly `SessionCapabilities`-driven, zero `match agent_kind`), `scope_id` grouping, `TurnReplace` & `FeedReset` handling, lazy `BlobGet` expansion & `BlobPut` attachments, bidirectional `ExtCardRenderer` + `FallbackExtCard` + `ExtCommand`, dynamic permission buttons, `Item::Plan`/`Elicitation`/`AuthRequired`, installed-binary grouping; enable **`agy`**, **`opencode`**, **`gemini`**, **`qwen`**, **`kimi`** (`enable_fs`/`enable_terminal = false`) | `crates/ui/src/app/term/feed_strategy.rs`, `crates/ui/src/views/feed/{ext,permission,items,init}.rs`, `crates/ui/src/modal/launch.rs`, `crates/cli/src/main.rs` | `scripts/ui-shots.sh` before/after snapshots for Plan/Auth/dynamic-permission/`FallbackExtCard`/`BlobRef`/subagent scope; Phase 2 live smoke test via `acp-lab` (`agy` & `opencode` immediately, `gemini`/`qwen`/`kimi` after login) |
-| **Wave 3** — Defense-in-Depth `host_callbacks` + **Tier B (6 Agents)** + Pipelines | Wire `HostCall::Fs*` onto `FsWorkerPool` (`cwd` + `additionalDirectories`, `read_only_workdir` write denial), **non-blocking `terminal/*` via `SandboxedCommand` + `setpgid(0, 0)` + `out-mux-<k>` + unified `reaper`/`ExitsState` (NOT `spawn_own`!)** (`4 MiB` × `8`), `elicitation/create`; enable **`cursor`**, **`cline`**, **`vibe`**, **`goose`/`goose-acp`**, **`copilot`**, **`auggie`**; wire headless pipeline steps (`run_step`) | `crates/daemon/src/host_callbacks.rs`, `crates/daemon/src/pipelines.rs`, `crates/core/src/profiles.rs` | Sandbox-escape unit tests (`..`, symlink escape, `read_only_workdir` denial), async `FsWorkerPool` non-blocking proof (sibling shard session unaffected during slow read), async terminal + zombie test (`inv_*`), pipeline E2E on mock ACP agent |
-| **Wave 4** — Hardened `MultiplexedPeer` + Non-ACP RPC (**#927 Codex** & Optional **Pi**) | `SessionChannel::MultiplexedPeer(SharedServerHandle)` keyed by `MultiplexKey`, JSON-RPC ID remapping (`"s{seq}:{id}"`), crash fanout via `ExitsState`, `IDLE_SERVER_TTL = 60s`; Sans-I/O `CodexAppServerDriver` (omitted `"jsonrpc"`, v2 schema, `thread/fork`, `turn/steer`, live diffs, approvals, subagent `scope_id`) + optional Sans-I/O `PiRpcDriver` (`agent_settled`, strict LF, `extension_ui_request`) | `crates/daemon/src/channel.rs`, `crates/core/src/driver/{codex_rpc.rs,pi_rpc.rs}`, `crates/core/src/backend/codex.rs` | Golden-frame tests from `schemas/codex/` + mock `pi --mode rpc`; multiplexed 2-session test sharing 1 PID + separate-PID test for mismatched `read_only_workdir`; ID-collision & shared-crash fanout tests |
+| **Wave 0** — Frozen Wire Contract, AI-Core Primitives & Sans-I/O `core` | `AgentKind::Acp`, `HeadlessTransport`, `cap::ACP`, `BlobRef`, `Request::SessionPrompt`, `Request::BlobPut`, `Request::BlobGet`, `PermissionScope`, `PermissionDecision::SelectOption`, `SessionControl` variants (incl. `Compact`, `ExtCommand`); promote `sha2` to `[workspace.dependencies]`; `crates/protocol/src/events.rs` (flat `CanonicalEnvelope` w/ manual `Deserialize`, `ts_ms`, `scope_id`, `Box<RawValue>`, `IgnoredAny` → `Unknown`, `TurnReplace`, `Compaction`, `SessionCapabilities` incl. `can_compact`, `TokenUsage`, `UsageScope`, `TurnErrorKind`); `driver/common.rs` (`LineSplitter` + `DiscardUntilNewline` + `shrink_to`, `RpcCorrelationTable`, `DeltaCoalescer`, `TurnFingerprinter`, `BlobSpillPolicy`); `AcpProtocolState` (`Initializing → V1 \| V2`), `create_driver(transport, cfg)`, `DriverError` (`thiserror`); `TurnRecoveryState`; minimal `AcpProfileCfg` (incl. `intents`, `drops_mcp_servers`); **AI-core:** `pricing.rs` (`PricingCatalog` — `B4`/`B5`), `policy.rs` (`PermissionPolicy`, `PolicyVerdict`), `driver/guard.rs` (`LoopDetector` — `B6`), `handoff.rs` (`PortableHandoff` — `P4`/`O11`); `Feed::apply_event` + mixed-transport `"proto":"acp"` dispatch in `Feed::apply_for` | `Cargo.toml`, `crates/protocol/src/{agent,control,types,requests,events}.rs`, `crates/core/src/{acp.rs,pricing.rs,policy.rs,handoff.rs,driver/{mod,common,acp,guard}.rs,profiles.rs,feed.rs,feed/acp.rs,backend/{acp,mod}.rs}`, `crates/core/tests/{fixtures/acp/*.json,driver_conformance.rs}` | `driver_conformance.rs` passes offline in `< 5 ms` across all 13 sanitized captures + `ts_ms` + out-of-order manual `Deserialize` / `IgnoredAny` + `scope_id` + `DiscardUntilNewline`/`shrink_to` + `DeltaCoalescer` + `TurnRecoveryState` partial-turn `TurnReplace` + `BlobSpillPolicy` + `AcpProtocolState` + mixed `stream-json`/`acp` replay + `PricingCatalog` / `PermissionPolicy` / `LoopDetector` / `TurnErrorKind` / `PortableHandoff` |
+| **Wave 1A** — Thin Vertical Slice (Daemon Core to Live Agents) | **No `lock_order.rs` edit!** Single-owner `ShardSession::driver`, priority-separated `DriverMailbox` (`shutdown`/`tick` atomic, `host_replies[32]`, `commands[16]`), `driver_runtime.rs` (`DeltaCoalescer`, `ts_ms` stamp, in-shard `PermissionPolicy` + `PricingCatalog` `max_usd` + `LoopDetector`, `log.flush()` + `TurnRecoveryState` persist on semantic boundaries, direct `Feed::apply_event`), `SessionChannel::DedicatedPipe` aligned with `input.rs` (`InputQueue::reserve_up_to`, `MuxEntry::stalled_since`, `4 MiB` cap, `2 MiB` user soft limit, `2 MiB` RPC reserve, `STDIN_STALL_TIMEOUT_MS = 30s`, **never stop `stdout` `POLLIN`**) | `crates/daemon/src/{input.rs,channel.rs,driver_runtime.rs,registry.rs,manager/{spawn,reader,mod,watchdog}.rs,server/dispatch.rs}`, `crates/cli/src/main.rs` | Synthetic mock-ACP E2E proving strict FIFO, `HostReply`/`Shutdown` never starved by full `commands[16]`, deadlock-free `stdin` reserve (`reserve_up_to`) + `stalled_since` timeout under simultaneous `stdout`+`stdin` flood, `PermissionPolicy` auto-allow, `LoopDetector` cancel, `max_usd` stop, and `inv_*.rs` |
+| **Wave 1B** — Out-of-Band Blobs, Async FS & Wire Diagnostics *(non-blocking PR)* | `BlobStore` (`<logs_dir>/<session>.blobs/`, active-session pin, `512 MiB` stopped-only GC) + `BlobGet`/`BlobPut` on `"rpc-io"`, `FsWorkerPool` (`2..=4` threads, `bounded(64)`, off-shard SHA-256), bounded coalesced pending FIFO (`MAX_PENDING_SPILL_EVENTS = 256` / `4 MiB`) for `SpillBlob` with `BlobFailed` unblock, case-insensitive redacted `WireRing` (`256 KiB` RAM / `2 MiB` disk) + `protoagent doctor` | `crates/daemon/src/{blobs.rs,fs_workers.rs,driver_runtime.rs,server/worker_pool.rs}`, `crates/cli/src/main.rs` | `BlobPut`+`BlobGet` on `"rpc-io"`, zero dangling `BlobRef` on kill-9, `BlobFailed` (`ENOSPC`) FIFO unblock, off-shard SHA-256, case-insensitive `WireRing` redaction, and `inv_*.rs` |
+| **Wave 2A** — UI Feed, `NeedItem` Inbox, Human Takeover, `preflight.rs` + **First-Class ACP (`agy`, `opencode`, `gemini`, `kimi`, `cursor`)** | `AcpFeedStrategy` (strictly `SessionCapabilities`-driven, zero `match agent_kind`), `scope_id` grouping, `TurnReplace` & `FeedReset` handling, lazy `BlobGet` expansion & `BlobPut` attachments, `FallbackExtCard`, dynamic permission buttons with `PermissionScope` risk badges, `Compaction` divider, `LoopDetector` banner, header token / `cache_hit_ratio` / estimated-`cost_usd` pill, `Item::Plan`/`Elicitation`/`AuthRequired`, **`NeedItem` Inbox (`O4`)**, **Human Takeover**, **`preflight.rs`** (binary/version/auth/MCP checks); enable **`agy`**, **`opencode`**, **`gemini`**, **`kimi`**, **`cursor`** (`enable_fs`/`enable_terminal = false`) | `crates/core/src/pipeline/preflight.rs`, `crates/ui/src/app/{runs.rs,term/feed_strategy.rs}`, `crates/ui/src/views/feed/{ext,permission,items,init}.rs`, `crates/ui/src/modal/launch.rs`, `crates/cli/src/main.rs` | `scripts/ui-shots.sh` before/after snapshots for Plan/Auth/dynamic-permission/`PermissionScope`/`Compaction`/cost-cache pill/`FallbackExtCard`/`BlobRef`/subagent scope/`NeedItem`; `preflight.rs` tests (`Outdated CLI` for `cursor-agent 2026.01.28`, `Login needed`); Phase 2 live smoke tests via `acp-lab` |
+| **Wave 2B** — Flagship **#927 `CodexAppServerDriver`** (`DedicatedPipe`) | Sans-I/O `CodexAppServerDriver` (omitted `"jsonrpc"`, v2 schema, `thread/fork`, `turn/steer`, live diffs, approvals, subagent `scope_id`, `uncached_input_tokens` subtraction) on `DedicatedPipe` — completes all 4 core product pillars (`claude`, `codex`, `opencode`, `agy` + `gemini`) ahead of Generic ACP! | `crates/core/src/driver/codex_rpc.rs`, `crates/core/src/backend/codex.rs` | Golden-frame tests from `schemas/codex/` + live smoke test after `codex login` |
+| **Wave 3** — Defense-in-Depth `host_callbacks`, AI Pipelines, `MoveSession` + **Generic ACP Profiles** | Wire `HostCall::Fs*` onto `FsWorkerPool` (`cwd` + `additionalDirectories`, `read_only_workdir` write denial), **non-blocking `terminal/*` via `SandboxedCommand` + `setpgid(0, 0)` + `out-mux-<k>` + unified `reaper`/`ExitsState` (NOT `spawn_own`!)** (`4 MiB` × `8`), `elicitation/create`; extend `pipelines.rs` (`required_mcp_transports` fail-fast, `ModelIntent`/`EffortTier`, `TurnErrorKind` retry/fallback, 80% compaction/handoff, `{handoff}`/`PortableHandoff`), `verdict.rs` deliverables, and `moves.rs` cross-node `PortableHandoff` fallback; enable Generic ACP profiles **`cline`**, **`vibe`**, **`goose`/`goose-acp`**, **`copilot`**, **`auggie`**, **`qwen`** | `crates/daemon/src/{host_callbacks.rs,pipelines.rs,moves.rs}`, `crates/core/src/{pipeline/verdict.rs,profiles.rs}` | Sandbox-escape unit tests (`..`, symlink escape, `read_only_workdir` denial), async `FsWorkerPool` non-blocking proof, async terminal + zombie test (`inv_*`), pipeline E2E (MCP fail-fast on Cline, `RateLimit` retry, `LoopAborted` escalation, `max_usd` cap, cross-agent `PortableHandoff`), cross-node `MoveSession` fallback test |
+| **Wave 4** — `MultiplexedPeer`, Optional **`PiRpcDriver`** & Rich `ExtCardRenderer`s | `SessionChannel::MultiplexedPeer(SharedServerHandle)` keyed by `MultiplexKey`, JSON-RPC ID remapping (`"s{seq}:{id}"`), crash fanout via `ExitsState`, `IDLE_SERVER_TTL = 60s`; optional Sans-I/O `PiRpcDriver` (`agent_settled`, strict LF, `extension_ui_request`); dedicated `ExtCardRenderer` widgets (`qwen/a2ui`, `vibe/review`, `_auggie/enhancePrompt` via `ExtCommand`) | `crates/daemon/src/channel.rs`, `crates/core/src/driver/pi_rpc.rs`, `crates/ui/src/views/feed/ext.rs` | Multiplexed 2-session test sharing 1 PID + separate-PID test for mismatched `read_only_workdir`; ID-collision & shared-crash fanout tests; mock `pi --mode rpc` tests; `ExtCommand` round-trip test |
 | **Wave 5** — PTY Hooks & Store Parity *(optional)* | `HookAdapter` implementations for Gemini (11), Qwen (23 Claude-compat w/ `agent_id`), Kimi (20 TOML), Cursor (21), Vibe (9 `hooks.toml`), Codex (14 TOML); `ConversationStore` / `MoveBundle` additions where demand warrants | `crates/core/src/backend/*.rs`, `crates/daemon/src/hooks.rs` | Per-agent hook fixture tests; skip Cline `--hooks-dir` until upstream fixes `CLINE_HOOKS_DIR` |
 
 ### Mandatory Validation Gate (Per Wave PR)
@@ -842,3 +989,44 @@ env -u CLAUDE_CODE_SESSION_ID ./scripts/ci.sh
 | **Orphan background daemon (`opencode serve --service`)** | Escapes session budgets & subreaper | Investigate/pass `--standalone` on `opencode acp` in Wave 2 live testing; document exact behavior if `acp` subcommand ignores it |
 | **Upstream protocol drift & blind wire debugging** | Silent parse failures or lost vendor extensions | `CanonicalEvent::Ext` (`Box<RawValue>`) + `SessionControl::ExtCommand` + `IgnoredAny` → `Unknown` + `AcpProtocolState` (`Initializing → V1 \| V2`); case-insensitive redacted `WireRing` (`256 KiB` RAM / `2 MiB` disk); `driver_conformance.rs` + `probe.py --diff-baseline` |
 | **Upstream CLI bugs & auth secret leakage** | Security inversion or leaked keys | Kimi `--auto` > `--yolo` & broken `kimi -r`; Cline unread `CLINE_HOOKS_DIR`, dropped `mcpServers`, yolo default (`non_bypass_args`); Codex omitted `"jsonrpc"`; Cursor `agentInfo: null`, separate `acp-sessions/`, no cursor param; Gemini `auto_edit`/`autoEdit` & `"[MODE_UPDATE]"`; Goose `-32603` auth matcher; Pi `U+2028`/`U+2029` & `agent_settled`; case-insensitive redaction before `WireRing` |
+| **Prompt-cache invalidation / broken `max_usd`** | 5–10× cost blowup; pipelines ignore budget cap | `CanonicalEnvelope::ts_ms` + structured `TokenUsage` (`cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens`) + `PricingCatalog::estimate_usd` (`cost_estimated: true` when CLI omits USD) |
+| **Semantic tool-thrashing loops** | Live process burns entire token budget on failing command | TDD-safe `LoopDetector` circuit breaker (16-call window keyed by `(tool_kind, input_hash, error_output_hash_64)`, reset on successful `Edit`/`Write`): soft auto-`Steer` (or `Notice` when `can_steer == false`) at 3 identical errors, hard `session/cancel` + `TurnErrorKind::LoopAborted` at 4 identical errors or 150 tool calls/turn |
+| **Overly broad `allow_always` scopes** | One click grants persistent wildcard shell execution | Typed `PermissionScope` risk badges in UI + pure `PermissionPolicy` (`read_only`, denylist, `max_auto_scope` never auto-selecting `WorkspacePersistent`) |
+| **Silent MCP drop hallucinations & cross-agent `fork` asymmetry** | Model invents missing tool data; `fork:<step>` fails across agents | `AcpProfileCfg::drops_mcp_servers` + pre-flight MCP transport check (fail fast before token 1); `PortableHandoff` (strips `ThoughtDelta`) enables any-to-any handoffs and fallback for `fork:<step>` |
+
+---
+
+## 7. Ecosystem Alignment: Code Factory, Protocol v3 (#774), & Out-of-Process Plugins
+
+`CanonicalEnvelope` (`crates/protocol/src/events.rs`) acts as the **single shared event bus** uniting agent adapters with `protoagent`'s three other strategic pillars — eliminating parallel protocols, duplicate DTOs, and plugin-runtime bloat.
+
+### 7.1 Protocol v3 (`#774` / `#809–#812`) Synergies
+
+- **One typed schema crate (`ARCH-01`):** Placing `CanonicalEnvelope`, `CanonicalEvent`, `SessionCapabilities`, `TokenUsage`, `UsageScope`, `TurnErrorKind`, and `PermissionScope` in `crates/protocol/src/events.rs` lets Protocol v3 Phase 4 (`#812`, optional `schemars` feature) publish one authoritative JSON Schema for `protoagent-ui`, external SDKs, future WebSocket/Web UI clients (Phase 5), and out-of-process Plugins with zero `protocol → core` dependency.
+- **Anti-HoL priority & compression:** Compact `CanonicalEnvelope` events (`<= 256 KiB` inline via `BlobRef`) ride Protocol v3's high-priority `high_tx` lane ahead of binary PTY chunks (`<= 32 KiB`), so `PermissionRequest`, `LoopAborted`, and `TurnEnd` stay millisecond-responsive over noisy SSH/TLS links while `zstd` compresses JSON/diff payloads 4–8×.
+- **Seamless binary blob upgrade:** `Request::BlobGet` and `Request::BlobPut` ship in Wave 1B as chunked v2 RPCs (`data_b64` under `MAX_FRAME = 4 MiB`) and transparently upgrade on Protocol v3 (`#810`) to binary streams (`FLAG_BINARY | FLAG_COMPRESSED | FLAG_FIN` on the low-priority lane) — zero base64 overhead, `zstd` compression, and zero HoL blocking against `high_tx`.
+
+### 7.2 Code Factory (`code-factory.md`, `FACTORY.md`, `orchestration.md`) Synergies
+
+- **Heterogeneous Creator-Verifier Split:** First-Class `claude` + `codex` (#927) + `agy` + `opencode` + `gemini` + `kimi` + `cursor` let one factory run write with one model family and fan out parallel `read_only_workdir` reviewers from distinct families into `verdict.rs` + `Finding` clustering → serial `Refinery`.
+- **In-place Human Takeover:** Because live headless steps stay attached to `SessionDriver` in `feed_pane`, taking over a step sends `SessionPrompt` or `Steer` directly to the running session with zero process restart (keeping PTY `--resume` as a fallback).
+- **Safe 24/7 autonomous operation:** `triggers.toml` + `Refinery` become safe for unattended runs thanks to `PricingCatalog` (`daily_max_usd` / `B4`–`B5`), TDD-safe `LoopDetector` (`B6`), allowlist-first `PermissionPolicy` (`orchestration.md` §7), and deterministic `TurnErrorKind` reactions (`RateLimit` backoff, `ProviderOverloaded` fallback, `ContextOverflow` compact/handoff).
+- **Proof-of-Work & Distributed Fleet (`node = "..."`):** `ts_ms`, `TokenUsage` (`cache_hit_ratio`, `cost_usd`), `TurnErrorKind`, and `verdict.rs` deliverables feed uniform Proof-of-Work PR reports across all 13 agents, while `Protocol v3` + `PortableHandoff` + `BlobStore` carry worktrees, diffs, and context cleanly across Mac ↔ remote Linux SSH nodes (`moves.rs`).
+
+### 7.3 Out-of-Process Plugin Architecture (Zero `dlopen`, Zero WASM, Zero Electron)
+
+No separate plugin runtime is needed: **`Protocol v3 + crates/protocol/src/events.rs (schemars) + ClientRole::Plugin + Ext/ExtCommand`** already forms a secure, language-agnostic plugin platform that works uniformly across all 13+ agents:
+
+| Plugin Tier | Integration Mechanism | Isolation & Safety | Example Use Cases |
+|---|---|---|---|
+| **1. Agent Plugins (Zero-Code)** | TOML file in `~/.protoagent/agents.d/` (`[acp]`) or external ACP shim | `SandboxPolicy` + `PermissionPolicy` | Any ACP Registry CLI or internal company agent in ~10 lines of TOML |
+| **2. Event & Automation Plugins** | Out-of-process **Protocol v3** clients (`UnixTransport` / `TcpTlsTransport`) with scoped **`ClientRole::Plugin`** token ACL (`ERR_DENIED` blocks `Trust`, `GithubMerge`, raw shell) | Separate OS process in any language (Python / TS / Go / Rust via `#812` `schemars`); crash never harms `protoagentd` | Slack/Telegram `NeedItem` approval bots, OTel/Langfuse trajectory & eval exporters, Jira/Sentry/PagerDuty triggers, custom spend dashboards |
+| **3. Policy & Verifier Plugins** | `trust.rs`-audited step scripts (`verdict.rs`) + optional fail-closed external hook for `PermissionPolicy` | SHA-snapshot in `trust.rs`; timeout/error = deny | Corporate compliance gates, secret scanners, hidden holdout tests (`B8`), custom PR checks |
+| **4. Declarative UI Surface Plugins** | Fixed declarative widget schema over `CanonicalEvent::Ext` (cards, tables, checklists, key-value metrics, action buttons → `SessionControl::ExtCommand`) | Zero foreign code inside `protoagent-ui`; native 60 FPS `iced`/`wgpu` + `docs/ui/SYSTEM.md` tokens | A2UI / MCP-App cards, custom review summaries, inline model benchmark panels |
+
+### 7.4 Master Ecosystem Rollout Order (4 Compounding Stages)
+
+1. **Stage 1 — Core Agents & AI Guardrails:** Wave 0 (`crates/protocol/src/events.rs` + AI-core primitives) → Wave 1A (thin single-owner daemon slice) → Wave 2A/2B (`agy`, `opencode`, `gemini`, `kimi`, `cursor` + **`codex` #927** + `NeedItem` + Human Takeover + `preflight.rs`).
+2. **Stage 2 — Autonomous Factory & Fleet Portability:** Wave 1B (`BlobStore`, `FsWorkerPool`, `WireRing`) + Wave 3 (`host_callbacks`, AI Pipelines, `MoveSession` fallback, Generic ACP profiles) + Code Factory P1/P2 (`Diff Viewer`, `Refinery`, `triggers.toml`, `StepCache`).
+3. **Stage 3 — Protocol v3 (`#809–#812`):** `MuxV3`, `zstd`, `TcpTlsTransport`, **`ClientRole::Plugin`** ACL, `schemars` JSON Schema generation, and binary `BlobGet`/`BlobPut` streaming.
+4. **Stage 4 — Plugin Ecosystem:** Publish JSON Schemas from `crates/protocol`, ship thin Python/TS SDKs plus two reference plugins (OTel/eval exporter + `NeedItem` chat bot), and add declarative `Ext` UI cards.
