@@ -2,10 +2,11 @@
 //! (`~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`).
 
 use super::{Activity, ModelUsage, Origin, Step, Subagent, Turn, Usage};
+use crate::backend::ActivityInputs;
 use crate::command_tracker::CommandTracker;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const CLIP: usize = 140;
 
@@ -598,64 +599,66 @@ pub fn read(data: &str) -> Activity {
     scanner.finish()
 }
 
+/// `<data_dir>` and the subagents of the `agy` session whose transcript is at
+/// `<data_dir>/brain/<parent_id>/.system_generated/logs/transcript.jsonl`.
+fn children_of(transcript_path: &Path) -> Option<(&Path, Vec<crate::detect::AgySubagent>)> {
+    let parent_dir = transcript_path
+        .parent() // logs
+        .and_then(Path::parent) // .system_generated
+        .and_then(Path::parent)?;
+    let parent_id = parent_dir.file_name()?.to_str()?;
+    let data_dir = parent_dir.parent()?.parent()?;
+    let db = data_dir.join("conversation_summaries.db");
+    let children = crate::detect::agy_subagents(&db.to_string_lossy(), parent_id);
+    Some((data_dir, children))
+}
+
+fn child_transcript(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir
+        .join("brain")
+        .join(id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl")
+}
+
 /// Paths of subagent `transcript.jsonl` files for an `agy` parent transcript, so caches
 /// invalidate when a subagent spawns or writes.
-pub(crate) fn subagent_transcript_paths(transcript_path: &Path) -> Vec<std::path::PathBuf> {
-    let Some(parent_dir) = transcript_path
-        .parent()
-        .and_then(Path::parent)
-        .and_then(Path::parent)
-    else {
+pub(crate) fn subagent_transcript_paths(transcript_path: &Path) -> Vec<PathBuf> {
+    let Some((data_dir, children)) = children_of(transcript_path) else {
         return Vec::new();
     };
-    let Some(parent_id) = parent_dir.file_name().and_then(|s| s.to_str()) else {
-        return Vec::new();
-    };
-    let Some(data_dir) = parent_dir.parent().and_then(Path::parent) else {
-        return Vec::new();
-    };
-    let db = data_dir.join("conversation_summaries.db");
-    crate::detect::agy_subagents(&db.to_string_lossy(), parent_id)
-        .into_iter()
-        .map(|c| {
-            data_dir
-                .join("brain")
-                .join(c.id)
-                .join(".system_generated")
-                .join("logs")
-                .join("transcript.jsonl")
-        })
+    children
+        .iter()
+        .map(|c| child_transcript(data_dir, &c.id))
         .collect()
+}
+
+/// The transcripts, plus the subagents' state: it changes in the database with no transcript
+/// write. The database file itself is no input: every `agy` session writes it.
+pub(crate) fn activity_inputs(transcript_path: &Path) -> ActivityInputs {
+    let mut inputs = ActivityInputs {
+        files: vec![transcript_path.to_path_buf()],
+        ..Default::default()
+    };
+    if let Some((data_dir, children)) = children_of(transcript_path) {
+        for c in children {
+            inputs.files.push(child_transcript(data_dir, &c.id));
+            inputs.subagents.push((c.title, c.running));
+        }
+    }
+    inputs
 }
 
 /// Child (subagent) runs of an `agy` session whose transcript is at
 /// `<data_dir>/brain/<parent_id>/.system_generated/logs/transcript.jsonl`.
 pub fn subagents(transcript_path: &Path) -> Vec<Subagent> {
-    // brain/<parent_id>/.system_generated/logs/transcript.jsonl
-    let Some(parent_dir) = transcript_path
-        .parent() // logs
-        .and_then(Path::parent) // .system_generated
-        .and_then(Path::parent)
-    else {
+    let Some((data_dir, children)) = children_of(transcript_path) else {
         return Vec::new();
     };
-    let Some(parent_id) = parent_dir.file_name().and_then(|s| s.to_str()) else {
-        return Vec::new();
-    };
-    let Some(data_dir) = parent_dir.parent().and_then(Path::parent) else {
-        return Vec::new();
-    };
-    let db = data_dir.join("conversation_summaries.db");
-    let db_str = db.to_string_lossy();
-    let children = crate::detect::agy_subagents(&db_str, parent_id);
     let mut out = Vec::with_capacity(children.len());
     for child in children {
-        let child_tr = data_dir
-            .join("brain")
-            .join(&child.id)
-            .join(".system_generated")
-            .join("logs")
-            .join("transcript.jsonl");
+        let child_tr = child_transcript(data_dir, &child.id);
         let kind = match (child.is_swarm, child.agent_name.is_empty()) {
             (true, false) => format!("swarm · {}", child.agent_name),
             (true, true) => "swarm".into(),

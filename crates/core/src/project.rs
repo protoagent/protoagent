@@ -937,28 +937,35 @@ pub fn activity(home: &Path, path: &str, key: &str) -> Result<Option<crate::acti
 }
 
 /// `activity::read_for` of the transcript at `path`, incrementally updated when the main
-/// transcript grows and refreshing only subagents when only subagent files change.
+/// transcript grows and refreshing only subagents when only their files or state change.
 fn cached_activity(
     path: &std::path::Path,
     kind: crate::agent::AgentKind,
 ) -> Option<crate::activity::Activity> {
     use crate::activity::{Activity, ActivityStream};
+    use crate::backend::ActivityInputs;
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
     // (mtime, size) of the main file and each subagent's: a subagent writes only its own
     type Stamps = Vec<Option<(std::time::SystemTime, u64)>>;
     struct Entry {
         seen: Stamps,
+        subagents: Vec<(String, bool)>,
         stream: ActivityStream,
         feed: Option<Activity>,
         used: Instant,
     }
     type Cache = HashMap<(std::path::PathBuf, crate::agent::AgentKind), Arc<Mutex<Entry>>>;
     static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
-    let files = crate::backend::backend(kind)
-        .transcript()
-        .map_or_else(|| vec![path.to_path_buf()], |t| t.activity_files(path));
-    let stamps: Stamps = files
+    let inputs = crate::backend::backend(kind).transcript().map_or_else(
+        || ActivityInputs {
+            files: vec![path.to_path_buf()],
+            ..Default::default()
+        },
+        |t| t.activity_inputs(path),
+    );
+    let stamps: Stamps = inputs
+        .files
         .iter()
         .map(|p| {
             let m = std::fs::metadata(p).ok()?;
@@ -980,6 +987,7 @@ fn cached_activity(
         Arc::clone(cache.entry(key).or_insert_with(|| {
             Arc::new(Mutex::new(Entry {
                 seen: Stamps::new(),
+                subagents: Vec::new(),
                 stream: ActivityStream::for_kind(kind),
                 feed: None,
                 used: Instant::now(),
@@ -988,7 +996,7 @@ fn cached_activity(
     };
     let mut e = entry.lock().unwrap();
     e.used = Instant::now();
-    if e.seen == stamps {
+    if e.seen == stamps && e.subagents == inputs.subagents {
         if let Some(feed) = &e.feed {
             return Some(feed.clone());
         }
@@ -997,6 +1005,7 @@ fn cached_activity(
         if let Some(mut feed) = e.feed.clone() {
             feed.subagents = crate::activity::subagents_for(kind, path);
             e.seen = stamps;
+            e.subagents = inputs.subagents;
             e.feed = Some(feed.clone());
             return Some(feed);
         }
@@ -1004,6 +1013,7 @@ fn cached_activity(
     let mut feed = e.stream.update_file(path)?;
     feed.subagents = crate::activity::subagents_for(kind, path);
     e.seen = stamps;
+    e.subagents = inputs.subagents;
     e.feed = Some(feed.clone());
     Some(feed)
 }
@@ -1403,6 +1413,38 @@ mod tests {
         drop(f);
         assert_eq!(texts(), ["one", "two"], "an append in the same mtime");
         std::fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    /// An `agy` subagent starts and stops in the database, with no write to any transcript.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn activity_cache_notices_agy_subagent_state() {
+        let root = std::env::temp_dir().join(format!("pa-agy-acache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let path = root.join("brain/p/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+        let line = r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-11-29T05:00:00Z","content":"go"}"#;
+        std::fs::write(&path, format!("{line}\n")).expect("write");
+        let conn = rusqlite::Connection::open(root.join("conversation_summaries.db")).expect("db");
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT, title TEXT, preview TEXT, last_modified_time TEXT,
+                status TEXT, agent_name TEXT, parent_conversation_id TEXT, killed INTEGER,
+                not_fully_idle INTEGER, group_id TEXT
+            );
+            INSERT INTO conversation_summaries VALUES
+                ('c', 'Child', '', '2026-11-29 05:00:04+00:00', 'CASCADE_RUN_STATUS_IDLE', '', 'p', 0, 1, '');",
+        )
+        .expect("schema");
+        let finished = || -> Vec<bool> {
+            let feed = cached_activity(&path, crate::agent::AgentKind::Agy).expect("feed");
+            feed.subagents.iter().map(|s| s.finished).collect()
+        };
+        assert_eq!(finished(), [false], "waits for its own subagents");
+        conn.execute_batch("UPDATE conversation_summaries SET not_fully_idle = 0")
+            .expect("update");
+        assert_eq!(finished(), [true]);
+        std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
     /// A summary is due for a quiet transcript, not again for the same one, not while written.
