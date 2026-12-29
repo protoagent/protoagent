@@ -253,6 +253,27 @@ project: committed files stay readable through git. Do not print the checks, sin
 failed step goes to the agent as feedback. Details and limits:
 [`components/pipeline.md`](components/pipeline.md) §3.6.
 
+### Steps on another node (`node`)
+
+```toml
+[[step]]
+id = "ui-shots"
+run = "scripts/ui-shots.sh --out shots"
+node = "mac-mini"        # id from `protoagent node ls`
+```
+
+The step gets the run's worktree with its uncommitted changes, runs on the node with the node's own
+profiles, sandbox and keys, and its changes come back. You need:
+
+- a connected node: the UI keeps its tunnel up. Without it the run pauses with
+  ``node `mac-mini` tunnel is not connected``: connect and press Retry;
+- a checkout with the same `origin` in the node's recent projects;
+- the same or a newer protoagent there.
+
+Watch the output and answer permission questions on the node: the step is a run of that project. `.env`,
+`.env.local` and `.env.proto` are not sent, so put the keys the step needs on the node. Details:
+[`components/fleet.md`](components/fleet.md), "Pipeline steps on another node".
+
 ### GitHub token for trusted steps
 
 Keep the `gh` token in a separate file readable only by explicitly trusted `sandbox = false`

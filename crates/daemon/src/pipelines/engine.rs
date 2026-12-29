@@ -1,9 +1,10 @@
 //! Single-threaded pipeline state machine driver (`Engine`).
 
+use super::transport::{on_node, Ended, Polled};
 use super::workers::{
     CleanupJob, CleanupPool, CreateStepJob, DeleteJob, Done, StepJob, StepPool, WriteFeedbackJob,
 };
-use super::{read_run, Msg};
+use super::{read_run, Msg, NODE_AWAY, NODE_POLL};
 use crate::manager::Manager;
 use crate::registry::Status;
 use crossbeam_channel::{unbounded, Receiver, Sender, TrySendError};
@@ -79,6 +80,17 @@ struct IdleTrack {
     handled_turn: Option<u64>,
 }
 
+/// Polling of one step on another node.
+#[derive(Default)]
+struct NodePoll {
+    /// a `PollNode` job is under way
+    busy: bool,
+    /// end of the last job
+    at: Option<Instant>,
+    /// since when `Polled::Lost` is all it gives
+    away: Option<Instant>,
+}
+
 fn file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
     let md = std::fs::metadata(path).ok()?;
     Some((md.modified().ok()?, md.len()))
@@ -128,14 +140,19 @@ pub(super) struct Engine {
     /// internal completion channel (unbounded: bounded by `active` + `deleting` workers)
     done_rx: Receiver<Done>,
     steps: StepPool,
+    /// the same for steps on other nodes: a slow link must not hold up the steps of this machine
+    node_steps: StepPool,
     cleanup: CleanupPool,
+    /// the running steps on other nodes, by assignment
+    node_polls: HashMap<String, NodePoll>,
 }
 
 impl Engine {
     pub(super) fn new(m: Arc<Manager>) -> Self {
         let runs_json = m.reg.home.join("runs.json");
         let (done_tx, done_rx) = unbounded();
-        let steps = StepPool::new(Arc::clone(&m), done_tx.clone());
+        let steps = StepPool::new("engine-step", Arc::clone(&m), done_tx.clone());
+        let node_steps = StepPool::new("engine-node", Arc::clone(&m), done_tx.clone());
         let cleanup = CleanupPool::new(Arc::clone(&m), done_tx);
         Self {
             m,
@@ -155,7 +172,9 @@ impl Engine {
             runs_json,
             done_rx,
             steps,
+            node_steps,
             cleanup,
+            node_polls: HashMap::new(),
         }
     }
 
@@ -285,6 +304,10 @@ impl Engine {
                 })
                 .collect();
             for (assignment, had_pending_input) in running_members {
+                if on_node(&assignment).is_some() {
+                    self.poll_node(&path, assignment);
+                    continue;
+                }
                 // a few fields, not a clone of the whole `SessionInfo`
                 let (ev, alive, idle, waiting, turn_seq) = match self.m.reg.get(&assignment) {
                     Ok(s) => {
@@ -340,6 +363,134 @@ impl Engine {
             self.meter(&path);
         }
         self.meter_settling();
+    }
+
+    /// Asks a worker to look at a step on another node when it is due.
+    fn poll_node(&mut self, path: &Path, assignment: String) {
+        let Some(run) = self.active.get(path) else {
+            return;
+        };
+        let Some(i) = (run.steps.iter()).position(|s| s.state.assignment() == Some(&assignment))
+        else {
+            return;
+        };
+        let poll = self.node_polls.entry(assignment.clone()).or_default();
+        if poll.busy || poll.at.is_some_and(|t| t.elapsed() < NODE_POLL) {
+            return;
+        }
+        let job = StepJob::PollNode {
+            path: path.to_path_buf(),
+            assignment,
+            run_dir: PathBuf::from(pipeline::run_dir(run)),
+            step_id: run.pipeline.steps[i].id.clone(),
+        };
+        // a full queue: the next tick asks again
+        poll.busy = self.node_steps.send(job).is_ok();
+    }
+
+    fn on_node_polled(&mut self, path: &Path, assignment: String, polled: Polled) {
+        let running = self.active.get(path).is_some_and(|r| {
+            r.steps.iter().any(
+                |s| matches!(&s.state, StepState::Running { assignment: a, .. } if *a == assignment),
+            )
+        });
+        if !running {
+            self.node_polls.remove(&assignment);
+            // its result may have come in while the step was ended here: then nothing is left there
+            self.dispatch_stop(assignment);
+            return;
+        }
+        let spend = |reading| Event::Spend {
+            assignment: assignment.clone(),
+            reading,
+        };
+        match polled {
+            Polled::Working { waiting, spent } => {
+                self.node_polls.insert(
+                    assignment.clone(),
+                    NodePoll {
+                        at: Some(Instant::now()),
+                        ..Default::default()
+                    },
+                );
+                self.feed(path, spend(spent));
+                self.feed(
+                    path,
+                    Event::Session {
+                        assignment,
+                        alive: true,
+                        idle: false,
+                        waiting,
+                        exit_code: None,
+                    },
+                );
+            }
+            Polled::Lost(reason) => {
+                let poll = self.node_polls.entry(assignment.clone()).or_default();
+                poll.busy = false;
+                poll.at = Some(Instant::now());
+                if poll.away.get_or_insert_with(Instant::now).elapsed() < NODE_AWAY {
+                    return;
+                }
+                self.node_polls.remove(&assignment);
+                self.feed(path, Event::Blocked { assignment, reason });
+            }
+            Polled::Broken(reason) => {
+                self.node_polls.remove(&assignment);
+                self.capture_tree(path);
+                self.feed(
+                    path,
+                    Event::Blocked {
+                        assignment: assignment.clone(),
+                        reason,
+                    },
+                );
+                self.dispatch_stop(assignment);
+            }
+            Polled::Ended { how, spent } => {
+                self.node_polls.remove(&assignment);
+                self.feed(path, spend(spent));
+                self.close_node_step(path, &assignment, how);
+                self.dispatch_stop(assignment);
+            }
+        }
+    }
+
+    /// Closes a step whose result has come from its node, as its session here would have.
+    fn close_node_step(&mut self, path: &Path, assignment: &str, how: Ended) {
+        self.capture_tree(path);
+        self.capture_unverified(path, assignment);
+        let a = || assignment.to_string();
+        let rejected = how.verdict.as_ref().is_some_and(|v| !v.ok);
+        if let Some(verdict) = how.verdict {
+            self.feed(
+                path,
+                Event::Verdict {
+                    assignment: a(),
+                    verdict,
+                },
+            );
+        }
+        let is_run = self.active.get(path).is_some_and(|r| {
+            (r.steps.iter().zip(&r.pipeline.steps)).any(|(s, p)| {
+                s.state.assignment() == Some(assignment) && matches!(p.kind, StepKind::Run { .. })
+            })
+        });
+        let ev = match how.failed {
+            Some(reason) if !rejected => Event::Blocked {
+                assignment: a(),
+                reason,
+            },
+            None if is_run => Event::Session {
+                assignment: a(),
+                alive: false,
+                idle: false,
+                waiting: false,
+                exit_code: Some(0),
+            },
+            _ => Event::Handoff { assignment: a() },
+        };
+        self.feed(path, ev);
     }
 
     /// Asks a step worker to read the run's meters when they are due.
@@ -962,6 +1113,7 @@ impl Engine {
     }
 
     fn dispatch_stop(&mut self, assignment: String) {
+        self.node_polls.remove(&assignment);
         if !self.stopping.insert(assignment.clone()) {
             return; // the stop under way takes it down
         }
@@ -1176,6 +1328,8 @@ impl Engine {
                         } else {
                             run.pipeline.steps[step].sandbox
                         },
+                        remote: (run.pipeline.steps[step].node.clone())
+                            .map(|node| (node, pipeline::hand_over(run, step))),
                         spec,
                     })),
                     String::new(),
@@ -1240,7 +1394,11 @@ impl Engine {
             }
             _ => return StartOutcome::Skipped,
         };
-        if let Err(e) = self.steps.send(job) {
+        let pool = match &job {
+            StepJob::CreateStep(j) if j.remote.is_some() => &mut self.node_steps,
+            _ => &mut self.steps,
+        };
+        if let Err(e) = pool.send(job) {
             dwarn!("engine", "{}: step worker queue: {e}", path.display());
             self.feed(
                 path,
@@ -1267,6 +1425,11 @@ impl Engine {
         self.drain_pending_stops();
         match done {
             Done::Metered { path, readings } => self.on_metered(&path, readings),
+            Done::NodePolled {
+                path,
+                assignment,
+                polled,
+            } => self.on_node_polled(&path, assignment, polled),
             Done::Stopped(assignment) => {
                 self.stopping.remove(&assignment);
                 // a step that waited for this stop to open its session again
@@ -1368,6 +1531,9 @@ impl Engine {
                                 .queued
                                 .push_front(Action::OpenStep { step, assignment });
                             self.continue_flight(&path, flight.queued);
+                        } else if on_node(&assignment).is_some() {
+                            // the run is over, and the node has started it already
+                            self.dispatch_stop(assignment);
                         }
                     }
                     Err(e) => {
@@ -1560,7 +1726,8 @@ fn meter_job(path: &Path, run: &Run) -> Option<StepJob> {
             .into_iter()
             .flatten()
         {
-            if !sessions.iter().any(|(x, _)| *x == a) {
+            // a node tells the spend of its step itself
+            if on_node(&a).is_none() && !sessions.iter().any(|(x, _)| *x == a) {
                 sessions.push((a, pipeline::headless(run, i)));
             }
         }

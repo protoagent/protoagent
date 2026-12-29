@@ -4,7 +4,8 @@
 
 use protoagent_core::pipeline::metrics::aggregate;
 use protoagent_core::pipeline::{
-    next, render_prompt, Action, Event, Pipeline, Run, RunState, Step, StepKind, StepRun, StepState,
+    hand_over, next, render_prompt, Action, Event, Pipeline, Run, RunState, Step, StepKind,
+    StepRun, StepState,
 };
 use protoagent_core::roles::Role;
 use std::time::Duration;
@@ -27,6 +28,7 @@ fn step(id: &str, kind: StepKind) -> Step {
         model: None,
         cacheable: false,
         holdout_dir: None,
+        node: None,
     }
 }
 
@@ -1478,6 +1480,7 @@ fn parallel_group_fans_out_waits_for_join_and_aggregates_handoffs_and_findings()
         model: Some("opus".into()),
         cacheable: false,
         holdout_dir: None,
+        node: None,
     };
     let r = new_run(vec![a0, a1, fix]);
     let (r, acts) = next(&r, &Event::Recover);
@@ -2171,4 +2174,123 @@ fn a_failed_command_is_no_progress_only_on_the_same_tree() {
     assert_eq!((r.state, r.steps[0].attempt), (RunState::Running, 2));
     let r = round(&r, "t2");
     assert_eq!((r.state, r.steps[0].attempt), (RunState::Paused, 2));
+}
+
+/// A step on another node has no session here to reopen: every pass is created anew, and no
+/// message waits for it.
+#[test]
+fn a_step_on_a_node_starts_anew_after_a_return_and_a_retry() {
+    let on_gpu = |mut s: Step| {
+        s.node = Some("gpu".into());
+        s
+    };
+    let mut r = new_run(vec![
+        on_gpu(agent("code")),
+        on_gpu(on_fail(cmd("test", "make"), "code", 1)),
+    ]);
+    r.steps[0].state = StepState::Done {
+        assignment: Some("gpu:t1".into()),
+        ended_at: T0.into(),
+    };
+    r.steps[1].state = StepState::Running {
+        assignment: "gpu:t2".into(),
+        since: T0.into(),
+    };
+    r.steps[0].spend.seen_usd = 1.0;
+    r.cursor = 1;
+    let (r, acts) = next(
+        &r,
+        &Event::Blocked {
+            assignment: "gpu:t2".into(),
+            reason: "exit code 1".into(),
+        },
+    );
+    assert_eq!(r.cursor, 0);
+    assert_eq!(r.steps[0].state, StepState::Pending);
+    assert_eq!(r.steps[0].spend.seen_usd, 0.0, "a new session, a new meter");
+    assert!(r.steps.iter().all(|s| s.pending_input.is_none()), "{r:?}");
+    assert!(
+        matches!(
+            &acts[..],
+            [
+                Action::WriteFeedback { step: 0, .. },
+                Action::Stop { assignment },
+                Action::CreateStep { step: 0, .. }
+            ] if assignment == "gpu:t1"
+        ),
+        "{acts:?}"
+    );
+
+    // Retry of a step that failed there
+    let (r, _) = next(
+        &r,
+        &Event::Blocked {
+            assignment: String::new(),
+            reason: "node `gpu` tunnel is not connected".into(),
+        },
+    );
+    assert_eq!(r.state, RunState::Paused);
+    let (r, acts) = next(&r, &Event::Retry);
+    assert_eq!(r.steps[0].state, StepState::Pending);
+    assert!(
+        matches!(&acts[..], [Action::CreateStep { step: 0, .. }]),
+        "{acts:?}"
+    );
+}
+
+#[test]
+fn hand_over_carries_the_work_and_no_path_of_this_machine() {
+    let mut r = new_run(vec![
+        agent("plan"),
+        on_fail(agent("code"), "plan", 2),
+        gate("ok"),
+    ]);
+    r.pipeline.steps[1].node = Some("gpu".into());
+    r.pipeline.steps[1].requires = vec!["plan".into()];
+    r.steps[0].state = StepState::Done {
+        assignment: Some("a1".into()),
+        ended_at: T0.into(),
+    };
+    let sent = hand_over(&r, 1).expect("an agent step");
+    assert_eq!((sent.steps.len(), sent.pipeline.steps.len()), (1, 1));
+    let s = &sent.pipeline.steps[0];
+    assert_eq!((s.node.clone(), s.on_fail.clone()), (None, None));
+    assert!(s.requires.is_empty());
+    let StepKind::Agent { prompt, args, .. } = &s.kind else {
+        panic!("{s:?}");
+    };
+    assert_eq!(args, &["--model", "opus"]);
+    assert_eq!(
+        prompt,
+        "Task {run_dir}/task.md; prev {run_dir}/handoff-plan.md; fb "
+    );
+    let json = serde_json::to_string(&sent).unwrap();
+    assert!(!json.contains("/w"), "{json}");
+    // the node fills in its own run directory, and the contract
+    let there = Run {
+        id: "t1".into(),
+        workdir: "/node".into(),
+        ..sent
+    };
+    let p = render_prompt(&there, 0);
+    assert!(
+        p.starts_with("Task /node/.protoagent/runs/t1/task.md; prev /node/"),
+        "{p}"
+    );
+    assert!(
+        p.contains("/node/.protoagent/runs/t1/handoff-code.md"),
+        "{p}"
+    );
+
+    // a template without {feedback} still gets it: no session here can be told
+    if let StepKind::Agent { prompt, .. } = &mut r.pipeline.steps[1].kind {
+        *prompt = "Do it".into();
+    }
+    r.steps[1].attempt = 2;
+    let again = hand_over(&r, 1).unwrap();
+    let StepKind::Agent { prompt, .. } = &again.pipeline.steps[0].kind else {
+        panic!();
+    };
+    assert!(prompt.contains("{run_dir}/feedback-code-2.md"), "{prompt}");
+    assert!(hand_over(&r, 2).is_none(), "a gate stays here");
 }

@@ -93,3 +93,8 @@ its lessons wait for a human merge but already apply.
   that source. #937 read "finished" from agy's database behind a cache keyed on transcript files.
 - The owner orders a merge that needs a human: finish conflicts, checks and review first, then ask once,
   naming the PRs. After the answer fetch again: merge if the tree hash equals the tested one, else retest.
+- Waiting for the macOS job of the first PR: trial-merge the rest of the queue on a detached head and
+  run the checks there. After each merge compare `origin/main^{tree}` with the tested tree hash; equal
+  means no retest.
+- A PR that shows a state derived from a transcript: check its fixture against a real one. #943 took a
+  `tool_result` as the end of a subagent; a background `Agent` gets one at launch.

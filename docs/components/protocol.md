@@ -25,7 +25,7 @@ replies `HelloAck{proto, server}`. `proto != PROTO_VERSION` (2) → ack with
 
 `HelloAck.caps` (optional, since #614): which of the requests named in
 `protoagent_protocol::cap` this daemon knows — including `assignments`, `linear`, `hook`,
-`read_file`, `write_file`, `move_read_packed`, `watch_delta`, `project_secrets`, `node_config`, `handoff_verdict`, `run_replay`, etc. (see `cap::ALL`). Absent (an older daemon) means "unknown": the client sends the request and falls
+`read_file`, `write_file`, `move_read_packed`, `watch_delta`, `project_secrets`, `node_config`, `handoff_verdict`, `run_replay`, `step_start`, etc. (see `cap::ALL`). Absent (an older daemon) means "unknown": the client sends the request and falls
 back on `is_unknown_request`. Present, a missing `cap` name means the daemon lacks that request:
 `Connection::lacks(cap)` lets the client take its fallback without sending it. The list covers
 only names defined in `cap`; it says nothing about other requests. Other `is_unknown_request`
@@ -89,6 +89,9 @@ move_write {token, name, off, data}  // write chunk of package file on target no
 move_read_packed {token, name, off}  // ≤ MOVE_CHUNK_PACKED (2 MB) bytes of package file: deflate + base64 (pack_chunk)
 move_write_packed {token, name, off, data} // move_write with data from pack_chunk (cap `move_read_packed`)
 move_import {workdir, package}       // final step on target: unpack, start; new assignment
+step_start {package}                 // run a pipeline step for another node: StepPackage {token, remote, head, snapshot, run}, files sent before with move_write (cap `step_start`; fleet.md)
+step_poll {token}                    // StepReport {phase: working|done|failed, waiting?, reason?, verdict?, cost_usd, input, output, files?}; files → move_read
+step_drop {token, discard?}          // the asking node is done: delete the step's run and worktree (discard) or only abort it
 watch                                // connect → SessionsUpdate stream (legacy full-list)
 watch_delta                          // connect → WatchDeltaFrame stream (cap `watch_delta`)
 attach  {name, after_off, feed?, mode?} // connect → output stream (mode: interactive|read_only|follow; omitted when interactive)

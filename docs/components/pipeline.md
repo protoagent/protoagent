@@ -36,7 +36,6 @@ it is visible in the built-in terminal, can be attached to, and survives a daemo
 - auto-deploy; auto-merge is not an engine feature: it is handled by the `pr-merge` pipeline (FACTORY §5.3);
 - adding, removing, and reordering steps in the UI (a step's fields are editable, §8);
 - cost of agents that report none (§4.2);
-- steps on other fleet nodes;
 - opencode in an `agent` step (§11).
 
 ---
@@ -52,12 +51,13 @@ it is visible in the built-in terminal, can be attached to, and survives a daemo
 | Trust | `core/src/pipeline/trust.rs` |
 | Step cache: `CacheKey`, `StepCache` | `core/src/pipeline/cache.rs` |
 | Unverified checks: report format, reading it | `core/src/pipeline/unverified.rs`, `daemon/src/pipelines/report.rs` |
+| Steps on another node: sending and taking back, the node's side | `daemon/src/pipelines/transport.rs`, `daemon/src/pipelines/received.rs` |
 | Retro metrics `aggregate` | `core/src/pipeline/metrics.rs` |
 | Requests, engine thread, watcher | `daemon/src/pipelines.rs` |
 | Step assignments (`assignment_new_step`), `sh` profile | `daemon/src/assignments.rs`, `core/src/profiles.rs` |
 | Protocol, CLI | `protocol/src/lib.rs`, `cli/src/main.rs` |
 | UI: graph, run screen, needs-me | `ui/src/pipeline_view.rs`, `ui/src/views/run.rs`, `ui/src/app/runs.rs`, `ui/src/views/queue.rs` |
-| Tests | `core/tests/fixtures/pipeline/`, `core/tests/pipeline_metrics.rs`, `daemon/tests/pipeline.rs` |
+| Tests | `core/tests/fixtures/pipeline/`, `core/tests/pipeline_metrics.rs`, `daemon/tests/pipeline.rs`, `daemon/tests/pipeline_node.rs` |
 
 ---
 
@@ -134,7 +134,9 @@ Exactly one of `role` / `agent` / `run` / `gate` specifies the step kind.
 - `cacheable = true` — agent, role and run steps, off by default: a pass is reused by later runs
   (§4.3); on a gate it is a `CacheableGate` error;
 - `sandbox = true|false` — **implemented** (O1b/A5): overrides the profile's `sandbox: Option<bool>`;
-- `holdout_dir = "<dir>"` — **implemented** (B8): run steps only, hidden acceptance checks (§3.6).
+- `holdout_dir = "<dir>"` — **implemented** (B8): run steps only, hidden acceptance checks (§3.6);
+- `node = "<id>"` — agent, role and run steps: runs on that fleet node (§3.7). `[a-zA-Z0-9_-]+`,
+  otherwise `BadNode`; on a gate it is `NodeGate`, on a step `holdout_dir` covers `NodeHoldout`.
 
 **What counts as a step failure:**
 - agent: `protoagent handoff --blocked`, session exit without handoff, `timeout`;
@@ -292,6 +294,24 @@ What it does **not** protect from:
 - `systemd-run --user` on Linux, which starts a process outside `bwrap` (`XDG_RUNTIME_DIR` is let
   through for the memory budget).
 
+### 3.7. Steps on Another Node (`node`)
+
+Design, security and limits: `fleet.md`, "Pipeline steps on another node". In the engine:
+
+- `StepTransport` creates, opens and stops the session of a step: `LocalTransport` as described above,
+  `FleetBundleTransport` for a step with `node`. The assignment id of the latter is `<node>:<token>`; it
+  has no assignment file or session here.
+- `hand_over(run, step)` makes the one-step `Run` that goes to the node. `{run_dir}` stays in its prompt
+  for the node to fill in.
+- `tick` sends `PollNode` jobs instead of reading the registry. Their results become the usual events:
+  `Session { alive, waiting }` and `Spend` while it works, then `Tree`, `Unverified`, `Verdict` and
+  `Handoff`, `Session { exit_code: 0 }` or `Blocked`. The engine then stops the assignment, which cleans up the node.
+- These jobs and `CreateStep` of such a step have their own pool (`engine-node-*`, 4 threads), so a slow link
+  does not hold up local steps.
+- `next` never reopens such a step: a return, Retry or replay creates a new one and stops the old one.
+- `preflight` skips it: profile, binary and sandbox are the node's.
+- The `cacheable` key includes `node`: a pass on a Mac is not a pass on Linux.
+
 ---
 
 ## 4. Engine in the Daemon
@@ -412,7 +432,7 @@ A step with `cacheable = true` that passed is not run again, later in the same r
 and written only by the engine thread. A missing or damaged file is an empty cache.
 
 - **Key** (`CacheKey`): the step's `id`, kind (with `agent`, `args`, `prompt`, `mem_max` or the
-  command), `model`, `verdict`, `headless` and `sandbox`; the text of the `.protoagent/steps/`
+  command), `model`, `verdict`, `headless`, `sandbox` and `node`; the text of the `.protoagent/steps/`
   scripts its command names; its role from the run's snapshot; the project `agents.d` file of its
   agent; `Run.tree` and `Run.base`. The fields that only place the step in its pipeline (`on_fail`,
   `max_attempts`, `requires`, `timeout`, `parallel`, `join`) are left out, so `issue` and `pr-merge`
@@ -466,7 +486,7 @@ Source of truth is the code: `spec.rs`, `run.rs`, `mod.rs`. Below is what you ne
 `run.json`.
 
 - `Pipeline { name, description, worktree, max_minutes, max_usd, steps }`, `Step { id, kind, timeout,
-  on_fail, max_attempts, cacheable, holdout_dir, … }`, `StepKind::{Role, Agent, Run, Gate}` (`untagged`).
+  on_fail, max_attempts, cacheable, holdout_dir, node, … }`, `StepKind::{Role, Agent, Run, Gate}` (`untagged`).
 - `parse(toml, roles)` — two passes: first `toml::Table` (errors name the step and field), then
   serde and defaults. `SpecError`: `Toml`, `NoSteps`, `BadId`, `DuplicateId`, `NoKind`, `ManyKinds`,
   `OnFailForward`, `UnknownRole`, `BadTimeout`.
@@ -518,6 +538,7 @@ Replies are JSON `core::pipeline::Run`; `protocol` does not depend on `core`, ju
 | `RunAction { workdir, run, verb, reason }` | `ok`; verb: `approve`, `reject`, `retry`, `skip`, `pause`, `resume`, `abort`; `reason` for `reject` |
 | `RunReplay { workdir, run, step, feedback }` | `ok`: runs again from step index `step` (§4.1); empty `feedback` — none; needs `cap::RUN_REPLAY` |
 | `RunDelete { workdir, run }` | `ok`: deletes step assignments (and `prev_assignment`), worktree per `remove_worktree` rules, run directory |
+| `StepStart { package }`, `StepPoll { token }`, `StepDrop { token, discard }` | a step for another node (§3.7), daemon to daemon; needs `cap::STEP_START` |
 | `Handoff { name, blocked }` | `ok` after `run.json` is written (§4) |
 
 `Assignment.run: String` (`serde(default, skip_serializing_if)`); `NewAssignment` omits the field: only the engine

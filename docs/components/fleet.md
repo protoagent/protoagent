@@ -226,8 +226,76 @@ A Claude or `agy` (`AgentCaps::movable`) session moves from a node to this machi
 
 Limitations: profiles with `AgentCaps::movable` (Claude and `agy`); a session without a worktree
 moves only the conversation, leaving code and uncommitted edits on the node; pipeline steps do not
-move; moving back to a node where the branch is still checked out in the old worktree is rejected by git.
+move (they can run on a node, next section); moving back to a node where the branch is still checked out in the old worktree is rejected by git.
 Failure after step 2: the source session is stopped but unmarked; Start resumes it.
+
+### Pipeline steps on another node
+
+ADR, decided 2026-12-29 (D8). A pipeline step with `node = "<id>"` (`pipeline.md` §3.7) runs on that
+node, e.g. `cargo test` on a Linux server or `ui-shots` on a Mac mini. It does not depend on the agent:
+a `run` step works the same way.
+
+**Decision (option A).** The daemon that owns the run connects to the local end of a tunnel that is
+**already up**, `~/.protoagent/nodes/<node>.sock`. It never starts `ssh` itself: clients (UI, CLI) keep
+the tunnels. No socket, or nobody behind it: the step is blocked with
+``node `<node>` tunnel is not connected`` and the run pauses for Retry (or follows `on_fail`, like any
+failure). It neither hangs nor runs here instead.
+
+Not chosen: the daemon managing `ssh` (it would need the user's agent and prompts, and a second owner of
+the tunnels), and a client ferrying the bytes as in a session move (a run must go on without a client).
+So here, unlike in a move, one daemon does talk to another, over the socket a client would use.
+
+**Security invariants.**
+
+- **Keys and tokens of this machine are never forwarded.** The node runs the step with its own
+  profiles, sandbox, `.env.proto`, agent logins, SSH keys and GitHub token. No environment goes along,
+  user and password are cut from an `https` `origin` URL, and changed or untracked `.env`, `.env.local`
+  and `.env.proto` files stay here even when git does not ignore them. What is committed to git, or lies in
+  any other untracked file git does not ignore, does travel.
+- Only regular files of the run directory are sent or taken back: a link a step left there is not followed.
+- The node accepts steps on its main socket only, never on the `ctl.sock` of a step session. It does not
+  ask for trust again: the pipeline is confirmed on the asking machine before every step, and whoever
+  reaches the socket has the account anyway. What was asked for is kept in the daemon home, out of
+  reach of a sandboxed agent.
+- `holdout_dir` is enforced by the local sandbox, so `parse` rejects `node` on the steps it covers.
+
+**How it works** (`daemon/src/pipelines/transport.rs` here, `received.rs` on the node):
+
+1. The checkout becomes a commit on top of `HEAD` without touching its index, branch or files, held by
+   `refs/protoagent/steps/<token>`, and a `git bundle` on top of `origin`. The bundle, `task.md` and the
+   handoffs, feedback and outputs of the run go to the node in the chunks of a session move
+   (`move_write_packed`, at most 256 MB a file and 512 MB in all).
+2. `step_start`: the node finds its project by the same `origin`, fetches `origin` if commits are
+   missing, creates the worktree `<repo>-wt/step-<token>` on branch `pa/step-<token>` with the same
+   `HEAD` and uncommitted changes, and starts a **one-step run** there. Its own engine does the rest:
+   session, sandbox, handoff, verdict, reminders, timeout. The run is visible in the project on the node;
+   that is where its live output is and where a permission question is answered.
+3. `step_poll` every 2 s: working, waiting for the user, what it spent. A node that stops answering is
+   given 2 minutes, then the step is blocked. A restart of either daemon does not lose the step.
+4. Once it ended, also when it failed, the node stops its session and packs a bundle (if anything changed),
+   the handoff, the unverified checks and the last 200 lines of output (`output-<step>.txt`). Here the
+   difference is applied to the worktree; new commits move the branch if it is still where it was.
+   The plan (the tree before and after) is saved first, so after a crash or a failed write the next poll
+   does only what is missing. If git cannot finish, e.g. `index.lock` is held, it is tried again for the same
+   2 minutes and then the step is blocked with git's error. At the end comes a fresh tree fingerprint, and
+   the step closes as a local one would.
+5. `step_drop` deletes the run, worktree and branch on the node. A step that was aborted, timed out here, or
+   whose changes do not apply is only aborted: its worktree stays on the node, its work is nowhere
+   else. Delete that run there.
+
+**Limitations.**
+
+- Both checkouts need the same `origin`, and the project must be among the recents of the node.
+- A step whose files were changed here meanwhile fails with "its changes do not apply"; nothing is overwritten.
+- A step blocked because the node was away for too long may still work there. Retry stops it, if the node
+  is back, and starts a new one.
+- A step blocked because the branch could not move has its files here already, and its commits stay on the
+  node. Retry runs it again on top of them.
+- An abort while the node is away does not reach it: the step works there until it ends or times out.
+- A crash of this daemon right after `step_start`, before `run.json` is written, leaves a run on the node.
+- Each pass is a new session: an agent gets feedback in its prompt, not in its old conversation. The token
+  count of a step is that of its largest pass; its cost is the sum.
+- A node id with a `.` cannot be named in `node`: rename the node.
 
 ### Acceptance
 
@@ -248,3 +316,4 @@ Failure after step 2: the source session is stopped but unmarked; Start resumes 
 | D5 | Custom TLS or SSH tunnel | **Decided 2026-10-31: SSH tunnel** |
 | D6 | Who initiates pairing | Dropped: no pairing |
 | D7 | Git and GitHub for remote projects | **Decided 2026-10-31:** computed by the node and returned over protocol using the node's own keys and token |
+| D8 | How a pipeline step reaches another node | **Decided 2026-12-29:** the daemon uses a tunnel a client keeps up, and pauses the run without one; no keys are forwarded ("Pipeline steps on another node") |

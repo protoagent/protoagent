@@ -358,7 +358,8 @@ mod frame_tests {
                     "node_config",
                     "handoff_verdict",
                     "run_replay",
-                    "run_link"
+                    "run_link",
+                    "step_start"
                 ]
             })
         );
@@ -432,6 +433,62 @@ mod frame_tests {
             default_req,
             Request::NodeConfig { refresh: false }
         ));
+    }
+
+    #[test]
+    fn step_requests_wire_shape() {
+        use crate::{MoveFile, StepPackage, StepPhase, StepReport};
+        assert!(cap::ALL.contains(&cap::STEP_START));
+        let start = Request::StepStart {
+            package: StepPackage {
+                token: "t1".into(),
+                remote: "https://github.com/o/r".into(),
+                head: "aa".into(),
+                snapshot: "bb".into(),
+                run: serde_json::json!({"v": 1}),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(start).unwrap(),
+            serde_json::json!({"action": cap::STEP_START, "package": {"token": "t1",
+                "remote": "https://github.com/o/r", "head": "aa", "snapshot": "bb",
+                "run": {"v": 1}}})
+        );
+        assert_eq!(
+            serde_json::to_value(Request::StepPoll { token: "t1".into() }).unwrap(),
+            serde_json::json!({"action": "step_poll", "token": "t1"})
+        );
+        assert_eq!(
+            serde_json::to_value(Request::StepDrop {
+                token: "t1".into(),
+                discard: true
+            })
+            .unwrap(),
+            serde_json::json!({"action": "step_drop", "token": "t1", "discard": true})
+        );
+        // the destructive choice is never the default
+        assert!(matches!(
+            serde_json::from_value(serde_json::json!({"action": "step_drop", "token": "t1"}))
+                .unwrap(),
+            Request::StepDrop { discard: false, .. }
+        ));
+        let bare: StepReport =
+            serde_json::from_value(serde_json::json!({"phase": "working"})).unwrap();
+        assert_eq!(bare, StepReport::default());
+        let done = StepReport {
+            phase: StepPhase::Failed,
+            reason: "exit code 1".into(),
+            files: vec![MoveFile {
+                name: "output.txt".into(),
+                size: 3,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(done).unwrap(),
+            serde_json::json!({"phase": "failed", "reason": "exit code 1", "cost_usd": 0.0,
+                "input": 0, "output": 0, "files": [{"name": "output.txt", "size": 3}]})
+        );
     }
 
     #[test]
