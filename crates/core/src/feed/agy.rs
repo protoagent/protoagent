@@ -250,6 +250,8 @@ fn step(feed: &mut Feed, u: &Value) {
                 is_error,
                 patch: Vec::new(),
                 substeps: Vec::new(),
+                subagent_status: None,
+                subagent_task_id: None,
             };
             feed.upsert_tool(&id, call);
         }
