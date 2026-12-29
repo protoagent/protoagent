@@ -44,9 +44,15 @@ pub enum Event {
         assignment: String,
         verdict: verdict::Verdict,
     },
-    /// `protoagent handoff --blocked`, or an action of this step that failed
+    /// `protoagent handoff --blocked`, or an action of this step that failed. An empty
+    /// `assignment`: what every step not created yet needs has failed (the worktree)
     Blocked {
         assignment: String,
+        reason: String,
+    },
+    /// an action of step `step` failed before its session was opened
+    ActionFailed {
+        step: usize,
         reason: String,
     },
     /// session state the engine read from the registry

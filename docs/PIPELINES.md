@@ -370,6 +370,12 @@ Key rules:
   `run_dir`.
 - **Join policies:** `collect` (default — always advance with merged artifacts), `all_ok`
   (require every member to pass), `majority` (`ok * 2 > total`).
+- **Failures and returns:** a member that fails, also one that cannot be started, does not stop the
+  others; the join waits for them. `on_fail` of any member applies to the whole group (the last one
+  wins), and the return names the first member that failed. `Retry` starts the failed members and
+  those that a pause kept from starting.
+- **Reminders and restarts:** auto-handoff, idle reminders, pause and daemon restart work for each
+  member as for a single step.
 - **Fan-in placeholders:** `{handoffs}` lists existing handoff files from the preceding group;
   `{findings}` merges findings in deterministic step order (regardless of completion order).
 - **Per-step model override:** `model = "..."` is forwarded through `CliAdapter::model_args`

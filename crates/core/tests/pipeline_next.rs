@@ -1634,6 +1634,195 @@ fn parallel_group_dedups_create_worktree_and_handles_retry_skip_pause_mutation()
     );
 }
 
+/// An `all_ok` member of group `audit`.
+fn member(id: &str) -> Step {
+    Step {
+        parallel: Some("audit".into()),
+        join: protoagent_core::pipeline::JoinPolicy::AllOk,
+        ..agent(id)
+    }
+}
+
+#[test]
+fn a_parallel_member_whose_action_fails_does_not_hold_the_join() {
+    let failed = |step: usize| Event::ActionFailed {
+        step,
+        reason: "no profile".into(),
+    };
+    let r = new_run(vec![member("x"), member("y")]);
+    let (created, _) = next(&r, &Event::Recover);
+
+    // the second one, while the first works
+    let mut r = created.clone();
+    r.steps[0].state = running(0);
+    let (p, _) = next(&r, &failed(1));
+    assert_eq!(p.state, RunState::Running, "the join waits for the first");
+    assert_eq!(p.steps[0].state, running(0));
+    assert_eq!(
+        p.steps[1].state,
+        StepState::Failed {
+            assignment: None,
+            reason: "no profile".into()
+        }
+    );
+    replay_check(&[(r, failed(1))]);
+    let (p, _) = next(&p, &handoff(0));
+    assert_eq!(p.state, RunState::Paused);
+
+    // the first one: the second is still to be created
+    let (p, _) = next(&created, &failed(0));
+    assert_eq!(p.state, RunState::Running);
+    assert!(matches!(p.steps[0].state, StepState::Failed { .. }));
+    assert_eq!(p.steps[1].state, StepState::Pending);
+
+    // the worktree: neither can be created
+    let no_worktree = Event::Blocked {
+        assignment: String::new(),
+        reason: "disk full".into(),
+    };
+    let (p, _) = next(&created, &no_worktree);
+    assert_eq!(p.state, RunState::Paused);
+    for s in &p.steps {
+        assert!(matches!(&s.state, StepState::Failed { reason, .. } if reason == "disk full"));
+    }
+
+    // a step that works, or is not at the cursor, has no such action
+    let r = new_run(vec![agent("code"), agent("next")]);
+    let (r, _) = drive(&r, Event::Recover);
+    assert_eq!(next(&r, &failed(0)), (r.clone(), vec![]));
+    assert_eq!(next(&r, &failed(1)), (r.clone(), vec![]));
+}
+
+/// A pause drops the queued actions of a run, and Resume refuses a group with a failed member.
+#[test]
+fn retry_starts_the_parallel_members_a_pause_left_behind() {
+    let r = new_run(vec![member("x"), member("y"), member("z")]);
+    let (mut r, _) = next(&r, &Event::Recover);
+    r.steps[0].state = running(0);
+    r.steps[2].state = StepState::Starting { assignment: a(2) };
+    let (r, _) = next(&r, &Event::Pause);
+    let (r, _) = next(&r, &exited(0, 1));
+    let (r2, acts) = next(&r, &Event::Retry);
+    assert_eq!(r2.state, RunState::Running);
+    assert!(
+        matches!(
+            &acts[..],
+            [
+                Action::OpenStep { step: 0, .. },
+                Action::CreateStep { step: 1, .. },
+                Action::OpenStep { step: 2, .. },
+            ]
+        ),
+        "{acts:?}"
+    );
+}
+
+#[test]
+fn a_pause_shifts_every_running_parallel_member() {
+    let short = |id: &str| Step {
+        timeout: Some(Duration::from_secs(30 * 60)),
+        ..member(id)
+    };
+    let r = new_run(vec![short("x"), short("y")]);
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, _) = next(&r, &at(10));
+    let (r, _) = next(&r, &Event::Pause);
+    let (r, _) = next(&r, &at(70));
+    let (r, _) = next(&r, &Event::Resume);
+    let (r, acts) = next(&r, &at(89));
+    assert!(acts.is_empty(), "{acts:?}");
+    for i in [0, 1] {
+        assert_eq!(
+            r.steps[i].state,
+            StepState::Running {
+                assignment: a(i),
+                since: "2026-11-05T11:00:00Z".into()
+            }
+        );
+    }
+    let (r, acts) = next(&r, &at(90));
+    assert_eq!(kinds(&acts), ["stop", "stop", "notify"]);
+    assert_eq!(r.state, RunState::Paused);
+}
+
+#[test]
+fn waits_of_parallel_members_count_once_for_the_run() {
+    let session = |i: usize, waiting: bool| Event::Session {
+        assignment: a(i),
+        alive: true,
+        idle: false,
+        waiting,
+        exit_code: None,
+    };
+    let mut r = new_run(vec![member("x"), member("y")]);
+    r.pipeline.max_minutes = 60;
+    let (r, _) = drive(&r, Event::Recover);
+
+    // one waits from 10, the other from 20; x until 30, y until 40: 30 min together
+    for (first, second) in [(0, 1), (1, 0)] {
+        let (r, _) = next(&r, &at(10));
+        let (r, _) = next(&r, &session(first, true));
+        let (r, _) = next(&r, &at(20));
+        let (r, _) = next(&r, &session(second, true));
+        let (r, _) = next(&r, &at(30));
+        let (r, _) = next(&r, &session(0, false));
+        let (r, _) = next(&r, &at(40));
+        let (r, _) = next(&r, &session(1, false));
+        assert_eq!(r.held_secs, 30 * 60, "{first} waited first");
+    }
+
+    // a wait of the second member alone holds the run deadline too
+    let (r, _) = next(&r, &at(10));
+    let (r, _) = next(&r, &session(1, true));
+    let (r, _) = next(&r, &at(65));
+    assert_eq!(r.state, RunState::Running);
+}
+
+/// The return names a member that failed, also when another one brings `on_fail`.
+#[test]
+fn a_parallel_return_blames_a_member_that_failed() {
+    let run = |failing: &[usize], bearers: &[usize]| {
+        let mut steps = vec![agent("code"), member("x"), member("y"), member("z")];
+        for &i in bearers {
+            steps[i] = on_fail(steps[i].clone(), "code", 2);
+        }
+        let (r, _) = drive(&new_run(steps), Event::Recover);
+        let (mut r, _) = drive(&r, handoff(0));
+        let mut acts = vec![];
+        for i in 1..=3 {
+            let ev = if failing.contains(&i) {
+                Event::Blocked {
+                    assignment: a(i),
+                    reason: format!("bug {i}"),
+                }
+            } else {
+                handoff(i)
+            };
+            (r, acts) = next(&r, &ev);
+        }
+        assert_eq!((r.state, r.cursor), (RunState::Running, 0));
+        for s in &r.steps[1..] {
+            assert_eq!(s.state, StepState::Pending, "every member runs again");
+        }
+        let from = acts.iter().find_map(|x| match x {
+            Action::WriteFeedback { from, .. } => Some(from.clone()),
+            _ => None,
+        });
+        let returned = r.history.iter().find(|h| h.event == "returned").unwrap();
+        assert_eq!(from.as_deref(), Some(returned.detail.as_str()));
+        let text = r.steps[0].pending_input.clone().unwrap_or_default();
+        assert!(
+            text.starts_with(&format!("Step `{}` failed: [", returned.detail)),
+            "{text}"
+        );
+        returned.detail.clone()
+    };
+    assert_eq!(run(&[1], &[1, 2, 3]), "x");
+    assert_eq!(run(&[3], &[1, 2, 3]), "z");
+    assert_eq!(run(&[2, 3], &[1, 2, 3]), "y", "the first of several");
+    assert_eq!(run(&[2], &[3]), "y", "only a passing member has `on_fail`");
+}
+
 #[test]
 fn render_prompt_expands_conditional_feedback_block() {
     let mut s = agent("implement");

@@ -1925,6 +1925,166 @@ prompt = "Handoffs:\n{handoffs}\nFindings:\n{findings}"
     wait_run(&s, &id, "parflow done", |r| r["state"] == "done");
 }
 
+/// A `parallel` member that cannot be created fails alone, whether it comes first or second: the
+/// other one runs, and the join resolves. A step on a node without a tunnel is such a member.
+#[test]
+fn a_parallel_member_that_cannot_be_created_does_not_stick_the_group() {
+    let good = "[[step]]\nid = \"good\"\nagent = \"fake\"\nparallel = \"g\"\njoin = \"all_ok\"\n";
+    let bad = "[[step]]\nid = \"bad\"\nrun = \"true\"\nnode = \"nowhere\"\nparallel = \"g\"\njoin = \"all_ok\"\n";
+    let first = format!("name = \"first\"\n\n{bad}\n{good}");
+    let second = format!("name = \"second\"\n\n{good}\n{bad}");
+    let s = setup("pa-pipe-parfail", "first", &first);
+    std::fs::write(s.proj.join(".protoagent/pipelines/second.toml"), second).unwrap();
+    let _d = start(&s);
+    for (name, bad, good) in [("first", 0, 1), ("second", 1, 0)] {
+        let r = conn(&s).run_start(&s.wd, name, "t", true, false).unwrap();
+        let id = r["id"].as_str().unwrap().to_string();
+        let r = wait_run(&s, &id, "one failed, one running", |r| {
+            step_state(r, bad) == "failed" && step_state(r, good) == "running"
+        });
+        assert_eq!(r["state"], "running", "{name}");
+        let a = r["steps"][good]["assignment"].as_str().unwrap().to_string();
+        ctl_conn(&s, &a).handoff(&a, None).unwrap();
+        let r = wait_run(&s, &id, "the join", |r| r["state"] == "paused");
+        assert_eq!(step_state(&r, good), "done", "{name}");
+    }
+}
+
+/// `kill -9` of the daemon with a `parallel` group at work: every member of this machine gets its
+/// session back, and one on another node is still polled there.
+#[test]
+fn every_parallel_member_survives_a_daemon_restart() {
+    let toml = r#"
+name = "parkill"
+
+[[step]]
+id = "a"
+agent = "fake"
+parallel = "g"
+
+[[step]]
+id = "b"
+agent = "fake"
+parallel = "g"
+
+[[step]]
+id = "c"
+run = "true"
+node = "mac"
+parallel = "g"
+"#;
+    let s = setup("pa-pipe-parkill", "parkill", toml);
+    let mut d = start(&s);
+    let r = conn(&s)
+        .run_start(&s.wd, "parkill", "t", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let before = wait_run(&s, &id, "the group at work", |r| {
+        step_state(r, 0) == "running"
+            && step_state(r, 1) == "running"
+            && step_state(r, 2) == "failed"
+    });
+    d.kill9();
+    // as if the node had taken its step; it is away now, which a step outlives for 2 min
+    let sent = serde_json::json!({ "top": s.wd, "head": "", "snapshot": "", "applied": false });
+    std::fs::create_dir_all(s.home.join("steps-sent")).unwrap();
+    std::fs::write(s.home.join("steps-sent/t1.json"), sent.to_string()).unwrap();
+    let path = run_json(&s, &id);
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    v["steps"][2] = serde_json::json!({
+        "attempt": 0, "state": "running", "assignment": "mac:t1",
+        "since": v["steps"][0]["since"],
+    });
+    std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+
+    let _d = start(&s);
+    let assignment = |i: usize| before["steps"][i]["assignment"].as_str().unwrap();
+    wait_for("both sessions up", T, || {
+        session_running(&s, assignment(0)) && session_running(&s, assignment(1))
+    });
+    // a tick fails a step whose session is down
+    std::thread::sleep(Duration::from_millis(2500));
+    let r = run(&s, &id);
+    for i in 0..3 {
+        assert_eq!(step_state(&r, i), "running", "step {i}: {r}");
+    }
+    assert_eq!(r["steps"][1]["assignment"], assignment(1));
+}
+
+/// Each `parallel` member has its own reminders, one per turn, and closes from its own fresh
+/// handoff file.
+#[test]
+fn every_parallel_member_gets_reminders_and_auto_handoff() {
+    let toml = r#"
+name = "paridle"
+
+[[step]]
+id = "a"
+agent = "reader"
+parallel = "g"
+
+[[step]]
+id = "b"
+agent = "reader"
+parallel = "g"
+verdict = true
+
+[[step]]
+id = "c"
+agent = "reader"
+parallel = "g"
+"#;
+    let s = setup("pa-pipe-paridle", "paridle", toml);
+    std::fs::write(
+        s.proj.join(".protoagent/agents.d/reader.toml"),
+        "name = \"reader\"\nlaunch = \"while read l; do echo \\\"$l\\\" >> \\\"$PROTOAGENT_RUN_DIR/in-$PROTOAGENT_STEP.log\\\"; done\"\n\n[detect]\nkind = \"none\"\n",
+    )
+    .unwrap();
+    let _d = start(&s);
+    let r = conn(&s)
+        .run_start(&s.wd, "paridle", "t", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let rd = s.proj.join(".protoagent/runs").join(&id);
+    let r = wait_run(&s, &id, "all running", |r| {
+        (0..3).all(|i| step_state(r, i) == "running")
+    });
+    let reminders = |step: &str| {
+        std::fs::read_to_string(rd.join(format!("in-{step}.log")))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("Reminder:"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    std::fs::write(rd.join("handoff-c.md"), "done without calling cli\n").unwrap();
+    for i in 0..3 {
+        conn(&s)
+            .call(&protoagent_protocol::Request::Notify {
+                name: r["steps"][i]["assignment"].as_str().unwrap().into(),
+                kind: protoagent_protocol::NotifyKind::Stop,
+                message: String::new(),
+                worker: false,
+            })
+            .unwrap();
+    }
+    wait_run(&s, &id, "c closes from its file", |r| {
+        step_state(r, 2) == "done"
+    });
+    wait_for("a reminder for each", T, || {
+        !reminders("a").is_empty() && !reminders("b").is_empty()
+    });
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!((reminders("a").len(), reminders("b").len()), (1, 1));
+    assert!(reminders("a")[0].contains("handoff-a.md"));
+    assert!(reminders("b")[0].contains("--verdict ok"));
+    let r = run(&s, &id);
+    assert_eq!(
+        (step_state(&r, 0), step_state(&r, 1)),
+        ("running", "running")
+    );
+}
+
 /// A finished run replays from its second step: the first keeps its work and its handoff, the
 /// second and third run again. An unfinished range and a running run are refused with a reason.
 #[test]

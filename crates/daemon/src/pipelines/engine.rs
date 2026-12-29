@@ -53,6 +53,24 @@ impl FlightKind {
             _ => None,
         }
     }
+
+    /// The event for this action having failed, aimed at the step it was for.
+    fn failure(&self, reason: String) -> Event {
+        match self {
+            Self::CreateWorktree => Event::Blocked {
+                assignment: String::new(),
+                reason,
+            },
+            Self::CreateStep(step) | Self::WriteFeedback(step, _) => Event::ActionFailed {
+                step: *step,
+                reason,
+            },
+            Self::OpenStep(_, assignment) => Event::Blocked {
+                assignment: assignment.clone(),
+                reason,
+            },
+        }
+    }
 }
 
 enum StartOutcome {
@@ -69,9 +87,8 @@ struct Flight {
     delete_after: Option<Sender<anyhow::Result<()>>>,
 }
 
-/// Per-run tracking for auto-handoff detection and one-reminder-per-turn throttling (`A2`).
+/// Per-step tracking for auto-handoff detection and one-reminder-per-turn throttling (`A2`).
 struct IdleTrack {
-    step: usize,
     attempt: u32,
     /// handoff file `(mtime, len)` when this step attempt began (so stale files from attempt 0
     /// do not auto-close attempt 1)
@@ -130,8 +147,8 @@ pub(super) struct Engine {
     settling: HashMap<PathBuf, Instant>,
     /// delayed `\r` submits for non-headless PTY sessions
     pending_submits: Vec<(Instant, String)>,
-    /// in-memory per-run auto-handoff / reminder tracking for the active agent step
-    idle_track: HashMap<PathBuf, IdleTrack>,
+    /// run.json path → in-memory auto-handoff / reminder tracking of its agent steps, by step
+    idle_track: HashMap<PathBuf, HashMap<usize, IdleTrack>>,
     /// run.json path → keys of its `cacheable` steps as their sessions were opened, by step. Lost
     /// with the daemon: a step under way then ends without a cache entry
     cache_starts: HashMap<PathBuf, HashMap<usize, CacheKey>>,
@@ -236,16 +253,25 @@ impl Engine {
                 continue;
             }
             if let Some(run) = self.active.get(&path) {
-                if let StepState::Running { assignment, .. } = &run.steps[run.cursor].state {
-                    let info = self.m.reg.get(assignment).map(|s| s.snapshot());
+                let wd = run.workdir.clone();
+                // every running member of a `parallel` group
+                let running: Vec<(usize, String)> =
+                    pipeline::group_range(&run.pipeline.steps, run.cursor)
+                        .filter_map(|i| match &run.steps[i].state {
+                            StepState::Running { assignment, .. } => Some((i, assignment.clone())),
+                            _ => None,
+                        })
+                        .collect();
+                for (i, a) in running {
+                    // a step on another node has no session here: its node brings it back
+                    let info = self.m.reg.get(&a).map(|s| s.snapshot());
                     // `load_persisted` marks sessions that were running Stopped with -1
                     if info.is_ok_and(|i| i.status == Status::Stopped && i.exit_code == -1) {
-                        let (wd, a) = (run.workdir.clone(), assignment.clone());
                         if let Err(e) = self.m.assignment_open(&wd, &a) {
                             dwarn!("engine", "reopen {a}: {e:#}");
                         }
                     }
-                    self.init_idle_track(&path, run.cursor);
+                    self.init_idle_track(&path, i);
                 }
             }
             self.feed(&path, Event::Recover);
@@ -669,7 +695,6 @@ impl Engine {
             return;
         };
         if !is_agent_step(run, step) {
-            self.idle_track.remove(path);
             return;
         }
         let attempt = run.steps[step].attempt;
@@ -678,15 +703,21 @@ impl Engine {
         } else {
             file_stamp(&handoff_file_path(run, step))
         };
-        self.idle_track.insert(
-            path.to_path_buf(),
-            IdleTrack {
+        self.idle_track
+            .entry(path.to_path_buf())
+            .or_default()
+            .insert(
                 step,
-                attempt,
-                initial_stamp,
-                handled_turn: None,
-            },
-        );
+                IdleTrack {
+                    attempt,
+                    initial_stamp,
+                    handled_turn: None,
+                },
+            );
+    }
+
+    fn idle_track_mut(&mut self, path: &Path, step: usize) -> Option<&mut IdleTrack> {
+        self.idle_track.get_mut(path)?.get_mut(&step)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -710,15 +741,16 @@ impl Engine {
             if run.state != RunState::Running {
                 return;
             }
-            let i = run.cursor;
-            if !is_agent_step(run, i) {
+            let running = pipeline::group_range(&run.pipeline.steps, run.cursor).find(|&i| {
+                matches!(
+                    &run.steps[i].state,
+                    StepState::Running { assignment: a, .. } if a == assignment
+                )
+            });
+            let Some(i) = running else {
                 return;
-            }
-            let running_same = matches!(
-                &run.steps[i].state,
-                StepState::Running { assignment: a, .. } if a == assignment
-            );
-            if !running_same || run.steps[i].pending_input.is_some() {
+            };
+            if !is_agent_step(run, i) || run.steps[i].pending_input.is_some() {
                 return;
             }
             (
@@ -729,21 +761,20 @@ impl Engine {
             )
         };
         let needs_init = self
-            .idle_track
-            .get(path)
-            .is_none_or(|t| t.step != step || t.attempt != attempt);
+            .idle_track_mut(path, step)
+            .is_none_or(|t| t.attempt != attempt);
         if needs_init {
             self.init_idle_track(path, step);
         }
         if had_pending_input {
-            if let Some(track) = self.idle_track.get_mut(path) {
+            if let Some(track) = self.idle_track_mut(path, step) {
                 track.handled_turn = Some(turn_seq);
                 track.initial_stamp = file_stamp(&handoff_path);
             }
             return;
         }
         let cur_stamp = file_stamp(&handoff_path);
-        let (is_fresh, already_handled) = match self.idle_track.get(path) {
+        let (is_fresh, already_handled) = match self.idle_track_mut(path, step) {
             Some(track) => (
                 !requires_verdict && cur_stamp.is_some() && cur_stamp != track.initial_stamp,
                 track.handled_turn == Some(turn_seq),
@@ -769,7 +800,7 @@ impl Engine {
                 )
             };
             if self.try_send_input(assignment, &reminder) {
-                if let Some(track) = self.idle_track.get_mut(path) {
+                if let Some(track) = self.idle_track_mut(path, step) {
                     track.handled_turn = Some(turn_seq);
                 }
             }
@@ -1077,7 +1108,8 @@ impl Engine {
                     }
                     let mut rest: VecDeque<Action> = iter.collect();
                     match self.start_step_action(path, act, rest.clone()) {
-                        StartOutcome::Started | StartOutcome::Failed => return,
+                        StartOutcome::Started => return,
+                        StartOutcome::Failed => return self.continue_flight(path, rest),
                         StartOutcome::Skipped => {
                             while let Some(next_act) = rest.pop_front() {
                                 self.dispatch_actions(path, vec![next_act]);
@@ -1228,6 +1260,14 @@ impl Engine {
     ) -> StartOutcome {
         match &act {
             Action::CreateStep { step, .. } => {
+                // the step may have failed or been skipped while this waited in the queue
+                let pending = self.active.get(path).is_some_and(|r| {
+                    pipeline::group_range(&r.pipeline.steps, r.cursor).contains(step)
+                        && r.steps[*step].state == StepState::Pending
+                });
+                if !pending {
+                    return StartOutcome::Skipped;
+                }
                 if let Some(hit) = self.cache_hit(path, *step) {
                     self.feed(path, hit);
                     return StartOutcome::Skipped;
@@ -1259,7 +1299,7 @@ impl Engine {
         };
         let gen = self.next_gen;
         self.next_gen += 1;
-        let (kind, job, err_assignment) = match act {
+        let (kind, job) = match act {
             Action::CreateWorktree => (
                 FlightKind::CreateWorktree,
                 StepJob::CreateWorktree {
@@ -1269,7 +1309,6 @@ impl Engine {
                     name: format!("{}-{}", run.pipeline.name, run.id),
                     id: run.id.clone(),
                 },
-                String::new(),
             ),
             Action::CreateStep { step, mut spec } => {
                 let dir = PathBuf::from(pipeline::run_dir(run));
@@ -1332,7 +1371,6 @@ impl Engine {
                             .map(|node| (node, pipeline::hand_over(run, step))),
                         spec,
                     })),
-                    String::new(),
                 )
             }
             Action::OpenStep { step, assignment } => {
@@ -1352,10 +1390,9 @@ impl Engine {
                         gen,
                         step,
                         workdir: run.workdir.clone(),
-                        assignment: assignment.clone(),
+                        assignment,
                         stale,
                     },
-                    assignment,
                 )
             }
             Action::WriteFeedback {
@@ -1389,7 +1426,6 @@ impl Engine {
                         from,
                         reason,
                     })),
-                    String::new(),
                 )
             }
             _ => return StartOutcome::Skipped,
@@ -1400,13 +1436,7 @@ impl Engine {
         };
         if let Err(e) = pool.send(job) {
             dwarn!("engine", "{}: step worker queue: {e}", path.display());
-            self.feed(
-                path,
-                Event::Blocked {
-                    assignment: err_assignment,
-                    reason: format!("pipeline worker busy: {e}"),
-                },
-            );
+            self.feed(path, kind.failure(format!("pipeline worker busy: {e}")));
             return StartOutcome::Failed;
         }
         self.in_flight.insert(
@@ -1458,16 +1488,7 @@ impl Engine {
                 }
                 match result {
                     Ok(()) => self.continue_flight(&path, flight.queued),
-                    Err(e) => {
-                        dwarn!("engine", "{}: {e:#}", path.display());
-                        self.feed(
-                            &path,
-                            Event::Blocked {
-                                assignment: String::new(),
-                                reason: format!("{e:#}"),
-                            },
-                        );
-                    }
+                    Err(e) => self.fail_flight(&path, flight, &e),
                 }
             }
             Done::Worktree { path, gen, result } => {
@@ -1495,14 +1516,7 @@ impl Engine {
                             self.dispatch_delete(path, reply, None, None);
                             return;
                         }
-                        dwarn!("engine", "{}: {e:#}", path.display());
-                        self.feed(
-                            &path,
-                            Event::Blocked {
-                                assignment: String::new(),
-                                reason: format!("{e:#}"),
-                            },
-                        );
+                        self.fail_flight(&path, flight, &e);
                     }
                 }
             }
@@ -1541,14 +1555,7 @@ impl Engine {
                             self.dispatch_delete(path, reply, None, None);
                             return;
                         }
-                        dwarn!("engine", "{}: {e:#}", path.display());
-                        self.feed(
-                            &path,
-                            Event::Blocked {
-                                assignment: String::new(),
-                                reason: format!("{e:#}"),
-                            },
-                        );
+                        self.fail_flight(&path, flight, &e);
                     }
                 }
             }
@@ -1608,14 +1615,7 @@ impl Engine {
                             self.dispatch_delete(path, reply, Some(assignment), None);
                             return;
                         }
-                        dwarn!("engine", "{}: {e:#}", path.display());
-                        self.feed(
-                            &path,
-                            Event::Blocked {
-                                assignment,
-                                reason: format!("{e:#}"),
-                            },
-                        );
+                        self.fail_flight(&path, flight, &e);
                     }
                 }
             }
@@ -1628,6 +1628,14 @@ impl Engine {
         } else {
             None
         }
+    }
+
+    /// The action of `flight` failed: its step fails, and what waited behind it goes on, since that
+    /// may be another member of a `parallel` group.
+    fn fail_flight(&mut self, path: &Path, flight: Flight, e: &anyhow::Error) {
+        dwarn!("engine", "{}: {e:#}", path.display());
+        self.feed(path, flight.kind.failure(format!("{e:#}")));
+        self.continue_flight(path, flight.queued);
     }
 
     fn continue_flight(&mut self, path: &Path, queued: VecDeque<Action>) {
@@ -1980,6 +1988,115 @@ mod tests {
             e.active[&path].steps[0].pending_input.as_deref(),
             Some("do a")
         );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Whatever action of a `parallel` member fails, that member fails and the others still start;
+    /// without the worktree none can.
+    #[test]
+    fn a_failed_action_fails_its_step_and_the_other_members_go_on() {
+        let home = std::env::temp_dir().join(format!("pa-engine-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let m = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
+        let mut e = Engine::new(Arc::clone(&m));
+        let json = r#"{
+          "v": 1, "id": "r1",
+          "pipeline": {"name": "audit", "step": [
+            {"id": "code", "agent": "claude"},
+            {"id": "a", "agent": "claude", "parallel": "g", "join": "all_ok"},
+            {"id": "b", "agent": "codex", "parallel": "g", "join": "all_ok", "node": "mac"}]},
+          "roles": [], "workdir": "/p", "state": "running", "cursor": 1,
+          "steps": [
+            {"attempt": 0, "state": "done", "assignment": "s-code", "ended_at": ""},
+            {"attempt": 0, "state": "pending"},
+            {"attempt": 0, "state": "pending"}],
+          "history": [], "created_at": "2026-11-05T10:00:00Z"
+        }"#;
+        let run: Run = serde_json::from_str(json).unwrap();
+        let path = home.join("run.json");
+        let create = |step| Action::CreateStep {
+            step,
+            spec: Default::default(),
+        };
+        let failed = |s: &StepRun| matches!(s.state, StepState::Failed { .. });
+        let oops = || anyhow::anyhow!("oops");
+        let flight = |kind, queued: Vec<Action>| Flight {
+            gen: 1,
+            kind,
+            queued: queued.into(),
+            delete_after: None,
+        };
+        let starting = |a: &str| StepState::Starting {
+            assignment: a.into(),
+        };
+
+        // a full worker queue; `b` goes through the pool of the nodes
+        e.steps = StepPool::refusing(Arc::clone(&m), unbounded().0);
+        e.save(&path, run.clone());
+        e.dispatch_actions(&path, vec![create(1), create(2)]);
+        assert!(failed(&e.active[&path].steps[1]));
+        assert_eq!(e.active[&path].steps[2].state, StepState::Pending);
+        assert_eq!(e.in_flight[&path].kind, FlightKind::CreateStep(2));
+
+        // the session of `a` does not open
+        let mut opening = run.clone();
+        opening.steps[1].state = starting("s-a");
+        e.save(&path, opening);
+        let kind = FlightKind::OpenStep(1, "s-a".into());
+        e.in_flight
+            .insert(path.clone(), flight(kind, vec![create(2)]));
+        e.on_done(Done::StepOpened {
+            path: path.clone(),
+            gen: 1,
+            step: 1,
+            assignment: "s-a".into(),
+            settled: None,
+            result: Err(oops()),
+        });
+        assert!(failed(&e.active[&path].steps[1]));
+        assert_eq!(e.in_flight[&path].kind, FlightKind::CreateStep(2));
+
+        // the worktree is not made
+        e.save(&path, run.clone());
+        e.in_flight.insert(
+            path.clone(),
+            flight(FlightKind::CreateWorktree, vec![create(1), create(2)]),
+        );
+        e.on_done(Done::Worktree {
+            path: path.clone(),
+            gen: 1,
+            result: Err(oops()),
+        });
+        let r = &e.active[&path];
+        assert!(failed(&r.steps[1]) && failed(&r.steps[2]), "{r:?}");
+        assert_eq!(r.state, RunState::Paused);
+        assert!(!e.in_flight.contains_key(&path));
+
+        // a return whose feedback is not written: its step is `Starting`, about to be reopened
+        let mut back = run;
+        back.cursor = 0;
+        back.steps[0].state = starting("s-code");
+        e.save(&path, back);
+        let open = Action::OpenStep {
+            step: 0,
+            assignment: "s-code".into(),
+        };
+        e.in_flight.insert(
+            path.clone(),
+            flight(FlightKind::WriteFeedback(0, 1), vec![open]),
+        );
+        e.on_done(Done::FeedbackWritten {
+            path: path.clone(),
+            gen: 1,
+            result: Err(oops()),
+        });
+        let r = &e.active[&path];
+        assert!(
+            matches!(&r.steps[0].state, StepState::Failed { reason, .. } if reason == "oops"),
+            "{r:?}"
+        );
+        assert_eq!(r.state, RunState::Paused);
         let _ = std::fs::remove_dir_all(&home);
     }
 
