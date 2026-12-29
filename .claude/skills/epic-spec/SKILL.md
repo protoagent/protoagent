@@ -75,12 +75,14 @@ output) after actually running `verify`.
        line 1 of `pr.md`, which `.protoagent/steps/pr.sh` uses as the PR and commit title).
      - **Body:** wave goal, exact paths to `$PACK_DIR/spec.md` and `$PACK_DIR/contract.json`,
        criterion IDs (`C*`) to close, and their exact `verify` commands.
-   - **Explicitly offer to launch the wave in the `feature-wave` pipeline**
-     (`protoagent run feature-wave --task-file "$PACK_DIR/wave-<N>.md"`) instead of asking the
-     owner to paste prompts into the UI.
+   - **Explicitly offer to launch** the wave in the `feature-wave` pipeline
+     (`protoagent run feature-wave --headless --task-file "$PACK_DIR/wave-<N>.md"`) instead of asking the
+     owner to paste prompts into the UI. In All-Waves Mode, generate all `wave-1.md`..`wave-N.md`
+     and offer `./scripts/run-epic-stack.sh <slug>` instead (see below).
 4. **Execute by Waves** — Default path: launch `$PACK_DIR/wave-<N>.md` in the `feature-wave`
-   pipeline (`protoagent run feature-wave --task-file "$PACK_DIR/wave-<N>.md"`; pass `--trust`
-   only with explicit owner approval). Each wave runs in a fresh worktree and context. When running
+   pipeline (`protoagent run feature-wave --headless --task-file "$PACK_DIR/wave-<N>.md"`; pass `--trust`
+   only with explicit owner approval). For continuous multi-wave execution as stacked Draft PRs,
+   see **All-Waves Mode** below. Each wave runs in a fresh worktree and context. When running
    a wave interactively instead of via pipeline:
    - Work as `/rust-engineer`: read `spec.md` and `contract.json` from `$PACK_DIR`.
    - Run every wave criterion's `verify` command (`env -u CLAUDE_CODE_SESSION_ID` for Cargo tests;
@@ -92,3 +94,36 @@ output) after actually running `verify`.
      description.
 5. **Close-out** — When all criteria pass, update every file listed in `docs_targets` in the final
    PR so `docs/` reflects the shipped behavior, then delete `$PACK_DIR`.
+
+## All-Waves Mode (Stacked Draft PRs)
+
+Use this mode when the owner asks to run all waves continuously (for example,
+`/epic-spec ... --all` or "run all waves").
+
+1. **Generate all wave files** — After `Analyze` sign-off, create `$PACK_DIR/wave-1.md` through
+   `$PACK_DIR/wave-N.md` for every planned wave. Keep line 1 of each file as its English
+   conventional commit / PR title, and include exact paths to `$PACK_DIR/spec.md` and
+   `$PACK_DIR/contract.json`, criterion IDs (`C*`), and their exact `verify` commands.
+2. **Offer and launch the stack runner** — After owner approval, run:
+
+   ```sh
+   ./scripts/run-epic-stack.sh <slug>
+   ```
+
+   Pass `--trust` only with explicit owner approval. Each wave runs sequentially via
+   `feature-wave-draft`, opening stacked Draft PRs (`wave-1 -> main`, `wave-2 -> wave-1`, ...).
+3. **Run until completion or critical error** — Do not stop early between waves. Monitor the
+   runner until all waves finish in state `done` or a critical error stops the stack (`paused`,
+   `failed`, `aborted`, or a non-zero exit from `run-epic-stack.sh`).
+4. **Never merge automatically** — Keep every PR in Draft for human review.
+5. **Final report:**
+   - **On success:** list all opened Draft PR URLs in wave order, summarize `contract.json` pass
+     status, and include the stacked-PR merge reminder: retarget each child PR to `main`
+     (`gh pr edit <child> --base main`) before merging its base PR with `--delete-branch`, because
+     deleting the base branch auto-closes child PRs.
+   - **On critical failure:** stop immediately and report the failing wave, pipeline run ID,
+     failure state/reason, and the resume command:
+
+     ```sh
+     ./scripts/run-epic-stack.sh <slug> --from <N>
+     ```

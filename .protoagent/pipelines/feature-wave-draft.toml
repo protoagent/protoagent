@@ -1,0 +1,78 @@
+name = "feature-wave-draft"
+description = "base -> implement -> gate (CI) -> parallel audit (claude + agy) -> draft PR"
+worktree = true
+max_minutes = 180
+
+[[step]]
+id = "base"
+run = ".protoagent/steps/stack-base.sh"
+sandbox = false
+timeout = "3m"
+
+[[step]]
+id = "implement"
+agent = "claude"
+headless = true
+args = ["--model", "opus", "--permission-mode", "bypassPermissions"]
+sandbox = true
+timeout = "90m"
+prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md.
+Read the task in {task}.{?feedback} Fix every reported issue in {feedback}.{/feedback}
+Implement the smallest complete change with tests and updated docs, but do not commit or push.
+Summarize what changed, what was verified, and any closed contract.json criteria in {run_dir}/handoff-implement.md.
+Write the pull request text in {run_dir}/pr.md, in English: line 1 is a conventional commit title (`feat(ui): ...`; keep the task's own if it has one), then a blank line and the description: what changed, behaviour to know about, changes outside the task, what was and was not verified. It describes the final state: rewrite it on every round, with no round history and no notes about the run."""
+
+[[step]]
+id = "gate"
+run = ".protoagent/steps/gate.sh"
+sandbox = true
+timeout = "40m"
+on_fail = "implement"
+max_attempts = 3
+
+[[step]]
+id = "audit-claude"
+agent = "claude"
+headless = true
+args = ["--model", "opus", "--permission-mode", "bypassPermissions"]
+parallel = "audit"
+join = "all_ok"
+sandbox = true
+verdict = true
+requires = ["gate"]
+timeout = "30m"
+on_fail = "implement"
+max_attempts = 2
+prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md.
+Read `BASE_SHA` from `{run_dir}/stack-run.env` if present (otherwise use `{base}`).
+Review `git diff <base_sha>` against {task} and {handoff} in two passes:
+Pass 1 (spec & scope): task/contract solved, no scope creep, affected docs updated, no dead code.
+Pass 2 (invariants & lessons): lock order, turn.rs single owner, protocol wire tests / is_unknown_request / serde(default), non-lock unwrap(), unsafe soundness (not just comment presence), regression tests, UI tokens/snapshots.
+Do not modify repository files; write concise notes only to {run_dir}/handoff-audit-claude.md, then finish with `protoagent handoff --verdict ok` or `protoagent handoff --verdict reject --finding "..."`."""
+
+[[step]]
+id = "audit-agy"
+agent = "agy"
+headless = true
+args = ["--dangerously-skip-permissions"]
+parallel = "audit"
+join = "all_ok"
+sandbox = true
+verdict = true
+requires = ["gate"]
+timeout = "30m"
+on_fail = "implement"
+max_attempts = 2
+prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md.
+Read `BASE_SHA` from `{run_dir}/stack-run.env` if present (otherwise use `{base}`).
+Review `git diff <base_sha>` against {task} and {handoff} in two passes:
+Pass 1 (spec & scope): task/contract solved, no scope creep, affected docs updated, no dead code.
+Pass 2 (invariants & lessons): lock order, turn.rs single owner, protocol wire tests / is_unknown_request / serde(default), non-lock unwrap(), unsafe soundness (not just comment presence), regression tests, UI tokens/snapshots.
+Do not modify repository files; write concise notes only to {run_dir}/handoff-audit-agy.md, then finish with `protoagent handoff --verdict ok` or `protoagent handoff --verdict reject --finding "..."`."""
+
+[[step]]
+id = "pr"
+run = ".protoagent/steps/pr-draft.sh"
+sandbox = false
+requires = ["gate", "audit-claude", "audit-agy"]
+timeout = "5m"

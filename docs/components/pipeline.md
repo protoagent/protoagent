@@ -222,16 +222,18 @@ repeated push is safe, deploy checks the version. Code does not enforce this; th
 
 ### 3.5. Headless Steps
 
-`headless = true` on an `agent`/`role` step for an agent with `AgentCaps::headless` (Claude and `agy`): the engine sets
+On an `agent`/`role` step for an agent with `AgentCaps::headless` (Claude and `agy`), `headless` defaults to `true`
+(opt out with `headless = false`): the engine sets
 `spec.headless = true` on the step assignment — the daemon spawns the process via `PtyChild::spawn_pipes` with
 `AgentKind::headless_interactive_args` (for Claude: `-p --input-format stream-json --output-format
 stream-json --verbose --replay-user-messages --include-partial-messages --permission-prompt-tool stdio`;
 for `agy`: `--input-format stream-json --output-format stream-json`), sends the prompt on stdin, and
 writes NDJSON to the session log. Budgets, reaper, and completion rules (handoff → `Done`, exit without
-handoff → failure, timeout) are the same as for a regular step. `parse` rejects the flag on unsupported
+handoff → failure, timeout) are the same as for a regular step. `parse` rejects `headless = true` on unsupported
 agents and on `run`/`gate`.
 
-- **Consent.** Enabled by default (`prefs.headless_steps = true`, can be disabled in Settings);
+- **Consent.** Enabled by default across UI (`prefs.headless_steps = true`, can be disabled in Settings),
+  CLI (`protoagent run`, opt out with `--no-headless`), and daemon triggers;
   `RunStart { headless }` consent is persisted in `Run.headless` and survives a daemon restart; without it,
   the step runs in the terminal as usual.
 - **Permissions and UI.** `can_use_tool` prompts are intercepted by `HeadlessStreamScanner` and placed into
@@ -716,3 +718,15 @@ temporary git repo `<base>/repo` and sibling worktree `<base>/repo-wt/step1` (ma
 repository path once in `~/.claude.json` (`projects[<repo>].hasTrustDialogAccepted = true`) covers
 every fresh sibling worktree created by `add_worktree`; an untrusted repository will stall interactive
 agent steps on the `No, exit` dialog.
+
+**`agy` (2026-12-29, 1.6.5, Linux)** trusts by exact path text (`trustedWorkspaces` in its
+`settings.json`), without inheritance from a parent folder or the main repository:
+
+| # | Check | Result |
+|---|---|---|
+| 1 | Interactive PTY, new folder, `--dangerously-skip-permissions` | **Prompts:** `Do you trust the contents of this project?` |
+| 2 | Same with `--settings '{"trustedWorkspaces":["<folder>"]}'` | **No prompt**; `settings.json` unchanged, its other settings still apply. |
+| 3 | Folder opened through a symlink, only the real path listed | **Prompts.** |
+| 4 | Headless `--input-format stream-json --output-format stream-json`, new folder | **No prompt** — emits `init`. |
+
+`AgyCli::format_cmd_suffix` therefore adds that `--settings` to interactive steps in a run's worktree.

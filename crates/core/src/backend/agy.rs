@@ -1,8 +1,8 @@
 //! Antigravity CLI (`agy`) backend implementation.
 
 use super::{
-    format_default_cmd_suffix, walk_files, AgentBackend, CliAdapter, ConversationStore,
-    HeadlessEvent, HeadlessProtocol, MoveBundle, TranscriptAdapter,
+    format_default_cmd_suffix, walk_files, ActivityInputs, AgentBackend, CliAdapter,
+    ConversationStore, HeadlessEvent, HeadlessProtocol, MoveBundle, TranscriptAdapter,
 };
 use crate::activity::{self, Activity, Subagent};
 use crate::agent::{AgentCaps, AgentKind};
@@ -90,7 +90,7 @@ struct AgyCli;
 
 impl CliAdapter for AgyCli {
     fn format_cmd_suffix(&self, assignment: &Assignment, fresh: bool) -> String {
-        format_default_cmd_suffix(AgentKind::Agy, assignment, fresh, |flag, args| {
+        let mut out = format_default_cmd_suffix(AgentKind::Agy, assignment, fresh, |flag, args| {
             // Agy print/headless pipeline steps (`--output-format ...`) take `-p <prompt>`
             // instead of interactive `-i <prompt>`.
             if flag == "-i" && args.iter().any(|a| a == "--output-format") {
@@ -98,7 +98,12 @@ impl CliAdapter for AgyCli {
             } else {
                 flag
             }
-        })
+        });
+        if let Some(settings) = worktree_trust(assignment) {
+            out.push_str(" --settings ");
+            out.push_str(&crate::budgets::shell_quote(&settings));
+        }
+        out
     }
 
     fn model_args(&self, model: &str) -> Vec<String> {
@@ -113,6 +118,28 @@ impl CliAdapter for AgyCli {
     fn headless_interactive_args(&self) -> &'static [&'static str] {
         AgentKind::Agy.headless_interactive_args()
     }
+}
+
+/// Session-only `--settings` JSON that trusts the worktree of a pipeline step. `agy` asks "Do you
+/// trust the contents of this project?" in every new folder, also with
+/// `--dangerously-skip-permissions` and a trusted main repository, and an unattended step stalls
+/// there. The human confirmed the pipeline's commands before the run; `settings.json` stays as is.
+/// None outside a run's own worktree, for a headless step (it does not ask) and when the step
+/// passes its own `--settings`.
+fn worktree_trust(a: &Assignment) -> Option<String> {
+    let own_settings = |arg: &String| arg == "--settings" || arg.starts_with("--settings=");
+    if a.run.is_empty() || a.worktree.is_empty() || a.headless || a.args.iter().any(own_settings) {
+        return None;
+    }
+    // agy compares paths as text: under a symlink it may see either spelling
+    let mut paths = vec![a.worktree.clone()];
+    if let Ok(real) = Path::new(&a.worktree).canonicalize() {
+        let real = real.to_string_lossy().into_owned();
+        if real != a.worktree {
+            paths.push(real);
+        }
+    }
+    Some(serde_json::json!({ "trustedWorkspaces": paths }).to_string())
 }
 
 struct AgyStore;
@@ -489,10 +516,8 @@ impl TranscriptAdapter for AgyTranscript {
         agy_artifact_files(path)
     }
 
-    fn activity_files(&self, path: &Path) -> Vec<PathBuf> {
-        let mut v = vec![path.to_path_buf()];
-        v.extend(activity::agy::subagent_transcript_paths(path));
-        v
+    fn activity_inputs(&self, path: &Path) -> ActivityInputs {
+        activity::agy::activity_inputs(path)
     }
 
     fn subagent_counts(
@@ -500,13 +525,12 @@ impl TranscriptAdapter for AgyTranscript {
         _transcript: &Path,
         detect_db: &str,
         session_id: &str,
-        active_within: std::time::Duration,
+        _active_within: std::time::Duration,
     ) -> Option<(u64, u64)> {
         let db = detect::agy_data_dir_from_db(detect_db).join("conversation_summaries.db");
         Some(detect::agy_subagent_counts(
             &db.to_string_lossy(),
             session_id,
-            active_within,
         ))
     }
 
