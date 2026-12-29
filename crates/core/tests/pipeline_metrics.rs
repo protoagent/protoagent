@@ -25,6 +25,7 @@ fn item(at: &str, step: &str, event: &str, detail: &str) -> HistoryItem {
         attempt: 0,
         event: event.into(),
         detail: detail.into(),
+        spent: Default::default(),
     }
 }
 

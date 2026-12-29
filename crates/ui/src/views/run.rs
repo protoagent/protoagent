@@ -522,6 +522,7 @@ pub(super) fn panel<'a>(
             if let Some(spend) = pv::spend_text(&r.steps[i].spend) {
                 facts.push(spend);
             }
+            facts.extend(pv::rounds_text(r, i));
             if let Some((ok, count)) = n.verdict_label {
                 facts.push(if ok {
                     "verdict ok".into()

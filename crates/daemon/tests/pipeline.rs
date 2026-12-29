@@ -2067,6 +2067,76 @@ requires = ["gate"]
     assert_eq!(ran(), 3);
 }
 
+/// A return that changed no file does not run a `cacheable` gate again; the gate's unverified
+/// checks stay with the reused pass and reach the later steps, and a handoff sent after its step
+/// closed is refused.
+#[test]
+fn a_return_reuses_the_gate_and_keeps_its_unverified_checks() {
+    let toml = r#"
+name = "loop"
+
+[[step]]
+id = "code"
+agent = "fake"
+
+[[step]]
+id = "gate"
+run = "echo x >> .protoagent/runs/count; echo 'net: skipped' > \"$PROTOAGENT_RUN_DIR/unverified-gate.txt\""
+cacheable = true
+
+[[step]]
+id = "review"
+agent = "fake"
+verdict = true
+requires = ["gate"]
+on_fail = "code"
+
+[[step]]
+id = "end"
+run = "printf '%s' \"$PROTOAGENT_UNVERIFIED\" > \"$PROTOAGENT_RUN_DIR/seen\""
+requires = ["gate", "review"]
+"#;
+    let s = setup("pa-pipe-loop-cache", "loop", toml);
+    init_git_repo(&s.proj);
+    let _d = start(&s);
+    let r = conn(&s).run_start(&s.wd, "loop", "t", true, false).unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let verdict = |ok: bool| {
+        Some(protoagent_protocol::HandoffVerdict {
+            ok,
+            findings: if ok { vec![] } else { vec!["bug".into()] },
+        })
+    };
+    let r = wait_run(&s, &id, "code running", |r| step_state(r, 0) == "running");
+    let code = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+    ctl_conn(&s, &code).handoff(&code, None).unwrap();
+    let r = wait_run(&s, &id, "review running", |r| step_state(r, 2) == "running");
+    assert_eq!(r["steps"][1]["unverified"][0], "net: skipped");
+    let review = r["steps"][2]["assignment"].as_str().unwrap().to_string();
+    let mut ctl = ctl_conn(&s, &review);
+    ctl.handoff_with_verdict(&review, None, verdict(false))
+        .unwrap();
+    wait_run(&s, &id, "back to code", |r| {
+        r["steps"][0]["attempt"] == 1 && step_state(r, 0) == "running"
+    });
+    let late = ctl.handoff_with_verdict(&review, None, verdict(false));
+    let late = format!("{:#}", late.expect_err("the review is not running"));
+    assert!(late.contains("step `review` is not running"), "{late}");
+    assert!(late.contains("at step `code`"), "{late}");
+
+    ctl_conn(&s, &code).handoff(&code, None).unwrap();
+    let r = wait_run(&s, &id, "review again", |r| step_state(r, 2) == "running");
+    assert_eq!(cached_from(&r, "gate"), Some(format!("from run {id}")));
+    assert_eq!(r["steps"][1]["unverified"][0], "net: skipped");
+    ctl.handoff_with_verdict(&review, None, verdict(true))
+        .unwrap();
+    wait_run(&s, &id, "done", |r| r["state"] == "done");
+    let count = std::fs::read_to_string(s.proj.join(".protoagent/runs/count")).unwrap();
+    assert_eq!(count.lines().count(), 1, "the gate ran once");
+    let seen = std::fs::read_to_string(s.proj.join(format!(".protoagent/runs/{id}/seen")));
+    assert_eq!(seen.unwrap(), "gate: net: skipped");
+}
+
 /// A step that changes the tree is not cached: a hit would lose its changes.
 #[test]
 fn cacheable_step_that_edits_the_tree_runs_every_time() {

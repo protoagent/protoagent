@@ -137,6 +137,9 @@ pub(super) fn new_run_drawer<'a>(app: &'a App, p: &'a ProjectState, pipeline: &s
         .into()
 }
 
+/// Lines of unverified checks in the status strip.
+const MAX_UNVERIFIED: usize = 6;
+
 /// Unified live progress / decision strip right below the graph for both active and finished runs.
 pub(super) fn status_strip<'a>(
     app: &'a App,
@@ -265,7 +268,16 @@ pub(super) fn status_strip<'a>(
                 }
             }
         }
-        return boxed(inner, RAISED, theme::LINE_2, R_L)
+        let mut strip = column![inner].spacing(SP2);
+        // the human decides on what the green steps did not check
+        let unverified = pv::unverified_lines(r, MAX_UNVERIFIED);
+        if !unverified.is_empty() {
+            strip = strip.push(semi("Not verified", T_META, FG));
+            for line in unverified {
+                strip = strip.push(t(line, T_META, FG_2));
+            }
+        }
+        return boxed(strip, RAISED, theme::LINE_2, R_L)
             .padding([SP2, SP3])
             .width(Length::Fill)
             .into();

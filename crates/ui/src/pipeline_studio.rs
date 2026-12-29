@@ -562,6 +562,7 @@ mod tests {
                 verdict: None,
                 spend: Default::default(),
                 last_feedback_hash: String::new(),
+                unverified: vec![],
             })
             .collect();
         steps[1].verdict = Some(Verdict {

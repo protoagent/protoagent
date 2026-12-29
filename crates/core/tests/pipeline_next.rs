@@ -94,6 +94,7 @@ fn new_run(steps: Vec<Step>) -> Run {
                 verdict: None,
                 spend: Default::default(),
                 last_feedback_hash: String::new(),
+                unverified: vec![],
             };
             n
         ],
@@ -776,6 +777,7 @@ fn history_is_capped() {
             attempt: 0,
             event: format!("e{n}"),
             detail: String::new(),
+            spent: Default::default(),
         });
     }
     let (r, _) = next(&r, &Event::Pause);
@@ -1958,7 +1960,91 @@ fn cache_hit(step: usize) -> Event {
         step,
         from_run: "r0".into(),
         verdict: None,
+        unverified: vec!["t1: skipped".into()],
     }
+}
+
+/// A step reopened by a return can close from the cache too; it keeps its session, and what the
+/// reused pass could not verify comes along.
+#[test]
+fn cache_hit_closes_a_reopened_step() {
+    let mut review = on_fail(agent("review"), "code", 3);
+    review.requires = vec!["gate".into()];
+    let r = new_run(vec![agent("code"), cmd("gate", "g"), review]);
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, _) = drive(&r, handoff(0));
+    let (r, _) = drive(&r, exited(1, 0));
+    let blocked = Event::Blocked {
+        assignment: a(2),
+        reason: "bug".into(),
+    };
+    let (r, _) = drive(&r, blocked);
+    assert_eq!(r.cursor, 0);
+    let (r, _) = next(&r, &handoff(0));
+    assert_eq!(r.steps[1].state, StepState::Starting { assignment: a(1) });
+    let (hit, acts) = next(&r, &cache_hit(1));
+    assert_eq!(
+        hit.steps[1].state,
+        StepState::Done {
+            assignment: Some(a(1)),
+            ended_at: T0.into()
+        }
+    );
+    assert_eq!(
+        hit.unverified().collect::<Vec<_>>(),
+        [("gate", "t1: skipped")]
+    );
+    assert_eq!(kinds(&acts), ["open"], "on to the review");
+    replay_check(&[(r, cache_hit(1))]);
+}
+
+#[test]
+fn unverified_checks_last_until_the_step_runs_again() {
+    let r = new_run(vec![
+        agent("code"),
+        cmd("gate", "g"),
+        on_fail(gate("ok"), "code", 3),
+    ]);
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, _) = drive(&r, handoff(0));
+    let report = Event::Unverified {
+        assignment: a(1),
+        items: vec!["t1: skipped".into()],
+    };
+    let (r, acts) = next(&r, &report);
+    assert!(acts.is_empty());
+    assert_eq!(r.unverified().count(), 0, "the step is not closed yet");
+    let (r, _) = drive(&r, exited(1, 0));
+    assert_eq!(
+        r.unverified().collect::<Vec<_>>(),
+        [("gate", "t1: skipped")]
+    );
+    let json = serde_json::to_string(&r).unwrap();
+    assert_eq!(serde_json::from_str::<Run>(&json).unwrap(), r);
+    let no = Event::Reject {
+        reason: "run them".into(),
+    };
+    let (r, _) = drive(&r, no);
+    assert_eq!(r.unverified().count(), 0);
+    assert!(r.steps[1].unverified.is_empty());
+}
+
+#[test]
+fn rounds_split_the_spend_of_a_step() {
+    let r = new_run(vec![agent("code"), on_fail(cmd("test", "t"), "code", 3)]);
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, _) = next(&r, &spend(0, 3.0));
+    assert_eq!(r.rounds(0).len(), 1);
+    let (r, _) = drive(&r, handoff(0));
+    // the last reading of the first round comes after its handoff
+    let (r, _) = next(&r, &spend(0, 3.5));
+    let (r, _) = drive(&r, exited(1, 1));
+    let (r, _) = next(&r, &spend(0, 4.0));
+    let usd: Vec<f64> = r.rounds(0).iter().map(|s| s.cost_usd).collect();
+    assert_eq!(usd, [3.5, 0.5]);
+    let m = aggregate(std::slice::from_ref(&r));
+    assert_eq!(m.steps["code"].micro_usd, 4_000_000);
+    assert_eq!(m.steps["code"].rework_micro_usd, 500_000);
 }
 
 #[test]
@@ -1978,6 +2064,7 @@ fn cache_hit_closes_a_pending_step_and_advances() {
             ok: true,
             findings: vec![],
         }),
+        unverified: vec![],
     };
     let (hit, acts) = next(&r, &ev);
     assert_eq!(

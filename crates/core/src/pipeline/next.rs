@@ -265,6 +265,7 @@ impl Step {
     }
 
     fn log(&mut self, step: Option<usize>, event: &str, detail: &str) {
+        let i = step;
         let (step, attempt) = match step {
             Some(i) => (self.id(i), self.r.steps[i].attempt),
             None => (String::new(), 0),
@@ -275,6 +276,10 @@ impl Step {
             attempt,
             event: event.into(),
             detail: detail.into(),
+            spent: match i {
+                Some(i) if event == "started" => self.r.steps[i].spend,
+                _ => Default::default(),
+            },
         };
         // a replayed event (Recover twice) must not double the history
         if self.r.history.last() == Some(&item) {
@@ -566,13 +571,26 @@ impl Step {
                 step,
                 from_run,
                 verdict,
+                unverified,
             } => {
-                if running
-                    && self.group().contains(step)
-                    && self.r.steps[*step].state == StepState::Pending
-                {
-                    self.r.steps[*step].verdict = verdict.clone();
-                    self.finish_at(*step, None, "cached", &format!("from run {from_run}"));
+                if !running || !self.group().contains(step) {
+                    return;
+                }
+                // a step reopened by a return keeps its session for the next one
+                let assignment = match &self.r.steps[*step].state {
+                    StepState::Pending => None,
+                    StepState::Starting { assignment } => Some(assignment.clone()),
+                    _ => return,
+                };
+                let s = &mut self.r.steps[*step];
+                s.verdict = verdict.clone();
+                s.unverified = unverified.clone();
+                s.pending_input = None;
+                self.finish_at(*step, assignment, "cached", &format!("from run {from_run}"));
+            }
+            Event::Unverified { assignment, items } => {
+                if let Some(idx) = self.find_running(assignment) {
+                    self.r.steps[idx].unverified = items.clone();
                 }
             }
             // handled above
@@ -623,6 +641,7 @@ impl Step {
             s.tree.clear();
             s.skipped = false;
             s.verdict = None;
+            s.unverified.clear();
             s.last_feedback_hash.clear();
         }
         // a session at work would go on changing the worktree under the replayed step
@@ -968,6 +987,7 @@ impl Step {
         self.r.steps[i].state = StepState::Starting {
             assignment: assignment.clone(),
         };
+        self.r.steps[i].unverified.clear();
         self.log(Some(i), "started", "");
         self.acts.push(Action::OpenStep {
             step: i,
@@ -1152,6 +1172,7 @@ impl Step {
             s.tree.clear();
             s.skipped = false;
             s.verdict = None;
+            s.unverified.clear();
         }
         // the sessions of these steps are reopened too, and still hold their earlier result
         let why = format!(
