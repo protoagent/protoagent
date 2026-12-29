@@ -665,7 +665,7 @@ pub fn subagents(transcript_path: &Path) -> Vec<Subagent> {
         let mut sub = Subagent {
             text: clip(&child.title),
             kind,
-            finished: child.status != "CASCADE_RUN_STATUS_RUNNING",
+            finished: !child.running,
             ..Default::default()
         };
         if let Ok(data) = std::fs::read_to_string(&child_tr) {
@@ -807,7 +807,6 @@ mod tests {
             );",
         )
         .unwrap();
-        drop(conn);
 
         let subs = subagents(&parent_tr);
         assert_eq!(subs.len(), 1);
@@ -818,6 +817,18 @@ mod tests {
         assert_eq!(subs[0].output, 50);
         assert!(subs[0].finished);
         assert_eq!(subagent_transcript_paths(&parent_tr), vec![child_tr]);
+
+        // Current schema: idle, but waiting for its own subagents, is not finished.
+        conn.execute_batch(
+            "ALTER TABLE conversation_summaries ADD COLUMN agent_name TEXT NOT NULL DEFAULT '';
+             ALTER TABLE conversation_summaries ADD COLUMN group_id TEXT NOT NULL DEFAULT '';
+             ALTER TABLE conversation_summaries ADD COLUMN not_fully_idle NUMERIC NOT NULL DEFAULT 1;",
+        )
+        .unwrap();
+        drop(conn);
+        let subs = subagents(&parent_tr);
+        assert_eq!(subs.len(), 1);
+        assert!(!subs[0].finished);
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -204,7 +204,8 @@ fn agy_custom_agents_in(user_dir: &Path, proj_dir: Option<&Path>) -> Vec<String>
 pub struct AgySubagent {
     pub id: String,
     pub title: String,
-    pub status: String,
+    /// `RUNNING`, or `not_fully_idle`: its turn ended but it waits for its own subagents.
+    pub running: bool,
     pub updated: i64,
     /// Optional `agent_name` (e.g. swarm worker roster name or custom agent profile).
     pub agent_name: String,
@@ -244,7 +245,9 @@ macro_rules! subagent_tree_by_group_cte {
 #[cfg(feature = "sqlite")]
 const SUBAGENTS_RICH_BY_PARENT_SQL: &str = concat!(
     subagent_tree_by_parent_cte!(),
-    "SELECT c.conversation_id, c.title, c.preview, c.status, c.last_modified_time, c.agent_name, c.group_id \
+    "SELECT c.conversation_id, c.title, c.preview, \
+            c.status = 'CASCADE_RUN_STATUS_RUNNING' OR c.not_fully_idle, \
+            c.last_modified_time, c.agent_name, c.group_id \
      FROM tree t \
      JOIN conversation_summaries c ON c.conversation_id = t.id \
      ORDER BY c.last_modified_time ASC"
@@ -253,7 +256,9 @@ const SUBAGENTS_RICH_BY_PARENT_SQL: &str = concat!(
 #[cfg(feature = "sqlite")]
 const SUBAGENTS_RICH_BY_GROUP_SQL: &str = concat!(
     subagent_tree_by_group_cte!(),
-    "SELECT c.conversation_id, c.title, c.preview, c.status, c.last_modified_time, c.agent_name, c.group_id \
+    "SELECT c.conversation_id, c.title, c.preview, \
+            c.status = 'CASCADE_RUN_STATUS_RUNNING' OR c.not_fully_idle, \
+            c.last_modified_time, c.agent_name, c.group_id \
      FROM tree t \
      JOIN conversation_summaries c ON c.conversation_id = t.id \
      ORDER BY c.last_modified_time ASC"
@@ -262,19 +267,37 @@ const SUBAGENTS_RICH_BY_GROUP_SQL: &str = concat!(
 #[cfg(feature = "sqlite")]
 const SUBAGENTS_LEGACY_BY_PARENT_SQL: &str = concat!(
     subagent_tree_by_parent_cte!(),
-    "SELECT c.conversation_id, c.title, c.preview, c.status, c.last_modified_time \
+    "SELECT c.conversation_id, c.title, c.preview, \
+            c.status = 'CASCADE_RUN_STATUS_RUNNING', c.last_modified_time \
      FROM tree t \
      JOIN conversation_summaries c ON c.conversation_id = t.id \
      ORDER BY c.last_modified_time ASC"
 );
 
 #[cfg(feature = "sqlite")]
-const SUBAGENT_COUNT_BY_PARENT_SQL: &str =
-    concat!(subagent_tree_by_parent_cte!(), "SELECT COUNT(*) FROM tree");
+const SUBAGENT_COUNT_BY_PARENT_SQL: &str = concat!(
+    subagent_tree_by_parent_cte!(),
+    "SELECT COUNT(*), COALESCE(SUM(c.status = 'CASCADE_RUN_STATUS_RUNNING' OR c.not_fully_idle), 0) \
+     FROM tree t \
+     JOIN conversation_summaries c ON c.conversation_id = t.id"
+);
 
 #[cfg(feature = "sqlite")]
-const SUBAGENT_COUNT_BY_GROUP_SQL: &str =
-    concat!(subagent_tree_by_group_cte!(), "SELECT COUNT(*) FROM tree");
+const SUBAGENT_COUNT_BY_GROUP_SQL: &str = concat!(
+    subagent_tree_by_group_cte!(),
+    "SELECT COUNT(*), COALESCE(SUM(c.status = 'CASCADE_RUN_STATUS_RUNNING' OR c.not_fully_idle), 0) \
+     FROM tree t \
+     JOIN conversation_summaries c ON c.conversation_id = t.id"
+);
+
+/// For schemas without `group_id` or `not_fully_idle`.
+#[cfg(feature = "sqlite")]
+const SUBAGENT_COUNT_LEGACY_SQL: &str = concat!(
+    subagent_tree_by_parent_cte!(),
+    "SELECT COUNT(*), COALESCE(SUM(c.status = 'CASCADE_RUN_STATUS_RUNNING'), 0) \
+     FROM tree t \
+     JOIN conversation_summaries c ON c.conversation_id = t.id"
+);
 
 #[cfg(feature = "sqlite")]
 fn parent_group_id(conn: &rusqlite::Connection, parent_id: &str) -> String {
@@ -298,7 +321,7 @@ pub fn agy_subagents(db: &str, parent_id: &str) -> Vec<AgySubagent> {
     };
     let parent_group = parent_group_id(&conn, parent_id);
 
-    // Rich query with `agent_name` and `group_id` (gracefully falls back on older schemas).
+    // Rich query with `agent_name`, `group_id` and `not_fully_idle` (gracefully falls back on older schemas).
     if let Ok(mut stmt) = conn.prepare(if parent_group.is_empty() {
         SUBAGENTS_RICH_BY_PARENT_SQL
     } else {
@@ -309,7 +332,7 @@ pub fn agy_subagents(db: &str, parent_id: &str) -> Vec<AgySubagent> {
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
+                r.get::<_, bool>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
@@ -327,10 +350,10 @@ pub fn agy_subagents(db: &str, parent_id: &str) -> Vec<AgySubagent> {
         return rows
             .into_iter()
             .map(
-                |(id, title, preview, status, ts, agent_name, group_id)| AgySubagent {
+                |(id, title, preview, running, ts, agent_name, group_id)| AgySubagent {
                     id,
                     title: pick_title(&title, &preview),
-                    status,
+                    running,
                     updated: crate::time::secs(&ts).unwrap_or(0),
                     agent_name: agent_name.trim().to_string(),
                     is_swarm: !group_id.trim().is_empty(),
@@ -347,17 +370,17 @@ pub fn agy_subagents(db: &str, parent_id: &str) -> Vec<AgySubagent> {
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
+            r.get::<_, bool>(3)?,
             r.get::<_, String>(4)?,
         ))
     }) else {
         return Vec::new();
     };
     rows.flatten()
-        .map(|(id, title, preview, status, ts)| AgySubagent {
+        .map(|(id, title, preview, running, ts)| AgySubagent {
             id,
             title: pick_title(&title, &preview),
-            status,
+            running,
             updated: crate::time::secs(&ts).unwrap_or(0),
             agent_name: String::new(),
             is_swarm: false,
@@ -365,9 +388,9 @@ pub fn agy_subagents(db: &str, parent_id: &str) -> Vec<AgySubagent> {
         .collect()
 }
 
-/// `(total, active)` live (`killed = 0`) subagent count for `parent_id` across the full
-/// recursive tree in `conversation_summaries.db`. All live descendants count as both total and
-/// active regardless of `IDLE`/`RUNNING` status or recency window.
+/// `(total, active)` subagent count for `parent_id` across the full recursive tree in
+/// `conversation_summaries.db`. Total is every descendant with `killed = 0`, finished ones
+/// included; active is those `RUNNING` or `not_fully_idle` (waiting for their own subagents).
 #[cfg(feature = "sqlite")]
 pub fn agy_subagent_counts(
     db: &str,
@@ -442,15 +465,21 @@ fn query_subagent_counts(
     parent_id: &str,
 ) -> Result<(u64, u64), rusqlite::Error> {
     let parent_group = parent_group_id(conn, parent_id);
-    let count: u64 = if parent_group.is_empty() {
-        let mut stmt = conn.prepare_cached(SUBAGENT_COUNT_BY_PARENT_SQL)?;
-        stmt.query_row([parent_id], |r| r.get::<_, i64>(0))?.max(0) as u64
+    let counts = |r: &rusqlite::Row<'_>| {
+        Ok((
+            r.get::<_, i64>(0)?.max(0) as u64,
+            r.get::<_, i64>(1)?.max(0) as u64,
+        ))
+    };
+    if parent_group.is_empty() {
+        let mut stmt = conn
+            .prepare_cached(SUBAGENT_COUNT_BY_PARENT_SQL)
+            .or_else(|_| conn.prepare_cached(SUBAGENT_COUNT_LEGACY_SQL))?;
+        stmt.query_row([parent_id], counts)
     } else {
         let mut stmt = conn.prepare_cached(SUBAGENT_COUNT_BY_GROUP_SQL)?;
-        stmt.query_row([parent_id, parent_group.as_str()], |r| r.get::<_, i64>(0))?
-            .max(0) as u64
-    };
-    Ok((count, count))
+        stmt.query_row([parent_id, parent_group.as_str()], counts)
+    }
 }
 
 /// Resolves the `agy` data directory from a profile's `detect.db` path (or default).
@@ -1415,7 +1444,7 @@ mod tests {
             std::time::Duration::from_secs(60),
         );
         assert_eq!(total, 3);
-        assert_eq!(active, 3);
+        assert_eq!(active, 1, "finished (IDLE) subagents are not active");
         // Repeated call hits the cached connection.
         assert_eq!(
             agy_subagent_counts(
@@ -1423,7 +1452,7 @@ mod tests {
                 "new-2",
                 std::time::Duration::from_secs(60),
             ),
-            (3, 3)
+            (3, 1)
         );
         assert_eq!(
             agy_summary_text(&profile.detect.db, "old-1").as_deref(),
@@ -1624,7 +1653,8 @@ claude-opus-5-5-high\tClaude Opus 5.5 (High)
             INSERT INTO conversation_summaries VALUES
                 ('coord', 'Swarm task', '', '2026-11-30 10:00:00+00:00', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'coordinator', '', 0, 0, 'grp-1'),
                 ('w1', 'Fix parser', '', '2026-11-30 10:01:00+00:00', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'backend', '', 0, 0, 'grp-1'),
-                ('w2', 'Write tests', '', '2026-11-30 10:02:00+00:00', '[]', 'CASCADE_RUN_STATUS_IDLE', 'qa', 'coord', 1, 0, 'grp-1');",
+                ('w2', 'Write tests', '', '2026-11-30 10:02:00+00:00', '[]', 'CASCADE_RUN_STATUS_IDLE', 'qa', 'coord', 1, 0, 'grp-1');
+            ALTER TABLE conversation_summaries ADD COLUMN not_fully_idle NUMERIC NOT NULL DEFAULT 0;",
         )
         .unwrap();
         drop(conn);
@@ -1677,7 +1707,7 @@ claude-opus-5-5-high\tClaude Opus 5.5 (High)
         assert_eq!(ids, vec!["a", "b"]);
         assert_eq!(
             agy_subagent_counts(&db_str, "root", std::time::Duration::from_secs(60)),
-            (2, 2)
+            (2, 1)
         );
         // A node pointing only to itself must not include itself as its own subagent.
         assert!(agy_subagents(&db_str, "self-loop").is_empty());
@@ -1714,10 +1744,10 @@ claude-opus-5-5-high\tClaude Opus 5.5 (High)
                 ('coord', 'Swarm task', '', '2026-11-30 10:00:00+00:00', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'coordinator', '', 0, 0, 'grp-1'),
                 ('w1', 'Worker 1', '', '2026-11-30 10:01:00+00:00', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'backend', '', 0, 0, 'grp-1'),
                 ('helper', 'Worker helper', '', '2026-11-30 10:02:00+00:00', '[]', 'CASCADE_RUN_STATUS_IDLE', '', 'w1', 1, 0, ''),
-                ('dead-helper', 'Killed helper', '', '2026-11-30 10:03:00+00:00', '[]', 'CASCADE_RUN_STATUS_RUNNING', '', 'w1', 1, 1, '');",
+                ('dead-helper', 'Killed helper', '', '2026-11-30 10:03:00+00:00', '[]', 'CASCADE_RUN_STATUS_RUNNING', '', 'w1', 1, 1, '');
+            ALTER TABLE conversation_summaries ADD COLUMN not_fully_idle NUMERIC NOT NULL DEFAULT 0;",
         )
         .unwrap();
-        drop(conn);
 
         let db_str = db.to_string_lossy();
         let subs = agy_subagents(&db_str, "coord");
@@ -1727,8 +1757,33 @@ claude-opus-5-5-high\tClaude Opus 5.5 (High)
         assert!(!subs[1].is_swarm);
         assert_eq!(
             agy_subagent_counts(&db_str, "coord", std::time::Duration::from_secs(60)),
+            (2, 1),
+            "the idle helper is finished"
+        );
+        // w1 ends its own turn but waits for the helper it started: both are at work.
+        conn.execute_batch(
+            "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 1
+                 WHERE conversation_id = 'w1';
+             UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_RUNNING'
+                 WHERE conversation_id = 'helper';",
+        )
+        .unwrap();
+        assert_eq!(
+            agy_subagent_counts(&db_str, "coord", std::time::Duration::from_secs(60)),
             (2, 2)
         );
+        // Same without a group: the parent-only query.
+        conn.execute_batch(
+            "UPDATE conversation_summaries SET group_id = '' WHERE conversation_id = 'w1';
+             UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 1
+                 WHERE conversation_id = 'helper';",
+        )
+        .unwrap();
+        assert_eq!(
+            agy_subagent_counts(&db_str, "w1", std::time::Duration::from_secs(60)),
+            (1, 1)
+        );
+        drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
