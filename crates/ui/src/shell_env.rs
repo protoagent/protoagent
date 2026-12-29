@@ -47,8 +47,8 @@ fn script() -> String {
 }
 
 /// The output of `cmd`, a shell running `script()`; None if it ends without the environment
-/// (an rc file that fails or execs another shell) or hangs (one waiting for input): it is
-/// killed then.
+/// (an rc file that fails or execs another shell) or hangs (one waiting for input). The shell
+/// is killed in any case.
 fn run_with_timeout(
     cmd: &mut std::process::Command,
     timeout: std::time::Duration,
@@ -68,19 +68,19 @@ fn run_with_timeout(
         let mut chunk = [0; 8192];
         while let Ok(n @ 1..) = stdout.read(&mut chunk) {
             buf.extend_from_slice(&chunk[..n]);
-            if buf.ends_with(END.as_bytes()) {
-                break;
+            // what is printed after it (`.zlogout`, a background job) may come in the same read
+            if let Some(end) = buf.windows(END.len()).position(|w| w == END.as_bytes()) {
+                buf.truncate(end);
+                let _ = tx.send(buf);
+                return;
             }
         }
-        let _ = tx.send(buf);
     });
     let got = rx.recv_timeout(timeout).ok();
-    if got.is_none() {
-        let _ = child.kill();
-    }
+    // also after an answer: `.zlogout` may hang, and `wait` has no limit
+    let _ = child.kill();
     let _ = child.wait();
-    got.filter(|b| b.ends_with(END.as_bytes()))
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
+    got.map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
 /// `path` plus the dirs agents are usually installed in (the claude installer, Homebrew).
@@ -166,6 +166,20 @@ mod tests {
     fn a_background_process_does_not_hold_the_import() {
         let started = std::time::Instant::now();
         assert!(sh(&format!("sleep 9 & {}", script())).is_some());
+        assert!(started.elapsed() < std::time::Duration::from_secs(8));
+    }
+
+    #[test]
+    fn output_after_the_end_is_cut_off() {
+        let out = sh(&format!("{}bye", script())).unwrap();
+        assert!(!to_import(&out, |_| false).is_empty());
+        assert!(!out.contains("bye"));
+    }
+
+    #[test]
+    fn a_shell_that_stays_after_the_end_does_not_hold_the_import() {
+        let started = std::time::Instant::now();
+        assert!(sh(&format!("{}; sleep 9; :", script())).is_some());
         assert!(started.elapsed() < std::time::Duration::from_secs(8));
     }
 
