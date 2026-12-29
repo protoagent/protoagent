@@ -195,8 +195,8 @@ transcript through its profile's `detect.dir`, re-parsed when its (mtime, size) 
 
 ## Triggers (`pipeline/triggers.rs`)
 
-`.protoagent/triggers.toml` says which queues start which pipelines. So far it is only parsed,
-validated and trusted: nothing in the daemon polls a queue or starts a run from it.
+`.protoagent/triggers.toml` says which queues start which pipelines. `core` parses, validates and
+trusts it; the daemon's `trigger-loop` acts on it (daemon.md, "Triggers").
 
 ```toml
 [limits]                        # optional, defaults shown
@@ -216,7 +216,8 @@ claim = "branch"                # none (default) | branch
 ```
 
 - `linear_issues` also requires `team` (key, "CAN") and `state` (workflow state name); `cron`
-  requires `schedule`, whose syntax is not checked yet.
+  requires `schedule` (`pipeline/cron.rs`): `minute hour day month weekday` in UTC, each a comma list
+  of `*`, `n` or `a-b` with an optional `/step`; no names, no `@daily`.
 - Unknown keys are errors, so a misspelled limit cannot silently mean "no limit". `daily_max_usd`
   must be finite and > 0 and is held as `daily_max_micro_usd`; the other limits must be at least 1.
 - `TriggerSpecError` names the trigger. `load` returns `None` when there is no file.

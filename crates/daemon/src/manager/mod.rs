@@ -18,6 +18,8 @@ mod reader;
 mod spawn;
 mod watchdog;
 
+pub(crate) use spawn::sleep_unless_stopped;
+
 /// Control requests `Manager::control` passes to a headless Claude, each checked live.
 pub const CONTROL_SUBTYPES: &[&str] = &[
     "interrupt",

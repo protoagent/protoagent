@@ -12,7 +12,7 @@ Sole owner of agent PTY processes and sole writer of assignment files; reads
 projects and assignments for clients (`projects` / `project`). Maintains the session registry,
 implements the lifecycle, isolation (4.5), output streaming to subscribers, the session list
 watch stream, the health API, the "waiting for user" state via agent hooks (`notify`), and the
-pipelines engine (`pipelines.rs`, see pipeline.md).
+pipelines engine (`pipelines/`, see pipeline.md) with its intake from ticket queues (`triggers.rs`).
 
 **Important:** No async runtime — only `std::thread`. Agents are spawned via
 portable-pty (`sh -c <cmd>`, setsid → pgid = pid), and exits are reaped by a single
@@ -63,6 +63,7 @@ in create/ensure/fork is under `Manager::spawn_lock`.
 | `rpc-worker-*` (bounded pool) | executes blocking control RPCs (`fs`, `git`, `github`, `control`, etc.) with cooperative cancellation for `FindFiles` / `SearchFiles` when the client disconnects | `clamp(cores, 4, 16)` threads, queue 256 |
 | `engine` (single) | sole writer of `run.json`: events (handoff, actions, session state) → `pipeline::next` → actions; pipeline.md | woken by message, registry change, or 1s tick |
 | `pipeline-watch` (single) | registry changes → `engine` | — |
+| `trigger-loop` (single) | polls the queues of trusted `triggers.toml` files, claims items and starts runs (`triggers.rs`, "Triggers" below) | 10 s tick; requests time out after 30 s, `git push` after 60 s |
 | `summarizer` (single, from first `project {summarize}`) | session summaries one by one: `core::summary::make` (`claude -p --model claude-haiku-5-5` / `agy -p --model "Gemini 3.8 Flash (Low)"`, falling back to `conversation_summaries.db` for `agy`); does not re-queue a pending assignment or one that failed on the same transcript | queue 64; ~5 s and ~$0.003 per summary |
 | signals, resume-on-start | SIGTERM/SIGINT → shutdown; restore sessions after startup | — |
 
@@ -213,6 +214,59 @@ The daemon puts `PROTOAGENT_SESSION=<name>` into the session's environment: `not
 `handoff` use it to find their session. Session screen without attach — the `screen` request
 (last lines as styled text; grid size is unchanged).
 
+## Triggers
+
+`triggers.rs`: the `trigger-loop` thread starts with the engine and turns queue items into runs
+through `Manager::run_start`. The file format is in core.md, "Triggers".
+
+Each tick goes over the recent projects (`recent.json`, up to 20: a project that drops off the list or is
+forgotten has no intake). A project is skipped while its `triggers.toml` is untrusted or
+invalid, while work is halted (`Request::Halt`), or while `.protoagent/PAUSE` exists. A due
+trigger is then handled in this order:
+
+1. **Limits**, checked before the poll and again before every start. They look at all runs of the
+   project, those started by hand included:
+   - `max_concurrent_runs`: runs that are not `done`, `failed` or `aborted`. A run paused for the
+     human holds its slot.
+   - `max_consecutive_failures`: the last settled runs that failed in a row; a run paused on a
+     failed step counts, an aborted one is ignored. Replaying or deleting the failed runs, or a
+     run that ends `done`, closes the breaker.
+   - `daily_max_usd`: `metrics::aggregate` over the runs with activity on the current UTC day. A
+     run that began earlier counts in full. A step that reports tokens but no cost is priced by
+     its `model`; without a `model` it counts as 0. The limit stops new runs, not those under way.
+   - `serial` (**Refinery**): no unfinished run of any pipeline the trigger names.
+2. **Poll** (`TriggerSource`): GitHub issues or PRs, Linear issues, or cron. The GitHub client is
+   cloned out of `Manager.github` and the Linear key is read from `.env.proto`, so no lock is held
+   during a request. With less than `RATE_FLOOR` of GitHub's budget left, both GitHub sources
+   wait for its reset.
+3. **Pick**: oldest first, skipping an item whose URL is already the `ticket` of a run of one of the
+   trigger's pipelines, in any state. This survives a restart. To try an item again, replay its run,
+   or delete the run and, with `claim = "branch"`, its claim branch on `origin` too: while that
+   branch exists, the claim is declined. After a decline the next try is up to an hour later.
+   A poll sees only the 100 oldest items of a GitHub or Linear queue.
+4. **Claim** (`ClaimStrategy`), only if the pipeline parses and is trusted. `claim = "branch"`
+   creates `pa/issue-<N>`, `pa/pr-<N>` or `pa/cron-<id>-<slot>` on `origin` from its default
+   branch. The push has an empty `--force-with-lease`, so it only ever creates: a plain push also
+   succeeds for a second claimer ("up to date"). It pushes no tags or submodules. A push that times
+   out is killed with its helper processes. The run still works on its own branch, and
+   nobody deletes the claim branch. An item claimed elsewhere is tried again after an hour.
+5. **Start**: the task is the item's key, title, URL and body; the URL becomes `Run.ticket`.
+
+Cron slots are in UTC. Slots missed while intake was blocked or paused become one run if the last
+is under a day old; slots missed while the daemon was down are dropped.
+
+Why a project or trigger starts nothing is logged to the daemon log when the reason changes.
+If the daemon dies between a claim and its run, or a push created the branch but timed out before
+the answer came, the item stays claimed: delete its branch.
+
+Item text comes from whoever can open an issue or PR and reaches the agent as its task. On a
+public repository set `label` to one only maintainers can add; draft PRs are listed too, so a
+Refinery needs it as well.
+
+No request trusts or changes triggers. `protoagent triggers trust` writes the record itself and
+refuses to run in a protoagent session; a step's `ctl.sock` accepts only `ClientRole::Step`
+requests, and a sandboxed step cannot reach `~/.protoagent/trusted/`.
+
 ## Health API
 
 `health()` → `pid`, `budget_mode`, `sessions`, `zombies` (session leaders in
@@ -225,6 +279,8 @@ Displayed in the UI.
 
 - Unit (in src): log (tail, cursor across rotations), screen (snapshot), registry, fs (read,
   listing, mutations, project creation), manager (`build_command`).
+- Unit, `triggers/tests.rs`: the intake loop with mock sources and claims (trust, Halt, PAUSE, limits,
+  Refinery), and `GitBranchClaim` against a local bare repository.
 - `crates/daemon/tests/`: `e2e.rs` (lifecycle, echo, resume, attach by
   cursor), `assignments.rs`, `assignment_worktree.rs`, `projects.rs`, `roles.rs`, `watch.rs`,
   `error_codes.rs`, `attach_modes.rs`, `attach_lag.rs`, `daemon_lock.rs`, `damaged_state.rs`,

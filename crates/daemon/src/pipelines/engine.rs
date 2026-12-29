@@ -1625,7 +1625,7 @@ fn needs_tree_capture(ev: &Event) -> bool {
     )
 }
 
-fn over(r: &Run) -> bool {
+pub(crate) fn over(r: &Run) -> bool {
     matches!(
         r.state,
         RunState::Done | RunState::Failed | RunState::Aborted

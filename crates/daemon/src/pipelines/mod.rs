@@ -12,6 +12,7 @@ mod workers;
 
 use crate::manager::Manager;
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
+pub(crate) use engine::over;
 use engine::Engine;
 use protoagent_core::pipeline::{self, trust, Event, Run, RunState, StepKind, StepRun, StepState};
 use protoagent_core::store::{new_id, Store};
@@ -95,6 +96,17 @@ pub(super) fn read_run(path: &Path) -> Option<Run> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
+/// The runs of a canonical project path, oldest first.
+pub(crate) fn project_runs(workdir: &Path) -> Vec<Run> {
+    let mut runs: Vec<Run> = std::fs::read_dir(runs_dir(workdir))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| read_run(&e.ok()?.path().join("run.json")))
+        .collect();
+    runs.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    runs
+}
+
 fn canonical(home: &Path, workdir: &str) -> anyhow::Result<PathBuf> {
     Ok(Store::open_in(home, workdir)?.workdir)
 }
@@ -111,6 +123,19 @@ impl Manager {
             })
             .collect();
         Ok(serde_json::Value::Array(list))
+    }
+
+    /// Whether `run_start` would accept the pipeline without `trust`: it parses and the human
+    /// confirmed it.
+    pub(crate) fn pipeline_ready(&self, workdir: &Path, name: &str) -> anyhow::Result<()> {
+        let roles = protoagent_core::roles::load(&workdir.to_string_lossy());
+        let snap = trust::snapshot(workdir, name)?;
+        pipeline::parse(&snap.toml, &roles)?;
+        anyhow::ensure!(
+            trust::trusted(&self.reg.home, &snap),
+            "pipeline \"{name}\" is not trusted"
+        );
+        Ok(())
     }
 
     pub fn run_start(
@@ -226,13 +251,7 @@ impl Manager {
 
     pub fn runs(&self, workdir: &str) -> anyhow::Result<serde_json::Value> {
         let wd = canonical(&self.reg.home, workdir)?;
-        let mut runs: Vec<Run> = std::fs::read_dir(runs_dir(&wd))
-            .into_iter()
-            .flatten()
-            .filter_map(|e| read_run(&e.ok()?.path().join("run.json")))
-            .collect();
-        runs.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-        Ok(serde_json::to_value(runs)?)
+        Ok(serde_json::to_value(project_runs(&wd))?)
     }
 
     pub fn run_action(
@@ -351,7 +370,7 @@ impl Manager {
             .map_err(|_| anyhow::anyhow!("pipeline engine did not record the run link"))?
     }
 
-    /// Starts the engine and its watcher; call once, after `resume_on_start`.
+    /// Starts the engine, its watcher and the trigger loop; call once, after `resume_on_start`.
     pub fn start_engine(self: &Arc<Self>) {
         let Some(rx) = self.engine.rx.lock().unwrap().take() else {
             return; // already started
@@ -376,6 +395,7 @@ impl Manager {
             .name("engine".into())
             .spawn(move || Engine::new(m).run(rx))
             .expect("spawn engine thread");
+        crate::triggers::spawn(Arc::clone(self));
     }
 }
 

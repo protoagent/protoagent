@@ -95,7 +95,7 @@ pub struct TriggerSpec {
     /// Linear workflow state name; required for `linear_issues`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
-    /// required for `cron`; its syntax is not checked here
+    /// required for `cron`: see [`super::cron::Schedule`]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<String>,
     /// pipeline to start when no label of the item is in `route_by_label`
@@ -226,7 +226,17 @@ fn validate(t: &TriggerSpec) -> Result<(), TriggerSpecError> {
             trigger: t.id.clone(),
             field,
         }),
-        None => Ok(()),
+        None => match (t.source, &t.schedule) {
+            (TriggerKind::Cron, Some(s)) => {
+                super::cron::Schedule::parse(s).map(drop).map_err(|reason| {
+                    TriggerSpecError::Invalid {
+                        trigger: t.id.clone(),
+                        reason,
+                    }
+                })
+            }
+            _ => Ok(()),
+        },
     }
 }
 
@@ -427,6 +437,9 @@ pipeline = "audit"
             missing(&ISSUES.replace("github_issues", "cron")),
             "schedule"
         );
+        let cron = ISSUES.replace("github_issues", "cron");
+        let e = err(&format!("{cron}schedule = \"0 25 * * *\"\n")).to_string();
+        assert!(e.starts_with("trigger `a`: ") && e.contains("25"), "{e}");
     }
 
     #[test]
