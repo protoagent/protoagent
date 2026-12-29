@@ -74,6 +74,10 @@ its lessons wait for a human merge but already apply.
 - Builds: the scratchpad is shared with other agents; keep scripts and logs in your own
   subdirectory. A cold workspace test run exceeds the 10-minute tool limit: start it with
   `setsid nohup ... &`, poll a result file, and put `CARGO_TARGET_DIR` outside tmpfs /tmp (quota).
+- One `CARGO_TARGET_DIR` for two trees gives false results: cargo took the `sys` crate of another
+  PR as fresh (#926). Before reusing a dir, `cargo clean -p` every workspace crate; keep the deps.
+- "Did not fail in CI" is not "passed": `cargo test` stops at the first failing test binary, so the
+  later crates never ran. Grep the log for the test's `ok` line before citing it (#922).
 - Stacked PRs: retarget child PRs to `main` (`gh pr edit <child> --base main`) before
   `gh pr merge --delete-branch` on the base PR; deleting the base branch auto-closes child PRs
   and GraphQL refuses to retarget a closed PR.
