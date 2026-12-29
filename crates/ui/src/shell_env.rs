@@ -1,25 +1,34 @@
 //! A Mac app started from Finder or the Dock gets launchd's environment: PATH without
-//! Homebrew or nvm, no LANG, none of the keys exported in `.zshrc`. The daemon and the agents
+//! Homebrew or nvm, no LANG, none of the keys exported in `.zshrc`. A Linux desktop launcher
+//! likewise gives the session's PATH, without what `.zshrc` adds. The daemon and the agents
 //! it starts inherit the UI's environment, so the UI takes the user's interactive login shell
 //! environment once, before anything starts (`components/macos.md`, "Environment from Finder").
 
 /// Printed before `env -0`: what an rc file prints on startup is cut off with it.
 const MARK: &str = "__protoagent_env__";
 
+/// Printed after `env -0`: the output is complete, even if a process the rc file left in the
+/// background keeps stdout open.
+const END: &str = "__protoagent_env_end__";
+
 /// Variables of the shell process itself, not of the user's setup.
 const SKIP: &[&str] = &["PWD", "OLDPWD", "SHLVL", "_"];
 
 /// Imports the login shell's environment unless the UI already runs under a terminal (then
 /// it has it). Must run before any thread starts: it calls `set_var`.
-#[cfg(target_os = "macos")]
 pub fn import() {
     if std::env::var_os("TERM").is_some() {
         return;
     }
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
     // a login-item start right after boot finds a cold disk: 3 s was not enough there
-    let Some(out) = run_with_timeout(&shell, std::time::Duration::from_secs(10)) else {
-        eprintln!("[env] {shell} -lic did not answer in 10 s: launchd's PATH + usual dirs");
+    let Some(out) = run_with_timeout(
+        std::process::Command::new(&shell).args(["-lic", &script()]),
+        std::time::Duration::from_secs(10),
+    ) else {
+        eprintln!(
+            "[env] {shell} -lic gave no environment (10 s limit): inherited PATH + usual dirs"
+        );
         let home = std::env::var("HOME").unwrap_or_default();
         let path = std::env::var("PATH").unwrap_or_default();
         std::env::set_var("PATH", fallback_path(&path, &home));
@@ -32,14 +41,21 @@ pub fn import() {
     }
 }
 
-/// `$SHELL -lic 'printf MARK; env -0'`; None if it fails or hangs (an rc file waiting for
-/// input): the shell is killed then.
-#[cfg(target_os = "macos")]
-fn run_with_timeout(shell: &str, timeout: std::time::Duration) -> Option<String> {
+/// What the shell runs to print its environment between `MARK` and `END`.
+fn script() -> String {
+    format!("printf {MARK}; env -0; printf {END}")
+}
+
+/// The output of `cmd`, a shell running `script()`; None if it ends without the environment
+/// (an rc file that fails or execs another shell) or hangs (one waiting for input): it is
+/// killed then.
+fn run_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<String> {
     use std::io::Read;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new(shell)
-        .args(["-lic", &format!("printf {MARK}; env -0")])
+    use std::process::Stdio;
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -49,7 +65,13 @@ fn run_with_timeout(shell: &str, timeout: std::time::Duration) -> Option<String>
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
+        let mut chunk = [0; 8192];
+        while let Ok(n @ 1..) = stdout.read(&mut chunk) {
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.ends_with(END.as_bytes()) {
+                break;
+            }
+        }
         let _ = tx.send(buf);
     });
     let got = rx.recv_timeout(timeout).ok();
@@ -57,7 +79,8 @@ fn run_with_timeout(shell: &str, timeout: std::time::Duration) -> Option<String>
         let _ = child.kill();
     }
     let _ = child.wait();
-    got.map(|b| String::from_utf8_lossy(&b).into_owned())
+    got.filter(|b| b.ends_with(END.as_bytes()))
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
 /// `path` plus the dirs agents are usually installed in (the claude installer, Homebrew).
@@ -80,7 +103,7 @@ fn fallback_path(path: &str, home: &str) -> String {
     dirs.join(":")
 }
 
-/// What to take from the shell's output: PATH and the locale always (launchd's are wrong),
+/// What to take from the shell's output: PATH and the locale always (a launcher's are wrong),
 /// anything else only if this process lacks it.
 fn to_import(out: &str, have: impl Fn(&str) -> bool) -> Vec<(String, String)> {
     let Some((_, env)) = out.split_once(MARK) else {
@@ -97,6 +120,13 @@ fn to_import(out: &str, have: impl Fn(&str) -> bool) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sh(script: &str) -> Option<String> {
+        run_with_timeout(
+            std::process::Command::new("/bin/sh").args(["-c", script]),
+            std::time::Duration::from_secs(10),
+        )
+    }
 
     #[test]
     fn takes_path_locale_and_what_is_missing() {
@@ -122,6 +152,26 @@ mod tests {
             fallback_path("/usr/bin:/usr/local/bin", "/Users/x"),
             "/usr/bin:/usr/local/bin:/Users/x/.local/bin:/opt/homebrew/bin"
         );
+    }
+
+    #[test]
+    fn reads_the_environment_of_a_real_shell() {
+        let out = sh(&script()).unwrap();
+        let vars = to_import(&out, |_| false);
+        assert!(vars.iter().any(|(k, v)| k == "PATH" && !v.is_empty()));
+        assert!(vars.iter().all(|(k, _)| !k.contains(END)));
+    }
+
+    #[test]
+    fn a_background_process_does_not_hold_the_import() {
+        let started = std::time::Instant::now();
+        assert!(sh(&format!("sleep 9 & {}", script())).is_some());
+        assert!(started.elapsed() < std::time::Duration::from_secs(8));
+    }
+
+    #[test]
+    fn a_shell_without_the_environment_gives_none() {
+        assert!(sh("echo rc failed; exit 1").is_none());
     }
 
     #[test]

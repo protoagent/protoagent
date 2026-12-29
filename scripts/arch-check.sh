@@ -344,8 +344,7 @@ if meta is not None:
 
 # ARCH-03 (Rust sources): target_os restricted to crates/sys (+ per-file ratchet)
 TARGET_OS_MAX_COUNT = {
-    "crates/ui/src/main.rs": 5,
-    "crates/ui/src/shell_env.rs": 2,
+    "crates/ui/src/main.rs": 3,
     "crates/ui/src/app/window.rs": 1,
     "crates/ui/src/app/keys/dispatch.rs": 1,
     "crates/ui/src/termw/metrics.rs": 1,
