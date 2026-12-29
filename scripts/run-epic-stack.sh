@@ -29,6 +29,11 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+if ! [[ "$FROM_WAVE" =~ ^[0-9]+$ ]] || [ "$FROM_WAVE" -lt 1 ]; then
+    echo "--from must be a positive integer (got: '$FROM_WAVE')" >&2
+    exit 2
+fi
+
 COMMON_ROOT="$(cd "$(git rev-parse --path-format=absolute --git-common-dir)/.." && pwd)"
 PACK_DIR="$COMMON_ROOT/.protoagent/changes/$SLUG"
 
@@ -39,7 +44,7 @@ fi
 
 mapfile -t WAVE_FILES < <(
     find "$PACK_DIR" -maxdepth 1 -type f -name 'wave-*.md' \
-        | awk -F'wave-|\\.md$' '{ print $2 "\t" $0 }' \
+        | awk -F'wave-|\\.md$' '$2 ~ /^[0-9]+$/ { print $2 "\t" $0 }' \
         | sort -n \
         | awk -F'\t' -v from="$FROM_WAVE" '$1 >= from { print $2 }'
 )

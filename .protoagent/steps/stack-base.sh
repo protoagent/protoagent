@@ -8,10 +8,10 @@ COMMON_ROOT="$(cd "$(git rev-parse --path-format=absolute --git-common-dir)/.." 
 
 # Detect epic <slug> from task file path or contents (`.protoagent/changes/<slug>/`).
 SLUG=""
-if [[ "$TASK_FILE" =~ \.protoagent/changes/([a-z0-9._-]+)/ ]]; then
+if [[ "$TASK_FILE" =~ \.protoagent/changes/([A-Za-z0-9._-]+)/ ]]; then
     SLUG="${BASH_REMATCH[1]}"
 elif [ -f "$TASK_FILE" ]; then
-    SLUG="$(grep -oE '\.protoagent/changes/[a-z0-9._-]+/' "$TASK_FILE" | head -n 1 | sed -E 's|\.protoagent/changes/([^/]+)/|\1|' || true)"
+    SLUG="$(grep -oE '\.protoagent/changes/[A-Za-z0-9._-]+/' "$TASK_FILE" | head -n 1 | sed -E 's|\.protoagent/changes/([^/]+)/|\1|' || true)"
 fi
 
 BASE_BRANCH="main"
