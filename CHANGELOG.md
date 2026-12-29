@@ -5,6 +5,46 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.30] - 2026-12-29
+
+### Highlights
+- **Code Factory pipelines — hidden holdout checks, triggers, step cache & rounds:** run hidden holdout checks isolated by the OS sandbox (`bwrap` / Seatbelt) ([#922](https://github.com/protoagent/protoagent/pull/922)), auto-start runs from ticket and PR queues via `triggers.toml` ([#919](https://github.com/protoagent/protoagent/pull/919), [#923](https://github.com/protoagent/protoagent/pull/923)), cache unchanged steps with no-progress pause ([#920](https://github.com/protoagent/protoagent/pull/920)), and track ticket links, model pricing, unverified checks, late handoff errors, and cost per round ([#914](https://github.com/protoagent/protoagent/pull/914), [#930](https://github.com/protoagent/protoagent/pull/930)).
+- **Redesigned Run Screen, inline Pipelines & GitHub-style PR viewer:** unified single-window Run screen with redesigned `PipelineGraph` ([#917](https://github.com/protoagent/protoagent/pull/917)), inline run view inside the Pipelines tab ([#916](https://github.com/protoagent/protoagent/pull/916)), live headless `Feed | Raw` preview ([#921](https://github.com/protoagent/protoagent/pull/921)), auto-growing task composer with `/` and `@` autocomplete ([#907](https://github.com/protoagent/protoagent/pull/907)), run cleanup/summary/retro tabs ([#882](https://github.com/protoagent/protoagent/pull/882)), and a GitHub-layout PR viewer with cached circular avatars ([#883](https://github.com/protoagent/protoagent/pull/883), [#884](https://github.com/protoagent/protoagent/pull/884)).
+- **Major daemon & UI performance and scalability overhaul:** switch binary entrypoints to `mimalloc` ([#904](https://github.com/protoagent/protoagent/pull/904)), shard PTY/pipe readers across a bounded out-mux pool ([#906](https://github.com/protoagent/protoagent/pull/906)), multiplex session input writes ([#900](https://github.com/protoagent/protoagent/pull/900)) and headless stderr pipes ([#892](https://github.com/protoagent/protoagent/pull/892)), use zero-copy event-loop writes ([#890](https://github.com/protoagent/protoagent/pull/890)), offload feed markdown parsing ([#889](https://github.com/protoagent/protoagent/pull/889)), and back off unfocused UI ticks from 2s to 30s ([#905](https://github.com/protoagent/protoagent/pull/905)).
+- **Unified `AgentBackend` & modularized core/protocol:** centralize transcript, watchdog, storage, and dispatch behind `AgentBackend` and `AgentUiSpec` ([#894](https://github.com/protoagent/protoagent/pull/894), [#896](https://github.com/protoagent/protoagent/pull/896), [#897](https://github.com/protoagent/protoagent/pull/897), [#899](https://github.com/protoagent/protoagent/pull/899)), and split `crates/core` and `crates/protocol` monoliths into focused modules ([#902](https://github.com/protoagent/protoagent/pull/902)).
+
+### Upgrade Notes
+- Restart your local daemon (`protoagent daemon --restart`) and update remote SSH nodes (`curl -fsSL https://protoagent.app/install.sh | sh -s -- --node`) to pick up OS-sandboxed holdout checks (`#922`), the `triggers.toml` trigger loop (`#923`), `RunLink` / ticket-links RPC (`#914`), sharded I/O muxes (`#900`, `#906`), and `mimalloc` (`#904`).
+
+### Added
+- **Hidden holdout checks isolated by the OS sandbox:** run hidden holdout checks via `PROTOAGENT_HOLDOUT_DIR` isolated from agent steps by `bwrap`/Seatbelt ([#922](https://github.com/protoagent/protoagent/pull/922)).
+- **Ticket & PR queue triggers:** define `triggers.toml` specs, trust snapshots, and queue queries in `core`, and start pipeline runs automatically via a daemon trigger loop ([#919](https://github.com/protoagent/protoagent/pull/919), [#923](https://github.com/protoagent/protoagent/pull/923)).
+- **Opt-in step cache & no-progress pause:** skip unchanged pipeline steps with opt-in caching and pause runs that make no progress ([#920](https://github.com/protoagent/protoagent/pull/920)).
+- **Code Factory tracking & rounds:** add `Run.ticket`/`links`, `RunLink` RPC, model pricing, and `runs --stats` ([#914](https://github.com/protoagent/protoagent/pull/914)); add unverified checks (`PROTOAGENT_UNVERIFIED`), caching on returns, late handoff error reporting, and cost per round ([#930](https://github.com/protoagent/protoagent/pull/930)).
+- **Pipeline Studio v2 follow-ups:** Step Inspector save conflict guard (`pipeline_mtimes`), `max_usd` preflight warning, replay budget tracking (`replay_stale`), and `protoagent run replay <run> <step> [feedback]` CLI command ([#885](https://github.com/protoagent/protoagent/pull/885)).
+- **Pipeline run UI & task composer:** add run cleanup, summary/retro tabs, and pipeline deletion ([#882](https://github.com/protoagent/protoagent/pull/882)); upgrade Pipelines task input to an auto-growing composer with `/` and `@` autocomplete ([#907](https://github.com/protoagent/protoagent/pull/907)); render pipeline runs inline inside the project Pipelines tab ([#916](https://github.com/protoagent/protoagent/pull/916)); redesign `PipelineGraph` and unify the single-window run screen ([#917](https://github.com/protoagent/protoagent/pull/917)); add live headless feed preview with `Feed | Raw` toggle ([#921](https://github.com/protoagent/protoagent/pull/921)); allow deleting paused/active runs and remove breadcrumb run switcher ([#924](https://github.com/protoagent/protoagent/pull/924)).
+- **GitHub PR viewer & avatars:** redesign PR view to match GitHub layout with collapsible sidebar ([#883](https://github.com/protoagent/protoagent/pull/883)) and fetch/cache circular GitHub avatars with initials fallback ([#884](https://github.com/protoagent/protoagent/pull/884)).
+- **Terminal scrollback setting:** add scrollback lines control in Terminal settings ([#893](https://github.com/protoagent/protoagent/pull/893)).
+
+### Performance & Scalability
+- Use `mimalloc` as the global allocator in `daemon` and `ui` binary entrypoints ([#904](https://github.com/protoagent/protoagent/pull/904)).
+- Shard PTY/pipe readers across a bounded out-mux pool ([#906](https://github.com/protoagent/protoagent/pull/906)), multiplex session input writes on a shared input-mux thread ([#900](https://github.com/protoagent/protoagent/pull/900)), and multiplex headless stderr pipes while auto-detaching idle PTY tabs ([#892](https://github.com/protoagent/protoagent/pull/892)).
+- Apply scalability audit fixes, zero-copy `event_loop` writes, user-home config caching, and idle reaper backoff ([#888](https://github.com/protoagent/protoagent/pull/888), [#890](https://github.com/protoagent/protoagent/pull/890)).
+- Offload feed markdown parsing, bound `daemon_watch`, share `Arc<SessionInfo>` in `WatchClient`, isolate feed cards with `lazy` and streaming tail, bound `termworker`/fleet/moving channels, wire `Prefs::scrollback` to `TermShared`, and back off unfocused `DaemonMsg::Tick` from 2s to 30s ([#889](https://github.com/protoagent/protoagent/pull/889), [#891](https://github.com/protoagent/protoagent/pull/891), [#895](https://github.com/protoagent/protoagent/pull/895), [#898](https://github.com/protoagent/protoagent/pull/898), [#905](https://github.com/protoagent/protoagent/pull/905)).
+
+### Changed
+- Redesign the New session dialog with unified split layout, CPU/RAM in the Where bar, path truncation, and greyed-out uninstalled agents per node ([#881](https://github.com/protoagent/protoagent/pull/881), [#908](https://github.com/protoagent/protoagent/pull/908)).
+- Unify transcript, watchdog, storage, and client-name dispatch behind `AgentBackend`, centralize UI metadata in `AgentUiSpec`, isolate remaining `AgentKind` branches behind caps and UI spec, modularize `core`/`protocol` monoliths, add `CardRenderCtx`, and clean up `dead_code` allows ([#894](https://github.com/protoagent/protoagent/pull/894), [#896](https://github.com/protoagent/protoagent/pull/896), [#897](https://github.com/protoagent/protoagent/pull/897), [#899](https://github.com/protoagent/protoagent/pull/899), [#902](https://github.com/protoagent/protoagent/pull/902)).
+- Generate wave task files and offer `feature-wave` pipeline launch in `epic-spec` ([#903](https://github.com/protoagent/protoagent/pull/903)), and run parallel `claude` + `agy` audit in `feature-wave` ([#925](https://github.com/protoagent/protoagent/pull/925)).
+
+### Stability & Bug Fixes
+- Do not classify own commented PRs as `Reviewed` ([#870](https://github.com/protoagent/protoagent/pull/870)).
+- Enrich run summary with PR/diff stats and run retro in background ([#886](https://github.com/protoagent/protoagent/pull/886)), load `run_files` over daemon for remote nodes and bypass retro prompts ([#887](https://github.com/protoagent/protoagent/pull/887)), and grant retro run-scoped permissions while cleaning up feed output ([#913](https://github.com/protoagent/protoagent/pull/913)).
+- Include failed step output in pipeline feedback ([#909](https://github.com/protoagent/protoagent/pull/909)), give pipeline PRs real titles, descriptions, and authors ([#911](https://github.com/protoagent/protoagent/pull/911)), and tell reopened steps that a new round began ([#926](https://github.com/protoagent/protoagent/pull/926)).
+- Render project Config inline as a `ProjectTab` ([#915](https://github.com/protoagent/protoagent/pull/915)).
+- Traverse `agy` subagent trees recursively ([#918](https://github.com/protoagent/protoagent/pull/918)).
+- Stabilize tests in `sys` and `daemon`: isolate session in `session_members_match_the_full_walk` ([#901](https://github.com/protoagent/protoagent/pull/901)) and wait for reader shard counters instead of racing them ([#910](https://github.com/protoagent/protoagent/pull/910)).
+
 ## [0.8.29] - 2026-12-24
 
 ### Highlights
@@ -220,6 +260,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Address remaining post-audit follow-ups across core, daemon, and UI ([#806](https://github.com/protoagent/protoagent/pull/806)).
 - Resolve macOS CI failures: scope GitHub poller `Condvar` per `Poller`, avoid `setsockopt(SO_RCVTIMEO/SO_SNDTIMEO)` after peer close in `attach_lag` and `Connection::handshake`, and route remaining daemon test `git` helpers through `protoagent_sys::output` ([#807](https://github.com/protoagent/protoagent/pull/807)).
 
+[0.8.30]: https://github.com/protoagent/protoagent/compare/v0.8.29...v0.8.30
 [0.8.29]: https://github.com/protoagent/protoagent/compare/v0.8.28...v0.8.29
 [0.8.28]: https://github.com/protoagent/protoagent/compare/v0.8.27...v0.8.28
 [0.8.27]: https://github.com/protoagent/protoagent/compare/v0.8.26...v0.8.27
