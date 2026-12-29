@@ -76,11 +76,11 @@ output) after actually running `verify`.
      - **Body:** wave goal, exact paths to `$PACK_DIR/spec.md` and `$PACK_DIR/contract.json`,
        criterion IDs (`C*`) to close, and their exact `verify` commands.
    - **Explicitly offer to launch** the wave in the `feature-wave` pipeline
-     (`protoagent run feature-wave --task-file "$PACK_DIR/wave-<N>.md"`) instead of asking the
+     (`protoagent run feature-wave --headless --task-file "$PACK_DIR/wave-<N>.md"`) instead of asking the
      owner to paste prompts into the UI. In All-Waves Mode, generate all `wave-1.md`..`wave-N.md`
      and offer `./scripts/run-epic-stack.sh <slug>` instead (see below).
 4. **Execute by Waves** — Default path: launch `$PACK_DIR/wave-<N>.md` in the `feature-wave`
-   pipeline (`protoagent run feature-wave --task-file "$PACK_DIR/wave-<N>.md"`; pass `--trust`
+   pipeline (`protoagent run feature-wave --headless --task-file "$PACK_DIR/wave-<N>.md"`; pass `--trust`
    only with explicit owner approval). For continuous multi-wave execution as stacked Draft PRs,
    see **All-Waves Mode** below. Each wave runs in a fresh worktree and context. When running
    a wave interactively instead of via pipeline:

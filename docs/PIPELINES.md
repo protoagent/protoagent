@@ -79,6 +79,13 @@ keeps the pipeline it started with; the edit applies to new runs.
   repository's `hasTrustDialogAccepted: true` entry in Claude Code config. Headless (`-p`) runs
   skip the trust dialog altogether (verified on Claude Code `2.1.353`; details in
   [`components/pipeline.md`](components/pipeline.md)).
+- **`agy` trust:** `agy` does not inherit trust, so each new worktree would ask again. For a step in
+  the run's worktree the daemon passes `--settings '{"trustedWorkspaces":["<worktree>"]}'`, which
+  lasts for that session only; your `settings.json` is not changed. A step with its own `--settings`
+  in `args` must list the folder itself. With `worktree = false`, trust the main checkout once by hand.
+- **Headless consent:** `headless = true` steps run headless only if the client that starts the run
+  allows it. The UI does by default (Settings); `protoagent run` needs `--headless`, and runs started
+  by triggers always use the terminal.
 
 ---
 

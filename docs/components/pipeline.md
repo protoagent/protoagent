@@ -695,3 +695,15 @@ temporary git repo `<base>/repo` and sibling worktree `<base>/repo-wt/step1` (ma
 repository path once in `~/.claude.json` (`projects[<repo>].hasTrustDialogAccepted = true`) covers
 every fresh sibling worktree created by `add_worktree`; an untrusted repository will stall interactive
 agent steps on the `No, exit` dialog.
+
+**`agy` (2026-12-29, 1.6.5, Linux)** trusts by exact path text (`trustedWorkspaces` in its
+`settings.json`), without inheritance from a parent folder or the main repository:
+
+| # | Check | Result |
+|---|---|---|
+| 1 | Interactive PTY, new folder, `--dangerously-skip-permissions` | **Prompts:** `Do you trust the contents of this project?` |
+| 2 | Same with `--settings '{"trustedWorkspaces":["<folder>"]}'` | **No prompt**; `settings.json` unchanged, its other settings still apply. |
+| 3 | Folder opened through a symlink, only the real path listed | **Prompts.** |
+| 4 | Headless `--input-format stream-json --output-format stream-json`, new folder | **No prompt** — emits `init`. |
+
+`AgyCli::format_cmd_suffix` therefore adds that `--settings` to interactive steps in a run's worktree.
