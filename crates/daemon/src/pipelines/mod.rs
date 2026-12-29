@@ -7,10 +7,12 @@
 //! Workers never write `run.json` or `runs.json`: they send completions back to the engine.
 
 mod engine;
+mod report;
 mod workers;
 
 use crate::manager::Manager;
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
+pub(crate) use engine::over;
 use engine::Engine;
 use protoagent_core::pipeline::{self, trust, Event, Run, RunState, StepKind, StepRun, StepState};
 use protoagent_core::store::{new_id, Store};
@@ -31,9 +33,17 @@ pub struct Untrusted(pub String);
 
 pub(crate) enum Msg {
     Event(PathBuf, Event),
-    /// an event acknowledged once it is on disk: a handoff the agent was told is done must
-    /// survive a `kill -9` right after
-    Durable(PathBuf, Event, Sender<()>),
+    /// an event acknowledged once it is on disk
+    Durable(PathBuf, Event, Sender<anyhow::Result<()>>),
+    /// `Handoff` or `Blocked` with the verdict that goes before it, acknowledged once on disk: a
+    /// handoff the agent was told is done must survive a `kill -9` right after. Err: it was
+    /// dropped, its step is not running
+    Handoff {
+        path: PathBuf,
+        verdict: Option<pipeline::verdict::Verdict>,
+        ev: Event,
+        ack: Sender<anyhow::Result<()>>,
+    },
     /// run again from a step: run.json, step index, feedback; the answer goes back on the channel
     Replay(PathBuf, usize, String, Sender<anyhow::Result<()>>),
     /// stop and delete a run; the answer goes back on the channel
@@ -86,6 +96,17 @@ pub(super) fn read_run(path: &Path) -> Option<Run> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
+/// The runs of a canonical project path, oldest first.
+pub(crate) fn project_runs(workdir: &Path) -> Vec<Run> {
+    let mut runs: Vec<Run> = std::fs::read_dir(runs_dir(workdir))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| read_run(&e.ok()?.path().join("run.json")))
+        .collect();
+    runs.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    runs
+}
+
 fn canonical(home: &Path, workdir: &str) -> anyhow::Result<PathBuf> {
     Ok(Store::open_in(home, workdir)?.workdir)
 }
@@ -102,6 +123,19 @@ impl Manager {
             })
             .collect();
         Ok(serde_json::Value::Array(list))
+    }
+
+    /// Whether `run_start` would accept the pipeline without `trust`: it parses and the human
+    /// confirmed it.
+    pub(crate) fn pipeline_ready(&self, workdir: &Path, name: &str) -> anyhow::Result<()> {
+        let roles = protoagent_core::roles::load(&workdir.to_string_lossy());
+        let snap = trust::snapshot(workdir, name)?;
+        pipeline::parse(&snap.toml, &roles)?;
+        anyhow::ensure!(
+            trust::trusted(&self.reg.home, &snap),
+            "pipeline \"{name}\" is not trusted"
+        );
+        Ok(())
     }
 
     pub fn run_start(
@@ -154,6 +188,7 @@ impl Manager {
                     attempt: 0,
                     event: "warning".into(),
                     detail: msg,
+                    spent: Default::default(),
                 });
             }
         }
@@ -180,6 +215,7 @@ impl Manager {
                     verdict: None,
                     spend: Default::default(),
                     last_feedback_hash: String::new(),
+                    unverified: vec![],
                 };
                 spec.steps.len()
             ],
@@ -215,13 +251,7 @@ impl Manager {
 
     pub fn runs(&self, workdir: &str) -> anyhow::Result<serde_json::Value> {
         let wd = canonical(&self.reg.home, workdir)?;
-        let mut runs: Vec<Run> = std::fs::read_dir(runs_dir(&wd))
-            .into_iter()
-            .flatten()
-            .filter_map(|e| read_run(&e.ok()?.path().join("run.json")))
-            .collect();
-        runs.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-        Ok(serde_json::to_value(runs)?)
+        Ok(serde_json::to_value(project_runs(&wd))?)
     }
 
     pub fn run_action(
@@ -304,23 +334,19 @@ impl Manager {
             .join(&a.run)
             .join("run.json");
         let assignment = a.id;
-        if let Some(v) = validated_verdict {
-            self.engine.send(Msg::Event(
-                path.clone(),
-                Event::Verdict {
-                    assignment: assignment.clone(),
-                    verdict: v,
-                },
-            ))?;
-        }
         let ev = match blocked {
             Some(reason) => Event::Blocked { assignment, reason },
             None => Event::Handoff { assignment },
         };
         let (tx, rx) = bounded(1);
-        self.engine.send(Msg::Durable(path, ev, tx))?;
+        self.engine.send(Msg::Handoff {
+            path,
+            verdict: validated_verdict,
+            ev,
+            ack: tx,
+        })?;
         rx.recv_timeout(Duration::from_secs(30))
-            .map_err(|_| anyhow::anyhow!("pipeline engine did not record the handoff"))
+            .map_err(|_| anyhow::anyhow!("pipeline engine did not record the handoff"))?
     }
 
     /// `protoagent run link <key> <value>` from step session `name`: attaches or updates metadata
@@ -341,10 +367,10 @@ impl Manager {
         self.engine
             .send(Msg::Durable(path, Event::Link { key, value }, tx))?;
         rx.recv_timeout(Duration::from_secs(30))
-            .map_err(|_| anyhow::anyhow!("pipeline engine did not record the run link"))
+            .map_err(|_| anyhow::anyhow!("pipeline engine did not record the run link"))?
     }
 
-    /// Starts the engine and its watcher; call once, after `resume_on_start`.
+    /// Starts the engine, its watcher and the trigger loop; call once, after `resume_on_start`.
     pub fn start_engine(self: &Arc<Self>) {
         let Some(rx) = self.engine.rx.lock().unwrap().take() else {
             return; // already started
@@ -369,6 +395,7 @@ impl Manager {
             .name("engine".into())
             .spawn(move || Engine::new(m).run(rx))
             .expect("spawn engine thread");
+        crate::triggers::spawn(Arc::clone(self));
     }
 }
 

@@ -265,6 +265,7 @@ impl Step {
     }
 
     fn log(&mut self, step: Option<usize>, event: &str, detail: &str) {
+        let i = step;
         let (step, attempt) = match step {
             Some(i) => (self.id(i), self.r.steps[i].attempt),
             None => (String::new(), 0),
@@ -275,6 +276,10 @@ impl Step {
             attempt,
             event: event.into(),
             detail: detail.into(),
+            spent: match i {
+                Some(i) if event == "started" => self.r.steps[i].spend,
+                _ => Default::default(),
+            },
         };
         // a replayed event (Recover twice) must not double the history
         if self.r.history.last() == Some(&item) {
@@ -473,6 +478,16 @@ impl Step {
                         for idx in failed {
                             self.log(Some(idx), "retry", "");
                             self.restart_single(idx);
+                            // keeps feedback that never reached the session
+                            if self.r.steps[idx].pending_input.is_none()
+                                && matches!(self.r.steps[idx].state, StepState::Starting { .. })
+                            {
+                                let why = format!(
+                                    "Step `{}` starts again after it failed.",
+                                    self.id(idx)
+                                );
+                                self.r.steps[idx].pending_input = self.again_text(idx, &why);
+                            }
                         }
                     }
                 }
@@ -556,13 +571,26 @@ impl Step {
                 step,
                 from_run,
                 verdict,
+                unverified,
             } => {
-                if running
-                    && self.group().contains(step)
-                    && self.r.steps[*step].state == StepState::Pending
-                {
-                    self.r.steps[*step].verdict = verdict.clone();
-                    self.finish_at(*step, None, "cached", &format!("from run {from_run}"));
+                if !running || !self.group().contains(step) {
+                    return;
+                }
+                // a step reopened by a return keeps its session for the next one
+                let assignment = match &self.r.steps[*step].state {
+                    StepState::Pending => None,
+                    StepState::Starting { assignment } => Some(assignment.clone()),
+                    _ => return,
+                };
+                let s = &mut self.r.steps[*step];
+                s.verdict = verdict.clone();
+                s.unverified = unverified.clone();
+                s.pending_input = None;
+                self.finish_at(*step, assignment, "cached", &format!("from run {from_run}"));
+            }
+            Event::Unverified { assignment, items } => {
+                if let Some(idx) = self.find_running(assignment) {
+                    self.r.steps[idx].unverified = items.clone();
                 }
             }
             // handled above
@@ -579,12 +607,10 @@ impl Step {
         self.r.now = now.to_string();
         let mut live = std::collections::BTreeSet::new();
         for i in t..self.r.steps.len() {
-            let is_agent = matches!(
-                self.r.pipeline.steps[i].kind,
-                StepKind::Role { .. } | StepKind::Agent { .. }
-            );
+            let is_agent = self.is_agent(i);
             let id = self.id(i);
             let dir = run_dir(&self.r);
+            let submit = self.submit_text(i);
             let s = &mut self.r.steps[i];
             if let StepState::Starting { assignment } | StepState::Running { assignment, .. } =
                 &s.state
@@ -605,8 +631,7 @@ impl Step {
                 } else {
                     format!(
                         "The run is replayed: do step `{id}` again from the start by your first \
-                         instructions, write a new {dir}/handoff-{id}.md and run \
-                         `protoagent handoff`."
+                         instructions, write a new {dir}/handoff-{id}.md and {submit}."
                     )
                 }
             });
@@ -616,6 +641,7 @@ impl Step {
             s.tree.clear();
             s.skipped = false;
             s.verdict = None;
+            s.unverified.clear();
             s.last_feedback_hash.clear();
         }
         // a session at work would go on changing the worktree under the replayed step
@@ -903,6 +929,38 @@ impl Step {
         }
     }
 
+    fn is_agent(&self, i: usize) -> bool {
+        matches!(
+            self.r.pipeline.steps[i].kind,
+            StepKind::Role { .. } | StepKind::Agent { .. }
+        )
+    }
+
+    /// How the agent of step `i` closes it.
+    fn submit_text(&self, i: usize) -> &'static str {
+        if self.r.pipeline.steps[i].verdict {
+            "submit a new verdict with `protoagent handoff --verdict ok` or \
+             `protoagent handoff --verdict reject --finding \"<issue>\"`"
+        } else {
+            "run `protoagent handoff`"
+        }
+    }
+
+    /// The message for a reopened session of agent step `i`: its prompt and its earlier result
+    /// are from a pass that is over, and only this tells it to work again. None: not an agent.
+    fn again_text(&self, i: usize, why: &str) -> Option<String> {
+        self.is_agent(i).then(|| {
+            format!(
+                "{why} Do step `{id}` again by your first instructions. Your earlier result is \
+                 out of date: read the current files and check every earlier finding anew before \
+                 you repeat it. Then write a new {dir}/handoff-{id}.md and {submit}.",
+                id = self.id(i),
+                dir = run_dir(&self.r),
+                submit = self.submit_text(i),
+            )
+        })
+    }
+
     /// Start step `i` again, reusing its session when it had one.
     fn restart(&mut self, i: usize) {
         self.r.cursor = i;
@@ -929,6 +987,7 @@ impl Step {
         self.r.steps[i].state = StepState::Starting {
             assignment: assignment.clone(),
         };
+        self.r.steps[i].unverified.clear();
         self.log(Some(i), "started", "");
         self.acts.push(Action::OpenStep {
             step: i,
@@ -1113,15 +1172,25 @@ impl Step {
             s.tree.clear();
             s.skipped = false;
             s.verdict = None;
+            s.unverified.clear();
+        }
+        // the sessions of these steps are reopened too, and still hold their earlier result
+        let why = format!(
+            "Step `{from}` failed and the run went back to step `{}`, so the files may have \
+             changed.",
+            self.id(t)
+        );
+        for idx in t + 1..=end {
+            self.r.steps[idx].pending_input = if self.r.steps[idx].prev_assignment.is_some() {
+                self.again_text(idx, &why)
+            } else {
+                None
+            };
         }
         self.r.steps[t].verdict = None;
         self.log(Some(t), "returned", &from);
         self.restart(t);
-        let is_agent = matches!(
-            self.r.pipeline.steps[t].kind,
-            StepKind::Role { .. } | StepKind::Agent { .. }
-        );
-        if let (true, StepState::Starting { .. }) = (is_agent, self.cur()) {
+        if let (true, StepState::Starting { .. }) = (self.is_agent(t), self.cur()) {
             // a resumed session got its prompt long ago; tell it what failed. Stored, not sent:
             // it goes in as `Input` on the first idle, not waiting `Session` (survives a crash).
             let text = format!(

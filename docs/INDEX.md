@@ -34,9 +34,9 @@ depend on `daemon`.
 - `detect/` — agent session id detection, history and live sessions (`claude`, `agy`, `codex`, `opencode`, `live`); `extract/` (`mod`, `pty`, `transcript`, `merge`) — artifacts from output (ANSI-strip + regex + OSC 8/9/99/777/7501)
 - `activity/` — Claude, `agy`, and Codex transcripts by turns and notable steps (Activity tab), plus `pricing.rs` (model token pricing estimates); `summary.rs` — session summaries
 - `budgets.rs` — cgroups/prlimit; `stats.rs` — resource accounting; `time.rs`, `paths.rs`, `menu.rs`
-- `pipeline/` — `spec.rs` (pipeline TOML), `run.rs` (`run.json`, step spend), `next.rs` (pure transition
+- `pipeline/` — `spec.rs` (pipeline TOML), `run.rs` (`run.json`, step spend), `unverified.rs` (checks a step did not run), `next.rs` (pure transition
   function, parallel fan-out/fan-in), `tree.rs` (worktree content fingerprint), `trust.rs`
-  (command/profile/role trust, `triggers.toml` trust), `triggers.rs` (`triggers.toml` spec), `cache.rs` (results of `cacheable` steps reused across runs), `verdict.rs` (validated review verdicts & consensus clustering),
+  (command/profile/role trust, `triggers.toml` trust), `triggers.rs` (`triggers.toml` spec), `cron.rs` (cron schedules), `cache.rs` (results of `cacheable` steps reused across runs), `verdict.rs` (validated review verdicts & consensus clustering),
   `preflight.rs` (pre-run profile/binary/sandbox checks), `metrics.rs`
 - `github/` — `auth`, `query` (batched GraphQL + cache), `status`, `poller`, `queue` (oldest open issues / PRs of a repository), `actions` (merge, CI log), `target`
 - `favicon.rs` — site icons for link rows (cache `~/.protoagent/favicons/`)
@@ -47,7 +47,7 @@ depend on `daemon`.
 **daemon** (`crates/daemon/src/`)
 - `server.rs` — connections and requests; `server/ctl.rs` — per-session `ctl.sock` listeners and `ClientRole`; `server/dispatch.rs` — control request routing by domain (sessions, fs, assignments, projects, GitHub/Linear, pipelines, moves): each handler answers its own `Request` variants and returns others; `fs.rs` — file helpers for the file browser and project picker (`read_chunk`, `list_files`, `write_fs_file`, `find_files`, `search_files`, `replace_in_files`, `git_file_diff`, `git_repo_status`, `git_revert_file`, `list_dirs`, `create_project`, …); `registry.rs` — session registry (lock order in `Registry` doc comment; `Session` lock order checked in debug via `lock_order.rs`); `turn.rs` — busy / idle / waiting: single state owner, `SessionInfo` is its projection; `hooks.rs` — agent hook JSON → `turn.rs` events; `holdout.rs` — which `holdout_dir` directories a step session may use, kept in the daemon home
 - `manager/` — `mod.rs` (create/ensure/fork/stop), `spawn.rs`, `reader.rs` (sharded `out-mux-<k>` PTY/pipe readers → log/screen/hub), `watchdog.rs` (subreaper, metrics)
-- `assignments.rs` — sole writer of assignment files; `pipelines.rs` — pipeline engine; `moves.rs` — session move (bundle, unpack); `summarizer.rs` — session summary queue
+- `assignments.rs` — sole writer of assignment files; `pipelines/` — pipeline engine; `triggers.rs` — `trigger-loop`: ticket / PR / cron intake, limits, Refinery; `moves.rs` — session move (bundle, unpack); `summarizer.rs` — session summary queue
 - `hub.rs` — subscriber fanout; `input.rs` — per-session input queue multiplexed on the shared `input-mux` writer thread; `log.rs` — rotating log; `screen.rs` — screen mirror; `pty.rs` (PTY or headless session pipes)
 
 **ui** (`crates/ui/src/`)
@@ -92,8 +92,8 @@ depend on `daemon`.
 | Pipelines (engine internals) | `components/pipeline.md` |
 | Built-in agent skill & CLI ergonomics (plan) | `components/agent-skill.md` |
 | Verification, orchestration (plans) | `components/verification.md`, `components/orchestration.md` |
-| Research (signals, UI, output) | `research/agent-signals.md` (signals & hooks), `research/context-permissions.md` (scoped permissions), `research/structured-output.md` (structured JSON output), `research/ghostty-1.4-render.md` (GPU renderer), `research/feed-text-selection.md` (feed text selection) |
-| Research (architecture & factory) | `research/remote-node-delegation.md` (remote subagent delegation), `research/code-factory.md` (code factory & multi-agent workflows), `research/scalability-and-extensibility-audit.md` (extensibility, scalability & perf audit), `research/protocol-v3-feature-plan.md` (Protocol v3 Option 1 implementation plan) |
+| Research (signals, UI, output) | `research/agent-signals.md` (signals & hooks), `research/context-permissions.md` (scoped permissions), `research/structured-output.md` (structured JSON output), `research/acp-cli-matrix.md` (ACP/RPC/hooks matrix across 13 CLIs), `research/cli-agents/{agy,auggie,cline,codex,copilot,cursor,gemini,goose,kimi,opencode,pi,qwen,vibe}.md` (per-agent deep dossiers), `research/ghostty-1.4-render.md` (GPU renderer), `research/feed-text-selection.md` (feed text selection) |
+| Research (architecture & factory) | `research/remote-node-delegation.md` (remote subagent delegation), `research/code-factory.md` (code factory & multi-agent workflows), `research/scalability-and-extensibility-audit.md` (extensibility, scalability & perf audit), `research/protocol-v3-feature-plan.md` (Protocol v3 Option 1 implementation plan), `research/acp-integration-plan.md` (13-agent ACP & RPC integration plan) |
 
 ## Commands
 

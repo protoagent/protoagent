@@ -347,6 +347,11 @@ impl App {
         for t in self.ws.terms.values() {
             subs.push(termworker::subscription(t));
         }
+        if let Some(t) = &self.runs.feed {
+            if !self.ws.terms.contains_key(&t.session) {
+                subs.push(termworker::subscription(t));
+            }
+        }
         Subscription::batch(subs)
     }
 }

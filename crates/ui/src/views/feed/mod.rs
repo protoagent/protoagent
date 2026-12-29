@@ -472,16 +472,24 @@ pub(super) fn read_width() -> f32 {
 
 pub(crate) use composer::ComposerDefaults;
 
-/// A headless session's pane body.
-pub(crate) fn feed_pane<'a>(
+struct FeedListOutput<'a> {
+    list: El<'a>,
+    empty: bool,
+    facts: (String, String, u64, u64),
+    feed_cmds: Vec<String>,
+    feed_mcps: Vec<protoagent_core::feed::McpServer>,
+    suggestion: Option<String>,
+}
+
+/// Shared Phases 1–3 of a headless session feed: cache lookup, off-lock Markdown/diff parsing,
+/// lazy settled cards, streaming tail, and bottom-anchored selectable scrollable list.
+fn build_feed_list<'a>(
     pane: &'a TermScreen,
-    busy: bool,
     agent_kind: AgentKind,
-    defaults: &ComposerDefaults,
     look: FeedLook,
     keymap: &'a crate::keys_table::Keymap,
     input_blocked: bool,
-) -> El<'a> {
+) -> FeedListOutput<'a> {
     let font = look.font;
     let width = look.width;
     let caps = agent_kind.caps();
@@ -820,6 +828,7 @@ pub(crate) fn feed_pane<'a>(
     if let Some(tail) = tail_col {
         sections.push(tail);
     }
+    let empty = sections.is_empty();
     let feed_col = Column::with_children(sections)
         .spacing(SP3)
         .width(Length::Fill);
@@ -847,19 +856,42 @@ pub(crate) fn feed_pane<'a>(
     .id(feed_scroll_id(&pane.session))
     .anchor_bottom()
     .height(Length::Fill)
-    .width(Length::Fill);
+    .width(Length::Fill)
+    .into();
 
+    FeedListOutput {
+        list,
+        empty,
+        facts,
+        feed_cmds,
+        feed_mcps,
+        suggestion,
+    }
+}
+
+/// A headless session's pane body.
+pub(crate) fn feed_pane<'a>(
+    pane: &'a TermScreen,
+    busy: bool,
+    agent_kind: AgentKind,
+    defaults: &ComposerDefaults,
+    look: FeedLook,
+    keymap: &'a crate::keys_table::Keymap,
+    input_blocked: bool,
+) -> El<'a> {
+    let caps = agent_kind.caps();
+    let out = build_feed_list(pane, agent_kind, look, keymap, input_blocked);
     let mcps = if pane.mcp_servers.is_empty() {
-        &feed_mcps
+        &out.feed_mcps
     } else {
         &pane.mcp_servers
     };
     let comp = composer::composer(
         pane,
-        facts,
-        &feed_cmds,
+        out.facts,
+        &out.feed_cmds,
         mcps,
-        suggestion.as_deref(),
+        out.suggestion.as_deref(),
         busy,
         agent_kind,
         caps.control_requests,
@@ -868,11 +900,46 @@ pub(crate) fn feed_pane<'a>(
         input_blocked,
     );
 
-    container(column![list, comp])
+    container(column![out.list, comp])
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
             background: Some(Background::Color(CANVAS)),
+            ..Default::default()
+        })
+        .into()
+}
+
+/// Read-only live feed preview (no composer) embedded in the Run screen for headless steps.
+pub(crate) fn feed_preview<'a>(
+    pane: &'a TermScreen,
+    agent_kind: AgentKind,
+    look: FeedLook,
+    keymap: &'a crate::keys_table::Keymap,
+    input_blocked: bool,
+    height: f32,
+) -> El<'a> {
+    let out = build_feed_list(pane, agent_kind, look, keymap, input_blocked);
+    let body: El<'a> = if out.empty {
+        container(t("Waiting for output…", T_META, FG_3))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .into()
+    } else {
+        out.list
+    };
+    container(body)
+        .width(Length::Fill)
+        .height(Length::Fixed(height))
+        .style(|_| container::Style {
+            background: Some(Background::Color(CANVAS)),
+            border: Border {
+                color: LINE,
+                width: 1.0,
+                radius: R_M.into(),
+            },
             ..Default::default()
         })
         .into()

@@ -51,6 +51,7 @@ it is visible in the built-in terminal, can be attached to, and survives a daemo
 | State machine `next`, `render_prompt`, `STEP_CONTRACT`, `HANDOFF_ALLOW` | `core/src/pipeline/next.rs` |
 | Trust | `core/src/pipeline/trust.rs` |
 | Step cache: `CacheKey`, `StepCache` | `core/src/pipeline/cache.rs` |
+| Unverified checks: report format, reading it | `core/src/pipeline/unverified.rs`, `daemon/src/pipelines/report.rs` |
 | Retro metrics `aggregate` | `core/src/pipeline/metrics.rs` |
 | Requests, engine thread, watcher | `daemon/src/pipelines.rs` |
 | Step assignments (`assignment_new_step`), `sh` profile | `daemon/src/assignments.rs`, `core/src/profiles.rs` |
@@ -174,7 +175,7 @@ in a headless step). For other agents (opencode), the prompt and contract are no
 
 **Step environment (implemented: A1, V5, V2, O1):** `PROTOAGENT_CTL`, `PROTOAGENT_RUN_DIR`,
 `PROTOAGENT_STEP`, `PROTOAGENT_ATTEMPT`, `PROTOAGENT_TASK`, `PROTOAGENT_BRANCH`, `PROTOAGENT_BASE`,
-`PROTOAGENT_TREE`, and for a step with `holdout_dir` (§3.6) `PROTOAGENT_HOLDOUT_DIR`, set in `manager/spawn.rs` from `Assignment.step` and `run.json`. `{base}` also
+`PROTOAGENT_TREE`, `PROTOAGENT_UNVERIFIED` (§4.4), and for a step with `holdout_dir` (§3.6) `PROTOAGENT_HOLDOUT_DIR`, set in `manager/spawn.rs` from `Assignment.step` and `run.json`. `{base}` also
 renders in agent prompts, and `{handoff}` skips earlier `Done` steps whose `handoff-<id>.md` does
 not exist on disk (`StepRun::has_handoff`, populated by the engine before `CreateStep`).
 
@@ -343,7 +344,7 @@ worker completions (Done, internal) ──────────────�
 - **Agent step completion** happens only via `Handoff` (or `Blocked`). There is no check for
   `handoff-<step>.md` on `Stop`: an agent that forgets `protoagent handoff` holds the step until timeout
   (G5 → A2). An agent step session exiting without handoff is a failure.
-- **`Input`** (loop-back feedback) is emitted by `next` only on `Session { alive, idle, !waiting }`;
+- **`Input`** (loop-back feedback, "do the step again") is emitted by `next` only on `Session { alive, idle, !waiting }`;
   the executor re-checks `idle && !waiting` right before sending, otherwise returning the text to
   `pending_input`.
 - **`Notify`** is only a log line in the daemon. Needs-me gets gates and pauses from
@@ -403,8 +404,8 @@ When `total_usd() - replay_base_usd` exceeds `max_usd`, the run becomes `Failed`
 
 ### 4.3. Step Cache
 
-A step with `cacheable = true` that passed is not run again by a later run (of any pipeline of the
-project) when nothing that decides its result changed. The results are in
+A step with `cacheable = true` that passed is not run again, later in the same run or by a later run
+(of any pipeline of the project), when nothing that decides its result changed. The results are in
 `<project>/.protoagent/step-cache.json`: at most 512, the least recently used dropped first, read
 and written only by the engine thread. A missing or damaged file is an empty cache.
 
@@ -417,18 +418,43 @@ and written only by the engine thread. A missing or damaged file is an empty cac
 - **Not in the key:** the task text, handoffs, environment, tool versions, and profiles outside the
   project. Do not mark a step whose result depends on them, e.g. a review against `{task}` that must
   be repeated for another task.
-- **Hit:** before executing `CreateStep` the engine looks the key up and feeds `Event::CacheHit`.
-  `next` closes the step as `Done` without an assignment, on the current tree, with the saved
-  verdict, and logs `cached` / `from run <id>`. `requires` accepts it. It leaves no
+- **Hit:** before executing `CreateStep` or `OpenStep` the engine looks the key up and feeds
+  `Event::CacheHit`. `next` closes the step as `Done` on the current tree with the saved verdict and
+  unverified checks (§4.4). A step reopened by a return keeps its assignment, a new one gets none. It
+  logs `cached` / `from run <id>`. `requires` accepts it. It leaves no
   `handoff-<step>.md`, so later prompts get no `{handoff}` from it.
 - **Record:** when the step's session closes it successfully (a `verdict` step: with `ok`; a human
   `Skip` does not count). The key is taken as the session is opened and again at the end; if they
   differ, the step or someone else changed the tree and nothing is saved. A step under way when the
   daemon restarts is not saved either.
 - **Always runs:** a step the run returned to via `on_fail` (it has feedback, which the key does not
-  cover), and the step a replay starts from.
+  cover), the step a replay starts from, and a step the user retries.
 - The tree fingerprint leaves the cache file out. New projects ignore it in `.protoagent/.gitignore`;
   add `/step-cache.json` there in a project created earlier.
+
+### 4.4. Unverified Checks
+
+A green step may have passed checks that never ran: a test that skips itself, another OS. The step
+lists them in `<run_dir>/unverified-<step>.txt`, one per line. The engine deletes the file before each
+round, reads it right before the step closes (regular files only, at most 64 KB, 50 items, control
+characters become spaces) and keeps the lines in `StepRun.unverified`; a cache hit restores them with
+the pass. They never fail a step.
+
+- The run screen shows them in the status strip, so also at a gate; `runs` prints them and
+  `runs --stats` counts them per step.
+- Later steps get them in `PROTOAGENT_UNVERIFIED`, one `step: check` per line, empty when there are
+  none. In this repository `gate.sh` reports skipped tests, `pr.sh` lists them in the PR, and
+  `critical.sh --unverified` in `pr-merge` pauses the run when one of them covers the changed code,
+  in the same stop as for critical paths; Skip accepts both.
+
+### 4.5. Late Handoffs and Rounds
+
+- A handoff that would be dropped because its step is not running (the run went back, or a reject
+  comes after the step closed) is answered with an error that names the current step. It used to be
+  acked. Repeating a success of a step that is done is still acked: the first answer may have been lost.
+- Each `started` history item of a step carries `spent`, the step's spend up to then. `Run::rounds`
+  splits the step's cost by round from it: the step panel shows `rounds $3.10 + $0.90`, and
+  `runs --stats` has `micro_usd` and `rework_micro_usd` (all rounds after the first) per step.
 
 ---
 
@@ -446,13 +472,13 @@ Source of truth is the code: `spec.rs`, `run.rs`, `mod.rs`. Below is what you ne
   steps, history (≤ 500), created_at, now, held_secs, held_since, replay_base_usd,
   replay_stale }`.
 - `RunState`: `running`, `paused`, `done`, `failed`, `aborted`.
-- `StepRun { attempt, state, pending_input, prev_assignment, spend, last_feedback_hash }`; `StepState` (`state` tag):
+- `StepRun { attempt, state, pending_input, prev_assignment, spend, last_feedback_hash, unverified }`; `StepState` (`state` tag):
   `pending`, `starting`, `running`, `gate`, `done`, `failed`.
-- `HistoryItem { at, step, attempt, event, detail }`; events: `started`, `handoff`, `exited`,
+- `HistoryItem { at, step, attempt, event, detail, spent }`; events: `started`, `handoff`, `exited`,
   `failed`, `gate`, `approved`, `rejected`, `returned`, `retry`, `skipped`, `paused`, `resumed`,
   `aborted`, `replayed`, `cached`, `done`.
 - `Event`: `Handoff`, `Blocked`, `Session`, `Approve`, `Reject`, `Retry`, `Skip`, `Pause`, `Resume`,
-  `Abort`, `Now`, `Recover`, `Replay`, `Spend`, `CacheHit`. `Action`: `CreateWorktree`, `CreateStep`, `OpenStep`, `Input`, `Stop`,
+  `Abort`, `Now`, `Recover`, `Replay`, `Spend`, `CacheHit`, `Unverified`. `Action`: `CreateWorktree`, `CreateStep`, `OpenStep`, `Input`, `Stop`,
   `WriteFeedback`, `Notify`.
 - `next(&Run, &Event) -> (Run, Vec<Action>)` — pure function: no IO or clock access. An event not for
   the current step is a no-op; repeating an event yields the same result as a single event.
@@ -460,7 +486,12 @@ Source of truth is the code: `spec.rs`, `run.rs`, `mod.rs`. Below is what you ne
 Loop-back on `on_fail`: `WriteFeedback`, steps between the target and current step are reset to `Pending`, their
 assignment is saved in `prev_assignment`, and restarting re-opens it rather than creating a new one.
 If the target is an agent step, the text "Step `x` failed … Read feedback, fix it, then run `protoagent handoff`"
-is placed into `pending_input`.
+is placed into `pending_input`. Every later agent step that is reset and will be reopened gets a
+`pending_input` too: its session still holds the result of the earlier pass, so the message says that
+the files may have changed, that earlier findings must be checked anew, and how to close the step (a
+verdict step: `--verdict`). `Retry` of a failed agent step sends the same kind of message, unless
+undelivered feedback is still stored. Without it the session would get only the idle reminder and
+could repeat its old verdict.
 
 **No progress (B6).** The target keeps the hash of the failure that returned the run to it
 (`last_feedback_hash`; whitespace is normalized). When it has been returned to before and the same
@@ -582,7 +613,11 @@ Verification primitives `requires`, tree fingerprint (`core::pipeline::tree`), `
 and verification metrics (`verdicts`, `stale`, `skips`, prefix-grouped `failures`) are implemented
 (V1–V6, `pipeline-hardening` Waves 1, 3, 6).
 
-**Retro** is an agent step in the user's pipeline; there is no dedicated feature. `aggregate(runs)`
+**Retro.** The run screen's Retro tab starts a session that writes `retro.md` (`ui/src/app/runs.rs`).
+On a local node the app names every file it should read (run documents, `run.json`, the logs and
+transcripts of the run's step sessions) and allows exactly those with `Read(...)` rules, so the
+session needs neither shell commands nor permission prompts. A retro can also be an agent step in the
+user's pipeline. `aggregate(runs)`
 reads only `run.json`, without touching the clock: `states` by state; `steps[id].attempts` /
 `max_attempts`; `steps[id].secs` from `started`/`gate` to the next record for the step; `failures` —
 `detail` of `failed` entries with counts (a rejected gate logs `rejected` and `failed` — counted once); `pauses` / `paused_secs`. Guard against an agent modifying

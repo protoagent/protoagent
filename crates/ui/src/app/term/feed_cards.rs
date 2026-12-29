@@ -7,7 +7,7 @@ impl App {
     pub(in crate::app) fn handle_feed_cards(&mut self, msg: TermMsg) -> Task<Msg> {
         match msg {
             TermMsg::FeedEdit(session, request_id, text) => {
-                if let Some(t) = self.ws.terms.get_mut(&session) {
+                if let Some(t) = self.run_feed_pane_mut(&session) {
                     match text {
                         Some(s) => {
                             let c = iced::widget::text_editor::Content::with_text(&s);
@@ -21,15 +21,16 @@ impl App {
                 Task::none()
             }
             TermMsg::FeedEditAction(session, request_id, action) => {
-                let c =
-                    (self.ws.terms.get_mut(&session)).and_then(|t| t.editing.get_mut(&request_id));
+                let c = self
+                    .run_feed_pane_mut(&session)
+                    .and_then(|t| t.editing.get_mut(&request_id));
                 if let Some(c) = c {
                     c.perform(action);
                 }
                 Task::none()
             }
             TermMsg::FeedFold(session, id) => {
-                if let Some(t) = self.ws.terms.get_mut(&session) {
+                if let Some(t) = self.run_feed_pane_mut(&session) {
                     if !t.toggled.remove(&id) {
                         t.toggled.insert(id);
                     }
@@ -37,7 +38,7 @@ impl App {
                 Task::none()
             }
             TermMsg::FeedSplitDiff(session, id) => {
-                if let Some(t) = self.ws.terms.get_mut(&session) {
+                if let Some(t) = self.run_feed_pane_mut(&session) {
                     if !t.split_diffs.remove(&id) {
                         t.split_diffs.insert(id);
                     }
@@ -46,7 +47,7 @@ impl App {
             }
             TermMsg::FeedAnswered(session, request_id, r) => {
                 if let Err(e) = r {
-                    if let Some(t) = self.ws.terms.get_mut(&session) {
+                    if let Some(t) = self.run_feed_pane_mut(&session) {
                         t.answered.remove(&request_id);
                     }
                     self.push_event(&format!("error: answer: {e}"), Some(session));
@@ -54,7 +55,7 @@ impl App {
                 Task::none()
             }
             TermMsg::FeedPick(session, request_id, question, label, multi) => {
-                if let Some(t) = self.ws.terms.get_mut(&session) {
+                if let Some(t) = self.run_feed_pane_mut(&session) {
                     let chosen = t
                         .picks
                         .entry(request_id)
@@ -73,7 +74,7 @@ impl App {
                 Task::none()
             }
             TermMsg::FeedDenyWith(session, request_id) => {
-                let Some(t) = self.ws.terms.get_mut(&session) else {
+                let Some(t) = self.run_feed_pane_mut(&session) else {
                     return Task::none();
                 };
                 let message = t.take_draft();
@@ -81,7 +82,7 @@ impl App {
                 self.handle_term(TermMsg::FeedAnswer(session, request_id, answer))
             }
             TermMsg::FeedAnswer(session, request_id, response) => {
-                let fresh = (self.ws.terms.get_mut(&session)).is_some_and(|t| {
+                let fresh = self.run_feed_pane_mut(&session).is_some_and(|t| {
                     t.editing.remove(&request_id);
                     t.answered.insert(request_id.clone())
                 });

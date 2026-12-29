@@ -98,6 +98,9 @@ pub struct CacheEntry {
     pub step_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<Verdict>,
+    /// what the pass could not verify: a reused pass must not look better than it was
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified: Vec<String>,
     /// RFC 3339
     pub recorded_at: String,
 }
@@ -192,6 +195,7 @@ mod tests {
             run_id: "r1".into(),
             step_id: "gate".into(),
             verdict: None,
+            unverified: vec![],
             recorded_at: "2026-12-28T10:00:00Z".into(),
         }
     }

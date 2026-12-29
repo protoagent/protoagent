@@ -13,11 +13,13 @@ prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md
 Read the task in {task}.{?feedback} Fix every reported issue in {feedback}.{/feedback}
 Implement the smallest complete fix with a regression test and updated docs, but do not commit or push.
 Summarize what changed and how it was verified in {run_dir}/handoff-implement.md.
+Write each check that could not run here (a skipped test, another OS) on its own line in {run_dir}/unverified-implement.txt, again on every round; no file when everything ran.
 Write the pull request text in {run_dir}/pr.md, in English: line 1 is a conventional commit title (`feat(ui): ...`; keep the task's own if it has one), then a blank line and the description: what changed, behaviour to know about, changes outside the task, what was and was not verified. It describes the final state: rewrite it on every round, with no round history and no notes about the run."""
 
 [[step]]
 id = "gate"
 run = ".protoagent/steps/gate.sh"
+cacheable = true
 sandbox = true
 timeout = "40m"
 on_fail = "implement"

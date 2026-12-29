@@ -96,6 +96,8 @@ pub enum RunMsg {
     },
     /// Run screen finished-state tab switcher (`Summary | Step | Retro | Docs | History`)
     OverTab(OverTab),
+    /// Switch between live formatted feed and raw JSON tail on a headless run step.
+    RawView(bool),
     /// Toggle inline New run composer drawer on the run screen (`prefill` replaces task editor).
     ToggleNewRun {
         prefill: Option<String>,
@@ -274,6 +276,11 @@ pub struct RunsUi {
     pub doc_open: Option<(String, String)>,
     /// Loaded contents of `doc_open`; `None` while loading.
     pub doc_body: Option<Result<String, String>>,
+    /// Live feed preview pane for the currently displayed headless pipeline step (when not already
+    /// open as a terminal tab in `self.ws.terms`).
+    pub feed: Option<crate::TermScreen>,
+    /// Show raw JSON/terminal tail instead of the formatted feed on headless steps.
+    pub raw_view: bool,
 }
 
 impl Default for RunsUi {
@@ -304,6 +311,8 @@ impl Default for RunsUi {
             new_run_open: false,
             doc_open: None,
             doc_body: None,
+            feed: None,
+            raw_view: false,
         }
     }
 }
@@ -699,14 +708,80 @@ fn retro_agent(r: &protoagent_core::pipeline::Run, fallback: &str) -> String {
     }
 }
 
+/// What a retro on a local node reads, only files that exist: the run's documents, then the log
+/// and the transcript of each of its step sessions. Reads the disk: call it off the UI thread.
+fn retro_sources(r: &protoagent_core::pipeline::Run, dir: &str, home: &Path) -> Vec<String> {
+    let mut docs: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            name == "run.json" || (name.ends_with(".md") && name != "retro.md")
+        })
+        .collect();
+    docs.sort();
+    let logs = protoagent_core::paths::logs_dir(home);
+    let mut seen = BTreeSet::new();
+    let mut sessions = Vec::new();
+    for step in &r.steps {
+        for id in [step.state.assignment(), step.prev_assignment.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if id.is_empty() || !seen.insert(id) {
+                continue;
+            }
+            sessions.push(logs.join(format!("{id}.log")));
+            if let Ok(Some((path, _))) = protoagent_core::project::transcript(home, &r.workdir, id)
+            {
+                sessions.push(path);
+            }
+        }
+    }
+    (docs.into_iter().chain(sessions))
+        .filter(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// The prompt of a retro session. `sources` (`retro_sources`) are named one by one: file tools
+/// cannot list a folder, and each shell command would ask the human for permission.
+fn retro_prompt(r: &protoagent_core::pipeline::Run, dir: &str, sources: &[String]) -> String {
+    let read = if sources.is_empty() {
+        format!("Read `task.md`, `summary.md` (if present), and `handoff-*.md` in `{dir}`.")
+    } else {
+        format!(
+            "Read these files; you may read all of them without asking:\n{}\n\
+             The `.log` and `.jsonl` files are the step sessions and can be large: read them in \
+             parts (offset and limit) to find the cause of each retry.\n",
+            sources
+                .iter()
+                .map(|p| format!("- `{p}`"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    };
+    format!(
+        "Write a concise retrospective for pipeline run `{}` ({}) into `{dir}/retro.md`. \
+         Use file tools only (do not run shell commands). \
+         {read} \
+         Match the language of `task.md` (for example, write in Russian if `task.md` is in Russian, \
+         or English if it is in English). \
+         Cover: what worked, what failed or caused retries, wasted cost/time, and 2-3 concrete pipeline improvements.",
+        r.id, r.pipeline.name
+    )
+}
+
 /// CLI arguments for a background retro session: Claude runs in `acceptEdits` mode,
 /// gets `--add-dir` for the run directory and run worktree (when distinct from `workdir`),
-/// and gets `--allowedTools Read(//...)` strictly for this run's step log files on local nodes.
+/// and `--allowedTools Read(//...)` for each of `sources` outside the run directory.
 fn retro_args(
     agent: &str,
     r: &protoagent_core::pipeline::Run,
     dir: &str,
-    logs_dir: Option<&std::path::Path>,
+    sources: &[String],
 ) -> Vec<String> {
     let kind = AgentKind::from_name(agent);
     let caps = kind.caps();
@@ -721,28 +796,14 @@ fn retro_args(
         }
     }
     if caps.pipeline_allowed_tools {
-        if let Some(logs) = logs_dir {
-            let mut seen = std::collections::BTreeSet::new();
-            for step in &r.steps {
-                for id in [step.state.assignment(), step.prev_assignment.as_deref()]
-                    .into_iter()
-                    .flatten()
-                {
-                    if !id.is_empty() && seen.insert(id) {
-                        let path = logs
-                            .join(format!("{id}.log"))
-                            .to_string_lossy()
-                            .into_owned();
-                        let rule = if path.starts_with('/') {
-                            // Claude Code uses `//` to anchor an absolute path rule.
-                            format!("Read(/{path})")
-                        } else {
-                            format!("Read({path})")
-                        };
-                        args.extend(["--allowedTools".into(), rule]);
-                    }
-                }
-            }
+        for path in sources.iter().filter(|p| !Path::new(p).starts_with(dir)) {
+            let rule = if path.starts_with('/') {
+                // Claude Code uses `//` to anchor an absolute path rule.
+                format!("Read(/{path})")
+            } else {
+                format!("Read({path})")
+            };
+            args.extend(["--allowedTools".into(), rule]);
         }
     }
     args
@@ -948,6 +1009,14 @@ impl App {
                 }
                 Task::none()
             }
+            RunMsg::RawView(raw) => {
+                self.runs.raw_view = raw;
+                if raw {
+                    self.run_tail_poll()
+                } else {
+                    Task::none()
+                }
+            }
             RunMsg::ToggleNewRun { prefill } => {
                 if let Some(text) = prefill {
                     self.runs.new_run_open = true;
@@ -1067,27 +1136,21 @@ impl App {
                 } else {
                     self.runs.over_tab = OverTab::Retro;
                     self.runs.retro_generating.insert(run.clone(), None);
-                    let prompt = format!(
-                        "Write a concise retrospective for pipeline run `{}` ({}) into `{dir}/retro.md`. \
-                         Use file tools only (do not run shell commands). \
-                         Read `task.md`, `summary.md` (if present), and `handoff-*.md` in `{dir}`. \
-                         Match the language of `task.md` (for example, write in Russian if `task.md` is in Russian, \
-                         or English if it is in English). \
-                         Cover: what worked, what failed or caused retries, wasted cost/time, and 2-3 concrete pipeline improvements.",
-                        r.id, r.pipeline.name
-                    );
                     let path = project.path.clone();
                     let pkey = project.clone();
                     let run_id = run.clone();
                     let agent = retro_agent(&r, &self.launch.agent);
                     let headless = AgentKind::from_name(&agent) == AgentKind::Claude;
-                    let logs = project
-                        .node
-                        .is_local()
-                        .then(|| protoagent_core::paths::logs_dir(&protoagent_core::paths::home()));
-                    let args = retro_args(&agent, &r, &dir, logs.as_deref());
+                    let is_local = project.node.is_local();
                     perform(
                         move || {
+                            let sources = if is_local {
+                                retro_sources(&r, &dir, &protoagent_core::paths::home())
+                            } else {
+                                Vec::new()
+                            };
+                            let prompt = retro_prompt(&r, &dir, &sources);
+                            let args = retro_args(&agent, &r, &dir, &sources);
                             let spec = protoagent_protocol::NewAssignment {
                                 name: format!("retro-{}", r.id),
                                 unique_name: true,
@@ -1538,26 +1601,87 @@ impl App {
         }
     }
 
-    /// Called on every tick: the last lines of the session of the step the run panel shows.
+    /// Returns the `TermScreen` backing a pipeline step's feed: the open terminal tab if present,
+    /// otherwise the run screen's transient feed preview.
+    pub(crate) fn run_feed_pane(&self, session: &SessionKey) -> Option<&crate::TermScreen> {
+        self.ws
+            .terms
+            .get(session)
+            .or_else(|| self.runs.feed.as_ref().filter(|t| &t.session == session))
+    }
+
+    /// Mutable counterpart to [`Self::run_feed_pane`].
+    pub(crate) fn run_feed_pane_mut(
+        &mut self,
+        session: &SessionKey,
+    ) -> Option<&mut crate::TermScreen> {
+        self.ws
+            .terms
+            .get_mut(session)
+            .or_else(|| self.runs.feed.as_mut().filter(|t| &t.session == session))
+    }
+
+    /// Called on every tick: the last lines of the session of the step the run panel shows,
+    /// or a live feed preview for headless pipeline steps.
     pub(crate) fn run_tail_poll(&mut self) -> Task<Msg> {
         use protoagent_ui_lib::pipeline_view::step_session;
-        let Some((p, r, sel)) = self.run_shown() else {
-            return Task::none();
+        let (pk, id, alive) = {
+            let Some((p, r, sel)) = self.run_shown() else {
+                self.runs.feed = None;
+                return Task::none();
+            };
+            let (i, _) = protoagent_ui_lib::pipeline_view::panel(r, sel);
+            let id = step_session(r, i).map(str::to_string);
+            let alive = id.as_ref().and_then(|id| p.info_of(id)).is_some_and(|s| {
+                matches!(
+                    s.status,
+                    protoagent_protocol::Status::Running | protoagent_protocol::Status::Restarting
+                )
+            });
+            (p.key(), id, alive)
         };
-        let (i, _) = protoagent_ui_lib::pipeline_view::panel(r, sel);
-        let id = step_session(r, i).map(str::to_string);
-        // a session that is not alive has a fixed screen: read it once
-        let alive = id.as_ref().and_then(|id| p.info_of(id)).is_some_and(|s| {
-            matches!(
-                s.status,
-                protoagent_protocol::Status::Running | protoagent_protocol::Status::Restarting
-            )
-        });
-        let d = Daemon::for_node(&p.key().node);
         let Some(id) = id else {
+            self.runs.feed = None;
             self.runs.tail = Default::default();
             return Task::none();
         };
+        let sk = pk.session(&id);
+        if self.shows_feed(&sk) {
+            let kind = self
+                .known_feed_spec(&sk)
+                .map(|(_, k)| k)
+                .unwrap_or(protoagent_core::agent::AgentKind::Claude);
+            if self.ws.terms.contains_key(&sk) {
+                self.runs.feed = None;
+            } else if self.runs.feed.as_ref().map(|t| &t.session) != Some(&sk) {
+                let t = crate::TermScreen::new(pk.clone(), sk);
+                let scrollback = self.prefs.scrollback;
+                let feed_buf = {
+                    let mut s = t.shared.lock().unwrap();
+                    s.set_scrollback(scrollback);
+                    s.set_feed_view(true);
+                    std::sync::Arc::clone(&s.feed)
+                };
+                feed_buf.lock().unwrap().set_kind(kind);
+                self.runs.feed = Some(t);
+            } else if let Some(t) = &self.runs.feed {
+                let feed_buf = {
+                    let mut s = t.shared.lock().unwrap();
+                    if s.feed_view != Some(true) {
+                        s.set_feed_view(true);
+                    }
+                    std::sync::Arc::clone(&s.feed)
+                };
+                feed_buf.lock().unwrap().set_kind(kind);
+            }
+            if !self.runs.raw_view {
+                self.runs.tail = Default::default();
+                return Task::none();
+            }
+        } else {
+            self.runs.feed = None;
+        }
+        let d = Daemon::for_node(&pk.node);
         if !alive && !views::tail_stale(&self.runs.tail, &id, self.runs.tail_tries) {
             return Task::none();
         }
@@ -1809,6 +1933,7 @@ mod tests {
             attempt: 2,
             event: "returned".into(),
             detail: "test".into(),
+            spent: Default::default(),
         });
 
         let md = build_summary_md(&run, &SummaryContext::default());
@@ -1926,13 +2051,14 @@ mod tests {
             "../../../core/tests/fixtures/pipeline/run-running.json"
         ))
         .expect("run-running.json parses");
-        // Include a duplicate and a prev_assignment to verify deduplication and ordering.
-        run.steps[0].prev_assignment = Some("a-prev".into());
-        run.steps[2].prev_assignment = Some("a-plan".into());
-        let logs = std::path::Path::new("/home/user/.protoagent/logs");
+        let sources = [
+            "/tmp/run/task.md".to_string(),
+            "/home/user/.protoagent/logs/a-plan.log".into(),
+            "/home/user/.claude/projects/-w/s1.jsonl".into(),
+        ];
 
         assert_eq!(
-            retro_args("claude", &run, "/tmp/run", Some(logs)),
+            retro_args("claude", &run, "/tmp/run", &sources),
             vec![
                 "--permission-mode",
                 "acceptEdits",
@@ -1943,19 +2069,13 @@ mod tests {
                 "--allowedTools",
                 "Read(//home/user/.protoagent/logs/a-plan.log)",
                 "--allowedTools",
-                "Read(//home/user/.protoagent/logs/a-prev.log)",
-                "--allowedTools",
-                "Read(//home/user/.protoagent/logs/a-code.log)",
-                "--allowedTools",
-                "Read(//home/user/.protoagent/logs/a-lint.log)",
-                "--allowedTools",
-                "Read(//home/user/.protoagent/logs/a-test.log)",
+                "Read(//home/user/.claude/projects/-w/s1.jsonl)",
             ]
         );
 
-        // Remote node: no local log Read rules.
+        // Remote node: no local Read rules.
         assert_eq!(
-            retro_args("claude", &run, "/tmp/run", None),
+            retro_args("claude", &run, "/tmp/run", &[]),
             vec![
                 "--permission-mode",
                 "acceptEdits",
@@ -1969,16 +2089,68 @@ mod tests {
         // Empty or workdir-equal worktree is not passed as a redundant --add-dir.
         run.worktree.clear();
         assert_eq!(
-            retro_args("claude", &run, "/tmp/run", None),
+            retro_args("claude", &run, "/tmp/run", &[]),
             vec!["--permission-mode", "acceptEdits", "--add-dir", "/tmp/run"]
         );
         run.worktree = run.workdir.clone();
         assert_eq!(
-            retro_args("claude", &run, "/tmp/run", None),
+            retro_args("claude", &run, "/tmp/run", &[]),
             vec!["--permission-mode", "acceptEdits", "--add-dir", "/tmp/run"]
         );
 
-        assert!(retro_args("opencode", &run, "/tmp/run", Some(logs)).is_empty());
+        assert!(retro_args("opencode", &run, "/tmp/run", &sources).is_empty());
+    }
+
+    #[test]
+    fn retro_reads_the_runs_files_and_sessions() {
+        let mut run: protoagent_core::pipeline::Run = serde_json::from_str(include_str!(
+            "../../../core/tests/fixtures/pipeline/run-running.json"
+        ))
+        .expect("run-running.json parses");
+        // a duplicate and an earlier session
+        run.steps[0].prev_assignment = Some("a-prev".into());
+        run.steps[2].prev_assignment = Some("a-plan".into());
+        let home = std::env::temp_dir().join(format!("pa-retro-src-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let dir = home.join("run");
+        let logs = protoagent_core::paths::logs_dir(&home);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        for f in [
+            "task.md",
+            "handoff-code.md",
+            "feedback-code-1.md",
+            "run.json",
+        ] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        std::fs::write(dir.join("retro.md"), "old").unwrap();
+        std::fs::write(dir.join("in.log"), "x").unwrap();
+        for f in ["a-plan.log", "a-prev.log", "other-run.log"] {
+            std::fs::write(logs.join(f), "x").unwrap();
+        }
+        let dir_s = dir.to_string_lossy().into_owned();
+        let sources = retro_sources(&run, &dir_s, &home);
+        let at = |d: &Path, f: &str| d.join(f).to_string_lossy().into_owned();
+        assert_eq!(
+            sources,
+            [
+                at(&dir, "feedback-code-1.md"),
+                at(&dir, "handoff-code.md"),
+                at(&dir, "run.json"),
+                at(&dir, "task.md"),
+                at(&logs, "a-plan.log"),
+                at(&logs, "a-prev.log"),
+            ]
+        );
+        let prompt = retro_prompt(&run, &dir_s, &sources);
+        assert!(
+            sources.iter().all(|p| prompt.contains(p.as_str())),
+            "{prompt}"
+        );
+        // a remote node: nothing is listed from here
+        assert!(retro_prompt(&run, &dir_s, &[]).contains("handoff-*.md"));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -2039,5 +2211,88 @@ mod tests {
         let out = decode_doc_bytes(&big);
         assert!(out.starts_with("aaaa"));
         assert!(out.ends_with("… (truncated at 64 KB)"));
+    }
+
+    #[test]
+    fn run_tail_poll_manages_headless_feed_preview() {
+        use protoagent_core::pipeline::{Run, StepState};
+        use protoagent_core::store::Assignment;
+
+        let mut app = App::default();
+        let mut run: Run = serde_json::from_str(include_str!(
+            "../../../core/tests/fixtures/pipeline/run-running.json"
+        ))
+        .expect("run-running.json parses");
+        run.id = "r1".into();
+        run.cursor = 0;
+        run.steps[0].state = StepState::Running {
+            assignment: "step-headless".into(),
+            since: "2026-11-05T10:00:00Z".into(),
+        };
+
+        let headless = Assignment {
+            id: "step-headless".into(),
+            agent: "claude".into(),
+            headless: true,
+            ..Default::default()
+        };
+        let pty = Assignment {
+            id: "step-pty".into(),
+            agent: "claude".into(),
+            headless: false,
+            ..Default::default()
+        };
+
+        let st = ProjectState {
+            path: "/proj".into(),
+            assignments: vec![headless, pty],
+            runs: vec![run],
+            ..Default::default()
+        };
+        let pk = st.key();
+        app.states.insert(pk.clone(), st);
+        app.screen = Screen::Run(pk.clone(), "r1".into());
+        app.runs.tail = ("old".into(), vec![("line".into(), false)]);
+
+        // Headless step in Feed mode populates `runs.feed` and clears `runs.tail`.
+        let _ = app.run_tail_poll();
+        let sk_headless = pk.session("step-headless");
+        assert_eq!(
+            app.runs.feed.as_ref().map(|t| &t.session),
+            Some(&sk_headless)
+        );
+        assert!(app.runs.tail.0.is_empty() && app.runs.tail.1.is_empty());
+        assert_eq!(
+            app.runs
+                .feed
+                .as_ref()
+                .expect("feed preview initialized")
+                .shared
+                .lock()
+                .unwrap()
+                .feed_view,
+            Some(true)
+        );
+
+        // Switching to a non-headless step clears `runs.feed`.
+        app.states.get_mut(&pk).expect("project exists").runs[0].steps[0].state =
+            StepState::Running {
+                assignment: "step-pty".into(),
+                since: "2026-11-05T10:00:00Z".into(),
+            };
+        let _ = app.run_tail_poll();
+        assert!(app.runs.feed.is_none());
+
+        // Leaving the run screen clears `runs.feed`.
+        app.states.get_mut(&pk).expect("project exists").runs[0].steps[0].state =
+            StepState::Running {
+                assignment: "step-headless".into(),
+                since: "2026-11-05T10:00:00Z".into(),
+            };
+        let _ = app.run_tail_poll();
+        assert!(app.runs.feed.is_some());
+        app.screen = Screen::Project(pk);
+        let _ = app.run_tail_poll();
+        assert!(app.runs.feed.is_none());
     }
 }

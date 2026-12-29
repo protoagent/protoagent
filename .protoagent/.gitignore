@@ -6,3 +6,4 @@
 *.tmp.*
 /reflections/
 /changes/
+/step-cache.json

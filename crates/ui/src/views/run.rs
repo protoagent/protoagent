@@ -25,6 +25,10 @@ use theme::{
 const LIST_W: f32 = 250.0;
 /// Width of a field's name in the Step Inspector.
 const FIELD_W: f32 = 60.0;
+/// Height of the live headless feed well on the Run screen.
+const RUN_FEED_H: f32 = 440.0;
+/// Height of the compact live headless feed inside a Queue run peek card.
+const RUN_FEED_CARD_H: f32 = 260.0;
 
 fn act(p: &ProjectState, r: &Run, verb: RunVerb) -> Msg {
     Msg::Run(RunMsg::Action {
@@ -77,7 +81,7 @@ fn run_screen_opt<'a>(app: &'a App, p: &'a ProjectState, run: &str, wrap_scroll:
     };
     let now = data::now_secs();
     let v = pv::run_view(r, now);
-    let mut crumb = row![
+    let crumb = row![
         components::area(
             t("Pipelines", T_META, FG_3),
             false,
@@ -91,9 +95,6 @@ fn run_screen_opt<'a>(app: &'a App, p: &'a ProjectState, run: &str, wrap_scroll:
     ]
     .spacing(SP2)
     .align_y(Alignment::Center);
-    if let Some(switcher) = workspace::run_switcher(p, r, now) {
-        crumb = crumb.push(space::horizontal()).push(switcher);
-    }
     let st = run_state(v.state);
     let mut meta = row![
         row![
@@ -176,22 +177,23 @@ fn run_screen_opt<'a>(app: &'a App, p: &'a ProjectState, run: &str, wrap_scroll:
         None,
         Msg::Run(RunMsg::ToggleNewRun { prefill: None }),
     ));
-    if is_over {
-        acts = acts.push(btn(
-            "Delete run…",
-            Kind::Danger,
-            false,
-            None,
-            Msg::Run(RunMsg::DeleteOpen {
-                project: p.key(),
-                run: r.id.clone(),
-            }),
-        ));
-    }
+    acts = acts.push(btn(
+        "Delete run…",
+        Kind::Danger,
+        false,
+        None,
+        Msg::Run(RunMsg::DeleteOpen {
+            project: p.key(),
+            run: r.id.clone(),
+        }),
+    ));
     let head = row![
-        column![semi(run_title(p, r).to_string(), T_PAGE, FG), meta]
-            .spacing(SP1)
-            .width(Length::Fill),
+        column![
+            components::fit(run_title(p, r), T_PAGE, FG, theme::SANS_SEMI),
+            meta
+        ]
+        .spacing(SP1)
+        .width(Length::Fill),
         acts,
     ]
     .spacing(SP3);
@@ -513,12 +515,6 @@ pub(super) fn panel<'a>(
                 pv::Look::Pending => (None, None),
             };
             let mut inner = Column::new().spacing(SP3);
-            inner = inner.push(ph3(
-                mark,
-                n.id.clone(),
-                word,
-                format!("{}{attempt}", n.line2),
-            ));
             let mut facts: Vec<String> = vec![n.line3.clone()];
             if let Some(model) = &n.model {
                 facts.push(model.clone());
@@ -526,6 +522,7 @@ pub(super) fn panel<'a>(
             if let Some(spend) = pv::spend_text(&r.steps[i].spend) {
                 facts.push(spend);
             }
+            facts.extend(pv::rounds_text(r, i));
             if let Some((ok, count)) = n.verdict_label {
                 facts.push(if ok {
                     "verdict ok".into()
@@ -546,22 +543,28 @@ pub(super) fn panel<'a>(
                 }
                 facts.push(extra.join(" · "));
             }
-            inner = inner.push(t(facts.join(" · "), T_META, FG_2));
             let handoff_name = format!("handoff-{}.md", n.id);
-            if let Some((doc_name, doc_path)) = workspace::run_docs(p, r)
+            let handoff_doc = workspace::run_docs(p, r)
                 .iter()
                 .find(|(nm, _)| nm == &handoff_name)
-            {
-                inner = inner.push(
-                    row![
-                        t("Handoff", T_META, FG_3),
-                        workspace::doc_chip(p, doc_name, doc_path),
-                    ]
-                    .spacing(SP2)
-                    .align_y(Alignment::Center),
-                );
+                .map(|(nm, path)| (nm.clone(), path.clone()));
+            let mut acts = Row::new().spacing(SP2).align_y(Alignment::Center);
+            let feed_sk = session.map(|s| p.key().session(s));
+            let is_headless = feed_sk.as_ref().is_some_and(|sk| app.shows_feed(sk));
+            if is_headless {
+                acts = acts.push(components::seg(vec![
+                    (
+                        "Feed".to_string(),
+                        !app.runs.raw_view,
+                        Msg::Run(RunMsg::RawView(false)),
+                    ),
+                    (
+                        "Raw".to_string(),
+                        app.runs.raw_view,
+                        Msg::Run(RunMsg::RawView(true)),
+                    ),
+                ]));
             }
-            let mut acts = Row::new().spacing(SP2);
             if let Some(s) = session {
                 acts = acts.push(btn(
                     "Open terminal",
@@ -608,8 +611,64 @@ pub(super) fn panel<'a>(
                     Msg::Run(RunMsg::Pick(None)),
                 ));
             }
-            inner = inner.push(acts);
-            if !tail.is_empty() {
+            if is_headless {
+                let mut bar = Row::new().spacing(SP3).align_y(Alignment::Center);
+                bar = bar.push(ph3(
+                    mark,
+                    n.id.clone(),
+                    word,
+                    format!("{}{attempt}", n.line2),
+                ));
+                bar = bar.push(t(format!("· {}", facts.join(" · ")), T_META, FG_2));
+                if let Some((doc_name, doc_path)) = &handoff_doc {
+                    bar = bar.push(workspace::doc_chip(p, doc_name, doc_path));
+                }
+                bar = bar.push(iced::widget::space::horizontal()).push(acts);
+                inner = inner.push(bar);
+            } else {
+                inner = inner.push(ph3(
+                    mark,
+                    n.id.clone(),
+                    word,
+                    format!("{}{attempt}", n.line2),
+                ));
+                inner = inner.push(t(facts.join(" · "), T_META, FG_2));
+                if let Some((doc_name, doc_path)) = &handoff_doc {
+                    inner = inner.push(
+                        row![
+                            t("Handoff", T_META, FG_3),
+                            workspace::doc_chip(p, doc_name, doc_path),
+                        ]
+                        .spacing(SP2)
+                        .align_y(Alignment::Center),
+                    );
+                }
+                inner = inner.push(acts);
+            }
+            let feed_h = if card { RUN_FEED_CARD_H } else { RUN_FEED_H };
+            if is_headless && !app.runs.raw_view {
+                if let Some(sk) = feed_sk.as_ref() {
+                    if let Some(pane) = app.run_feed_pane(sk) {
+                        let agent_kind = app
+                            .find(sk)
+                            .map(|(p, a)| p.resolved_kind(a))
+                            .unwrap_or(protoagent_core::agent::AgentKind::Claude);
+                        inner = inner.push(crate::views::feed::feed_preview(
+                            pane,
+                            agent_kind,
+                            crate::views::feed::FeedLook {
+                                font: app.prefs.feed_font,
+                                width: app.prefs.feed_width,
+                            },
+                            &app.keys.map,
+                            false,
+                            feed_h,
+                        ));
+                    } else if !tail.is_empty() {
+                        inner = inner.push(term(tail));
+                    }
+                }
+            } else if !tail.is_empty() {
                 inner = inner.push(term(tail));
             }
             if is_step {

@@ -267,8 +267,8 @@ verdict = true
 requires = ["gate"]
 
 [[step]]
-id = "critical"                          # exit 1 on critical paths → pause → human
-run = ".protoagent/steps/critical.sh"
+id = "critical"                          # exit 1 on critical paths or unverified checks → pause → human
+run = ".protoagent/steps/critical.sh --unverified"
 
 [[step]]
 id = "merge"                             # gh pr merge --match-head-commit; GitHub token only here
@@ -277,11 +277,11 @@ requires = ["gate", "policy", "review", "critical"]
 ```
 
 - **"All good"** = gate, policy, and `ok` review verdict are fresh for this tree (`requires`),
-  no critical paths touched, PR head has not changed (`--match-head-commit`), PR is up to date
-  with base (checked in `merge.sh`).
+  no critical paths touched, no check this diff needs was skipped, PR head has not changed
+  (`--match-head-commit`), PR is up to date with base (checked in `merge.sh`).
 - **No `on_fail`:** this pipeline does not fix PRs. Failure → run `failed`, PR comment with
   reason and review findings, label `blocked`. The author fixes it (or an `issue` run on the ticket).
-- **Human:** critical paths → pause in needs-me; `skip` = approve merge, recorded in history.
+- **Human:** critical paths or unverified checks → one pause in needs-me; `skip` = approve merge, recorded in history.
 - **Halt switch:** `.protoagent/PAUSE` is checked before every start (verification.md P8).
 - **Cost:** for PRs from `issue`, gate and review run a second time. Whether a second review pays off or can be
   skipped when the tree fingerprint matches the `issue` run will be decided from B4 data.
@@ -363,16 +363,17 @@ is written into `pipeline.md` (A9) and followed in the factory's `steps/*.sh`.
 | # | What | Depends on | Status |
 |---|---|---|---|
 | B1 | `issue.toml` and `steps/` (red-check, gate, critical, pr) in this repository; manual runs on 10 tickets | A1, A2, A3, A8 | pipelines & steps merged (#857, #858: `feature-wave.toml`, `issue.toml`, `gate/critical/pr.sh`); manual runs on 10 tickets in progress |
-| B2 | Ticket intake on top of `protoagent run`: branch claim, outcome labels, branch in `RunStart` | B1 | not started |
+| B2 | Ticket intake on top of `protoagent run`: branch claim, outcome labels, branch in `RunStart` | B1 | **partly done**: `triggers.toml` + daemon `trigger-loop` (GitHub issues and PRs, Linear, cron), branch claim, limits, serial Refinery (`components/daemon.md`, "Triggers"); no outcome labels, no branch in `RunStart` |
 | B3 | `Run.ticket` and run PR | — | **done** (`Run.ticket`, `Run.links`, `Request::RunLink`, `protoagent run link`) |
 | B4 | Cost from transcripts + `runs --stats` | B3 | **done** (`activity/pricing.rs`, `Metrics` micro-USD/ticket/PR aggregates, `protoagent runs --stats`) |
-| B5 | Per-run spending cap (`max_usd`, checked on engine tick; soft: current turn may exceed) | B4 | waiting for B4 data |
+| B5 | Per-run spending cap (`max_usd`, checked on engine tick; soft: current turn may exceed) | B4 | **done** (`components/pipeline.md` §4.2; live only for headless steps) |
 | B6 | Stop on "no progress": back-edge feedback matches the previous one → pause instead of another attempt | B1 | **done** (`StepRun.last_feedback_hash`, `components/pipeline.md` §5) |
-| B7 | Scheduled worker (`launchd`/`systemd` + `flock`) | B2, A5 | waiting for B1 |
+| B7 | Scheduled worker (`launchd`/`systemd` + `flock`) | B2, A5 | covered by the daemon's `trigger-loop` with `source = "cron"` (B2) |
 | B8 | Hidden checks (H1): tests outside the worktree and outside agent visibility, executed by a run step | B1 | mechanism **done**: `holdout_dir` (`components/pipeline.md` §3.6); no pipeline of this repository uses it yet, who writes the checks is open |
 | B9 | UI: factory as a run filter + metrics in the pipeline inspector | B4 | later |
 | B10 | `pr-merge` pipeline and `steps/` (pr-checkout, policy, merge) (§5.3); manual runs on 10 PRs | V1–V4 (verification.md), A5 | pipeline & steps merged (#858: `pr-merge.toml`, `pr-checkout/gate/critical/merge.sh`); manual runs on 10 PRs in progress |
 | B11 | Retire the `Issue Loop` role: tickets go through `issue`, merges go through `pr-merge` | B1, B10 | **done** (`Issue Loop` and `PR Merger` removed from `.protoagent/roles.json`) |
+| B12 | Unverified checks: a green step reports what it did not run; shown at the approve gate, `pr-merge` pauses on them | B10 | **done** (`components/pipeline.md` §4.4, `steps/critical.sh --unverified`) |
 
 Order: A1 → A2 → A3, in parallel A4, A5, A6, A8 and V1 → V2 → V3 (verification.md) → V4 (after A2,
 A5) → B1 (first runs manually) → B10 → B11 → B3 → B4 → B2 → the rest driven by data. A5 and A8
@@ -429,3 +430,5 @@ F8 → B7; F9 → handled by the engine; F10 → B9; S1 → B4; H1 → B8.
 - 2026-11-07: A5 = per-session `ctl.sock` + OS sandbox; peer pid check, container, and separate
   uid rejected (orchestration.md §6.1).
 - 2026-11-07: factory is part of the protoagent vision (PLAN v1.6 §1); milestones: M8 — pipelines, M9 — factory.
+- 2026-12-28: ticket intake (B2) is a daemon thread driven by a trusted `.protoagent/triggers.toml`,
+  not a script or an external scheduler; it works only through `run_start`.

@@ -174,7 +174,7 @@ impl App {
                         Vec<protoagent_core::feed::PatchHunk>,
                     ),
                 }
-                let src = self.ws.terms.get(&session).and_then(|t| {
+                let src = self.run_feed_pane(&session).and_then(|t| {
                     let feed = std::sync::Arc::clone(&t.shared.lock().unwrap().feed);
                     let f = feed.lock().unwrap();
                     let (idx, item) =

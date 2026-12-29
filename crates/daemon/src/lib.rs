@@ -17,6 +17,7 @@ pub mod registry;
 pub mod screen;
 pub mod server;
 pub mod summarizer;
+mod triggers;
 pub mod turn;
 
 /// Starts the daemon (used by the protoagentd binary and client autostart).

@@ -67,12 +67,30 @@ BODY_FILE="$RUN_DIR/pr-body.md"
             echo "_See commits and task in pipeline run._"
         fi
         echo ""
-        if [ -f "$RUN_DIR/handoff-review.md" ]; then
-            echo "## Review"
-            echo ""
-            cat "$RUN_DIR/handoff-review.md"
-            echo ""
-        fi
+    fi
+    if [ -f "$RUN_DIR/handoff-review.md" ]; then
+        echo "## Review"
+        echo ""
+        cat "$RUN_DIR/handoff-review.md"
+        echo ""
+    fi
+    if [ -f "$RUN_DIR/handoff-audit-claude.md" ]; then
+        echo "## Audit (Claude)"
+        echo ""
+        cat "$RUN_DIR/handoff-audit-claude.md"
+        echo ""
+    fi
+    if [ -f "$RUN_DIR/handoff-audit-agy.md" ]; then
+        echo "## Audit (Agy)"
+        echo ""
+        cat "$RUN_DIR/handoff-audit-agy.md"
+        echo ""
+    fi
+    if [ -n "${PROTOAGENT_UNVERIFIED:-}" ]; then
+        echo "## Checks that did not run"
+        echo ""
+        sed 's/^/- /' <<< "$PROTOAGENT_UNVERIFIED"
+        echo ""
     fi
     echo "---"
     echo "Pipeline: \`feature-wave\` · Base: \`${BASE_SHA:0:12}\` · Tree: \`${TREE_SHA:0:12}\`"

@@ -1,5 +1,5 @@
 name = "feature-wave"
-description = "implement -> gate (CI) -> review (verdict) -> approve -> PR"
+description = "implement -> gate (CI) -> parallel audit (claude + agy) -> approve -> PR"
 worktree = true
 max_minutes = 180
 
@@ -14,21 +14,25 @@ prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md
 Read the task in {task}.{?feedback} Fix every reported issue in {feedback}.{/feedback}
 Implement the smallest complete change with tests and updated docs, but do not commit or push.
 Summarize what changed, what was verified, and any closed contract.json criteria in {run_dir}/handoff-implement.md.
+Write each check that could not run here (a skipped test, another OS) on its own line in {run_dir}/unverified-implement.txt, again on every round; no file when everything ran.
 Write the pull request text in {run_dir}/pr.md, in English: line 1 is a conventional commit title (`feat(ui): ...`; keep the task's own if it has one), then a blank line and the description: what changed, behaviour to know about, changes outside the task, what was and was not verified. It describes the final state: rewrite it on every round, with no round history and no notes about the run."""
 
 [[step]]
 id = "gate"
 run = ".protoagent/steps/gate.sh"
+cacheable = true
 sandbox = true
 timeout = "40m"
 on_fail = "implement"
 max_attempts = 3
 
 [[step]]
-id = "review"
+id = "audit-claude"
 agent = "claude"
 headless = true
 args = ["--model", "opus", "--permission-mode", "bypassPermissions"]
+parallel = "audit"
+join = "all_ok"
 sandbox = true
 verdict = true
 requires = ["gate"]
@@ -39,16 +43,35 @@ prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md
 Review `git diff {base}` against {task} and {handoff} in two passes:
 Pass 1 (spec & scope): task/contract solved, no scope creep, affected docs updated, no dead code.
 Pass 2 (invariants & lessons): lock order, turn.rs single owner, protocol wire tests / is_unknown_request / serde(default), non-lock unwrap(), unsafe soundness (not just comment presence), regression tests, UI tokens/snapshots.
-Do not modify repository files; write concise notes only to {run_dir}/handoff-review.md, then finish with `protoagent handoff --verdict ok` or `protoagent handoff --verdict reject --finding "..."`."""
+Do not modify repository files; write concise notes only to {run_dir}/handoff-audit-claude.md, then finish with `protoagent handoff --verdict ok` or `protoagent handoff --verdict reject --finding "..."`."""
+
+[[step]]
+id = "audit-agy"
+agent = "agy"
+headless = true
+args = ["--dangerously-skip-permissions"]
+parallel = "audit"
+join = "all_ok"
+sandbox = true
+verdict = true
+requires = ["gate"]
+timeout = "30m"
+on_fail = "implement"
+max_attempts = 2
+prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md.
+Review `git diff {base}` against {task} and {handoff} in two passes:
+Pass 1 (spec & scope): task/contract solved, no scope creep, affected docs updated, no dead code.
+Pass 2 (invariants & lessons): lock order, turn.rs single owner, protocol wire tests / is_unknown_request / serde(default), non-lock unwrap(), unsafe soundness (not just comment presence), regression tests, UI tokens/snapshots.
+Do not modify repository files; write concise notes only to {run_dir}/handoff-audit-agy.md, then finish with `protoagent handoff --verdict ok` or `protoagent handoff --verdict reject --finding "..."`."""
 
 [[step]]
 id = "approve"
-gate = "CI gate and review verdict are green. Approve to commit, push, and open a PR?"
-requires = ["gate", "review"]
+gate = "CI gate and both audits (claude + agy) are green. Approve to commit, push, and open a PR?"
+requires = ["gate", "audit-claude", "audit-agy"]
 
 [[step]]
 id = "pr"
 run = ".protoagent/steps/pr.sh"
 sandbox = false
-requires = ["gate", "review", "approve"]
+requires = ["gate", "audit-claude", "audit-agy", "approve"]
 timeout = "5m"

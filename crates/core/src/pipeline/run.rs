@@ -138,6 +138,53 @@ impl Run {
         now != before
     }
 
+    /// What each round of step `step` spent, oldest first; a round goes from `started` until the
+    /// step closes. Late readings of a round are in by the time the next one starts, except for
+    /// an interactive Claude session, which reports its cost only when it exits. One entry with
+    /// the total for a run recorded before rounds were kept.
+    pub fn rounds(&self, step: usize) -> Vec<StepSpend> {
+        let (Some(spec), Some(st)) = (self.pipeline.steps.get(step), self.steps.get(step)) else {
+            return Vec::new();
+        };
+        let mut starts: Vec<StepSpend> = Vec::new();
+        let mut open = false;
+        for h in self.history.iter().filter(|h| h.step == spec.id) {
+            if h.event == "started" {
+                // started again without closing (a daemon restart) is the same round
+                if !open {
+                    starts.push(h.spent);
+                }
+                open = true;
+            } else if super::metrics::CLOSE.contains(&h.event.as_str()) || h.event == "replayed" {
+                open = false;
+            }
+        }
+        if starts.is_empty() {
+            return Vec::new();
+        }
+        if starts[1..].iter().all(StepSpend::is_zero) {
+            return vec![st.spend];
+        }
+        // the history is capped: what its lost rounds spent goes to the oldest one left
+        starts[0] = StepSpend::default();
+        let ends = starts[1..].iter().chain([&st.spend]);
+        (starts.iter().zip(ends))
+            .map(|(from, to)| StepSpend {
+                cost_usd: (to.cost_usd - from.cost_usd).max(0.0),
+                input: to.input.saturating_sub(from.input),
+                output: to.output.saturating_sub(from.output),
+                seen_usd: 0.0,
+            })
+            .collect()
+    }
+
+    /// What the closed steps could not verify: (step id, check).
+    pub fn unverified(&self) -> impl Iterator<Item = (&str, &str)> {
+        (self.pipeline.steps.iter().zip(&self.steps))
+            .filter(|(_, s)| matches!(s.state, StepState::Done { .. }))
+            .flat_map(|(p, s)| s.unverified.iter().map(|u| (p.id.as_str(), u.as_str())))
+    }
+
     /// Where a replay from step `step` starts: the step itself, or the first member of its
     /// `parallel` group (the join needs every member). Err says why the run cannot replay.
     pub fn replay_start(&self, step: usize) -> Result<usize, String> {
@@ -257,7 +304,8 @@ pub struct StepRun {
     pub attempt: u32,
     #[serde(flatten)]
     pub state: StepState,
-    /// feedback for the step's session; `next` sends it as `Input` once the session is idle
+    /// message for the step's reopened session (feedback, or that the step runs again); `next`
+    /// sends it as `Input` once the session is idle
     /// and not waiting, then clears it
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_input: Option<String>,
@@ -287,6 +335,9 @@ pub struct StepRun {
     /// the run (no progress)
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub last_feedback_hash: String,
+    /// checks the step passed without running them, from its `unverified-<step>.txt`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified: Vec<String>,
 }
 
 /// Times are RFC 3339.
@@ -438,6 +489,9 @@ pub struct HistoryItem {
     /// failure / rejection reason or other free text; empty when none
     #[serde(default)]
     pub detail: String,
+    /// on `started`: what the step had spent before this round, see [`Run::rounds`]
+    #[serde(default, skip_serializing_if = "StepSpend::is_zero")]
+    pub spent: StepSpend,
 }
 
 /// `<workdir>/.protoagent/runs/*/run.json`, newest first; a damaged file is skipped and logged.

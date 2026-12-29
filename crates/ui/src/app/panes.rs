@@ -404,6 +404,16 @@ impl App {
                     return self.after_close();
                 }
                 if let Some(session) = session.filter(|s| !s.is_tool_tab()) {
+                    if !self.ws.terms.contains_key(&session)
+                        && self
+                            .runs
+                            .feed
+                            .as_ref()
+                            .is_some_and(|t| t.session == session)
+                    {
+                        self.runs.feed = None;
+                        return Task::none();
+                    }
                     let name = self.name_of(&session);
                     self.ws.close_session(&session);
                     self.push_event(

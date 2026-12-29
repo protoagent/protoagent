@@ -5,6 +5,7 @@
 //! state ([`run`]), the engine's [`Event`]s and [`Action`]s, and the pure transition [`next`].
 
 pub mod cache;
+pub mod cron;
 pub mod metrics;
 mod next;
 pub mod preflight;
@@ -13,6 +14,7 @@ pub mod spec;
 pub mod tree;
 pub mod triggers;
 pub mod trust;
+pub mod unverified;
 pub mod verdict;
 
 pub use next::{
@@ -88,11 +90,18 @@ pub enum Event {
         key: String,
         value: String,
     },
-    /// a pending `cacheable` step already passed in run `from_run` on the same inputs
+    /// a `cacheable` step about to start already passed in run `from_run` on the same inputs
     CacheHit {
         step: usize,
         from_run: String,
         verdict: Option<verdict::Verdict>,
+        /// what that pass could not verify
+        unverified: Vec<String>,
+    },
+    /// what the step of `assignment`, about to close, could not verify
+    Unverified {
+        assignment: String,
+        items: Vec<String>,
     },
     /// the daemon restarted; re-issue what a crash may have lost
     Recover,

@@ -1502,10 +1502,26 @@ agent = "spy"
 [[step]]
 id = "check"
 holdout_dir = "holdout"
-run = "cd \"$PROTOAGENT_HOLDOUT_DIR\" || exit 1; grep -q s3cret secret || exit 2; echo bad >> secret && exit 3; touch new && exit 4; echo ok > \"$PROTOAGENT_RUN_DIR/check.out\""
+run = "cd \"$PROTOAGENT_HOLDOUT_DIR\" || exit 1; grep -q s3cret secret || exit 2; echo bad >> secret && exit 3; touch new && exit 4; echo ok > \"$PROTOAGENT_RUN_DIR/check.out\" || exit 5"
 "#;
-    let s = setup("pa-pipe-ho", "holdout", toml);
-    let pa = s.proj.join(".protoagent");
+    // Keep `home` and `proj` as siblings (matching real `~/.protoagent` vs `~/projects/...` and
+    // `sandbox::tests::sample_policy`): on macOS Seatbelt, nesting `proj` inside `home` denies
+    // traversing `PROTOAGENT_HOME` when `cd`ing into `$PROTOAGENT_HOLDOUT_DIR`.
+    let root = std::fs::canonicalize(common::temp_home("pa-pipe-ho")).unwrap();
+    let home = root.join("home");
+    let proj = root.join("proj");
+    let pa = proj.join(".protoagent");
+    std::fs::create_dir_all(&home).unwrap();
+    for d in ["agents.d", "pipelines", "steps"] {
+        std::fs::create_dir_all(pa.join(d)).unwrap();
+    }
+    std::fs::write(pa.join("pipelines/holdout.toml"), toml).unwrap();
+    let s = Setup {
+        sock: protoagent_core::paths::daemon_sock(&home),
+        wd: proj.to_string_lossy().to_string(),
+        home,
+        proj,
+    };
     std::fs::write(
         pa.join("agents.d/spy.toml"),
         "name = \"spy\"\nlaunch = \"sh .protoagent/steps/spy.sh\"\n\n[detect]\nkind = \"none\"\n",
@@ -1736,6 +1752,84 @@ requires = ["review"]
     let r = wait_run(&s, &id, "verdictflow done", |r| r["state"] == "done");
     assert_eq!(r["steps"][1]["verdict"]["ok"], true);
     assert!(s.proj.join("MERGED").exists());
+}
+
+/// After a loop-back the reopened review session gets the "do it again" message, not only the
+/// verdict reminder.
+#[test]
+fn a_reopened_review_is_told_to_review_again() {
+    let toml = r#"
+name = "again"
+
+[[step]]
+id = "code"
+agent = "fake"
+
+[[step]]
+id = "review"
+agent = "reader"
+verdict = true
+on_fail = "code"
+max_attempts = 2
+"#;
+    let s = setup("pa-pipe-again", "again", toml);
+    std::fs::write(
+        s.proj.join(".protoagent/agents.d/reader.toml"),
+        "name = \"reader\"\nlaunch = \"while read l; do echo \\\"$l\\\" >> \\\"$PROTOAGENT_RUN_DIR/in.log\\\"; done\"\n\n[detect]\nkind = \"none\"\n",
+    )
+    .unwrap();
+    let _d = start(&s);
+    let r = conn(&s)
+        .run_start(&s.wd, "again", "t", true, false)
+        .unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let input = || {
+        std::fs::read_to_string(s.proj.join(format!(".protoagent/runs/{id}/in.log")))
+            .unwrap_or_default()
+    };
+    let stop = |a: &str| {
+        conn(&s)
+            .call(&protoagent_protocol::Request::Notify {
+                name: a.into(),
+                kind: protoagent_protocol::NotifyKind::Stop,
+                message: String::new(),
+                worker: false,
+            })
+            .unwrap();
+    };
+
+    let r = wait_run(&s, &id, "code running", |r| step_state(r, 0) == "running");
+    let code = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+    ctl_conn(&s, &code).handoff(&code, None).unwrap();
+    let r = wait_run(&s, &id, "review running", |r| step_state(r, 1) == "running");
+    let review = r["steps"][1]["assignment"].as_str().unwrap().to_string();
+    ctl_conn(&s, &review)
+        .handoff_with_verdict(
+            &review,
+            None,
+            Some(protoagent_protocol::HandoffVerdict {
+                ok: false,
+                findings: vec!["bug".into()],
+            }),
+        )
+        .unwrap();
+    wait_run(&s, &id, "back to code", |r| {
+        r["steps"][0]["attempt"] == 1 && step_state(r, 0) == "running"
+    });
+    stop(&review); // its turn ends after the verdict, as in a real session
+    ctl_conn(&s, &code).handoff(&code, None).unwrap();
+    wait_run(&s, &id, "review running again", |r| {
+        step_state(r, 1) == "running"
+    });
+    wait_for("the message", T, || {
+        input().contains("Do step `review` again")
+    });
+    std::thread::sleep(Duration::from_millis(2500));
+    let got = input();
+    assert!(
+        !got.contains("Reminder:"),
+        "no reminder in that turn: {got}"
+    );
 }
 
 /// E2E: two parallel audit steps run concurrently and pass combined `{handoffs}` and `{findings}`
@@ -2150,6 +2244,76 @@ requires = ["gate"]
     assert_eq!(third["tree"], first["tree"]);
     assert_eq!(cached_from(&third, "gate"), None);
     assert_eq!(ran(), 3);
+}
+
+/// A return that changed no file does not run a `cacheable` gate again; the gate's unverified
+/// checks stay with the reused pass and reach the later steps (a NUL in the report does not stop
+/// them from starting), and a handoff sent after its step closed is refused.
+#[test]
+fn a_return_reuses_the_gate_and_keeps_its_unverified_checks() {
+    let toml = r#"
+name = "loop"
+
+[[step]]
+id = "code"
+agent = "fake"
+
+[[step]]
+id = "gate"
+run = "echo x >> .protoagent/runs/count; printf 'net:\\000skipped\\n' > \"$PROTOAGENT_RUN_DIR/unverified-gate.txt\""
+cacheable = true
+
+[[step]]
+id = "review"
+agent = "fake"
+verdict = true
+requires = ["gate"]
+on_fail = "code"
+
+[[step]]
+id = "end"
+run = "printf '%s' \"$PROTOAGENT_UNVERIFIED\" > \"$PROTOAGENT_RUN_DIR/seen\""
+requires = ["gate", "review"]
+"#;
+    let s = setup("pa-pipe-loop-cache", "loop", toml);
+    init_git_repo(&s.proj);
+    let _d = start(&s);
+    let r = conn(&s).run_start(&s.wd, "loop", "t", true, false).unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let verdict = |ok: bool| {
+        Some(protoagent_protocol::HandoffVerdict {
+            ok,
+            findings: if ok { vec![] } else { vec!["bug".into()] },
+        })
+    };
+    let r = wait_run(&s, &id, "code running", |r| step_state(r, 0) == "running");
+    let code = r["steps"][0]["assignment"].as_str().unwrap().to_string();
+    ctl_conn(&s, &code).handoff(&code, None).unwrap();
+    let r = wait_run(&s, &id, "review running", |r| step_state(r, 2) == "running");
+    assert_eq!(r["steps"][1]["unverified"][0], "net: skipped");
+    let review = r["steps"][2]["assignment"].as_str().unwrap().to_string();
+    let mut ctl = ctl_conn(&s, &review);
+    ctl.handoff_with_verdict(&review, None, verdict(false))
+        .unwrap();
+    wait_run(&s, &id, "back to code", |r| {
+        r["steps"][0]["attempt"] == 1 && step_state(r, 0) == "running"
+    });
+    let late = ctl.handoff_with_verdict(&review, None, verdict(false));
+    let late = format!("{:#}", late.expect_err("the review is not running"));
+    assert!(late.contains("step `review` is not running"), "{late}");
+    assert!(late.contains("at step `code`"), "{late}");
+
+    ctl_conn(&s, &code).handoff(&code, None).unwrap();
+    let r = wait_run(&s, &id, "review again", |r| step_state(r, 2) == "running");
+    assert_eq!(cached_from(&r, "gate"), Some(format!("from run {id}")));
+    assert_eq!(r["steps"][1]["unverified"][0], "net: skipped");
+    ctl.handoff_with_verdict(&review, None, verdict(true))
+        .unwrap();
+    wait_run(&s, &id, "done", |r| r["state"] == "done");
+    let count = std::fs::read_to_string(s.proj.join(".protoagent/runs/count")).unwrap();
+    assert_eq!(count.lines().count(), 1, "the gate ran once");
+    let seen = std::fs::read_to_string(s.proj.join(format!(".protoagent/runs/{id}/seen")));
+    assert_eq!(seen.unwrap(), "gate: net: skipped");
 }
 
 /// A step that changes the tree is not cached: a hit would lose its changes.

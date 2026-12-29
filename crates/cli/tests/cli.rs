@@ -337,6 +337,25 @@ fn triggers_check_reports_spec_pipelines_and_trust() {
     assert!(trusted().ends_with("trusted: yes\n"));
     write("2m");
     assert!(trusted().ends_with("trusted: no\n"));
+    // an agent's session cannot confirm its own edit
+    for var in ["PROTOAGENT_SESSION", "PROTOAGENT_CTL"] {
+        let out = hermetic(env!("CARGO_BIN_EXE_protoagent"))
+            .args(["triggers", "trust"])
+            .current_dir(&proj)
+            .env("PROTOAGENT_HOME", t.home())
+            .env("HOME", &t.root)
+            .env(var, "/nonexistent")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{var}");
+        assert!(text(&out.stderr).contains("for the human"), "{var}");
+    }
+    assert!(trusted().ends_with("trusted: no\n"));
+    let out = t.run(&proj, &["triggers", "trust"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let shown = text(&out.stdout);
+    assert!(shown.contains("interval = \"2m\"") && shown.ends_with("trusted: yes\n"));
+    assert!(trusted().ends_with("trusted: yes\n"));
     assert!(!t.home().join("daemon.sock").exists());
 }
 
@@ -485,6 +504,58 @@ fn handoff_waits_for_ack_and_exits_nonzero_on_failure() {
     let (code, _, err) = handoff(&t, Some("s1"));
     assert_ne!(code, Some(0));
     assert!(err.contains("session \"s1\" not found"), "{err}");
+}
+
+/// An accepted `handoff` says so: an agent took silence for a lost verdict and sent it twice.
+#[test]
+fn handoff_prints_what_the_daemon_received() {
+    let t = Cleanup::new("handoff-ack");
+    std::fs::create_dir_all(t.proj()).unwrap();
+    std::fs::create_dir_all(t.home()).unwrap();
+    let sock = t.home().join("daemon.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut r = std::io::BufReader::new(stream.try_clone().unwrap());
+            let _hello: protoagent_protocol::Hello =
+                protoagent_protocol::read_json(&mut r).unwrap();
+            protoagent_protocol::write_json(
+                &mut stream,
+                &protoagent_protocol::HelloAck {
+                    proto: protoagent_protocol::PROTO_VERSION,
+                    server: "protoagentd/test".into(),
+                    caps: Some(vec![protoagent_protocol::cap::HANDOFF_VERDICT.into()]),
+                },
+            )
+            .unwrap();
+            let req: serde_json::Value = protoagent_protocol::read_json(&mut r).unwrap();
+            protoagent_protocol::write_json(
+                &mut stream,
+                &serde_json::json!({ "id": req["id"], "ok": true }),
+            )
+            .unwrap();
+        }
+    });
+    let run = |args: &[&str]| {
+        let out = hermetic(env!("CARGO_BIN_EXE_protoagent"))
+            .arg("handoff")
+            .args(args)
+            .current_dir(t.proj())
+            .env("PROTOAGENT_HOME", t.home())
+            .env("HOME", &t.root)
+            .env("PROTOAGENT_SESSION", "s1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        text(&out.stdout)
+    };
+    let out = run(&[]);
+    assert!(out.contains("received by the daemon (done)"), "{out}");
+    let out = run(&["--verdict", "reject", "--finding", "a", "--finding", "b"]);
+    assert!(out.contains("(verdict reject, findings: 2)"), "{out}");
+    server.join().unwrap();
 }
 
 #[test]
