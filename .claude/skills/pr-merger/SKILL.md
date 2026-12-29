@@ -86,3 +86,10 @@ its lessons wait for a human merge but already apply.
   on macOS; local Linux checks cannot show that, so wait for the macOS job.
 - A test that fails only on the merged tree: run it alone and on the tree without the PR before
   blaming the PR. `run_over_summary` renders local time: off CI, run the suite with `TZ=UTC`.
+- A PR that changes how a child's output is read or ended: compile the old and the new module into
+  a small harness and run each ~100 times with output after the marker and a child that stays
+  alive. #933 was green everywhere and still lost the environment in 20-30% of such starts.
+- A PR that changes where a field of a cached result comes from: check that the cache key covers
+  that source. #937 read "finished" from agy's database behind a cache keyed on transcript files.
+- The owner orders a merge that needs a human: finish conflicts, checks and review first, then ask once,
+  naming the PRs. After the answer fetch again: merge if the tree hash equals the tested one, else retest.
