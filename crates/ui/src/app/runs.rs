@@ -747,7 +747,7 @@ fn retro_sources(r: &protoagent_core::pipeline::Run, dir: &str, home: &Path) -> 
 }
 
 /// The prompt of a retro session. `sources` (`retro_sources`) are named one by one: file tools
-/// cannot list a folder, and each shell command would ask the human for permission.
+/// cannot list a folder, and the prompt rules out shell commands.
 fn retro_prompt(r: &protoagent_core::pipeline::Run, dir: &str, sources: &[String]) -> String {
     let read = if sources.is_empty() {
         format!("Read `task.md`, `summary.md` (if present), and `handoff-*.md` in `{dir}`.")
@@ -774,7 +774,8 @@ fn retro_prompt(r: &protoagent_core::pipeline::Run, dir: &str, sources: &[String
     )
 }
 
-/// CLI arguments for a background retro session: Claude runs in `acceptEdits` mode,
+/// CLI arguments for a background retro session: Claude runs in `auto` mode (the user goes on
+/// working in the session, and `acceptEdits` asks about nearly every shell command),
 /// gets `--add-dir` for the run directory and run worktree (when distinct from `workdir`),
 /// and `--allowedTools Read(//...)` for each of `sources` outside the run directory.
 fn retro_args(
@@ -787,7 +788,7 @@ fn retro_args(
     let caps = kind.caps();
     let mut args = Vec::new();
     if kind == AgentKind::Claude {
-        args.extend(["--permission-mode".into(), "acceptEdits".into()]);
+        args.extend(["--permission-mode".into(), "auto".into()]);
     }
     if caps.pipeline_add_dir {
         args.extend(["--add-dir".into(), dir.to_string()]);
@@ -2061,7 +2062,7 @@ mod tests {
             retro_args("claude", &run, "/tmp/run", &sources),
             vec![
                 "--permission-mode",
-                "acceptEdits",
+                "auto",
                 "--add-dir",
                 "/tmp/run",
                 "--add-dir",
@@ -2078,7 +2079,7 @@ mod tests {
             retro_args("claude", &run, "/tmp/run", &[]),
             vec![
                 "--permission-mode",
-                "acceptEdits",
+                "auto",
                 "--add-dir",
                 "/tmp/run",
                 "--add-dir",
@@ -2090,15 +2091,32 @@ mod tests {
         run.worktree.clear();
         assert_eq!(
             retro_args("claude", &run, "/tmp/run", &[]),
-            vec!["--permission-mode", "acceptEdits", "--add-dir", "/tmp/run"]
+            vec!["--permission-mode", "auto", "--add-dir", "/tmp/run"]
         );
         run.worktree = run.workdir.clone();
         assert_eq!(
             retro_args("claude", &run, "/tmp/run", &[]),
-            vec!["--permission-mode", "acceptEdits", "--add-dir", "/tmp/run"]
+            vec!["--permission-mode", "auto", "--add-dir", "/tmp/run"]
         );
 
         assert!(retro_args("opencode", &run, "/tmp/run", &sources).is_empty());
+    }
+
+    #[test]
+    fn retro_runs_claude_in_auto_mode_and_sets_no_mode_for_others() {
+        let run: protoagent_core::pipeline::Run = serde_json::from_str(include_str!(
+            "../../../core/tests/fixtures/pipeline/run-running.json"
+        ))
+        .expect("run-running.json parses");
+        let args = retro_args("claude", &run, "/tmp/run", &[]);
+        assert_eq!(args[..2], ["--permission-mode", "auto"]);
+        for agent in ["agy", "codex", "opencode"] {
+            let args = retro_args(agent, &run, "/tmp/run", &[]);
+            assert!(
+                !args.iter().any(|a| a == "--permission-mode" || a == "auto"),
+                "{agent}: {args:?}"
+            );
+        }
     }
 
     #[test]

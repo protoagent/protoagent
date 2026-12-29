@@ -639,7 +639,9 @@ and verification metrics (`verdicts`, `stale`, `skips`, prefix-grouped `failures
 **Retro.** The run screen's Retro tab starts a session that writes `retro.md` (`ui/src/app/runs.rs`).
 On a local node the app names every file it should read (run documents, `run.json`, the logs and
 transcripts of the run's step sessions) and allows exactly those with `Read(...)` rules, so the
-session needs neither shell commands nor permission prompts. A retro can also be an agent step in the
+session needs neither shell commands nor permission prompts. Claude runs in `--permission-mode auto`:
+the user goes on working in the session after the retro is written, and `acceptEdits` would ask
+about nearly every shell command. A retro can also be an agent step in the
 user's pipeline. `aggregate(runs)`
 reads only `run.json`, without touching the clock: `states` by state; `steps[id].attempts` /
 `max_attempts`; `steps[id].secs` from `started`/`gate` to the next record for the step; `failures` —
