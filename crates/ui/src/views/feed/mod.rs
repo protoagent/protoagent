@@ -8,11 +8,13 @@ mod explore;
 mod init;
 mod items;
 mod permission;
+mod subagents;
 mod tool;
 use explore::*;
 pub(crate) use init::*;
 use items::*;
 use permission::*;
+use subagents::*;
 use tool::*;
 
 pub(crate) mod composer;
@@ -57,7 +59,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use theme::{
     CANVAS, DEPTH, FG, FG_2, FG_3, LINE, LINE_2, MONO, MONO_SEMI, OVERLAY, RAISED, R_L, R_M,
-    R_PILL, R_S, SANS_SEMI, SP1, SP2, SP3, SP4, SP_XS, TERM_ASK, T_BODY, T_CAP, T_META,
+    R_PILL, R_S, SANS, SANS_SEMI, SP1, SP2, SP3, SP4, SP_XS, TERM_ASK, T_BODY, T_CAP, T_META,
 };
 
 pub(super) use protoagent_ui_lib::components::agent_accent;
@@ -479,6 +481,7 @@ struct FeedListOutput<'a> {
     feed_cmds: Vec<String>,
     feed_mcps: Vec<protoagent_core::feed::McpServer>,
     suggestion: Option<String>,
+    subagents: Vec<SubagentSummary>,
 }
 
 /// Shared Phases 1–3 of a headless session feed: cache lookup, off-lock Markdown/diff parsing,
@@ -520,6 +523,7 @@ fn build_feed_list<'a>(
         suggestion,
         live,
         queued_items,
+        subagents,
     ) = {
         let mut f = feed.lock().unwrap();
         let (skip, visible) = f.visible_items(DRAWN);
@@ -539,6 +543,7 @@ fn build_feed_list<'a>(
         let feed_mcps = f.feed().mcp_servers.clone();
         let suggestion = f.feed().prompt_suggestion.clone();
         let live = f.feed().live.clone();
+        let subagents = collect_subagents(&f.feed().items);
         const PARTIAL_MD_INTERVAL: std::time::Duration = std::time::Duration::from_millis(80);
         if !f.feed().partial.is_empty() {
             if let Some((ref raw, last_parsed, ref arc)) = f.partial_md {
@@ -659,6 +664,7 @@ fn build_feed_list<'a>(
             suggestion,
             live,
             queued_items,
+            subagents,
         )
     };
 
@@ -866,6 +872,7 @@ fn build_feed_list<'a>(
         feed_cmds,
         feed_mcps,
         suggestion,
+        subagents,
     }
 }
 
@@ -900,7 +907,16 @@ pub(crate) fn feed_pane<'a>(
         input_blocked,
     );
 
-    container(column![out.list, comp])
+    let mut body = Column::new()
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .push(out.list);
+    if let Some(el) = render_subagents(pane, caps.control_requests, &out.subagents) {
+        body = body.push(el);
+    }
+    body = body.push(comp);
+
+    container(body)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {

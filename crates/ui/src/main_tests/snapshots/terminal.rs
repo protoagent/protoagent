@@ -182,6 +182,54 @@ fn feed_focus_plan() {
     );
 }
 
+/// Reproduces the user's scenario: multiple subagents (done, running, failed) whose inline
+/// `Agent` cards have scrolled away above a long assistant reply and turn cost line.
+#[test]
+fn feed_subagents() {
+    let t = workspace::TermScreen::new(ProjectKey::local("/p"), SessionKey::local("sa1"));
+    let stream = r####"{"type":"system","subtype":"init","model":"claude-sonnet-5-5","permissionMode":"acceptEdits","slash_commands":["compact","plan","review"],"mcp_servers":[{"name":"github","status":"connected"},{"name":"linear","status":"connected"},{"name":"docs","status":"connected"},{"name":"ci","status":"connected"}]}
+{"type":"user","uuid":"u1","message":{"role":"user","content":"Проведи ретро запуска feature-wave и почини оба найденных бага"}}
+{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"ag1","name":"Agent","input":{"description":"Retrospective analysis"}}]}}
+{"type":"assistant","parent_tool_use_id":"ag1","message":{"content":[{"type":"tool_use","id":"a1s1","name":"Read","input":{"file_path":"crates/core/src/pipeline.rs"}}]}}
+{"type":"assistant","parent_tool_use_id":"ag1","message":{"content":[{"type":"tool_use","id":"a1s2","name":"Grep","input":{"pattern":"retro_mode"}}]}}
+{"type":"assistant","parent_tool_use_id":"ag1","message":{"content":[{"type":"tool_use","id":"a1s3","name":"Bash","input":{"command":"cargo test -p protoagent-daemon"}}]}}
+{"type":"assistant","parent_tool_use_id":"ag1","message":{"content":[{"type":"tool_use","id":"a1s4","name":"Edit","input":{"file_path":"crates/daemon/src/retro.rs"}}]}}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"ag1","type":"tool_result","content":"ok","is_error":false}]}}
+{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"ag2","name":"Agent","input":{"description":"Fix parallel pipeline steps"}}]}}
+{"type":"assistant","parent_tool_use_id":"ag2","message":{"content":[{"type":"tool_use","id":"a2s1","name":"Grep","input":{"pattern":"parallel_steps"}}]}}
+{"type":"assistant","parent_tool_use_id":"ag2","message":{"content":[{"type":"tool_use","id":"a2s2","name":"Read","input":{"file_path":"crates/daemon/src/pipeline.rs"}}]}}
+{"type":"assistant","parent_tool_use_id":"ag2","message":{"content":[{"type":"tool_use","id":"a2s3","name":"Edit","input":{"file_path":"crates/daemon/src/pipeline.rs"}}]}}
+{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"ag3","name":"Agent","input":{"description":"Verify CI checks"}}]}}
+{"type":"assistant","parent_tool_use_id":"ag3","message":{"content":[{"type":"tool_use","id":"a3s1","name":"Bash","input":{"command":"cargo clippy --workspace -- -D warnings"}}]}}
+{"type":"assistant","parent_tool_use_id":"ag3","message":{"content":[{"type":"tool_use","id":"a3s2","name":"Read","input":{"file_path":"target/ci.log"}}]}}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"ag3","type":"tool_result","content":"error: test failed","is_error":true}]}}
+{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"Ретро-агент закончил. Проверяю его изменения, прежде чем открывать PR."}]}}
+{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"git diff --stat origin/main"}}]}}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"b1","type":"tool_result","content":" 2 files changed, 18 insertions(+), 4 deletions(-)","is_error":false}]}}
+{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"b2","name":"Bash","input":{"command":"git push -u origin fix/retro-auto-mode"}}]}}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"b2","type":"tool_result","content":"Branch pushed","is_error":false}]}}
+{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"Первый пункт готов: открыл PR #941, ретро-сессии будут запускать Claude в режиме `auto`. Тесты UI прошли: 640 успешно, 0 упало. Живую ретро-сессию в новом режиме не запускали.\n\n**Учтите перед слиянием:**\n\n- **Меньше контроля:** часть команд в ретро будет выполняться без вашего подтверждения.\n- **Старый Claude CLI:** версия, которая не знает режима `auto`, не запустится. Ваша его поддерживает.\n- **Если `auto` недоступен для аккаунта или модели:** по документации сессия стартует в ручном режиме, и запросов станет больше, чем сейчас. На практике это не проверяли.\n\nНовый режим заработает после слияния и обновления приложения, и только для новых ретро.\n\nВторой субагент ещё чинит параллельные шаги. Когда закончит, проверю его изменения и открою второй PR поверх #939."}]}}
+{"type":"result","subtype":"success","total_cost_usd":5.866}
+"####;
+    protoagent_ui_lib::termw::feed_chunks(&t.shared, stream.as_bytes());
+    check_el(
+        "feed-subagents",
+        (900.0, 900.0),
+        views::feed::feed_pane(
+            &t,
+            true,
+            protoagent_core::agent::AgentKind::Claude,
+            &views::feed::ComposerDefaults::default(),
+            views::feed::FeedLook {
+                font: crate::persist::default_feed_font(),
+                width: crate::persist::default_feed_width(),
+            },
+            &crate::keys_table::Keymap::linux(),
+            false,
+        ),
+    );
+}
+
 /// An `agy` headless session: expanded Focus View activity group containing `read_file`,
 /// `grep_search`, `run_command` with Bash highlighting, and `edit_file` with rich diff + Open file
 /// + Split toggle, plus Markdown answer and the `agy` composer (read-only mode/model badges + Stop).
