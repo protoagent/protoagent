@@ -452,7 +452,7 @@ impl<'a> Intake<'a> {
             }
             let task = task_text(item);
             let wds = wd.to_string_lossy();
-            let run = (self.m).run_start(&wds, pipeline, &task, false, false, &item.url)?;
+            let run = (self.m).run_start(&wds, pipeline, &task, false, true, &item.url)?;
             st.claimed.remove(&item.key);
             let run: Run = serde_json::from_value(run)?;
             dinfo!(

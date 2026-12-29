@@ -65,8 +65,9 @@ pub struct Step {
     /// returns allowed via `on_fail`; `parse` fills 3 when `on_fail` is set
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_attempts: Option<u32>,
-    /// experimental: a Claude agent step runs without its TUI (`claude -p --output-format
-    /// stream-json`) in a run whose client allowed it (`Run::headless`); else in its terminal
+    /// Agent step runs without its TUI (NDJSON `stream-json`) in a run whose client allowed it
+    /// (`Run::headless`); else in its terminal. Defaults to `true` for agents with
+    /// `AgentCaps::headless` unless `headless = false` is set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub headless: bool,
     /// ids of earlier steps that must be done and fresh on the current tree before this step starts
@@ -238,6 +239,7 @@ pub fn parse(toml: &str, roles: &[Role]) -> Result<Pipeline, SpecError> {
         }
     }
     let mut seen: Vec<&str> = Vec::new();
+    let mut explicit_headless: Vec<bool> = Vec::with_capacity(raw_steps.len());
     let mut closed_groups: Vec<&str> = Vec::new();
     let mut cur_group: Option<&str> = None;
     for (i, raw) in raw_steps.iter().enumerate() {
@@ -267,6 +269,7 @@ pub fn parse(toml: &str, roles: &[Role]) -> Result<Pipeline, SpecError> {
                 });
             }
         }
+        explicit_headless.push(t.contains_key("headless"));
         if t.get("headless").and_then(|v| v.as_bool()) == Some(true) {
             let agent = (t.get("agent").and_then(|v| v.as_str()))
                 .or_else(|| find_role(roles, t.get("role")?.as_str()?).map(|r| r.agent.as_str()));
@@ -378,7 +381,16 @@ pub fn parse(toml: &str, roles: &[Role]) -> Result<Pipeline, SpecError> {
     {
         return Err(SpecError::HoldoutUnsandboxed(s.id.clone()));
     }
-    for s in &mut p.steps {
+    for (s, explicit) in p.steps.iter_mut().zip(explicit_headless) {
+        if !explicit {
+            let agent = match &s.kind {
+                StepKind::Agent { agent, .. } => Some(agent.as_str()),
+                StepKind::Role { role } => find_role(roles, role).map(|r| r.agent.as_str()),
+                StepKind::Run { .. } | StepKind::Gate { .. } => None,
+            };
+            s.headless =
+                agent.is_some_and(|a| crate::agent::AgentKind::from_name(a).caps().headless);
+        }
         if s.on_fail.is_some() && s.max_attempts.is_none() {
             s.max_attempts = Some(DEFAULT_MAX_ATTEMPTS);
         }
@@ -652,6 +664,10 @@ mod tests {
         ];
         let one =
             |step: &str| format!("name = \"p\"\n[[step]]\nid = \"s\"\n{step}\nheadless = true\n");
+        let bare = |step: &str| format!("name = \"p\"\n[[step]]\nid = \"s\"\n{step}\n");
+        let off =
+            |step: &str| format!("name = \"p\"\n[[step]]\nid = \"s\"\n{step}\nheadless = false\n");
+
         let ok = parse(&one("agent = \"claude\""), &roles).expect("inline claude");
         assert!(ok.steps[0].headless);
         let ok_agy = parse(&one("agent = \"agy\""), &roles).expect("inline agy");
@@ -660,12 +676,29 @@ mod tests {
             parse(&one("role = \"coder\""), &roles).is_ok(),
             "a claude role"
         );
+
+        // Headless defaults to true for headless-capable agents and roles.
+        assert!(parse(&bare("agent = \"claude\""), &roles).unwrap().steps[0].headless);
+        assert!(parse(&bare("agent = \"agy\""), &roles).unwrap().steps[0].headless);
+        assert!(parse(&bare("role = \"coder\""), &roles).unwrap().steps[0].headless);
+
+        // Explicit headless = false opts out.
+        assert!(!parse(&off("agent = \"claude\""), &roles).unwrap().steps[0].headless);
+        assert!(!parse(&off("agent = \"agy\""), &roles).unwrap().steps[0].headless);
+        assert!(!parse(&off("role = \"coder\""), &roles).unwrap().steps[0].headless);
+
+        // Non-headless agents, run, and gate default to false and reject headless = true.
         for bad in [
+            "agent = \"codex\"",
             "agent = \"opencode\"",
             "role = \"oc\"",
             "run = \"make\"",
             "gate = \"ok?\"",
         ] {
+            assert!(
+                !parse(&bare(bad), &roles).unwrap().steps[0].headless,
+                "default false: {bad}"
+            );
             assert_eq!(
                 parse(&one(bad), &roles),
                 Err(SpecError::HeadlessNotClaude("s".into())),
