@@ -186,13 +186,18 @@ agent = "definitely-missing-cli-xyz"
             assert!(warnings("", step).is_empty(), "no limit: {step}");
         }
         for step in [
+            "agent = \"claude\"",
+            "role = \"rev\"",
             "agent = \"claude\"\nheadless = true",
             "run = \"true\"",
             "gate = \"ok?\"",
         ] {
             assert!(warnings(max, step).is_empty(), "{step}");
         }
-        for step in ["agent = \"claude\"", "role = \"rev\""] {
+        for step in [
+            "agent = \"claude\"\nheadless = false",
+            "role = \"rev\"\nheadless = false",
+        ] {
             let w = warnings(max, step);
             assert!(w.len() == 1 && w[0].contains("headless = true"), "{w:?}");
         }
