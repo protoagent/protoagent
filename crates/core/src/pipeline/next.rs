@@ -451,12 +451,22 @@ impl Step {
             return;
         };
         let d = (to - from).max(0);
-        self.r.held_secs += d;
+        // from the start of another member's wait on, that one counts the time for the run
+        self.r.held_secs += self
+            .group_waiting_since()
+            .map_or(d, |w| (w.min(to) - from).max(0));
         if let StepState::Running { since, .. } = &mut self.r.steps[i].state {
             if let Some(s) = secs(since) {
                 *since = rfc3339(s + d);
             }
         }
+    }
+
+    /// Since when a member of the active group waits for a human without a break.
+    fn group_waiting_since(&self) -> Option<i64> {
+        self.group()
+            .filter_map(|idx| secs(&self.r.steps[idx].waiting_since))
+            .min()
     }
 
     fn apply(&mut self, ev: &Event) {
@@ -525,9 +535,25 @@ impl Step {
             Event::Blocked { assignment, reason } => {
                 if let Some(idx) = self.find_live(assignment) {
                     self.fail_at(idx, reason);
-                } else if assignment.is_empty() && *self.cur() == StepState::Pending {
-                    // a failed CreateStep has no assignment yet
-                    self.fail_at(i, reason);
+                } else if assignment.is_empty() {
+                    let pending: Vec<usize> = self
+                        .group()
+                        .filter(|&idx| self.r.steps[idx].state == StepState::Pending)
+                        .collect();
+                    // the join waits for the last of them
+                    for idx in pending {
+                        self.fail_at(idx, reason);
+                    }
+                }
+            }
+            Event::ActionFailed { step, reason } => {
+                if self.group().contains(step)
+                    && matches!(
+                        self.r.steps[*step].state,
+                        StepState::Pending | StepState::Starting { .. }
+                    )
+                {
+                    self.fail_at(*step, reason);
                 }
             }
             Event::Session {
@@ -587,6 +613,16 @@ impl Step {
                         .group()
                         .filter(|&idx| matches!(self.r.steps[idx].state, StepState::Failed { .. }))
                         .collect();
+                    // the pause dropped the queued actions of the members not running yet
+                    let unopened: Vec<usize> = self
+                        .group()
+                        .filter(|&idx| {
+                            matches!(
+                                self.r.steps[idx].state,
+                                StepState::Pending | StepState::Starting { .. }
+                            )
+                        })
+                        .collect();
                     if !failed.is_empty() {
                         self.r.state = Running;
                         self.release();
@@ -602,6 +638,17 @@ impl Step {
                                     self.id(idx)
                                 );
                                 self.r.steps[idx].pending_input = self.again_text(idx, &why);
+                            }
+                        }
+                        for idx in unopened {
+                            match self.r.steps[idx].state.clone() {
+                                StepState::Starting { assignment } => {
+                                    self.acts.push(Action::OpenStep {
+                                        step: idx,
+                                        assignment,
+                                    });
+                                }
+                                _ => self.start_single(idx),
                             }
                         }
                     }
@@ -937,6 +984,8 @@ impl Step {
             .map(|(idx, r)| format!("[{}] {r}", self.id(*idx)))
             .collect::<Vec<_>>()
             .join("\n");
+        // `on_fail` is the group's: a member that passed can bring it. The return is still blamed
+        // on the first member that failed, whose reason comes first in `merged`.
         let on_fail = g.clone().rev().find_map(|idx| {
             let step = &self.r.pipeline.steps[idx];
             let target = step.on_fail.as_ref().and_then(|id| {
@@ -945,9 +994,9 @@ impl Step {
                     .position(|s| &s.id == id)
             })?;
             let max = step.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS);
-            Some((idx, target, max))
+            Some((target, max))
         });
-        if let Some((from_idx, target, max)) = on_fail {
+        if let (Some((target, max)), Some(&(from_idx, _))) = (on_fail, failed.first()) {
             if self.r.steps[target].attempt < max {
                 return self.go_back_from(from_idx, target, &merged);
             }
@@ -1137,7 +1186,8 @@ impl Step {
         }
     }
 
-    /// End the hold: its length extends the run deadline and shifts the running step's `since`.
+    /// End the hold: its length extends the run deadline and shifts `since` of the running step, or
+    /// of every running member of a `parallel` group.
     fn release(&mut self) {
         let since = std::mem::take(&mut self.r.held_since);
         let (Some(from), Some(to)) = (secs(&since), secs(&self.now())) else {
@@ -1145,9 +1195,11 @@ impl Step {
         };
         let d = (to - from).max(0);
         self.r.held_secs += d;
-        if let StepState::Running { since, .. } = &mut self.r.steps[self.r.cursor].state {
-            if let Some(s) = secs(since) {
-                *since = rfc3339(s + d);
+        for idx in self.group() {
+            if let StepState::Running { since, .. } = &mut self.r.steps[idx].state {
+                if let Some(s) = secs(since) {
+                    *since = rfc3339(s + d);
+                }
             }
         }
     }
@@ -1343,8 +1395,7 @@ impl Step {
         let Some(now) = secs(&self.now()) else {
             return;
         };
-        let waiting_held =
-            secs(&self.r.steps[self.r.cursor].waiting_since).map_or(0, |w| (now - w).max(0));
+        let waiting_held = self.group_waiting_since().map_or(0, |w| (now - w).max(0));
         if let Some(created) = secs(&self.r.created_at) {
             // an open gate holds the clock too
             let holding = secs(&self.r.held_since).map_or(0, |h| (now - h).max(0));

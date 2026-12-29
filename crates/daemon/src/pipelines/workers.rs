@@ -148,6 +148,15 @@ impl StepPool {
         }
     }
 
+    /// A pool that takes no job, as one with a full queue.
+    #[cfg(test)]
+    pub(super) fn refusing(m: Arc<Manager>, done: Sender<Done>) -> Self {
+        Self {
+            tx: Some(bounded(0).0),
+            ..Self::new("refusing", m, done)
+        }
+    }
+
     pub(super) fn send(&mut self, job: StepJob) -> Result<(), TrySendError<StepJob>> {
         let tx = self.tx.get_or_insert_with(|| {
             let (tx, rx) = bounded::<StepJob>(WORKER_QUEUE);

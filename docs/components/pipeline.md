@@ -142,7 +142,15 @@ Exactly one of `role` / `agent` / `run` / `gate` specifies the step kind.
 - agent: `protoagent handoff --blocked`, session exit without handoff, `timeout`;
 - run: non-zero exit code, exit without code, `timeout`;
 - gate: Reject;
-- any step: an engine action error (`CreateStep`, `OpenStep`, …) becomes `Event::Blocked`.
+- any step: an engine action error. `CreateStep` and `WriteFeedback` become `Event::ActionFailed` for
+  their step, `OpenStep` becomes `Event::Blocked` with its assignment. `CreateWorktree` becomes
+  `Event::Blocked` without one: every `Pending` step at the cursor fails.
+
+In a `parallel` group a failure ends only its member: the queued actions of the other members still
+run, and the join decides once all are done or failed. When it sends the run back, `on_fail` and
+`max_attempts` come from the last member that has `on_fail`, also if that one passed. The return
+(History, feedback header and "Last output", the message to the target) names the first member that
+failed; the feedback text lists the reasons of all.
 
 Failure with `on_fail` loops the run back (target attempt + 1), unless it repeats the failure of the
 last return to that target: then the run pauses with `no progress: identical failure feedback` (B6,
@@ -355,7 +363,8 @@ worker completions (Done, internal) ──────────────�
 - **Timers** are evaluated by `next` using `Run.now`: step — `since + timeout`, run —
   `created_at + max_minutes + held_secs`. Pausing and an open gate "hold" the clock (`held_since`); on
   `Resume` / `Approve` / `Reject` / `Retry` / `Skip`, the held duration is added to `held_secs` and
-  shifts the current step's `since`. Time spent while a session is `waiting` counts toward the step `timeout` (G7 → A6).
+  shifts the current step's `since`, in a `parallel` group that of every `Running` member. Waits of
+  several members at once count once in `held_secs`. Time spent while a session is `waiting` counts toward the step `timeout` (G7 → A6).
 - **Two-phase step start:** `CreateStep` → `assignment_new_step` → executor writes
   `Starting { assignment }` → `OpenStep` → `assignment_open` → `Running`. Re-opening an
   assignment (loop-back, `Retry`) transitions to `Starting` inside `next` itself. `OpenStep` executes only if
@@ -371,8 +380,8 @@ worker completions (Done, internal) ──────────────�
   runs in the project snapshot (§8), not from here; node-level attention tracking is planned in O4
   (`orchestration.md` §7.1, #343).
 - **Recovery:** the engine thread starts **after** `resume_on_start` (`server.rs`), reads
-  `runs.json`, re-opens `Running` steps whose session stopped from a crash (`Stopped`, code −1),
-  and sends `Event::Recover` to each run. A new run starts with the same `Recover` right after
+  `runs.json`, re-opens `Running` steps (every member of a `parallel` group) whose session stopped
+  from a crash (`Stopped`, code −1), and sends `Event::Recover` to each run. A new run starts with the same `Recover` right after
   `RunStart`.
 - **Step sessions:** the engine stops only the current step's session on `Abort`, `Skip`, and timeout.
   Completed step sessions stay alive (needed for loop-backs) even after the run finishes (G9 → A3).
@@ -498,7 +507,7 @@ Source of truth is the code: `spec.rs`, `run.rs`, `mod.rs`. Below is what you ne
   `failed`, `gate`, `approved`, `rejected`, `returned`, `retry`, `skipped`, `paused`, `resumed`,
   `aborted`, `replayed`, `cached`, `done`.
 - `Event`: `Handoff`, `Blocked`, `Session`, `Approve`, `Reject`, `Retry`, `Skip`, `Pause`, `Resume`,
-  `Abort`, `Now`, `Recover`, `Replay`, `Spend`, `CacheHit`, `Unverified`. `Action`: `CreateWorktree`, `CreateStep`, `OpenStep`, `Input`, `Stop`,
+  `Abort`, `Now`, `Recover`, `Replay`, `Spend`, `CacheHit`, `Unverified`, `ActionFailed`. `Action`: `CreateWorktree`, `CreateStep`, `OpenStep`, `Input`, `Stop`,
   `WriteFeedback`, `Notify`.
 - `next(&Run, &Event) -> (Run, Vec<Action>)` — pure function: no IO or clock access. An event not for
   the current step is a no-op; repeating an event yields the same result as a single event.
