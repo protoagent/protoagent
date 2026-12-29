@@ -1,0 +1,59 @@
+{
+  "agent": "auggie",
+  "version": {
+    "ok": true,
+    "rc": 0,
+    "stdout": "1.3.1\ncommit: 35743e984bc41fb0552a7bb536773dfe2fc9e299\nbuilt:  2026-12-20T00:04:38Z\n",
+    "stderr": "",
+    "ms": 841
+  },
+  "transport": "acp",
+  "captured_at": "2026-12-29",
+  "init_response": {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "result": {
+      "protocolVersion": 1,
+      "authMethods": [
+        {
+          "id": "auggie-browser-login",
+          "name": "Log in with browser",
+          "description": "Sign in with a browser on this machine."
+        }
+      ],
+      "agentCapabilities": {
+        "_meta": {
+          "_auggie/enhancePrompt": true
+        },
+        "loadSession": true,
+        "mcpCapabilities": {
+          "http": true,
+          "sse": true
+        },
+        "promptCapabilities": {
+          "image": true
+        },
+        "sessionCapabilities": {
+          "resume": {},
+          "close": {},
+          "list": {},
+          "additionalDirectories": {}
+        }
+      },
+      "agentInfo": {
+        "name": "auggie",
+        "title": "Auggie Coding Agent",
+        "version": "1.3.1"
+      }
+    }
+  },
+  "session_new_response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "error": {
+      "code": -32000,
+      "message": "Authentication required: Run `auggie auth login` in your terminal, then retry."
+    }
+  },
+  "session_new_notifications": []
+}

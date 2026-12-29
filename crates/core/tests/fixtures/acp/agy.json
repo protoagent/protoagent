@@ -1,0 +1,339 @@
+{
+  "agent": "agy",
+  "version": {
+    "ok": true,
+    "rc": 0,
+    "stdout": "1.6.5\n",
+    "stderr": "",
+    "ms": 91
+  },
+  "transport": "acp",
+  "captured_at": "2026-12-29",
+  "init_response": {
+    "jsonrpc": "2.0",
+    "result": {
+      "protocolVersion": 1,
+      "agentCapabilities": {
+        "loadSession": true,
+        "load_session": true,
+        "promptCapabilities": {
+          "image": true,
+          "audio": true,
+          "embeddedContext": true
+        },
+        "sessionCapabilities": {
+          "resume": {},
+          "close": {},
+          "load": {},
+          "list": {},
+          "additionalDirectories": {},
+          "fork": {}
+        },
+        "session_capabilities": {
+          "resume": {},
+          "close": {},
+          "load": {},
+          "list": {},
+          "additionalDirectories": {},
+          "fork": {}
+        },
+        "mcpCapabilities": {
+          "http": true
+        },
+        "mcp_capabilities": {
+          "http": true
+        },
+        "auth": {
+          "logout": {}
+        },
+        "_meta": {
+          "antigravity": {
+            "tier": true,
+            "systemPrompt": {
+              "append": true
+            },
+            "autoReview": true,
+            "turnUsage": true
+          }
+        }
+      },
+      "agentInfo": {
+        "name": "Antigravity ACP Server",
+        "version": "1.6.5"
+      },
+      "authMethods": [
+        {
+          "id": "oauth-personal",
+          "name": "Continue with Google",
+          "description": "Log in with your Google account"
+        },
+        {
+          "id": "gemini-api-key",
+          "name": "Gemini API key",
+          "description": "Use an API key with Gemini Developer API"
+        },
+        {
+          "id": "agent-platform",
+          "name": "Gemini Enterprise Agent Platform",
+          "description": "Use Gemini Enterprise Agent Platform (formerly Vertex AI) with Application Default Credentials"
+        }
+      ]
+    },
+    "id": 1
+  },
+  "session_new_response": {
+    "jsonrpc": "2.0",
+    "result": {
+      "sessionId": "sess-fixture-agy-001",
+      "models": {
+        "availableModels": [
+          {
+            "modelId": "model-pro-high",
+            "name": "Model Pro (High)"
+          },
+          {
+            "modelId": "model-pro-xhigh",
+            "name": "Model Pro (XHigh)"
+          },
+          {
+            "modelId": "model-pro-medium",
+            "name": "Model Pro (Medium)"
+          },
+          {
+            "modelId": "model-pro-low",
+            "name": "Model Pro (Low)"
+          },
+          {
+            "modelId": "model-balanced-medium",
+            "name": "Model Balanced (Medium)"
+          },
+          {
+            "modelId": "model-balanced-high",
+            "name": "Model Balanced (High)"
+          },
+          {
+            "modelId": "model-balanced-low",
+            "name": "Model Balanced (Low)"
+          },
+          {
+            "modelId": "model-fast-high",
+            "name": "Model Fast (High)"
+          },
+          {
+            "modelId": "model-fast-xhigh",
+            "name": "Model Fast (XHigh)"
+          },
+          {
+            "modelId": "model-fast-medium",
+            "name": "Model Fast (Medium)"
+          },
+          {
+            "modelId": "model-fast-low",
+            "name": "Model Fast (Low)"
+          },
+          {
+            "modelId": "model-lite-high",
+            "name": "Model Lite (High)"
+          },
+          {
+            "modelId": "model-lite-xhigh",
+            "name": "Model Lite (XHigh)"
+          },
+          {
+            "modelId": "model-lite-medium",
+            "name": "Model Lite (Medium)"
+          },
+          {
+            "modelId": "model-lite-low",
+            "name": "Model Lite (Low)"
+          },
+          {
+            "modelId": "model-orchestrator-a",
+            "name": "Orchestrator (A)"
+          },
+          {
+            "modelId": "model-orchestrator-b",
+            "name": "Orchestrator (B)"
+          },
+          {
+            "modelId": "model-large-low",
+            "name": "Model Large (Low)"
+          },
+          {
+            "modelId": "model-large-medium",
+            "name": "Model Large (Medium)"
+          },
+          {
+            "modelId": "model-large-high",
+            "name": "Model Large (High)"
+          },
+          {
+            "modelId": "model-medium-low",
+            "name": "Model Medium (Low)"
+          },
+          {
+            "modelId": "model-medium-medium",
+            "name": "Model Medium (Medium)"
+          },
+          {
+            "modelId": "model-medium-high",
+            "name": "Model Medium (High)"
+          }
+        ],
+        "currentModelId": "model-pro-high"
+      },
+      "modes": {
+        "currentModeId": "default",
+        "availableModes": [
+          {
+            "id": "default",
+            "name": "Default",
+            "description": "Ask before edits and commands, per your permission settings."
+          },
+          {
+            "id": "accept-edits",
+            "name": "Accept edits",
+            "description": "Approve file edits in the workspace without asking."
+          },
+          {
+            "id": "plan",
+            "name": "Plan",
+            "description": "Plan carefully before executing a task."
+          }
+        ]
+      },
+      "configOptions": [
+        {
+          "id": "model",
+          "name": "Model",
+          "category": "model",
+          "type": "select",
+          "currentValue": "model-pro",
+          "options": [
+            {
+              "value": "model-pro",
+              "name": "Model Pro"
+            },
+            {
+              "value": "model-balanced",
+              "name": "Model Balanced"
+            },
+            {
+              "value": "model-fast",
+              "name": "Model Fast"
+            },
+            {
+              "value": "model-lite",
+              "name": "Model Lite"
+            },
+            {
+              "value": "model-orchestrator-a",
+              "name": "Orchestrator (A)"
+            },
+            {
+              "value": "model-orchestrator-b",
+              "name": "Orchestrator (B)"
+            },
+            {
+              "value": "model-large",
+              "name": "Model Large"
+            },
+            {
+              "value": "model-medium",
+              "name": "Model Medium"
+            }
+          ]
+        },
+        {
+          "id": "thought_level",
+          "name": "Thinking Level",
+          "category": "thought_level",
+          "type": "select",
+          "currentValue": "high",
+          "options": [
+            {
+              "value": "low",
+              "name": "Low"
+            },
+            {
+              "value": "medium",
+              "name": "Medium"
+            },
+            {
+              "value": "high",
+              "name": "High"
+            },
+            {
+              "value": "xhigh",
+              "name": "Extra"
+            }
+          ]
+        },
+        {
+          "id": "mode",
+          "name": "Mode",
+          "category": "mode",
+          "type": "select",
+          "currentValue": "default",
+          "options": [
+            {
+              "value": "default",
+              "name": "Default",
+              "description": "Ask before edits and commands, per your permission settings."
+            },
+            {
+              "value": "accept-edits",
+              "name": "Accept edits",
+              "description": "Approve file edits in the workspace without asking."
+            },
+            {
+              "value": "plan",
+              "name": "Plan",
+              "description": "Plan carefully before executing a task."
+            }
+          ]
+        }
+      ],
+      "_meta": {
+        "antigravity": {
+          "tier": {
+            "name": "Google AI Ultra",
+            "id": "g1-ultra-tier",
+            "upgradeUri": ""
+          }
+        }
+      }
+    },
+    "id": 2
+  },
+  "session_new_notifications": [
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "sess-fixture-agy-001",
+        "update": {
+          "sessionUpdate": "available_commands_update",
+          "availableCommands": [
+            {
+              "name": "compact",
+              "description": "Compact the conversation now (summarize history to free up the context window)."
+            }
+          ]
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "sess-fixture-agy-001",
+        "update": {
+          "sessionUpdate": "usage_update",
+          "used": 0,
+          "size": 1048576
+        }
+      }
+    }
+  ]
+}
