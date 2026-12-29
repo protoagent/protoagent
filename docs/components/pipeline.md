@@ -133,7 +133,8 @@ Exactly one of `role` / `agent` / `run` / `gate` specifies the step kind.
   back-edge feedback;
 - `cacheable = true` — agent, role and run steps, off by default: a pass is reused by later runs
   (§4.3); on a gate it is a `CacheableGate` error;
-- `sandbox = true|false` — **implemented** (O1b/A5): overrides the profile's `sandbox: Option<bool>`.
+- `sandbox = true|false` — **implemented** (O1b/A5): overrides the profile's `sandbox: Option<bool>`;
+- `holdout_dir = "<dir>"` — **implemented** (B8): run steps only, hidden acceptance checks (§3.6).
 
 **What counts as a step failure:**
 - agent: `protoagent handoff --blocked`, session exit without handoff, `timeout`;
@@ -174,7 +175,7 @@ in a headless step). For other agents (opencode), the prompt and contract are no
 
 **Step environment (implemented: A1, V5, V2, O1):** `PROTOAGENT_CTL`, `PROTOAGENT_RUN_DIR`,
 `PROTOAGENT_STEP`, `PROTOAGENT_ATTEMPT`, `PROTOAGENT_TASK`, `PROTOAGENT_BRANCH`, `PROTOAGENT_BASE`,
-`PROTOAGENT_TREE` and `PROTOAGENT_UNVERIFIED` (§4.4), set in `manager/spawn.rs` from `Assignment.step` and `run.json`. `{base}` also
+`PROTOAGENT_TREE`, `PROTOAGENT_UNVERIFIED` (§4.4), and for a step with `holdout_dir` (§3.6) `PROTOAGENT_HOLDOUT_DIR`, set in `manager/spawn.rs` from `Assignment.step` and `run.json`. `{base}` also
 renders in agent prompts, and `{handoff}` skips earlier `Done` steps whose `handoff-<id>.md` does
 not exist on disk (`StepRun::has_handoff`, populated by the engine before `CreateStep`).
 
@@ -245,6 +246,49 @@ agents and on `run`/`gate`.
 
 Verified experimentally (Haiku, single-step pipeline): 15 s from start to `done`, $0.005;
 failing without handoff pauses the run; a compound command with a disallowed part is rejected.
+
+### 3.6. Hidden Checks (`holdout_dir`)
+
+A run step with `holdout_dir` runs checks that the agents of the pipeline cannot read. The OS sandbox
+enforces it, so it does not depend on the agent CLI.
+
+- **Path:** absolute, or relative to the **project** directory, not to the run's worktree, where an
+  agent could put checks of its own. No `..`, no `~` expansion. Links are resolved.
+- **The step itself** gets the directory mounted read-only and its path in `PROTOAGENT_HOLDOUT_DIR`.
+- **Every other sandboxed step** sees an empty directory (Linux) or gets a permission error (macOS),
+  and so does a copy of a relative `holdout_dir` in the worktree.
+- **Sandbox:** agent and role steps of such a pipeline and the step itself always run sandboxed,
+  whatever the profile says; `sandbox = false` on them is a `HoldoutUnsandboxed` error. Other run
+  steps keep their setting, so a trusted `sandbox = false` step can read the directory.
+- **Fails closed:** a step does not start when a holdout is missing (it may have been moved), leads
+  elsewhere than when the step was created, or contains the project, the runs directory or a home
+  directory.
+- `cacheable = true` on the step is a `HoldoutCacheable` error: the cache key (§4.3) does not cover
+  the files.
+
+**Who decides.** `CreateStep` computes the access (`daemon/src/holdout.rs`) from the confirmed TOML and
+saves it as `~/.protoagent/holdouts/<assignment id>.json`; every start of the session, also one the
+user opens after the run is over, reads it from there. The sandbox hides the daemon home. `run.json` and,
+in a run without a worktree, the assignment files are writable for an agent, so they are not used for
+this. A read-only mount of `run.json` would not hold: the engine replaces the file by a rename, which
+detaches the mount. The record is deleted with the assignment. The mounts are in `sys::sandbox`
+(`SandboxPolicy::{ro_mounts, deny_paths}`).
+
+A step session of any pipeline does not start without a readable `run.json`.
+
+What it does **not** protect from:
+- files committed to git: an agent reads them with `git show`. Keep the directory untracked or, better,
+  outside the project;
+- a nested directory in the project of a run without a worktree: the agent can rename a parent, and the
+  step then fails or finds other files;
+- what the step prints: the last 200 lines of a failed step go into the agent's feedback file. Print
+  which check failed, not its source;
+- the code under test, which the step runs with read access to the checks: it can copy them to the
+  worktree;
+- sessions that are not steps: a fork of an agent step is a session of the user, with no sandbox of the
+  run;
+- `systemd-run --user` on Linux, which starts a process outside `bwrap` (`XDG_RUNTIME_DIR` is let
+  through for the memory budget).
 
 ---
 
@@ -420,7 +464,7 @@ Source of truth is the code: `spec.rs`, `run.rs`, `mod.rs`. Below is what you ne
 `run.json`.
 
 - `Pipeline { name, description, worktree, max_minutes, max_usd, steps }`, `Step { id, kind, timeout,
-  on_fail, max_attempts, cacheable, … }`, `StepKind::{Role, Agent, Run, Gate}` (`untagged`).
+  on_fail, max_attempts, cacheable, holdout_dir, … }`, `StepKind::{Role, Agent, Run, Gate}` (`untagged`).
 - `parse(toml, roles)` — two passes: first `toml::Table` (errors name the step and field), then
   serde and defaults. `SpecError`: `Toml`, `NoSteps`, `BadId`, `DuplicateId`, `NoKind`, `ManyKinds`,
   `OnFailForward`, `UnknownRole`, `BadTimeout`.
@@ -498,7 +542,9 @@ A `run` step is an arbitrary command from a repository file. Therefore:
 - `RunStart` compares the text of the TOML and any `.protoagent/steps/` scripts referenced in `run` against
   the copy approved by the human: `~/.protoagent/trusted/<FNV-1a of TOML path>.json`. The full text is stored,
   compared byte-for-byte;
-- on mismatch → `ERR_UNTRUSTED`, with commands and scripts listed in the error message. The UI shows them in
+- the directories that `holdout_dir` leads to (§3.6) are part of the record, links resolved, so a link
+  that points elsewhere needs a new confirmation. Their content is not compared;
+- on mismatch → `ERR_UNTRUSTED`, with commands, scripts and read-only holdout mounts listed in the error message. The UI shows them in
   a modal and sends `RunStart { trust: true }` on confirmation; the CLI uses `--trust`.
 
 Excluded from the snapshot: project profiles in `.protoagent/agents.d` (can specify an arbitrary `launch`) and

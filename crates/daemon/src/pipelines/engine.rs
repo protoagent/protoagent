@@ -1168,7 +1168,14 @@ impl Engine {
                         run_id: run.id.clone(),
                         worktree: run.worktree.clone(),
                         branch: run.branch.clone(),
-                        sandbox: run.pipeline.steps[step].sandbox,
+                        sandbox: if run
+                            .pipeline
+                            .holdout_needs_sandbox(&run.pipeline.steps[step])
+                        {
+                            Some(true)
+                        } else {
+                            run.pipeline.steps[step].sandbox
+                        },
                         spec,
                     })),
                     String::new(),

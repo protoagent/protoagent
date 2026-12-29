@@ -56,6 +56,13 @@ pub struct SandboxPolicy {
     /// Mount `workdir` read-only (used for parallel fan-out audit/review steps so members cannot
     /// overwrite each other). `run_dir` and `ctl_sock` remain writable.
     pub read_only_workdir: bool,
+    /// Directories mounted read-only over everything else, even inside a writable path. A missing
+    /// one is an error.
+    pub ro_mounts: Vec<PathBuf>,
+    /// Directories whose content the session can neither read nor change, even inside another
+    /// path of the policy, except where a `ro_mounts` entry covers it. A missing one is an error:
+    /// it may have been moved to a place that is not denied.
+    pub deny_paths: Vec<PathBuf>,
     /// Override `bwrap` binary path (used by tests to simulate a missing binary).
     pub bwrap_bin: Option<PathBuf>,
 }
@@ -109,6 +116,15 @@ fn sbpl_escape(s: &str) -> String {
         }
     }
     out
+}
+
+/// Forbids renaming the parents of `dir`: Seatbelt rules match paths, so with a parent renamed the
+/// content would be at a path without a rule.
+fn keep_parents(lines: &mut Vec<String>, dir: &Path) {
+    for parent in dir.ancestors().skip(1).filter(|a| a.parent().is_some()) {
+        let p = sbpl_escape(&parent.to_string_lossy());
+        lines.push(format!("(deny file-write-unlink (literal \"{p}\"))"));
+    }
 }
 
 /// Builds the macOS Seatbelt (SBPL) profile for `policy`. Kept cross-platform so unit tests
@@ -181,6 +197,20 @@ pub fn macos_seatbelt_profile(policy: &SandboxPolicy) -> String {
         let p = sbpl_escape(&canonical_or_orig(rp).to_string_lossy());
         lines.push(format!("(allow file-read* (subpath \"{p}\"))"));
     }
+    // Last, since the last matching rule wins.
+    for dp in &policy.deny_paths {
+        let dir = canonical_or_orig(dp);
+        let p = sbpl_escape(&dir.to_string_lossy());
+        lines.push(format!("(deny file-read* file-write* (subpath \"{p}\"))"));
+        keep_parents(&mut lines, &dir);
+    }
+    for rm in &policy.ro_mounts {
+        let dir = canonical_or_orig(rm);
+        let p = sbpl_escape(&dir.to_string_lossy());
+        lines.push(format!("(allow file-read* (subpath \"{p}\"))"));
+        lines.push(format!("(deny file-write* (subpath \"{p}\"))"));
+        keep_parents(&mut lines, &dir);
+    }
     lines.join("\n")
 }
 
@@ -218,6 +248,14 @@ pub fn wrap_shell_command(
     cmd_line: &str,
     extra_env: &[(String, String)],
 ) -> io::Result<SandboxedCommand> {
+    for dir in policy.ro_mounts.iter().chain(&policy.deny_paths) {
+        if !dir.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("sandbox: {} is not a directory", dir.display()),
+            ));
+        }
+    }
     let host_env: Vec<(String, String)> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect();
@@ -342,6 +380,13 @@ fn wrap_platform(
     for wp in &policy.writable_paths {
         bind_rw(&mut args, wp);
     }
+    // Last, so that they cover the binds above.
+    for dp in &policy.deny_paths {
+        mask_if_present(&mut args, dp);
+    }
+    for rm in &policy.ro_mounts {
+        bind_ro(&mut args, rm);
+    }
 
     args.push("--chdir".into());
     args.push(policy.workdir.to_string_lossy().into_owned());
@@ -417,6 +462,8 @@ mod tests {
             readonly_paths: Vec::new(),
             extra_env_allowlist: Vec::new(),
             read_only_workdir: false,
+            ro_mounts: Vec::new(),
+            deny_paths: Vec::new(),
             bwrap_bin: None,
         }
     }
@@ -495,6 +542,149 @@ mod tests {
         assert!(sbpl.contains(
             "(allow file-read* file-write* (subpath \"/tmp/sb-test/proj/.protoagent/runs/r1\"))"
         ));
+    }
+
+    #[test]
+    fn macos_seatbelt_profile_denies_holdout_and_mounts_it_read_only() {
+        let deny = "(deny file-read* file-write* (subpath \"/tmp/sb-ho/proj/checks/h\"))";
+        let keep_parent = "(deny file-write-unlink (literal \"/tmp/sb-ho/proj/checks\"))";
+        let allow_wd = "(allow file-read* file-write* (subpath \"/tmp/sb-ho/proj\"))";
+        let (read, no_write) = (
+            "(allow file-read* (subpath \"/tmp/sb-ho/proj/checks/h\"))",
+            "(deny file-write* (subpath \"/tmp/sb-ho/proj/checks/h\"))",
+        );
+        let holdout = PathBuf::from("/tmp/sb-ho/proj/checks/h");
+        let at = |sbpl: &str, rule: &str| {
+            (sbpl.lines().position(|l| l == rule)).unwrap_or_else(|| panic!("{rule}\n{sbpl}"))
+        };
+
+        let mut agent = sample_policy(Path::new("/tmp/sb-ho"));
+        agent.deny_paths = vec![holdout.clone()];
+        let sbpl = macos_seatbelt_profile(&agent);
+        assert!(at(&sbpl, deny) > at(&sbpl, allow_wd), "{sbpl}");
+        at(&sbpl, keep_parent);
+        assert!(!sbpl.contains(read));
+
+        let mut run = sample_policy(Path::new("/tmp/sb-ho"));
+        run.ro_mounts = vec![holdout];
+        let sbpl = macos_seatbelt_profile(&run);
+        assert!(at(&sbpl, read) > at(&sbpl, allow_wd), "{sbpl}");
+        assert!(at(&sbpl, no_write) > at(&sbpl, allow_wd), "{sbpl}");
+        assert!(at(&sbpl, keep_parent) > at(&sbpl, allow_wd), "{sbpl}");
+        assert!(!sbpl.contains(deny));
+    }
+
+    /// A policy on real directories with a holdout inside the writable workdir.
+    fn holdout_policy(tag: &str) -> (PathBuf, SandboxPolicy, PathBuf) {
+        let base = std::env::temp_dir().join(format!("pa-sb-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir base");
+        let base = std::fs::canonicalize(base).expect("canonicalize");
+        let p = sample_policy(&base);
+        let holdout = p.workdir.join("checks/h");
+        std::fs::create_dir_all(&holdout).expect("mkdir holdout");
+        std::fs::create_dir_all(p.run_dir.as_ref().unwrap()).expect("mkdir run_dir");
+        std::fs::write(holdout.join("secret"), "s3cret\n").expect("secret");
+        (base, p, holdout)
+    }
+
+    #[test]
+    fn missing_holdout_fails_explicitly() {
+        let (base, p, holdout) = holdout_policy("ho-missing");
+        std::fs::remove_dir_all(&holdout).expect("rm holdout");
+        let deny = SandboxPolicy {
+            deny_paths: vec![holdout.clone()],
+            ..p.clone()
+        };
+        let ro = SandboxPolicy {
+            ro_mounts: vec![holdout],
+            ..p
+        };
+        let errs = [&deny, &ro].map(|p| wrap_shell_command(p, "true", &[]).map(|_| ()));
+        let _ = std::fs::remove_dir_all(&base);
+        for e in errs {
+            assert_eq!(e.expect_err("must fail").kind(), io::ErrorKind::NotFound);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bwrap_args_mask_holdout_and_bind_it_read_only_after_the_workdir() {
+        let (base, mut p, holdout) = holdout_policy("ho-args");
+        // only the arguments are looked at, nothing runs
+        p.bwrap_bin = Some(PathBuf::from("/bin/sh"));
+        let h = holdout.to_string_lossy().into_owned();
+        let wd = p.workdir.to_string_lossy().into_owned();
+        let at = |p: &SandboxPolicy, want: &[&str]| {
+            let args = wrap_shell_command(p, "true", &[]).expect("wrap").args;
+            args.windows(want.len()).position(|w| w == want)
+        };
+        let (mask, bind) = (["--tmpfs", &h], ["--ro-bind", &h, &h]);
+
+        p.deny_paths = vec![holdout.clone()];
+        assert!(at(&p, &mask) > at(&p, &["--bind", &wd, &wd]));
+        assert_eq!(at(&p, &bind), None);
+
+        p.deny_paths.clear();
+        p.ro_mounts = vec![holdout];
+        assert!(at(&p, &bind) > at(&p, &["--bind", &wd, &wd]));
+        assert_eq!(at(&p, &mask), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn sandbox_hides_holdout_from_agents_and_keeps_it_read_only_for_its_step() {
+        #[cfg(target_os = "linux")]
+        if skipped_in_a_sandboxed_step("sandbox_hides_holdout") {
+            return;
+        }
+        let (base, p, holdout) = holdout_policy("ho-run");
+        let run = |p: &SandboxPolicy, script: &str| {
+            let wrapped = wrap_shell_command(p, script, &[]).expect("wrap");
+            let mut cmd = std::process::Command::new(&wrapped.program);
+            cmd.args(&wrapped.args).current_dir(&p.workdir).env_clear();
+            cmd.envs(wrapped.env);
+            let out = crate::output(&mut cmd).expect("run sandbox");
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        let agent = SandboxPolicy {
+            deny_paths: vec![holdout.clone()],
+            ..p.clone()
+        };
+        // `set -e` ignores a failing `! cmd`, hence the `&& exit`
+        let mut script = "echo ok > work.out; cat checks/h/secret && exit 1; \
+                          echo bad >> checks/h/secret; "
+            .to_string();
+        if cfg!(target_os = "macos") {
+            script += "mv checks moved && exit 2; ";
+        }
+        script += "exit 0";
+        let hidden = run(&agent, &script);
+        let step = SandboxPolicy {
+            ro_mounts: vec![holdout.clone()],
+            ..p.clone()
+        };
+        let mut script = "grep -q s3cret checks/h/secret || exit 1; \
+                          echo bad >> checks/h/secret && exit 2; touch checks/h/new && exit 3; \
+                          rm -f checks/h/secret && exit 4; "
+            .to_string();
+        if cfg!(target_os = "macos") {
+            script += "mv checks moved && exit 5; ";
+        }
+        script += "exit 0";
+        let read_only = run(&step, &script);
+        let work_ok = p.workdir.join("work.out").exists();
+        let secret = std::fs::read_to_string(holdout.join("secret"));
+        let files = std::fs::read_dir(&holdout).map(|d| d.count());
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(hidden.0 && work_ok, "agent step: {}", hidden.1);
+        assert!(read_only.0, "holdout step: {}", read_only.1);
+        assert_eq!(secret.expect("secret kept"), "s3cret\n");
+        assert_eq!(files.expect("holdout kept"), 1);
     }
 
     #[cfg(target_os = "linux")]

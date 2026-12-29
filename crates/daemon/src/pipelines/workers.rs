@@ -2,6 +2,7 @@
 
 use super::engine::step_assignment;
 use super::{CLEANUP_WORKERS, STEP_WORKERS, WORKER_QUEUE};
+use crate::holdout::Holdout;
 use crate::manager::Manager;
 use crate::registry::Status;
 use crossbeam_channel::{bounded, Sender, TrySendError};
@@ -213,7 +214,10 @@ fn run_step_job(m: &Manager, job: StepJob) -> Done {
                 spec,
             } = *job;
             let result = reverify_run_trust(&m.reg.home, &workdir, &worktree, &pipeline_name)
-                .and_then(|()| {
+                .and_then(|snap| {
+                    // from the confirmed text, not from `run.json`, which an agent can write
+                    let holdout =
+                        Holdout::new(&snap.pipeline()?, &step_id, Path::new(&workdir), &worktree)?;
                     let store = protoagent_core::store::Store::open_in(&m.reg.home, &workdir)?;
                     if let Some(existing) = store.list()?.into_iter().find(|a| {
                         a.run == run_id
@@ -226,12 +230,18 @@ fn run_step_job(m: &Manager, job: StepJob) -> Done {
                             run_id,
                             step_id
                         );
+                        if let Some(h) = &holdout {
+                            h.save(&m.reg.home, &existing.id)?;
+                        }
                         return Ok(existing.id);
                     }
-                    m.assignment_new_step(
+                    let a = m.assignment_new_step(
                         &workdir, spec, &run_id, &step_id, &worktree, &branch, sandbox,
-                    )
-                    .map(|a| a.id)
+                    )?;
+                    if let Some(h) = &holdout {
+                        h.save(&m.reg.home, &a.id)?;
+                    }
+                    Ok(a.id)
                 });
             Done::StepCreated {
                 path,
@@ -308,12 +318,13 @@ fn run_step_job(m: &Manager, job: StepJob) -> Done {
     }
 }
 
+/// The snapshot the step runs from, if the human confirmed it.
 fn reverify_run_trust(
     home: &Path,
     workdir: &str,
     worktree: &str,
     pipeline_name: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<trust::Trusted> {
     let exec_dir = if worktree.is_empty() {
         Path::new(workdir)
     } else {
@@ -326,7 +337,7 @@ fn reverify_run_trust(
             exec_dir.display()
         );
     }
-    Ok(())
+    Ok(snap)
 }
 
 fn run_cleanup_job(m: &Manager, done: &Sender<Done>, job: CleanupJob) {

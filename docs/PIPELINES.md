@@ -84,12 +84,13 @@ keeps the pipeline it started with; the edit applies to new runs.
 
 ## 3. Trust Snapshots
 
-The trust snapshot covers **four** inputs:
+The trust snapshot covers **five** inputs:
 
 1. `.protoagent/pipelines/<name>.toml`
 2. `.protoagent/steps/*`
 3. `.protoagent/agents.d/*.toml`
 4. `.protoagent/roles.json` (excluding UI-only `star` and `last_run_at` fields)
+5. the directories `holdout_dir` leads to (their paths, not their content)
 
 Trust is re-verified **before every step**, not only at run start. Editing a profile, role,
 pipeline TOML, or step script mid-run pauses execution until a human re-approves trust.
@@ -110,6 +111,7 @@ Every step receives:
 | `PROTOAGENT_BASE` | Base commit SHA captured when the run starts |
 | `PROTOAGENT_TREE` | Current worktree git tree SHA-1 fingerprint |
 | `PROTOAGENT_UNVERIFIED` | Checks the closed steps could not run, one `step: check` per line; empty when none |
+| `PROTOAGENT_HOLDOUT_DIR` | Directory of hidden checks, only in the step with `holdout_dir` (§7) |
 | `PROTOAGENT_CTL` | Per-session control socket (used automatically by `protoagent handoff`) |
 
 Key behaviors:
@@ -227,6 +229,22 @@ compared, and neither are tool versions, so do not set it on a review that must 
 - **macOS:** uses `/usr/bin/sandbox-exec` (Seatbelt) with canonicalized paths. Keychain remains
   accessible for Claude Code login while blocking `~/.protoagent/gh-token`, `daemon.sock`,
   `nodes/*.sock`, `~/.ssh`, `~/.config/gh`, `~/.aws`, `~/.kube`, `~/.gnupg`, and `~/.docker`.
+
+### Hidden checks (`holdout_dir`)
+
+```toml
+[[step]]
+id = "acceptance"
+run = "sh \"$PROTOAGENT_HOLDOUT_DIR/check.sh\""
+holdout_dir = "/srv/checks/my-project"
+on_fail = "implement"
+```
+
+The step reads the directory and cannot write to it; agent and role steps of the pipeline cannot read
+it. All of them then run in the sandbox even without `sandbox = true`. Keep the directory outside the
+project: committed files stay readable through git. Do not print the checks, since the output of a
+failed step goes to the agent as feedback. Details and limits:
+[`components/pipeline.md`](components/pipeline.md) §3.6.
 
 ### GitHub token for trusted steps
 

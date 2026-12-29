@@ -2,7 +2,7 @@
 
 use crate::roles::Role;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Component, Path};
 use std::time::Duration;
 
 fn default_max_minutes() -> u32 {
@@ -91,6 +91,25 @@ pub struct Step {
     /// a pass is reused by later runs on the same tree, base, spec, script and role ([`super::cache`])
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cacheable: bool,
+    /// run steps only: directory of hidden acceptance checks, mounted read-only for this step and
+    /// hidden from the agents of the pipeline. A relative path starts at the project directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holdout_dir: Option<String>,
+}
+
+impl Pipeline {
+    /// The `holdout_dir` of every step that has one.
+    pub fn holdout_dirs(&self) -> impl Iterator<Item = &str> {
+        self.steps.iter().filter_map(|s| s.holdout_dir.as_deref())
+    }
+
+    /// `step` runs in the OS sandbox whatever its `sandbox` and profile say: without it an agent
+    /// could read a holdout directory, and the holdout step could change it.
+    pub fn holdout_needs_sandbox(&self, step: &Step) -> bool {
+        step.holdout_dir.is_some()
+            || (matches!(step.kind, StepKind::Role { .. } | StepKind::Agent { .. })
+                && self.holdout_dirs().next().is_some())
+    }
 }
 
 /// Exactly one of `role` / `agent` / `run` / `gate`; validated by `parse`.
@@ -152,6 +171,16 @@ pub enum SpecError {
     ModelNotAgent(String),
     #[error("step `{0}`: cacheable is not supported on a gate")]
     CacheableGate(String),
+    #[error("step `{0}`: holdout_dir is only valid on run steps")]
+    HoldoutNotRun(String),
+    #[error(
+        "step `{step}`: invalid holdout_dir `{value}`, expected a directory path without `..`"
+    )]
+    BadHoldoutDir { step: String, value: String },
+    #[error("step `{0}`: cacheable is not supported with holdout_dir, whose files are not in the cache key")]
+    HoldoutCacheable(String),
+    #[error("step `{0}`: sandbox = false is not allowed here, the pipeline has a holdout_dir")]
+    HoldoutUnsandboxed(String),
     #[error("invalid max_usd `{0}`, expected a number > 0")]
     BadMaxUsd(String),
 }
@@ -175,6 +204,14 @@ pub(crate) const RUN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// A role by id or name.
 pub(crate) fn find_role<'a>(roles: &'a [Role], key: &str) -> Option<&'a Role> {
     roles.iter().find(|r| r.id == key || r.name == key)
+}
+
+/// A `holdout_dir` names a directory and does not climb: `""`, `.`, `/` and `a/../b` do not pass.
+fn valid_holdout_dir(dir: &str) -> bool {
+    let mut parts = Path::new(dir).components();
+    !dir.trim().is_empty()
+        && parts.clone().any(|c| matches!(c, Component::Normal(_)))
+        && !parts.any(|c| c == Component::ParentDir)
 }
 
 fn toml_err(e: toml::de::Error) -> SpecError {
@@ -276,6 +313,20 @@ pub fn parse(toml: &str, roles: &[Role]) -> Result<Pipeline, SpecError> {
         if t.get("cacheable").and_then(|v| v.as_bool()) == Some(true) && t.contains_key("gate") {
             return Err(SpecError::CacheableGate(id.into()));
         }
+        if let Some(v) = t.get("holdout_dir") {
+            if !t.contains_key("run") {
+                return Err(SpecError::HoldoutNotRun(id.into()));
+            }
+            if !v.as_str().is_some_and(valid_holdout_dir) {
+                return Err(SpecError::BadHoldoutDir {
+                    step: id.into(),
+                    value: v.as_str().map_or_else(|| v.to_string(), str::to_owned),
+                });
+            }
+            if t.get("cacheable").and_then(|v| v.as_bool()) == Some(true) {
+                return Err(SpecError::HoldoutCacheable(id.into()));
+            }
+        }
         let step_group = match t.get("parallel") {
             Some(v) => {
                 let g = v.as_str().ok_or_else(|| SpecError::BadParallel {
@@ -322,6 +373,11 @@ pub fn parse(toml: &str, roles: &[Role]) -> Result<Pipeline, SpecError> {
         seen.push(id);
     }
     let mut p: Pipeline = toml::Value::Table(table).try_into().map_err(toml_err)?;
+    if let Some(s) =
+        (p.steps.iter()).find(|s| s.sandbox == Some(false) && p.holdout_needs_sandbox(s))
+    {
+        return Err(SpecError::HoldoutUnsandboxed(s.id.clone()));
+    }
     for s in &mut p.steps {
         if s.on_fail.is_some() && s.max_attempts.is_none() {
             s.max_attempts = Some(DEFAULT_MAX_ATTEMPTS);
@@ -503,6 +559,80 @@ mod tests {
         }
         assert_eq!(to_string(Duration::from_millis(1500)), None);
     }
+
+    #[test]
+    fn holdout_dir_is_for_run_steps_and_does_not_climb() {
+        use super::{parse, Role, SpecError};
+        let roles = [Role {
+            id: "r1".into(),
+            name: "coder".into(),
+            agent: "claude".into(),
+            ..Default::default()
+        }];
+        let one = |step: &str, dir: &str| {
+            let toml = format!("name = \"p\"\n[[step]]\nid = \"s\"\n{step}\nholdout_dir = {dir}\n");
+            parse(&toml, &roles)
+        };
+        for dir in ["holdout", ".protoagent/holdout", "/srv/checks", "a..b"] {
+            let p = one("run = \"make\"", &format!("\"{dir}\"")).expect(dir);
+            assert_eq!(p.holdout_dirs().collect::<Vec<_>>(), [dir]);
+        }
+        for kind in ["agent = \"claude\"", "role = \"coder\"", "gate = \"ok?\""] {
+            assert_eq!(
+                one(kind, "\"holdout\""),
+                Err(SpecError::HoldoutNotRun("s".into())),
+                "{kind}"
+            );
+        }
+        for dir in ["", " ", ".", "/", "..", "../x", "a/../../x", "/srv/../etc"] {
+            assert_eq!(
+                one("run = \"make\"", &format!("\"{dir}\"")),
+                Err(SpecError::BadHoldoutDir {
+                    step: "s".into(),
+                    value: dir.into()
+                }),
+                "{dir:?}"
+            );
+        }
+        assert!(matches!(
+            one("run = \"make\"", "1"),
+            Err(SpecError::BadHoldoutDir { .. })
+        ));
+        assert_eq!(
+            one("run = \"make\"\ncacheable = true", "\"holdout\""),
+            Err(SpecError::HoldoutCacheable("s".into()))
+        );
+    }
+
+    #[test]
+    fn holdout_dir_forbids_unsandboxed_agents_but_not_other_run_steps() {
+        use super::{parse, SpecError};
+        let toml = |agent: &str, check: &str, pr: &str| {
+            format!(
+                "name = \"p\"\n[[step]]\nid = \"code\"\nagent = \"claude\"\n{agent}\n\
+                 [[step]]\nid = \"check\"\nrun = \"make\"\nholdout_dir = \"h\"\n{check}\n\
+                 [[step]]\nid = \"pr\"\nrun = \"gh\"\n{pr}\n"
+            )
+        };
+        let off = "sandbox = false";
+        let p = parse(&toml("", "", off), &[]).expect("a trusted run step stays unsandboxed");
+        let forced: Vec<bool> = (p.steps.iter())
+            .map(|s| p.holdout_needs_sandbox(s))
+            .collect();
+        assert_eq!(forced, [true, true, false]);
+        assert_eq!(
+            parse(&toml(off, "", ""), &[]),
+            Err(SpecError::HoldoutUnsandboxed("code".into()))
+        );
+        assert_eq!(
+            parse(&toml("", off, ""), &[]),
+            Err(SpecError::HoldoutUnsandboxed("check".into()))
+        );
+        let v = serde_json::to_value(&p).expect("json");
+        assert_eq!(v["step"][1]["holdout_dir"], "h");
+        assert!(v["step"][0].get("holdout_dir").is_none());
+    }
+
     #[test]
     fn headless_is_for_claude_agent_steps_only() {
         use super::{parse, Role, SpecError};

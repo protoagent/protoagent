@@ -44,7 +44,8 @@ impl From<&crate::roles::Role> for TrustedRole {
 }
 
 /// What the human confirms: the pipeline TOML, the step scripts its `run` commands name,
-/// the project `agents.d` profiles referenced by the pipeline, and referenced `roles.json` entries.
+/// the project `agents.d` profiles referenced by the pipeline, referenced `roles.json` entries, and
+/// the `holdout_dir` directories.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trusted {
     /// absolute path of the TOML; the key of the record
@@ -58,9 +59,18 @@ pub struct Trusted {
     /// `roles.json` entries referenced by `role` steps (role key → security-relevant fields; None if missing)
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub roles: BTreeMap<String, Option<TrustedRole>>,
+    /// `holdout_dir` as written in a step → the directory it leads to, links resolved; None if
+    /// missing
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub holdouts: BTreeMap<String, Option<PathBuf>>,
 }
 
 impl Trusted {
+    /// The pipeline of the text. Not validated again: `RunStart` did it before it was confirmed.
+    pub fn pipeline(&self) -> Result<super::Pipeline> {
+        toml::from_str(&self.toml).with_context(|| self.path.display().to_string())
+    }
+
     /// The text of every step script `cmd` names; None if one of them is not here or unreadable.
     pub(crate) fn scripts_of(&self, cmd: &str) -> Option<BTreeMap<String, &str>> {
         command_refs(cmd)
@@ -128,12 +138,21 @@ pub fn snapshot_in(origin_workdir: &Path, exec_dir: &Path, name: &str) -> Result
         scripts.insert(rel, text);
     }
     let (profiles, roles) = snapshot_profiles_and_roles(origin_workdir, exec_dir, &toml);
+    // not in `exec_dir`: a step gets the project's directory, see `Step::holdout_dir`
+    let holdouts = step_strings(&toml, "holdout_dir")
+        .into_iter()
+        .map(|dir| {
+            let path = std::fs::canonicalize(origin_workdir.join(&dir)).ok();
+            (dir, path)
+        })
+        .collect();
     Ok(Trusted {
         path: key_path,
         toml,
         scripts,
         profiles,
         roles,
+        holdouts,
     })
 }
 
@@ -228,9 +247,17 @@ fn snapshot_profiles_and_roles(
     (profiles_snap, roles_snap)
 }
 
-/// `.protoagent/steps/...` tokens in the `run` commands. A TOML that does not parse names none:
-/// `parse` rejects it before any command runs.
+/// `.protoagent/steps/...` tokens in the `run` commands.
 fn step_refs(toml: &str) -> Vec<String> {
+    let runs = step_strings(toml, "run");
+    (runs.iter().flat_map(|cmd| command_refs(cmd)))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The string `key` of every step that has it. A TOML that does not parse has none: `parse`
+/// rejects it before any command runs.
+fn step_strings(toml: &str, key: &str) -> Vec<String> {
     let Ok(v) = toml.parse::<toml::Table>() else {
         return Vec::new();
     };
@@ -239,8 +266,9 @@ fn step_refs(toml: &str) -> Vec<String> {
         .and_then(|s| s.as_array())
         .into_iter()
         .flatten();
-    let runs = steps.filter_map(|s| s.get("run")?.as_str());
-    runs.flat_map(command_refs).map(str::to_owned).collect()
+    steps
+        .filter_map(|s| s.get(key)?.as_str().map(str::to_owned))
+        .collect()
 }
 
 /// `.protoagent/steps/...` tokens in one command.
@@ -378,6 +406,33 @@ mod tests {
         let p = wd.join(".protoagent/pipelines/p.toml");
         let text = std::fs::read_to_string(&p).expect("read");
         std::fs::write(&p, text.replace("make", "make install")).expect("write");
+        assert!(!trusted(&home, &snapshot(&wd, "p").expect("snapshot")));
+    }
+
+    #[test]
+    fn changing_holdout_dir_drops_trust() {
+        let (d, home, wd) = setup("changing_holdout_dir");
+        let file = wd.join(".protoagent/pipelines/p.toml");
+        let toml = |dir: &str| {
+            format!("name = \"p\"\n[[step]]\nid = \"t\"\nrun = \"make\"\nholdout_dir = \"{dir}\"\n")
+        };
+        let real = std::fs::canonicalize(&d.0).expect("canonicalize");
+        for dir in ["checks", "other"] {
+            std::fs::create_dir_all(real.join(dir)).expect("mkdir");
+        }
+        std::os::unix::fs::symlink(real.join("checks"), wd.join("holdout")).expect("link");
+        std::fs::write(&file, toml("holdout")).expect("write");
+        let snap = snapshot(&wd, "p").expect("snapshot");
+        assert_eq!(snap.holdouts["holdout"], Some(real.join("checks")));
+        trust(&home, &snap).expect("trust");
+        assert!(trusted(&home, &snapshot(&wd, "p").expect("snapshot")));
+
+        // the same text that leads to another directory
+        std::fs::remove_file(wd.join("holdout")).expect("unlink");
+        std::os::unix::fs::symlink(real.join("other"), wd.join("holdout")).expect("link");
+        assert!(!trusted(&home, &snapshot(&wd, "p").expect("snapshot")));
+
+        std::fs::write(&file, toml("/etc")).expect("write");
         assert!(!trusted(&home, &snapshot(&wd, "p").expect("snapshot")));
     }
 
