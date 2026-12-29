@@ -57,6 +57,8 @@ pub struct RailUi {
     pub drag: RailDrag,
     /// assignment whose `⋯` row menu is open
     pub row_menu: Option<(SessionKey, super::MenuAt)>,
+    /// project whose `+` quick-launch client strip is open
+    pub quick_launch: Option<ProjectKey>,
 }
 
 impl App {

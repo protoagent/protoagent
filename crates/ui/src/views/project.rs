@@ -1,6 +1,7 @@
 use super::adapt;
 use super::*;
 use crate::data::SessionState;
+#[cfg(test)]
 use crate::persist;
 use crate::ProjectTab;
 use components::{
@@ -13,8 +14,8 @@ use protoagent_core::github::Status;
 use protoagent_core::pipeline::{Run, RunState, StepState};
 use protoagent_ui_lib::pipeline_view as pv;
 use theme::{
-    CANVAS, DECOR, FG, FG_2, FG_3, H_CTL, LINE, LINE_2, RAISED, R_L, R_M, R_PILL, SP1, SP2, SP3,
-    SP4, SP5, T_BODY, T_META, T_PAGE,
+    CANVAS, FG, FG_2, FG_3, H_CTL, LINE, LINE_2, OVERLAY, RAISED, R_L, R_M, SP1, SP2, SP3, SP4,
+    SP5, T_BODY, T_META, T_PAGE,
 };
 
 pub(super) mod config;
@@ -377,46 +378,52 @@ fn sessions<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     c.into()
 }
 
-/// `.newbar`: agent, launch settings and their summary, Start.
+/// `.newbar`: 1-click icon buttons for available clients on this node (with tooltip names),
+/// plus quiet `⚙` for launch defaults.
 fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
-    let names: Vec<String> = p
-        .profiles
-        .iter()
-        .filter(|x| x.pickable)
-        .map(|x| x.name.clone())
-        .collect();
-    let selected = Some(app.launch.agent.clone()).filter(|a| names.contains(a));
-    let agent = pick_list(names, selected, |m| Msg::View(ViewMsg::SetAgent(m)))
-        .placeholder("agent")
-        .text_size(T_BODY)
-        .padding([theme::SP_S, SP3])
-        .width(132)
-        .style(|_, s| components::picker_style(s));
-    let mut lsum = Row::new().spacing(SP1);
-    for (l, risk) in launch_tags(&app.launch.opts, &app.launch.agent) {
-        lsum = lsum.push(pill(l, risk));
+    let key = p.key();
+    let mut avail = app.new_session_node_agents(&key.node).0;
+    if avail.is_empty() {
+        avail = p
+            .profiles
+            .iter()
+            .filter(|x| x.pickable)
+            .map(|x| x.name.clone())
+            .collect();
     }
+    if avail.is_empty() {
+        avail.push(app.launch.agent.clone());
+    }
+    let mut clients = Row::new().spacing(SP1).align_y(Alignment::Center);
+    for a in avail {
+        let msg = Msg::Session(SessionMsg::NewAdhoc {
+            project: key.clone(),
+            agent: a.clone(),
+        });
+        clients = clients.push(components::agent_icon_btn(&a, msg));
+    }
+    let gear = iced::widget::tooltip(
+        icon_btn_s(
+            components::ICON_GEAR,
+            Kind::Quiet,
+            Msg::View(ViewMsg::OpenLaunch),
+        ),
+        boxed(
+            container(t("Launch settings", T_META, FG)).padding([SP1, SP2]),
+            OVERLAY,
+            LINE_2,
+            R_M,
+        ),
+        iced::widget::tooltip::Position::Bottom,
+    )
+    .gap(SP1)
+    .snap_within_viewport(true);
     boxed(
         row![
             t("New session", T_BODY, FG_2),
-            agent,
-            icon_btn_s(
-                components::ICON_GEAR,
-                Kind::Quiet,
-                Msg::View(ViewMsg::OpenLaunch)
-            ),
-            lsum,
+            clients.wrap().vertical_spacing(SP1),
             space::horizontal(),
-            btn(
-                "Start",
-                Kind::Normal,
-                false,
-                None,
-                Msg::Session(SessionMsg::NewAdhoc {
-                    project: p.key(),
-                    agent: app.launch.agent.clone(),
-                })
-            ),
+            gear,
         ]
         .spacing(SP2)
         .align_y(Alignment::Center),
@@ -435,6 +442,7 @@ fn newbar<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
 }
 
 /// The `.lsum` tags of the launch settings: (text, risky). Mockup `renderLaunch`.
+#[cfg(test)]
 pub(super) fn launch_tags(o: &persist::LaunchOpts, agent: &str) -> Vec<(String, bool)> {
     let caps = persist::agent_caps(agent);
     let mut v = Vec::new();
@@ -488,28 +496,6 @@ pub(super) fn launch_tags(o: &persist::LaunchOpts, agent: &str) -> Vec<(String, 
         v.push(("+args".into(), false));
     }
     v
-}
-
-pub(super) fn pill<'a>(l: String, risk: bool) -> El<'a> {
-    if risk {
-        let label = l.trim_start_matches("⚠ ").to_string();
-        return boxed(
-            row![
-                components::icon(components::ICON_WARN, 12.0, FG),
-                t(label, T_META, FG),
-            ]
-            .spacing(theme::SP1)
-            .align_y(Alignment::Center),
-            theme::OVERLAY,
-            DECOR,
-            R_PILL,
-        )
-        .padding([theme::SP_XS, SP2])
-        .into();
-    }
-    boxed(t(l, T_META, FG_2), Color::TRANSPARENT, LINE_2, R_PILL)
-        .padding([theme::SP_XS, SP2])
-        .into()
 }
 
 fn table<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
