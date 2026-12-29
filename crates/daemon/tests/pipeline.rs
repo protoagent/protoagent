@@ -2068,8 +2068,8 @@ requires = ["gate"]
 }
 
 /// A return that changed no file does not run a `cacheable` gate again; the gate's unverified
-/// checks stay with the reused pass and reach the later steps, and a handoff sent after its step
-/// closed is refused.
+/// checks stay with the reused pass and reach the later steps (a NUL in the report does not stop
+/// them from starting), and a handoff sent after its step closed is refused.
 #[test]
 fn a_return_reuses_the_gate_and_keeps_its_unverified_checks() {
     let toml = r#"
@@ -2081,7 +2081,7 @@ agent = "fake"
 
 [[step]]
 id = "gate"
-run = "echo x >> .protoagent/runs/count; echo 'net: skipped' > \"$PROTOAGENT_RUN_DIR/unverified-gate.txt\""
+run = "echo x >> .protoagent/runs/count; printf 'net:\\000skipped\\n' > \"$PROTOAGENT_RUN_DIR/unverified-gate.txt\""
 cacheable = true
 
 [[step]]

@@ -392,14 +392,16 @@ and written only by the engine thread. A missing or damaged file is an empty cac
 
 A green step may have passed checks that never ran: a test that skips itself, another OS. The step
 lists them in `<run_dir>/unverified-<step>.txt`, one per line. The engine deletes the file before each
-round, reads it right before the step closes (regular files only, at most 64 KB, 50 items) and keeps
-the lines in `StepRun.unverified`; a cache hit restores them with the pass. They never fail a step.
+round, reads it right before the step closes (regular files only, at most 64 KB, 50 items, control
+characters become spaces) and keeps the lines in `StepRun.unverified`; a cache hit restores them with
+the pass. They never fail a step.
 
 - The run screen shows them in the status strip, so also at a gate; `runs` prints them and
   `runs --stats` counts them per step.
 - Later steps get them in `PROTOAGENT_UNVERIFIED`, one `step: check` per line, empty when there are
   none. In this repository `gate.sh` reports skipped tests, `pr.sh` lists them in the PR, and
-  `verified.sh` in `pr-merge` pauses the run when one of them covers the changed code; Skip accepts.
+  `critical.sh --unverified` in `pr-merge` pauses the run when one of them covers the changed code,
+  in the same stop as for critical paths; Skip accepts both.
 
 ### 4.5. Late Handoffs and Rounds
 

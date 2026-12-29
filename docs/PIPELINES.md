@@ -123,7 +123,7 @@ Key behaviors:
   auto-handoff or sends at most one reminder per turn.
 - **Unverified checks:** a step that passes without running some check writes it to
   `$PROTOAGENT_RUN_DIR/unverified-<step>.txt`, one per line. The run screen shows the list at the
-  approve gate, and a later step can stop on it (`.protoagent/steps/verified.sh`).
+  approve gate, and a later step can stop on it (`.protoagent/steps/critical.sh --unverified`).
 - **Reopened steps:** when a failed step sends the run back, the sessions of the later agent steps
   are reopened as well. Each gets a message that the files may have changed and that the step has to
   be done again, so a reviewer does not repeat its old verdict. `Retry` does the same.

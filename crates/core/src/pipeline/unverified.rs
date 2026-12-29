@@ -12,12 +12,15 @@ pub fn file_name(step: &str) -> String {
     format!("unverified-{step}.txt")
 }
 
-/// The checks in a report: trimmed, without list marks, blank lines and repeats. Over the limit
-/// the last item says how many more there were, so a long report never reads as a short one.
+/// The checks in a report: trimmed, without list marks, blank lines and repeats. A control character
+/// becomes a space: the lines go into an environment variable, where a NUL fails the start of the
+/// next step, and to terminals. Over the limit the last item says how many more there were, so a
+/// long report never reads as a short one.
 pub fn parse(text: &str) -> Vec<String> {
     let mut items: Vec<String> = Vec::new();
     let mut more = 0;
     for line in text.lines() {
+        let line = line.replace(char::is_control, " ");
         let line = line.trim();
         let line = line.strip_prefix("- ").unwrap_or(line).trim();
         if line.is_empty() {
@@ -51,6 +54,7 @@ mod tests {
     fn parse_cleans_and_limits() {
         assert_eq!(parse("\n - a: skipped\n\nb\nb\n"), ["a: skipped", "b"]);
         assert!(parse(" \n").is_empty());
+        assert_eq!(parse("a:\0b\tc\u{1b}[31m\n\0\n"), ["a: b c [31m"]);
         let long = parse(&"\u{444}".repeat(MAX_ITEM_BYTES));
         assert!(long[0].len() <= MAX_ITEM_BYTES);
         let many: String = (0..80).map(|n| format!("t{n}\n")).collect();

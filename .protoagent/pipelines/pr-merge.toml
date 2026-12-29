@@ -1,5 +1,5 @@
 name = "pr-merge"
-description = "checkout PR -> gate (CI) -> review (verdict) -> critical paths -> verified -> merge"
+description = "checkout PR -> gate (CI) -> review (verdict) -> critical paths and unverified checks -> merge"
 worktree = true
 max_minutes = 90
 
@@ -31,14 +31,7 @@ Do not modify repository files; write concise notes only to {run_dir}/handoff-re
 
 [[step]]
 id = "critical"
-run = ".protoagent/steps/critical.sh"
-sandbox = true
-requires = ["gate", "review"]
-timeout = "2m"
-
-[[step]]
-id = "verified"
-run = ".protoagent/steps/verified.sh"
+run = ".protoagent/steps/critical.sh --unverified"
 sandbox = true
 requires = ["gate", "review"]
 timeout = "2m"
@@ -47,5 +40,5 @@ timeout = "2m"
 id = "merge"
 run = ".protoagent/steps/merge.sh"
 sandbox = false
-requires = ["gate", "review", "critical", "verified"]
+requires = ["gate", "review", "critical"]
 timeout = "5m"

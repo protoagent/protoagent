@@ -267,8 +267,8 @@ verdict = true
 requires = ["gate"]
 
 [[step]]
-id = "critical"                          # exit 1 on critical paths → pause → human
-run = ".protoagent/steps/critical.sh"
+id = "critical"                          # exit 1 on critical paths or unverified checks → pause → human
+run = ".protoagent/steps/critical.sh --unverified"
 
 [[step]]
 id = "merge"                             # gh pr merge --match-head-commit; GitHub token only here
@@ -277,11 +277,11 @@ requires = ["gate", "policy", "review", "critical"]
 ```
 
 - **"All good"** = gate, policy, and `ok` review verdict are fresh for this tree (`requires`),
-  no critical paths touched, PR head has not changed (`--match-head-commit`), PR is up to date
-  with base (checked in `merge.sh`).
+  no critical paths touched, no check this diff needs was skipped, PR head has not changed
+  (`--match-head-commit`), PR is up to date with base (checked in `merge.sh`).
 - **No `on_fail`:** this pipeline does not fix PRs. Failure → run `failed`, PR comment with
   reason and review findings, label `blocked`. The author fixes it (or an `issue` run on the ticket).
-- **Human:** critical paths → pause in needs-me; `skip` = approve merge, recorded in history.
+- **Human:** critical paths or unverified checks → one pause in needs-me; `skip` = approve merge, recorded in history.
 - **Halt switch:** `.protoagent/PAUSE` is checked before every start (verification.md P8).
 - **Cost:** for PRs from `issue`, gate and review run a second time. Whether a second review pays off or can be
   skipped when the tree fingerprint matches the `issue` run will be decided from B4 data.
@@ -373,7 +373,7 @@ is written into `pipeline.md` (A9) and followed in the factory's `steps/*.sh`.
 | B9 | UI: factory as a run filter + metrics in the pipeline inspector | B4 | later |
 | B10 | `pr-merge` pipeline and `steps/` (pr-checkout, policy, merge) (§5.3); manual runs on 10 PRs | V1–V4 (verification.md), A5 | pipeline & steps merged (#858: `pr-merge.toml`, `pr-checkout/gate/critical/merge.sh`); manual runs on 10 PRs in progress |
 | B11 | Retire the `Issue Loop` role: tickets go through `issue`, merges go through `pr-merge` | B1, B10 | **done** (`Issue Loop` and `PR Merger` removed from `.protoagent/roles.json`) |
-| B12 | Unverified checks: a green step reports what it did not run; shown at the approve gate, `pr-merge` pauses on them | B10 | **done** (`components/pipeline.md` §4.4, `steps/verified.sh`) |
+| B12 | Unverified checks: a green step reports what it did not run; shown at the approve gate, `pr-merge` pauses on them | B10 | **done** (`components/pipeline.md` §4.4, `steps/critical.sh --unverified`) |
 
 Order: A1 → A2 → A3, in parallel A4, A5, A6, A8 and V1 → V2 → V3 (verification.md) → V4 (after A2,
 A5) → B1 (first runs manually) → B10 → B11 → B3 → B4 → B2 → the rest driven by data. A5 and A8
