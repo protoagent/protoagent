@@ -1933,6 +1933,7 @@ mod tests {
             attempt: 2,
             event: "returned".into(),
             detail: "test".into(),
+            spent: Default::default(),
         });
 
         let md = build_summary_md(&run, &SummaryContext::default());

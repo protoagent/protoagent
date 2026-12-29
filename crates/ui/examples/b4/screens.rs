@@ -1636,6 +1636,7 @@ fn graph_run(
             attempt: 1,
             event: "returned".into(),
             detail: "test".into(),
+            spent: Default::default(),
         });
     }
     r

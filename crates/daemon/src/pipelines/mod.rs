@@ -7,6 +7,7 @@
 //! Workers never write `run.json` or `runs.json`: they send completions back to the engine.
 
 mod engine;
+mod report;
 mod workers;
 
 use crate::manager::Manager;
@@ -32,9 +33,17 @@ pub struct Untrusted(pub String);
 
 pub(crate) enum Msg {
     Event(PathBuf, Event),
-    /// an event acknowledged once it is on disk: a handoff the agent was told is done must
-    /// survive a `kill -9` right after
-    Durable(PathBuf, Event, Sender<()>),
+    /// an event acknowledged once it is on disk
+    Durable(PathBuf, Event, Sender<anyhow::Result<()>>),
+    /// `Handoff` or `Blocked` with the verdict that goes before it, acknowledged once on disk: a
+    /// handoff the agent was told is done must survive a `kill -9` right after. Err: it was
+    /// dropped, its step is not running
+    Handoff {
+        path: PathBuf,
+        verdict: Option<pipeline::verdict::Verdict>,
+        ev: Event,
+        ack: Sender<anyhow::Result<()>>,
+    },
     /// run again from a step: run.json, step index, feedback; the answer goes back on the channel
     Replay(PathBuf, usize, String, Sender<anyhow::Result<()>>),
     /// stop and delete a run; the answer goes back on the channel
@@ -179,6 +188,7 @@ impl Manager {
                     attempt: 0,
                     event: "warning".into(),
                     detail: msg,
+                    spent: Default::default(),
                 });
             }
         }
@@ -205,6 +215,7 @@ impl Manager {
                     verdict: None,
                     spend: Default::default(),
                     last_feedback_hash: String::new(),
+                    unverified: vec![],
                 };
                 spec.steps.len()
             ],
@@ -323,23 +334,19 @@ impl Manager {
             .join(&a.run)
             .join("run.json");
         let assignment = a.id;
-        if let Some(v) = validated_verdict {
-            self.engine.send(Msg::Event(
-                path.clone(),
-                Event::Verdict {
-                    assignment: assignment.clone(),
-                    verdict: v,
-                },
-            ))?;
-        }
         let ev = match blocked {
             Some(reason) => Event::Blocked { assignment, reason },
             None => Event::Handoff { assignment },
         };
         let (tx, rx) = bounded(1);
-        self.engine.send(Msg::Durable(path, ev, tx))?;
+        self.engine.send(Msg::Handoff {
+            path,
+            verdict: validated_verdict,
+            ev,
+            ack: tx,
+        })?;
         rx.recv_timeout(Duration::from_secs(30))
-            .map_err(|_| anyhow::anyhow!("pipeline engine did not record the handoff"))
+            .map_err(|_| anyhow::anyhow!("pipeline engine did not record the handoff"))?
     }
 
     /// `protoagent run link <key> <value>` from step session `name`: attaches or updates metadata
@@ -360,7 +367,7 @@ impl Manager {
         self.engine
             .send(Msg::Durable(path, Event::Link { key, value }, tx))?;
         rx.recv_timeout(Duration::from_secs(30))
-            .map_err(|_| anyhow::anyhow!("pipeline engine did not record the run link"))
+            .map_err(|_| anyhow::anyhow!("pipeline engine did not record the run link"))?
     }
 
     /// Starts the engine, its watcher and the trigger loop; call once, after `resume_on_start`.

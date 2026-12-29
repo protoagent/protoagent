@@ -549,6 +549,33 @@ pub fn spend_text(s: &StepSpend) -> Option<String> {
     }
 }
 
+/// The cost of each round of step `i`: `rounds $3.10 + $0.90`. None for a single round, and for
+/// an agent that reports no cost.
+pub fn rounds_text(run: &Run, i: usize) -> Option<String> {
+    let rounds = run.rounds(i);
+    if rounds.len() < 2 || rounds.iter().all(|r| r.cost_usd <= 0.0) {
+        return None;
+    }
+    let usd: Vec<_> = (rounds.iter())
+        .map(|r| format!("${:.2}", r.cost_usd))
+        .collect();
+    Some(format!("rounds {}", usd.join(" + ")))
+}
+
+/// What the run's closed steps could not verify, as `step: check`; at most `max` lines, the last
+/// one then counts the rest.
+pub fn unverified_lines(run: &Run, max: usize) -> Vec<String> {
+    let mut lines: Vec<_> = (run.unverified())
+        .map(|(step, check)| format!("{step}: {check}"))
+        .collect();
+    if lines.len() > max {
+        let rest = lines.len() - (max - 1);
+        lines.truncate(max - 1);
+        lines.push(format!("and {rest} more in run.json"));
+    }
+    lines
+}
+
 /// A duration that still grows, in whole minutes (`now` under one): the screen changes once a
 /// minute, not every second (SYSTEM.md §9).
 fn growing(s: i64) -> String {
@@ -629,6 +656,7 @@ mod tests {
             attempt: 0,
             event: "cached".into(),
             detail: "from run r0".into(),
+            spent: Default::default(),
         });
         assert_eq!(nodes(&r, 0)[i].line2, "cached");
         r.steps[i].skipped = true;
@@ -666,6 +694,7 @@ mod tests {
                 attempt: 1,
                 event: "returned".into(),
                 detail: "test".into(),
+                spent: Default::default(),
             });
         }
         assert_eq!(
@@ -838,6 +867,37 @@ mod tests {
             Some("$0.23 of $5.00 · $1.23 in total")
         );
         assert_eq!(tokens(999_600), "1.0M");
+    }
+
+    #[test]
+    fn rounds_and_unverified_checks() {
+        let mut r = fixture("run-done.json");
+        let id = r.pipeline.steps[0].id.clone();
+        let spent = |usd: f64| StepSpend {
+            cost_usd: usd,
+            ..Default::default()
+        };
+        r.steps[0].spend = spent(4.0);
+        assert_eq!(rounds_text(&r, 0), None);
+        for (event, usd) in [("started", 0.0), ("handoff", 0.0), ("started", 3.1)] {
+            r.history.push(HistoryItem {
+                at: "2026-11-05T10:44:00Z".into(),
+                step: id.clone(),
+                attempt: 0,
+                event: event.into(),
+                detail: String::new(),
+                spent: spent(usd),
+            });
+        }
+        let text = rounds_text(&r, 0).unwrap_or_default();
+        assert!(text.ends_with("$3.10 + $0.90"), "{text}");
+
+        assert!(unverified_lines(&r, 3).is_empty());
+        r.steps[0].unverified = vec!["a".into(), "b".into(), "c".into(), "d".into()];
+        assert_eq!(unverified_lines(&r, 4).len(), 4);
+        let lines = unverified_lines(&r, 3);
+        assert_eq!(lines[0], format!("{id}: a"));
+        assert_eq!(lines[2], "and 2 more in run.json");
     }
 
     #[test]

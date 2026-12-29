@@ -468,6 +468,7 @@ run = ".protoagent/steps/pr.sh"
         attempt: 0,
         event: event.into(),
         detail: detail.into(),
+        spent: Default::default(),
     };
     run.history = vec![
         h("2026-11-04T21:44:00Z", "implement", "started", ""),
@@ -623,6 +624,74 @@ fn run_over_summary() {
     }
     app.screen = Screen::Run(p, id);
     check("run-over-summary", &app);
+}
+
+/// The approve gate names what the green steps did not check.
+#[test]
+fn run_gate_unverified() {
+    use protoagent_core::pipeline::StepResult;
+
+    let mut app = live(Screen::Home);
+    let (p, _) = busiest(&app);
+    let mut run = aborted_feature_wave();
+    let id = run.id.clone();
+    if let Some(st) = app.states.get_mut(&p) {
+        st.run_files.insert(
+            id.clone(),
+            data::RunFiles {
+                task: "Implement feature wave".into(),
+                handoff: String::new(),
+                summary: String::new(),
+                retro: String::new(),
+                docs: vec![
+                    (
+                        "handoff-implement.md".into(),
+                        "/tmp/run/handoff-implement.md".into(),
+                    ),
+                    (
+                        "handoff-review.md".into(),
+                        "/tmp/run/handoff-review.md".into(),
+                    ),
+                    ("task.md".into(), "/tmp/run/task.md".into()),
+                ],
+            },
+        );
+        st.step_results.insert(
+            "fw-impl".into(),
+            StepResult {
+                subtype: "success".into(),
+                is_error: false,
+                cost_usd: 12.8517,
+                turns: 12,
+                secs: 210,
+                denials: 0,
+            },
+        );
+        st.step_results.insert(
+            "fw-rev".into(),
+            StepResult {
+                subtype: "success".into(),
+                is_error: false,
+                cost_usd: 4.5303,
+                turns: 8,
+                secs: 480,
+                denials: 0,
+            },
+        );
+        run.state = protoagent_core::pipeline::RunState::Running;
+        run.cursor = 3;
+        run.steps[1].unverified = vec![
+            "sandbox::tests::holdout: skipped, no nested bwrap in a sandboxed step".into(),
+            "termw::gpu::tests::draws: no wgpu adapter, skipped".into(),
+        ];
+        run.steps[3].state = protoagent_core::pipeline::StepState::Gate {
+            since: "2026-11-05T10:22:00Z".into(),
+        };
+        run.steps[4].state = protoagent_core::pipeline::StepState::Pending;
+        st.runs = vec![run];
+    }
+    app.screen = Screen::Run(p, id);
+    check("run-gate-unverified", &app);
 }
 
 #[test]

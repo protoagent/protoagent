@@ -106,6 +106,15 @@ impl Manager {
             };
             let base = run.as_ref().map(|r| r.base.clone()).unwrap_or_default();
             let tree = run.as_ref().map(|r| r.tree.clone()).unwrap_or_default();
+            // one `step: check` per line; what is left out of an overlong list still leaves it
+            // non-empty
+            let mut unverified = String::new();
+            for (step, check) in run.iter().flat_map(|r| r.unverified()) {
+                if unverified.len() > 32 * 1024 {
+                    break;
+                }
+                unverified += &format!("{step}: {check}\n");
+            }
             let ctl = self.ctl.open(&self.reg.home, name)?;
             merged_env.insert("PROTOAGENT_CTL".into(), ctl.to_string_lossy().into_owned());
             merged_env.insert(
@@ -121,6 +130,7 @@ impl Manager {
             merged_env.insert("PROTOAGENT_BRANCH".into(), branch);
             merged_env.insert("PROTOAGENT_BASE".into(), base);
             merged_env.insert("PROTOAGENT_TREE".into(), tree);
+            merged_env.insert("PROTOAGENT_UNVERIFIED".into(), unverified.trim_end().into());
             step_run_dir = Some(run_dir);
             ctl_sock = Some(ctl);
         }

@@ -109,6 +109,7 @@ Every step receives:
 | `PROTOAGENT_BRANCH` | Run branch name (when `worktree = true`) |
 | `PROTOAGENT_BASE` | Base commit SHA captured when the run starts |
 | `PROTOAGENT_TREE` | Current worktree git tree SHA-1 fingerprint |
+| `PROTOAGENT_UNVERIFIED` | Checks the closed steps could not run, one `step: check` per line; empty when none |
 | `PROTOAGENT_CTL` | Per-session control socket (used automatically by `protoagent handoff`) |
 
 Key behaviors:
@@ -117,8 +118,12 @@ Key behaviors:
 - **`{handoff}`** resolves to the most recent **existing** `handoff-<step>.md` on disk. Steps
   that did not write a handoff file (for example a `test` run step) are skipped automatically.
 - **Handoff reliability:** `protoagent handoff` waits up to 5 seconds for daemon ack and exits
-  non-zero on failure; on success it prints what the daemon received. If an agent ends a turn without calling `handoff`, `IdleTrack` triggers
+  non-zero on failure; on success it prints what the daemon received. A
+  handoff that comes too late to count is refused; repeating an accepted success is not. If an agent ends a turn without calling `handoff`, `IdleTrack` triggers
   auto-handoff or sends at most one reminder per turn.
+- **Unverified checks:** a step that passes without running some check writes it to
+  `$PROTOAGENT_RUN_DIR/unverified-<step>.txt`, one per line. The run screen shows the list at the
+  approve gate, and a later step can stop on it (`.protoagent/steps/critical.sh --unverified`).
 - **Reopened steps:** when a failed step sends the run back, the sessions of the later agent steps
   are reopened as well. Each gets a message that the files may have changed and that the step has to
   be done again, so a reviewer does not repeat its old verdict. `Retry` does the same.
@@ -196,9 +201,9 @@ run = ".protoagent/steps/gate.sh"
 cacheable = true
 ```
 
-A pass is reused by later runs of any pipeline in the project while the tree, base commit, step,
+A pass is reused after a return in the same run and by later runs of any pipeline in the project while the tree, base commit, step,
 script, role, and model stay the same; History shows `cached · from run <id>`. The task text is not
-compared, so do not set it on a review that must judge each task. Details:
+compared, and neither are tool versions, so do not set it on a review that must judge each task. Details:
 [`components/pipeline.md`](components/pipeline.md) §4.3.
 
 ---

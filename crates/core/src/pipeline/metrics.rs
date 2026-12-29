@@ -78,10 +78,16 @@ pub struct StepMetrics {
     pub secs: i64,
     /// `failed` history entries of this step (a rejected gate logs `rejected`, then `failed`)
     pub failures: usize,
+    /// estimated cost of the step in micro-USD
+    pub micro_usd: u64,
+    /// the part of `micro_usd` spent in rounds after the first one of each run
+    pub rework_micro_usd: u64,
+    /// checks the step passed without running them (`StepRun::unverified`)
+    pub unverified: usize,
 }
 
 /// History events that end a span opened by `started` / `gate`.
-const CLOSE: &[&str] = &[
+pub(super) const CLOSE: &[&str] = &[
     "handoff", "exited", "approved", "rejected", "failed", "skipped", "cached",
 ];
 
@@ -125,7 +131,7 @@ pub fn aggregate(runs: &[Run]) -> Metrics {
         let state = state.as_ref().and_then(|v| v.as_str()).unwrap_or("?");
         *m.states.entry(state.into()).or_default() += 1;
 
-        for (spec, st) in run.pipeline.steps.iter().zip(&run.steps) {
+        for (i, (spec, st)) in run.pipeline.steps.iter().zip(&run.steps).enumerate() {
             if matches!(st.state, super::StepState::Pending) && st.attempt == 0 {
                 continue;
             }
@@ -133,6 +139,10 @@ pub fn aggregate(runs: &[Run]) -> Metrics {
             s.runs += 1;
             s.attempts += st.attempt + 1;
             s.max_attempts = s.max_attempts.max(st.attempt + 1);
+            s.micro_usd = s.micro_usd.saturating_add(to_micro_usd(st.spend.cost_usd));
+            let rework: f64 = run.rounds(i).iter().skip(1).map(|r| r.cost_usd).sum();
+            s.rework_micro_usd = s.rework_micro_usd.saturating_add(to_micro_usd(rework));
+            s.unverified += st.unverified.len();
         }
 
         let mut open: BTreeMap<&str, i64> = BTreeMap::new();

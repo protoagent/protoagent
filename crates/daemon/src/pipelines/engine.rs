@@ -176,18 +176,17 @@ impl Engine {
                 },
                 recv(rx) -> msg => match msg {
                     Ok(Msg::Event(path, ev)) => {
-                        if needs_tree_capture(&ev) {
-                            self.capture_tree(&path);
-                        }
+                        self.before_event(&path, &ev);
                         self.feed(&path, ev);
                     }
                     Ok(Msg::Durable(path, ev, ack)) => {
-                        if needs_tree_capture(&ev) {
-                            self.capture_tree(&path);
-                        }
+                        self.before_event(&path, &ev);
                         self.feed_ack(&path, ev, Some(&ack));
                         // an event for a run that is over changes nothing: still answered
-                        let _ = ack.try_send(());
+                        let _ = ack.try_send(Ok(()));
+                    }
+                    Ok(Msg::Handoff { path, verdict, ev, ack }) => {
+                        self.on_handoff(&path, verdict, ev, &ack);
                     }
                     Ok(Msg::Replay(path, step, feedback, reply)) => {
                         let _ = reply.try_send(self.begin_replay(&path, step, feedback));
@@ -322,6 +321,7 @@ impl Engine {
                 };
                 if !alive {
                     self.capture_tree(&path);
+                    self.capture_unverified(&path, &assignment);
                 }
                 if had_pending_input && alive && idle && !waiting {
                     self.settle_replayed(&path, &assignment);
@@ -601,6 +601,7 @@ impl Engine {
         };
         if is_fresh {
             self.capture_tree(path);
+            self.capture_unverified(path, assignment);
             self.feed(
                 path,
                 Event::Handoff {
@@ -621,6 +622,118 @@ impl Engine {
                     track.handled_turn = Some(turn_seq);
                 }
             }
+        }
+    }
+
+    /// Brings the run up to date with the disk before an event that may close a step.
+    fn before_event(&mut self, path: &Path, ev: &Event) {
+        if needs_tree_capture(ev) {
+            self.capture_tree(path);
+        }
+        if let Event::Handoff { assignment } = ev {
+            self.capture_unverified(path, assignment);
+        }
+    }
+
+    fn on_handoff(
+        &mut self,
+        path: &Path,
+        verdict: Option<pipeline::verdict::Verdict>,
+        ev: Event,
+        ack: &Sender<anyhow::Result<()>>,
+    ) {
+        let (Event::Handoff { assignment } | Event::Blocked { assignment, .. }) = &ev else {
+            return;
+        };
+        let blocked = matches!(ev, Event::Blocked { .. });
+        let done = !blocked && verdict.as_ref().is_none_or(|v| v.ok);
+        if let Some(why) = self.late_handoff(path, assignment, done, blocked) {
+            let _ = ack.try_send(Err(anyhow::anyhow!(why)));
+            return;
+        }
+        if let Some(verdict) = verdict {
+            let assignment = assignment.clone();
+            self.feed(
+                path,
+                Event::Verdict {
+                    assignment,
+                    verdict,
+                },
+            );
+        }
+        self.before_event(path, &ev);
+        self.feed_ack(path, ev, Some(ack));
+        // a repeated handoff changes nothing: still answered
+        let _ = ack.try_send(Ok(()));
+    }
+
+    /// Why a handoff would be dropped: the step of `assignment` is not running, and the agent must
+    /// not take its handoff for recorded. None also for `done` on a step that is closed as done:
+    /// an agent that missed the answer sends the same again. `blocked` counts as soon as the step
+    /// is starting, as in `next`.
+    fn late_handoff(
+        &mut self,
+        path: &Path,
+        assignment: &str,
+        done: bool,
+        blocked: bool,
+    ) -> Option<String> {
+        let ended;
+        let run = if self.load(path) {
+            self.active.get(path)?
+        } else {
+            ended = read_run(path)?;
+            &ended
+        };
+        let i = (run.steps.iter()).position(|s| {
+            step_assignment(s).as_deref() == Some(assignment)
+                || s.prev_assignment.as_deref() == Some(assignment)
+        });
+        let counts = i.is_some_and(|i| match run.steps[i].state {
+            StepState::Running { .. } => !over(run),
+            StepState::Starting { .. } => blocked && !over(run),
+            StepState::Done { .. } => done && !run.steps[i].skipped,
+            _ => false,
+        });
+        if counts {
+            return None;
+        }
+        let id = |i: usize| run.pipeline.steps.get(i).map_or("?", |s| s.id.as_str());
+        let now = if over(run) {
+            "the run is over".to_string()
+        } else {
+            format!("the run is at step `{}`", id(run.cursor))
+        };
+        Some(format!(
+            "this handoff was not recorded: step `{}` is not running, {now}. Its earlier result \
+             stands; if the step starts again, you get a message",
+            i.map_or("?", id)
+        ))
+    }
+
+    /// Takes over the report of the step of `assignment`, which is about to close.
+    fn capture_unverified(&mut self, path: &Path, assignment: &str) {
+        if !self.load(path) {
+            return;
+        }
+        let Some(run) = self.active.get(path) else {
+            return;
+        };
+        let Some(i) = (run.steps.iter()).position(
+            |s| matches!(&s.state, StepState::Running { assignment: a, .. } if a == assignment),
+        ) else {
+            return;
+        };
+        let dir = PathBuf::from(pipeline::run_dir(run));
+        let items = super::report::read(&dir, &run.pipeline.steps[i].id);
+        if items != run.steps[i].unverified {
+            self.feed(
+                path,
+                Event::Unverified {
+                    assignment: assignment.to_string(),
+                    items,
+                },
+            );
         }
     }
 
@@ -652,7 +765,7 @@ impl Engine {
     }
 
     /// `feed`; `ack` is answered right after the new state is written, before the actions run.
-    fn feed_ack(&mut self, path: &Path, ev: Event, ack: Option<&Sender<()>>) {
+    fn feed_ack(&mut self, path: &Path, ev: Event, ack: Option<&Sender<anyhow::Result<()>>>) {
         if !self.load(path) {
             return;
         }
@@ -663,7 +776,7 @@ impl Engine {
         let passed = newly_passed(run, &new);
         self.save(path, new);
         if let Some(ack) = ack {
-            let _ = ack.try_send(());
+            let _ = ack.try_send(Ok(()));
         }
         for step in passed {
             self.record_pass(path, step);
@@ -679,7 +792,7 @@ impl Engine {
         }
     }
 
-    /// The result of a `cacheable` step about to start, if an earlier run has it.
+    /// The result of a `cacheable` step about to start, if this or an earlier run has it.
     fn cache_hit(&self, path: &Path, step: usize) -> Option<Event> {
         let run = self.active.get(path)?;
         if replayed_from(run, step) {
@@ -700,6 +813,7 @@ impl Engine {
             step,
             from_run: hit.run_id,
             verdict: hit.verdict,
+            unverified: hit.unverified,
         })
     }
 
@@ -730,6 +844,7 @@ impl Engine {
             run_id: run.id.clone(),
             step_id: run.pipeline.steps[step].id.clone(),
             verdict: run.steps[step].verdict.clone(),
+            unverified: run.steps[step].unverified.clone(),
             recorded_at: now_rfc3339(),
         });
         if let Err(e) = cache.save(workdir) {
@@ -945,6 +1060,13 @@ impl Engine {
         }
     }
 
+    fn clear_report(&self, path: &Path, step: usize) {
+        if let Some(run) = self.active.get(path) {
+            let dir = PathBuf::from(pipeline::run_dir(run));
+            super::report::clear(&dir, &run.pipeline.steps[step].id);
+        }
+    }
+
     /// Starts one blocking step action on the step worker pool.
     fn start_step_action(
         &mut self,
@@ -958,8 +1080,26 @@ impl Engine {
                     self.feed(path, hit);
                     return StartOutcome::Skipped;
                 }
+                self.clear_report(path, *step);
             }
-            Action::OpenStep { step, .. } => self.note_cache_start(path, *step),
+            Action::OpenStep { step, assignment } => {
+                let starting = self.active.get(path).is_some_and(|r| {
+                    matches!(&r.steps[*step].state, StepState::Starting { assignment: a } if a == assignment)
+                });
+                if !starting {
+                    return StartOutcome::Skipped;
+                }
+                // reopened after a return: the tree may be the one it already passed on
+                if let Some(hit) = self.cache_hit(path, *step) {
+                    if let Some(starts) = self.cache_starts.get_mut(path) {
+                        starts.remove(step);
+                    }
+                    self.feed(path, hit);
+                    return StartOutcome::Skipped;
+                }
+                self.clear_report(path, *step);
+                self.note_cache_start(path, *step);
+            }
             _ => {}
         }
         let Some(run) = self.active.get(path) else {
@@ -1035,12 +1175,8 @@ impl Engine {
                 )
             }
             Action::OpenStep { step, assignment } => {
-                let starting = matches!(
-                    &run.steps[step].state,
-                    StepState::Starting { assignment: a } if *a == assignment
-                );
                 // `Done::Stopped` issues it again
-                if !starting || self.stopping.contains(&assignment) {
+                if self.stopping.contains(&assignment) {
                     return StartOutcome::Skipped;
                 }
                 let stale =
@@ -1449,12 +1585,12 @@ fn cache_key(run: &Run, step: usize) -> Option<CacheKey> {
     CacheKey::new(run, step, &snap)
 }
 
-/// The user replayed the run from this step, so it has to run again.
+/// The user asked for this step itself (a replay from it, or Retry), so it has to run again.
 fn replayed_from(run: &Run, step: usize) -> bool {
     let id = &run.pipeline.steps[step].id;
     (run.history.iter().rev())
         .find(|h| h.step == *id && h.event != "started")
-        .is_some_and(|h| h.event == "replayed")
+        .is_some_and(|h| h.event == "replayed" || h.event == "retry")
 }
 
 /// `cacheable` steps whose session closed them successfully in the transition `old` → `new`.
@@ -1512,6 +1648,61 @@ pub(super) fn step_assignment(s: &StepRun) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Which handoffs count in each state of their step.
+    #[test]
+    fn a_handoff_counts_only_where_next_records_it() {
+        let home = std::env::temp_dir().join(format!("pa-engine-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let mut e = Engine::new(Arc::new(Manager::new(
+            home.clone(),
+            std::process::id() as i32,
+        )));
+        let path = home.join("run.json");
+        let mut run: Run = serde_json::from_str(include_str!(
+            "../../../core/tests/fixtures/pipeline/run-running.json"
+        ))
+        .unwrap();
+        let i = run.cursor;
+        let a = || "late-a".to_string();
+        let states = [
+            // state, (done, reject, blocked) count
+            (
+                StepState::Starting { assignment: a() },
+                (false, false, true),
+            ),
+            (
+                StepState::Running {
+                    assignment: a(),
+                    since: String::new(),
+                },
+                (true, true, true),
+            ),
+            (
+                StepState::Done {
+                    assignment: Some(a()),
+                    ended_at: String::new(),
+                },
+                (true, false, false),
+            ),
+            (StepState::Pending, (false, false, false)),
+        ];
+        for (state, want) in states {
+            run.steps[i].state = state.clone();
+            run.steps[i].prev_assignment = Some(a());
+            e.active.insert(path.clone(), run.clone());
+            let mut counts =
+                |done, blocked| e.late_handoff(&path, "late-a", done, blocked).is_none();
+            let got = (
+                counts(true, false),
+                counts(false, false),
+                counts(false, true),
+            );
+            assert_eq!(got, want, "{state:?}");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     /// A tick that changes only `now` leaves run.json untouched; a real change writes it.
     #[test]
