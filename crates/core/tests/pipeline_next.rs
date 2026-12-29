@@ -873,6 +873,72 @@ fn feedback_input_waits_for_an_idle_session() {
     assert_eq!(next(&r2, &idle(0)), (r2.clone(), vec![]));
 }
 
+/// A reopened session is told that its step runs again: with only the idle reminder a reviewer
+/// repeated the verdict of the pass before.
+#[test]
+fn steps_after_the_loop_target_are_told_to_run_again() {
+    use protoagent_core::pipeline::verdict::Verdict;
+
+    let mut review = on_fail(agent("review"), "code", 3);
+    review.verdict = true;
+    let r = new_run(vec![agent("code"), agent("docs"), cmd("test", "t"), review]);
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, _) = drive(&r, handoff(0));
+    let (r, _) = drive(&r, handoff(1));
+    let (r, _) = drive(&r, exited(2, 0));
+    let rejected = Event::Verdict {
+        assignment: a(3),
+        verdict: Verdict {
+            ok: false,
+            findings: vec!["x.rs:10 unwrap".into()],
+        },
+    };
+    let (r, _) = next(&r, &rejected);
+    let (back, _) = drive(&r, handoff(3));
+    assert_eq!(back.cursor, 0);
+    let text = |i: usize| back.steps[i].pending_input.clone().unwrap_or_default();
+    assert!(text(0).contains("feedback-code-1.md"), "{}", text(0));
+    assert!(text(1).contains("run `protoagent handoff`"), "{}", text(1));
+    assert_eq!(text(2), "", "a command gets no message");
+    assert!(text(3).contains("out of date"), "{}", text(3));
+    assert!(text(3).contains("--verdict ok"), "{}", text(3));
+    assert!(!text(3).contains("x.rs:10"), "no old findings to repeat");
+
+    // the message goes in once, when the reopened review is idle
+    let (r, _) = drive(&back, handoff(0));
+    let (r, _) = drive(&r, handoff(1));
+    let (r, acts) = drive(&r, exited(2, 0));
+    assert_eq!(kinds(&acts), ["open"]);
+    let (r, acts) = next(&r, &idle(3));
+    assert_eq!(
+        acts,
+        [Action::Input {
+            assignment: a(3),
+            text: text(3)
+        }]
+    );
+    assert_eq!(next(&r, &idle(3)).1, []);
+}
+
+#[test]
+fn retry_tells_the_reopened_session_and_keeps_unsent_feedback() {
+    let mut review = agent("review");
+    review.verdict = true;
+    let r = new_run(vec![review]);
+    let (r, _) = drive(&r, Event::Recover);
+    let (paused, _) = drive(&r, handoff(0));
+    assert_eq!(paused.state, RunState::Paused);
+    let (r, _) = next(&paused, &Event::Retry);
+    let text = r.steps[0].pending_input.clone().unwrap_or_default();
+    assert!(text.contains("starts again"), "{text}");
+    assert!(text.contains("--verdict ok"), "{text}");
+
+    let mut unsent = paused;
+    unsent.steps[0].pending_input = Some("feedback".into());
+    let (r, _) = next(&unsent, &Event::Retry);
+    assert_eq!(r.steps[0].pending_input.as_deref(), Some("feedback"));
+}
+
 #[test]
 fn loops_reuse_one_assignment_per_step() {
     let r = new_run(vec![

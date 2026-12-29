@@ -299,7 +299,7 @@ worker completions (Done, internal) ──────────────�
 - **Agent step completion** happens only via `Handoff` (or `Blocked`). There is no check for
   `handoff-<step>.md` on `Stop`: an agent that forgets `protoagent handoff` holds the step until timeout
   (G5 → A2). An agent step session exiting without handoff is a failure.
-- **`Input`** (loop-back feedback) is emitted by `next` only on `Session { alive, idle, !waiting }`;
+- **`Input`** (loop-back feedback, "do the step again") is emitted by `next` only on `Session { alive, idle, !waiting }`;
   the executor re-checks `idle && !waiting` right before sending, otherwise returning the text to
   `pending_input`.
 - **`Notify`** is only a log line in the daemon. Needs-me gets gates and pauses from
@@ -416,7 +416,12 @@ Source of truth is the code: `spec.rs`, `run.rs`, `mod.rs`. Below is what you ne
 Loop-back on `on_fail`: `WriteFeedback`, steps between the target and current step are reset to `Pending`, their
 assignment is saved in `prev_assignment`, and restarting re-opens it rather than creating a new one.
 If the target is an agent step, the text "Step `x` failed … Read feedback, fix it, then run `protoagent handoff`"
-is placed into `pending_input`.
+is placed into `pending_input`. Every later agent step that is reset and will be reopened gets a
+`pending_input` too: its session still holds the result of the earlier pass, so the message says that
+the files may have changed, that earlier findings must be checked anew, and how to close the step (a
+verdict step: `--verdict`). `Retry` of a failed agent step sends the same kind of message, unless
+undelivered feedback is still stored. Without it the session would get only the idle reminder and
+could repeat its old verdict.
 
 **No progress (B6).** The target keeps the hash of the failure that returned the run to it
 (`last_feedback_hash`; whitespace is normalized). When it has been returned to before and the same
@@ -536,7 +541,11 @@ Verification primitives `requires`, tree fingerprint (`core::pipeline::tree`), `
 and verification metrics (`verdicts`, `stale`, `skips`, prefix-grouped `failures`) are implemented
 (V1–V6, `pipeline-hardening` Waves 1, 3, 6).
 
-**Retro** is an agent step in the user's pipeline; there is no dedicated feature. `aggregate(runs)`
+**Retro.** The run screen's Retro tab starts a session that writes `retro.md` (`ui/src/app/runs.rs`).
+On a local node the app names every file it should read (run documents, `run.json`, the logs and
+transcripts of the run's step sessions) and allows exactly those with `Read(...)` rules, so the
+session needs neither shell commands nor permission prompts. A retro can also be an agent step in the
+user's pipeline. `aggregate(runs)`
 reads only `run.json`, without touching the clock: `states` by state; `steps[id].attempts` /
 `max_attempts`; `steps[id].secs` from `started`/`gate` to the next record for the step; `failures` —
 `detail` of `failed` entries with counts (a rejected gate logs `rejected` and `failed` — counted once); `pauses` / `paused_secs`. Guard against an agent modifying

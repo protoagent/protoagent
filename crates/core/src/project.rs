@@ -911,9 +911,13 @@ pub fn summary_jobs(home: &Path, path: &str) -> Result<Vec<crate::summary::Job>>
     Ok(jobs)
 }
 
-/// The Activity feed of assignment `key` of the project at `path` (`activity::read_for`);
-/// None while it has no transcript.
-pub fn activity(home: &Path, path: &str, key: &str) -> Result<Option<crate::activity::Activity>> {
+/// The transcript file of assignment `key` of the project at `path`, and its agent family.
+/// None when the agent keeps none or has no session yet.
+pub fn transcript(
+    home: &Path,
+    path: &str,
+    key: &str,
+) -> Result<Option<(std::path::PathBuf, crate::agent::AgentKind)>> {
     let (abs, _) = open_project(home, path)?;
     let store = Store::open_in(home, &abs)?;
     let a = store.get(key)?;
@@ -923,7 +927,13 @@ pub fn activity(home: &Path, path: &str, key: &str) -> Result<Option<crate::acti
         || crate::agent::AgentKind::from_name(&a.agent),
         crate::agent::for_profile,
     );
-    Ok(transcript_path_for(&a, profile).and_then(|p| cached_activity(&p, kind)))
+    Ok(transcript_path_for(&a, profile).map(|p| (p, kind)))
+}
+
+/// The Activity feed of assignment `key` of the project at `path` (`activity::read_for`);
+/// None while it has no transcript.
+pub fn activity(home: &Path, path: &str, key: &str) -> Result<Option<crate::activity::Activity>> {
+    Ok(transcript(home, path, key)?.and_then(|(p, kind)| cached_activity(&p, kind)))
 }
 
 /// `activity::read_for` of the transcript at `path`, incrementally updated when the main
