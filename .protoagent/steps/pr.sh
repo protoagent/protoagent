@@ -74,6 +74,12 @@ BODY_FILE="$RUN_DIR/pr-body.md"
             echo ""
         fi
     fi
+    if [ -n "${PROTOAGENT_UNVERIFIED:-}" ]; then
+        echo "## Checks that did not run"
+        echo ""
+        sed 's/^/- /' <<< "$PROTOAGENT_UNVERIFIED"
+        echo ""
+    fi
     echo "---"
     echo "Pipeline: \`feature-wave\` · Base: \`${BASE_SHA:0:12}\` · Tree: \`${TREE_SHA:0:12}\`"
 } > "$BODY_FILE"

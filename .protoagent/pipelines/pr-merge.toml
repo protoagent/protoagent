@@ -1,5 +1,5 @@
 name = "pr-merge"
-description = "checkout PR -> gate (CI) -> review (verdict) -> critical paths -> merge"
+description = "checkout PR -> gate (CI) -> review (verdict) -> critical paths -> verified -> merge"
 worktree = true
 max_minutes = 90
 
@@ -37,8 +37,15 @@ requires = ["gate", "review"]
 timeout = "2m"
 
 [[step]]
+id = "verified"
+run = ".protoagent/steps/verified.sh"
+sandbox = true
+requires = ["gate", "review"]
+timeout = "2m"
+
+[[step]]
 id = "merge"
 run = ".protoagent/steps/merge.sh"
 sandbox = false
-requires = ["gate", "review", "critical"]
+requires = ["gate", "review", "critical", "verified"]
 timeout = "5m"
