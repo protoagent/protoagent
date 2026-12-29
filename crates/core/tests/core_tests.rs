@@ -573,6 +573,71 @@ fn cmd_suffix_drops_agy_effort_without_model() {
     assert_eq!(claude.cmd_suffix(false), " '--effort' 'low'");
 }
 
+/// An interactive agy step in a run's fresh worktree must not stop at the folder trust dialog.
+#[test]
+fn cmd_suffix_trusts_the_worktree_of_an_agy_pipeline_step() {
+    let step = Assignment {
+        agent: "agy".into(),
+        args: vec!["--dangerously-skip-permissions".into()],
+        prompt: "go".into(),
+        run: "r1".into(),
+        workdir: "/p".into(),
+        worktree: "/p-wt/it's".into(),
+        ..Default::default()
+    };
+    let trust = r#" --settings '{"trustedWorkspaces":["/p-wt/it'\''s"]}'"#;
+    let args = " '--dangerously-skip-permissions'";
+    assert_eq!(step.cmd_suffix(true), format!(" -i 'go'{args}{trust}"));
+    // a resumed step runs in the same folder
+    assert_eq!(step.cmd_suffix(false), format!("{args}{trust}"));
+
+    let plain = |a: Assignment| assert!(!a.cmd_suffix(true).contains("trustedWorkspaces"), "{a:?}");
+    // a human's own session, the main checkout, a headless step, another agent
+    plain(Assignment {
+        run: String::new(),
+        ..step.clone()
+    });
+    plain(Assignment {
+        worktree: String::new(),
+        ..step.clone()
+    });
+    plain(Assignment {
+        headless: true,
+        ..step.clone()
+    });
+    plain(Assignment {
+        agent: "claude".into(),
+        ..step.clone()
+    });
+    // the step's own settings are not overridden
+    for own in [vec!["--settings", "{}"], vec!["--settings={}"]] {
+        plain(Assignment {
+            args: own.into_iter().map(String::from).collect(),
+            ..step.clone()
+        });
+    }
+}
+
+/// agy compares trusted paths as text, so a symlinked worktree is listed under both names.
+#[test]
+fn cmd_suffix_trusts_both_names_of_a_symlinked_worktree() {
+    let dir = std::env::temp_dir().join(format!("pa-agy-trust-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("real")).unwrap();
+    let real = dir.join("real").canonicalize().unwrap();
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let step = Assignment {
+        agent: "agy".into(),
+        run: "r1".into(),
+        worktree: link.display().to_string(),
+        ..Default::default()
+    };
+    let want = serde_json::json!({ "trustedWorkspaces": [link, real] });
+    assert_eq!(step.cmd_suffix(false), format!(" --settings '{want}'"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn cmd_suffix_for_uses_resolved_kind_for_custom_profile() {
     use protoagent_core::agent::AgentKind;
