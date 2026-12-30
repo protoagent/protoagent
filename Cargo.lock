@@ -3753,7 +3753,7 @@ dependencies = [
 
 [[package]]
 name = "protoagent-cli"
-version = "0.8.30"
+version = "0.8.31"
 dependencies = [
  "anyhow",
  "clap",
@@ -3766,7 +3766,7 @@ dependencies = [
 
 [[package]]
 name = "protoagent-core"
-version = "0.8.30"
+version = "0.8.31"
 dependencies = [
  "anyhow",
  "libc",
@@ -3784,7 +3784,7 @@ dependencies = [
 
 [[package]]
 name = "protoagent-daemon"
-version = "0.8.30"
+version = "0.8.31"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -3807,7 +3807,7 @@ dependencies = [
 
 [[package]]
 name = "protoagent-protocol"
-version = "0.8.30"
+version = "0.8.31"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3822,14 +3822,14 @@ dependencies = [
 
 [[package]]
 name = "protoagent-sys"
-version = "0.8.30"
+version = "0.8.31"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "protoagent-ui"
-version = "0.8.30"
+version = "0.8.31"
 dependencies = [
  "alacritty_terminal",
  "anyhow",

@@ -5,6 +5,42 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.31] - 2026-12-30
+
+### Highlights
+- **ACP Wave 0a & 0b foundation:** frozen wire contract, Sans-I/O driver, and feed consumer ([#947](https://github.com/protoagent/protoagent/pull/947)), plus AI control plane primitives and a 13-CLI conformance suite ([#953](https://github.com/protoagent/protoagent/pull/953)).
+- **Pipeline execution upgrades:** enable headless mode by default for runs and steps ([#940](https://github.com/protoagent/protoagent/pull/940)), run steps on remote fleet nodes with `Step.node` ([#939](https://github.com/protoagent/protoagent/pull/939)), drive every member of a parallel group ([#942](https://github.com/protoagent/protoagent/pull/942)), and offer context-aware recovery actions when paused ([#956](https://github.com/protoagent/protoagent/pull/956)).
+- **Headless feed & UI polish:** Conductor-style timeline, turn footer, and scroll minimap ([#951](https://github.com/protoagent/protoagent/pull/951)), subagent status cards ([#943](https://github.com/protoagent/protoagent/pull/943)), 1-click client icon launcher ([#945](https://github.com/protoagent/protoagent/pull/945)), redesigned terminal pane header ([#958](https://github.com/protoagent/protoagent/pull/958)), per-window/per-tab zoom (`Ctrl +/-/0` and `Ctrl+wheel`) ([#960](https://github.com/protoagent/protoagent/pull/960)), and MRU tab return with repo header in PR viewer ([#959](https://github.com/protoagent/protoagent/pull/959)).
+
+### Upgrade Notes
+- Restart your local daemon (`protoagent daemon --restart`) and update remote SSH nodes (`curl -fsSL https://protoagent.app/install.sh | sh -s -- --node`) to enable `Step.node` fleet pipeline execution (`#939`), headless-by-default pipelines (`#940`), and parallel group engine fixes (`#942`).
+
+### Added
+- **ACP Wave 0a & 0b:** frozen wire contract, Sans-I/O driver, and feed consumer ([#947](https://github.com/protoagent/protoagent/pull/947)); AI control plane primitives and 13-CLI conformance suite ([#953](https://github.com/protoagent/protoagent/pull/953)).
+- Run pipeline steps on fleet nodes with `Step.node` ([#939](https://github.com/protoagent/protoagent/pull/939)).
+- Enable headless mode by default for pipeline runs and steps ([#940](https://github.com/protoagent/protoagent/pull/940)).
+- Show subagent status card in the headless feed ([#943](https://github.com/protoagent/protoagent/pull/943)).
+- Add 1-click client icon launcher in the project bar and rail ([#945](https://github.com/protoagent/protoagent/pull/945)).
+- Show pipeline run title and icon on pipeline tabs ([#955](https://github.com/protoagent/protoagent/pull/955)) and lead run summary with PR link, changes, and artifacts ([#957](https://github.com/protoagent/protoagent/pull/957)).
+- Show repository in PR header and return to MRU tab on close ([#959](https://github.com/protoagent/protoagent/pull/959)).
+- Add per-window and per-tab zoom with `Ctrl +/-/0` and `Ctrl+wheel` ([#960](https://github.com/protoagent/protoagent/pull/960)).
+
+### Changed
+- Polish headless feed with Conductor-style timeline, turn footer, and scroll minimap ([#951](https://github.com/protoagent/protoagent/pull/951)).
+- Redesign terminal pane header with 28px mark, origin chips, and tag accent ([#958](https://github.com/protoagent/protoagent/pull/958)).
+- Add `feature-wave-draft` pipeline and `run-epic-stack` runner ([#934](https://github.com/protoagent/protoagent/pull/934)), continuous all-waves stacked Draft PR mode in `epic-spec` ([#935](https://github.com/protoagent/protoagent/pull/935)), and hardened `feature-wave` implement/audit prompts ([#948](https://github.com/protoagent/protoagent/pull/948)).
+
+### Stability & Bug Fixes
+- Import the login shell environment on Linux too ([#933](https://github.com/protoagent/protoagent/pull/933)).
+- Count only working `agy` subagents as active ([#937](https://github.com/protoagent/protoagent/pull/937)) and trust the run worktree in `agy` pipeline steps ([#938](https://github.com/protoagent/protoagent/pull/938)).
+- Run Claude retro sessions in auto permission mode ([#941](https://github.com/protoagent/protoagent/pull/941)).
+- Drive every member of a parallel group, not only the first ([#942](https://github.com/protoagent/protoagent/pull/942)).
+- Offer context-aware recovery actions when a pipeline run is paused ([#956](https://github.com/protoagent/protoagent/pull/956)).
+- Strip `stream-json` from feedback, fix attempt count and retro sources ([#950](https://github.com/protoagent/protoagent/pull/950)).
+- Highlight filesystem paths as file mentions instead of slash commands ([#946](https://github.com/protoagent/protoagent/pull/946)) and use an SVG icon for the feed substep indicator to fix macOS snapshot drift ([#949](https://github.com/protoagent/protoagent/pull/949)).
+- Prevent text overflow in pipeline graph nodes and merged findings ([#952](https://github.com/protoagent/protoagent/pull/952)) and add responsive `w::split_bar` to prevent step toolbar overflow ([#954](https://github.com/protoagent/protoagent/pull/954)).
+- Display requested reviewers in the PR viewer sidebar ([#961](https://github.com/protoagent/protoagent/pull/961)).
+
 ## [0.8.30] - 2026-12-29
 
 ### Highlights
@@ -260,6 +296,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Address remaining post-audit follow-ups across core, daemon, and UI ([#806](https://github.com/protoagent/protoagent/pull/806)).
 - Resolve macOS CI failures: scope GitHub poller `Condvar` per `Poller`, avoid `setsockopt(SO_RCVTIMEO/SO_SNDTIMEO)` after peer close in `attach_lag` and `Connection::handshake`, and route remaining daemon test `git` helpers through `protoagent_sys::output` ([#807](https://github.com/protoagent/protoagent/pull/807)).
 
+[0.8.31]: https://github.com/protoagent/protoagent/compare/v0.8.30...v0.8.31
 [0.8.30]: https://github.com/protoagent/protoagent/compare/v0.8.29...v0.8.30
 [0.8.29]: https://github.com/protoagent/protoagent/compare/v0.8.28...v0.8.29
 [0.8.28]: https://github.com/protoagent/protoagent/compare/v0.8.27...v0.8.28
