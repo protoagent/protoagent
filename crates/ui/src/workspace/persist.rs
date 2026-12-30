@@ -153,10 +153,12 @@ impl Workspace {
                 let preview = (tabs.iter())
                     .find(|k| Some(&k.id) == preview.as_ref())
                     .cloned();
+                let history = tabs.get(active).cloned().into_iter().collect();
                 Some(Configuration::Pane(Group {
                     tabs,
                     active,
                     preview,
+                    history,
                 }))
             }
             SavedNode::Split {

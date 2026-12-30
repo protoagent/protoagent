@@ -82,6 +82,7 @@ impl Workspace {
                     let at = at.unwrap_or(grp.active + 1).min(grp.tabs.len());
                     grp.tabs.insert(at, session.clone());
                     grp.active = at;
+                    grp.record_active();
                 }
                 g.focus = to.pane;
             }
@@ -122,11 +123,24 @@ impl Workspace {
             return;
         };
         let gone = grp.tabs.remove(i);
+        grp.history.retain(|k| k != &gone);
         if grp.preview.as_ref() == Some(&gone) {
             grp.preview = None;
         }
         if !grp.tabs.is_empty() {
-            if grp.active > i || grp.active == grp.tabs.len() {
+            if i == grp.active {
+                if let Some(prev_idx) = grp
+                    .history
+                    .iter()
+                    .rev()
+                    .find_map(|k| grp.tabs.iter().position(|t| t == k))
+                {
+                    grp.active = prev_idx;
+                } else if grp.active == grp.tabs.len() {
+                    grp.active -= 1;
+                }
+                grp.record_active();
+            } else if grp.active > i {
                 grp.active -= 1;
             }
             return;
@@ -253,6 +267,7 @@ impl Workspace {
         let moved = grp.tabs.remove(from);
         grp.tabs.insert(to, moved);
         grp.active = to;
+        grp.record_active();
         if !(already_focused && was_active) {
             self.focus(at);
         }
@@ -314,6 +329,7 @@ impl Workspace {
         if let Some(grp) = self.get_mut(at) {
             if i < grp.tabs.len() {
                 grp.active = i;
+                grp.record_active();
             }
         }
         self.focus(at);
@@ -362,6 +378,7 @@ impl Workspace {
         if let Some(grp) = self.get_mut(at) {
             let n = grp.tabs.len() as i32;
             grp.active = (grp.active as i32 + d).rem_euclid(n) as usize;
+            grp.record_active();
         }
         self.sync_focus();
     }

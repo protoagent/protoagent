@@ -186,10 +186,13 @@ mod tests {
     use crate::SessionKey;
 
     fn group(ids: &[&str], active: usize) -> Group {
+        let tabs: Vec<SessionKey> = ids.iter().map(|i| SessionKey::local(*i)).collect();
+        let history = tabs.get(active).cloned().into_iter().collect();
         Group {
-            tabs: ids.iter().map(|i| SessionKey::local(*i)).collect(),
+            tabs,
             active,
             preview: None,
+            history,
         }
     }
 

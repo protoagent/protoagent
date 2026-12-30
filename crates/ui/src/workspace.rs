@@ -268,14 +268,26 @@ pub struct Group {
     pub active: usize,
     /// the preview tab (VS Code's): the next rail click replaces it; pinned on any other open
     pub preview: Option<SessionKey>,
+    /// most-recently-used tab keys, oldest -> newest
+    pub history: Vec<SessionKey>,
 }
 
 impl Group {
     pub fn new(session: SessionKey) -> Self {
+        let history = vec![session.clone()];
         Group {
             tabs: vec![session],
             active: 0,
             preview: None,
+            history,
+        }
+    }
+
+    /// Record the currently active tab as the most recently used.
+    pub(super) fn record_active(&mut self) {
+        if let Some(key) = self.tabs.get(self.active).cloned() {
+            self.history.retain(|k| k != &key);
+            self.history.push(key);
         }
     }
 
