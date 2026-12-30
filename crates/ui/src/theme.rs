@@ -176,7 +176,8 @@ pub const T_PAGE: f32 = 20.0;
 pub const MARK: f32 = 14.0;
 /// Terminal pane header StateMark size (2× `MARK`).
 pub const MARK_HEAD: f32 = 28.0;
-/// Icon sizes: octicons in rows (S, M), PR/issue state glyphs (L), icon-only buttons (BTN)
+/// Icon sizes: octicons in rows (XS inline badges, S, M), PR/issue state glyphs (L), icon-only buttons (BTN)
+pub const ICON_XS: f32 = 12.0;
 pub const ICON_S: f32 = 16.0;
 pub const ICON_M: f32 = 18.0;
 pub const ICON_L: f32 = 20.0;

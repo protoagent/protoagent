@@ -60,6 +60,25 @@ pub fn session_view(
             .map_or_else(String::new, |i| mb(i.rss_kb)),
         role: !a.role.is_empty(),
         looping: info.is_some_and(|i| i.loop_active),
+        loop_interval: info
+            .filter(|i| i.loop_active)
+            .and_then(|i| i.loop_interval_secs)
+            .filter(|&s| s > 0)
+            .map(format_loop_interval),
+    }
+}
+
+fn format_loop_interval(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3570 {
+        format!("{}m", secs.saturating_add(30) / 60)
+    } else if secs < 84_600 {
+        format!("{}h", secs.saturating_add(1800) / 3600)
+    } else if secs.is_multiple_of(604_800) {
+        format!("{}w", secs / 604_800)
+    } else {
+        format!("{}d", secs.saturating_add(43_200) / 86_400)
     }
 }
 
@@ -360,5 +379,36 @@ mod tests {
         assert!(session_view(&a, None, SessionState::Done, None, None)
             .age
             .is_empty());
+    }
+
+    #[test]
+    fn format_loop_interval_units() {
+        assert_eq!(format_loop_interval(1), "1s");
+        assert_eq!(format_loop_interval(30), "30s");
+        assert_eq!(format_loop_interval(59), "59s");
+        assert_eq!(format_loop_interval(60), "1m");
+        assert_eq!(format_loop_interval(600), "10m");
+        assert_eq!(format_loop_interval(900), "15m");
+        assert_eq!(format_loop_interval(3569), "59m");
+        assert_eq!(format_loop_interval(3570), "1h");
+        assert_eq!(format_loop_interval(3599), "1h");
+        assert_eq!(format_loop_interval(3600), "1h");
+        assert_eq!(format_loop_interval(10_800), "3h");
+        assert_eq!(format_loop_interval(84_599), "23h");
+        assert_eq!(format_loop_interval(84_600), "1d");
+        assert_eq!(format_loop_interval(86_400), "1d");
+        assert_eq!(format_loop_interval(172_800), "2d");
+        assert_eq!(format_loop_interval(604_800), "1w");
+        assert!(!format_loop_interval(u64::MAX).is_empty());
+
+        let a = Assignment::default();
+        let i = SessionInfo {
+            loop_active: true,
+            loop_interval_secs: Some(0),
+            ..Default::default()
+        };
+        let v = session_view(&a, Some(&i), SessionState::Running, None, None);
+        assert!(v.looping);
+        assert_eq!(v.loop_interval, None);
     }
 }

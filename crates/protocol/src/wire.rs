@@ -630,6 +630,29 @@ mod frame_tests {
     }
 
     #[test]
+    fn session_info_loop_interval_secs_is_optional_on_wire() {
+        let base = SessionInfo {
+            name: "alpha".into(),
+            status: Status::Running,
+            loop_active: true,
+            loop_interval_secs: None,
+            ..Default::default()
+        };
+        let json_none = serde_json::to_string(&base).unwrap();
+        assert!(!json_none.contains("loop_interval_secs"), "{json_none}");
+        let parsed_none: SessionInfo = serde_json::from_str(&json_none).unwrap();
+        assert_eq!(parsed_none.loop_interval_secs, None);
+
+        let with_iv = SessionInfo {
+            loop_interval_secs: Some(900),
+            ..base
+        };
+        let json_some = serde_json::to_string(&with_iv).unwrap();
+        let parsed_some: SessionInfo = serde_json::from_str(&json_some).unwrap();
+        assert_eq!(parsed_some.loop_interval_secs, Some(900));
+    }
+
+    #[test]
     fn wire_request_from_slice_matches_serde_without_content_buffer() {
         let list = br#"{"id":7,"action":"list"}"#;
         let w = WireRequest::from_slice(list).expect("list");

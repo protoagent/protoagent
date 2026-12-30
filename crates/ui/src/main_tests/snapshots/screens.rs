@@ -1340,3 +1340,102 @@ fn rail_pipelines() {
     let _ = app.handle(Msg::Session(SessionMsg::ToggleRun(p, "ddce93d4".into())));
     check("rail-pipelines-expanded", &app);
 }
+
+#[test]
+fn rail_loop_interval() {
+    let mut app = live(Screen::Home);
+    let p = app
+        .rail_cards()
+        .into_iter()
+        .find(|c| c.assignments.len() >= 6)
+        .or_else(|| {
+            app.rail_cards()
+                .into_iter()
+                .max_by_key(|c| c.assignments.len())
+        })
+        .expect("a rail card with assignments")
+        .key();
+    let ordered_ids: Vec<String> = app
+        .flat_sessions()
+        .into_iter()
+        .filter(|(pk, _)| *pk == p)
+        .map(|(_, sk)| sk.id)
+        .take(6)
+        .collect();
+    assert!(
+        ordered_ids.len() >= 6,
+        "need at least 6 sessions in the card"
+    );
+
+    let specs: [(&str, &str, bool, Option<u64>); 6] = [
+        ("Schedule 10m PRF-all", "agy", true, Some(600)),
+        ("PR review loop", "claude", true, Some(900)),
+        (
+            "Nightly regression & docs sync check",
+            "claude",
+            true,
+            Some(10_800),
+        ),
+        ("Daily digest", "agy", true, Some(86_400)),
+        ("Custom cron task", "claude", true, None),
+        ("Regular session", "claude", false, None),
+    ];
+
+    let local = NodeId::local();
+    let node = app.nodes.get_mut(&local).expect("local node");
+    let card = node
+        .home
+        .cards
+        .iter_mut()
+        .find(|c| c.key() == p)
+        .expect("rail card");
+    let infos = std::sync::Arc::make_mut(&mut node.live.daemon_status);
+
+    for (idx, (id, (title, agent, loop_active, loop_interval_secs))) in
+        ordered_ids.iter().zip(specs).enumerate()
+    {
+        if let Some(a) = card.assignments.iter_mut().find(|a| a.id == *id) {
+            a.name = title.into();
+            a.title = title.into();
+            a.agent = agent.into();
+            a.role.clear();
+        }
+        if let Some(st) = app.states.get_mut(&p) {
+            if let Some(a) = st.assignments.iter_mut().find(|a| a.id == *id) {
+                a.name = title.into();
+                a.title = title.into();
+                a.agent = agent.into();
+                a.role.clear();
+            }
+        }
+        if let Some(info) = infos
+            .iter_mut()
+            .find(|i| i.assignment_id.as_deref() == Some(id.as_str()))
+        {
+            info.loop_active = loop_active;
+            info.loop_interval_secs = loop_interval_secs;
+            info.status = protoagent_protocol::Status::Running;
+            info.idle = true;
+            info.waiting_since.clear();
+            info.waiting_msg.clear();
+        } else {
+            infos.push(protoagent_protocol::SessionInfo {
+                id: format!("loop-{idx}"),
+                name: id.clone(),
+                assignment_id: Some(id.clone()),
+                status: protoagent_protocol::Status::Running,
+                idle: true,
+                loop_active,
+                loop_interval_secs,
+                ..serde_json::from_str(r#"{"id":"","name":"","cmd":"","workdir":"","status":"running","exit_code":0,"pid":0,"started_at":""}"#).expect("minimal SessionInfo")
+            });
+        }
+    }
+
+    app.selected = Some((p.clone(), SessionKey::local(ordered_ids[0].clone())));
+    app.rail
+        .tab_colors
+        .insert(SessionKey::local(ordered_ids[1].clone()), 3);
+
+    check("rail-loop-interval", &app);
+}

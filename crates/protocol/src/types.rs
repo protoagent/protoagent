@@ -323,6 +323,9 @@ pub struct SessionInfo {
     /// a Claude Code `/loop` (cron or self-paced wakeup) is scheduled in this session
     #[serde(default, skip_serializing_if = "is_false")]
     pub loop_active: bool,
+    /// Loop periodicity in seconds when known (from cron expression or wakeup delay).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_interval_secs: Option<u64>,
     /// The colour tag the user gave the session (an index into the UI's tag palette); kept by
     /// the daemon so every client of this node shows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

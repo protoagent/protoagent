@@ -475,10 +475,13 @@ fn process_slow_job(job: &WatchdogJob, check_loop: bool) -> (bool, bool) {
         let modified = md.as_ref().and_then(|m| m.modified().ok());
         let idle = modified.and_then(|m| m.elapsed().ok()).unwrap_or_default();
         let key = (modified, md.map_or(0, |m| m.len()));
-        let on = cached_loop_scan(&s.loop_scan, key, |inc| inc.update_file(&t)).active(idle);
+        let scan = cached_loop_scan(&s.loop_scan, key, |inc| inc.update_file(&t));
+        let on = scan.active(idle);
+        let interval = scan.interval_secs(idle);
         let mut info = s.info.lock().unwrap();
-        if info.loop_active != on {
+        if info.loop_active != on || info.loop_interval_secs != interval {
             info.loop_active = on;
+            info.loop_interval_secs = interval;
             badge_changed = true;
         }
     }
@@ -555,14 +558,14 @@ fn cached_loop_scan(
     let mut guard = cache.lock().unwrap();
     if let Some((cached_key, last, _)) = guard.as_ref() {
         if *cached_key == key {
-            return *last;
+            return last.clone();
         }
     }
     let mut inc = guard
         .take()
         .map_or_else(IncrementalLoopScan::default, |(_, _, inc)| inc);
     let scan = read(&mut inc);
-    *guard = Some((key, scan, inc));
+    *guard = Some((key, scan.clone(), inc));
     scan
 }
 
@@ -654,7 +657,10 @@ mod tests {
         let cache = Ranked::new(None);
         let t0 = Some(std::time::UNIX_EPOCH);
         let looping = LoopScan::of(r#"{"name":"CronCreate","input":{"recurring":true}}"#);
-        assert_eq!(cached_loop_scan(&cache, (t0, 10), |_| looping), looping);
+        assert_eq!(
+            cached_loop_scan(&cache, (t0, 10), |_| looping.clone()),
+            looping
+        );
         let cached = cached_loop_scan(&cache, (t0, 10), |_| panic!("cached"));
         assert_eq!(cached, looping);
         assert_eq!(
@@ -760,7 +766,7 @@ mod tests {
         let sub_dir = protoagent_core::paths::claude_subagents_dir(&tr);
         std::fs::create_dir_all(&sub_dir).unwrap();
         std::fs::write(sub_dir.join("agent-1.jsonl"), b"{}\n").unwrap();
-        let line = r#"{"type":"assistant","timestamp":"t","message":{"content":[{"type":"tool_use","name":"Write","input":{"file_path":"/w/a.md"}},{"type":"tool_use","name":"CronCreate","input":{"recurring":true}}]}}"#.to_string() + "\n";
+        let line = r#"{"type":"assistant","timestamp":"t","message":{"content":[{"type":"tool_use","name":"Write","input":{"file_path":"/w/a.md"}},{"type":"tool_use","name":"CronCreate","input":{"cron":"*/15 * * * *","recurring":true}}]}}"#.to_string() + "\n";
         std::fs::write(&tr, line).unwrap();
 
         let claude_info = SessionInfo {
@@ -786,6 +792,7 @@ mod tests {
             assert_eq!(info.subagents_total, 1);
             assert_eq!(info.subagents_active, 1);
             assert!(info.loop_active);
+            assert_eq!(info.loop_interval_secs, Some(900));
         }
 
         // Appending a new file artifact triggers arts_changed on the next pass.
