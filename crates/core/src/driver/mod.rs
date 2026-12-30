@@ -6,6 +6,7 @@
 
 pub mod acp;
 pub mod common;
+pub mod guard;
 
 use crate::acp::{AcpProfileCfg, TurnRecoveryState};
 use protoagent_protocol::agent::HeadlessTransport;
