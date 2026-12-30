@@ -59,6 +59,8 @@ pub enum WindowMsg {
     CloseRequested(iced::window::Id),
     /// a window got the OS focus
     Focused(iced::window::Id),
+    /// Drag the main window from the unified macOS titlebar.
+    Drag,
     /// contextual zoom in/out for the focused window (tab if terminal/feed/editor, else window)
     ZoomFocused(i32),
     /// contextual zoom reset for the focused window
@@ -371,6 +373,7 @@ impl App {
                 self.window_focused(id);
                 Task::none()
             }
+            WindowMsg::Drag => self.os.main.map_or_else(Task::none, iced::window::drag),
             WindowMsg::ZoomFocused(delta) => {
                 self.zoom_in_window(self.os.focused, delta);
                 Task::none()
@@ -512,7 +515,8 @@ fn save_ppm(path: &str, s: &iced::window::Screenshot) {
     let _ = std::fs::write(path, out);
 }
 
-pub fn window_settings() -> iced::window::Settings {
+pub fn window_settings(unified_titlebar: bool) -> iced::window::Settings {
+    let _ = unified_titlebar;
     iced::window::Settings {
         size: iced::Size::new(1440.0, 900.0),
         icon: iced::window::icon::from_file_data(include_bytes!("../../assets/icon.png"), None)
@@ -524,6 +528,12 @@ pub fn window_settings() -> iced::window::Settings {
         platform_specific: iced::window::settings::PlatformSpecific {
             application_id: "protoagent".into(),
             ..Default::default()
+        },
+        #[cfg(target_os = "macos")]
+        platform_specific: iced::window::settings::PlatformSpecific {
+            title_hidden: unified_titlebar,
+            titlebar_transparent: unified_titlebar,
+            fullsize_content_view: unified_titlebar,
         },
         ..Default::default()
     }
