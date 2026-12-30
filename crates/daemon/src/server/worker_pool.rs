@@ -19,7 +19,7 @@ const RPC_QUEUE_CAP: usize = 256;
 
 /// Routes latency-sensitive in-memory/control RPCs to the fast pool and disk/git/network/spawn
 /// RPCs to the I/O pool. Exhaustive match so new `Request` variants are classified explicitly.
-pub(super) fn is_fast_request(req: &Request) -> bool {
+pub(crate) fn is_fast_request(req: &Request) -> bool {
     match req {
         Request::List
         | Request::Health
@@ -108,6 +108,7 @@ pub(super) fn is_fast_request(req: &Request) -> bool {
         | Request::SessionPrompt { .. }
         | Request::BlobPut { .. }
         | Request::BlobGet { .. }
+        | Request::FlushWireRing { .. }
         | Request::Attach { .. } => false,
     }
 }

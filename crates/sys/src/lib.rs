@@ -338,6 +338,25 @@ pub fn is_fd_limit_error(err: &std::io::Error) -> bool {
     matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
 }
 
+/// Opens `path` read-only with `O_NONBLOCK` and verifies it is a regular file.
+///
+/// Prevents FIFOs, sockets, and device nodes from blocking worker threads during `open()` or
+/// subsequent reads.
+pub fn open_regular_nonblocking(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Run a helper without waiting for it; reap it off-thread so it does not linger as a zombie.
 fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<()> {
     let mut child = cmd
@@ -678,5 +697,23 @@ mod tests {
         let timed_out =
             super::output_timeout(&mut slow, std::time::Duration::from_millis(80)).unwrap();
         assert!(timed_out.is_none(), "slow command should time out");
+    }
+
+    #[test]
+    fn open_regular_nonblocking_accepts_files_and_rejects_fifos() {
+        let (dir, _rm) = temp_dir("open_reg_nb");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let mut f = super::open_regular_nonblocking(&file).expect("regular file opens");
+        let mut buf = String::new();
+        std::io::Read::read_to_string(&mut f, &mut buf).unwrap();
+        assert_eq!(buf, "hello");
+
+        let fifo = dir.join("pipe.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: c_fifo is a valid NUL-terminated path with no interior NULs.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let err = super::open_regular_nonblocking(&fifo).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

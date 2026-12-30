@@ -15,6 +15,7 @@
 //! (zero `atomic_write`/`fsync` on `out-mux-<k>`).
 
 use crate::channel::SessionChannel;
+use crate::fs_workers::{BlobSpillJob, FsCallbackJob, FsPathPolicy, FsWorkers, WireFlushJob};
 use crate::lock_order::{self, Ranked};
 use crate::manager::AssignLocks;
 use crate::registry::{Registry, Session, FEED_ITEMS};
@@ -23,8 +24,8 @@ use protoagent_core::acp::TurnRecoveryState;
 use protoagent_core::driver::common::{DeltaCoalescer, TurnFingerprinter};
 use protoagent_core::driver::guard::{LoopDetector, LoopVerdict};
 use protoagent_core::driver::{
-    DriverAction, DriverCommand, HostCallResult, HostReply, SessionDriver, StartContext,
-    TurnSignal, MAX_TURN_FINGERPRINTS,
+    DriverAction, DriverCommand, HostCall, HostCallResult, HostReply, SessionDriver, SpillId,
+    StartContext, TurnSignal, MAX_TURN_FINGERPRINTS,
 };
 use protoagent_core::policy::{PermissionPolicy, PolicyContext, PolicyVerdict};
 use protoagent_core::pricing::{PricingCatalog, UsageAggregator};
@@ -33,19 +34,400 @@ use protoagent_protocol::events::{
 };
 use protoagent_protocol::{PermissionDecision, SessionControl};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Maximum queued host replies (`fs`, `terminal`, `blob` spills) in [`DriverMailbox`].
+/// Maximum queued host replies (`fs`, `terminal`) in [`DriverMailbox`].
 pub const MAX_INFLIGHT_HOST_CALLS: usize = 32;
+/// Maximum queued blob spill replies in [`DriverMailbox`] (isolated from `fs` replies).
+pub const MAX_INFLIGHT_BLOB_REPLIES: usize = MAX_CONCURRENT_SPILLS * 2;
+/// Maximum concurrent in-flight `fs/*` callbacks per session.
+pub const MAX_CONCURRENT_FS_CALLS: usize = 16;
 /// Maximum queued user commands in [`DriverMailbox`]; the only queue that returns `ERR_BUSY`.
 pub const MAX_PENDING_COMMANDS: usize = 16;
+/// Maximum buffered `EmitFeed` events held per session while blob spills are in flight.
+pub const MAX_PENDING_SPILL_EVENTS: usize = 256;
+/// Maximum estimated RAM held by one session's pending spill FIFO (4 MiB).
+pub const MAX_PENDING_SPILL_BYTES: usize = 4 << 20;
+/// Maximum concurrent in-flight blob spills per session.
+pub const MAX_CONCURRENT_SPILLS: usize = 8;
+/// Maximum raw/redacted bytes retained in RAM per session [`WireRing`] (256 KiB).
+pub const WIRE_RING_MAX_BYTES: usize = 256 << 10;
+/// Estimated per-entry heap overhead charged to [`WireRing`] so tiny frames cannot amplify RAM.
+const WIRE_FRAME_OVERHEAD_BYTES: usize = std::mem::size_of::<WireFrame>() + 32;
+/// Maximum persisted size of `{name}.wire.jsonl` on disk (2 MiB).
+pub const WIRE_DISK_MAX_BYTES: u64 = 2 << 20;
 /// Upper bound on tracked in-flight tool metadata entries for `LoopDetector` correlation.
 const MAX_TRACKED_TOOLS: usize = 64;
 /// Upper bound on re-entrant guard action passes per shard step.
 const MAX_REENTRANT_PASSES: usize = 8;
+/// Upper bound on the wire-ring stdout line accumulator.
+const WIRE_LINE_ACCUM_CAP: usize = 256 << 10;
+
+const SECRET_KEYS: [&[u8]; 8] = [
+    b"authenticate",
+    b"token",
+    b"secret",
+    b"api_key",
+    b"apikey",
+    b"authorization",
+    b"bearer",
+    b"cookie",
+];
+
+/// Zero-allocation ASCII case-insensitive byte-window scan for auth/secret keys.
+pub fn contains_secret_key_ascii(buf: &[u8]) -> bool {
+    for key in SECRET_KEYS {
+        let klen = key.len();
+        if buf.len() >= klen && buf.windows(klen).any(|w| w.eq_ignore_ascii_case(key)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_bearer_ascii(buf: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"bearer ";
+    buf.len() >= NEEDLE.len()
+        && buf
+            .windows(NEEDLE.len())
+            .any(|w| w.eq_ignore_ascii_case(NEEDLE))
+}
+
+/// Direction of a frame recorded in [`WireRing`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireDir {
+    In,
+    Out,
+}
+
+impl WireDir {
+    fn as_str(self) -> &'static str {
+        match self {
+            WireDir::In => "in",
+            WireDir::Out => "out",
+        }
+    }
+}
+
+/// One redacted wire frame stored in [`WireRing`].
+#[derive(Debug, Clone)]
+pub struct WireFrame {
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub dir: WireDir,
+    pub payload: Vec<u8>,
+}
+
+/// Per-session bounded ring buffer (`256 KiB` RAM) storing raw non-secret frames with zero JSON
+/// parsing and redacting any frame matching [`contains_secret_key_ascii`] before insertion.
+#[derive(Debug)]
+pub struct WireRing {
+    frames: VecDeque<WireFrame>,
+    total_bytes: usize,
+    max_bytes: usize,
+    disk_max_bytes: u64,
+    next_seq: u64,
+    last_flushed_seq: u64,
+}
+
+impl Default for WireRing {
+    fn default() -> Self {
+        Self::new(WIRE_RING_MAX_BYTES, WIRE_DISK_MAX_BYTES)
+    }
+}
+
+impl WireRing {
+    pub fn new(max_bytes: usize, disk_max_bytes: u64) -> Self {
+        Self {
+            frames: VecDeque::new(),
+            total_bytes: 0,
+            max_bytes,
+            disk_max_bytes,
+            next_seq: 1,
+            last_flushed_seq: 0,
+        }
+    }
+
+    /// Total payload bytes currently retained in RAM.
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Number of frames currently retained in RAM.
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    pub fn frames(&self) -> &VecDeque<WireFrame> {
+        &self.frames
+    }
+
+    /// Records one wire frame, running [`contains_secret_key_ascii`] before any JSON parse.
+    pub fn push(&mut self, dir: WireDir, raw: &[u8], ts_ms: u64) {
+        let trimmed = trim_trailing_crlf(raw);
+        if trimmed.is_empty() {
+            return;
+        }
+        let payload = if contains_secret_key_ascii(trimmed) {
+            redact_wire_frame(trimmed)
+        } else {
+            trimmed.to_vec()
+        };
+        let payload = if payload.len().saturating_add(WIRE_FRAME_OVERHEAD_BYTES) > self.max_bytes {
+            // Keep only a truncated redacted placeholder if a single frame exceeds the ring cap.
+            format!("[truncated frame: {} bytes]", payload.len()).into_bytes()
+        } else {
+            payload
+        };
+        let entry_cost = payload.len().saturating_add(WIRE_FRAME_OVERHEAD_BYTES);
+        while self.total_bytes.saturating_add(entry_cost) > self.max_bytes {
+            let Some(old) = self.frames.pop_front() else {
+                break;
+            };
+            let old_cost = old.payload.len().saturating_add(WIRE_FRAME_OVERHEAD_BYTES);
+            self.total_bytes = self.total_bytes.saturating_sub(old_cost);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry_cost);
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.frames.push_back(WireFrame {
+            seq,
+            ts_ms,
+            dir,
+            payload,
+        });
+    }
+
+    /// Configured on-disk cap in bytes.
+    pub fn disk_max_bytes(&self) -> u64 {
+        self.disk_max_bytes
+    }
+
+    /// Serializes unflushed redacted frames into an in-memory JSONL chunk without any fs I/O.
+    /// Returns `None` when there are no unflushed frames.
+    pub fn take_unflushed_chunk(&mut self) -> Option<Vec<u8>> {
+        let mut chunk = Vec::new();
+        let mut count = 0usize;
+        let mut max_seq = self.last_flushed_seq;
+
+        for frame in &self.frames {
+            if frame.seq <= self.last_flushed_seq {
+                continue;
+            }
+            let dir = frame.dir.as_str();
+            let text = String::from_utf8_lossy(&frame.payload);
+            let record = serde_json::json!({
+                "ts_ms": frame.ts_ms,
+                "dir": dir,
+                "frame": text,
+            });
+            if serde_json::to_writer(&mut chunk, &record).is_ok() {
+                chunk.push(b'\n');
+                count += 1;
+                max_seq = frame.seq;
+            }
+        }
+        if count == 0 {
+            return None;
+        }
+        self.last_flushed_seq = max_seq;
+        Some(chunk)
+    }
+
+    /// Flushes unflushed redacted frames to `path` as JSONL, capping the file at
+    /// `self.disk_max_bytes` (default `2 MiB`) by dropping oldest lines on a newline boundary.
+    pub fn flush_to_disk(&mut self, path: &Path) -> std::io::Result<usize> {
+        let Some(chunk) = self.take_unflushed_chunk() else {
+            return Ok(0);
+        };
+        let count = chunk.iter().filter(|&&b| b == b'\n').count();
+        write_wire_chunk_capped(path, &chunk, self.disk_max_bytes)?;
+        Ok(count)
+    }
+}
+
+/// Appends or compacts a serialized JSONL wire chunk at `path`, keeping at most `disk_max_bytes`
+/// on a newline boundary. Executed on `"blob-io"` in production (never on `out-mux-<k>`).
+pub fn write_wire_chunk_capped(
+    path: &Path,
+    chunk: &[u8],
+    disk_max_bytes: u64,
+) -> std::io::Result<()> {
+    if chunk.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let existing_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if existing_len.saturating_add(chunk.len() as u64) <= disk_max_bytes {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        file.write_all(chunk)?;
+        file.flush()?;
+    } else {
+        // Merge existing tail + new chunk, keeping at most `disk_max_bytes` on a line boundary.
+        let mut combined = std::fs::read(path).unwrap_or_default();
+        combined.extend_from_slice(chunk);
+        let cap = disk_max_bytes as usize;
+        let kept = if combined.len() > cap {
+            let start = combined.len() - cap;
+            let tail = &combined[start..];
+            if let Some(pos) = tail.iter().position(|&b| b == b'\n') {
+                &tail[pos + 1..]
+            } else {
+                tail
+            }
+        } else {
+            &combined[..]
+        };
+        let tmp = path.with_extension(format!("wire.tmp.{}", std::process::id()));
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(kept)?;
+        f.flush()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+    }
+    Ok(())
+}
+
+fn trim_trailing_crlf(raw: &[u8]) -> &[u8] {
+    let mut end = raw.len();
+    while end > 0 && matches!(raw[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    &raw[..end]
+}
+
+fn redact_wire_frame(raw: &[u8]) -> Vec<u8> {
+    if let Ok(mut val) = serde_json::from_slice::<Value>(raw) {
+        redact_json_value(&mut val);
+        if let Ok(bytes) = serde_json::to_vec(&val) {
+            return bytes;
+        }
+    }
+    // Non-JSON or malformed frame containing a secret key: never emit raw bytes.
+    format!(
+        "[REDACTED non-JSON frame containing secret key, {} bytes]",
+        raw.len()
+    )
+    .into_bytes()
+}
+
+fn redact_json_value(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            let is_auth_method = map
+                .get("method")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.eq_ignore_ascii_case("authenticate"));
+            // Redact `{name|key: "<secret>", value: "..."}` env/header pair shapes.
+            let secret_pair = map
+                .get("name")
+                .or_else(|| map.get("key"))
+                .and_then(Value::as_str)
+                .is_some_and(|n| contains_secret_key_ascii(n.as_bytes()));
+            for (k, v) in map.iter_mut() {
+                if (is_auth_method && k == "params") || (secret_pair && k == "value") {
+                    *v = Value::String("[REDACTED]".into());
+                } else if contains_secret_key_ascii(k.as_bytes()) {
+                    if k == "method"
+                        && v.as_str()
+                            .is_some_and(|s| s.eq_ignore_ascii_case("authenticate"))
+                    {
+                        continue;
+                    }
+                    *v = Value::String("[REDACTED]".into());
+                } else {
+                    redact_json_value(v);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                redact_json_value(item);
+            }
+        }
+        Value::String(s)
+            if contains_secret_key_ascii(s.as_bytes()) || contains_bearer_ascii(s.as_bytes()) =>
+        {
+            *s = "[REDACTED]".into();
+        }
+        _ => {}
+    }
+}
+
+fn line_triggers_wire_flush(line: &[u8]) -> bool {
+    if line.windows(6).any(|w| w == b"-32603" || w == b"-32700") {
+        return true;
+    }
+    if line.first().is_some_and(|b| *b == b'{') {
+        return serde_json::from_slice::<serde::de::IgnoredAny>(line).is_err();
+    }
+    false
+}
+
+fn estimate_event_bytes(scope_id: &Option<String>, ev: &CanonicalEvent) -> usize {
+    let scope_len = scope_id.as_ref().map_or(0, String::len);
+    let body = match ev {
+        CanonicalEvent::TextDelta { message_id, text }
+        | CanonicalEvent::ThoughtDelta { message_id, text } => {
+            message_id.as_ref().map_or(0, String::len) + text.len()
+        }
+        CanonicalEvent::User { text, attachments } => {
+            text.len()
+                + attachments
+                    .iter()
+                    .map(|b| b.preview.len() + 96)
+                    .sum::<usize>()
+        }
+        CanonicalEvent::ToolCall {
+            id,
+            kind,
+            title,
+            input,
+            patch,
+            ..
+        } => {
+            id.len()
+                + kind.len()
+                + title.len()
+                + input.to_string().len()
+                + patch.as_ref().map_or(0, String::len)
+        }
+        CanonicalEvent::ToolUpdate {
+            id,
+            output,
+            status,
+            patch,
+            ..
+        } => {
+            id.len()
+                + output.as_ref().map_or(0, String::len)
+                + status.as_ref().map_or(0, String::len)
+                + patch.as_ref().map_or(0, String::len)
+        }
+        CanonicalEvent::Notice { severity, message } => severity.len() + message.len(),
+        CanonicalEvent::Ext {
+            namespace,
+            kind,
+            payload,
+        } => namespace.len() + kind.len() + payload.get().len(),
+        _ => 256,
+    };
+    64usize.saturating_add(scope_len).saturating_add(body)
+}
 
 /// Error returned when a bounded [`DriverMailbox`] queue is full (mapped to `ERR_BUSY`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -56,14 +438,22 @@ pub struct DriverBusy {
 
 /// Priority-separated mailbox connecting external callers to a shard-owned [`SessionDriver`].
 ///
-/// Lock order: `host_replies` and `commands` are `lock_order::LEAF` and are never nested.
+/// Lock order: `blob_replies`, `host_replies`, `flush_wire_acks`, and `commands` are
+/// `lock_order::LEAF` and are never nested.
 pub struct DriverMailbox {
     /// Coalesced highest-priority shutdown signal (0 queue slots, never dropped).
     pub shutdown: AtomicBool,
     /// Coalesced latest monotonic/epoch timestamp in milliseconds (0 = none pending).
     pub pending_tick_ms: AtomicU64,
+    /// Coalesced request to flush the live redacted wire ring off-shard (`protoagent doctor`).
+    pub flush_wire: AtomicBool,
+    /// Isolated bounded queue for `"blob-io"` replies so `fs-callbacks` cannot starve spills.
+    pub blob_replies: Ranked<VecDeque<HostReply>, { lock_order::LEAF }>,
     /// Bounded host callback replies (`MAX_INFLIGHT_HOST_CALLS = 32`).
     pub host_replies: Ranked<VecDeque<HostReply>, { lock_order::LEAF }>,
+    /// Waiters notified when an explicit live wire flush completes on `"blob-io"`.
+    flush_wire_acks:
+        Ranked<Vec<crossbeam_channel::Sender<std::io::Result<()>>>, { lock_order::LEAF }>,
     /// Bounded user commands (`MAX_PENDING_COMMANDS = 16`); returns [`DriverBusy`] when full.
     pub commands: Ranked<VecDeque<DriverCommand>, { lock_order::LEAF }>,
     wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -80,7 +470,10 @@ impl DriverMailbox {
         Self {
             shutdown: AtomicBool::new(false),
             pending_tick_ms: AtomicU64::new(0),
+            flush_wire: AtomicBool::new(false),
+            blob_replies: Ranked::new(VecDeque::with_capacity(MAX_INFLIGHT_BLOB_REPLIES)),
             host_replies: Ranked::new(VecDeque::with_capacity(MAX_INFLIGHT_HOST_CALLS)),
+            flush_wire_acks: Ranked::new(Vec::new()),
             commands: Ranked::new(VecDeque::with_capacity(MAX_PENDING_COMMANDS)),
             wake: Mutex::new(None),
         }
@@ -106,6 +499,8 @@ impl DriverMailbox {
     pub fn has_pending(&self) -> bool {
         self.shutdown.load(Ordering::Acquire)
             || self.pending_tick_ms.load(Ordering::Acquire) != 0
+            || self.flush_wire.load(Ordering::Acquire)
+            || !self.blob_replies.lock().unwrap().is_empty()
             || !self.host_replies.lock().unwrap().is_empty()
             || !self.commands.lock().unwrap().is_empty()
     }
@@ -116,10 +511,32 @@ impl DriverMailbox {
         self.wake();
     }
 
+    /// Requests an off-shard wire-ring flush and notifies `done` when finished.
+    pub fn request_wire_flush_ack(&self, done: crossbeam_channel::Sender<std::io::Result<()>>) {
+        self.flush_wire_acks.lock().unwrap().push(done);
+        self.flush_wire.store(true, Ordering::Release);
+        self.wake();
+    }
+
     /// Schedules a timer tick at `now_ms` (coalesced atomic, never blocked by full `commands`).
     pub fn request_tick(&self, now_ms: u64) {
         self.pending_tick_ms.store(now_ms.max(1), Ordering::Release);
         self.wake();
+    }
+
+    /// Enqueues a blob reply into the isolated `blob_replies` queue (`MAX_INFLIGHT_BLOB_REPLIES`).
+    pub fn push_blob_reply(&self, reply: HostReply) -> Result<(), DriverBusy> {
+        {
+            let mut q = self.blob_replies.lock().unwrap();
+            if q.len() >= MAX_INFLIGHT_BLOB_REPLIES {
+                return Err(DriverBusy {
+                    queue: "blob_replies",
+                });
+            }
+            q.push_back(reply);
+        }
+        self.wake();
+        Ok(())
     }
 
     /// Enqueues a host reply into the reserved `host_replies` queue (`MAX_INFLIGHT_HOST_CALLS`).
@@ -178,6 +595,32 @@ struct TrackedTool {
     normalized_input: String,
 }
 
+/// Ordered entry in the per-session spill barrier FIFO.
+///
+/// Holds each in-flight `SpillBlob` at its exact original stream position alongside subsequent
+/// `Feed` and `Turn` items so multi-spill reordering and premature `Turn` signals cannot happen.
+enum PendingSpillItem {
+    SpillBarrier {
+        spill_id: SpillId,
+        resolved: Option<Vec<(Option<String>, CanonicalEvent)>>,
+    },
+    Feed {
+        scope_id: Option<String>,
+        event: Box<CanonicalEvent>,
+    },
+    Turn(TurnSignal),
+}
+
+#[derive(Default)]
+struct EvalOut {
+    followup_cmds: Vec<DriverCommand>,
+    prompt_events: Vec<String>,
+    synthetic_events: Vec<(Option<String>, CanonicalEvent)>,
+    recovery_dirty: bool,
+    flush_log: bool,
+    flush_wire: bool,
+}
+
 /// Single-owner runtime wrapping a [`SessionDriver`] and its [`SessionChannel`] on `out-mux-<k>`.
 pub struct DriverRuntime {
     driver: Box<dyn SessionDriver>,
@@ -201,6 +644,16 @@ pub struct DriverRuntime {
     scratch: Vec<u8>,
     actions_buf: Vec<DriverAction>,
     coalesced_buf: Vec<(Option<String>, CanonicalEvent)>,
+    fs_workers: Option<Arc<FsWorkers>>,
+    fs_policy: Option<FsPathPolicy>,
+    in_flight_fs_calls: usize,
+    in_flight_spills: HashSet<SpillId>,
+    pending_spill_fifo: VecDeque<PendingSpillItem>,
+    pending_spill_bytes: usize,
+    wire_ring: WireRing,
+    wire_log_path: Option<PathBuf>,
+    wire_line_buf: Vec<u8>,
+    wire_discard_line: bool,
     start_ctx: StartContext,
     started: bool,
     shutdown_done: bool,
@@ -216,6 +669,9 @@ pub struct DriverRuntimeInit {
     pub pricing: PricingCatalog,
     pub max_usd: Option<f64>,
     pub model_name: String,
+    pub fs_workers: Option<Arc<FsWorkers>>,
+    pub fs_policy: Option<FsPathPolicy>,
+    pub wire_log_path: Option<PathBuf>,
 }
 
 impl DriverRuntime {
@@ -243,10 +699,104 @@ impl DriverRuntime {
             scratch: Vec::with_capacity(8 * 1024),
             actions_buf: Vec::new(),
             coalesced_buf: Vec::new(),
+            fs_workers: init.fs_workers,
+            fs_policy: init.fs_policy,
+            in_flight_fs_calls: 0,
+            in_flight_spills: HashSet::new(),
+            pending_spill_fifo: VecDeque::new(),
+            pending_spill_bytes: 0,
+            wire_ring: WireRing::default(),
+            wire_log_path: init.wire_log_path,
+            wire_line_buf: Vec::new(),
+            wire_discard_line: false,
             start_ctx: init.start_ctx,
             started: false,
             shutdown_done: false,
         }
+    }
+
+    /// Flushes redacted [`WireRing`] frames to `self.wire_log_path` when configured.
+    pub fn flush_wire_ring(&mut self) -> std::io::Result<usize> {
+        let Some(path) = self.wire_log_path.as_deref() else {
+            return Ok(0);
+        };
+        self.wire_ring.flush_to_disk(path)
+    }
+
+    /// Extracts `(wire_log_path, WireRing, fs_workers)` so a deferred exit reaper can flush
+    /// off-shard on crash exit without blocking `out-mux-<k>`.
+    pub(crate) fn take_wire_ring(&mut self) -> Option<(PathBuf, WireRing, Option<Arc<FsWorkers>>)> {
+        let path = self.wire_log_path.take()?;
+        let ring = std::mem::take(&mut self.wire_ring);
+        Some((path, ring, self.fs_workers.clone()))
+    }
+
+    /// Submits any unflushed wire-ring bytes to `"blob-io"` (zero blocking fs I/O on shard).
+    /// Falls back to inline write only when `fs_workers` is `None` (unit tests).
+    fn submit_wire_flush(&mut self, acks: Vec<crossbeam_channel::Sender<std::io::Result<()>>>) {
+        let Some(path) = self.wire_log_path.clone() else {
+            for tx in acks {
+                let _ = tx.send(Ok(()));
+            }
+            return;
+        };
+        let Some(chunk) = self.wire_ring.take_unflushed_chunk() else {
+            for tx in acks {
+                let _ = tx.send(Ok(()));
+            }
+            return;
+        };
+        let disk_max_bytes = self.wire_ring.disk_max_bytes();
+        if let Some(workers) = self.fs_workers.as_ref() {
+            let err_acks = acks.clone();
+            if let Err(e) = workers.blob_io.try_submit_wire_flush(WireFlushJob {
+                path,
+                chunk,
+                disk_max_bytes,
+                done: acks,
+            }) {
+                dwarn!("daemon", "wire ring off-shard flush submit failed: {e}");
+                for tx in err_acks {
+                    let _ = tx.send(Err(std::io::Error::other(e.to_string())));
+                }
+            }
+        } else {
+            let res = write_wire_chunk_capped(&path, &chunk, disk_max_bytes);
+            if let Err(ref e) = res {
+                dwarn!("daemon", "wire ring flush failed: {e}");
+            }
+            for tx in acks {
+                let err_res = res
+                    .as_ref()
+                    .map(|&()| ())
+                    .map_err(|e| std::io::Error::new(e.kind(), e.to_string()));
+                let _ = tx.send(err_res);
+            }
+        }
+    }
+
+    /// Records a process exit code, flushing [`WireRing`] to disk on non-zero crash exits.
+    pub fn on_exit(&mut self, exit_code: i32) {
+        if exit_code != 0 {
+            if let Err(e) = self.flush_wire_ring() {
+                dwarn!("daemon", "wire ring flush on exit {exit_code} failed: {e}");
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn wire_ring(&self) -> &WireRing {
+        &self.wire_ring
+    }
+
+    #[cfg(test)]
+    pub fn pending_spill_len(&self) -> usize {
+        self.pending_spill_fifo.len()
+    }
+
+    #[cfg(test)]
+    pub fn in_flight_spill_len(&self) -> usize {
+        self.in_flight_spills.len()
     }
 
     pub fn mailbox(&self) -> &Arc<DriverMailbox> {
@@ -291,14 +841,89 @@ impl DriverRuntime {
             self.process_actions(session, reg, assign_lock);
         }
 
-        // 2. Host replies (never starved by full user commands).
+        // 2a. Isolated blob spill replies (never starved by fs-callbacks).
+        let blob_replies: Vec<HostReply> = {
+            let mut q = self.mailbox.blob_replies.lock().unwrap();
+            q.drain(..).collect()
+        };
+        for reply in blob_replies {
+            let spill_id = match &reply {
+                HostReply::BlobPersisted { spill_id, .. }
+                | HostReply::BlobFailed { spill_id, .. } => *spill_id,
+                _ => continue,
+            };
+            if !self.in_flight_spills.remove(&spill_id) {
+                continue;
+            }
+            let mut reply_actions = Vec::new();
+            self.driver.on_host_reply(reply, &mut reply_actions);
+            let mut resolved_events = Vec::new();
+            let mut other_actions = Vec::new();
+            for act in reply_actions {
+                match act {
+                    DriverAction::EmitFeed { scope_id, event } => {
+                        resolved_events.push((scope_id, event));
+                    }
+                    other => other_actions.push(other),
+                }
+            }
+            let mut placed = false;
+            for item in &mut self.pending_spill_fifo {
+                if let PendingSpillItem::SpillBarrier {
+                    spill_id: bid,
+                    resolved,
+                } = item
+                {
+                    if *bid == spill_id && resolved.is_none() {
+                        *resolved = Some(resolved_events.clone());
+                        placed = true;
+                        break;
+                    }
+                }
+            }
+            if !placed {
+                for (scope_id, event) in resolved_events {
+                    other_actions.push(DriverAction::EmitFeed { scope_id, event });
+                }
+            }
+            self.drain_ready_spill_prefix(session, reg, assign_lock);
+            if !other_actions.is_empty() {
+                self.actions_buf.extend(other_actions);
+                self.process_actions(session, reg, assign_lock);
+            }
+        }
+
+        // 2b. Host fs/terminal replies (never starved by full user commands).
         let replies: Vec<HostReply> = {
             let mut q = self.mailbox.host_replies.lock().unwrap();
             q.drain(..).collect()
         };
         for reply in replies {
+            if matches!(reply, HostReply::Fs { .. }) {
+                self.in_flight_fs_calls = self.in_flight_fs_calls.saturating_sub(1);
+            }
+            let skip_stale = match &reply {
+                HostReply::BlobPersisted { spill_id, .. }
+                | HostReply::BlobFailed { spill_id, .. } => !self.in_flight_spills.remove(spill_id),
+                HostReply::Fs { .. } | HostReply::Terminal { .. } => false,
+            };
+            if skip_stale {
+                continue;
+            }
             self.driver.on_host_reply(reply, &mut self.actions_buf);
             self.process_actions(session, reg, assign_lock);
+        }
+
+        // 2c. Explicit live wire-ring flush requested by `protoagent doctor`.
+        if self.mailbox.flush_wire.swap(false, Ordering::AcqRel) {
+            let acks: Vec<_> = self
+                .mailbox
+                .flush_wire_acks
+                .lock()
+                .unwrap()
+                .drain(..)
+                .collect();
+            self.submit_wire_flush(acks);
         }
 
         // 3. Coalesced timer tick.
@@ -339,8 +964,50 @@ impl DriverRuntime {
         assign_lock: &AssignLocks,
     ) {
         self.ensure_started(session, reg, assign_lock);
+        self.record_stdout_wire(data, now_unix_ms());
         self.driver.on_stdout(data, &mut self.actions_buf);
         self.process_actions(session, reg, assign_lock);
+    }
+
+    fn record_stdout_wire(&mut self, data: &[u8], ts_ms: u64) {
+        let mut flush_needed = false;
+        let mut start = 0usize;
+        for (i, &b) in data.iter().enumerate() {
+            if b == b'\n' {
+                if self.wire_discard_line {
+                    self.wire_discard_line = false;
+                    self.wire_line_buf.clear();
+                } else {
+                    let seg = &data[start..i];
+                    if self.wire_line_buf.len().saturating_add(seg.len()) <= WIRE_LINE_ACCUM_CAP {
+                        self.wire_line_buf.extend_from_slice(seg);
+                        if line_triggers_wire_flush(&self.wire_line_buf) {
+                            flush_needed = true;
+                        }
+                        self.wire_ring.push(WireDir::In, &self.wire_line_buf, ts_ms);
+                    } else {
+                        // Valid oversized lines (e.g. normal blob spills) omit the ring frame
+                        // without triggering a disk flush.
+                        self.wire_ring
+                            .push(WireDir::In, b"[oversized wire frame omitted]", ts_ms);
+                    }
+                    self.wire_line_buf.clear();
+                }
+                start = i + 1;
+            }
+        }
+        if start < data.len() && !self.wire_discard_line {
+            let rem = &data[start..];
+            if self.wire_line_buf.len().saturating_add(rem.len()) <= WIRE_LINE_ACCUM_CAP {
+                self.wire_line_buf.extend_from_slice(rem);
+            } else {
+                self.wire_line_buf.clear();
+                self.wire_discard_line = true;
+            }
+        }
+        if flush_needed {
+            self.submit_wire_flush(Vec::new());
+        }
     }
 
     /// Requests graceful shutdown on EOF / shard exit if not already run.
@@ -350,9 +1017,248 @@ impl DriverRuntime {
         reg: &Registry,
         assign_lock: &AssignLocks,
     ) {
+        if !self.in_flight_spills.is_empty() {
+            self.fail_all_in_flight_spills(
+                "session ended before blob persisted",
+                session,
+                reg,
+                assign_lock,
+            );
+        }
         if !self.shutdown_done {
             self.shutdown_done = true;
             self.driver.on_shutdown(&mut self.actions_buf);
+            self.process_actions(session, reg, assign_lock);
+        }
+    }
+
+    fn push_pending_spill_event(
+        &mut self,
+        scope_id: Option<String>,
+        event: CanonicalEvent,
+    ) -> Result<(), Box<(Option<String>, CanonicalEvent)>> {
+        // Coalesce adjacent TextDelta / ThoughtDelta with matching (scope_id, message_id).
+        if let Some(PendingSpillItem::Feed {
+            scope_id: last_scope,
+            event: last_ev,
+        }) = self.pending_spill_fifo.back_mut()
+        {
+            if *last_scope == scope_id {
+                match (last_ev.as_mut(), &event) {
+                    (
+                        CanonicalEvent::TextDelta {
+                            message_id: id_a,
+                            text: text_a,
+                        },
+                        CanonicalEvent::TextDelta {
+                            message_id: id_b,
+                            text: text_b,
+                        },
+                    )
+                    | (
+                        CanonicalEvent::ThoughtDelta {
+                            message_id: id_a,
+                            text: text_a,
+                        },
+                        CanonicalEvent::ThoughtDelta {
+                            message_id: id_b,
+                            text: text_b,
+                        },
+                    ) if id_a == id_b => {
+                        let added = text_b.len();
+                        if self.pending_spill_bytes.saturating_add(added) <= MAX_PENDING_SPILL_BYTES
+                        {
+                            text_a.push_str(text_b);
+                            self.pending_spill_bytes =
+                                self.pending_spill_bytes.saturating_add(added);
+                            return Ok(());
+                        }
+                        return Err(Box::new((scope_id, event)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let est = estimate_event_bytes(&scope_id, &event);
+        if self.pending_spill_fifo.len() >= MAX_PENDING_SPILL_EVENTS
+            || self.pending_spill_bytes.saturating_add(est) > MAX_PENDING_SPILL_BYTES
+        {
+            return Err(Box::new((scope_id, event)));
+        }
+        self.pending_spill_bytes = self.pending_spill_bytes.saturating_add(est);
+        self.pending_spill_fifo.push_back(PendingSpillItem::Feed {
+            scope_id,
+            event: Box::new(event),
+        });
+        Ok(())
+    }
+
+    fn apply_turn_signal(&mut self, sig: &TurnSignal, recovery_dirty: &mut bool) {
+        match sig {
+            TurnSignal::Started => {
+                self.pending_turn_text.clear();
+                self.pending_turn_tools.clear();
+                self.loop_detector.on_turn_start();
+                self.loop_aborted = false;
+                self.budget_exceeded = false;
+                self.recovery.in_progress_turn = true;
+                *recovery_dirty = true;
+            }
+            TurnSignal::Ended { .. } => {
+                if self.recovery.in_progress_turn
+                    || !self.pending_turn_text.is_empty()
+                    || !self.pending_turn_tools.is_empty()
+                {
+                    self.push_turn_fingerprint();
+                    self.recovery.in_progress_turn = false;
+                    *recovery_dirty = true;
+                }
+            }
+        }
+    }
+
+    /// Drains the leading ready items from `pending_spill_fifo`, stopping at the first unresolved
+    /// [`PendingSpillItem::SpillBarrier`] so multi-spill and `Turn` order stay exact.
+    fn drain_ready_spill_prefix(
+        &mut self,
+        session: &Arc<Session>,
+        reg: &Registry,
+        assign_lock: &AssignLocks,
+    ) {
+        let mut ready = Vec::new();
+        while let Some(front) = self.pending_spill_fifo.front() {
+            match front {
+                PendingSpillItem::SpillBarrier { resolved: None, .. } => break,
+                _ => {
+                    if let Some(item) = self.pending_spill_fifo.pop_front() {
+                        ready.push(item);
+                    }
+                }
+            }
+        }
+        if self.pending_spill_fifo.is_empty() {
+            self.pending_spill_bytes = 0;
+        }
+        if ready.is_empty() {
+            return;
+        }
+
+        let ts_ms = now_unix_ms();
+        let mut eval = EvalOut::default();
+        let mut turn_signals = Vec::new();
+
+        self.coalescer.flush(&mut self.coalesced_buf);
+        let mut batch = std::mem::take(&mut self.coalesced_buf);
+
+        for item in ready {
+            match item {
+                PendingSpillItem::SpillBarrier {
+                    resolved: Some(events),
+                    ..
+                } => {
+                    for (scope, ev) in events {
+                        self.coalescer.push(scope, ev, &mut batch);
+                    }
+                }
+                PendingSpillItem::SpillBarrier { resolved: None, .. } => {}
+                PendingSpillItem::Feed { scope_id, event } => {
+                    self.coalescer.push(scope_id, *event, &mut batch);
+                }
+                PendingSpillItem::Turn(sig) => {
+                    self.coalescer.flush(&mut batch);
+                    if !batch.is_empty() {
+                        self.evaluate_events(&mut batch, &mut eval);
+                        batch.append(&mut eval.synthetic_events);
+                        self.coalesced_buf = batch;
+                        self.commit_burst(session, ts_ms, eval.flush_log);
+                        batch = Vec::new();
+                        eval.flush_log = false;
+                    }
+                    self.apply_turn_signal(&sig, &mut eval.recovery_dirty);
+                    turn_signals.push(sig);
+                }
+            }
+        }
+        self.coalescer.flush(&mut batch);
+
+        if !batch.is_empty() {
+            self.evaluate_events(&mut batch, &mut eval);
+            batch.append(&mut eval.synthetic_events);
+            self.coalesced_buf = batch;
+            self.commit_burst(session, ts_ms, eval.flush_log);
+        }
+        if eval.flush_wire {
+            self.submit_wire_flush(Vec::new());
+        }
+        if eval.recovery_dirty {
+            *session.turn_recovery.lock().unwrap() = self.recovery.clone();
+            reg.persist();
+        }
+        for msg in eval.prompt_events {
+            if session.on_turn(Event::Prompt(Asker::Main, msg)) {
+                reg.notify();
+            }
+        }
+        for sig in turn_signals {
+            let changed = match sig {
+                TurnSignal::Started => session.on_turn(Event::Submit),
+                TurnSignal::Ended { stop_reason } => session.on_turn(Event::TurnEnd(stop_reason)),
+            };
+            if changed {
+                reg.notify();
+            }
+        }
+        if !eval.followup_cmds.is_empty() {
+            for cmd in eval.followup_cmds {
+                self.driver.on_command(cmd, &mut self.actions_buf);
+            }
+            self.process_actions(session, reg, assign_lock);
+        }
+    }
+
+    fn fail_all_in_flight_spills(
+        &mut self,
+        reason: &str,
+        session: &Arc<Session>,
+        reg: &Registry,
+        assign_lock: &AssignLocks,
+    ) {
+        let ids: Vec<SpillId> = self.in_flight_spills.drain().collect();
+        let mut other_actions = Vec::new();
+        for spill_id in ids {
+            let mut reply_actions = Vec::new();
+            self.driver.on_host_reply(
+                HostReply::BlobFailed {
+                    spill_id,
+                    reason: reason.to_string(),
+                },
+                &mut reply_actions,
+            );
+            let mut resolved_events = Vec::new();
+            for act in reply_actions {
+                match act {
+                    DriverAction::EmitFeed { scope_id, event } => {
+                        resolved_events.push((scope_id, event));
+                    }
+                    other => other_actions.push(other),
+                }
+            }
+            for item in &mut self.pending_spill_fifo {
+                if let PendingSpillItem::SpillBarrier {
+                    spill_id: bid,
+                    resolved,
+                } = item
+                {
+                    if *bid == spill_id && resolved.is_none() {
+                        *resolved = Some(resolved_events);
+                        break;
+                    }
+                }
+            }
+        }
+        self.drain_ready_spill_prefix(session, reg, assign_lock);
+        if !other_actions.is_empty() {
+            self.actions_buf.extend(other_actions);
             self.process_actions(session, reg, assign_lock);
         }
     }
@@ -400,12 +1306,14 @@ impl DriverRuntime {
     fn evaluate_events(
         &mut self,
         batch: &mut [(Option<String>, CanonicalEvent)],
-        followup_cmds: &mut Vec<DriverCommand>,
-        prompt_events: &mut Vec<String>,
-        synthetic_events: &mut Vec<(Option<String>, CanonicalEvent)>,
-        recovery_dirty: &mut bool,
-        flush_log: &mut bool,
+        out: &mut EvalOut,
     ) {
+        let followup_cmds = &mut out.followup_cmds;
+        let prompt_events = &mut out.prompt_events;
+        let synthetic_events = &mut out.synthetic_events;
+        let recovery_dirty = &mut out.recovery_dirty;
+        let flush_log = &mut out.flush_log;
+        let flush_wire = &mut out.flush_wire;
         for (_, ev) in batch.iter_mut() {
             if is_semantic_boundary(ev) {
                 *flush_log = true;
@@ -593,6 +1501,19 @@ impl DriverRuntime {
                 CanonicalEvent::FeedReset { .. } | CanonicalEvent::TurnReplace { .. } => {
                     *recovery_dirty = true;
                 }
+                CanonicalEvent::Notice { message, .. } => {
+                    let lower_parse = message
+                        .as_bytes()
+                        .windows(11)
+                        .any(|w| w.eq_ignore_ascii_case(b"parse error"))
+                        || message
+                            .as_bytes()
+                            .windows(9)
+                            .any(|w| w.eq_ignore_ascii_case(b"malformed"));
+                    if lower_parse {
+                        *flush_wire = true;
+                    }
+                }
                 _ => {}
             }
         }
@@ -612,6 +1533,7 @@ impl DriverRuntime {
         let mut prompt_events: Vec<String> = Vec::new();
         let mut recovery_dirty = false;
         let mut flush_log = false;
+        let mut flush_wire = false;
 
         self.coalesced_buf.clear();
 
@@ -632,89 +1554,238 @@ impl DriverRuntime {
                         is_control_reply,
                     } => stdin_writes.push((bytes, is_control_reply)),
                     DriverAction::EmitFeed { scope_id, event } => {
-                        self.coalescer
-                            .push(scope_id, event, &mut self.coalesced_buf);
+                        if !self.pending_spill_fifo.is_empty() {
+                            if let Err(rej) = self.push_pending_spill_event(scope_id, event) {
+                                let (rej_scope, rej_event) = *rej;
+                                // Lossless overflow: fail & drain queued items in order first,
+                                // then process the triggering event instead of dropping it.
+                                self.fail_all_in_flight_spills(
+                                    "pending spill buffer limit exceeded",
+                                    session,
+                                    reg,
+                                    assign_lock,
+                                );
+                                self.coalescer
+                                    .push(rej_scope, rej_event, &mut self.coalesced_buf);
+                            }
+                        } else {
+                            self.coalescer
+                                .push(scope_id, event, &mut self.coalesced_buf);
+                        }
                     }
                     DriverAction::Turn(sig) => {
-                        // Flush and evaluate preceding feed events before applying Turn signals
-                        // so replay events emitted before `Started` never leak into the new turn,
-                        // and turn output emitted before `Ended` is recorded in its fingerprint.
-                        self.coalescer.flush(&mut self.coalesced_buf);
-                        if !self.coalesced_buf.is_empty() {
-                            let mut batch = std::mem::take(&mut self.coalesced_buf);
-                            self.evaluate_events(
-                                &mut batch,
-                                &mut followup_cmds,
-                                &mut prompt_events,
-                                &mut synthetic_events,
-                                &mut recovery_dirty,
-                                &mut flush_log,
-                            );
-                            pass_events.extend(batch);
-                        }
-                        match &sig {
-                            TurnSignal::Started => {
-                                self.pending_turn_text.clear();
-                                self.pending_turn_tools.clear();
-                                self.loop_detector.on_turn_start();
-                                self.loop_aborted = false;
-                                self.budget_exceeded = false;
-                                self.recovery.in_progress_turn = true;
-                                recovery_dirty = true;
+                        if !self.pending_spill_fifo.is_empty() {
+                            if self.pending_spill_fifo.len() >= MAX_PENDING_SPILL_EVENTS {
+                                self.fail_all_in_flight_spills(
+                                    "pending spill buffer limit exceeded",
+                                    session,
+                                    reg,
+                                    assign_lock,
+                                );
+                                self.apply_turn_signal(&sig, &mut recovery_dirty);
+                                turn_signals.push(sig);
+                            } else {
+                                self.pending_spill_bytes =
+                                    self.pending_spill_bytes.saturating_add(64);
+                                self.pending_spill_fifo
+                                    .push_back(PendingSpillItem::Turn(sig));
                             }
-                            TurnSignal::Ended { .. } => {
-                                if self.recovery.in_progress_turn
-                                    || !self.pending_turn_text.is_empty()
-                                    || !self.pending_turn_tools.is_empty()
-                                {
-                                    self.push_turn_fingerprint();
-                                    self.recovery.in_progress_turn = false;
-                                    recovery_dirty = true;
-                                }
+                        } else {
+                            // Flush and evaluate preceding feed events before applying Turn signals
+                            // so replay events emitted before `Started` never leak into the new
+                            // turn, and turn output emitted before `Ended` is recorded in its
+                            // fingerprint.
+                            self.coalescer.flush(&mut self.coalesced_buf);
+                            if !self.coalesced_buf.is_empty() {
+                                let mut batch = std::mem::take(&mut self.coalesced_buf);
+                                let mut eval = EvalOut {
+                                    recovery_dirty,
+                                    flush_log,
+                                    flush_wire,
+                                    ..EvalOut::default()
+                                };
+                                self.evaluate_events(&mut batch, &mut eval);
+                                followup_cmds.append(&mut eval.followup_cmds);
+                                prompt_events.append(&mut eval.prompt_events);
+                                synthetic_events.append(&mut eval.synthetic_events);
+                                recovery_dirty = eval.recovery_dirty;
+                                flush_log = eval.flush_log;
+                                flush_wire = eval.flush_wire;
+                                pass_events.extend(batch);
                             }
+                            self.apply_turn_signal(&sig, &mut recovery_dirty);
+                            turn_signals.push(sig);
                         }
-                        turn_signals.push(sig);
                     }
                     DriverAction::SessionId(sid) => session_ids.push(sid),
                     DriverAction::CloseStdin => close_stdin = true,
-                    DriverAction::SpillBlob { spill_id, .. } => {
-                        // Wave 1B introduces dedicated `blob-io` + `BlobStore`; reply immediately
-                        // so the driver never stalls waiting on an unimplemented spill worker.
-                        followup_replies.push(HostReply::BlobFailed {
-                            spill_id,
-                            reason: "blob store is not enabled yet (Wave 1B)".into(),
-                        });
-                    }
-                    DriverAction::HostCall { id, req } => {
-                        // Wave 1B/3 wire `fs-callbacks` and sandboxed `terminal/*`.
-                        let res = HostCallResult::Err {
-                            code: -32601,
-                            message: "host callbacks are not enabled yet".into(),
-                        };
-                        let reply = match req {
-                            protoagent_core::driver::HostCall::Terminal { .. } => {
-                                HostReply::Terminal { id, res }
+                    DriverAction::SpillBlob {
+                        spill_id,
+                        mime,
+                        preview,
+                        bytes,
+                    } => {
+                        // Commit any events emitted before this SpillBlob so the barrier sits at
+                        // the exact stream position.
+                        if self.pending_spill_fifo.is_empty() {
+                            self.coalescer.flush(&mut self.coalesced_buf);
+                            if !self.coalesced_buf.is_empty() {
+                                let mut batch = std::mem::take(&mut self.coalesced_buf);
+                                let mut eval = EvalOut {
+                                    recovery_dirty,
+                                    flush_log,
+                                    flush_wire,
+                                    ..EvalOut::default()
+                                };
+                                self.evaluate_events(&mut batch, &mut eval);
+                                followup_cmds.append(&mut eval.followup_cmds);
+                                prompt_events.append(&mut eval.prompt_events);
+                                synthetic_events.append(&mut eval.synthetic_events);
+                                recovery_dirty = eval.recovery_dirty;
+                                flush_log = eval.flush_log;
+                                flush_wire = eval.flush_wire;
+                                pass_events.extend(batch);
+                                self.coalesced_buf = std::mem::take(&mut pass_events);
+                                self.commit_burst(session, ts_ms, flush_log);
+                                flush_log = false;
                             }
-                            protoagent_core::driver::HostCall::FsReadTextFile { .. }
-                            | protoagent_core::driver::HostCall::FsWriteTextFile { .. } => {
-                                HostReply::Fs { id, res }
+                        }
+                        if self.in_flight_spills.len() >= MAX_CONCURRENT_SPILLS {
+                            let reply = HostReply::BlobFailed {
+                                spill_id,
+                                reason: format!(
+                                    "too many concurrent blob spills (limit {MAX_CONCURRENT_SPILLS})"
+                                ),
+                            };
+                            if self.pending_spill_fifo.is_empty() {
+                                followup_replies.push(reply);
+                            } else {
+                                let mut ra = Vec::new();
+                                self.driver.on_host_reply(reply, &mut ra);
+                                let mut feed_evs = Vec::new();
+                                for a in ra {
+                                    match a {
+                                        DriverAction::EmitFeed { scope_id, event } => {
+                                            feed_evs.push((scope_id, event));
+                                        }
+                                        other => self.actions_buf.push(other),
+                                    }
+                                }
+                                self.pending_spill_fifo
+                                    .push_back(PendingSpillItem::SpillBarrier {
+                                        spill_id,
+                                        resolved: Some(feed_evs),
+                                    });
                             }
-                        };
-                        followup_replies.push(reply);
+                        } else if let Some(workers) = self.fs_workers.as_ref() {
+                            let job = BlobSpillJob {
+                                session: session.name.clone(),
+                                spill_id,
+                                mime,
+                                preview,
+                                bytes,
+                                mailbox: Arc::clone(&self.mailbox),
+                            };
+                            match workers.blob_io.try_submit(job) {
+                                Ok(()) => {
+                                    self.in_flight_spills.insert(spill_id);
+                                    self.pending_spill_bytes =
+                                        self.pending_spill_bytes.saturating_add(64);
+                                    self.pending_spill_fifo.push_back(
+                                        PendingSpillItem::SpillBarrier {
+                                            spill_id,
+                                            resolved: None,
+                                        },
+                                    );
+                                }
+                                Err(e) => {
+                                    followup_replies.push(HostReply::BlobFailed {
+                                        spill_id,
+                                        reason: e.to_string(),
+                                    });
+                                }
+                            }
+                        } else {
+                            followup_replies.push(HostReply::BlobFailed {
+                                spill_id,
+                                reason: "blob store worker is not configured".into(),
+                            });
+                        }
                     }
+                    DriverAction::HostCall { id, req } => match req {
+                        HostCall::Terminal { .. } => {
+                            followup_replies.push(HostReply::Terminal {
+                                id,
+                                res: HostCallResult::Err {
+                                    code: -32601,
+                                    message: "terminal callbacks are not enabled yet".into(),
+                                },
+                            });
+                        }
+                        HostCall::FsReadTextFile { .. } | HostCall::FsWriteTextFile { .. } => {
+                            if self.in_flight_fs_calls >= MAX_CONCURRENT_FS_CALLS {
+                                followup_replies.push(HostReply::Fs {
+                                    id,
+                                    res: HostCallResult::Err {
+                                        code: -32603,
+                                        message: format!(
+                                            "too many concurrent fs callbacks (limit {MAX_CONCURRENT_FS_CALLS})"
+                                        ),
+                                    },
+                                });
+                            } else if let (Some(workers), Some(policy)) =
+                                (self.fs_workers.as_ref(), self.fs_policy.as_ref())
+                            {
+                                let job = FsCallbackJob {
+                                    id,
+                                    req,
+                                    policy: policy.clone(),
+                                    mailbox: Arc::clone(&self.mailbox),
+                                };
+                                match workers.fs_callbacks.try_submit(job) {
+                                    Ok(()) => {
+                                        self.in_flight_fs_calls =
+                                            self.in_flight_fs_calls.saturating_add(1);
+                                    }
+                                    Err(e) => {
+                                        followup_replies.push(HostReply::Fs {
+                                            id,
+                                            res: HostCallResult::Err {
+                                                code: -32603,
+                                                message: e.to_string(),
+                                            },
+                                        });
+                                    }
+                                }
+                            } else {
+                                followup_replies.push(HostReply::Fs {
+                                    id,
+                                    res: HostCallResult::Err {
+                                        code: -32601,
+                                        message: "host callbacks are not enabled yet".into(),
+                                    },
+                                });
+                            }
+                        }
+                    },
                 }
             }
             self.coalescer.flush(&mut self.coalesced_buf);
             if !self.coalesced_buf.is_empty() {
                 let mut batch = std::mem::take(&mut self.coalesced_buf);
-                self.evaluate_events(
-                    &mut batch,
-                    &mut followup_cmds,
-                    &mut prompt_events,
-                    &mut synthetic_events,
-                    &mut recovery_dirty,
-                    &mut flush_log,
-                );
+                let mut eval = EvalOut {
+                    recovery_dirty,
+                    flush_log,
+                    flush_wire,
+                    ..EvalOut::default()
+                };
+                self.evaluate_events(&mut batch, &mut eval);
+                followup_cmds.append(&mut eval.followup_cmds);
+                prompt_events.append(&mut eval.prompt_events);
+                synthetic_events.append(&mut eval.synthetic_events);
+                recovery_dirty = eval.recovery_dirty;
+                flush_log = eval.flush_log;
+                flush_wire = eval.flush_wire;
                 pass_events.extend(batch);
             }
 
@@ -743,6 +1814,10 @@ impl DriverRuntime {
             self.commit_burst(session, ts_ms, flush_log);
         }
 
+        if flush_wire {
+            self.submit_wire_flush(Vec::new());
+        }
+
         // Coalesced off-shard TurnRecoveryState persistence (zero atomic_write/fsync on shard).
         if recovery_dirty {
             *session.turn_recovery.lock().unwrap() = self.recovery.clone();
@@ -752,6 +1827,7 @@ impl DriverRuntime {
         // Non-log side effects outside `session.log`.
         let mut refused_prompt_err: Option<String> = None;
         for (bytes, is_control_reply) in stdin_writes {
+            self.wire_ring.push(WireDir::Out, &bytes, ts_ms);
             if let Err(e) = self.channel.write_stdin(&bytes, is_control_reply) {
                 dwarn!(
                     "daemon",
@@ -1108,6 +2184,9 @@ mod tests {
             pricing: PricingCatalog::default(),
             max_usd,
             model_name: "gemini-2.5-pro".into(),
+            fs_workers: None,
+            fs_policy: None,
+            wire_log_path: Some(home.join("s1.wire.jsonl")),
         });
         TestRuntime {
             rt,
@@ -1189,6 +2268,9 @@ mod tests {
             pricing: PricingCatalog::default(),
             max_usd: None,
             model_name: String::new(),
+            fs_workers: None,
+            fs_policy: None,
+            wire_log_path: None,
         });
         let assign_lock = AssignLocks::default();
         rt.drain_high_priority(&session, &reg, &assign_lock);
@@ -1659,6 +2741,575 @@ mod tests {
             saw_eof,
             "refused non-control write must terminate the child process"
         );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn wire_ring_scans_all_secret_keys_case_insensitively_and_redacts() {
+        for key in [
+            "authenticate",
+            "AUTHENTICATE",
+            "AuThEnTiCaTe",
+            "token",
+            "accessToken",
+            "SECRET",
+            "api_key",
+            "API_KEY",
+            "apikey",
+            "authorization",
+            "Authorization",
+            "bearer",
+            "Bearer",
+            "cookie",
+            "Set-Cookie",
+        ] {
+            assert!(
+                contains_secret_key_ascii(key.as_bytes()),
+                "expected secret key detection for {key}"
+            );
+        }
+        assert!(!contains_secret_key_ascii(
+            br#"{"jsonrpc":"2.0","method":"session/update","params":{"text":"hello world"}}"#
+        ));
+
+        let mut ring = WireRing::new(WIRE_RING_MAX_BYTES, WIRE_DISK_MAX_BYTES);
+        let plain = br#"{"jsonrpc":"2.0","method":"session/update","params":{"text":"plain"}}"#;
+        ring.push(WireDir::In, plain, 100);
+        assert_eq!(ring.frames()[0].payload, plain);
+
+        let auth = br#"{"jsonrpc":"2.0","id":1,"method":"authenticate","params":{"methodId":"oauth","code":"super-secret-code"}}"#;
+        ring.push(WireDir::Out, auth, 101);
+        let auth_text = String::from_utf8_lossy(&ring.frames()[1].payload);
+        assert!(
+            !auth_text.contains("super-secret-code"),
+            "leaked: {auth_text}"
+        );
+        assert!(auth_text.contains("[REDACTED]"));
+
+        let nested = br#"{"headers":{"Authorization":"Bearer eyJhbGciOiJIUzI1NiJ9.secret"},"api_key":"sk-live-123","nested":{"cookie":"sid=xyz"}}"#;
+        ring.push(WireDir::In, nested, 102);
+        let nested_text = String::from_utf8_lossy(&ring.frames()[2].payload);
+        assert!(
+            !nested_text.contains("eyJhbGciOiJIUzI1NiJ9"),
+            "leaked: {nested_text}"
+        );
+        assert!(
+            !nested_text.contains("sk-live-123"),
+            "leaked: {nested_text}"
+        );
+        assert!(!nested_text.contains("sid=xyz"), "leaked: {nested_text}");
+
+        // Embedded Bearer substring inside a normal field name is still redacted.
+        let bearer_msg = br#"{"msg":"failed with Bearer topsecret999"}"#;
+        ring.push(WireDir::In, bearer_msg, 103);
+        let bearer_text = String::from_utf8_lossy(&ring.frames()[3].payload);
+        assert!(
+            !bearer_text.contains("topsecret999"),
+            "leaked: {bearer_text}"
+        );
+        assert!(bearer_text.contains("[REDACTED]"));
+
+        // Malformed non-JSON frame with secret key never leaks raw secret bytes.
+        let broken = br#"{broken "token": "raw-leak-value""#;
+        ring.push(WireDir::In, broken, 104);
+        let broken_text = String::from_utf8_lossy(&ring.frames()[4].payload);
+        assert!(
+            !broken_text.contains("raw-leak-value"),
+            "leaked: {broken_text}"
+        );
+        assert!(broken_text.contains("[REDACTED"));
+
+        // Env/header {name, value} pair, API_KEY=sk-.., nested JSON string, Cookie, Basic auth.
+        for (raw, leak) in [
+            (
+                br#"{"env":[{"name":"GITHUB_TOKEN","value":"ghp_secretvalue123"}]}"#.as_slice(),
+                "ghp_secretvalue123",
+            ),
+            (
+                br#"{"output":"OPENAI_API_KEY=sk-proj-secret999"}"#.as_slice(),
+                "sk-proj-secret999",
+            ),
+            (
+                br#"{"payload":"{\"api_key\":\"nested-secret-42\"}"}"#.as_slice(),
+                "nested-secret-42",
+            ),
+            (
+                br#"{"headers":[{"name":"Cookie","value":"session=abc123"}]}"#.as_slice(),
+                "session=abc123",
+            ),
+            (
+                br#"{"header":"Authorization: Basic dXNlcjpwYXNz"}"#.as_slice(),
+                "dXNlcjpwYXNz",
+            ),
+        ] {
+            ring.push(WireDir::In, raw, 105);
+            let txt = String::from_utf8_lossy(&ring.frames().back().unwrap().payload);
+            assert!(!txt.contains(leak), "secret leaked in {txt}");
+            assert!(txt.contains("[REDACTED]"), "missing marker in {txt}");
+        }
+    }
+
+    #[test]
+    fn wire_ring_enforces_overhead_accounting_for_tiny_frames() {
+        let mut ring = WireRing::new(WIRE_RING_MAX_BYTES, WIRE_DISK_MAX_BYTES);
+        for i in 0..10_000u64 {
+            ring.push(WireDir::In, b"x", i);
+        }
+        assert!(
+            ring.total_bytes() <= WIRE_RING_MAX_BYTES,
+            "total_bytes exceeded cap: {}",
+            ring.total_bytes()
+        );
+        assert!(
+            ring.len() < 4096,
+            "tiny frames must be evicted with overhead accounting, got {} entries",
+            ring.len()
+        );
+    }
+
+    #[test]
+    fn wire_ring_enforces_ram_cap_and_disk_cap_and_auto_flushes() {
+        // RAM cap eviction (256 KiB, accounting for per-frame overhead).
+        let mut ring = WireRing::new(WIRE_RING_MAX_BYTES, WIRE_DISK_MAX_BYTES);
+        let chunk = vec![b'a'; 64 * 1024];
+        for i in 0..8u64 {
+            ring.push(WireDir::In, &chunk, i);
+        }
+        assert!(ring.total_bytes() <= WIRE_RING_MAX_BYTES);
+        assert_eq!(ring.len(), 3);
+
+        // Disk cap truncation (test with small cap = 1024 bytes, and verify real default = 2 MiB).
+        assert_eq!(WIRE_DISK_MAX_BYTES, 2 << 20);
+        let home = temp_home("wire_disk");
+        let path = home.join("s1.wire.jsonl");
+        let mut small = WireRing::new(4096, 1024);
+        for i in 0..40u64 {
+            let line = format!(r#"{{"n":{i},"pad":"xxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}"#);
+            small.push(WireDir::In, line.as_bytes(), i);
+            small.flush_to_disk(&path).unwrap();
+        }
+        let disk_len = std::fs::metadata(&path).unwrap().len();
+        assert!(disk_len <= 1024, "wire.jsonl exceeded cap: {disk_len}");
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            content.contains(r#"\"n\":39"#),
+            "must keep newest frames: {content}"
+        );
+        assert!(
+            !content.contains(r#"\"n\":0"#),
+            "must drop oldest frames: {content}"
+        );
+
+        // Auto-flush on -32603, parse error, and crash exit via DriverRuntime.
+        for (tag, line, exit_code) in [
+            (
+                "internal_err",
+                br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"boom"}}
+"#
+                .as_slice(),
+                0,
+            ),
+            (
+                "parse_err",
+                br#"{not valid json
+"#
+                .as_slice(),
+                0,
+            ),
+            (
+                "crash_exit",
+                br#"{"jsonrpc":"2.0","method":"session/update","params":{}}
+"#
+                .as_slice(),
+                137,
+            ),
+        ] {
+            let h = temp_home(tag);
+            let mut t = make_runtime(&h, None, PolicyContext::default());
+            let assign_lock = AssignLocks::default();
+            let wp = h.join("s1.wire.jsonl");
+            assert!(!wp.exists());
+            t.rt.on_stdout(line, &t.session, &t.reg, &assign_lock);
+            if exit_code != 0 {
+                assert!(!wp.exists(), "clean line must not flush before crash");
+                t.rt.on_exit(exit_code);
+            }
+            assert!(wp.exists(), "{tag} must flush wire.jsonl");
+            if let Some(child) = t.session.child.lock().unwrap().clone() {
+                child.kill();
+            }
+            let _ = std::fs::remove_dir_all(&h);
+        }
+
+        // Valid oversized frame (> 256 KiB) must NOT trigger a wire.jsonl flush.
+        {
+            let h = temp_home("valid_oversized");
+            let mut t = make_runtime(&h, None, PolicyContext::default());
+            let assign_lock = AssignLocks::default();
+            let wp = h.join("s1.wire.jsonl");
+            let mut big = Vec::with_capacity(WIRE_LINE_ACCUM_CAP + 1024);
+            big.extend_from_slice(br#"{"jsonrpc":"2.0","text":""#);
+            big.resize(WIRE_LINE_ACCUM_CAP + 512, b'A');
+            big.extend_from_slice(br#""}"#);
+            big.push(b'\n');
+            t.rt.on_stdout(&big, &t.session, &t.reg, &assign_lock);
+            assert!(
+                !wp.exists(),
+                "valid oversized frame must not flush wire.jsonl"
+            );
+            if let Some(child) = t.session.child.lock().unwrap().clone() {
+                child.kill();
+            }
+            let _ = std::fs::remove_dir_all(&h);
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn fs_workers_pending_spill_fifo_orders_coalesces_and_unblocks_on_failure() {
+        let home = temp_home("spill_fifo");
+        let logs = home.join("logs");
+        let cwd = home.join("work");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let blobs = Arc::new(crate::blobs::BlobStore::new(logs));
+        let workers =
+            Arc::new(FsWorkers::spawn(Arc::clone(&blobs), Arc::new(HashSet::new)).unwrap());
+        let reg = Registry::new(home.clone());
+        let env = std::collections::BTreeMap::new();
+        let child = PtyChild::spawn_pipes("sleep 10", "/tmp", &env, |_| {}).unwrap();
+        let info = SessionInfo {
+            name: "s1".into(),
+            workdir: cwd.display().to_string(),
+            status: crate::registry::Status::Running,
+            pid: child.pid,
+            ..Default::default()
+        };
+        let mb = Arc::new(DriverMailbox::new());
+        let session = Arc::new(Session {
+            headless: true,
+            driver_mailbox: Some(Arc::clone(&mb)),
+            ..Session::new(
+                "s1",
+                "acp",
+                "sleep 10",
+                info,
+                Some(Arc::clone(&child)),
+                &home,
+            )
+        });
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let next_actions = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = DriverRuntime::new(DriverRuntimeInit {
+            driver: Box::new(RecordingDriver {
+                log: Arc::clone(&log),
+                next_actions: Arc::clone(&next_actions),
+                started: false,
+            }),
+            channel: SessionChannel::DedicatedPipe(Arc::clone(&child)),
+            mailbox: Arc::clone(&mb),
+            start_ctx: StartContext::default(),
+            policy_ctx: PolicyContext::default(),
+            pricing: PricingCatalog::default(),
+            max_usd: None,
+            model_name: String::new(),
+            fs_workers: Some(Arc::clone(&workers)),
+            fs_policy: Some(FsPathPolicy::new(cwd.clone(), vec![], false)),
+            wire_log_path: Some(home.join("s1.wire.jsonl")),
+        });
+        let assign_lock = AssignLocks::default();
+
+        // 1. Emit SpillBlob + subsequent TextDeltas; deltas must be held and coalesced in FIFO.
+        {
+            let mut na = next_actions.lock().unwrap();
+            na.push(DriverAction::SpillBlob {
+                spill_id: SpillId(1),
+                mime: "text/plain".into(),
+                preview: "big-preview".into(),
+                bytes: vec![b'B'; 4096],
+            });
+            for i in 0..10 {
+                na.push(DriverAction::EmitFeed {
+                    scope_id: None,
+                    event: CanonicalEvent::TextDelta {
+                        message_id: Some("m1".into()),
+                        text: format!("d{i}"),
+                    },
+                });
+            }
+        }
+        rt.on_stdout(b"trigger\n", &session, &reg, &assign_lock);
+        assert_eq!(rt.in_flight_spill_len(), 1);
+        assert_eq!(
+            rt.pending_spill_len(),
+            2,
+            "SpillBarrier + coalesced deltas must be held in FIFO"
+        );
+
+        // Wait for real blob-io worker to enqueue BlobPersisted in isolated blob_replies queue.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if !mb.blob_replies.lock().unwrap().is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for blob-io"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        rt.drain_high_priority(&session, &reg, &assign_lock);
+        assert_eq!(rt.in_flight_spill_len(), 0);
+        assert_eq!(rt.pending_spill_len(), 0);
+        let log_text =
+            String::from_utf8_lossy(&session.log.lock().unwrap().tail(8192)).into_owned();
+        assert!(
+            log_text.contains("d0d1d2d3d4d5d6d7d8d9"),
+            "coalesced FIFO events must flush after BlobPersisted: {log_text}"
+        );
+
+        // 2. Exceeding MAX_CONCURRENT_SPILLS (8) replies immediately with BlobFailed.
+        {
+            let mut na = next_actions.lock().unwrap();
+            for i in 10..20u64 {
+                na.push(DriverAction::SpillBlob {
+                    spill_id: SpillId(i),
+                    mime: "text/plain".into(),
+                    preview: "p".into(),
+                    bytes: b"x".to_vec(),
+                });
+            }
+        }
+        rt.on_stdout(b"burst\n", &session, &reg, &assign_lock);
+        let seen = log.lock().unwrap().clone();
+        assert!(
+            seen.iter().any(|s| s.starts_with("reply:blob_err:18")),
+            "9th concurrent spill must fail immediately: {seen:?}"
+        );
+
+        // 3. Overflowing MAX_PENDING_SPILL_EVENTS (256) fails in-flight spills, drains FIFO,
+        //    AND processes all rejected events with zero drops.
+        let total_notices = MAX_PENDING_SPILL_EVENTS + 5;
+        {
+            let mut na = next_actions.lock().unwrap();
+            for i in 0..total_notices {
+                na.push(DriverAction::EmitFeed {
+                    scope_id: None,
+                    event: CanonicalEvent::Notice {
+                        severity: "info".into(),
+                        message: format!("ovf_{i}_end"),
+                    },
+                });
+            }
+        }
+        rt.on_stdout(b"overflow\n", &session, &reg, &assign_lock);
+        assert_eq!(
+            rt.in_flight_spill_len(),
+            0,
+            "overflow must fail in-flight spills"
+        );
+        assert_eq!(
+            rt.pending_spill_len(),
+            0,
+            "overflow must drain pending FIFO"
+        );
+        let ovf_log =
+            String::from_utf8_lossy(&session.log.lock().unwrap().tail(64 * 1024)).into_owned();
+        for i in 0..total_notices {
+            let needle = format!("ovf_{i}_end");
+            assert!(ovf_log.contains(&needle), "lost overflow event {needle}");
+        }
+
+        child.kill();
+        drop(workers);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn spill_barriers_preserve_multi_spill_and_turn_order_and_isolate_blob_replies() {
+        /// Driver that emits SpillBlob / EmitFeed / Turn actions and converts BlobPersisted
+        /// replies into visible marker notices so exact log order is asserted.
+        struct SpillOrderDriver {
+            script: Vec<DriverAction>,
+        }
+        impl SessionDriver for SpillOrderDriver {
+            fn on_start(&mut self, _: &StartContext, _: &mut Vec<DriverAction>) {}
+            fn on_command(&mut self, _: DriverCommand, _: &mut Vec<DriverAction>) {}
+            fn on_stdout(&mut self, _: &[u8], out: &mut Vec<DriverAction>) {
+                out.append(&mut self.script);
+            }
+            fn on_host_reply(&mut self, reply: HostReply, out: &mut Vec<DriverAction>) {
+                match reply {
+                    HostReply::BlobPersisted { spill_id, .. } => {
+                        out.push(DriverAction::EmitFeed {
+                            scope_id: None,
+                            event: CanonicalEvent::Notice {
+                                severity: "info".into(),
+                                message: format!("SPILL_{}", spill_id.0),
+                            },
+                        });
+                    }
+                    HostReply::BlobFailed { spill_id, .. } => {
+                        out.push(DriverAction::EmitFeed {
+                            scope_id: None,
+                            event: CanonicalEvent::Notice {
+                                severity: "warning".into(),
+                                message: format!("SPILL_ERR_{}", spill_id.0),
+                            },
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            fn on_tick(&mut self, _: u64, _: &mut Vec<DriverAction>) {}
+            fn on_shutdown(&mut self, _: &mut Vec<DriverAction>) {}
+        }
+
+        let home = temp_home("barrier_order");
+        let logs = home.join("logs");
+        let cwd = home.join("work");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let blobs = Arc::new(crate::blobs::BlobStore::new(logs));
+        let workers =
+            Arc::new(FsWorkers::spawn(Arc::clone(&blobs), Arc::new(HashSet::new)).unwrap());
+        let reg = Registry::new(home.clone());
+        let env = std::collections::BTreeMap::new();
+        let child = PtyChild::spawn_pipes("sleep 10", "/tmp", &env, |_| {}).unwrap();
+        let info = SessionInfo {
+            name: "s1".into(),
+            workdir: cwd.display().to_string(),
+            status: crate::registry::Status::Running,
+            pid: child.pid,
+            ..Default::default()
+        };
+        let mb = Arc::new(DriverMailbox::new());
+        let session = Arc::new(Session {
+            headless: true,
+            driver_mailbox: Some(Arc::clone(&mb)),
+            ..Session::new(
+                "s1",
+                "acp",
+                "sleep 10",
+                info,
+                Some(Arc::clone(&child)),
+                &home,
+            )
+        });
+        let mut rt = DriverRuntime::new(DriverRuntimeInit {
+            driver: Box::new(SpillOrderDriver {
+                script: vec![
+                    DriverAction::Turn(TurnSignal::Started),
+                    DriverAction::SpillBlob {
+                        spill_id: SpillId(1),
+                        mime: "text/plain".into(),
+                        preview: "p1".into(),
+                        bytes: b"one".to_vec(),
+                    },
+                    DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::TextDelta {
+                            message_id: Some("m".into()),
+                            text: "SEG_AAA".into(),
+                        },
+                    },
+                    DriverAction::SpillBlob {
+                        spill_id: SpillId(2),
+                        mime: "text/plain".into(),
+                        preview: "p2".into(),
+                        bytes: b"two".to_vec(),
+                    },
+                    DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::TextDelta {
+                            message_id: Some("m".into()),
+                            text: "SEG_BBB".into(),
+                        },
+                    },
+                    DriverAction::Turn(TurnSignal::Ended {
+                        stop_reason: "end_turn".into(),
+                    }),
+                ],
+            }),
+            channel: SessionChannel::DedicatedPipe(Arc::clone(&child)),
+            mailbox: Arc::clone(&mb),
+            start_ctx: StartContext::default(),
+            policy_ctx: PolicyContext::default(),
+            pricing: PricingCatalog::default(),
+            max_usd: None,
+            model_name: String::new(),
+            fs_workers: Some(Arc::clone(&workers)),
+            fs_policy: Some(FsPathPolicy::new(cwd, vec![], false)),
+            wire_log_path: Some(home.join("s1.wire.jsonl")),
+        });
+        let assign_lock = AssignLocks::default();
+
+        // Saturate host_replies (32 fs replies) BEFORE spills finish: blob_replies must NOT drop!
+        for i in 0..MAX_INFLIGHT_HOST_CALLS {
+            mb.push_host_reply(HostReply::Fs {
+                id: protoagent_core::driver::HostCallId(i as u64 + 1),
+                res: HostCallResult::Ok(serde_json::json!({})),
+            })
+            .unwrap();
+        }
+        assert!(mb
+            .push_host_reply(HostReply::Fs {
+                id: protoagent_core::driver::HostCallId(999),
+                res: HostCallResult::Ok(serde_json::json!({})),
+            })
+            .is_err());
+
+        rt.on_stdout(b"go\n", &session, &reg, &assign_lock);
+        assert_eq!(rt.in_flight_spill_len(), 2);
+
+        // Wait for both blob-io replies to arrive in isolated blob_replies even while host_replies is full!
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while mb.blob_replies.lock().unwrap().len() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "blob replies dropped or stalled when host_replies was full"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        // Reverse the two blob replies (resolve SpillId(2) BEFORE SpillId(1)).
+        {
+            let mut q = mb.blob_replies.lock().unwrap();
+            let first = q.pop_front().unwrap();
+            q.push_back(first);
+        }
+
+        // Drain: must emit SPILL_1 -> SEG_AAA -> SPILL_2 -> SEG_BBB, and finalize Turn fingerprint
+        // with pending_turn_text cleared.
+        rt.drain_high_priority(&session, &reg, &assign_lock);
+        assert_eq!(rt.in_flight_spill_len(), 0);
+        assert_eq!(rt.pending_spill_len(), 0);
+        assert!(
+            rt.pending_turn_text.is_empty(),
+            "Turn(Ended) must clear pending_turn_text after draining FIFO"
+        );
+        assert_eq!(
+            rt.recovery.turn_fingerprints.len(),
+            1,
+            "Turn(Ended) must record fingerprint after held feed events"
+        );
+
+        let log_text =
+            String::from_utf8_lossy(&session.log.lock().unwrap().tail(8192)).into_owned();
+        let p1 = log_text.find("SPILL_1").expect("missing SPILL_1");
+        let pa = log_text.find("SEG_AAA").expect("missing SEG_AAA");
+        let p2 = log_text.find("SPILL_2").expect("missing SPILL_2");
+        let pb = log_text.find("SEG_BBB").expect("missing SEG_BBB");
+        assert!(
+            p1 < pa && pa < p2 && p2 < pb,
+            "out-of-order feed log: {log_text}"
+        );
+
+        child.kill();
+        drop(workers);
         let _ = std::fs::remove_dir_all(&home);
     }
 }

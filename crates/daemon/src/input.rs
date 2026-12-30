@@ -1054,10 +1054,8 @@ mod tests {
         let (q, mut far) = queue();
         let soft_cap = MAX_QUEUED_INPUT / 2; // 2 MiB user soft limit
         let first = vec![b'u'; soft_cap];
-        q.reserve_up_to(first.len(), soft_cap)
-            .unwrap()
-            .send(&first)
-            .unwrap();
+        // Hold permits across cap assertions so `input-mux` cannot drain into the pipe buffer mid-test.
+        let r1 = q.reserve_up_to(first.len(), soft_cap).unwrap();
         // User writes past 2 MiB fail immediately with WouldBlock.
         assert_eq!(
             q.reserve_up_to(1, soft_cap)
@@ -1068,10 +1066,7 @@ mod tests {
         );
         // Control replies can still use the reserved upper 2 MiB up to 4 MiB.
         let ctrl = vec![b'c'; soft_cap];
-        q.reserve_up_to(ctrl.len(), MAX_QUEUED_INPUT)
-            .unwrap()
-            .send(&ctrl)
-            .unwrap();
+        let r2 = q.reserve_up_to(ctrl.len(), MAX_QUEUED_INPUT).unwrap();
         // Full 4 MiB refuses even control replies.
         assert_eq!(
             q.reserve_up_to(1, MAX_QUEUED_INPUT)
@@ -1080,6 +1075,8 @@ mod tests {
                 .kind(),
             ErrorKind::WouldBlock
         );
+        r1.send(&first).unwrap();
+        r2.send(&ctrl).unwrap();
         q.close();
         let mut got = Vec::new();
         far.read_to_end(&mut got).unwrap();

@@ -1,9 +1,11 @@
 #[macro_use]
 pub mod dlog;
 pub mod assignments;
+pub mod blobs;
 pub mod channel;
 pub mod driver_runtime;
 pub mod fs;
+pub mod fs_workers;
 pub mod git_diff;
 pub(crate) mod holdout;
 pub mod hooks;

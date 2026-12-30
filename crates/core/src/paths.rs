@@ -31,13 +31,14 @@ pub fn logs_dir(home: &Path) -> PathBuf {
 }
 
 /// All output history files for a session: active log, rotated segments, old `.deleted`,
-/// the `.dropped` byte count of deleted segments, and headless `.stderr`.
+/// the `.dropped` byte count of deleted segments, headless `.stderr`, and `.wire.jsonl` dumps.
 pub fn session_logs(logs: &Path, id: &str) -> Vec<PathBuf> {
     let mut v = vec![
         logs.join(format!("{id}.log")),
         logs.join(format!("{id}.log.deleted")),
         logs.join(format!("{id}.log.dropped")),
         logs.join(format!("{id}.stderr")),
+        logs.join(format!("{id}.wire.jsonl")),
     ];
     v.extend((1..=4).map(|g| logs.join(format!("{id}.log.{g}"))));
     v
@@ -232,8 +233,9 @@ mod tests {
     }
 
     #[test]
-    fn session_logs_includes_stderr() {
+    fn session_logs_includes_stderr_and_wire_jsonl() {
         let logs = super::session_logs(std::path::Path::new("/logs"), "abc");
         assert!(logs.contains(&std::path::PathBuf::from("/logs/abc.stderr")));
+        assert!(logs.contains(&std::path::PathBuf::from("/logs/abc.wire.jsonl")));
     }
 }

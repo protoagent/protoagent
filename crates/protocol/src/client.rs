@@ -662,6 +662,19 @@ impl Connection {
         }
     }
 
+    /// Flushes live session wire rings to `{name}.wire.jsonl` (all sessions when `name` is `None`).
+    /// Returns `Ok(false)` when an older daemon does not recognize `flush_wire_ring`.
+    pub fn flush_wire_ring(&mut self, name: Option<&str>) -> Result<bool> {
+        let req = Request::FlushWireRing {
+            name: name.map(str::to_string),
+        };
+        match self.call(&req) {
+            Ok(_) => Ok(true),
+            Err(e) if super::is_unknown_request(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Answers a headless agent's `can_use_tool` question (see `Request::AnswerPermission`).
     pub fn answer_permission(
         &mut self,

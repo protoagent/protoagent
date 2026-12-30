@@ -110,7 +110,7 @@ pub(super) fn check_role(
     }
 }
 
-pub(super) fn dispatch(manager: &Arc<Manager>, req: Request) -> ServerResponse {
+pub(crate) fn dispatch(manager: &Arc<Manager>, req: Request) -> ServerResponse {
     let cancel = AtomicBool::new(false);
     dispatch_cancellable_with_role(manager, req, &cancel, &ClientRole::Human)
 }
@@ -182,14 +182,24 @@ fn sessions(
         Request::SessionPrompt { name, text, images } => {
             wrap_ok(manager.session_prompt(&name, text, images))
         }
-        Request::BlobPut { .. } => ServerResponse {
-            code: Some(protoagent_protocol::ERR_UNSUPPORTED.to_string()),
-            ..err(0, "blob_put is not implemented yet")
+        Request::BlobPut {
+            session,
+            mime,
+            data_b64,
+        } => match manager.blob_put(&session, &mime, &data_b64) {
+            Ok(blob) => json_ok(serde_json::to_value(blob).unwrap_or(serde_json::Value::Null)),
+            Err(e) => error_response(&e),
         },
-        Request::BlobGet { .. } => ServerResponse {
-            code: Some(protoagent_protocol::ERR_UNSUPPORTED.to_string()),
-            ..err(0, "blob_get is not implemented yet")
+        Request::BlobGet {
+            session,
+            sha256,
+            offset,
+            limit,
+        } => match manager.blob_get(&session, &sha256, offset, limit) {
+            Ok(slice) => json_ok(serde_json::to_value(slice).unwrap_or(serde_json::Value::Null)),
+            Err(e) => error_response(&e),
         },
+        Request::FlushWireRing { name } => wrap_ok(manager.flush_wire_rings(name.as_deref())),
         Request::AnswerPermission {
             name,
             request_id,
