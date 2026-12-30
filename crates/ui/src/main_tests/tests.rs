@@ -682,6 +682,32 @@ fn inspector_hidden_for_settings_config_only() {
 }
 
 #[test]
+fn inspector_hidden_for_pr_only_and_shown_when_split() {
+    let mut app = App {
+        restore: None,
+        ..App::default()
+    };
+    app.layout.inspector_open = true;
+    let p = ProjectKey::local("/p");
+    let pr_key = crate::ids::PrKey {
+        node: crate::NodeId::local(),
+        owner: "o".into(),
+        repo: "r".into(),
+        number: 42,
+    };
+    let pr_tab = SessionKey::pr(&pr_key);
+    app.ws.open(&p, &pr_tab, None);
+    app.screen = Screen::Terminal;
+    assert!(!views::show_inspector(&app));
+
+    // Split :pr:* beside a session pane -> inspector stays visible.
+    let sess = p.session("s1");
+    let (pane, _) = app.ws.locate(&pr_tab).expect("pr tab open");
+    app.ws.place(&p, &sess, pane, crate::workspace::Zone::Right);
+    assert!(views::show_inspector(&app));
+}
+
+#[test]
 fn role_search_stays_in_its_project() {
     let mut app = App {
         restore: None,

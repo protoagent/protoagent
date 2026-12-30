@@ -75,6 +75,7 @@ pub(crate) fn show_inspector(app: &App) -> bool {
             k.is_settings()
                 || k.is_config()
                 || k.is_run()
+                || k.is_pr()
                 || k.project_key()
                     .is_some_and(|pk| app.project_tab_of(&pk) != crate::ProjectTab::Sessions)
         };
