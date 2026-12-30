@@ -96,7 +96,7 @@ watch                                // connect → SessionsUpdate stream (legac
 watch_delta                          // connect → WatchDeltaFrame stream (cap `watch_delta`)
 session_permission {name, request_id, decision} // semantic permission reply (`Allow`, `Deny`, `SelectOption`)
 session_control    {name, control}              // semantic control (`SetConfigOption`, `Steer`, `Compact`, `Authenticate`, `ElicitationReply`, `ExtCommand`, ...)
-session_prompt     {name, text, images?}        // cap `acp`: structured ACP/RPC prompt (daemon stub returns `ERR_UNSUPPORTED` until Wave 1A)
+session_prompt     {name, text, images?}        // cap `acp`: structured ACP/RPC prompt via `DriverMailbox` (returns `ERR_BUSY` when command queue or 2 MiB stdin soft limit is full)
 blob_put           {session, mime, data_b64}    // cap `acp`: upload blob <= 2 MiB raw (daemon stub returns `ERR_UNSUPPORTED` until Wave 1B)
 blob_get           {session, sha256, offset, limit} // cap `acp`: fetch blob chunk <= 1 MiB (daemon stub returns `ERR_UNSUPPORTED` until Wave 1B)
 attach  {name, after_off, feed?, mode?} // connect → output stream (mode: interactive|read_only|follow; omitted when interactive)
@@ -116,9 +116,10 @@ for `github_pr` — `PrDetail`, for `github_ci_log` — `CiLog {job, tail}`; for
 so clients don't parse text: `ERR_NOT_FOUND = "not_found"` (session missing), `ERR_UNTRUSTED =
 "untrusted"` (`run_start` of a pipeline whose commands a human hasn't confirmed: text lists the commands,
 retry with `trust: true`), `ERR_CONFLICT = "conflict"` (`write_file`, if `mtime_ms` of the file on
-disk changed since it was opened), and `ERR_TOO_LARGE = "too_large"` (serialized reply exceeded
-`MAX_FRAME`; connection stays open) and `ERR_UNSUPPORTED = "unsupported"` (recognized request not yet implemented); on client — `DaemonError` / `is_not_found()` / `is_conflict()` /
-`is_too_large()` / `is_unsupported()`. Unparseable request → response with `id: 0`. `list_files`, `find_files`, and
+disk changed since it was opened), and `ERR_TOO_LARGE = "too_large"` (serialized reply exceeded `MAX_FRAME`; connection stays open),
+`ERR_UNSUPPORTED = "unsupported"` (recognized request not yet implemented), and `ERR_BUSY = "busy"`
+(bounded driver command queue full or non-control stdin reached `STDIN_USER_SOFT_LIMIT = 2 MiB`);
+on client — `DaemonError` / `is_not_found()` / `is_conflict()` / `is_too_large()` / `is_unsupported()`. Unparseable request → response with `id: 0`. `list_files`, `find_files`, and
 `git_repo_status` also apply a 2 MiB estimated JSON byte budget so large listings stay below `MAX_FRAME`.
 `ok` to `input` means "queued": the agent may not have read it, and loses it if it dies first. An
 agent that is 4 MB behind gets no more: `input`, `session_permission` and `session_control` then fail

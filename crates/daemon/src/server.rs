@@ -400,6 +400,11 @@ fn error_response(e: &anyhow::Error) -> ServerResponse {
         Some(protoagent_protocol::ERR_CONFLICT.to_string())
     } else if e.is::<PermissionDenied>() {
         Some(protoagent_protocol::ERR_DENIED.to_string())
+    } else if e.is::<crate::driver_runtime::DriverBusy>()
+        || e.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::WouldBlock)
+    {
+        Some(protoagent_protocol::ERR_BUSY.to_string())
     } else {
         None
     };
@@ -1440,19 +1445,29 @@ mod tests {
     }
 
     #[test]
-    fn acp_dispatch_stubs_return_err_unsupported() {
+    fn acp_dispatch_stubs_return_expected_codes() {
         let dir = std::env::temp_dir().join(format!("pa-acp-stubs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mgr = std::sync::Arc::new(crate::manager::Manager::new(
             dir.clone(),
             std::process::id() as i32,
         ));
-        for req in [
+        // Wave 1A wired SessionPrompt; a missing session now reports ERR_NOT_FOUND.
+        let prompt_resp = dispatch(
+            &mgr,
             Request::SessionPrompt {
                 name: "s1".into(),
                 text: "hi".into(),
                 images: vec![],
             },
+        );
+        assert!(!prompt_resp.ok);
+        assert_eq!(
+            prompt_resp.code.as_deref(),
+            Some(protoagent_protocol::ERR_NOT_FOUND)
+        );
+        // BlobPut and BlobGet remain ERR_UNSUPPORTED until Wave 1B.
+        for req in [
             Request::BlobPut {
                 session: "s1".into(),
                 mime: "text/plain".into(),

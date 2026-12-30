@@ -160,6 +160,12 @@ pub struct Session {
         >,
         { lock_order::LEAF },
     >,
+    /// Priority-separated mailbox for a single-owner ACP/RPC `SessionDriver` living on
+    /// `out-mux-<k>` (`None` for PTY and legacy `stream-json` sessions).
+    pub driver_mailbox: Option<Arc<crate::driver_runtime::DriverMailbox>>,
+    /// Compact turn-level recovery anchor persisted off-shard by `registry-persist`
+    /// (`turn_recovery.json`), keeping `out-mux-<k>` free of `atomic_write`/`fsync`.
+    pub turn_recovery: Ranked<protoagent_core::acp::TurnRecoveryState, { lock_order::LEAF }>,
 }
 
 /// Guard dereferencing to a lazily allocated [`crate::screen::Screen`] under `lock_order::SCREEN`.
@@ -237,12 +243,41 @@ impl Session {
             log.snapshot_plan()
         };
         let (snap_end, dropped, segments) = plan;
-        // Cold build runs unlocked so the PTY/pipe reader never stalls.
+        // Fast cold attach runs entirely unlocked: bound disk reads to `fast_tail_limit` across
+        // the snapshotted segment lengths (never reading past `snap_end`, so the subsequent delta
+        // replay under `session.log` never duplicates lines).
+        let fast_tail_limit = if self.driver_mailbox.is_some()
+            || (self.kind.caps().headless && !self.kind.caps().has_transcript)
+        {
+            4 * 1024 * 1024
+        } else {
+            HEADLESS_TAIL
+        };
         let mut built = protoagent_core::feed::Stream::for_kind(self.kind);
-        let rebuilt = RotatingLog::stream_segments(&segments, |chunk| {
-            built.push(chunk);
-        })
-        .map(|()| built);
+        let rebuilt = if snap_end > fast_tail_limit as u64 {
+            let mut skip_partial_line = true;
+            RotatingLog::stream_segments_tail(&segments, fast_tail_limit, |chunk| {
+                let slice = if skip_partial_line {
+                    if let Some(i) = chunk.iter().position(|&b| b == b'\n') {
+                        skip_partial_line = false;
+                        &chunk[i + 1..]
+                    } else {
+                        return;
+                    }
+                } else {
+                    chunk
+                };
+                if !slice.is_empty() {
+                    built.push(slice);
+                }
+            })
+            .map(|()| built)
+        } else {
+            RotatingLog::stream_segments(&segments, |chunk| {
+                built.push(chunk);
+            })
+            .map(|()| built)
+        };
         let mut log = self.log.lock().unwrap();
         let mut feed = self.feed.lock().unwrap();
         let s = match feed.as_mut() {
@@ -340,6 +375,8 @@ impl Session {
             screen_pending: AtomicBool::new(false),
             asks: Ranked::default(),
             replies: Ranked::default(),
+            driver_mailbox: None,
+            turn_recovery: Ranked::default(),
             feed: Ranked::default(),
             turn: Ranked::new({
                 let mut t = Turn::default();
@@ -757,9 +794,21 @@ fn write_sessions_snapshot(
     worker: &PersistWorker,
 ) {
     let _guard = persist_lock.lock().unwrap();
-    let mut infos: Vec<SessionInfo> = {
+    let (mut infos, recoveries): (
+        Vec<SessionInfo>,
+        std::collections::BTreeMap<String, protoagent_core::acp::TurnRecoveryState>,
+    ) = {
         let reg = sessions.read().unwrap();
-        reg.values().map(|s| s.snapshot()).collect()
+        let mut infos = Vec::with_capacity(reg.len());
+        let mut rec = std::collections::BTreeMap::new();
+        for s in reg.values() {
+            infos.push(s.snapshot());
+            let r = s.turn_recovery.lock().unwrap().clone();
+            if r.base_turn_idx > 0 || !r.turn_fingerprints.is_empty() || r.in_progress_turn {
+                rec.insert(s.name.clone(), r);
+            }
+        }
+        (infos, rec)
     };
     infos.sort_by(|a, b| a.name.cmp(&b.name));
     if let Ok(data) = serde_json::to_vec_pretty(&infos) {
@@ -768,6 +817,12 @@ fn write_sessions_snapshot(
             &data,
         );
         worker.state.lock().unwrap().writes += 1;
+    }
+    let rec_path = home.join("turn_recovery.json");
+    if !recoveries.is_empty() {
+        if let Ok(data) = serde_json::to_vec(&recoveries) {
+            let _ = protoagent_core::paths::atomic_write(&rec_path, &data);
+        }
     }
 }
 

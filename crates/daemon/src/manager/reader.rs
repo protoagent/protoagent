@@ -220,6 +220,7 @@ struct OutEntry {
     assign_lock: AssignLocks,
     extractor: protoagent_core::extract::Extractor,
     headless_scan: HeadlessStreamScanner,
+    driver: Option<crate::driver_runtime::DriverRuntime>,
     pid: i32,
     since_flush: Instant,
     /// True once `poll` returned `POLLNVAL` (or `POLLHUP` without `POLLIN` followed by
@@ -255,6 +256,10 @@ fn handle_chunk(entry: &mut OutEntry, data: &[u8]) {
     session
         .out_bytes
         .fetch_add(data.len() as u64, Ordering::Relaxed);
+    if let Some(driver) = entry.driver.as_mut() {
+        driver.on_stdout(data, session, reg, assign_lock);
+        return;
+    }
     let (bell, headless_events) = session.record_output_with(data, Some(&mut entry.headless_scan));
     if session.headless {
         for ev in headless_events {
@@ -419,6 +424,9 @@ fn finalize_session(session: &Arc<Session>, reg: &Registry, pid: i32, code: i32)
 }
 
 fn finish_entry(mut entry: OutEntry, pending_exits: &mut Vec<PendingExit>) {
+    if let Some(driver) = entry.driver.as_mut() {
+        driver.on_eof(&entry.session, &entry.reg, &entry.assign_lock);
+    }
     let _ = entry.extractor.flush();
     // Release the PTY master / stdout pipe fd immediately before awaiting the exit code.
     drop(entry.file);
@@ -456,7 +464,7 @@ fn drain_pending_exits(pending: &mut Vec<PendingExit>, now: Instant) {
 /// non-blocking wake pipe.
 struct OutMuxShard {
     inbox: Arc<Mutex<OutInbox>>,
-    wake_tx: Mutex<std::io::PipeWriter>,
+    wake_tx: Arc<Mutex<std::io::PipeWriter>>,
     #[cfg(test)]
     active: Arc<AtomicUsize>,
     #[cfg(test)]
@@ -507,9 +515,10 @@ impl OutMuxShard {
         #[cfg(not(test))]
         drop(handle);
 
+        let wake_tx = Arc::new(Mutex::new(wake_tx));
         Ok(Self {
             inbox,
-            wake_tx: Mutex::new(wake_tx),
+            wake_tx,
             #[cfg(test)]
             active,
             #[cfg(test)]
@@ -524,12 +533,18 @@ impl OutMuxShard {
     }
 
     fn register(&self, entry: OutEntry) {
+        if let Some(driver) = entry.driver.as_ref() {
+            let tx = Arc::clone(&self.wake_tx);
+            driver.mailbox().set_wake(Arc::new(move || {
+                Self::wake_writer(&tx);
+            }));
+        }
         self.inbox.lock().unwrap().register.push(entry);
         self.wake();
     }
 
-    fn wake(&self) {
-        let mut tx = self.wake_tx.lock().unwrap();
+    fn wake_writer(wake_tx: &Mutex<std::io::PipeWriter>) {
+        let mut tx = wake_tx.lock().unwrap();
         loop {
             match tx.write(&[1]) {
                 Ok(_) => return,
@@ -539,6 +554,10 @@ impl OutMuxShard {
                 Err(_) => return,
             }
         }
+    }
+
+    fn wake(&self) {
+        Self::wake_writer(&self.wake_tx);
     }
 
     fn drain_wake(wake_rx: &mut std::io::PipeReader) {
@@ -623,8 +642,15 @@ impl OutMuxShard {
                 }
             }
 
+            // Drain high-priority driver signals (shutdown -> host_replies -> tick) before reads.
+            for entry in &mut entries {
+                if let Some(driver) = entry.driver.as_mut() {
+                    driver.drain_high_priority(&entry.session, &entry.reg, &entry.assign_lock);
+                }
+            }
+
             // Read every ready session up to OUT_READ_BUDGET before removing EOF entries so
-            // `swap_remove` never shifts indices mid-pass.
+            // `swap_remove` never shifts indices mid-pass. `POLLIN` is NEVER paused for drivers.
             for (idx, is_nval, is_pollin, is_hangup) in ready.iter().copied() {
                 if is_nval {
                     entries[idx].nval = true;
@@ -637,6 +663,13 @@ impl OutMuxShard {
                         }
                     }
                     ReadOutcome::BudgetExhausted => {}
+                }
+            }
+
+            // Drain low-priority driver user commands after stdout reads.
+            for entry in &mut entries {
+                if let Some(driver) = entry.driver.as_mut() {
+                    driver.drain_commands(&entry.session, &entry.reg, &entry.assign_lock);
                 }
             }
 
@@ -683,9 +716,26 @@ impl OutMuxShard {
                     }
                 }
                 if !new_entries.is_empty() {
-                    entries.append(&mut new_entries);
+                    for mut entry in new_entries.drain(..) {
+                        if let Some(driver) = entry.driver.as_mut() {
+                            driver.drain_high_priority(
+                                &entry.session,
+                                &entry.reg,
+                                &entry.assign_lock,
+                            );
+                        }
+                        entries.push(entry);
+                    }
                     #[cfg(test)]
                     active.store(entries.len(), Ordering::Release);
+                }
+                // Re-drain mailbox immediately on wake so commands/shutdown/replies never wait
+                // for stdout activity.
+                for entry in &mut entries {
+                    if let Some(driver) = entry.driver.as_mut() {
+                        driver.drain_high_priority(&entry.session, &entry.reg, &entry.assign_lock);
+                        driver.drain_commands(&entry.session, &entry.reg, &entry.assign_lock);
+                    }
                 }
             }
 
@@ -789,12 +839,14 @@ impl OutMuxPool {
 }
 
 impl Manager {
-    /// Registers a session's PTY/pipe output on the sharded `"out-mux-<k>"` pool.
-    pub(super) fn spawn_reader(
+    /// Registers a session's PTY/pipe output on `"out-mux-<k>"`, transferring exclusive ownership
+    /// of an optional [`crate::driver_runtime::DriverRuntime`] to the shard thread.
+    pub(super) fn spawn_reader_with_driver(
         &self,
         session: &Arc<Session>,
         child: &PtyChild,
         profile: &Profile,
+        driver: Option<crate::driver_runtime::DriverRuntime>,
     ) -> anyhow::Result<()> {
         let session = Arc::clone(session);
         let reg = self.reg.clone();
@@ -831,6 +883,7 @@ impl Manager {
             assign_lock,
             extractor,
             headless_scan,
+            driver,
             pid,
             since_flush: Instant::now(),
             nval: false,
@@ -875,6 +928,7 @@ mod tests {
             assign_lock: AssignLocks::default(),
             extractor: Extractor::disabled(session.extracted_path.clone()),
             headless_scan: HeadlessStreamScanner::new(session.kind, true),
+            driver: None,
             pid,
             since_flush: Instant::now(),
             nval: false,

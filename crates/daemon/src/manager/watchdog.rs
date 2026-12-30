@@ -290,9 +290,50 @@ impl Manager {
                             }
                             any_running = true;
                             // release child before info: set_status acquires them in the reverse order
-                            let Some(pid) = s.child.lock().unwrap().as_ref().map(|c| c.pid) else {
+                            let child_opt = s.child.lock().unwrap().clone();
+                            let Some(pid) = child_opt.as_ref().map(|c| c.pid) else {
                                 continue;
                             };
+                            if let Some(mb) = &s.driver_mailbox {
+                                mb.request_tick(crate::driver_runtime::now_unix_ms());
+                                if let Some(child) = child_opt.as_ref() {
+                                    if child.input_stalled_since().is_some_and(|since| {
+                                        now.saturating_duration_since(since)
+                                            >= Duration::from_millis(
+                                                crate::channel::STDIN_STALL_TIMEOUT_MS,
+                                            )
+                                    }) {
+                                        let msg = format!(
+                                            "stdin stalled past {} ms, terminating wedged agent",
+                                            crate::channel::STDIN_STALL_TIMEOUT_MS
+                                        );
+                                        dwarn!("daemon", "{}: {msg}", s.name);
+                                        let env = protoagent_protocol::events::CanonicalEnvelope {
+                                            v: 1,
+                                            proto: "acp".into(),
+                                            ts_ms: crate::driver_runtime::now_unix_ms(),
+                                            scope_id: None,
+                                            event: protoagent_protocol::events::CanonicalEvent::Notice {
+                                                severity: "error".into(),
+                                                message: msg,
+                                            },
+                                        };
+                                        if let Ok(mut line) = serde_json::to_vec(&env) {
+                                            line.push(b'\n');
+                                            let mut log = s.log.lock().unwrap();
+                                            log.append(&line);
+                                            log.flush();
+                                            s.hub.broadcast_output(&line);
+                                        }
+                                        mb.request_shutdown();
+                                        child.terminate();
+                                        schedule_delayed_kill(
+                                            Arc::clone(child),
+                                            Duration::from_secs(1),
+                                        );
+                                    }
+                                }
+                            }
                             live_pids.insert(pid);
                             // own cgroup is more accurate than sid: setsid descendants and tmpfs; otherwise — by sid
                             let scope = cached_scope(

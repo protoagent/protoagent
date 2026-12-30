@@ -752,6 +752,8 @@ pub const ERR_TOO_LARGE: &str = "too_large";
 /// `Response::code`: the requested action is recognized but not yet implemented or supported by
 /// this daemon build.
 pub const ERR_UNSUPPORTED: &str = "unsupported";
+/// `Response::code`: the target session's bounded input or command queue is full; retry later.
+pub const ERR_BUSY: &str = "busy";
 
 /// An error the daemon answered with; `code` tells kinds apart without reading the message.
 #[derive(Debug, thiserror::Error)]

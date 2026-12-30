@@ -71,6 +71,8 @@ enum Cmd {
     Id { name: String },
     /// stream session output (without raw mode)
     Log { name: String },
+    /// send a structured prompt to a headless ACP/RPC session
+    Prompt { name: String, text: String },
     /// send a signal to the session process group
     Signal {
         name: String,
@@ -889,6 +891,7 @@ impl Cmd {
             | Cmd::SetId { .. }
             | Cmd::Id { .. }
             | Cmd::Log { .. }
+            | Cmd::Prompt { .. }
             | Cmd::Signal { .. }
             | Cmd::Halt { .. }
             | Cmd::Pipelines
@@ -953,6 +956,11 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::SetId { name, session_id } => set_id(&mut connect()?, &wd, &name, session_id),
         Cmd::Id { name } => id(&mut connect()?, &wd, &name),
         Cmd::Log { name } => log(connect()?, &wd, &name),
+        Cmd::Prompt { name, text } => {
+            let mut conn = connect()?;
+            let a = find_assignment(&mut conn, &wd, &name)?;
+            conn.session_prompt(&a.id, &text, Vec::new())
+        }
         Cmd::Signal { name, sig } => signal(&mut connect()?, &wd, &name, sig),
         Cmd::Halt { to } => halt(&mut connect()?, to.as_deref()),
         Cmd::Notify { .. } | Cmd::Hook { .. } => Ok(()), // handled in main: always exit 0

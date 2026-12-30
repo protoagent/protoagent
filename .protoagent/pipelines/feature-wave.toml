@@ -14,6 +14,7 @@ prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md
 Read the task in {task}.{?feedback} Fix every reported issue in {feedback}.{/feedback}
 Implement the smallest complete change with tests and updated docs, but do not commit or push.
 Before handoff, check timeout/error state-cleanup paths (e.g. pending flags, queued work, partial-turn recovery) and verify each new regression test fails without its fix.
+For security, policy, or parser code, default to strict allowlists (reject or AskHuman on anything not explicitly allowlisted) rather than blacklists, and probe edge-case bypasses before handoff.
 Summarize what changed, what was verified, and any closed contract.json criteria in {run_dir}/handoff-implement.md.
 Write each check that could not run here (a skipped test, another OS) on its own line in {run_dir}/unverified-implement.txt, again on every round; no file when everything ran.
 Write the pull request text in {run_dir}/pr.md, in English: line 1 is a conventional commit title (`feat(ui): ...`; keep the task's own if it has one), then a blank line and the description: what changed, behaviour to know about, changes outside the task, what was and was not verified. It describes the final state: rewrite it on every round, with no round history and no notes about the run."""

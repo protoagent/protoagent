@@ -54,7 +54,7 @@ in create/ensure/fork is under `Manager::spawn_lock`.
 | Thread | Responsibility | Budget |
 |---|---|---|
 | `out-mux-<k>` (lazily-started pool, `clamp(cores, 2, 4)`) | multiplexes non-blocking PTY/pipe reads across sessions round-robin via `nix::poll::poll` + wake pipe (`reader.rs`) → log + screen + hub (under log lock) → extractor; non-blocking EOF exit wait (`PendingExit`) | 8KB read buffer, 64KB per-turn budget per session; one `Arc<[u8]>` per read, shared across subscribers |
-| `input-mux` (single, from first input) | multiplexes queued input writes across all sessions' non-blocking PTYs / stdin pipes via `nix::poll::poll` (`input.rs`); one agent that does not read its input never stalls others | queue `MAX_QUEUED_INPUT` (4 MB) per session |
+| `input-mux` (single, from first input) | multiplexes queued input writes across all sessions' non-blocking PTYs / stdin pipes via `nix::poll::poll` (`input.rs`); one agent that does not read its input never stalls others | queue `MAX_QUEUED_INPUT` (4 MB) per session; `reserve_up_to` keeps upper 2 MB for control/RPC replies (`STDIN_USER_SOFT_LIMIT`); tracks `stalled_since` |
 | `discover-<name>` (per session without id) | discover agent session id → sessions.json + assignment file | while running (500ms/2s/5s backoff) |
 | `reaper` (single) | blocking `waitpid(-1)`; ECHILD → sleep 500ms | exit code → `exits`; leader exited → SIGTERM to group, after 1s SIGKILL; ZOMBIES=0 |
 | `watchdog` (single) | RSS/pids/CPU/disk/shmem by session's own cgroup or by sid (`sys::processes`); agent tmp dir every 10s; prune `exits`; notify watchers | 1 sec tick |
@@ -77,8 +77,37 @@ others (`Continue`), and an unclaimed request yields a "misplaced action" error.
 `protoagent_sys::output_timeout` (wrapping `spawn_own`). `SetProjectSecret` is handled in
 the `projects` domain handler via `core::project_config::set_project_secret` (atomic `0600` write
 to `<workdir>/.env.proto`, keys validated as `[A-Z_][A-Z0-9_]*`, values never logged or returned).
-`SessionPrompt`, `BlobPut`, and `BlobGet` are currently dispatched in `sessions` as stubs returning
-`ERR_UNSUPPORTED` until the ACP shard runtime and `BlobStore` land in Waves 1A/1B.
+`SessionPrompt` is routed to `Manager::session_prompt` (enqueuing onto the session's
+`DriverMailbox`, returning `ERR_BUSY` when full). `BlobPut` and `BlobGet` remain dispatched in
+`sessions` as stubs returning `ERR_UNSUPPORTED` until `BlobStore` lands in Wave 1B.
+
+## ACP/RPC Driver Runtime (Wave 1A)
+
+Headless sessions whose profile defines `[acp]` (or `AgentKind::Acp`) own a single
+`Box<dyn SessionDriver>` exclusively inside `OutEntry::driver` on their assigned `out-mux-<k>`
+shard (`driver_runtime.rs`). There is **no driver `Mutex`**, and `lock_order.rs` stays unchanged.
+
+- **Priority-separated `DriverMailbox`:** `shutdown` (`AtomicBool`), `pending_tick_ms`
+  (`AtomicU64`), `host_replies` (cap `MAX_INFLIGHT_HOST_CALLS = 32`), and `commands`
+  (cap `MAX_PENDING_COMMANDS = 16`, returning `DriverBusy` → `ERR_BUSY` when full). Drain order per
+  shard wake is `shutdown` → `host_replies` → `pending_tick_ms` → `stdout` (`64 KiB` budget) →
+  `commands`. Full user command bursts can never starve `HostReply`, ticks, or `Shutdown`.
+- **Deadlock-free `SessionChannel::DedicatedPipe` (`channel.rs`, `input.rs`):** `out-mux-<k>`
+  **never** stops polling `stdout` `POLLIN`. `InputQueue::reserve_up_to` caps non-control writes
+  at `STDIN_USER_SOFT_LIMIT = 2 MiB` (returning `WouldBlock` → `ERR_BUSY`) while reserving the
+  upper `2 MiB` of `MAX_QUEUED_INPUT = 4 MiB` for control/RPC replies (preserving the empty-queue
+  bypass for single large frames). `MuxEntry::stalled_since` tracks `WouldBlock` duration; the
+  watchdog triggers `DriverMailbox::request_shutdown()` past `STDIN_STALL_TIMEOUT_MS = 30_000`.
+- **Hot-path single-batch commit:** Adjacent `TextDelta`/`ThoughtDelta` coalesce via
+  `DeltaCoalescer`, share one `ts_ms` per burst, pass through in-shard `PermissionPolicy::evaluate`
+  (allowlist-first, auto-allowing/denying without a UI round-trip), `PricingCatalog` +
+  `UsageAggregator` (`max_usd`), and TDD-safe `LoopDetector`. One `session.log` lock appends
+  `scratch` (`log.flush()` only on semantic boundaries: `Init`, `PermissionRequest`, `Compaction`,
+  `TurnEnd`, `TurnReplace`, `FeedReset`), applies events directly via `Feed::apply_event` (zero
+  double JSON parse), and broadcasts once to `Hub`. `TurnRecoveryState` is marked dirty for
+  coalesced off-shard persistence in `<home>/turn_recovery.json` on `registry-persist` (zero
+  `atomic_write`/`fsync` on `out-mux-<k>`). Cold `attach_feed_snapshot` uses a bounded line-aligned
+  4 MiB tail for driver sessions on large logs.
 
 Log rotation happens in `append` when a segment overflows; there is no separate tick.
 

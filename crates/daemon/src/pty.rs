@@ -331,6 +331,22 @@ impl PtyChild {
         self.input.reserve(len)
     }
 
+    /// Room for `len` bytes of input capped at `cap` (clamped to `MAX_QUEUED_INPUT`), see
+    /// [`InputQueue::reserve_up_to`].
+    pub fn reserve_input_up_to(&self, len: usize, cap: usize) -> std::io::Result<InputPermit<'_>> {
+        self.input.reserve_up_to(len, cap)
+    }
+
+    /// Timestamp when stdin first stalled on `WouldBlock`, or `None` if draining normally.
+    pub fn input_stalled_since(&self) -> Option<std::time::Instant> {
+        self.input.stalled_since()
+    }
+
+    /// Bytes currently reserved, queued, or being written to this child's stdin.
+    pub fn input_queued_bytes(&self) -> usize {
+        self.input.queued_bytes()
+    }
+
     /// Queues `data` for the agent without waiting for it to read: `WouldBlock` if it is too
     /// far behind. An agent that died is reported by a later call, not by this one.
     pub fn write(&self, data: &[u8]) -> std::io::Result<()> {
