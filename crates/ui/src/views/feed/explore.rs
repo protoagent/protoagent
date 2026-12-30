@@ -395,7 +395,7 @@ pub(super) fn activity_group<'c, 'e>(
     }
     if let Some(curr) = stats.active_idx.and_then(|i| group.get(i)) {
         let (ic, name, arg) = compact_step_target(curr, ctx.project_path());
-        let mut r = row![t("↳", fs(T_CAP), FG_3)]
+        let mut r = row![icon(ICON_SUBSTEP, 11.0, FG_3)]
             .spacing(SP1 + SP_XS)
             .align_y(Alignment::Center)
             .width(Length::Fill);
