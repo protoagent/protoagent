@@ -277,11 +277,9 @@ impl App {
             }),
         ];
         if self.keys.zoom_mod_held {
-            // Ctrl/Cmd + wheel outside a captured terminal widget zooms the active feed/editor tab or window
-            subs.push(iced::event::listen_with(|e, status, id| {
-                if status != iced::event::Status::Ignored {
-                    return None;
-                }
+            // Ctrl/Cmd + wheel zooms the focused tab (terminal/feed/editor/PR viewer) or window,
+            // including over `scrollable` views that capture `WheelScrolled`.
+            subs.push(iced::event::listen_with(|e, _, id| {
                 let iced::Event::Mouse(iced::mouse::Event::WheelScrolled { delta }) = e else {
                     return None;
                 };

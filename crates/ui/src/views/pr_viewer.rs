@@ -47,6 +47,11 @@ pub(super) const SIDEBAR_W: f32 = 236.0;
 
 pub(super) const DIFFSTAT_BLOCKS: usize = 5;
 
+/// Scales a base typography token by the active PR viewer tab's content zoom factor.
+pub(super) fn fs(px: f32) -> f32 {
+    px * components::content_scale()
+}
+
 pub(super) type AvatarMap = HashMap<String, Option<ImageHandle>>;
 
 pub(super) fn user_avatar<'a>(avatars: &'a AvatarMap, who: &str) -> El<'a> {
@@ -86,24 +91,26 @@ pub(super) fn panel<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
         .height(Length::Fill)
         .into()
     } else if let Some(ov) = &st.overview {
-        let content = match st.tab {
-            PrViewerTab::Overview => overview_tab(&app.avatars, st, ov),
-            PrViewerTab::Files => files_tab(st, ov),
-            PrViewerTab::Checks => checks_tab(st, ov),
-            PrViewerTab::Commits => commits_tab(st, ov),
-            PrViewerTab::Status => status_tab(ov),
-        };
-        let mut root = column![pr_header(app, st, ov)];
-        if st.review_open {
-            root = root.push(hline()).push(review_bar(st));
-        }
-        root.push(hline())
-            .push(tab_bar(st, ov))
-            .push(hline())
-            .push(content)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        components::with_content_scale(app.tab_pr_zoom(&pr_key), || {
+            let content = match st.tab {
+                PrViewerTab::Overview => overview_tab(&app.avatars, st, ov),
+                PrViewerTab::Files => files_tab(st, ov),
+                PrViewerTab::Checks => checks_tab(st, ov),
+                PrViewerTab::Commits => commits_tab(st, ov),
+                PrViewerTab::Status => status_tab(ov),
+            };
+            let mut root = column![pr_header(app, st, ov)];
+            if st.review_open {
+                root = root.push(hline()).push(review_bar(st));
+            }
+            root.push(hline())
+                .push(tab_bar(st, ov))
+                .push(hline())
+                .push(content)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        })
     } else {
         loading()
     };

@@ -10,10 +10,10 @@ pub(super) fn pr_header<'a>(app: &'a App, st: &'a PrTabState, ov: &'a PrOverview
         Span::new(ov.title.clone()).font(SANS_SEMI).color(FG),
         Span::new(format!("  #{}", ov.number))
             .font(MONO)
-            .size(T_TITLE)
+            .size(fs(T_TITLE))
             .color(FG_3),
     ])
-    .size(T_HEAD)
+    .size(fs(T_HEAD))
     .line_height(iced::widget::text::LineHeight::Relative(1.3))
     .wrapping(Wrapping::Word)
     .width(Length::Fill)
@@ -28,10 +28,10 @@ pub(super) fn pr_header<'a>(app: &'a App, st: &'a PrTabState, ov: &'a PrOverview
     } else {
         format!("opened {opened_ago} ago")
     };
-    let base_pill = container(t(ov.base_ref.clone(), T_CAP, FG_2).font(MONO))
+    let base_pill = container(t(ov.base_ref.clone(), fs(T_CAP), FG_2).font(MONO))
         .padding([2.0, SP1 + 2.0])
         .style(|_| surface(OVERLAY, LINE_2, R_S));
-    let head_pill = container(t(ov.head_ref.clone(), T_CAP, FG_2).font(MONO))
+    let head_pill = container(t(ov.head_ref.clone(), fs(T_CAP), FG_2).font(MONO))
         .padding([2.0, SP1 + 2.0])
         .style(|_| surface(OVERLAY, LINE_2, R_S));
 
@@ -40,28 +40,34 @@ pub(super) fn pr_header<'a>(app: &'a App, st: &'a PrTabState, ov: &'a PrOverview
         .align_y(Alignment::Center)
         .push(badge);
     if !st.key.owner.is_empty() && !st.key.repo.is_empty() {
-        meta_row =
-            meta_row.push(t(format!("{}/{}", st.key.owner, st.key.repo), T_META, FG_2).font(MONO));
+        meta_row = meta_row.push(
+            t(
+                format!("{}/{}", st.key.owner, st.key.repo),
+                fs(T_META),
+                FG_2,
+            )
+            .font(MONO),
+        );
     }
     let meta_row = meta_row
         .push(
             row![
                 user_avatar(&app.avatars, &ov.author),
-                semi(ov.author.clone(), T_META, FG_2),
-                t(opened_txt, T_META, FG_3),
+                semi(ov.author.clone(), fs(T_META), FG_2),
+                t(opened_txt, fs(T_META), FG_3),
             ]
             .spacing(SP1)
             .align_y(Alignment::Center),
         )
         .push(
-            row![base_pill, t("←", T_META, FG_3), head_pill]
+            row![base_pill, t("←", fs(T_META), FG_3), head_pill]
                 .spacing(SP1)
                 .align_y(Alignment::Center),
         )
         .push(
             row![
-                t(format!("+{}", ov.additions), T_META, POS).font(MONO_SEMI),
-                t(format!("−{}", ov.deletions), T_META, NEG).font(MONO_SEMI),
+                t(format!("+{}", ov.additions), fs(T_META), POS).font(MONO_SEMI),
+                t(format!("−{}", ov.deletions), fs(T_META), NEG).font(MONO_SEMI),
                 pr_diffstat_bar(ov.additions, ov.deletions, DIFFSTAT_BLOCKS),
             ]
             .spacing(SP1)
@@ -168,7 +174,7 @@ pub(super) fn review_bar<'a>(st: &'a PrTabState) -> El<'a> {
             let k = key.clone();
             move |s| Msg::PrViewer(PrViewerMsg::ReviewDraft(k.clone(), s))
         })
-        .size(T_META)
+        .size(fs(T_META))
         .padding([SP1, SP2])
         .width(Length::Fill)
         .style(|_, s| components::input_style(s));
@@ -211,14 +217,14 @@ pub(super) fn review_bar<'a>(st: &'a PrTabState) -> El<'a> {
                 "Queued inline comments ({}) — submitted together with this review:",
                 st.pending_comments.len()
             ),
-            T_CAP,
+            fs(T_CAP),
             FG_3,
         ));
         for (i, pc) in st.pending_comments.iter().enumerate() {
             q = q.push(
                 row![
-                    t(format!("{}:{}", pc.path, pc.line), T_CAP, FG_2).font(MONO),
-                    fit(pc.body.clone(), T_CAP, FG, SANS),
+                    t(format!("{}:{}", pc.path, pc.line), fs(T_CAP), FG_2).font(MONO),
+                    fit(pc.body.clone(), fs(T_CAP), FG, SANS),
                     btn(
                         "Remove",
                         Kind::Quiet,
@@ -273,12 +279,15 @@ pub(super) fn tab_bar<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
         };
         let fg = if on { FG } else { FG_3 };
         let ic_fg = if on { FG_2 } else { FG_3 };
-        let mut inner = row![oi(icon_name, ic_fg, ICON_S), semi(tab.label(), T_META, fg)]
-            .spacing(SP1 + 2.0)
-            .align_y(Alignment::Center);
+        let mut inner = row![
+            oi(icon_name, ic_fg, ICON_S),
+            semi(tab.label(), fs(T_META), fg)
+        ]
+        .spacing(SP1 + 2.0)
+        .align_y(Alignment::Center);
         if let Some(c) = count {
             inner = inner.push(
-                container(t(c, T_CAP, FG_2).font(MONO))
+                container(t(c, fs(T_CAP), FG_2).font(MONO))
                     .padding([1.0, SP1 + 2.0])
                     .style(|_| surface(OVERLAY, iced::Color::TRANSPARENT, R_M)),
             );

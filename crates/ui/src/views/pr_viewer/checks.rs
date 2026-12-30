@@ -27,8 +27,8 @@ pub(super) fn checks_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
         let row_body = row![
             check_run_icon(&c.status, &c.conclusion),
             column![
-                fit(c.name.clone(), T_META, FG, SANS_SEMI),
-                fit(sub, T_CAP, FG_3, SANS),
+                fit(c.name.clone(), fs(T_META), FG, SANS_SEMI),
+                fit(sub, fs(T_CAP), FG_3, SANS),
             ]
             .spacing(SP_XS)
             .width(Length::Fill),
@@ -50,7 +50,7 @@ pub(super) fn checks_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
         Some(c) => {
             let mut bar = row![
                 check_run_icon(&c.status, &c.conclusion),
-                semi(c.name.clone(), T_BODY, FG),
+                semi(c.name.clone(), fs(T_BODY), FG),
                 space::horizontal(),
             ]
             .spacing(SP2)
@@ -116,7 +116,7 @@ pub(super) fn checks_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
                     Some(JobLogLoad::Loaded(text)) => {
                         let lines: Vec<El<'a>> = text
                             .lines()
-                            .map(|l| t(l.to_string(), T_CAP, FG_2).font(MONO).into())
+                            .map(|l| t(l.to_string(), fs(T_CAP), FG_2).font(MONO).into())
                             .collect();
                         container(scroll(
                             Column::with_children(lines)
@@ -143,7 +143,7 @@ pub(super) fn checks_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
             .height(Length::Fill)
             .into()
         }
-        None => container(t("Select a check to inspect its log.", T_META, FG_3))
+        None => container(t("Select a check to inspect its log.", fs(T_META), FG_3))
             .padding(SP4)
             .width(Length::Fill)
             .height(Length::Fill)

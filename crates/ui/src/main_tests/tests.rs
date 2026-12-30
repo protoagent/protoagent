@@ -1633,3 +1633,49 @@ fn per_window_and_per_tab_zoom_clamp_and_reset() {
         base_term
     );
 }
+
+#[test]
+fn pr_viewer_tab_zoom_scales_only_focused_pr_tab() {
+    let mut app = App {
+        screen: Screen::Terminal,
+        ..Default::default()
+    };
+    let base_scale = app.prefs.scale;
+    let pr1 = PrKey {
+        node: NodeId::local(),
+        owner: "o".into(),
+        repo: "r".into(),
+        number: 1,
+    };
+    let pr2 = PrKey {
+        node: NodeId::local(),
+        owner: "o".into(),
+        repo: "r".into(),
+        number: 2,
+    };
+    app.ws.adopt(
+        workspace::Win::Main,
+        workspace::Group::new(SessionKey::pr(&pr1)),
+    );
+
+    // Zooming while focused on PR #1 zooms only PR #1, not PR #2 or the OS window.
+    app.zoom_in_window(workspace::Win::Main, 2);
+    assert!((app.tab_pr_zoom(&pr1) - 1.2).abs() < 1e-6);
+    assert!((app.tab_pr_zoom(&pr2) - 1.0).abs() < 1e-6);
+    assert!((app.window_scale(workspace::Win::Main) - base_scale).abs() < 1e-6);
+
+    // Clamps to 0.8..=1.8 so stepping back by 0.10 always lands cleanly on 1.0.
+    app.zoom_in_window(workspace::Win::Main, 50);
+    assert!((app.tab_pr_zoom(&pr1) - 1.8).abs() < 1e-6);
+    app.zoom_in_window(workspace::Win::Main, -50);
+    assert!((app.tab_pr_zoom(&pr1) - 0.8).abs() < 1e-6);
+    app.zoom_in_window(workspace::Win::Main, 2);
+    assert!(!app.tab_pr_zooms.contains_key(&pr1));
+    assert!((app.tab_pr_zoom(&pr1) - 1.0).abs() < 1e-6);
+
+    // Resetting clears the override cleanly.
+    app.zoom_in_window(workspace::Win::Main, 3);
+    app.reset_zoom_in_window(workspace::Win::Main);
+    assert!(!app.tab_pr_zooms.contains_key(&pr1));
+    assert!((app.tab_pr_zoom(&pr1) - 1.0).abs() < 1e-6);
+}

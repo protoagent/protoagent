@@ -26,19 +26,19 @@ pub(super) fn commits_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> 
             .as_ref()
             .is_some_and(|(_, oid, _)| oid == &c.oid);
         let r = row![
-            t(c.short_oid.clone(), T_META, FG_3).font(MONO),
+            t(c.short_oid.clone(), fs(T_META), FG_3).font(MONO),
             column![
-                fit(c.message_headline.clone(), T_BODY, FG, SANS_SEMI),
+                fit(c.message_headline.clone(), fs(T_BODY), FG, SANS_SEMI),
                 row![
-                    t(c.author.clone(), T_META, FG_3),
-                    t("·", T_META, FG_3),
-                    t(data::ago(&c.committed_date), T_META, FG_3),
+                    t(c.author.clone(), fs(T_META), FG_3),
+                    t("·", fs(T_META), FG_3),
+                    t(data::ago(&c.committed_date), fs(T_META), FG_3),
                 ]
                 .spacing(SP_S),
             ]
             .spacing(SP_XS)
             .width(Length::Fill),
-            t("Inspect diff ›", T_CAP, FG_3),
+            t("Inspect diff ›", fs(T_CAP), FG_3),
         ]
         .spacing(SP3)
         .padding([SP2, SP3])
