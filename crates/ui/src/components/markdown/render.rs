@@ -11,6 +11,10 @@ pub enum MdImage {
     Svg(iced::widget::svg::Handle),
 }
 
+fn cs(px: f32) -> f32 {
+    px * crate::components::content_scale()
+}
+
 /// Renders a pre-parsed [`MdDoc`] as a scrollable full-document preview (with optional
 /// interactive task toggles, copy-code buttons, and resolved images).
 pub fn view_markdown<'a, M, FLink, FImg, FCopy, FTask>(
@@ -29,7 +33,7 @@ where
     FTask: Fn(Range<usize>) -> M,
 {
     if doc.blocks.is_empty() {
-        return container(t("Empty Markdown document", T_META, FG_3))
+        return container(t("Empty Markdown document", cs(T_META), FG_3))
             .padding(SP4)
             .width(Length::Fill)
             .into();
@@ -162,7 +166,7 @@ where
 {
     match block {
         MdBlock::Heading { level, inlines, .. } => {
-            let size = if ctx.compact {
+            let size = cs(if ctx.compact {
                 match level {
                     1 => T_PAGE,
                     2 => T_HEAD,
@@ -176,12 +180,12 @@ where
                     4 => T_TITLE,
                     _ => T_BODY,
                 }
-            };
+            });
             let color = if *level <= 4 { FG } else { FG_2 };
             let text_el = render_inlines(inlines, size, color, true, ctx.on_link);
             style::heading_block(*level, text_el)
         }
-        MdBlock::Paragraph(inlines) => render_inlines(inlines, T_BODY, FG, false, ctx.on_link),
+        MdBlock::Paragraph(inlines) => render_inlines(inlines, cs(T_BODY), FG, false, ctx.on_link),
         MdBlock::CodeBlock { lang, raw, lines } => {
             let is_diff = lang.trim().eq_ignore_ascii_case("diff");
             let code_body: Element<'a, M> = if is_diff {
@@ -194,7 +198,7 @@ where
                         .map(|(txt, col)| Span::new(txt.clone()).font(MONO).color(*col))
                         .collect();
                     rich_text(spans)
-                        .size(T_META)
+                        .size(cs(T_META))
                         .color(FG)
                         .wrapping(Wrapping::None)
                         .into()
@@ -221,7 +225,7 @@ where
                 };
                 let header = container(
                     row![
-                        t(lang_label, T_CAP, FG_3).font(MONO),
+                        t(lang_label, cs(T_CAP), FG_3).font(MONO),
                         space::horizontal(),
                         icon_btn_s(ICON_COPY, Kind::Quiet, on_copy(raw.clone())),
                     ]
@@ -250,7 +254,7 @@ where
             }
         }
         MdBlock::Frontmatter { lines } => {
-            let header = container(t("frontmatter", T_CAP, FG_3).font(MONO))
+            let header = container(t("frontmatter", cs(T_CAP), FG_3).font(MONO))
                 .padding([SP1, SP3])
                 .width(Length::Fill);
             let rows = Column::with_children(lines.iter().map(|line| {
@@ -259,7 +263,7 @@ where
                     .map(|(txt, col)| Span::new(txt.clone()).font(MONO).color(*col))
                     .collect();
                 rich_text(spans)
-                    .size(T_META)
+                    .size(cs(T_META))
                     .color(FG)
                     .wrapping(Wrapping::Word)
                     .into()
@@ -305,7 +309,7 @@ where
                             .on_press(on_toggle(range.clone()))
                             .into()
                     }
-                    (task, _, _) => style::list_marker(task, *start, idx, T_BODY),
+                    (task, _, _) => style::list_marker(task, *start, idx, cs(T_BODY)),
                 };
                 row![
                     marker,
@@ -345,7 +349,7 @@ where
                 };
                 let mut col = Column::new().spacing(SP1).push(visual);
                 if !alt.is_empty() {
-                    col = col.push(t(alt.clone(), T_CAP, FG_3));
+                    col = col.push(t(alt.clone(), cs(T_CAP), FG_3));
                 }
                 container(col)
                     .padding(SP2)
@@ -357,7 +361,7 @@ where
                 } else {
                     format!("{alt} ({url})")
                 };
-                container(t(label, T_META, FG_3))
+                container(t(label, cs(T_META), FG_3))
                     .padding([SP2, SP3])
                     .style(|_| surface(RAISED, LINE, R_S))
                     .into()
@@ -393,7 +397,7 @@ where
         let mut hrow = Row::new().width(Length::Fill);
         for c in 0..col_count {
             let inlines = headers.get(c).map(Vec::as_slice).unwrap_or(&[]);
-            let cell = container(render_inlines(inlines, T_META, FG, true, on_link))
+            let cell = container(render_inlines(inlines, cs(T_META), FG, true, on_link))
                 .padding([SP1 + 2.0, SP2 + 2.0])
                 .width(Length::FillPortion(1))
                 .align_x(cell_align(c));
@@ -412,7 +416,7 @@ where
         let mut row_w = Row::new().width(Length::Fill);
         for c in 0..col_count {
             let inlines = r.get(c).map(Vec::as_slice).unwrap_or(&[]);
-            let cell = container(render_inlines(inlines, T_META, FG_2, false, on_link))
+            let cell = container(render_inlines(inlines, cs(T_META), FG_2, false, on_link))
                 .padding([SP1 + 2.0, SP2 + 2.0])
                 .width(Length::FillPortion(1))
                 .align_x(cell_align(c));

@@ -399,6 +399,7 @@ impl App {
                     }
                     if let Some(pr_key) = tool.pr_key() {
                         self.pr_viewer.open.remove(&pr_key);
+                        self.tab_pr_zooms.remove(&pr_key);
                     }
                     self.ws.close_session(tool);
                     return self.after_close();

@@ -118,7 +118,7 @@ fn merge_banner<'a>(ov: &'a PrOverview) -> El<'a> {
     boxed(
         row![
             pr_status_icon_circle(kind),
-            column![semi(title, T_BODY, FG), t(sub, T_META, FG_3)]
+            column![semi(title, fs(T_BODY), FG), t(sub, fs(T_META), FG_3)]
                 .spacing(2.0)
                 .width(Length::Fill),
         ]
@@ -172,7 +172,7 @@ fn framed_card<'a>(
 }
 
 fn sidebar_section<'a>(title: &'static str, content: El<'a>) -> El<'a> {
-    column![semi(title, T_CAP, FG_3), content]
+    column![semi(title, fs(T_CAP), FG_3), content]
         .spacing(SP2)
         .width(Length::Fill)
         .into()
@@ -190,14 +190,14 @@ fn overview_sidebar<'a>(avatars: &'a AvatarMap, ov: &'a PrOverview) -> El<'a> {
         }
     }
     let reviewers_el: El<'a> = if latest.is_empty() {
-        t("No reviewers yet", T_META, FG_3).into()
+        t("No reviewers yet", fs(T_META), FG_3).into()
     } else {
         let mut col = Column::new().spacing(SP2).width(Length::Fill);
         for (author, state) in latest {
             col = col.push(
                 row![
                     user_avatar(avatars, author),
-                    fit(author.to_string(), T_META, FG, SANS_SEMI),
+                    fit(author.to_string(), fs(T_META), FG, SANS_SEMI),
                     pr_review_state_icon(state),
                 ]
                 .spacing(SP2)
@@ -221,9 +221,9 @@ fn overview_sidebar<'a>(avatars: &'a AvatarMap, ov: &'a PrOverview) -> El<'a> {
         };
         meta_col = meta_col.push(
             row![
-                t("Checks", T_META, FG_3),
+                t("Checks", fs(T_META), FG_3),
                 space::horizontal(),
-                semi(lbl, T_META, pr_status_color(kind)),
+                semi(lbl, fs(T_META), pr_status_color(kind)),
             ]
             .align_y(Alignment::Center)
             .width(Length::Fill),
@@ -237,9 +237,9 @@ fn overview_sidebar<'a>(avatars: &'a AvatarMap, ov: &'a PrOverview) -> El<'a> {
         };
         meta_col = meta_col.push(
             row![
-                t("Merge", T_META, FG_3),
+                t("Merge", fs(T_META), FG_3),
                 space::horizontal(),
-                semi(lbl, T_META, pr_status_color(kind)),
+                semi(lbl, fs(T_META), pr_status_color(kind)),
             ]
             .align_y(Alignment::Center)
             .width(Length::Fill),
@@ -248,9 +248,9 @@ fn overview_sidebar<'a>(avatars: &'a AvatarMap, ov: &'a PrOverview) -> El<'a> {
     if let Some(m) = &ov.merge_method {
         meta_col = meta_col.push(
             row![
-                t("Method", T_META, FG_3),
+                t("Method", fs(T_META), FG_3),
                 space::horizontal(),
-                t(merge_method_label(m), T_META, FG_2),
+                t(merge_method_label(m), fs(T_META), FG_2),
             ]
             .align_y(Alignment::Center)
             .width(Length::Fill),
@@ -259,12 +259,12 @@ fn overview_sidebar<'a>(avatars: &'a AvatarMap, ov: &'a PrOverview) -> El<'a> {
 
     // Labels
     let labels_el: El<'a> = if ov.labels.is_empty() {
-        t("None yet", T_META, FG_3).into()
+        t("None yet", fs(T_META), FG_3).into()
     } else {
         let mut r = Row::new().spacing(SP1);
         for l in &ov.labels {
             r = r.push(
-                container(t(l.name.clone(), T_CAP, FG_2))
+                container(t(l.name.clone(), fs(T_CAP), FG_2))
                     .padding([SP_XS, SP2])
                     .style(|_| surface(OVERLAY, LINE_2, R_S)),
             );
@@ -299,7 +299,7 @@ fn overview_sidebar<'a>(avatars: &'a AvatarMap, ov: &'a PrOverview) -> El<'a> {
         hline(),
         sidebar_section("Labels", labels_el),
         hline(),
-        column![semi(participants_title, T_CAP, FG_3), av_row.wrap()]
+        column![semi(participants_title, fs(T_CAP), FG_3), av_row.wrap()]
             .spacing(SP2)
             .width(Length::Fill),
     ]
@@ -326,7 +326,7 @@ fn review_action_label(state: &str) -> &'static str {
 }
 
 fn status_row<'a>(key_label: &'static str, value: El<'a>) -> El<'a> {
-    row![t(key_label, T_META, FG_3), space::horizontal(), value]
+    row![t(key_label, fs(T_META), FG_3), space::horizontal(), value]
         .spacing(SP2)
         .align_y(Alignment::Center)
         .width(Length::Fill)
@@ -338,7 +338,7 @@ fn status_badge<'a>(
     color: iced::Color,
     text: impl Into<String>,
 ) -> El<'a> {
-    row![oi(icon_name, color, ICON_S), semi(text, T_META, color)]
+    row![oi(icon_name, color, ICON_S), semi(text, fs(T_META), color)]
         .spacing(SP1)
         .align_y(Alignment::Center)
         .into()
@@ -359,13 +359,13 @@ pub(super) fn thread_card<'a>(st: &'a PrTabState, th: &'a PrThread, show_loc: bo
             Some(l) => format!("{}:{l}", th.path),
             None => th.path.clone(),
         };
-        th_head = th_head.push(t(loc, T_META, FG_2).font(MONO));
+        th_head = th_head.push(t(loc, fs(T_META), FG_2).font(MONO));
     } else {
-        th_head = th_head.push(t("Review thread", T_CAP, FG_3));
+        th_head = th_head.push(t("Review thread", fs(T_CAP), FG_3));
     }
     th_head = th_head
         .push(space::horizontal())
-        .push(t(status_txt, T_CAP, FG_3));
+        .push(t(status_txt, fs(T_CAP), FG_3));
     if st.session.is_some() {
         th_head = th_head.push(btn(
             "Send to agent",
@@ -395,13 +395,13 @@ pub(super) fn thread_card<'a>(st: &'a PrTabState, th: &'a PrThread, show_loc: bo
     for c in &th.comments {
         let body: El<'a> = match st.comment_docs.get(&c.id) {
             Some(doc) => view_markdown_blocks(doc, |url| Msg::Window(WindowMsg::OpenUrl(url))),
-            None => t(c.body.clone(), T_BODY, FG_2).into(),
+            None => t(c.body.clone(), fs(T_BODY), FG_2).into(),
         };
         card = card.push(hline()).push(
             column![
                 row![
-                    semi(c.author.clone(), T_META, FG),
-                    t(data::ago(&c.created_at), T_CAP, FG_3),
+                    semi(c.author.clone(), fs(T_META), FG),
+                    t(data::ago(&c.created_at), fs(T_CAP), FG_3),
                 ]
                 .spacing(SP2),
                 body,
@@ -425,7 +425,7 @@ pub(super) fn thread_card<'a>(st: &'a PrTabState, th: &'a PrThread, show_loc: bo
             key.clone(),
             th.id.clone(),
         )))
-        .size(T_META)
+        .size(fs(T_META))
         .padding([SP1, SP2])
         .width(Length::Fill)
         .style(|_, s| components::input_style(s));
@@ -466,14 +466,14 @@ pub(super) fn overview_tab<'a>(
     // Description card
     let desc_body: El<'a> = match &st.body_doc {
         Some(doc) => view_markdown_blocks(doc, |url| Msg::Window(WindowMsg::OpenUrl(url))),
-        None => t("No description provided.", T_META, FG_3).into(),
+        None => t("No description provided.", fs(T_META), FG_3).into(),
     };
     let created_txt = ago_label(&ov.created_at);
     let desc_head = row![
         user_avatar(avatars, &ov.author),
-        t("Created by", T_META, FG_3),
-        semi(ov.author.clone(), T_META, FG),
-        t(created_txt, T_CAP, FG_3),
+        t("Created by", fs(T_META), FG_3),
+        semi(ov.author.clone(), fs(T_META), FG),
+        t(created_txt, fs(T_CAP), FG_3),
     ]
     .spacing(SP1 + 2.0)
     .align_y(Alignment::Center);
@@ -543,34 +543,34 @@ pub(super) fn overview_tab<'a>(
                         Some(doc) => {
                             view_markdown_blocks(doc, |url| Msg::Window(WindowMsg::OpenUrl(url)))
                         }
-                        None => t(c.body.clone(), T_BODY, FG_2).into(),
+                        None => t(c.body.clone(), fs(T_BODY), FG_2).into(),
                     };
                     let mut head = row![
                         user_avatar(avatars, &c.author),
-                        semi(c.author.clone(), T_META, FG)
+                        semi(c.author.clone(), fs(T_META), FG)
                     ]
                     .spacing(SP1 + 2.0)
                     .align_y(Alignment::Center);
                     if is_bot_author(&c.author) {
                         head = head.push(
-                            container(t("Bot", T_CAP, FG_3))
+                            container(t("Bot", fs(T_CAP), FG_3))
                                 .padding([1.0, SP1 + 2.0])
                                 .style(|_| surface(OVERLAY, LINE_2, R_M)),
                         );
                     }
-                    head = head.push(t(ago_label(&c.created_at), T_CAP, FG_3));
+                    head = head.push(t(ago_label(&c.created_at), fs(T_CAP), FG_3));
                     left = left.push(framed_card(head.into(), Some(body), LINE_2, tinted_header));
                 }
                 TimelineItem::Review(rv) => {
                     let head = row![
                         user_avatar(avatars, &rv.author),
-                        semi(rv.author.clone(), T_META, FG),
+                        semi(rv.author.clone(), fs(T_META), FG),
                         verdict(
                             Verdict::from_review(&rv.state),
                             review_action_label(&rv.state).to_string(),
                         ),
                         space::horizontal(),
-                        t(ago_label(&rv.submitted_at), T_CAP, FG_3),
+                        t(ago_label(&rv.submitted_at), fs(T_CAP), FG_3),
                     ]
                     .spacing(SP1 + 2.0)
                     .align_y(Alignment::Center);
@@ -581,7 +581,7 @@ pub(super) fn overview_tab<'a>(
                             Some(doc) => view_markdown_blocks(doc, |url| {
                                 Msg::Window(WindowMsg::OpenUrl(url))
                             }),
-                            None => t(rv.body.clone(), T_BODY, FG_2).into(),
+                            None => t(rv.body.clone(), fs(T_BODY), FG_2).into(),
                         });
                     let border_col = pr_review_border_color(&rv.state, review_alpha);
                     left = left.push(framed_card(
@@ -602,7 +602,7 @@ pub(super) fn overview_tab<'a>(
             move |s| Msg::PrViewer(PrViewerMsg::CommentDraft(k.clone(), s))
         })
         .on_submit(Msg::PrViewer(PrViewerMsg::SubmitComment(key.clone())))
-        .size(T_BODY)
+        .size(fs(T_BODY))
         .padding([SP2, SP2])
         .width(Length::Fill)
         .style(|_, s| components::input_style(s));
@@ -651,7 +651,7 @@ pub(super) fn status_tab<'a>(ov: &'a PrOverview) -> El<'a> {
             "APPROVED" => status_badge("check", POS, "Approved"),
             "CHANGES_REQUESTED" => status_badge("diff", NEG, "Changes requested"),
             "REVIEW_REQUIRED" => status_badge("dot", FG_2, "Review required"),
-            other => t(other.to_lowercase().replace('_', " "), T_META, FG_2).into(),
+            other => t(other.to_lowercase().replace('_', " "), fs(T_META), FG_2).into(),
         };
         status_col = status_col.push(status_row("Review", val));
         has_status = true;
@@ -680,7 +680,7 @@ pub(super) fn status_tab<'a>(ov: &'a PrOverview) -> El<'a> {
     if let Some(m) = &ov.merge_method {
         status_col = status_col.push(status_row(
             "Method",
-            t(merge_method_label(m), T_META, FG_2).into(),
+            t(merge_method_label(m), fs(T_META), FG_2).into(),
         ));
         has_status = true;
     }
@@ -697,8 +697,8 @@ pub(super) fn status_tab<'a>(ov: &'a PrOverview) -> El<'a> {
         for rv in &ov.reviews {
             rv_col = rv_col.push(
                 row![
-                    fit(rv.author.clone(), T_META, FG, SANS_SEMI),
-                    t(data::ago(&rv.submitted_at), T_CAP, FG_3),
+                    fit(rv.author.clone(), fs(T_META), FG, SANS_SEMI),
+                    t(data::ago(&rv.submitted_at), fs(T_CAP), FG_3),
                     verdict(
                         Verdict::from_review(&rv.state),
                         rv.state.to_lowercase().replace('_', " "),
@@ -720,7 +720,7 @@ pub(super) fn status_tab<'a>(ov: &'a PrOverview) -> El<'a> {
         let mut lb_row = Row::new().spacing(SP1);
         for l in &ov.labels {
             lb_row = lb_row.push(
-                container(t(l.name.clone(), T_CAP, FG_2))
+                container(t(l.name.clone(), fs(T_CAP), FG_2))
                     .padding([SP_XS, SP2])
                     .style(|_| surface(OVERLAY, LINE_2, R_S)),
             );
@@ -740,7 +740,7 @@ pub(super) fn status_tab<'a>(ov: &'a PrOverview) -> El<'a> {
     if !has_status && ov.reviews.is_empty() && ov.labels.is_empty() {
         col = col.push(
             boxed(
-                t("No status information available.", T_META, FG_3),
+                t("No status information available.", fs(T_META), FG_3),
                 RAISED,
                 LINE,
                 R_L,

@@ -180,7 +180,7 @@ has its own preset (`components/keys.md`).
 | Peek | 1 2 3 — answer; Enter — send |
 | PR | M — merge; R — review; L — send CI log; Enter — open |
 | App | Ctrl T — new terminal in current project; Ctrl N — new session (agent and settings); Ctrl ⇧ N — projects (open, pick folder, or create); Ctrl P — search; Ctrl Enter — run the pipeline with the typed task (Pipelines tab); ? — cheatsheet |
-| Window | Ctrl = / − / 0 (or Ctrl wheel) — zoom active tab (terminal / feed / editor) or window; Ctrl ⇧ = / − / 0 — zoom window |
+| Window | Ctrl = / − / 0 (or Ctrl wheel) — zoom active tab (terminal / feed / editor / PR viewer) or window; Ctrl ⇧ = / − / 0 — zoom window |
 
 Space and Enter for the selected session only work on the screen: inside peek and on a PR row, focus captures
 them (Enter — send / open PR).
