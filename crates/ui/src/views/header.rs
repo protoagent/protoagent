@@ -2,7 +2,7 @@ use super::rail::tally;
 use super::*;
 use crate::data::SessionState;
 use components::{
-    boxed, btn, edge, icon, icon_btn, mark, semi, state_mark, t, Kind, MarkKind, ICON_FOLDER,
+    boxed, btn, edge, icon, icon_btn, mark, semi, state_mark, t, Kind, MarkKind, ICON_FILES,
     ICON_GEAR, ICON_PANEL_L, ICON_PANEL_R, ICON_RESTART, ICON_SEARCH,
 };
 use iced::widget::{button, mouse_area};
@@ -96,12 +96,7 @@ pub(super) fn header<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
             Msg::Layout(LayoutMsg::ToggleRail),
         )
         .into(),
-        icon_btn(
-            ICON_FOLDER,
-            Kind::Quiet,
-            Msg::Files(crate::FilesMsg::Toggle),
-        )
-        .into(),
+        icon_btn(ICON_FILES, Kind::Quiet, Msg::Files(crate::FilesMsg::Toggle)).into(),
         brand.into(),
         container(search).padding(Padding::ZERO.left(SP4)).into(),
         space::horizontal().into(),
