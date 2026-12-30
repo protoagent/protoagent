@@ -4,7 +4,7 @@ use crate::types::{
     default_diff_context, AssignmentPatch, AttachMode, GithubHead, HandoffVerdict, LinearItem,
     MovePackage, NewAssignment, NotifyKind, RunVerb, StepPackage,
 };
-use crate::{PermissionDecision, SessionControl};
+use crate::{BlobRef, PermissionDecision, SessionControl};
 use serde::{Deserialize, Serialize};
 
 /// A control request. On the wire it is a JSON object tagged by `action` (snake_case variant
@@ -280,6 +280,27 @@ pub enum Request {
     SessionControl {
         name: String,
         control: SessionControl,
+    },
+    /// Sends a structured user prompt (with optional content-addressed image blobs) to an
+    /// ACP/RPC headless session.
+    SessionPrompt {
+        name: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<BlobRef>,
+    },
+    /// Uploads a raw blob (`<= 2 MiB` before base64) to a session's content-addressed blob store.
+    BlobPut {
+        session: String,
+        mime: String,
+        data_b64: String,
+    },
+    /// Fetches a bounded byte range (`limit <= 1 MiB`) from a session's blob store.
+    BlobGet {
+        session: String,
+        sha256: String,
+        offset: u64,
+        limit: u32,
     },
     /// Legacy raw answer to a headless agent's `can_use_tool` question: `response` is the CLI's
     /// own object (`{"behavior":"allow","updatedInput":…}` or `{"behavior":"deny",

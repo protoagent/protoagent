@@ -29,25 +29,27 @@ pub mod agent;
 pub mod catalog;
 pub mod client;
 pub mod control;
+pub mod events;
 mod requests;
 mod types;
 mod wire;
 
-pub use agent::{AgentCaps, AgentKind, PermissionFlags, PromptArg};
+pub use agent::{AgentCaps, AgentKind, HeadlessTransport, PermissionFlags, PromptArg};
 pub use catalog::{AgentCatalog, CatalogModel};
-pub use control::{PermissionDecision, SessionControl};
+pub use control::{PermissionDecision, PermissionScope, SessionControl};
 pub use requests::Request;
 pub use types::{
     cap, format_mode, format_size, is_conflict, is_denied, is_not_found, is_too_large,
-    is_unknown_request, AssignmentPatch, AttachEvent, AttachMode, DaemonError, DirListing,
-    FileChunk, FileEntry, FileKind, FileListing, FileSearchMatch, FindFilesResult,
-    GitFileDiffResult, GitFileStatus, GitLineChange, GitLineKind, GitRepoStatusResult, GithubHead,
-    HandoffVerdict, Health, Hello, HelloAck, LinearItem, Machine, MoveFile, MovePackage, MovePlan,
-    NewAssignment, NotifyKind, ReplaceFilesResult, Response, RunVerb, ScreenLine,
-    SearchFilesResult, Segment, SessionInfo, SessionsUpdate, Status, StepPackage, StepPhase,
-    StepReport, StorageEntry, StorageKind, TermColor, WatchDeltaFrame, WatchRevisions,
-    ERR_CONFLICT, ERR_DENIED, ERR_NOT_FOUND, ERR_TOO_LARGE, ERR_UNTRUSTED, FIND_FILES_LIMIT,
-    GIT_DIFF_MAX_LINES, LIST_FILES_LIMIT, MAX_WRITE_FILE, READ_CHUNK, SEARCH_FILES_LIMIT,
+    is_unknown_request, is_unsupported, AssignmentPatch, AttachEvent, AttachMode, BlobRef,
+    DaemonError, DirListing, FileChunk, FileEntry, FileKind, FileListing, FileSearchMatch,
+    FindFilesResult, GitFileDiffResult, GitFileStatus, GitLineChange, GitLineKind,
+    GitRepoStatusResult, GithubHead, HandoffVerdict, Health, Hello, HelloAck, LinearItem, Machine,
+    MoveFile, MovePackage, MovePlan, NewAssignment, NotifyKind, ReplaceFilesResult, Response,
+    RunVerb, ScreenLine, SearchFilesResult, Segment, SessionInfo, SessionsUpdate, Status,
+    StepPackage, StepPhase, StepReport, StorageEntry, StorageKind, TermColor, WatchDeltaFrame,
+    WatchRevisions, BLOB_PREVIEW_BYTES, ERR_CONFLICT, ERR_DENIED, ERR_NOT_FOUND, ERR_TOO_LARGE,
+    ERR_UNSUPPORTED, ERR_UNTRUSTED, FIND_FILES_LIMIT, GIT_DIFF_MAX_LINES, LIST_FILES_LIMIT,
+    MAX_WRITE_FILE, READ_CHUNK, SEARCH_FILES_LIMIT,
 };
 pub use wire::{
     foreign_session_vars, is_foreign_session_var, now_rfc3339, pack_chunk, read_frame,

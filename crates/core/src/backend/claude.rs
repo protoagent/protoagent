@@ -548,14 +548,16 @@ impl HeadlessProtocol for ClaudeHeadless {
         &self,
         decision: &protoagent_protocol::PermissionDecision,
     ) -> Option<serde_json::Value> {
-        Some(decision.to_legacy_claude())
+        let v = decision.to_legacy_claude();
+        (!v.is_null()).then_some(v)
     }
 
     fn encode_control(
         &self,
         control: &protoagent_protocol::SessionControl,
     ) -> Option<serde_json::Value> {
-        Some(control.to_legacy_claude())
+        let v = control.to_legacy_claude();
+        (!v.is_null()).then_some(v)
     }
 }
 
@@ -568,5 +570,34 @@ impl HookAdapter for ClaudeHooks {
 
     fn expand(&self) -> String {
         crate::profiles::claude_hooks()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protoagent_protocol::{PermissionDecision, SessionControl};
+
+    #[test]
+    fn claude_backend_rejects_acp_only_permission_and_control_variants() {
+        let hp = BACKEND.headless().expect("claude headless backend");
+        assert!(hp
+            .encode_permission(&PermissionDecision::SelectOption {
+                option_id: "0".into(),
+            })
+            .is_none());
+        assert!(hp.encode_control(&SessionControl::Compact).is_none());
+        assert!(hp
+            .encode_control(&SessionControl::Steer {
+                text: "focus".into(),
+            })
+            .is_none());
+        assert!(hp
+            .encode_permission(&PermissionDecision::Deny {
+                message: "no".into(),
+                interrupt: false,
+            })
+            .is_some());
+        assert!(hp.encode_control(&SessionControl::Interrupt).is_some());
     }
 }

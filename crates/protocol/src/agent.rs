@@ -15,7 +15,19 @@ pub enum AgentKind {
     Agy,
     Codex,
     Opencode,
+    Acp,
     Generic,
+}
+
+/// Headless wire transport used by a profile or driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HeadlessTransport {
+    #[default]
+    StreamJson,
+    Acp,
+    CodexAppServer,
+    PiRpc,
 }
 
 /// How an assignment's `prompt` is passed on the agent's command line.
@@ -228,6 +240,32 @@ const OPENCODE_CAPS: AgentCaps = AgentCaps {
     osc7501_turns: false,
 };
 
+const ACP_CAPS: AgentCaps = AgentCaps {
+    prompt_arg: PromptArg::None,
+    user_prompt: true,
+    permissions: None,
+    supports_model: true,
+    supports_effort: true,
+    effort_arg: None,
+    supports_sandbox: false,
+    supports_custom_agent: false,
+    default_bypass: false,
+    headless: true,
+    headless_images: true,
+    reports_cost: true,
+    supports_fork_at: false,
+    supports_no_settings: false,
+    supports_sub_roles: false,
+    effort_requires_model: false,
+    pipeline_add_dir: false,
+    pipeline_allowed_tools: false,
+    has_transcript: false,
+    movable: false,
+    echoes_input: false,
+    control_requests: true,
+    osc7501_turns: false,
+};
+
 const GENERIC_CAPS: AgentCaps = AgentCaps {
     prompt_arg: PromptArg::None,
     user_prompt: false,
@@ -278,6 +316,7 @@ impl AgentKind {
             "agy" => Self::Agy,
             "codex" => Self::Codex,
             "opencode" => Self::Opencode,
+            "acp" => Self::Acp,
             "generic" => Self::Generic,
             _ => Self::Generic,
         }
@@ -290,6 +329,7 @@ impl AgentKind {
             Self::Agy => "agy",
             Self::Codex => "codex",
             Self::Opencode => "opencode",
+            Self::Acp => "acp",
             Self::Generic => "protoagent",
         }
     }
@@ -301,6 +341,7 @@ impl AgentKind {
             Self::Agy => &AGY_CAPS,
             Self::Codex => &CODEX_CAPS,
             Self::Opencode => &OPENCODE_CAPS,
+            Self::Acp => &ACP_CAPS,
             Self::Generic => &GENERIC_CAPS,
         }
     }
@@ -332,6 +373,7 @@ impl AgentKind {
                     && !model.starts_with("gemini-")
                     && !model.starts_with("claude-")
             }
+            Self::Acp => true,
             Self::Opencode | Self::Generic => false,
         }
     }
@@ -343,7 +385,7 @@ impl AgentKind {
         }
         match self {
             Self::Codex => !matches!(effort, "xhigh" | "max"),
-            Self::Claude | Self::Agy | Self::Opencode | Self::Generic => true,
+            Self::Claude | Self::Agy | Self::Opencode | Self::Acp | Self::Generic => true,
         }
     }
 
@@ -396,7 +438,7 @@ impl AgentKind {
                 "--output-format",
                 "stream-json",
             ],
-            Self::Codex | Self::Opencode | Self::Generic => &[],
+            Self::Codex | Self::Opencode | Self::Acp | Self::Generic => &[],
         }
     }
 
@@ -417,7 +459,7 @@ impl AgentKind {
                 "event": "user",
                 "message": {"content": text},
             }),
-            Self::Claude | Self::Codex | Self::Opencode | Self::Generic => {
+            Self::Claude | Self::Codex | Self::Opencode | Self::Acp | Self::Generic => {
                 if !self.caps().headless_images || images.is_empty() {
                     serde_json::json!({
                         "type": "user",

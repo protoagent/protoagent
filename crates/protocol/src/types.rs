@@ -119,6 +119,8 @@ pub mod cap {
     /// `Request::StepStart`, `StepPoll` and `StepDrop`: a pipeline step for another node; without
     /// it the step of the asking node is blocked with a hint to update this one.
     pub const STEP_START: &str = "step_start";
+    /// `Request::SessionPrompt`, `Request::BlobPut`, and `Request::BlobGet` for ACP/RPC drivers.
+    pub const ACP: &str = "acp";
 
     /// Everything this build's daemon reports.
     pub const ALL: &[&str] = &[
@@ -150,7 +152,22 @@ pub mod cap {
         RUN_REPLAY,
         RUN_LINK,
         STEP_START,
+        ACP,
     ];
+}
+
+/// Maximum byte length of an inline preview carried in [`BlobRef::preview`].
+pub const BLOB_PREVIEW_BYTES: usize = 2 * 1024;
+
+/// Content-addressed reference to a large payload stored outside the inline JSON stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobRef {
+    /// Lowercase hex SHA-256 content identifier.
+    pub sha256: String,
+    pub mime: String,
+    pub bytes: u64,
+    /// UTF-8-safe truncated inline preview (never exceeds [`BLOB_PREVIEW_BYTES`]).
+    pub preview: String,
 }
 
 /// Structured review verdict carried on [`Request::Handoff`].
@@ -732,6 +749,9 @@ pub const ERR_CONFLICT: &str = "conflict";
 /// `Response::code`: the serialized reply exceeded [`MAX_FRAME`] (4 MiB).
 /// The connection stays open so subsequent requests on the same socket succeed.
 pub const ERR_TOO_LARGE: &str = "too_large";
+/// `Response::code`: the requested action is recognized but not yet implemented or supported by
+/// this daemon build.
+pub const ERR_UNSUPPORTED: &str = "unsupported";
 
 /// An error the daemon answered with; `code` tells kinds apart without reading the message.
 #[derive(Debug, thiserror::Error)]
@@ -772,6 +792,12 @@ pub fn is_too_large(e: &anyhow::Error) -> bool {
 pub fn is_denied(e: &anyhow::Error) -> bool {
     e.downcast_ref::<DaemonError>()
         .is_some_and(|d| d.code.as_deref() == Some(ERR_DENIED))
+}
+
+/// The daemon recognized the request but does not support it (`ERR_UNSUPPORTED`).
+pub fn is_unsupported(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<DaemonError>()
+        .is_some_and(|d| d.code.as_deref() == Some(ERR_UNSUPPORTED))
 }
 
 /// The daemon could not parse the request: an older build that does not know this action.

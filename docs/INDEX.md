@@ -14,7 +14,7 @@ On top of that sit step pipelines (agent → check → human decision) and the "
 
 | Crate | Binary | Role | Doc |
 |---|---|---|---|
-| `crates/protocol` | — | wire protocol v2: framing, `enum Request`, blocking client | `components/protocol.md` |
+| `crates/protocol` | — | wire protocol v2: framing, `enum Request`, `events` (`CanonicalEnvelope`), blocking client | `components/protocol.md` |
 | `crates/core` | — | stores, profiles, session id detection, extraction, budgets, pipelines (pure logic), GitHub, daemon/node client | `components/core.md` |
 | `crates/daemon` | `protoagentd` | session supervisor: PTY, registry, reaper/watchdog, server, pipeline engine | `components/daemon.md` |
 | `crates/cli` | `protoagent` | clap client for scripts and terminal attach | `components/cli.md` |
@@ -29,7 +29,9 @@ depend on `daemon`.
 **core** (`crates/core/src/`)
 - `store.rs` — assignment files, index, recents; `project.rs` — project snapshot for clients
 - `agent.rs` — CLI agent families (`AgentKind`) and their domain capabilities (`AgentCaps`)
-- `backend/` — static `&'static dyn AgentBackend` facade and sub-traits (`CliAdapter`, `ConversationStore`, `MoveBundle`, `TranscriptAdapter`, `HeadlessProtocol`, `HookAdapter`) per agent family (`claude`, `agy`, `codex`, `opencode`, `generic`)
+- `backend/` — static `&'static dyn AgentBackend` facade and sub-traits (`CliAdapter`, `ConversationStore`, `MoveBundle`, `TranscriptAdapter`, `HeadlessProtocol`, `HookAdapter`) per agent family (`claude`, `agy`, `codex`, `opencode`, `acp`, `generic`)
+- `acp.rs` — minimal pre-spawn ACP profile config (`AcpProfileCfg`), unconditional defensive normalizers, and turn-level `LoadReconciler`
+- `driver/` — Sans-I/O headless session driver trait (`SessionDriver`), `DriverError`, shared primitives (`common.rs`: `LineSplitter`, `RpcCorrelationTable`, `DeltaCoalescer`, `TurnFingerprinter`, `BlobSpillPolicy`), and `AcpDriver` (`acp.rs`)
 - `profiles.rs` — agent profiles (TOML, layers); `roles.rs` — project roles (`roles.json`); `project_config/` (`mod`, `cache`, `scan`, `edit`) — 5-category agent configuration scanner, multi-file skill bundles, reference resolver, and write-only `.env.proto` integrations
 - `detect/` — agent session id detection, history and live sessions (`claude`, `agy`, `codex`, `opencode`, `live`); `extract/` (`mod`, `pty`, `transcript`, `merge`) — artifacts from output (ANSI-strip + regex + OSC 8/9/99/777/7501)
 - `activity/` — Claude, `agy`, and Codex transcripts by turns and notable steps (Activity tab), plus `pricing.rs` (model token pricing estimates); `summary.rs` — session summaries
@@ -40,7 +42,7 @@ depend on `daemon`.
   `preflight.rs` (pre-run profile/binary/sandbox checks), `metrics.rs`
 - `github/` — `auth`, `query` (batched GraphQL + cache), `status`, `poller`, `queue` (oldest open issues / PRs of a repository), `actions` (merge, CI log), `target`
 - `favicon.rs` — site icons for link rows (cache `~/.protoagent/favicons/`)
-- `feed.rs` — Claude headless session feed: stream-json lines → `Item` (messages, tool calls, permission questions, end of turn); single function for live stream and re-read log
+- `feed.rs` — headless session feed: stream-json lines and canonical ACP events (`feed/acp.rs`, `Feed::apply_event`, mixed-transport `Feed::apply_for`) → `Item` (messages, tool calls, permission questions, plans, elicitations, auth prompts, end of turn); single function for live stream and re-read log
 - `linear.rs` — Linear issue status from artifact links, and a team's issues by workflow state (key — `LINEAR_API_KEY` in `<project>/.env.proto`)
 - `client/` — `daemon.rs` (connecting to an up-to-date daemon), `nodes.rs` (`nodes.json`), `tunnel.rs` (SSH tunnel), `moves.rs` (moving a session between nodes, package upload / download)
 

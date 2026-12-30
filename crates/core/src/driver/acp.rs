@@ -1,0 +1,2068 @@
+//! Sans-I/O Agent Client Protocol (ACP) driver with handshake-time v1/v2 dispatch,
+//! unconditional defensive normalizers, and turn-level `session/load` reconciliation.
+
+use crate::acp::{
+    classify_permission_scope, normalize_capabilities, normalize_config_options,
+    parse_mode_update_text, select_permission_option, AcpProfileCfg, AgentInfo, LoadReconciler,
+};
+use crate::driver::common::{
+    BlobSpillPolicy, LineSplitter, RpcCorrelationTable, SplitEvent, TurnFingerprinter,
+};
+use crate::driver::{
+    DriverAction, DriverCommand, HostReply, SessionDriver, SpillId, StartContext, TurnSignal,
+    MAX_PENDING_PROMPTS,
+};
+use protoagent_protocol::events::{
+    AuthMethod, CanonicalEvent, PermissionOption, PlanEntry, SessionCapabilities, SlashCommandInfo,
+    TokenUsage, TurnErrorKind, UsageScope,
+};
+use protoagent_protocol::{BlobRef, PermissionDecision, SessionControl};
+use serde_json::value::RawValue;
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+
+/// State negotiated after the `initialize` RPC completes.
+#[derive(Debug, Clone)]
+pub struct InitHandshakeState {
+    pub started_ms: u64,
+    pub timeout_ms: u64,
+    pub timed_out: bool,
+}
+
+/// Active ACP v1 session state.
+#[derive(Debug, Clone)]
+pub struct V1State {
+    pub agent_name: String,
+    pub agent_version: Option<String>,
+    pub session_id: Option<String>,
+    pub capabilities: SessionCapabilities,
+    pub auth_methods: Vec<AuthMethod>,
+    pub active_prompt_id: Option<u64>,
+    pub load_in_progress: bool,
+    pub replayed_fps: Vec<[u8; 16]>,
+}
+
+/// Active ACP v2 session state (activated when `initialize` negotiates `protocolVersion == 2`).
+#[derive(Debug, Clone)]
+pub struct V2State {
+    pub inner: V1State,
+}
+
+/// Handshake-time protocol version dispatch held inside [`AcpDriver`].
+#[derive(Debug, Clone)]
+pub enum AcpProtocolState {
+    Initializing(InitHandshakeState),
+    V1(V1State),
+    V2(V2State),
+}
+
+impl AcpProtocolState {
+    /// Returns the active protocol version number once negotiated (`None` while initializing).
+    pub const fn negotiated_version(&self) -> Option<u64> {
+        match self {
+            Self::Initializing(_) => None,
+            Self::V1(_) => Some(1),
+            Self::V2(_) => Some(2),
+        }
+    }
+
+    fn session_mut(&mut self) -> Option<&mut V1State> {
+        match self {
+            Self::Initializing(_) => None,
+            Self::V1(s) => Some(s),
+            Self::V2(s) => Some(&mut s.inner),
+        }
+    }
+
+    fn session_ref(&self) -> Option<&V1State> {
+        match self {
+            Self::Initializing(_) => None,
+            Self::V1(s) => Some(s),
+            Self::V2(s) => Some(&s.inner),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum PendingRpc {
+    Initialize,
+    SessionNew,
+    SessionResume,
+    SessionLoad,
+    SessionPrompt,
+    Control { label: &'static str },
+}
+
+#[derive(Debug, Clone)]
+struct PendingPermission {
+    rpc_id: Value,
+    options: Vec<PermissionOption>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ReplayedTurn {
+    text: String,
+    tool_ids: Vec<String>,
+    events: Vec<(Option<String>, CanonicalEvent)>,
+}
+
+/// Pure synchronous ACP driver owned by a daemon shard thread.
+pub struct AcpDriver {
+    cfg: AcpProfileCfg,
+    splitter: LineSplitter,
+    rpc: RpcCorrelationTable<PendingRpc>,
+    state: AcpProtocolState,
+    ctx: StartContext,
+    now_ms: u64,
+    pending_prompts: VecDeque<(String, Vec<BlobRef>)>,
+    pending_permissions: HashMap<String, PendingPermission>,
+    pending_elicitations: HashMap<String, Value>,
+    reconciler: LoadReconciler,
+    blob_policy: BlobSpillPolicy,
+    load_turns: Vec<ReplayedTurn>,
+    next_spill_id: u64,
+    pending_spills: HashMap<SpillId, (Option<String>, CanonicalEvent)>,
+}
+
+impl AcpDriver {
+    pub fn new(cfg: AcpProfileCfg) -> Self {
+        let timeout_ms = cfg.handshake_timeout_ms;
+        Self {
+            cfg,
+            splitter: LineSplitter::default(),
+            rpc: RpcCorrelationTable::default(),
+            state: AcpProtocolState::Initializing(InitHandshakeState {
+                started_ms: 0,
+                timeout_ms,
+                timed_out: false,
+            }),
+            ctx: StartContext::default(),
+            now_ms: 0,
+            pending_prompts: VecDeque::new(),
+            pending_permissions: HashMap::new(),
+            pending_elicitations: HashMap::new(),
+            reconciler: LoadReconciler::new(Default::default(), 0),
+            blob_policy: BlobSpillPolicy::default(),
+            load_turns: Vec::new(),
+            next_spill_id: 1,
+            pending_spills: HashMap::new(),
+        }
+    }
+
+    fn is_load_in_progress(&self) -> bool {
+        self.state.session_ref().is_some_and(|s| s.load_in_progress)
+    }
+
+    fn push_feed_event(
+        &mut self,
+        scope_id: Option<String>,
+        event: CanonicalEvent,
+        out: &mut Vec<DriverAction>,
+    ) {
+        if self.is_load_in_progress() {
+            if self.load_turns.is_empty() {
+                self.load_turns.push(ReplayedTurn::default());
+            }
+            if let Some(turn) = self.load_turns.last_mut() {
+                turn.events.push((scope_id, event));
+            }
+        } else {
+            out.push(DriverAction::EmitFeed { scope_id, event });
+        }
+    }
+
+    /// Current protocol negotiation state (useful for diagnostics and unit tests).
+    pub const fn protocol_state(&self) -> &AcpProtocolState {
+        &self.state
+    }
+
+    fn send_rpc(
+        &mut self,
+        method: &str,
+        params: Value,
+        meta: PendingRpc,
+        timeout_ms: u64,
+        is_control_reply: bool,
+        out: &mut Vec<DriverAction>,
+    ) -> Option<u64> {
+        let id = self.rpc.insert(self.now_ms, timeout_ms, meta)?;
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let mut bytes = serde_json::to_vec(&frame).unwrap_or_default();
+        bytes.push(b'\n');
+        out.push(DriverAction::WriteStdin {
+            bytes,
+            is_control_reply,
+        });
+        Some(id)
+    }
+
+    fn send_reply(id: Value, result: Value, out: &mut Vec<DriverAction>) {
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result,
+        });
+        let mut bytes = serde_json::to_vec(&frame).unwrap_or_default();
+        bytes.push(b'\n');
+        out.push(DriverAction::WriteStdin {
+            bytes,
+            is_control_reply: true,
+        });
+    }
+
+    fn send_error_reply(id: Value, code: i64, message: &str, out: &mut Vec<DriverAction>) {
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": code, "message": message },
+        });
+        let mut bytes = serde_json::to_vec(&frame).unwrap_or_default();
+        bytes.push(b'\n');
+        out.push(DriverAction::WriteStdin {
+            bytes,
+            is_control_reply: true,
+        });
+    }
+
+    fn send_notification(method: &str, params: Value, out: &mut Vec<DriverAction>) {
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        let mut bytes = serde_json::to_vec(&frame).unwrap_or_default();
+        bytes.push(b'\n');
+        out.push(DriverAction::WriteStdin {
+            bytes,
+            is_control_reply: true,
+        });
+    }
+
+    fn handle_line(&mut self, line: &str, out: &mut Vec<DriverAction>) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            out.push(DriverAction::EmitFeed {
+                scope_id: None,
+                event: CanonicalEvent::Notice {
+                    severity: "warning".into(),
+                    message: "ignored malformed non-JSON line from ACP agent".into(),
+                },
+            });
+            return;
+        };
+
+        let has_method = msg.get("method").and_then(Value::as_str).is_some();
+        let has_id = msg.get("id").is_some_and(|v| !v.is_null());
+
+        if has_method && has_id {
+            self.handle_agent_request(msg, out);
+        } else if has_method {
+            self.handle_notification(msg, out);
+        } else if has_id {
+            self.handle_response(msg, out);
+        }
+    }
+
+    fn handle_response(&mut self, msg: Value, out: &mut Vec<DriverAction>) {
+        let Some(id) = msg.get("id").and_then(Value::as_u64) else {
+            return;
+        };
+        let Some(pending) = self.rpc.take(id) else {
+            return;
+        };
+
+        if let Some(err) = msg.get("error") {
+            let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32000);
+            let message = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error")
+                .to_string();
+            let auth_match = self
+                .cfg
+                .auth_matchers
+                .iter()
+                .any(|m| m.matches(code, &message))
+                || (code == -32000 && err.get("data").and_then(|d| d.get("authMethods")).is_some());
+            if auth_match {
+                let auth_methods = err.get("data").map(parse_auth_methods).unwrap_or_default();
+                if matches!(pending, PendingRpc::SessionLoad) {
+                    if let Some(s) = self.state.session_mut() {
+                        s.load_in_progress = false;
+                    }
+                    self.load_turns.clear();
+                }
+                out.push(DriverAction::EmitFeed {
+                    scope_id: None,
+                    event: CanonicalEvent::AuthRequired {
+                        message: message.clone(),
+                        auth_methods,
+                        terminal_cmd: self.cfg.auth_hint.clone(),
+                    },
+                });
+                if matches!(pending, PendingRpc::SessionPrompt) {
+                    if let Some(s) = self.state.session_mut() {
+                        s.active_prompt_id = None;
+                    }
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::TurnEnd {
+                            stop_reason: "auth_required".into(),
+                            error: Some(message),
+                            error_kind: Some(TurnErrorKind::Auth),
+                            usage: None,
+                        },
+                    });
+                    out.push(DriverAction::Turn(TurnSignal::Ended {
+                        stop_reason: "auth_required".into(),
+                    }));
+                }
+                return;
+            }
+
+            if matches!(pending, PendingRpc::SessionLoad) {
+                if let Some(s) = self.state.session_mut() {
+                    s.load_in_progress = false;
+                }
+                self.load_turns.clear();
+            }
+
+            if matches!(pending, PendingRpc::SessionPrompt) {
+                if let Some(s) = self.state.session_mut() {
+                    s.active_prompt_id = None;
+                }
+                out.push(DriverAction::EmitFeed {
+                    scope_id: None,
+                    event: CanonicalEvent::TurnEnd {
+                        stop_reason: "error".into(),
+                        error: Some(message.clone()),
+                        error_kind: None,
+                        usage: None,
+                    },
+                });
+                out.push(DriverAction::Turn(TurnSignal::Ended {
+                    stop_reason: "error".into(),
+                }));
+                self.flush_pending_prompt(out);
+            } else {
+                let ctx_label = match &pending {
+                    PendingRpc::Control { label } => format!(" ({label})"),
+                    _ => String::new(),
+                };
+                out.push(DriverAction::EmitFeed {
+                    scope_id: None,
+                    event: CanonicalEvent::Notice {
+                        severity: "error".into(),
+                        message: format!("ACP error {code}{ctx_label}: {message}"),
+                    },
+                });
+            }
+            return;
+        }
+
+        let result = msg.get("result").cloned().unwrap_or(Value::Null);
+        match pending {
+            PendingRpc::Initialize => self.on_initialize_result(result, out),
+            PendingRpc::SessionNew | PendingRpc::SessionResume | PendingRpc::SessionLoad => {
+                let was_load = matches!(pending, PendingRpc::SessionLoad);
+                self.on_session_ready(result, was_load, out);
+            }
+            PendingRpc::SessionPrompt => {
+                if let Some(s) = self.state.session_mut() {
+                    s.active_prompt_id = None;
+                }
+                let stop_reason = result
+                    .get("stopReason")
+                    .or_else(|| result.get("stop_reason"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("end_turn")
+                    .to_string();
+                let usage = result.get("usage").map(parse_token_usage);
+                out.push(DriverAction::EmitFeed {
+                    scope_id: None,
+                    event: CanonicalEvent::TurnEnd {
+                        stop_reason: stop_reason.clone(),
+                        error: None,
+                        error_kind: None,
+                        usage,
+                    },
+                });
+                out.push(DriverAction::Turn(TurnSignal::Ended { stop_reason }));
+                self.flush_pending_prompt(out);
+            }
+            PendingRpc::Control { .. } => {}
+        }
+    }
+
+    fn on_initialize_result(&mut self, result: Value, out: &mut Vec<DriverAction>) {
+        let version = result
+            .get("protocolVersion")
+            .or_else(|| result.get("protocol_version"))
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        // Defensive: cursor-agent can emit `agentInfo: null`.
+        let info: AgentInfo = result
+            .get("agentInfo")
+            .or_else(|| result.get("agent_info"))
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let capabilities = normalize_capabilities(&result);
+        let auth_methods = parse_auth_methods(&result);
+        let base = V1State {
+            agent_name: info.name.unwrap_or_else(|| "acp".into()),
+            agent_version: info.version,
+            session_id: None,
+            capabilities: capabilities.clone(),
+            auth_methods,
+            active_prompt_id: None,
+            load_in_progress: false,
+            replayed_fps: Vec::new(),
+        };
+        self.state = if version >= 2 {
+            AcpProtocolState::V2(V2State { inner: base })
+        } else {
+            AcpProtocolState::V1(base)
+        };
+
+        let cwd = self.ctx.cwd.to_string_lossy().to_string();
+        if let Some(resume_id) = self.ctx.resume_id.clone() {
+            let can_resume = capabilities.can_resume;
+            if can_resume {
+                let params = json!({
+                    "sessionId": resume_id,
+                    "cwd": cwd,
+                    "mcpServers": [],
+                });
+                self.send_rpc(
+                    "session/resume",
+                    params,
+                    PendingRpc::SessionResume,
+                    self.cfg.handshake_timeout_ms,
+                    true,
+                    out,
+                );
+            } else {
+                if let Some(s) = self.state.session_mut() {
+                    s.load_in_progress = true;
+                    s.replayed_fps.clear();
+                }
+                self.load_turns.clear();
+                let params = json!({
+                    "sessionId": resume_id,
+                    "cwd": cwd,
+                    "mcpServers": [],
+                });
+                self.send_rpc(
+                    "session/load",
+                    params,
+                    PendingRpc::SessionLoad,
+                    self.cfg.handshake_timeout_ms,
+                    true,
+                    out,
+                );
+            }
+        } else {
+            let params = json!({
+                "cwd": cwd,
+                "mcpServers": [],
+            });
+            self.send_rpc(
+                "session/new",
+                params,
+                PendingRpc::SessionNew,
+                self.cfg.handshake_timeout_ms,
+                true,
+                out,
+            );
+        }
+    }
+
+    fn on_session_ready(&mut self, result: Value, was_load: bool, out: &mut Vec<DriverAction>) {
+        let session_id = result
+            .get("sessionId")
+            .or_else(|| result.get("session_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| self.ctx.resume_id.clone())
+            .unwrap_or_default();
+        let config_options = normalize_config_options(&result);
+
+        let (agent_name, agent_version, capabilities, auth_methods, boundary_ev, replay_events) =
+            if let Some(s) = self.state.session_mut() {
+                s.session_id = Some(session_id.clone());
+                let (boundary, replay_events) = if was_load && s.load_in_progress {
+                    s.load_in_progress = false;
+                    let turns = std::mem::take(&mut self.load_turns);
+                    let base = self.ctx.recovery.base_turn_idx;
+                    let fps: Vec<[u8; 16]> = turns
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| !t.text.is_empty() || !t.tool_ids.is_empty())
+                        .enumerate()
+                        .map(|(idx, (_, t))| {
+                            let tool_refs: Vec<&str> =
+                                t.tool_ids.iter().map(String::as_str).collect();
+                            TurnFingerprinter::fingerprint(
+                                base.saturating_add(idx as u64),
+                                "assistant",
+                                &t.text,
+                                &tool_refs,
+                            )
+                        })
+                        .collect();
+                    s.replayed_fps = fps;
+                    let plan = self.reconciler.reconcile(&s.replayed_fps);
+                    let skip_turns = match &plan {
+                        crate::acp::ReconcilePlan::ResumeAfter { skip_turns }
+                        | crate::acp::ReconcilePlan::ReplacePartial { skip_turns, .. }
+                        | crate::acp::ReconcilePlan::Reset { skip_turns, .. } => *skip_turns,
+                    };
+                    let boundary = LoadReconciler::boundary_event(&plan);
+                    let mut assistant_seen = 0usize;
+                    let mut events = Vec::new();
+                    for turn in turns {
+                        let has_assistant = !turn.text.is_empty() || !turn.tool_ids.is_empty();
+                        if assistant_seen >= skip_turns {
+                            events.extend(turn.events);
+                        }
+                        if has_assistant {
+                            assistant_seen += 1;
+                        }
+                    }
+                    (boundary, events)
+                } else {
+                    (None, Vec::new())
+                };
+                (
+                    s.agent_name.clone(),
+                    s.agent_version.clone(),
+                    s.capabilities.clone(),
+                    s.auth_methods.clone(),
+                    boundary,
+                    replay_events,
+                )
+            } else {
+                return;
+            };
+
+        if !session_id.is_empty() {
+            out.push(DriverAction::SessionId(session_id.clone()));
+        }
+        out.push(DriverAction::EmitFeed {
+            scope_id: None,
+            event: CanonicalEvent::Init {
+                agent_name,
+                agent_version,
+                session_id,
+                capabilities,
+                config_options,
+                auth_methods,
+            },
+        });
+        if let Some(ev) = boundary_ev {
+            out.push(DriverAction::EmitFeed {
+                scope_id: None,
+                event: ev,
+            });
+        }
+        for (scope_id, event) in replay_events {
+            out.push(DriverAction::EmitFeed { scope_id, event });
+        }
+        self.flush_pending_prompt(out);
+    }
+
+    fn handle_notification(&mut self, msg: Value, out: &mut Vec<DriverAction>) {
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = msg.get("params").unwrap_or(&Value::Null);
+        let scope_id = params
+            .get("scopeId")
+            .or_else(|| params.get("scope_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        if method != "session/update" {
+            let raw = RawValue::from_string(params.to_string())
+                .unwrap_or_else(|_| RawValue::from_string("null".into()).expect("static json"));
+            self.push_feed_event(
+                scope_id,
+                CanonicalEvent::Ext {
+                    namespace: "acp".into(),
+                    kind: method.to_string(),
+                    payload: raw,
+                },
+                out,
+            );
+            return;
+        }
+
+        let update = params.get("update").unwrap_or(params);
+        let kind = update
+            .get("sessionUpdate")
+            .or_else(|| update.get("session_update"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        match kind {
+            "user_message_chunk" => {
+                let text = extract_text_content(update);
+                if text.is_empty() {
+                    return;
+                }
+                if self.is_load_in_progress() {
+                    let need_new_turn = self
+                        .load_turns
+                        .last()
+                        .is_none_or(|t| !t.text.is_empty() || !t.tool_ids.is_empty());
+                    if need_new_turn {
+                        self.load_turns.push(ReplayedTurn::default());
+                    }
+                }
+                self.push_feed_event(
+                    scope_id,
+                    CanonicalEvent::User {
+                        text,
+                        attachments: Vec::new(),
+                    },
+                    out,
+                );
+            }
+            "agent_message_chunk" => {
+                let text = extract_text_content(update);
+                if text.is_empty() {
+                    return;
+                }
+                if let Some(mode) = parse_mode_update_text(&text) {
+                    self.push_feed_event(
+                        scope_id,
+                        CanonicalEvent::ConfigUpdate {
+                            config_options: vec![
+                                protoagent_protocol::events::NormalizedConfigOption {
+                                    id: "mode".into(),
+                                    category: "mode".into(),
+                                    label: "Mode".into(),
+                                    current_value: Some(mode.to_string()),
+                                    choices: Vec::new(),
+                                },
+                            ],
+                        },
+                        out,
+                    );
+                    return;
+                }
+                if self.is_load_in_progress() {
+                    if self.load_turns.is_empty() {
+                        self.load_turns.push(ReplayedTurn::default());
+                    }
+                    if let Some(turn) = self.load_turns.last_mut() {
+                        turn.text.push_str(&text);
+                    }
+                }
+                let message_id = update
+                    .get("messageId")
+                    .or_else(|| update.get("message_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                self.push_feed_event(
+                    scope_id,
+                    CanonicalEvent::TextDelta { text, message_id },
+                    out,
+                );
+            }
+            "agent_thought_chunk" => {
+                let text = extract_text_content(update);
+                if text.is_empty() {
+                    return;
+                }
+                let message_id = update
+                    .get("messageId")
+                    .or_else(|| update.get("message_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                self.push_feed_event(
+                    scope_id,
+                    CanonicalEvent::ThoughtDelta { text, message_id },
+                    out,
+                );
+            }
+            "tool_call" => {
+                let id = update
+                    .get("toolCallId")
+                    .or_else(|| update.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if self.is_load_in_progress() && !id.is_empty() {
+                    if self.load_turns.is_empty() {
+                        self.load_turns.push(ReplayedTurn::default());
+                    }
+                    if let Some(turn) = self.load_turns.last_mut() {
+                        turn.tool_ids.push(id.clone());
+                    }
+                }
+                let title = update
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let tool_kind = update
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("other")
+                    .to_string();
+                let input = update
+                    .get("rawInput")
+                    .or_else(|| update.get("input"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let locations = update
+                    .get("locations")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|l| {
+                                l.get("path")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| l.as_str())
+                                    .map(str::to_string)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.push_feed_event(
+                    scope_id,
+                    CanonicalEvent::ToolCall {
+                        id,
+                        title,
+                        kind: tool_kind,
+                        input,
+                        locations,
+                        patch: None,
+                        patch_blob: None,
+                    },
+                    out,
+                );
+            }
+            "tool_call_update" => {
+                let id = update
+                    .get("toolCallId")
+                    .or_else(|| update.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let status = update
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let is_error = status.as_deref() == Some("failed")
+                    || update
+                        .get("isError")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                let raw_output = extract_tool_output(update);
+                if let Some(text) = raw_output {
+                    if self.blob_policy.should_spill(text.len()) {
+                        let preview = self.blob_policy.make_preview(&text);
+                        if self.is_load_in_progress() {
+                            let ev = CanonicalEvent::ToolUpdate {
+                                id,
+                                status,
+                                output: Some(preview),
+                                output_blob: None,
+                                is_error,
+                                patch: None,
+                                patch_blob: None,
+                            };
+                            self.push_feed_event(scope_id.clone(), ev, out);
+                            self.push_feed_event(
+                                scope_id,
+                                CanonicalEvent::Notice {
+                                    severity: "warning".into(),
+                                    message: "replayed tool output truncated to preview".into(),
+                                },
+                                out,
+                            );
+                        } else {
+                            let spill_id = SpillId(self.next_spill_id);
+                            self.next_spill_id = self.next_spill_id.saturating_add(1);
+                            let ev = CanonicalEvent::ToolUpdate {
+                                id,
+                                status,
+                                output: Some(preview.clone()),
+                                output_blob: None,
+                                is_error,
+                                patch: None,
+                                patch_blob: None,
+                            };
+                            self.pending_spills.insert(spill_id, (scope_id, ev));
+                            out.push(DriverAction::SpillBlob {
+                                spill_id,
+                                mime: "text/plain".into(),
+                                preview,
+                                bytes: text.into_bytes(),
+                            });
+                        }
+                        return;
+                    }
+                    self.push_feed_event(
+                        scope_id,
+                        CanonicalEvent::ToolUpdate {
+                            id,
+                            status,
+                            output: Some(text),
+                            output_blob: None,
+                            is_error,
+                            patch: None,
+                            patch_blob: None,
+                        },
+                        out,
+                    );
+                } else {
+                    self.push_feed_event(
+                        scope_id,
+                        CanonicalEvent::ToolUpdate {
+                            id,
+                            status,
+                            output: None,
+                            output_blob: None,
+                            is_error,
+                            patch: None,
+                            patch_blob: None,
+                        },
+                        out,
+                    );
+                }
+            }
+            "plan" => {
+                let entries = update
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|e| {
+                                Some(PlanEntry {
+                                    content: e.get("content").and_then(Value::as_str)?.to_string(),
+                                    status: e
+                                        .get("status")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("pending")
+                                        .to_string(),
+                                    priority: e
+                                        .get("priority")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.push_feed_event(scope_id, CanonicalEvent::Plan { entries }, out);
+            }
+            "config_option_update" => {
+                let config_options = normalize_config_options(update);
+                self.push_feed_event(
+                    scope_id,
+                    CanonicalEvent::ConfigUpdate { config_options },
+                    out,
+                );
+            }
+            "available_commands_update" => {
+                let commands = update
+                    .get("availableCommands")
+                    .or_else(|| update.get("commands"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|c| {
+                                Some(SlashCommandInfo {
+                                    name: c.get("name").and_then(Value::as_str)?.to_string(),
+                                    description: c
+                                        .get("description")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    input_hint: c
+                                        .get("input")
+                                        .and_then(|i| i.get("hint"))
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.push_feed_event(scope_id, CanonicalEvent::CommandsUpdate { commands }, out);
+            }
+            "usage_update" => {
+                let usage = parse_token_usage(update);
+                self.push_feed_event(scope_id, CanonicalEvent::Usage(usage), out);
+            }
+            other => {
+                let raw = RawValue::from_string(update.to_string())
+                    .unwrap_or_else(|_| RawValue::from_string("null".into()).expect("static json"));
+                self.push_feed_event(
+                    scope_id,
+                    CanonicalEvent::Ext {
+                        namespace: "acp".into(),
+                        kind: other.to_string(),
+                        payload: raw,
+                    },
+                    out,
+                );
+            }
+        }
+    }
+
+    fn handle_agent_request(&mut self, msg: Value, out: &mut Vec<DriverAction>) {
+        let rpc_id = msg.get("id").cloned().unwrap_or(Value::Null);
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = msg.get("params").unwrap_or(&Value::Null);
+        let request_id = match &rpc_id {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+
+        match method {
+            "session/request_permission" => {
+                let tc = params.get("toolCall").unwrap_or(&Value::Null);
+                let tool_call_id = tc
+                    .get("toolCallId")
+                    .or_else(|| tc.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let title = tc
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Permission requested")
+                    .to_string();
+                let kind = tc
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("other")
+                    .to_string();
+                let input = tc
+                    .get("rawInput")
+                    .or_else(|| tc.get("input"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let options: Vec<PermissionOption> = params
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|o| {
+                                let opt_id = o
+                                    .get("optionId")
+                                    .or_else(|| o.get("option_id"))
+                                    .and_then(Value::as_str)?;
+                                let opt_kind = o
+                                    .get("kind")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                Some(PermissionOption {
+                                    option_id: opt_id.to_string(),
+                                    name: o
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or(opt_id)
+                                        .to_string(),
+                                    scope: classify_permission_scope(&opt_kind),
+                                    kind: opt_kind,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                self.pending_permissions.insert(
+                    request_id.clone(),
+                    PendingPermission {
+                        rpc_id,
+                        options: options.clone(),
+                    },
+                );
+                out.push(DriverAction::EmitFeed {
+                    scope_id: None,
+                    event: CanonicalEvent::PermissionRequest {
+                        request_id,
+                        tool_call_id,
+                        title,
+                        kind,
+                        input,
+                        patch: None,
+                        patch_blob: None,
+                        options,
+                    },
+                });
+            }
+            "elicitation/create" => {
+                let message = params
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let schema = params
+                    .get("requestedSchema")
+                    .or_else(|| params.get("schema"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                self.pending_elicitations.insert(request_id.clone(), rpc_id);
+                out.push(DriverAction::EmitFeed {
+                    scope_id: None,
+                    event: CanonicalEvent::ElicitationRequest {
+                        request_id,
+                        message,
+                        schema,
+                    },
+                });
+            }
+            _ => {
+                Self::send_error_reply(rpc_id, -32601, "method not supported", out);
+            }
+        }
+    }
+
+    fn flush_pending_prompt(&mut self, out: &mut Vec<DriverAction>) {
+        let Some((session_id, supports_images)) = self.state.session_ref().and_then(|s| {
+            s.session_id
+                .clone()
+                .map(|id| (id, s.capabilities.supports_images))
+        }) else {
+            return;
+        };
+        if self
+            .state
+            .session_ref()
+            .is_some_and(|s| s.active_prompt_id.is_some())
+        {
+            return;
+        }
+        let Some((text, attachments)) = self.pending_prompts.pop_front() else {
+            return;
+        };
+        let mut prompt_blocks = vec![json!({ "type": "text", "text": text })];
+        if !attachments.is_empty() {
+            let msg = if supports_images {
+                "image blob bytes are not yet inlined; attached unresolved blob://sha256 links"
+            } else {
+                "agent does not advertise image support and image blob bytes are not yet inlined; attached unresolved blob://sha256 links"
+            };
+            out.push(DriverAction::EmitFeed {
+                scope_id: None,
+                event: CanonicalEvent::Notice {
+                    severity: "warning".into(),
+                    message: msg.into(),
+                },
+            });
+        }
+        for blob in &attachments {
+            prompt_blocks.push(json!({
+                "type": "resource_link",
+                "uri": format!("blob://sha256/{}", blob.sha256),
+                "mimeType": blob.mime,
+                "name": blob.preview,
+            }));
+        }
+        let params = json!({
+            "sessionId": session_id,
+            "prompt": prompt_blocks,
+        });
+        // `timeout_ms = 0`: turns can run far longer than the handshake timeout.
+        if let Some(id) = self.send_rpc(
+            "session/prompt",
+            params,
+            PendingRpc::SessionPrompt,
+            0,
+            false,
+            out,
+        ) {
+            if let Some(s) = self.state.session_mut() {
+                s.active_prompt_id = Some(id);
+            }
+            out.push(DriverAction::EmitFeed {
+                scope_id: None,
+                event: CanonicalEvent::User { text, attachments },
+            });
+            out.push(DriverAction::Turn(TurnSignal::Started));
+        }
+    }
+}
+
+impl SessionDriver for AcpDriver {
+    fn on_start(&mut self, ctx: &StartContext, out: &mut Vec<DriverAction>) {
+        self.ctx = ctx.clone();
+        self.now_ms = ctx.now_ms;
+        self.reconciler = LoadReconciler::new(ctx.recovery.clone(), ctx.local_epoch);
+        self.state = AcpProtocolState::Initializing(InitHandshakeState {
+            started_ms: ctx.now_ms,
+            timeout_ms: self.cfg.handshake_timeout_ms,
+            timed_out: false,
+        });
+
+        let mut client_caps = json!({
+            "fs": {
+                "readTextFile": self.cfg.enable_fs_callbacks,
+                "writeTextFile": self.cfg.enable_fs_callbacks,
+            },
+            "terminal": self.cfg.enable_terminal_callbacks,
+        });
+        if let Some(meta) = &self.cfg.client_meta {
+            client_caps["_meta"] = meta.clone();
+        }
+        let params = json!({
+            "protocolVersion": 1,
+            "clientCapabilities": client_caps,
+            "clientInfo": {
+                "name": "protoagent",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+        });
+        self.send_rpc(
+            "initialize",
+            params,
+            PendingRpc::Initialize,
+            self.cfg.handshake_timeout_ms,
+            true,
+            out,
+        );
+    }
+
+    fn on_stdout(&mut self, chunk: &[u8], out: &mut Vec<DriverAction>) {
+        let mut events = Vec::new();
+        self.splitter.push(chunk, &mut events);
+        for ev in events {
+            match ev {
+                SplitEvent::Line(line) => self.handle_line(&line, out),
+                SplitEvent::Error(err) => out.push(DriverAction::EmitFeed {
+                    scope_id: None,
+                    event: CanonicalEvent::Notice {
+                        severity: "warning".into(),
+                        message: err.to_string(),
+                    },
+                }),
+            }
+        }
+    }
+
+    fn on_tick(&mut self, now_ms: u64, out: &mut Vec<DriverAction>) {
+        self.now_ms = now_ms;
+        if let AcpProtocolState::Initializing(init) = &mut self.state {
+            if !init.timed_out
+                && init.timeout_ms > 0
+                && now_ms.saturating_sub(init.started_ms) >= init.timeout_ms
+            {
+                init.timed_out = true;
+                out.push(DriverAction::EmitFeed {
+                    scope_id: None,
+                    event: CanonicalEvent::Notice {
+                        severity: "error".into(),
+                        message: format!("ACP handshake timed out after {} ms", init.timeout_ms),
+                    },
+                });
+            }
+        }
+        for (_, pending) in self.rpc.drain_expired(now_ms) {
+            match pending {
+                PendingRpc::SessionPrompt => {
+                    if let Some(s) = self.state.session_mut() {
+                        s.active_prompt_id = None;
+                    }
+                }
+                PendingRpc::SessionNew | PendingRpc::SessionResume | PendingRpc::SessionLoad => {
+                    let op = match pending {
+                        PendingRpc::SessionNew => "session/new",
+                        PendingRpc::SessionResume => "session/resume",
+                        PendingRpc::SessionLoad => {
+                            if let Some(s) = self.state.session_mut() {
+                                s.load_in_progress = false;
+                            }
+                            self.load_turns.clear();
+                            "session/load"
+                        }
+                        _ => unreachable!(),
+                    };
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::Notice {
+                            severity: "error".into(),
+                            message: format!(
+                                "ACP {op} timed out after {} ms",
+                                self.cfg.handshake_timeout_ms
+                            ),
+                        },
+                    });
+                }
+                PendingRpc::Initialize | PendingRpc::Control { .. } => {}
+            }
+        }
+    }
+
+    fn on_command(&mut self, cmd: DriverCommand, out: &mut Vec<DriverAction>) {
+        match cmd {
+            DriverCommand::Prompt { text, images } => {
+                if self.pending_prompts.len() >= MAX_PENDING_PROMPTS {
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::Notice {
+                            severity: "warning".into(),
+                            message: "pending prompt queue is full".into(),
+                        },
+                    });
+                    return;
+                }
+                self.pending_prompts.push_back((text, images));
+                self.flush_pending_prompt(out);
+            }
+            DriverCommand::Permission {
+                request_id,
+                decision,
+            } => {
+                let Some(pending) = self.pending_permissions.remove(&request_id) else {
+                    return;
+                };
+                let (result, outcome_label) = match decision {
+                    PermissionDecision::SelectOption { option_id } => (
+                        json!({"outcome": {"outcome": "selected", "optionId": option_id}}),
+                        option_id,
+                    ),
+                    PermissionDecision::Allow { .. } => {
+                        if let Some(opt) = select_permission_option(&pending.options, true) {
+                            (
+                                json!({"outcome": {"outcome": "selected", "optionId": opt.option_id}}),
+                                opt.option_id.clone(),
+                            )
+                        } else {
+                            (
+                                json!({"outcome": {"outcome": "cancelled"}}),
+                                "cancelled".into(),
+                            )
+                        }
+                    }
+                    PermissionDecision::Deny { .. } => {
+                        if let Some(opt) = select_permission_option(&pending.options, false) {
+                            (
+                                json!({"outcome": {"outcome": "selected", "optionId": opt.option_id}}),
+                                opt.option_id.clone(),
+                            )
+                        } else {
+                            (
+                                json!({"outcome": {"outcome": "cancelled"}}),
+                                "cancelled".into(),
+                            )
+                        }
+                    }
+                };
+                Self::send_reply(pending.rpc_id, result, out);
+                out.push(DriverAction::EmitFeed {
+                    scope_id: None,
+                    event: CanonicalEvent::PermissionResolved {
+                        request_id,
+                        outcome: outcome_label,
+                    },
+                });
+            }
+            DriverCommand::Cancel => {
+                if let Some(session_id) =
+                    self.state.session_ref().and_then(|s| s.session_id.clone())
+                {
+                    Self::send_notification(
+                        "session/cancel",
+                        json!({ "sessionId": session_id }),
+                        out,
+                    );
+                }
+            }
+            DriverCommand::Control { control } => {
+                let session_id = self
+                    .state
+                    .session_ref()
+                    .and_then(|s| s.session_id.clone())
+                    .unwrap_or_default();
+                match control {
+                    SessionControl::Interrupt => {
+                        Self::send_notification(
+                            "session/cancel",
+                            json!({ "sessionId": session_id }),
+                            out,
+                        );
+                    }
+                    SessionControl::SetConfigOption { config_id, value } => {
+                        self.send_rpc(
+                            "session/set_config_option",
+                            json!({
+                                "sessionId": session_id,
+                                "configId": config_id,
+                                "value": value,
+                            }),
+                            PendingRpc::Control {
+                                label: "set_config_option",
+                            },
+                            self.cfg.handshake_timeout_ms,
+                            true,
+                            out,
+                        );
+                    }
+                    SessionControl::SetModel { model } => {
+                        self.send_rpc(
+                            "session/set_model",
+                            json!({ "sessionId": session_id, "modelId": model }),
+                            PendingRpc::Control { label: "set_model" },
+                            self.cfg.handshake_timeout_ms,
+                            true,
+                            out,
+                        );
+                    }
+                    SessionControl::SetPermissionMode { mode } => {
+                        self.send_rpc(
+                            "session/set_mode",
+                            json!({ "sessionId": session_id, "modeId": mode }),
+                            PendingRpc::Control { label: "set_mode" },
+                            self.cfg.handshake_timeout_ms,
+                            true,
+                            out,
+                        );
+                    }
+                    SessionControl::Steer { text } => {
+                        if let Some(method) = self.cfg.steering_method.clone() {
+                            Self::send_notification(
+                                &method,
+                                json!({ "sessionId": session_id, "text": text }),
+                                out,
+                            );
+                        }
+                    }
+                    SessionControl::Authenticate { method_id } => {
+                        self.send_rpc(
+                            "authenticate",
+                            json!({ "methodId": method_id }),
+                            PendingRpc::Control {
+                                label: "authenticate",
+                            },
+                            self.cfg.handshake_timeout_ms,
+                            true,
+                            out,
+                        );
+                    }
+                    SessionControl::ElicitationReply {
+                        request_id,
+                        action,
+                        content,
+                    } => {
+                        if let Some(rpc_id) = self.pending_elicitations.remove(&request_id) {
+                            let mut res = json!({ "action": action });
+                            if let Some(c) = content {
+                                res["content"] = c;
+                            }
+                            Self::send_reply(rpc_id, res, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn on_host_reply(&mut self, reply: HostReply, out: &mut Vec<DriverAction>) {
+        match reply {
+            HostReply::BlobPersisted { spill_id, blob } => {
+                if let Some((scope_id, mut ev)) = self.pending_spills.remove(&spill_id) {
+                    if let CanonicalEvent::ToolUpdate { output_blob, .. } = &mut ev {
+                        *output_blob = Some(blob);
+                    }
+                    out.push(DriverAction::EmitFeed {
+                        scope_id,
+                        event: ev,
+                    });
+                }
+            }
+            HostReply::BlobFailed { spill_id, reason } => {
+                if let Some((scope_id, ev)) = self.pending_spills.remove(&spill_id) {
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: scope_id.clone(),
+                        event: ev,
+                    });
+                    out.push(DriverAction::EmitFeed {
+                        scope_id,
+                        event: CanonicalEvent::Notice {
+                            severity: "warning".into(),
+                            message: format!("blob persistence failed: {reason}"),
+                        },
+                    });
+                }
+            }
+            HostReply::Fs { .. } | HostReply::Terminal { .. } => {}
+        }
+    }
+
+    fn on_shutdown(&mut self, out: &mut Vec<DriverAction>) {
+        if let Some(session_id) = self.state.session_ref().and_then(|s| s.session_id.clone()) {
+            Self::send_notification("session/cancel", json!({ "sessionId": session_id }), out);
+        }
+        out.push(DriverAction::CloseStdin);
+    }
+}
+
+fn parse_auth_methods(val: &Value) -> Vec<AuthMethod> {
+    val.get("authMethods")
+        .or_else(|| val.get("auth_methods"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    Some(AuthMethod {
+                        id: m.get("id").and_then(Value::as_str)?.to_string(),
+                        name: m
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        description: m
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        kind: m
+                            .get("_meta")
+                            .and_then(|meta| meta.get("type"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn extract_text_content(update: &Value) -> String {
+    if let Some(text) = update.get("text").and_then(Value::as_str) {
+        return text.to_string();
+    }
+    match update.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Object(obj)) => obj
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+fn extract_tool_output(update: &Value) -> Option<String> {
+    if let Some(s) = update.get("rawOutput").and_then(Value::as_str) {
+        return Some(s.to_string());
+    }
+    let content = update.get("content")?.as_array()?;
+    let mut parts = Vec::new();
+    for item in content {
+        if let Some(text) = item
+            .get("content")
+            .and_then(|c| c.get("text"))
+            .and_then(Value::as_str)
+            .or_else(|| item.get("text").and_then(Value::as_str))
+        {
+            parts.push(text);
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+fn parse_token_usage(val: &Value) -> TokenUsage {
+    let input = val
+        .get("inputTokens")
+        .or_else(|| val.get("input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = val
+        .get("cachedReadTokens")
+        .or_else(|| val.get("cache_read_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_write = val
+        .get("cachedWriteTokens")
+        .or_else(|| val.get("cache_write_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output = val
+        .get("outputTokens")
+        .or_else(|| val.get("output_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let reasoning = val
+        .get("thoughtTokens")
+        .or_else(|| val.get("reasoning_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cost_usd = val
+        .get("cost")
+        .and_then(|c| c.get("amount"))
+        .and_then(Value::as_f64);
+    TokenUsage {
+        uncached_input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+        reasoning_tokens: reasoning,
+        scope: UsageScope::TurnDelta,
+        context_used: val.get("used").and_then(Value::as_u64),
+        context_window: val.get("size").and_then(Value::as_u64),
+        cost_usd,
+        cost_estimated: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acp::TurnRecoveryState;
+    use std::path::PathBuf;
+
+    fn start_ctx() -> StartContext {
+        StartContext {
+            cwd: PathBuf::from("/repo"),
+            now_ms: 1000,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn acp_driver_transitions_initializing_to_v1_and_v2() {
+        for (ver, expected) in [(1u64, 1u64), (2u64, 2u64)] {
+            let mut drv = AcpDriver::new(AcpProfileCfg::default());
+            let mut out = Vec::new();
+            drv.on_start(&start_ctx(), &mut out);
+            assert!(matches!(
+                drv.protocol_state(),
+                AcpProtocolState::Initializing(_)
+            ));
+            out.clear();
+
+            // Defensive: accept null agentInfo and snake_case capabilities.
+            let init_resp = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":{ver},\"agentInfo\":null,\"agent_capabilities\":{{\"load_session\":true,\"prompt_capabilities\":{{\"image\":true}}}}}}}}\n"
+            );
+            drv.on_stdout(init_resp.as_bytes(), &mut out);
+            assert_eq!(drv.protocol_state().negotiated_version(), Some(expected));
+            assert!(
+                out.iter()
+                    .any(|a| matches!(a, DriverAction::WriteStdin { .. })),
+                "expected session/new request after initialize"
+            );
+        }
+    }
+
+    #[test]
+    fn acp_driver_emits_mode_update_and_reconciles_load_partial_turn() {
+        let mut drv = AcpDriver::new(AcpProfileCfg::default());
+        let mut out = Vec::new();
+        let fp1 = TurnFingerprinter::fingerprint(0, "assistant", "prior", &[]);
+        let ctx = StartContext {
+            cwd: PathBuf::from("/repo"),
+            resume_id: Some("sess-1".into()),
+            recovery: TurnRecoveryState {
+                base_turn_idx: 0,
+                turn_fingerprints: vec![fp1],
+                in_progress_turn: true,
+            },
+            local_epoch: 3,
+            now_ms: 100,
+            ..Default::default()
+        };
+        drv.on_start(&ctx, &mut out);
+        out.clear();
+
+        // No sessionCapabilities.resume -> falls back to session/load.
+        let init_resp = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"gemini"},"agentCapabilities":{"loadSession":true}}}"#;
+        drv.on_stdout(format!("{init_resp}\n").as_bytes(), &mut out);
+        out.clear();
+
+        // Replay prior turn (skipped), then partial turn 1 with inline mode update chunk.
+        let chunk1 = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"prior"}}}}"#;
+        let user2 = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"continue"}}}}"#;
+        let chunk2 = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"[MODE_UPDATE] autoEdit"}}}}"#;
+        let load_ok = r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-1","modes":{"currentModeId":"https://agentclientprotocol.com/protocol/session-modes#agent","availableModes":[{"id":"https://agentclientprotocol.com/protocol/session-modes#agent"}]}}}"#;
+        drv.on_stdout(
+            format!("{chunk1}\n{user2}\n{chunk2}\n{load_ok}\n").as_bytes(),
+            &mut out,
+        );
+
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::ConfigUpdate { config_options },
+                ..
+            } if config_options.first().and_then(|o| o.current_value.as_deref()) == Some("autoEdit")
+        )));
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::TurnReplace { turn_idx: 1 },
+                ..
+            }
+        )));
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::Init { config_options, .. },
+                ..
+            } if config_options
+                .first()
+                .and_then(|o| o.choices.first())
+                .is_some_and(|c| c.label == "Agent" && c.value.ends_with("#agent"))
+        )));
+        let replace_pos = out
+            .iter()
+            .position(|a| {
+                matches!(
+                    a,
+                    DriverAction::EmitFeed {
+                        event: CanonicalEvent::TurnReplace { turn_idx: 1 },
+                        ..
+                    }
+                )
+            })
+            .expect("TurnReplace emitted");
+        let mode_pos = out
+            .iter()
+            .position(|a| {
+                matches!(
+                    a,
+                    DriverAction::EmitFeed {
+                        event: CanonicalEvent::ConfigUpdate { .. },
+                        ..
+                    }
+                )
+            })
+            .expect("ConfigUpdate emitted");
+        assert!(
+            replace_pos < mode_pos,
+            "TurnReplace must precede replayed events"
+        );
+    }
+
+    fn init_ready_driver(supports_images: bool) -> AcpDriver {
+        let mut drv = AcpDriver::new(AcpProfileCfg::default());
+        let mut out = Vec::new();
+        drv.on_start(&start_ctx(), &mut out);
+        let init_resp = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":1,\"agentInfo\":{{\"name\":\"acp\"}},\"agentCapabilities\":{{\"promptCapabilities\":{{\"image\":{supports_images}}}}}}}}}\n"
+        );
+        drv.on_stdout(init_resp.as_bytes(), &mut out);
+        let new_ok = r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#;
+        drv.on_stdout(format!("{new_ok}\n").as_bytes(), &mut out);
+        drv
+    }
+
+    #[test]
+    fn session_prompt_does_not_expire_on_handshake_timeout() {
+        let mut drv = init_ready_driver(true);
+        let mut out = Vec::new();
+        drv.on_command(
+            DriverCommand::Prompt {
+                text: "long task".into(),
+                images: vec![],
+            },
+            &mut out,
+        );
+        out.clear();
+
+        // Advance well past the default 10s handshake timeout.
+        drv.on_tick(60_000, &mut out);
+        let prompt_reply = r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#;
+        drv.on_stdout(format!("{prompt_reply}\n").as_bytes(), &mut out);
+
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::TurnEnd { stop_reason, error: None, .. },
+                ..
+            } if stop_reason == "end_turn"
+        )));
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::Turn(TurnSignal::Ended { stop_reason }) if stop_reason == "end_turn"
+        )));
+    }
+
+    #[test]
+    fn auth_error_on_session_prompt_ends_turn_and_unblocks_next_prompt() {
+        let mut drv = init_ready_driver(true);
+        let mut out = Vec::new();
+        drv.on_command(
+            DriverCommand::Prompt {
+                text: "first".into(),
+                images: vec![],
+            },
+            &mut out,
+        );
+        out.clear();
+
+        let auth_err = r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"login needed","data":{"authMethods":[{"id":"oauth","name":"OAuth"}]}}}"#;
+        drv.on_stdout(format!("{auth_err}\n").as_bytes(), &mut out);
+
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::AuthRequired { .. },
+                ..
+            }
+        )));
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::TurnEnd {
+                    stop_reason,
+                    error_kind: Some(TurnErrorKind::Auth),
+                    ..
+                },
+                ..
+            } if stop_reason == "auth_required"
+        )));
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::Turn(TurnSignal::Ended { stop_reason }) if stop_reason == "auth_required"
+        )));
+
+        out.clear();
+        drv.on_command(
+            DriverCommand::Prompt {
+                text: "second".into(),
+                images: vec![],
+            },
+            &mut out,
+        );
+        assert!(
+            out.iter().any(|a| matches!(
+                a,
+                DriverAction::WriteStdin { bytes, .. }
+                    if String::from_utf8_lossy(bytes).contains("\"session/prompt\"")
+            )),
+            "subsequent prompt must be sent after auth error"
+        );
+    }
+
+    #[test]
+    fn load_reconciler_orders_feed_reset_before_replay_and_skips_resumed_turns() {
+        use crate::feed::{Feed, Item};
+
+        // Case 1: FeedReset precedes replayed history so folding into Feed preserves it.
+        let mut drv = AcpDriver::new(AcpProfileCfg::default());
+        let mut out = Vec::new();
+        let ctx = StartContext {
+            cwd: PathBuf::from("/repo"),
+            resume_id: Some("s1".into()),
+            recovery: TurnRecoveryState::default(),
+            local_epoch: 1,
+            now_ms: 100,
+            ..Default::default()
+        };
+        drv.on_start(&ctx, &mut out);
+        out.clear();
+        let init_resp = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"gemini"},"agentCapabilities":{"loadSession":true}}}"#;
+        drv.on_stdout(format!("{init_resp}\n").as_bytes(), &mut out);
+        out.clear();
+
+        let u1 = r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"q1"}}}}"#;
+        let a1 = r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ans1"}}}}"#;
+        let u2 = r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"q2"}}}}"#;
+        let a2 = r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ans2"}}}}"#;
+        let load_ok = r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#;
+        drv.on_stdout(
+            format!("{u1}\n{a1}\n{u2}\n{a2}\n{load_ok}\n").as_bytes(),
+            &mut out,
+        );
+
+        let mut feed = Feed::default();
+        feed.apply_event(
+            None,
+            &CanonicalEvent::Notice {
+                severity: "info".into(),
+                message: "stale".into(),
+            },
+        );
+        for action in &out {
+            if let DriverAction::EmitFeed { scope_id, event } = action {
+                feed.apply_event(scope_id.as_deref(), event);
+            }
+        }
+        assert!(
+            feed.items
+                .iter()
+                .any(|it| matches!(it, Item::Text { text } if text == "ans1"))
+                && feed
+                    .items
+                    .iter()
+                    .any(|it| matches!(it, Item::Text { text } if text == "ans2")),
+            "FeedReset must precede replayed items so history survives: {:?}",
+            feed.items
+        );
+
+        // Case 2: Multi-turn ResumeAfter advances turn index and skips already-persisted turns.
+        let fp0 = TurnFingerprinter::fingerprint(0, "assistant", "ans1", &[]);
+        let fp1 = TurnFingerprinter::fingerprint(1, "assistant", "ans2", &[]);
+        let mut drv2 = AcpDriver::new(AcpProfileCfg::default());
+        let mut out2 = Vec::new();
+        let ctx2 = StartContext {
+            cwd: PathBuf::from("/repo"),
+            resume_id: Some("s1".into()),
+            recovery: TurnRecoveryState {
+                base_turn_idx: 0,
+                turn_fingerprints: vec![fp0, fp1],
+                in_progress_turn: false,
+            },
+            local_epoch: 1,
+            now_ms: 100,
+            ..Default::default()
+        };
+        drv2.on_start(&ctx2, &mut out2);
+        drv2.on_stdout(format!("{init_resp}\n").as_bytes(), &mut out2);
+        out2.clear();
+        let u3 = r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"q3"}}}}"#;
+        let a3 = r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ans3"}}}}"#;
+        drv2.on_stdout(
+            format!("{u1}\n{a1}\n{u2}\n{a2}\n{u3}\n{a3}\n{load_ok}\n").as_bytes(),
+            &mut out2,
+        );
+        assert!(!out2.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::FeedReset { .. } | CanonicalEvent::TurnReplace { .. },
+                ..
+            }
+        )));
+        let texts: Vec<&str> = out2
+            .iter()
+            .filter_map(|a| match a {
+                DriverAction::EmitFeed {
+                    event: CanonicalEvent::TextDelta { text, .. },
+                    ..
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["ans3"]);
+    }
+
+    #[test]
+    fn oversized_tool_output_spills_blob_and_handles_persist_and_failure() {
+        let mut drv = init_ready_driver(true);
+        let mut out = Vec::new();
+        let big = "x".repeat(crate::driver::common::BLOB_INLINE_LIMIT + 128);
+        let upd = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc1",
+                    "status": "completed",
+                    "rawOutput": big,
+                }
+            }
+        });
+        drv.on_stdout(format!("{upd}\n").as_bytes(), &mut out);
+
+        let spill_id = out
+            .iter()
+            .find_map(|a| match a {
+                DriverAction::SpillBlob {
+                    spill_id, bytes, ..
+                } if bytes.len() == big.len() => Some(*spill_id),
+                _ => None,
+            })
+            .expect("expected SpillBlob action for oversized tool output");
+        assert!(!out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::ToolUpdate { .. },
+                ..
+            }
+        )));
+
+        out.clear();
+        let blob = BlobRef {
+            sha256: "abc123".into(),
+            mime: "text/plain".into(),
+            bytes: big.len() as u64,
+            preview: "xxx".into(),
+        };
+        drv.on_host_reply(
+            HostReply::BlobPersisted {
+                spill_id,
+                blob: blob.clone(),
+            },
+            &mut out,
+        );
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::ToolUpdate {
+                    output_blob: Some(ref b),
+                    ..
+                },
+                ..
+            } if b == &blob
+        )));
+
+        // Failure path emits preview + warning notice.
+        out.clear();
+        drv.on_stdout(format!("{upd}\n").as_bytes(), &mut out);
+        let spill_id2 = out
+            .iter()
+            .find_map(|a| match a {
+                DriverAction::SpillBlob { spill_id, .. } => Some(*spill_id),
+                _ => None,
+            })
+            .expect("second SpillBlob");
+        out.clear();
+        drv.on_host_reply(
+            HostReply::BlobFailed {
+                spill_id: spill_id2,
+                reason: "disk full".into(),
+            },
+            &mut out,
+        );
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::ToolUpdate {
+                    output: Some(_),
+                    output_blob: None,
+                    ..
+                },
+                ..
+            }
+        )));
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::Notice { message, .. },
+                ..
+            } if message.contains("disk full")
+        )));
+    }
+
+    #[test]
+    fn session_load_timeout_and_error_clear_load_state_and_emit_notice() {
+        let start_load = |now_ms: u64| {
+            let mut drv = AcpDriver::new(AcpProfileCfg::default());
+            let mut out = Vec::new();
+            let ctx = StartContext {
+                cwd: PathBuf::from("/repo"),
+                resume_id: Some("s1".into()),
+                now_ms,
+                ..Default::default()
+            };
+            drv.on_start(&ctx, &mut out);
+            let init_resp = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"gemini"},"agentCapabilities":{"loadSession":true}}}"#;
+            drv.on_stdout(format!("{init_resp}\n").as_bytes(), &mut out);
+            out.clear();
+            drv
+        };
+
+        // Timeout clears load_in_progress and emits error Notice so subsequent updates stream live.
+        let mut drv_timeout = start_load(100);
+        let mut out = Vec::new();
+        let buffered = r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"buffered"}}}}"#;
+        drv_timeout.on_stdout(format!("{buffered}\n").as_bytes(), &mut out);
+        assert!(out.is_empty(), "replay update should buffer while loading");
+
+        drv_timeout.on_tick(100 + crate::acp::DEFAULT_HANDSHAKE_TIMEOUT_MS, &mut out);
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::Notice { severity, message },
+                ..
+            } if severity == "error" && message.contains("session/load") && message.contains("timed out")
+        )));
+        out.clear();
+        let live = r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"live"}}}}"#;
+        drv_timeout.on_stdout(format!("{live}\n").as_bytes(), &mut out);
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::TextDelta { text, .. },
+                ..
+            } if text == "live"
+        )));
+
+        // RPC error also clears load_in_progress and emits error Notice.
+        let mut drv_err = start_load(100);
+        out.clear();
+        let err_resp = r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32002,"message":"not found"}}"#;
+        drv_err.on_stdout(format!("{err_resp}\n").as_bytes(), &mut out);
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::Notice { severity, message },
+                ..
+            } if severity == "error" && message.contains("not found")
+        )));
+        out.clear();
+        drv_err.on_stdout(format!("{live}\n").as_bytes(), &mut out);
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::TextDelta { text, .. },
+                ..
+            } if text == "live"
+        )));
+    }
+
+    #[test]
+    fn prompt_images_always_warn_until_blob_bytes_are_inlined() {
+        for supports_images in [false, true] {
+            let mut drv = init_ready_driver(supports_images);
+            let mut out = Vec::new();
+            let img = BlobRef {
+                sha256: "deadbeef".into(),
+                mime: "image/png".into(),
+                bytes: 1024,
+                preview: "shot.png".into(),
+            };
+            drv.on_command(
+                DriverCommand::Prompt {
+                    text: "look".into(),
+                    images: vec![img],
+                },
+                &mut out,
+            );
+
+            let sent = out
+                .iter()
+                .find_map(|a| match a {
+                    DriverAction::WriteStdin { bytes, .. } => {
+                        Some(String::from_utf8_lossy(bytes).into_owned())
+                    }
+                    _ => None,
+                })
+                .expect("expected prompt frame on stdin");
+            assert!(sent.contains("\"resource_link\""), "sent: {sent}");
+            assert!(sent.contains("blob://sha256/deadbeef"), "sent: {sent}");
+            assert!(sent.contains("image/png"), "sent: {sent}");
+            assert!(
+                out.iter().any(|a| matches!(
+                    a,
+                    DriverAction::EmitFeed {
+                        event: CanonicalEvent::Notice { severity, message },
+                        ..
+                    } if severity == "warning" && message.contains("blob://sha256")
+                )),
+                "expected warning notice for supports_images={supports_images}"
+            );
+        }
+    }
+}

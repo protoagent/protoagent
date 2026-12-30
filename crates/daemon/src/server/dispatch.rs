@@ -179,6 +179,18 @@ fn sessions(
                 Err(e) => error_response(&e),
             }
         }
+        Request::SessionPrompt { .. } => ServerResponse {
+            code: Some(protoagent_protocol::ERR_UNSUPPORTED.to_string()),
+            ..err(0, "session_prompt is not implemented yet")
+        },
+        Request::BlobPut { .. } => ServerResponse {
+            code: Some(protoagent_protocol::ERR_UNSUPPORTED.to_string()),
+            ..err(0, "blob_put is not implemented yet")
+        },
+        Request::BlobGet { .. } => ServerResponse {
+            code: Some(protoagent_protocol::ERR_UNSUPPORTED.to_string()),
+            ..err(0, "blob_get is not implemented yet")
+        },
         Request::AnswerPermission {
             name,
             request_id,

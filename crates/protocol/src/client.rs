@@ -527,7 +527,8 @@ impl Connection {
         decision: super::PermissionDecision,
     ) -> Result<()> {
         if self.lacks(super::cap::SEMANTIC_CONTROL) {
-            return self.answer_permission(name, request_id, decision.to_legacy_claude());
+            let legacy = legacy_claude_permission(&decision)?;
+            return self.answer_permission(name, request_id, legacy);
         }
         let req = Request::SessionPermission {
             name: name.into(),
@@ -537,7 +538,8 @@ impl Connection {
         match self.call_ok(&req) {
             Ok(()) => Ok(()),
             Err(e) if super::is_unknown_request(&e) => {
-                self.answer_permission(name, request_id, decision.to_legacy_claude())
+                let legacy = legacy_claude_permission(&decision)?;
+                self.answer_permission(name, request_id, legacy)
             }
             Err(e) => Err(e),
         }
@@ -551,7 +553,8 @@ impl Connection {
         control: super::SessionControl,
     ) -> Result<serde_json::Value> {
         if self.lacks(super::cap::SEMANTIC_CONTROL) {
-            return self.control(name, control.to_legacy_claude());
+            let legacy = legacy_claude_control(&control)?;
+            return self.control(name, legacy);
         }
         let req = Request::SessionControl {
             name: name.into(),
@@ -560,7 +563,100 @@ impl Connection {
         match self.call(&req) {
             Ok(resp) => Ok(resp.data.unwrap_or_default()),
             Err(e) if super::is_unknown_request(&e) => {
-                self.control(name, control.to_legacy_claude())
+                let legacy = legacy_claude_control(&control)?;
+                self.control(name, legacy)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Sends a structured prompt (with optional blob-referenced images) to an ACP/RPC session.
+    ///
+    /// Falls back to raw [`Self::input`] on older daemons that do not know `session_prompt` when
+    /// no image blobs are attached; otherwise returns an unsupported error.
+    pub fn session_prompt(
+        &mut self,
+        name: &str,
+        text: &str,
+        images: Vec<super::BlobRef>,
+    ) -> Result<()> {
+        if self.lacks(super::cap::ACP) {
+            if images.is_empty() {
+                return self.input(name, text.as_bytes());
+            }
+            return Err(anyhow::Error::new(super::DaemonError {
+                code: Some(super::ERR_UNSUPPORTED.into()),
+                message: "daemon does not advertise acp capability for image prompts".into(),
+            }));
+        }
+        let req = Request::SessionPrompt {
+            name: name.into(),
+            text: text.into(),
+            images: images.clone(),
+        };
+        match self.call_ok(&req) {
+            Ok(()) => Ok(()),
+            Err(e) if super::is_unknown_request(&e) && images.is_empty() => {
+                self.input(name, text.as_bytes())
+            }
+            Err(e) if super::is_unknown_request(&e) => {
+                Err(anyhow::Error::new(super::DaemonError {
+                    code: Some(super::ERR_UNSUPPORTED.into()),
+                    message: "daemon does not support session_prompt with image blobs".into(),
+                }))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Uploads a base64-encoded blob (`<= 2 MiB` decoded) to a session's blob store.
+    pub fn blob_put(
+        &mut self,
+        session: &str,
+        mime: &str,
+        data_b64: &str,
+    ) -> Result<super::BlobRef> {
+        let req = Request::BlobPut {
+            session: session.into(),
+            mime: mime.into(),
+            data_b64: data_b64.into(),
+        };
+        match self.call(&req) {
+            Ok(resp) => {
+                let data = resp.data.unwrap_or_default();
+                serde_json::from_value(data).context("parse BlobRef response")
+            }
+            Err(e) if super::is_unknown_request(&e) => {
+                Err(anyhow::Error::new(super::DaemonError {
+                    code: Some(super::ERR_UNSUPPORTED.into()),
+                    message: "daemon does not support blob_put".into(),
+                }))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Fetches a byte slice (`limit <= 1 MiB`) from a session's blob store.
+    pub fn blob_get(
+        &mut self,
+        session: &str,
+        sha256: &str,
+        offset: u64,
+        limit: u32,
+    ) -> Result<serde_json::Value> {
+        let req = Request::BlobGet {
+            session: session.into(),
+            sha256: sha256.into(),
+            offset,
+            limit,
+        };
+        match self.call(&req) {
+            Ok(resp) => Ok(resp.data.unwrap_or_default()),
+            Err(e) if super::is_unknown_request(&e) => {
+                Err(anyhow::Error::new(super::DaemonError {
+                    code: Some(super::ERR_UNSUPPORTED.into()),
+                    message: "daemon does not support blob_get".into(),
+                }))
             }
             Err(e) => Err(e),
         }
@@ -1604,6 +1700,32 @@ impl WatchClient {
             }
         }
     }
+}
+
+/// Converts a semantic permission decision to the legacy Claude payload, rejecting ACP-only
+/// variants with `ERR_UNSUPPORTED` rather than sending `null`.
+fn legacy_claude_permission(decision: &super::PermissionDecision) -> Result<serde_json::Value> {
+    let v = decision.to_legacy_claude();
+    if v.is_null() {
+        return Err(anyhow::Error::new(super::DaemonError {
+            code: Some(super::ERR_UNSUPPORTED.into()),
+            message: "daemon does not support ACP permission decision".into(),
+        }));
+    }
+    Ok(v)
+}
+
+/// Converts a semantic session control to the legacy Claude payload, rejecting ACP-only
+/// variants with `ERR_UNSUPPORTED` rather than sending `null`.
+fn legacy_claude_control(control: &super::SessionControl) -> Result<serde_json::Value> {
+    let v = control.to_legacy_claude();
+    if v.is_null() {
+        return Err(anyhow::Error::new(super::DaemonError {
+            code: Some(super::ERR_UNSUPPORTED.into()),
+            message: format!("daemon does not support control `{}`", control.label()),
+        }));
+    }
+    Ok(v)
 }
 
 #[cfg(test)]

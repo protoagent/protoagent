@@ -62,6 +62,9 @@ pub(super) fn item<'c, 'e>(rcx: CardRenderCtx<'c, 'e>, idx: usize, item: &Item) 
             suggestions,
             *state,
         ),
+        Item::Plan { entries } => notice_line(&format!("Plan ({} steps)", entries.len())),
+        Item::Elicitation { message, .. } => notice_line(message),
+        Item::AuthRequired { message, .. } => notice_line(message),
         Item::TurnEnd { cost_usd, error } => turn_end(*cost_usd, error.as_deref()),
         Item::Notice { text } => notice_line(text),
         Item::Unknown(raw) => t(raw.chars().take(200).collect::<String>(), fs(T_CAP), FG_3)
