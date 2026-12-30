@@ -101,6 +101,14 @@ pub enum ProjectTab {
     Roles,
     Pipelines,
     Config,
+}
+
+/// Sub-tab filter inside the project `Sessions` tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionFilter {
+    #[default]
+    All,
+    Active,
     History,
 }
 
@@ -292,6 +300,7 @@ pub struct App {
     /// the header's halt popover is open
     pub halt_menu: bool,
     pub project_tab: ProjectTab,
+    pub session_filter: SessionFilter,
     /// active section of the `:settings` workspace tab
     pub settings_page: SettingsPage,
     /// screen to return to when closing `:settings` (if opened from outside `Terminal`)
@@ -350,6 +359,7 @@ impl Default for App {
             rail: app::RailUi::default(),
             halt_menu: false,
             project_tab: ProjectTab::default(),
+            session_filter: SessionFilter::default(),
             settings_page: SettingsPage::default(),
             settings_return: None,
             selected: None,
@@ -861,7 +871,6 @@ impl App {
                     ProjectTab::Roles => format!("Roles · {proj_name}"),
                     ProjectTab::Pipelines => format!("Pipelines · {proj_name}"),
                     ProjectTab::Config => format!("Config · {proj_name}"),
-                    ProjectTab::History => format!("History · {proj_name}"),
                 };
             }
             return proj_name.into_owned();

@@ -50,6 +50,7 @@ pub enum ViewMsg {
     /// right click in the rail
     RowMenu(Option<(SessionKey, MenuAt)>),
     ProjectTab(ProjectTab),
+    SessionFilter(SessionFilter),
     /// open the screen of a pipeline run: (project, run id)
     OpenRun(ProjectKey, String),
     /// node-local per-agent catalogs loaded from `node`'s daemon (`None` on transport error)
@@ -234,6 +235,10 @@ impl App {
             ViewMsg::ProjectTab(t) => {
                 self.project_tab = t;
                 self.runs.open_run = None;
+                Task::none()
+            }
+            ViewMsg::SessionFilter(f) => {
+                self.session_filter = f;
                 Task::none()
             }
             ViewMsg::OpenRun(project, run) => {

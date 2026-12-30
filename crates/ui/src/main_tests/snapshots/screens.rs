@@ -268,7 +268,7 @@ fn project_history() {
         ),
         ("claude".into(), conv("c3", "", 3 * 86_400, false)),
     ];
-    app.project_tab = ProjectTab::History;
+    app.project_tab = ProjectTab::Sessions;
     app.screen = Screen::Project(p);
     check("project-history", &app);
 }

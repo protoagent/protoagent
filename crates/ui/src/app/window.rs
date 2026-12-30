@@ -223,13 +223,19 @@ impl App {
                     }
                     Ok(d) if d.starts_with("roles:") || d.starts_with("history:") => {
                         let (tab, path) = d.split_once(':').unwrap_or((d, ""));
-                        let tab = if tab == "roles" {
-                            ProjectTab::Roles
+                        if tab == "roles" {
+                            Task::done(Msg::Nav(NavMsg::OpenProject(shot_key(path)))).chain(
+                                Task::done(Msg::View(ViewMsg::ProjectTab(ProjectTab::Roles))),
+                            )
                         } else {
-                            ProjectTab::History
-                        };
-                        Task::done(Msg::Nav(NavMsg::OpenProject(shot_key(path))))
-                            .chain(Task::done(Msg::View(ViewMsg::ProjectTab(tab))))
+                            Task::done(Msg::Nav(NavMsg::OpenProject(shot_key(path))))
+                                .chain(Task::done(Msg::View(ViewMsg::ProjectTab(
+                                    ProjectTab::Sessions,
+                                ))))
+                                .chain(Task::done(Msg::View(ViewMsg::SessionFilter(
+                                    SessionFilter::History,
+                                ))))
+                        }
                     }
                     // `prs:<path>#<id>`: the PR screen of a session
                     Ok(d) if d.starts_with("prs:") => {

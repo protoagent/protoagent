@@ -793,6 +793,21 @@ fn project_and_run_open_as_workspace_tabs() {
     assert_eq!(app.runs.open_run, None);
 }
 
+#[test]
+fn session_filter_switches_between_all_active_and_history() {
+    let mut app = App {
+        restore: None,
+        ..App::default()
+    };
+    assert_eq!(app.session_filter, SessionFilter::All);
+    let _ = app.update(Msg::View(ViewMsg::SessionFilter(SessionFilter::Active)));
+    assert_eq!(app.session_filter, SessionFilter::Active);
+    let _ = app.update(Msg::View(ViewMsg::SessionFilter(SessionFilter::History)));
+    assert_eq!(app.session_filter, SessionFilter::History);
+    let _ = app.update(Msg::View(ViewMsg::SessionFilter(SessionFilter::All)));
+    assert_eq!(app.session_filter, SessionFilter::All);
+}
+
 /// A push reloads only the open projects, so a tab of another project reads its own again.
 #[test]
 fn switching_to_a_tab_of_another_project_reloads_it() {

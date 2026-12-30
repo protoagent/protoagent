@@ -513,7 +513,6 @@ fn tab_icon<'a>(
                 crate::ProjectTab::Roles => components::ICON_ROLES,
                 crate::ProjectTab::Pipelines => components::ICON_PIPELINE,
                 crate::ProjectTab::Config => components::ICON_SLIDERS,
-                crate::ProjectTab::History => components::ICON_HISTORY,
             }
         } else {
             components::ICON_FOLDER
@@ -1280,7 +1279,6 @@ mod tests {
             (ProjectTab::Roles, "Roles · protoagent"),
             (ProjectTab::Pipelines, "Pipelines · protoagent"),
             (ProjectTab::Config, "Config · protoagent"),
-            (ProjectTab::History, "History · protoagent"),
         ] {
             app.project_tab = tab;
             assert_eq!(

@@ -255,7 +255,6 @@ impl App {
                     ProjectTab::Roles => "Roles",
                     ProjectTab::Pipelines => "Pipelines",
                     ProjectTab::Config => "Config",
-                    ProjectTab::History => "History",
                     ProjectTab::Sessions => "Sessions",
                 };
                 Some(ReturnTarget {
@@ -293,7 +292,6 @@ impl App {
                         ProjectTab::Roles => "Roles",
                         ProjectTab::Pipelines => "Pipelines",
                         ProjectTab::Config => "Config",
-                        ProjectTab::History => "History",
                         ProjectTab::Sessions => "Sessions",
                     }
                 } else if k.is_run() {
