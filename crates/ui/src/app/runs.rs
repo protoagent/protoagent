@@ -389,19 +389,21 @@ struct PrSummary {
     state: String,
 }
 
-/// Optional VCS, PR, and handoff details enriching `summary.md`.
+/// Optional VCS, PR, handoff, and artifact details enriching `summary.md`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct SummaryContext {
     pr: Option<PrSummary>,
+    pr_url: Option<String>,
     diff_stat: Option<String>,
     changed_files: Vec<String>,
     extra_files: usize,
     handoff_excerpt: Option<String>,
+    artifacts: Vec<String>,
 }
 
 const MAX_SUMMARY_FILES: usize = 12;
 const MAX_HANDOFF_LINES: usize = 15;
-const PR_LIST_TIMEOUT: Duration = Duration::from_secs(3);
+const PR_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Runs a short command with closed stdin and stderr, killing and reaping it on timeout.
 fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Option<Output> {
@@ -566,7 +568,75 @@ fn fetch_diff_summary(r: &protoagent_core::pipeline::Run) -> (Option<String>, Ve
     (stat, files, extra)
 }
 
-/// Best-effort PR, git diff, and handoff metadata collection; runs off the UI thread.
+fn extract_pr_url(text: &str) -> Option<String> {
+    for (start, _) in text.match_indices("https://") {
+        let rest = &text[start..];
+        let end = rest
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, ')' | ']' | '`' | '>' | '"' | '\'' | '(' | '[' | '<')
+            })
+            .unwrap_or(rest.len());
+        let candidate = rest[..end].trim_end_matches([')', ']', '.', ',', '`', '>', ';', ':']);
+        let is_pr = ["/pull/", "/merge_requests/"].iter().any(|marker| {
+            candidate
+                .find(marker)
+                .and_then(|pos| candidate[pos + marker.len()..].chars().next())
+                .is_some_and(|c| c.is_ascii_digit())
+        });
+        if is_pr {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+fn extract_pr_url_from_dir(dir: &str) -> Option<String> {
+    for name in ["handoff-pr.md", "pr-body.md"] {
+        if let Ok(text) = std::fs::read_to_string(format!("{dir}/{name}")) {
+            if let Some(url) = extract_pr_url(&text) {
+                return Some(url);
+            }
+        }
+    }
+    let mut handoffs: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            (name.starts_with("handoff-") && name.ends_with(".md") && name != "handoff-pr.md")
+                .then_some(name)
+        })
+        .collect();
+    handoffs.sort();
+    for name in handoffs {
+        if let Ok(text) = std::fs::read_to_string(format!("{dir}/{name}")) {
+            if let Some(url) = extract_pr_url(&text) {
+                return Some(url);
+            }
+        }
+    }
+    None
+}
+
+fn collect_run_artifacts(dir: &str) -> Vec<String> {
+    let mut artifacts: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            (!name.starts_with('.') && name != "summary.md" && name != "run.json").then_some(name)
+        })
+        .collect();
+    artifacts.sort();
+    artifacts
+}
+
+/// Best-effort PR, git diff, handoff, and artifact collection; runs off the UI thread.
 fn collect_summary_context(
     r: &protoagent_core::pipeline::Run,
     dir: &str,
@@ -576,16 +646,24 @@ fn collect_summary_context(
         return SummaryContext::default();
     }
     let pr = fetch_pr_summary(&r.workdir, &r.branch);
+    let pr_url = if pr.is_none() {
+        extract_pr_url_from_dir(dir)
+    } else {
+        None
+    };
     let (diff_stat, changed_files, extra_files) = fetch_diff_summary(r);
     let handoff_excerpt = std::fs::read_to_string(format!("{dir}/handoff-implement.md"))
         .ok()
         .and_then(|s| extract_handoff_excerpt(&s));
+    let artifacts = collect_run_artifacts(dir);
     SummaryContext {
         pr,
+        pr_url,
         diff_stat,
         changed_files,
         extra_files,
         handoff_excerpt,
+        artifacts,
     }
 }
 
@@ -613,15 +691,7 @@ fn build_summary_md(r: &protoagent_core::pipeline::Run, ctx: &SummaryContext) ->
         RunState::Aborted => "aborted",
     };
     let mut out = String::new();
-    let _ = writeln!(out, "# Run `{}` — {}\n", r.id, r.pipeline.name);
-    let _ = writeln!(out, "- State: `{state}`");
-    if !r.branch.is_empty() {
-        let _ = writeln!(out, "- Branch: `{}`", r.branch);
-    }
-    let total_cost: f64 = r.steps.iter().map(|s| s.spend.cost_usd).sum();
-    if total_cost > 0.0 {
-        let _ = writeln!(out, "- Cost: `${total_cost:.4}`");
-    }
+    let _ = writeln!(out, "# Run `{}` — {}", r.id, r.pipeline.name);
     if let Some(pr) = &ctx.pr {
         let _ = writeln!(out, "\n## Pull Request");
         let _ = writeln!(
@@ -629,6 +699,13 @@ fn build_summary_md(r: &protoagent_core::pipeline::Run, ctx: &SummaryContext) ->
             "- #{} {} ({}) — {}",
             pr.number, pr.title, pr.state, pr.url
         );
+    } else if let Some(url) = &ctx.pr_url {
+        let _ = writeln!(out, "\n## Pull Request");
+        let _ = writeln!(out, "- {url}");
+    }
+    if let Some(excerpt) = &ctx.handoff_excerpt {
+        let _ = writeln!(out, "\n## What changed");
+        let _ = writeln!(out, "{excerpt}");
     }
     if ctx.diff_stat.is_some() || !ctx.changed_files.is_empty() {
         let _ = writeln!(out, "\n## Changes");
@@ -642,9 +719,20 @@ fn build_summary_md(r: &protoagent_core::pipeline::Run, ctx: &SummaryContext) ->
             let _ = writeln!(out, "- ... and {} more", ctx.extra_files);
         }
     }
-    if let Some(excerpt) = &ctx.handoff_excerpt {
-        let _ = writeln!(out, "\n## What changed");
-        let _ = writeln!(out, "{excerpt}");
+    if !ctx.artifacts.is_empty() {
+        let _ = writeln!(out, "\n## Artifacts");
+        for name in &ctx.artifacts {
+            let _ = writeln!(out, "- `{name}`");
+        }
+    }
+    let _ = writeln!(out, "\n## Run details");
+    let _ = writeln!(out, "- State: `{state}`");
+    if !r.branch.is_empty() {
+        let _ = writeln!(out, "- Branch: `{}`", r.branch);
+    }
+    let total_cost: f64 = r.steps.iter().map(|s| s.spend.cost_usd).sum();
+    if total_cost > 0.0 {
+        let _ = writeln!(out, "- Cost: `${total_cost:.4}`");
     }
     let _ = writeln!(out, "\n## Completed steps");
     let mut done_any = false;
@@ -1998,22 +2086,120 @@ mod tests {
                 url: "https://github.com/org/repo/pull/885".into(),
                 state: "open".into(),
             }),
+            pr_url: None,
             diff_stat: Some("4 files changed, 80 insertions(+), 10 deletions(-)".into()),
             changed_files: vec!["crates/ui/src/app/runs.rs".into()],
             extra_files: 3,
             handoff_excerpt: Some("- Added PR info to summary".into()),
+            artifacts: vec![
+                "handoff-audit.md".into(),
+                "handoff-implement.md".into(),
+                "task.md".into(),
+            ],
         };
         let md = build_summary_md(&run, &ctx);
         assert!(md.contains("## Pull Request"));
         assert!(md.contains(
             "#885 Pipeline Studio follow-ups (open) — https://github.com/org/repo/pull/885"
         ));
+        assert!(md.contains("## What changed"));
+        assert!(md.contains("- Added PR info to summary"));
         assert!(md.contains("## Changes"));
         assert!(md.contains("4 files changed, 80 insertions(+), 10 deletions(-)"));
         assert!(md.contains("- `crates/ui/src/app/runs.rs`"));
         assert!(md.contains("- ... and 3 more"));
-        assert!(md.contains("## What changed"));
-        assert!(md.contains("- Added PR info to summary"));
+        assert!(md.contains("## Artifacts"));
+        assert!(md.contains("- `handoff-audit.md`"));
+        assert!(md.contains("- `handoff-implement.md`"));
+        assert!(md.contains("- `task.md`"));
+        assert!(md.contains("## Run details"));
+
+        let idx_pr = md.find("## Pull Request").expect("pr section");
+        let idx_what = md.find("## What changed").expect("what changed section");
+        let idx_changes = md.find("## Changes").expect("changes section");
+        let idx_artifacts = md.find("## Artifacts").expect("artifacts section");
+        let idx_details = md.find("## Run details").expect("run details section");
+        let idx_steps = md
+            .find("## Completed steps")
+            .expect("completed steps section");
+        assert!(idx_pr < idx_what);
+        assert!(idx_what < idx_changes);
+        assert!(idx_changes < idx_artifacts);
+        assert!(idx_artifacts < idx_details);
+        assert!(idx_details < idx_steps);
+    }
+
+    #[test]
+    fn summary_markdown_renders_pr_url_fallback() {
+        let run: protoagent_core::pipeline::Run = serde_json::from_str(include_str!(
+            "../../../core/tests/fixtures/pipeline/run-running.json"
+        ))
+        .expect("run-running.json parses");
+        let ctx = SummaryContext {
+            pr: None,
+            pr_url: Some("https://github.com/org/repo/pull/912".into()),
+            ..SummaryContext::default()
+        };
+        let md = build_summary_md(&run, &ctx);
+        assert!(md.contains("## Pull Request\n- https://github.com/org/repo/pull/912\n"));
+        assert!(md.find("## Pull Request").unwrap() < md.find("## Run details").unwrap());
+    }
+
+    #[test]
+    fn extract_pr_url_parses_and_trims_punctuation() {
+        assert_eq!(
+            extract_pr_url(
+                "Docs: https://example.com/docs and PR (https://github.com/org/repo/pull/42)."
+            )
+            .as_deref(),
+            Some("https://github.com/org/repo/pull/42")
+        );
+        assert_eq!(
+            extract_pr_url("See [MR](https://gitlab.com/org/repo/-/merge_requests/17), done.")
+                .as_deref(),
+            Some("https://gitlab.com/org/repo/-/merge_requests/17")
+        );
+        assert_eq!(
+            extract_pr_url("Open https://github.com/org/repo/pull/new/branch"),
+            None
+        );
+        assert_eq!(
+            extract_pr_url("No PR link here: https://github.com/org/repo/issues/5"),
+            None
+        );
+    }
+
+    #[test]
+    fn collect_run_artifacts_filters_internal_and_hidden_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "protoagent-summary-artifacts-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        for name in [
+            "summary.md",
+            "run.json",
+            ".hidden",
+            "task.md",
+            "handoff-implement.md",
+            "handoff-audit.md",
+            "retro.md",
+        ] {
+            std::fs::write(dir.join(name), "ok").unwrap();
+        }
+        let dir_str = dir.to_str().unwrap();
+        let artifacts = collect_run_artifacts(dir_str);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            artifacts,
+            vec![
+                "handoff-audit.md",
+                "handoff-implement.md",
+                "retro.md",
+                "task.md",
+            ]
+        );
     }
 
     #[test]
