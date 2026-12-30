@@ -1083,13 +1083,18 @@ pub(crate) fn feed_pane<'a>(
     if let Some(el) = render_subagents(pane, caps.control_requests, &out.subagents) {
         body = body.push(el);
     }
-    if agent_kind == AgentKind::Acp {
-        let tok = (ctx_used > 0).then(|| format!("{} tok", tokens(ctx_used)));
-        let cost_usd = {
-            let s = pane.shared.lock().unwrap();
-            let f = s.feed.lock().unwrap();
-            f.feed()
-                .items
+    let (has_acp_items, last_cost_usd) = {
+        let s = pane.shared.lock().unwrap();
+        let f = s.feed.lock().unwrap();
+        let items = &f.feed().items;
+        let has_acp = items.iter().any(|it| {
+            matches!(
+                it,
+                Item::Plan { .. } | Item::Elicitation { .. } | Item::AuthRequired { .. }
+            ) || matches!(it, Item::Permission { options, .. } if !options.is_empty())
+        });
+        let cost = if has_acp {
+            items
                 .iter()
                 .rev()
                 .find_map(|it| match it {
@@ -1097,8 +1102,14 @@ pub(crate) fn feed_pane<'a>(
                     _ => None,
                 })
                 .unwrap_or(0.0)
+        } else {
+            0.0
         };
-        if let Some(pill) = acp_cards::usage_pill(tok.as_deref(), None, cost_usd, false) {
+        (has_acp, cost)
+    };
+    if has_acp_items {
+        let tok = (ctx_used > 0).then(|| format!("{} tok", tokens(ctx_used)));
+        if let Some(pill) = acp_cards::usage_pill(tok.as_deref(), None, last_cost_usd, false) {
             body = body.push(
                 container(pill)
                     .width(Length::Fill)
