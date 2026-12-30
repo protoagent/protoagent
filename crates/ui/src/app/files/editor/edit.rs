@@ -585,8 +585,12 @@ impl App {
 pub(in crate::app::files) fn apply_prefs_to_editor(
     editor: &mut CodeEditor,
     prefs: &crate::persist::EditorPrefs,
+    font_override: Option<f32>,
 ) {
-    editor.set_font_size(prefs.font_size.clamp(11.0, 22.0), true);
+    editor.set_font_size(
+        font_override.unwrap_or(prefs.font_size).clamp(11.0, 22.0),
+        true,
+    );
     let indent = match prefs.indent.as_str() {
         "spaces_2" => IndentStyle::Spaces(2),
         "tabs" => IndentStyle::Tab,

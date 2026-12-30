@@ -95,6 +95,8 @@ pub struct TermShared {
     pub feed_view: Option<bool>,
     /// scrollback history lines kept in widget memory for this pane (clamped to `500..=100_000`)
     scrollback: usize,
+    /// per-pane font size override (logical px); `None` follows the global `termw::font_size()`
+    font_override: Option<f32>,
 }
 
 /// Largest number of trailing feed items rendered and cached per pane.
@@ -474,7 +476,40 @@ impl TermShared {
             feed: Default::default(),
             feed_view: None,
             scrollback: SCROLLBACK,
+            font_override: None,
         }
+    }
+
+    /// Effective font size for this pane (logical px): per-pane override or global preference.
+    pub fn font_size(&self) -> f32 {
+        self.font_override.unwrap_or_else(super::font_size)
+    }
+
+    /// Sets or clears this pane's font size override (clamped to `FONT_RANGE`).
+    /// Returns `true` if the effective override changed.
+    pub fn set_font_override(&mut self, px: Option<f32>) -> bool {
+        let next = px.map(super::font_clamp);
+        if self.font_override == next {
+            return false;
+        }
+        self.font_override = next;
+        self.touch();
+        true
+    }
+
+    /// Effective cell width (logical px) for this pane's font size.
+    pub fn cell_w(&self) -> f32 {
+        super::metrics::cell_w_at(self.font_size())
+    }
+
+    /// Effective cell height (logical px) for this pane's font size.
+    pub fn cell_h(&self) -> f32 {
+        super::metrics::cell_h_at(self.font_size())
+    }
+
+    /// Effective letter spacing (logical px) for this pane's font size.
+    pub fn letter_spacing(&self) -> f32 {
+        super::metrics::letter_spacing_at(self.font_size())
     }
 
     /// Configures this pane's scrollback history limit (clamped to `500..=100_000`).
@@ -563,8 +598,8 @@ impl TermShared {
         if width < 240.0 || height < 120.0 {
             return false;
         }
-        let cols = (((width - 2.0 * PAD_X) / cell_w()) as usize).max(10);
-        let rows = (((height - 2.0 * PAD_Y) / cell_h()) as usize).max(4);
+        let cols = (((width - 2.0 * PAD_X) / self.cell_w()) as usize).max(10);
+        let rows = (((height - 2.0 * PAD_Y) / self.cell_h()) as usize).max(4);
         let want = (cols as u16, rows as u16);
         let changed = want != self.want;
         if changed {

@@ -175,11 +175,12 @@ has its own preset (`components/keys.md`).
 
 | Group | Keys |
 |---|---|
-| Navigation | Alt ↑↓ — sessions; Ctrl 1–0 — by number; Ctrl ⇧ J / K — needs_me; Ctrl ⇧ Q — queue; Ctrl ⇧ P — session PRs |
+| Navigation | Alt ↑↓ — sessions; Ctrl 1–9 — by number; Ctrl ⇧ J / K — needs_me; Ctrl ⇧ Q — queue; Ctrl ⇧ P — session PRs |
 | Selected session | Space — peek; Enter — its terminal; Ctrl I — inspector; Esc |
 | Peek | 1 2 3 — answer; Enter — send |
 | PR | M — merge; R — review; L — send CI log; Enter — open |
 | App | Ctrl T — new terminal in current project; Ctrl N — new session (agent and settings); Ctrl ⇧ N — projects (open, pick folder, or create); Ctrl P — search; Ctrl Enter — run the pipeline with the typed task (Pipelines tab); ? — cheatsheet |
+| Window | Ctrl = / − / 0 (or Ctrl wheel) — zoom active tab (terminal / feed / editor) or window; Ctrl ⇧ = / − / 0 — zoom window |
 
 Space and Enter for the selected session only work on the screen: inside peek and on a PR row, focus captures
 them (Enter — send / open PR).

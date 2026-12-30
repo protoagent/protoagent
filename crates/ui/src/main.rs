@@ -245,6 +245,10 @@ pub struct App {
     pub strips: strip::Strips<workspace::At>,
     /// the OS windows: the main one and those groups were moved to
     pub os: app::OsWindows,
+    /// per-window UI scale overrides (absent = `prefs.scale`)
+    pub window_scales: HashMap<workspace::Win, f64>,
+    /// per-session headless feed font size overrides (absent = `prefs.feed_font`)
+    pub tab_feed_fonts: HashMap<SessionKey, f32>,
     pub status_msg: String,
     pub events: Vec<Event>,
     /// the user's settings (Settings tab, `ui.json` → keys); saved as is
@@ -313,6 +317,8 @@ impl Default for App {
             tab_drag: Default::default(),
             strips: Default::default(),
             os: Default::default(),
+            window_scales: HashMap::new(),
+            tab_feed_fonts: HashMap::new(),
             status_msg: String::new(),
             events: vec![],
             prefs: persist::Prefs::default(),
@@ -574,6 +580,176 @@ impl App {
         for t in self.ws.terms.values().chain(self.runs.feed.iter()) {
             t.shared.lock().unwrap().set_scrollback(scrollback);
         }
+    }
+
+    /// Effective UI scale for `win`: per-window override or global `prefs.scale`.
+    pub(crate) fn window_scale(&self, win: workspace::Win) -> f64 {
+        self.window_scales
+            .get(&win)
+            .copied()
+            .unwrap_or(self.prefs.scale)
+    }
+
+    /// Adjusts `win`'s UI scale by `delta` steps of `0.10`, clamped to `0.8..=2.0`.
+    pub(crate) fn zoom_window(&mut self, win: workspace::Win, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let cur = self.window_scale(win);
+        let next = ((cur + delta as f64 * 0.10) * 100.0).round() / 100.0;
+        let next = next.clamp(0.8, 2.0);
+        if (next - self.prefs.scale).abs() <= 0.005 {
+            self.window_scales.remove(&win);
+        } else {
+            self.window_scales.insert(win, next);
+        }
+    }
+
+    /// Resets `win`'s UI scale back to `prefs.scale`.
+    pub(crate) fn reset_window_zoom(&mut self, win: workspace::Win) {
+        self.window_scales.remove(&win);
+    }
+
+    /// Effective headless feed font size for `session`.
+    pub(crate) fn tab_feed_font(&self, session: &SessionKey) -> f32 {
+        self.tab_feed_fonts
+            .get(session)
+            .copied()
+            .unwrap_or(self.prefs.feed_font)
+    }
+
+    /// Adjusts a terminal pane's font size by `delta` px (clamped to `termw::FONT_RANGE`).
+    pub(crate) fn zoom_term(&mut self, session: &SessionKey, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let Some(t) = self.ws.terms.get(session) else {
+            return;
+        };
+        let mut s = t.shared.lock().unwrap();
+        let next = termw::font_clamp(s.font_size() + delta as f32);
+        if (next - self.prefs.term_font).abs() <= 0.05 {
+            s.set_font_override(None);
+        } else {
+            s.set_font_override(Some(next));
+        }
+    }
+
+    /// Resets a terminal pane's font size back to `prefs.term_font`.
+    pub(crate) fn reset_term_zoom(&mut self, session: &SessionKey) {
+        if let Some(t) = self.ws.terms.get(session) {
+            t.shared.lock().unwrap().set_font_override(None);
+        }
+    }
+
+    /// Adjusts a headless feed tab's font size by `delta` px (clamped to `11.0..=22.0`).
+    pub(crate) fn zoom_feed(&mut self, session: &SessionKey, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let cur = self.tab_feed_font(session);
+        let next = (cur + delta as f32).clamp(11.0, 22.0);
+        if (next - self.prefs.feed_font).abs() <= 0.05 {
+            self.tab_feed_fonts.remove(session);
+        } else {
+            self.tab_feed_fonts.insert(session.clone(), next);
+        }
+    }
+
+    /// Resets a headless feed tab's font size back to `prefs.feed_font`.
+    pub(crate) fn reset_feed_zoom(&mut self, session: &SessionKey) {
+        self.tab_feed_fonts.remove(session);
+    }
+
+    /// Adjusts the active code/Markdown editor tab's font size by `delta` px (`11.0..=22.0`).
+    pub(crate) fn zoom_active_editor(&mut self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let base = self.prefs.editor.font_size;
+        if let Some(doc) = self
+            .files
+            .editor
+            .active_tab_mut()
+            .and_then(app::OpenFileTab::text_doc_mut)
+        {
+            let cur = doc.font_override.unwrap_or(base);
+            let next = (cur + delta as f32).clamp(11.0, 22.0);
+            let ov = ((next - base).abs() > 0.05).then_some(next);
+            doc.font_override = ov;
+            doc.editor.set_font_size(ov.unwrap_or(base), true);
+        }
+    }
+
+    /// Resets the active code/Markdown editor tab's font size back to `prefs.editor.font_size`.
+    pub(crate) fn reset_active_editor_zoom(&mut self) {
+        let base = self.prefs.editor.font_size;
+        if let Some(doc) = self
+            .files
+            .editor
+            .active_tab_mut()
+            .and_then(app::OpenFileTab::text_doc_mut)
+        {
+            doc.font_override = None;
+            doc.editor.set_font_size(base, true);
+        }
+    }
+
+    /// Contextual zoom for `win`: zooms the focused tab (terminal / feed / editor) when
+    /// applicable, otherwise zooms `win` itself.
+    pub(crate) fn zoom_in_window(&mut self, win: workspace::Win, delta: i32) {
+        let in_groups = win != workspace::Win::Main || self.screen == Screen::Terminal;
+        let focused = in_groups
+            .then(|| {
+                self.ws
+                    .area(win)
+                    .and_then(|g| g.grid.get(g.focus))
+                    .and_then(|grp| grp.key().cloned())
+            })
+            .flatten();
+        if let Some(key) = focused {
+            if key.is_files() && self.files.editor.active_tab().is_some() {
+                self.zoom_active_editor(delta);
+                return;
+            }
+            if self.shows_feed(&key) {
+                self.zoom_feed(&key, delta);
+                return;
+            }
+            if self.ws.terms.contains_key(&key) {
+                self.zoom_term(&key, delta);
+                return;
+            }
+        }
+        self.zoom_window(win, delta);
+    }
+
+    /// Contextual zoom reset for `win`.
+    pub(crate) fn reset_zoom_in_window(&mut self, win: workspace::Win) {
+        let in_groups = win != workspace::Win::Main || self.screen == Screen::Terminal;
+        let focused = in_groups
+            .then(|| {
+                self.ws
+                    .area(win)
+                    .and_then(|g| g.grid.get(g.focus))
+                    .and_then(|grp| grp.key().cloned())
+            })
+            .flatten();
+        if let Some(key) = focused {
+            if key.is_files() && self.files.editor.active_tab().is_some() {
+                self.reset_active_editor_zoom();
+                return;
+            }
+            if self.shows_feed(&key) {
+                self.reset_feed_zoom(&key);
+                return;
+            }
+            if self.ws.terms.contains_key(&key) {
+                self.reset_term_zoom(&key);
+                return;
+            }
+        }
+        self.reset_window_zoom(win);
     }
 
     fn find(&self, s: &SessionKey) -> Option<(&ProjectState, &Assignment)> {
@@ -1079,8 +1255,8 @@ fn main() -> iced::Result {
             .font(theme::FONTS_SANS[2])
             .font(theme::FONTS_SANS[3])
             .default_font(theme::SANS)
-            // UI scale: a setting (Settings → Interface size)
-            .scale_factor(|app: &App, _| app.prefs.scale as f32)
+            // UI scale: per-window override or Settings → Interface size
+            .scale_factor(|app: &App, id| app.window_scale(app.os.win(id)) as f32)
             .subscription(App::subscription)
             .run()
     };

@@ -708,3 +708,42 @@ fn image_probe_cached_on_ingest_and_cleared_on_reset() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wheel_with_mouse_mod_emits_zoom_and_font_override_updates_metrics() {
+    let shared = Arc::new(Mutex::new(TermShared::new(80, 24)));
+    let base_w = shared.lock().unwrap().cell_w();
+    let base_h = shared.lock().unwrap().cell_h();
+    {
+        let mut s = shared.lock().unwrap();
+        assert!(s.set_font_override(Some(99.0)));
+        assert_eq!(s.font_size(), *FONT_RANGE.end());
+        assert!(s.cell_w() > base_w && s.cell_h() > base_h);
+        assert!(s.set_font_override(Some(1.0)));
+        assert_eq!(s.font_size(), *FONT_RANGE.start());
+        assert!(s.set_font_override(None));
+        assert_eq!(s.font_size(), font_size());
+    }
+
+    let w = TerminalWidget::new(shared, 10, keyboard::Modifiers::CTRL);
+    let mut st = WidgetState::default();
+    let bounds = Rectangle::new(Point::ORIGIN, Size::new(400.0, 300.0));
+    let at = Cursor::Available(Point::new(10.0, 10.0));
+    let mods = Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::CTRL));
+    w.handle::<TermWidgetMsg>(&mut st, mods, bounds, at);
+
+    let up = Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+    });
+    let down = Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+    });
+    assert!(matches!(
+        w.handle::<TermWidgetMsg>(&mut st, up, bounds, at),
+        (Status::Captured, Some(TermWidgetMsg::Zoom(1)))
+    ));
+    assert!(matches!(
+        w.handle::<TermWidgetMsg>(&mut st, down, bounds, at),
+        (Status::Captured, Some(TermWidgetMsg::Zoom(-1)))
+    ));
+}

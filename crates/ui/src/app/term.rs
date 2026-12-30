@@ -551,6 +551,10 @@ impl App {
                 }
                 Task::none()
             }
+            TermWidgetMsg::Zoom(delta) => {
+                self.zoom_term(&session, delta);
+                Task::none()
+            }
         }
     }
 

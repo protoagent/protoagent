@@ -472,7 +472,7 @@ fn capture_takes_the_keys() {
         .as_ref()
         .is_some_and(|n| n.text.contains("digit")));
     let _ = press(&mut app, "Alt+Shift+5");
-    assert_eq!(words(&app).label(Action::SessionByNumber), "Alt ⇧ 1–0");
+    assert_eq!(words(&app).label(Action::SessionByNumber), "Alt ⇧ 1–9");
     // leaving Settings ends a capture
     let _ = app.handle_keys(KeysMsg::Capture(Action::Search, None));
     let _ = app.update(Msg::Modal(ModalMsg::CloseSettings));

@@ -59,6 +59,16 @@ pub enum WindowMsg {
     CloseRequested(iced::window::Id),
     /// a window got the OS focus
     Focused(iced::window::Id),
+    /// contextual zoom in/out for the focused window (tab if terminal/feed/editor, else window)
+    ZoomFocused(i32),
+    /// contextual zoom reset for the focused window
+    ZoomResetFocused,
+    /// zoom a specific OS window's UI scale
+    ZoomWindow(crate::workspace::Win, i32),
+    /// reset a specific OS window's UI scale back to `prefs.scale`
+    ZoomResetWindow(crate::workspace::Win),
+    /// Ctrl/Cmd + mouse wheel outside a captured terminal widget
+    ZoomWheel(iced::window::Id, i32),
     /// check GitHub Releases for a newer version (`force` bypasses the 1h cache)
     CheckUpdate(bool),
     UpdateChecked(
@@ -353,6 +363,27 @@ impl App {
             WindowMsg::CloseRequested(id) => self.window_close(id),
             WindowMsg::Focused(id) => {
                 self.window_focused(id);
+                Task::none()
+            }
+            WindowMsg::ZoomFocused(delta) => {
+                self.zoom_in_window(self.os.focused, delta);
+                Task::none()
+            }
+            WindowMsg::ZoomResetFocused => {
+                self.reset_zoom_in_window(self.os.focused);
+                Task::none()
+            }
+            WindowMsg::ZoomWindow(win, delta) => {
+                self.zoom_window(win, delta);
+                Task::none()
+            }
+            WindowMsg::ZoomResetWindow(win) => {
+                self.reset_window_zoom(win);
+                Task::none()
+            }
+            WindowMsg::ZoomWheel(id, delta) => {
+                let win = self.os.win(id);
+                self.zoom_in_window(win, delta);
                 Task::none()
             }
             WindowMsg::Close => {

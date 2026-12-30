@@ -8,8 +8,11 @@ use super::*;
 pub(super) const ATLAS: u32 = 1024;
 /// 4096² RGBA = 64 MB, or the device's limit if lower.
 pub(super) const ATLAS_MAX: u32 = 4096;
-/// Maximum number of per-scale glyph atlases kept resident simultaneously (bounds VRAM).
-pub(super) const MAX_SCALE_ATLASES: usize = 4;
+/// Maximum number of per-(scale, font) glyph atlases kept resident simultaneously (bounds VRAM).
+pub(super) const MAX_SCALE_ATLASES: usize = 8;
+
+/// Key into `Pipeline::atlases`: quantized DPI scale (hundredths) and font size (tenths px).
+pub(super) type AtlasKey = (u16, u16);
 
 /// Quantizes a DPI scale factor to hundredths so mixed-DPI monitors share stable buckets.
 pub(super) fn scale_key(scale: f32) -> u16 {
@@ -17,6 +20,18 @@ pub(super) fn scale_key(scale: f32) -> u16 {
         return 100;
     }
     (scale * 100.0).round().clamp(1.0, u16::MAX as f32) as u16
+}
+
+/// Quantizes a terminal font size to tenths of a logical pixel.
+pub(super) fn font_key(font: f32) -> u16 {
+    if !font.is_finite() {
+        return 150;
+    }
+    (font * 10.0).round().clamp(1.0, u16::MAX as f32) as u16
+}
+
+pub(super) fn atlas_key(scale: f32, font: f32) -> AtlasKey {
+    (scale_key(scale), font_key(font))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -80,6 +95,7 @@ impl Atlas {
         sampler: wgpu::Sampler,
         max: u32,
         scale: f32,
+        font: f32,
         last_used: u64,
     ) -> Self {
         let (texture, bind_group) = atlas_texture(&device, &layout, &sampler, ATLAS);
@@ -99,8 +115,8 @@ impl Atlas {
             shelf_y: 0,
             shelf_h: 0,
             scale,
-            font: font_size(),
-            baseline: baseline(scale),
+            font,
+            baseline: baseline(scale, font),
             scaler: swash::scale::ScaleContext::new(),
             epoch: 1,
             fresh: true,
@@ -110,12 +126,12 @@ impl Atlas {
         }
     }
 
-    pub(super) fn set_scale(&mut self, scale: f32) {
+    pub(super) fn set_scale(&mut self, scale: f32, font: f32) {
         // glyphs are rasterized at font × scale: a quantized scale or font size change invalidates them
-        if scale_key(scale) != scale_key(self.scale) || font_size() != self.font {
+        if scale_key(scale) != scale_key(self.scale) || font_key(font) != font_key(self.font) {
             self.scale = scale;
-            self.font = font_size();
-            self.baseline = baseline(scale);
+            self.font = font;
+            self.baseline = baseline(scale, font);
             self.clear();
         }
     }
@@ -213,9 +229,15 @@ impl Atlas {
     fn rasterize(&mut self, queue: &wgpu::Queue, c: char, style: Style) -> Option<Entry> {
         let mut fs = font_system().write().unwrap();
         let fs = fs.raw();
-        let size = font_size() * self.scale;
+        let size = self.font * self.scale;
         // shaping picks the fallback font for glyphs JetBrains Mono lacks (⏺ ✻ ⎿ …)
-        let mut buf = ct::Buffer::new(fs, ct::Metrics::new(size, cell_h() * self.scale));
+        let mut buf = ct::Buffer::new(
+            fs,
+            ct::Metrics::new(
+                size,
+                super::super::metrics::cell_h_at(self.font) * self.scale,
+            ),
+        );
         let attrs = ct::Attrs::new()
             .family(ct::Family::Name("JetBrains Mono"))
             .weight(if style == Style::Bold {
@@ -356,15 +378,16 @@ impl Atlas {
 
 /// Baseline offset in the cell, in physical px: cosmic-text layout of a line cell_h() high,
 /// the same box the canvas path draws text in.
-pub(super) fn baseline(scale: f32) -> f32 {
+pub(super) fn baseline(scale: f32, font: f32) -> f32 {
+    let ch = super::super::metrics::cell_h_at(font);
     let mut fs = font_system().write().unwrap();
     let fs = fs.raw();
-    let mut buf = ct::Buffer::new(fs, ct::Metrics::new(font_size() * scale, cell_h() * scale));
+    let mut buf = ct::Buffer::new(fs, ct::Metrics::new(font * scale, ch * scale));
     let attrs = ct::Attrs::new().family(ct::Family::Name("JetBrains Mono"));
     buf.set_text(fs, "M", &attrs, ct::Shaping::Basic, None);
     buf.shape_until_scroll(fs, false);
     buf.layout_runs()
         .next()
-        .map_or(cell_h() * scale * 0.75, |r| r.line_y)
+        .map_or(ch * scale * 0.75, |r| r.line_y)
         .round()
 }

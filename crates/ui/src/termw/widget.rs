@@ -63,6 +63,8 @@ pub enum TermWidgetMsg {
     Changed,
     /// a mouse selection ended with this text: it goes to the clipboard
     Selected(String),
+    /// Ctrl/Cmd + mouse wheel inside the pane: +1 zooms in, -1 zooms out
+    Zoom(i32),
 }
 
 #[derive(Clone)]
@@ -126,10 +128,10 @@ impl Default for WidgetState {
 
 /// Mouse cursor position → (column, viewport row, cell side).
 pub(super) fn cell_at(p: Point, s: &TermShared) -> (usize, usize, Side) {
-    let fx = ((p.x - PAD_X) / cell_w()).max(0.0);
+    let fx = ((p.x - PAD_X) / s.cell_w()).max(0.0);
     let col = (fx as usize).min(s.dim.cols.saturating_sub(1));
-    let row =
-        (((p.y - PAD_Y) / cell_h()).max(0.0) as usize + s.crop()).min(s.dim.rows.saturating_sub(1));
+    let row = (((p.y - PAD_Y) / s.cell_h()).max(0.0) as usize + s.crop())
+        .min(s.dim.rows.saturating_sub(1));
     let side = if fx.fract() < 0.5 {
         Side::Left
     } else {
@@ -217,8 +219,8 @@ impl TerminalWidget {
             return Some(canvas::Action::request_redraw_at(next));
         }
         st.next_autoscroll = Some(now + Duration::from_millis(50));
-        let lines = (dist / cell_h()) as i32 + dist.signum() as i32;
         let mut s = self.shared.lock().unwrap();
+        let lines = (dist / s.cell_h()) as i32 + dist.signum() as i32;
         if !s.scroll_display(lines) {
             return None;
         }
@@ -360,24 +362,23 @@ impl TerminalWidget {
         };
         let lines = match delta {
             mouse::ScrollDelta::Lines { y, .. } => y.round() as i32,
-            mouse::ScrollDelta::Pixels { y, .. } => (y / cell_h()).round() as i32,
+            mouse::ScrollDelta::Pixels { y, .. } => (y / s.cell_h()).round() as i32,
         };
         if lines == 0 {
             return (Status::Captured, None);
         }
+        // Ctrl (Cmd on macOS) + wheel zooms this terminal pane
+        if st.mods.contains(self.mouse_mods) {
+            return (Status::Captured, Some(TermWidgetMsg::Zoom(lines.signum())));
+        }
         let (col, row, _) = cell_at(p, s);
-        // Ctrl: configured number of lines per wheel notch
-        let ctrl = st
-            .mods
-            .contains(self.mouse_mods)
-            .then(|| lines * self.ctrl_scroll as i32);
+        // scrolling is always fast using the configured step (`ctrl_scroll`, default 10)
+        let fast = lines * self.ctrl_scroll as i32;
         if app_mouse {
             let code = if lines > 0 { 64 } else { 65 };
-            let n = ctrl.map_or(lines.unsigned_abs().min(5), |c| c.unsigned_abs());
-            // Ctrl controls our scroll step, not a TUI modifier: Claude Code ignores Ctrl+wheel
-            let mods = st.mods.difference(self.mouse_mods);
+            let n = fast.unsigned_abs().min(30);
             let bytes: Vec<u8> = (0..n)
-                .flat_map(|_| mouse_report(mode, code, col, row, true, mods))
+                .flat_map(|_| mouse_report(mode, code, col, row, true, st.mods))
                 .collect();
             return (Status::Captured, Some(TermWidgetMsg::Input(bytes)));
         }
@@ -390,11 +391,11 @@ impl TerminalWidget {
                 (false, true) => b"\x1bOB",
                 (false, false) => b"\x1b[B",
             };
-            let n = ctrl.map_or(lines.unsigned_abs().min(10), |c| c.unsigned_abs());
+            let n = fast.unsigned_abs().min(30);
             let bytes = key.repeat(n as usize);
             return (Status::Captured, Some(TermWidgetMsg::Input(bytes)));
         }
-        if !s.scroll_display(ctrl.unwrap_or(lines * 3)) {
+        if !s.scroll_display(fast) {
             return (Status::Captured, None);
         }
         (Status::Captured, Some(TermWidgetMsg::Changed))
@@ -533,8 +534,9 @@ pub fn is_software_backend() -> bool {
 fn draw_software_grid(frame: &mut canvas::Frame, s: &TermShared, size: Size) {
     frame.fill_rectangle(Point::ORIGIN, size, BG);
 
-    let cw = cell_w();
-    let ch = cell_h();
+    let cw = s.cell_w();
+    let ch = s.cell_h();
+    let font_px = s.font_size();
     let rows = s.rows();
     let mut snap = frame::Snapshot::default();
     snap.capture(s, rows);
@@ -569,7 +571,7 @@ fn draw_software_grid(frame: &mut canvas::Frame, s: &TermShared, size: Size) {
                 content: std::mem::take(buf),
                 position: Point::new(x, y),
                 color: rn.fg,
-                size: iced::Pixels(font_size()),
+                size: iced::Pixels(font_px),
                 font,
                 ..canvas::Text::default()
             });
@@ -657,10 +659,10 @@ pub(super) fn draw_overlay(frame: &mut canvas::Frame, s: &TermShared, size: Size
             };
             frame.fill_rectangle(
                 Point::new(
-                    PAD_X + start as f32 * cell_w(),
-                    PAD_Y + row as f32 * cell_h() + cell_h() - 2.0,
+                    PAD_X + start as f32 * s.cell_w(),
+                    PAD_Y + row as f32 * s.cell_h() + s.cell_h() - 2.0,
                 ),
-                Size::new((end - start) as f32 * cell_w(), 1.0),
+                Size::new((end - start) as f32 * s.cell_w(), 1.0),
                 crate::theme::RUN,
             );
         }
