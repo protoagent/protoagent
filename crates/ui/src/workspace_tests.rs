@@ -344,3 +344,57 @@ fn shown_with_main_keeps_auxiliary_windows_when_main_hidden() {
         BTreeSet::from([d, files])
     );
 }
+
+#[test]
+fn close_active_tab_returns_to_previous_mru_tab() {
+    let p = ProjectKey::local("/p");
+    let [a, b, c] = ["a", "b", "c"].map(SessionKey::local);
+    let mut ws = Workspace::default();
+    ws.open(&p, &a, None);
+    ws.open(&p, &b, None);
+    ws.open(&p, &c, None);
+    assert_eq!(ws.focused_key(), Some(&c));
+
+    // A -> B -> C: closing C returns to B, closing B returns to A.
+    let (pane, _) = ws.locate(&a).expect("a is open");
+    ws.activate(pane, 0);
+    ws.activate(pane, 1);
+    ws.activate(pane, 2);
+    ws.close_session(&c);
+    assert_eq!(ws.focused_key(), Some(&b));
+    ws.close_session(&b);
+    assert_eq!(ws.focused_key(), Some(&a));
+}
+
+#[test]
+fn close_active_tab_skips_unvisited_neighbor() {
+    let p = ProjectKey::local("/p");
+    let [a, b, c] = ["a", "b", "c"].map(SessionKey::local);
+    let mut ws = Workspace::default();
+    ws.open(&p, &a, None);
+    ws.open(&p, &b, None);
+    ws.open(&p, &c, None);
+
+    // Activate A then C (skipping B): closing C returns to A, not B.
+    let (pane, _) = ws.locate(&a).expect("a is open");
+    ws.activate(pane, 0);
+    ws.activate(pane, 2);
+    ws.close_session(&c);
+    assert_eq!(ws.focused_key(), Some(&a));
+}
+
+#[test]
+fn close_inactive_tab_keeps_current_active_tab() {
+    let p = ProjectKey::local("/p");
+    let [a, b, c] = ["a", "b", "c"].map(SessionKey::local);
+    let mut ws = Workspace::default();
+    ws.open(&p, &a, None);
+    ws.open(&p, &b, None);
+    ws.open(&p, &c, None);
+
+    // Active is C (index 2); close A (index 0) and B (shifted index 0).
+    ws.close_session(&a);
+    assert_eq!(ws.focused_key(), Some(&c));
+    ws.close_session(&b);
+    assert_eq!(ws.focused_key(), Some(&c));
+}

@@ -35,29 +35,39 @@ pub(super) fn pr_header<'a>(app: &'a App, st: &'a PrTabState, ov: &'a PrOverview
         .padding([2.0, SP1 + 2.0])
         .style(|_| surface(OVERLAY, LINE_2, R_S));
 
-    let meta_row = row![
-        badge,
-        row![
-            user_avatar(&app.avatars, &ov.author),
-            semi(ov.author.clone(), T_META, FG_2),
-            t(opened_txt, T_META, FG_3),
-        ]
-        .spacing(SP1)
-        .align_y(Alignment::Center),
-        row![base_pill, t("←", T_META, FG_3), head_pill]
+    let mut meta_row = Row::new()
+        .spacing(SP2)
+        .align_y(Alignment::Center)
+        .push(badge);
+    if !st.key.owner.is_empty() && !st.key.repo.is_empty() {
+        meta_row =
+            meta_row.push(t(format!("{}/{}", st.key.owner, st.key.repo), T_META, FG_2).font(MONO));
+    }
+    let meta_row = meta_row
+        .push(
+            row![
+                user_avatar(&app.avatars, &ov.author),
+                semi(ov.author.clone(), T_META, FG_2),
+                t(opened_txt, T_META, FG_3),
+            ]
             .spacing(SP1)
             .align_y(Alignment::Center),
-        row![
-            t(format!("+{}", ov.additions), T_META, POS).font(MONO_SEMI),
-            t(format!("−{}", ov.deletions), T_META, NEG).font(MONO_SEMI),
-            pr_diffstat_bar(ov.additions, ov.deletions, DIFFSTAT_BLOCKS),
-        ]
-        .spacing(SP1)
-        .align_y(Alignment::Center),
-    ]
-    .spacing(SP2)
-    .align_y(Alignment::Center)
-    .wrap();
+        )
+        .push(
+            row![base_pill, t("←", T_META, FG_3), head_pill]
+                .spacing(SP1)
+                .align_y(Alignment::Center),
+        )
+        .push(
+            row![
+                t(format!("+{}", ov.additions), T_META, POS).font(MONO_SEMI),
+                t(format!("−{}", ov.deletions), T_META, NEG).font(MONO_SEMI),
+                pr_diffstat_bar(ov.additions, ov.deletions, DIFFSTAT_BLOCKS),
+            ]
+            .spacing(SP1)
+            .align_y(Alignment::Center),
+        )
+        .wrap();
 
     let actions = pr_actions_row(app, st, ov);
     container(
