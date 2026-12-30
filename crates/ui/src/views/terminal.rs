@@ -1,14 +1,14 @@
 use super::*;
 use crate::workspace::{At, Win};
-use components::{
-    btn, edge, fit, icon_btn_s, session_row, surface, t, Kind, RowCtx, SessionView, Var,
-};
+use components::{btn, edge, fit, icon_btn_s, surface, t, Kind, SessionView};
 use theme::{
     CANVAS, FG, FG_3, LINE, LINE_2, OVERLAY, R_L, SANS, SP1, SP2, SP3, TERM_BG, T_BODY, T_META,
 };
 
-/// Pane header height (b4.html `.phd .sr.h`).
-const HEAD_H: f32 = 44.0;
+/// Pane header height (b4.html `.phd .sr.h`), enlarged slightly for `MARK_HEAD` (28px).
+const HEAD_H: f32 = 48.0;
+/// Left accent bar width on colour-tagged terminal pane headers.
+const HEAD_ACCENT_W: f32 = 3.0;
 /// Side inset of the pane header: the name and the buttons keep off the pane's edges.
 const HEAD_PAD: f32 = SP3;
 
@@ -54,15 +54,17 @@ pub(super) fn terminals(app: &App, win: Win) -> El<'_> {
         let body = iced::widget::stack![body, drop_zones(app, pane)];
         iced::widget::pane_grid::Content::new(body)
             .title_bar(
-                iced::widget::pane_grid::TitleBar::new(group_head(app, pane, grp, focused))
-                    // the bar's bottom edge is the line under the header
-                    .style(move |_| container::Style {
-                        border: iced::Border {
-                            radius: iced::border::Radius::default().top(radius),
-                            ..edge(line, 0.0)
-                        },
-                        ..surface(head_bg, line, 0.0)
-                    }),
+                iced::widget::pane_grid::TitleBar::new(group_head(
+                    app, pane, grp, focused, head_bg,
+                ))
+                // the bar's bottom edge is the line under the header
+                .style(move |_| container::Style {
+                    border: iced::Border {
+                        radius: iced::border::Radius::default().top(radius),
+                        ..edge(line, 0.0)
+                    },
+                    ..surface(head_bg, line, 0.0)
+                }),
             )
             .style(move |_| surface(TERM_BG, outline, radius))
     })
@@ -185,6 +187,7 @@ fn group_head<'a>(
     pane: At,
     grp: &'a crate::workspace::Group,
     focused: bool,
+    head_bg: iced::Color,
 ) -> El<'a> {
     let Some(key) = grp.key() else {
         return space::horizontal().into();
@@ -196,8 +199,8 @@ fn group_head<'a>(
     if key.is_tool_tab() {
         return strip.into();
     }
-    // the strip starts at the group's edge; the header keeps its inset
-    let head = container(pane_head(app, key)).padding([0.0, SP3]);
+    // edge-to-edge header so colour coding aligns cleanly beneath the tab strip
+    let head = pane_head_with_bg(app, key, head_bg);
     let mut col = iced::widget::column![strip, head];
     if let Some(err) = app.ws.terms.get(key).and_then(|t| t.resume_err.as_deref()) {
         col = col.push(components::err_bar(err));
@@ -824,8 +827,50 @@ fn exit_note(status: &str, code: i32) -> String {
 
 /// Pane header: the session's Header row; right: resources, or the connection when not live.
 /// Restart, split, close, pin and copy id live in the palette; split and close also on keys.
+#[cfg(test)]
 pub(crate) fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
+    pane_head_with_bg(app, key, CANVAS)
+}
+
+/// Padding inside the compact project / node chips in the terminal pane header.
+const CHIP_PAD: [f32; 2] = [1.0, 6.0];
+
+/// Resolve the project name and node host for a session header.
+fn session_origin<'a>(app: &'a App, key: &SessionKey) -> (&'a str, String) {
+    let found = app.find(key).map(|(p, _)| p);
+    let project = found
+        .map(|p| p.info.name.as_str())
+        .filter(|n| !n.is_empty())
+        .or_else(|| app.session_ref(key).map(|(c, _)| c.name.as_str()))
+        .or_else(|| {
+            found.and_then(|p| {
+                std::path::Path::new(&p.path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+            })
+        })
+        .unwrap_or("");
+    let node = app.node_host(&key.node);
+    (project, node)
+}
+
+/// Small neutral metadata chip for project / node in the terminal pane header.
+fn meta_chip<'a>(content: El<'a>) -> El<'a> {
+    container(content)
+        .padding(CHIP_PAD)
+        .style(|_| container::Style {
+            background: Some(theme::BTN_BG.into()),
+            border: edge(theme::LINE_2, theme::R_S),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn pane_head_with_bg<'a>(app: &'a App, key: &'a SessionKey, base_bg: iced::Color) -> El<'a> {
     let id = key.id.as_str();
+    let tag_idx = app.tab_color(key);
+    let tag_rgb = tag_idx.and_then(theme::tag_color);
+    let (project_name, node_host) = session_origin(app, key);
     let conn = match app.ws.terms.get(key).map(|t| &t.conn) {
         Some(Conn::Connected) => None,
         Some(Conn::Exited { status, code }) => Some(exit_note(status, *code)),
@@ -834,52 +879,10 @@ pub(crate) fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
     };
     let head: El = match view_of(app, key) {
         Some(v) => {
-            // a remote session: where it runs instead of resources (they are in the inspector);
-            // an exit note still wins, it says what a key does
-            let exited = matches!(
-                app.ws.terms.get(key).map(|t| &t.conn),
-                Some(Conn::Exited { .. })
-            );
-            let glyph = super::fleet::node_glyph(app, &key.node, theme::ICON_BTN_S, theme::FG_2);
-            let right = match glyph {
-                // the node's glyph sits in a control-sized cell, in line with the buttons
-                Some(g) if !exited => {
-                    let btn: El = iced::widget::button(container(g).center(theme::H_CTL_S))
-                        .padding(0)
-                        .style(|_, s| {
-                            let hot = matches!(
-                                s,
-                                iced::widget::button::Status::Hovered
-                                    | iced::widget::button::Status::Pressed
-                            );
-                            iced::widget::button::Style {
-                                background: hot.then_some(iced::Background::Color(theme::HOVER)),
-                                text_color: if hot { FG } else { theme::FG_2 },
-                                border: edge(iced::Color::TRANSPARENT, theme::R_M),
-                                ..Default::default()
-                            }
-                        })
-                        .on_press(Msg::Fleet(crate::FleetMsg::Open(key.node.clone())))
-                        .into();
-                    let cell = super::fleet::node_tooltip(
-                        app,
-                        &key.node,
-                        btn,
-                        iced::widget::tooltip::Position::Bottom,
-                    );
-                    let w = super::fleet::where_text(app, &key.node).unwrap_or("");
-                    Some(Err(row![t(w, T_META, FG_3), cell]
-                        .spacing(SP1)
-                        .align_y(Alignment::Center)))
-                }
-                // CPU and RAM are in the inspector's Resources tab
-                _ => conn.map(Ok),
-            };
-            let right = right.map(|s| -> El {
-                let note: El = match s {
-                    Err(w) => w.into(),
-                    Ok(s) => t(s, T_BODY, FG_3).into(),
-                };
+            // Connection state (and Restart button when failed) on the right side.
+            // Remote node details live on the clickable node chip in the subtitle.
+            let right: Option<El> = conn.map(|s| -> El {
+                let note: El = t(s, T_BODY, FG_3).into();
                 match app.ws.terms.get(key) {
                     Some(TermScreen {
                         conn: Conn::Exited { status, .. },
@@ -898,18 +901,72 @@ pub(crate) fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
                     _ => note,
                 }
             });
-            let cx = RowCtx {
-                on: false,
-                num: None,
-                show_num: false,
-                end: None,
-                right,
-                project: "",
-                press: Msg::Noop,
-                action: Msg::Noop,
-                terminal: Msg::Noop,
-            };
-            session_row(&v, Var::Header, cx)
+
+            let mark = components::state_mark_sized(v.state, theme::MARK_HEAD);
+            let sub = theme::T_CAP;
+            let mut cap = row![components::state_word_at(v.state, v.state.label(), sub)]
+                .spacing(6.0)
+                .align_y(Alignment::Center);
+            if !v.age.is_empty() {
+                cap = cap.push(t(v.age.clone(), sub, FG_3));
+            }
+            if !v.why.is_empty() {
+                cap = cap.push(fit(v.why.clone(), sub, theme::FG_2, SANS));
+            }
+            if !project_name.is_empty() {
+                cap = cap.push(meta_chip(t(project_name, sub, theme::FG_2).into()));
+            }
+            if !node_host.is_empty() {
+                let mut nr = row![].spacing(4.0).align_y(Alignment::Center);
+                if let Some(g) = super::fleet::node_glyph(app, &key.node, 11.0, FG_3) {
+                    nr = nr.push(g);
+                }
+                nr = nr.push(t(node_host, sub, FG_3).font(theme::MONO));
+                if let Some(w) = super::fleet::where_text(app, &key.node) {
+                    nr = nr.push(t(w, sub, FG_3));
+                }
+                let node_el: El = if !key.node.is_local() {
+                    let btn: El = iced::widget::button(nr)
+                        .padding(CHIP_PAD)
+                        .style(|_, s| {
+                            let hot = matches!(
+                                s,
+                                iced::widget::button::Status::Hovered
+                                    | iced::widget::button::Status::Pressed
+                            );
+                            iced::widget::button::Style {
+                                background: Some(
+                                    (if hot { theme::HOVER } else { theme::BTN_BG }).into(),
+                                ),
+                                border: edge(theme::LINE_2, theme::R_S),
+                                ..Default::default()
+                            }
+                        })
+                        .on_press(Msg::Fleet(crate::FleetMsg::Open(key.node.clone())))
+                        .into();
+                    super::fleet::node_tooltip(
+                        app,
+                        &key.node,
+                        btn,
+                        iced::widget::tooltip::Position::Bottom,
+                    )
+                } else {
+                    meta_chip(nr.into())
+                };
+                cap = cap.push(node_el);
+            }
+            let main = iced::widget::column![
+                fit(v.name.clone(), theme::T_HEAD, FG, theme::SANS_SEMI),
+                cap,
+            ]
+            .spacing(1.0);
+            let mut r = row![mark, container(main).width(Length::Fill)]
+                .spacing(SP3)
+                .align_y(Alignment::Center);
+            if let Some(x) = right {
+                r = r.push(x);
+            }
+            r.into()
         }
         None => row![
             fit(id.to_string(), T_BODY, FG, SANS),
@@ -957,13 +1014,42 @@ pub(crate) fn pane_head<'a>(app: &'a App, key: &'a SessionKey) -> El<'a> {
         .push(more)
         .spacing(SP2)
         .align_y(Alignment::Center);
-    container(head)
+    let inner_bg = tag_idx
+        .and_then(|c| theme::tab_head_bg(c, base_bg))
+        .unwrap_or(base_bg);
+    let bar = container(head)
         .width(Length::Fill)
-        .height(HEAD_H)
+        .height(Length::Fill)
         .padding([0.0, HEAD_PAD])
         .align_y(Alignment::Center)
-        .clip(true)
-        .into()
+        .clip(true);
+    match tag_rgb {
+        Some(c) => {
+            let accent = container(space::horizontal())
+                .width(HEAD_ACCENT_W)
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(c.into()),
+                    ..Default::default()
+                });
+            container(row![accent, bar].align_y(Alignment::Center))
+                .width(Length::Fill)
+                .height(HEAD_H)
+                .style(move |_| container::Style {
+                    background: Some(inner_bg.into()),
+                    ..Default::default()
+                })
+                .into()
+        }
+        None => container(bar)
+            .width(Length::Fill)
+            .height(HEAD_H)
+            .style(move |_| container::Style {
+                background: Some(inner_bg.into()),
+                ..Default::default()
+            })
+            .into(),
+    }
 }
 
 /// the theme audit reads a `Color` return type followed by a brace as a colour literal

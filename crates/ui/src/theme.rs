@@ -100,6 +100,20 @@ pub fn tab_tag_bg(i: u8, active: bool) -> Option<Color> {
         blend(CANVAS, tag, 0.16)
     })
 }
+
+/// Raw colour for a session colour tag index.
+pub fn tag_color(i: u8) -> Option<Color> {
+    TAGS.get(i as usize).copied()
+}
+
+/// Opacity of a session colour tag tint over the terminal pane header base surface.
+pub const TAB_HEAD_TINT: f32 = 0.07;
+
+/// Terminal pane header background tinted with a session colour tag over `base` (opaque).
+pub fn tab_head_bg(i: u8, base: Color) -> Option<Color> {
+    let tag = *TAGS.get(i as usize)?;
+    Some(blend(base, tag, TAB_HEAD_TINT))
+}
 pub const GH_PENDING: Color = color(0xd2, 0x99, 0x22);
 pub const GH_LINK: Color = color(0x44, 0x93, 0xf8);
 
@@ -160,6 +174,8 @@ pub const T_HEAD: f32 = 18.0;
 pub const T_PAGE: f32 = 20.0;
 /// StateMark size
 pub const MARK: f32 = 14.0;
+/// Terminal pane header StateMark size (2× `MARK`).
+pub const MARK_HEAD: f32 = 28.0;
 /// Icon sizes: octicons in rows (S, M), PR/issue state glyphs (L), icon-only buttons (BTN)
 pub const ICON_S: f32 = 16.0;
 pub const ICON_M: f32 = 18.0;
@@ -661,6 +677,30 @@ mod tests {
             assert_eq!(inactive, super::blend(super::CANVAS, tag, 0.16));
             assert_eq!(active, super::blend(super::TERM_BG, tag, 0.24));
             assert_ne!(active, inactive);
+        }
+    }
+
+    #[test]
+    fn tag_color_and_tab_head_bg() {
+        assert!(super::tag_color(super::TAGS.len() as u8).is_none());
+        assert!(super::tab_head_bg(super::TAGS.len() as u8, super::CANVAS).is_none());
+        assert!(super::tab_head_bg(255, super::OVERLAY).is_none());
+        for i in 0..super::TAGS.len() as u8 {
+            let tag = super::TAGS[i as usize];
+            assert_eq!(super::tag_color(i), Some(tag));
+            let on_canvas = super::tab_head_bg(i, super::CANVAS).expect("valid tag");
+            let on_overlay = super::tab_head_bg(i, super::OVERLAY).expect("valid tag");
+            assert_eq!(on_canvas.a, 1.0);
+            assert_eq!(on_overlay.a, 1.0);
+            assert_eq!(
+                on_canvas,
+                super::blend(super::CANVAS, tag, super::TAB_HEAD_TINT)
+            );
+            assert_eq!(
+                on_overlay,
+                super::blend(super::OVERLAY, tag, super::TAB_HEAD_TINT)
+            );
+            assert_ne!(on_canvas, on_overlay);
         }
     }
 }
