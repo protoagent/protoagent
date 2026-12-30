@@ -24,6 +24,7 @@ protoagent rm <name|id>
 protoagent set-id <name|id> <session-id>
 protoagent id   <name|id>
 protoagent log <name|id>                         # output stream without raw mode, until session exit
+protoagent prompt <name|id> <text>               # send structured prompt to a headless ACP/RPC session
 protoagent signal <name|id> [sig=15]             # signal to the session process group
 protoagent halt [on|off]                         # stop all sessions and disallow launching / clear; without arg — state
 protoagent notify [--kind wait|stop|clear] [message]   # from agent hook: session is waiting for user / not

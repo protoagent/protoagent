@@ -179,10 +179,9 @@ fn sessions(
                 Err(e) => error_response(&e),
             }
         }
-        Request::SessionPrompt { .. } => ServerResponse {
-            code: Some(protoagent_protocol::ERR_UNSUPPORTED.to_string()),
-            ..err(0, "session_prompt is not implemented yet")
-        },
+        Request::SessionPrompt { name, text, images } => {
+            wrap_ok(manager.session_prompt(&name, text, images))
+        }
         Request::BlobPut { .. } => ServerResponse {
             code: Some(protoagent_protocol::ERR_UNSUPPORTED.to_string()),
             ..err(0, "blob_put is not implemented yet")

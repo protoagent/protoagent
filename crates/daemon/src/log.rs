@@ -229,6 +229,44 @@ impl RotatingLog {
         Some(())
     }
 
+    /// Streams the last `max_bytes` bytes of the recorded segment lengths (oldest first) in
+    /// 64 KiB chunks to `on_chunk`, bounded strictly by each segment's snapshotted length so the
+    /// caller never reads past `snap_end`. Returns `None` if a segment vanished or shrank
+    /// concurrently (e.g. rotated mid-read).
+    pub fn stream_segments_tail(
+        segments: &[(PathBuf, u64)],
+        max_bytes: usize,
+        mut on_chunk: impl FnMut(&[u8]),
+    ) -> Option<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        const CHUNK_SIZE: usize = 64 * 1024;
+        // Compute (path, start_offset, bytes_to_read) from the newest segment backwards.
+        let mut rem_budget = max_bytes as u64;
+        let mut plan: Vec<(&PathBuf, u64, u64)> = Vec::new();
+        for (path, len) in segments.iter().rev() {
+            if rem_budget == 0 {
+                break;
+            }
+            let take = (*len).min(rem_budget);
+            let start = len.checked_sub(take)?;
+            plan.push((path, start, take));
+            rem_budget -= take;
+        }
+        plan.reverse();
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        for (path, start, mut rem) in plan {
+            let mut f = std::fs::File::open(path).ok()?;
+            f.seek(SeekFrom::Start(start)).ok()?;
+            while rem > 0 {
+                let take = rem.min(CHUNK_SIZE as u64) as usize;
+                f.read_exact(&mut buf[..take]).ok()?;
+                on_chunk(&buf[..take]);
+                rem -= take as u64;
+            }
+        }
+        Some(())
+    }
+
     /// History tail: flushes pending buffered writes, then returns the last `limit` bytes
     /// across all segments (in write order).
     pub fn tail(&mut self, limit: usize) -> Vec<u8> {
@@ -473,6 +511,32 @@ mod tests {
         // Truncated/short segment returns None.
         let short = vec![(seg2, (data2.len() + 1) as u64)];
         assert_eq!(RotatingLog::stream_segments(&short, |_| {}), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_segments_tail_reads_bounded_tail_within_snapshot() {
+        let dir = std::env::temp_dir().join(format!("pa-log-seg-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seg1 = dir.join("seg1.log");
+        let seg2 = dir.join("seg2.log");
+        std::fs::write(&seg1, b"0123456789").unwrap();
+        std::fs::write(&seg2, b"abcdef").unwrap();
+
+        // Snapshot records only the first 4 bytes of seg2 (ignores concurrent append "ef").
+        let segs = vec![(seg1, 10), (seg2.clone(), 4)];
+        let mut got = Vec::new();
+        assert_eq!(
+            RotatingLog::stream_segments_tail(&segs, 7, |c| got.extend_from_slice(c)),
+            Some(())
+        );
+        assert_eq!(got, b"789abcd");
+
+        // Missing or shrunk segment returns None.
+        let shrunk = vec![(seg2, 100)];
+        assert_eq!(RotatingLog::stream_segments_tail(&shrunk, 10, |_| {}), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

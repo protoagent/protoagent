@@ -316,6 +316,13 @@ impl Manager {
         else {
             return Vec::new();
         };
+        let recoveries: std::collections::BTreeMap<
+            String,
+            protoagent_core::acp::TurnRecoveryState,
+        > = std::fs::read(self.reg.home.join("turn_recovery.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         let mut was_running = Vec::new();
         let mut profiles_cache: std::collections::HashMap<String, Vec<Profile>> =
             std::collections::HashMap::new();
@@ -376,11 +383,13 @@ impl Manager {
                 .map(|p| p.detect.db.clone())
                 .unwrap_or_default();
             let cmd = info.cmd.clone();
+            let rec = recoveries.get(&assignment_id).cloned().unwrap_or_default();
             let session = Session {
                 headless,
                 kind,
                 detect_dir,
                 detect_db,
+                turn_recovery: crate::lock_order::Ranked::new(rec),
                 ..Session::new(&assignment_id, &profile, &cmd, info, None, &logs)
             };
             // a stopped session shows its last screen, rebuilt from the log tail when first
@@ -663,6 +672,9 @@ impl Manager {
         let (s, child) = self.running_child(name)?;
         s.user_stopped
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(mb) = &s.driver_mailbox {
+            mb.request_shutdown();
+        }
         self.ctl.close(name);
         // a headless agent exits on end of input after flushing its transcript; SIGTERM only
         // if it does not
@@ -834,8 +846,38 @@ impl Manager {
         Ok(())
     }
 
+    /// Sends a structured prompt to a driver-backed headless session via its [`DriverMailbox`].
+    pub fn session_prompt(
+        &self,
+        name: &str,
+        text: String,
+        images: Vec<protoagent_protocol::BlobRef>,
+    ) -> anyhow::Result<()> {
+        let (s, child) = self.running_child(name)?;
+        anyhow::ensure!(s.headless, "session \"{name}\" is not headless");
+        if let Some(mb) = &s.driver_mailbox {
+            let escaped_text_len = serde_json::to_string(&text)
+                .map(|s| s.len())
+                .unwrap_or_else(|_| text.len().saturating_mul(6));
+            let est_bytes = escaped_text_len
+                .saturating_add(512)
+                .saturating_add(images.len().saturating_mul(256));
+            let queued = child.input_queued_bytes();
+            if queued.saturating_add(est_bytes) > crate::channel::STDIN_USER_SOFT_LIMIT {
+                return Err(anyhow::Error::new(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "the agent is not reading its input",
+                )));
+            }
+            mb.push_command(protoagent_core::driver::DriverCommand::Prompt { text, images })
+                .map_err(anyhow::Error::new)
+        } else {
+            anyhow::bail!("session \"{name}\" does not use an ACP/RPC driver");
+        }
+    }
+
     /// Writes a semantic [`protoagent_protocol::PermissionDecision`] to a headless agent's
-    /// stdin by translating it through the session's `HeadlessProtocol` backend.
+    /// stdin by translating it through the session's driver mailbox or `HeadlessProtocol` backend.
     pub fn session_permission(
         &self,
         name: &str,
@@ -844,6 +886,17 @@ impl Manager {
     ) -> anyhow::Result<()> {
         let (s, child) = self.running_child(name)?;
         anyhow::ensure!(s.headless, "session \"{name}\" is not headless");
+        if let Some(mb) = &s.driver_mailbox {
+            mb.push_command(protoagent_core::driver::DriverCommand::Permission {
+                request_id: request_id.to_string(),
+                decision,
+            })
+            .map_err(anyhow::Error::new)?;
+            if s.on_turn(Event::Input) {
+                self.reg.notify();
+            }
+            return Ok(());
+        }
         let response = protoagent_core::backend::backend(s.kind)
             .headless()
             .and_then(|hp| hp.encode_permission(&decision))
@@ -852,7 +905,7 @@ impl Manager {
     }
 
     /// Sends a semantic [`protoagent_protocol::SessionControl`] command to a headless agent by
-    /// translating it through the session's `HeadlessProtocol` backend.
+    /// translating it through the session's driver mailbox or `HeadlessProtocol` backend.
     pub fn session_control(
         &self,
         name: &str,
@@ -860,6 +913,11 @@ impl Manager {
     ) -> anyhow::Result<serde_json::Value> {
         let (s, child) = self.running_child(name)?;
         anyhow::ensure!(s.headless, "session \"{name}\" is not headless");
+        if let Some(mb) = &s.driver_mailbox {
+            mb.push_command(protoagent_core::driver::DriverCommand::Control { control })
+                .map_err(anyhow::Error::new)?;
+            return Ok(serde_json::json!({"queued": true}));
+        }
         anyhow::ensure!(
             s.kind.caps().control_requests,
             "agent of \"{name}\" takes no control requests"
@@ -1457,6 +1515,126 @@ mod tests {
             Some(protoagent_core::agent::AgentKind::Claude)
         );
 
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn session_permission_clears_waiting_msg_and_session_prompt_refuses_above_soft_limit() {
+        let home = std::env::temp_dir().join(format!("pa-drv-mgr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let m = Manager::new(home.clone(), std::process::id() as i32);
+        let child = PtyChild::spawn_pipes("sleep 10", "/tmp", &BTreeMap::new(), |_| {}).unwrap();
+        let mb = Arc::new(crate::driver_runtime::DriverMailbox::new());
+        let info = SessionInfo {
+            id: "i1".into(),
+            name: "s1".into(),
+            workdir: home.to_string_lossy().into_owned(),
+            profile: Some("acp".into()),
+            status: Status::Running,
+            pid: child.pid,
+            ..Default::default()
+        };
+        let s = Arc::new(Session {
+            headless: true,
+            driver_mailbox: Some(Arc::clone(&mb)),
+            ..Session::new(
+                "s1",
+                "acp",
+                "sleep 10",
+                info,
+                Some(Arc::clone(&child)),
+                &home,
+            )
+        });
+        assert!(s.on_turn(Event::Prompt(Asker::Main, "Allow Delete?".into())));
+        assert!(!s.snapshot().waiting_msg.is_empty());
+        m.reg
+            .sessions
+            .write()
+            .unwrap()
+            .insert("s1".into(), Arc::clone(&s));
+
+        // Permission reply clears waiting_msg on the driver path.
+        m.session_permission(
+            "s1",
+            "r1",
+            protoagent_protocol::PermissionDecision::SelectOption {
+                option_id: "allow-1".into(),
+            },
+        )
+        .unwrap();
+        assert!(
+            s.snapshot().waiting_msg.is_empty(),
+            "waiting_msg must clear after driver session_permission"
+        );
+
+        // Filling stdin past STDIN_USER_SOFT_LIMIT (+ kernel pipe buffer slack) forces
+        // session_prompt to return WouldBlock (ERR_BUSY).
+        let fill = vec![b'x'; crate::channel::STDIN_USER_SOFT_LIMIT + (256 << 10)];
+        child.write(&fill).unwrap();
+        let err = m
+            .session_prompt("s1", "blocked".into(), vec![])
+            .unwrap_err();
+        let io = err
+            .downcast_ref::<std::io::Error>()
+            .expect("expected io::Error");
+        assert_eq!(io.kind(), std::io::ErrorKind::WouldBlock);
+
+        child.kill();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn session_prompt_refuses_when_queued_plus_prompt_crosses_soft_limit() {
+        let home = std::env::temp_dir().join(format!("pa-drv-prompt-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let m = Manager::new(home.clone(), std::process::id() as i32);
+        let child = PtyChild::spawn_pipes("sleep 10", "/tmp", &BTreeMap::new(), |_| {}).unwrap();
+        let mb = Arc::new(crate::driver_runtime::DriverMailbox::new());
+        let info = SessionInfo {
+            id: "i2".into(),
+            name: "s2".into(),
+            workdir: home.to_string_lossy().into_owned(),
+            profile: Some("acp".into()),
+            status: Status::Running,
+            pid: child.pid,
+            ..Default::default()
+        };
+        let s = Arc::new(Session {
+            headless: true,
+            driver_mailbox: Some(Arc::clone(&mb)),
+            ..Session::new(
+                "s2",
+                "acp",
+                "sleep 10",
+                info,
+                Some(Arc::clone(&child)),
+                &home,
+            )
+        });
+        m.reg
+            .sessions
+            .write()
+            .unwrap()
+            .insert("s2".into(), Arc::clone(&s));
+
+        // Queue 1.5 MiB (below the 2 MiB soft limit); a 1 MiB prompt would cross 2 MiB.
+        let fill = vec![b'x'; (3 * 512) << 10];
+        child.write(&fill).unwrap();
+        let big_prompt = "a".repeat(1 << 20);
+        let err = m.session_prompt("s2", big_prompt, vec![]).unwrap_err();
+        let io = err
+            .downcast_ref::<std::io::Error>()
+            .expect("expected io::Error");
+        assert_eq!(io.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(
+            mb.commands.lock().unwrap().is_empty(),
+            "refused prompt must not be enqueued"
+        );
+
+        child.kill();
         let _ = std::fs::remove_dir_all(&home);
     }
 }

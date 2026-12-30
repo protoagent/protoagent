@@ -66,6 +66,7 @@ impl Manager {
         let mut step_run_dir: Option<std::path::PathBuf> = None;
         let mut ctl_sock: Option<std::path::PathBuf> = None;
         let mut read_only_workdir = false;
+        let mut step_max_usd: Option<f64> = None;
         let user_home = std::env::var_os("HOME")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| self.reg.home.clone());
@@ -118,6 +119,7 @@ impl Manager {
             let attempt = run
                 .as_ref()
                 .and_then(|r| {
+                    step_max_usd = r.pipeline.max_usd;
                     let idx = if !step_id.is_empty() {
                         r.pipeline.steps.iter().position(|p| p.id == step_id)
                     } else {
@@ -271,6 +273,11 @@ impl Manager {
                 sandbox_policy.as_ref(),
             )
         };
+        let use_driver = headless
+            && match profile.acp.as_ref() {
+                Some(c) => c.transport != protoagent_protocol::agent::HeadlessTransport::StreamJson,
+                None => kind.config_client_name() == "acp",
+            };
         let child = match spawned {
             Ok(c) => c,
             Err(e) => {
@@ -278,16 +285,25 @@ impl Manager {
                 return Err(e);
             }
         };
-        if let Some(line) = &first_input {
-            if let Err(e) = child.write(line.as_bytes()) {
-                child.kill();
-                self.ctl.close(name);
-                return Err(e.into());
+        if !use_driver {
+            if let Some(line) = &first_input {
+                if let Err(e) = child.write(line.as_bytes()) {
+                    child.kill();
+                    self.ctl.close(name);
+                    return Err(e.into());
+                }
             }
         }
 
-        // a new run replaces the session's info: the user's colour stays
-        let color = (self.reg.get(name).ok()).and_then(|s| s.info.lock().unwrap().color);
+        // a new run replaces the session's info: the user's colour and recovery anchor stay
+        let prev_session = self.reg.get(name).ok();
+        let color = prev_session
+            .as_ref()
+            .and_then(|s| s.info.lock().unwrap().color);
+        let prev_recovery = prev_session
+            .as_ref()
+            .map(|s| s.turn_recovery.lock().unwrap().clone())
+            .unwrap_or_default();
         let info = SessionInfo {
             id: protoagent_core::store::new_id(),
             name: name.to_string(),
@@ -314,12 +330,16 @@ impl Manager {
             color,
             ..Default::default()
         };
+        let driver_mailbox =
+            use_driver.then(|| Arc::new(crate::driver_runtime::DriverMailbox::new()));
         let session = Arc::new(Session {
             detect_dir: profile.detect.dir.clone(),
             detect_db: profile.detect.db.clone(),
             headless,
             kind,
             echo,
+            driver_mailbox: driver_mailbox.clone(),
+            turn_recovery: crate::lock_order::Ranked::new(prev_recovery.clone()),
             ..Session::new(
                 name,
                 &profile.name,
@@ -331,7 +351,18 @@ impl Manager {
         });
 
         // queued before the reader starts: the first message comes before any output
-        if let Some(line) = &first_input {
+        if use_driver {
+            if first_input.is_some() {
+                if let (Some(mb), Some(a)) = (&driver_mailbox, assignment.as_ref()) {
+                    if !a.prompt.is_empty() {
+                        let _ = mb.push_command(protoagent_core::driver::DriverCommand::Prompt {
+                            text: a.prompt.clone(),
+                            images: Vec::new(),
+                        });
+                    }
+                }
+            }
+        } else if let Some(line) = &first_input {
             session.queue_echo(line.as_bytes());
             session.user_input(line.as_bytes());
         }
@@ -339,7 +370,44 @@ impl Manager {
         // info, then child (`Registry` doc comment)
         let child = session.child.lock().unwrap().clone();
         if let Some(child) = child.as_ref() {
-            if let Err(e) = self.spawn_reader(&session, child, profile) {
+            let driver_rt = driver_mailbox.map(|mailbox| {
+                let cfg = profile.acp.clone().unwrap_or_default();
+                let driver = protoagent_core::driver::create_driver(cfg.transport, &cfg);
+                let bypass = assignment.as_ref().is_some_and(|a| {
+                    !cfg.bypass_args.is_empty()
+                        && cfg.bypass_args.iter().all(|b| a.args.contains(b))
+                });
+                let start_ctx = protoagent_core::driver::StartContext {
+                    cwd: PathBuf::from(&cwd),
+                    resume_id: (!session_id.is_empty()).then(|| session_id.clone()),
+                    recovery: prev_recovery,
+                    local_epoch: 0,
+                    bypass,
+                    read_only_workdir,
+                    now_ms: crate::driver_runtime::now_unix_ms(),
+                };
+                let policy_ctx = protoagent_core::policy::PolicyContext {
+                    cwd: PathBuf::from(&cwd),
+                    allowed_paths: vec![PathBuf::from(&cwd)],
+                    unattended: assignment.as_ref().is_some_and(|a| !a.run.is_empty()),
+                    max_auto_scope: protoagent_protocol::PermissionScope::Once,
+                };
+                let (pricing, _) = protoagent_core::pricing::PricingCatalog::load(&self.reg.home);
+                let model_name = String::new();
+                crate::driver_runtime::DriverRuntime::new(
+                    crate::driver_runtime::DriverRuntimeInit {
+                        driver,
+                        channel: crate::channel::SessionChannel::DedicatedPipe(Arc::clone(child)),
+                        mailbox,
+                        start_ctx,
+                        policy_ctx,
+                        pricing,
+                        max_usd: step_max_usd,
+                        model_name,
+                    },
+                )
+            });
+            if let Err(e) = self.spawn_reader_with_driver(&session, child, profile, driver_rt) {
                 // nothing would drain its PTY and the session is not registered: stop the agent
                 child.kill();
                 self.ctl.close(name);

@@ -40,6 +40,9 @@ struct State {
     /// A wake notification for this session is already in flight or pending in the mux inbox.
     /// Prevents duplicate wake entries and bounds inbox memory by active session count.
     notified: bool,
+    /// When the mux last observed `WouldBlock` with remaining queued bytes; `None` once progress
+    /// resumes or the queue drains empty.
+    stalled_since: Option<Instant>,
     /// `None` once the mux thread took ownership of the fd, or `close` dropped it before start.
     file: Option<std::fs::File>,
 }
@@ -73,6 +76,8 @@ struct MuxEntry {
     closed: bool,
     /// True once `poll` returned `POLLNVAL` for this still-open fd; falls back to paced retries.
     nval: bool,
+    /// When `write_entry` first observed `WouldBlock` with unsent bytes still buffered.
+    stalled_since: Option<Instant>,
 }
 
 fn fill_buf(buf: &mut Vec<u8>, pos: &mut usize, queue: &mut VecDeque<u8>, max: usize) {
@@ -239,8 +244,10 @@ impl InputMux {
         if st.abandoned {
             st.bytes -= entry.buf.len().saturating_sub(entry.pos) + st.queue.len();
             st.queue = VecDeque::new();
+            st.stalled_since = None;
             entry.buf.clear();
             entry.pos = 0;
+            entry.stalled_since = None;
             return false;
         }
         entry.closed = st.closed;
@@ -256,8 +263,10 @@ impl InputMux {
         st.closed = true;
         st.bytes -= total_written + entry.buf.len().saturating_sub(entry.pos) + st.queue.len();
         st.queue = VecDeque::new();
+        st.stalled_since = None;
         entry.buf.clear();
         entry.pos = 0;
+        entry.stalled_since = None;
     }
 
     /// Writes up to `WRITE_CHUNK` bytes for `entry` without blocking. Returns `false` once the
@@ -273,8 +282,10 @@ impl InputMux {
                 if st.abandoned {
                     st.bytes -= st.queue.len();
                     st.queue = VecDeque::new();
+                    st.stalled_since = None;
                     entry.buf.clear();
                     entry.pos = 0;
+                    entry.stalled_since = None;
                     return false;
                 }
                 entry.closed = st.closed;
@@ -285,6 +296,8 @@ impl InputMux {
                     WRITE_CHUNK.min(budget),
                 );
                 if entry.pos >= entry.buf.len() {
+                    entry.stalled_since = None;
+                    st.stalled_since = None;
                     return !entry.closed;
                 }
             }
@@ -298,15 +311,21 @@ impl InputMux {
                     entry.pos += n;
                     total_written += n;
                     budget -= n;
+                    entry.stalled_since = None;
                     if entry.pos == entry.buf.len() {
                         entry.clear_buf();
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    let since = entry
+                        .has_data()
+                        .then(|| *entry.stalled_since.get_or_insert_with(Instant::now));
+                    let mut st = entry.shared.state.lock().unwrap();
                     if total_written > 0 {
-                        entry.shared.state.lock().unwrap().bytes -= total_written;
+                        st.bytes -= total_written;
                     }
+                    st.stalled_since = since;
                     return true;
                 }
                 Err(_) => {
@@ -317,17 +336,33 @@ impl InputMux {
         }
         let mut st = entry.shared.state.lock().unwrap();
         st.bytes -= total_written;
+        if total_written > 0 {
+            entry.stalled_since = None;
+            st.stalled_since = None;
+        }
         if st.abandoned {
             st.bytes -= entry.buf.len().saturating_sub(entry.pos) + st.queue.len();
             st.queue = VecDeque::new();
+            st.stalled_since = None;
             entry.buf.clear();
             entry.pos = 0;
+            entry.stalled_since = None;
             return false;
         }
         entry.closed = st.closed;
         if entry.pos >= entry.buf.len() && !st.queue.is_empty() {
             // Refill so `has_data()` stays true and the next `poll()` requests `POLLOUT`.
             fill_buf(&mut entry.buf, &mut entry.pos, &mut st.queue, WRITE_CHUNK);
+        }
+        if entry.has_data() {
+            // Record stall timestamp before returning to `poll(POLLOUT)`: if the kernel buffer
+            // filled on the exact last byte of `WRITE_CHUNK`, `poll` blocks without returning
+            // `WouldBlock`. Progress on the next writable turn resets it.
+            let since = *entry.stalled_since.get_or_insert_with(Instant::now);
+            st.stalled_since = Some(since);
+        } else {
+            entry.stalled_since = None;
+            st.stalled_since = None;
         }
         entry.pos < entry.buf.len() || !entry.closed
     }
@@ -581,15 +616,35 @@ impl InputQueue {
     /// `WouldBlock` for what can pass (the agent is too far behind, or the system has no thread
     /// to give right now), so the caller may try again.
     pub fn reserve(&self, len: usize) -> Result<InputPermit<'_>> {
-        self.reserve_with(len, || match self.mux.get() {
+        self.reserve_up_to(len, MAX_QUEUED_INPUT)
+    }
+
+    /// Room for `len` bytes subject to `cap` (clamped at [`MAX_QUEUED_INPUT`]). Preserves the
+    /// empty-queue bypass so a single large frame (e.g. a `HostReply`) into an empty queue is
+    /// never refused permanently.
+    pub fn reserve_up_to(&self, len: usize, cap: usize) -> Result<InputPermit<'_>> {
+        let cap = cap.min(MAX_QUEUED_INPUT);
+        self.reserve_with(len, cap, || match self.mux.get() {
             Some(mux) => Ok(Arc::clone(mux)),
             None => global_input_mux(),
         })
     }
 
+    /// Timestamp when the mux first observed `WouldBlock` with unsent bytes buffered, or `None`
+    /// if the queue is empty or making progress.
+    pub fn stalled_since(&self) -> Option<Instant> {
+        self.shared.state.lock().unwrap().stalled_since
+    }
+
+    /// Bytes currently reserved, queued, or being written for this session.
+    pub fn queued_bytes(&self) -> usize {
+        self.shared.state.lock().unwrap().bytes
+    }
+
     fn reserve_with(
         &self,
         len: usize,
+        cap: usize,
         start: impl FnOnce() -> Result<Arc<InputMux>>,
     ) -> Result<InputPermit<'_>> {
         let mut to_register = None;
@@ -599,7 +654,7 @@ impl InputQueue {
             if st.closed {
                 return Err(ErrorKind::BrokenPipe.into());
             }
-            if st.bytes > 0 && st.bytes.saturating_add(len) > MAX_QUEUED_INPUT {
+            if st.bytes > 0 && st.bytes.saturating_add(len) > cap {
                 return Err(Error::new(
                     ErrorKind::WouldBlock,
                     "the agent is not reading its input",
@@ -639,6 +694,7 @@ impl InputQueue {
                 pos: 0,
                 closed: false,
                 nval: false,
+                stalled_since: None,
             });
         }
         Ok(InputPermit { queue: self, len })
@@ -828,7 +884,9 @@ mod tests {
     #[test]
     fn a_thread_that_did_not_start_is_tried_again() {
         let (q, mut far) = queue();
-        let refused = q.reserve_with(1, || Err(Error::from_raw_os_error(libc::EAGAIN)));
+        let refused = q.reserve_with(1, MAX_QUEUED_INPUT, || {
+            Err(Error::from_raw_os_error(libc::EAGAIN))
+        });
         assert_eq!(refused.err().unwrap().kind(), ErrorKind::WouldBlock);
         put(&q, b"x").unwrap();
         far.read_exact(&mut [0]).unwrap();
@@ -988,6 +1046,81 @@ mod tests {
             assert!(t0.elapsed() < Duration::from_secs(5), "mux leaked entries");
             std::thread::sleep(Duration::from_millis(5));
         }
+        mux.shutdown_and_join();
+    }
+
+    #[test]
+    fn reserve_up_to_enforces_soft_limit_while_reserving_headroom_for_control() {
+        let (q, mut far) = queue();
+        let soft_cap = MAX_QUEUED_INPUT / 2; // 2 MiB user soft limit
+        let first = vec![b'u'; soft_cap];
+        q.reserve_up_to(first.len(), soft_cap)
+            .unwrap()
+            .send(&first)
+            .unwrap();
+        // User writes past 2 MiB fail immediately with WouldBlock.
+        assert_eq!(
+            q.reserve_up_to(1, soft_cap)
+                .err()
+                .expect("expected WouldBlock above soft cap")
+                .kind(),
+            ErrorKind::WouldBlock
+        );
+        // Control replies can still use the reserved upper 2 MiB up to 4 MiB.
+        let ctrl = vec![b'c'; soft_cap];
+        q.reserve_up_to(ctrl.len(), MAX_QUEUED_INPUT)
+            .unwrap()
+            .send(&ctrl)
+            .unwrap();
+        // Full 4 MiB refuses even control replies.
+        assert_eq!(
+            q.reserve_up_to(1, MAX_QUEUED_INPUT)
+                .err()
+                .expect("expected WouldBlock at hard cap")
+                .kind(),
+            ErrorKind::WouldBlock
+        );
+        q.close();
+        let mut got = Vec::new();
+        far.read_to_end(&mut got).unwrap();
+        assert_eq!(got.len(), MAX_QUEUED_INPUT);
+        assert!(got[..soft_cap].iter().all(|&b| b == b'u'));
+        assert!(got[soft_cap..].iter().all(|&b| b == b'c'));
+    }
+
+    #[test]
+    fn stalled_since_sets_on_backpressure_and_clears_when_drained() {
+        let mux = Arc::new(InputMux::start_named("input-mux-stall").expect("start input-mux"));
+        let (q, mut far) = queue_on(&mux);
+        assert!(q.stalled_since().is_none());
+
+        let chunk = vec![b's'; 256 << 10];
+        let mut sent = 0usize;
+        while let Ok(p) = q.reserve(chunk.len()) {
+            p.send(&chunk).unwrap();
+            sent += chunk.len();
+        }
+        let t0 = Instant::now();
+        while q.stalled_since().is_none() {
+            assert!(
+                t0.elapsed() < Duration::from_secs(5),
+                "expected stalled_since to be recorded when peer stops reading"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Drain the peer; stalled_since must clear.
+        let mut got = vec![0u8; sent];
+        far.read_exact(&mut got).unwrap();
+        let t0 = Instant::now();
+        while q.stalled_since().is_some() {
+            assert!(
+                t0.elapsed() < Duration::from_secs(5),
+                "expected stalled_since to clear once peer drained"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        q.close();
         mux.shutdown_and_join();
     }
 }
