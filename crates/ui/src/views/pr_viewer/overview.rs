@@ -179,21 +179,26 @@ fn sidebar_section<'a>(title: &'static str, content: El<'a>) -> El<'a> {
 }
 
 fn overview_sidebar<'a>(avatars: &'a AvatarMap, ov: &'a PrOverview) -> El<'a> {
-    // Latest review per reviewer
-    let mut latest: BTreeMap<&str, &PrReview> = BTreeMap::new();
+    // Latest review per reviewer, plus pending review requests.
+    let mut latest: BTreeMap<&str, &str> = BTreeMap::new();
     for rv in &ov.reviews {
-        latest.insert(rv.author.as_str(), rv);
+        latest.insert(rv.author.as_str(), rv.state.as_str());
+    }
+    for req in &ov.requested_reviewers {
+        if !req.is_empty() {
+            latest.insert(req.as_str(), "PENDING");
+        }
     }
     let reviewers_el: El<'a> = if latest.is_empty() {
         t("No reviewers yet", T_META, FG_3).into()
     } else {
         let mut col = Column::new().spacing(SP2).width(Length::Fill);
-        for rv in latest.values() {
+        for (author, state) in latest {
             col = col.push(
                 row![
-                    user_avatar(avatars, &rv.author),
-                    fit(rv.author.clone(), T_META, FG, SANS_SEMI),
-                    pr_review_state_icon(&rv.state),
+                    user_avatar(avatars, author),
+                    fit(author.to_string(), T_META, FG, SANS_SEMI),
+                    pr_review_state_icon(state),
                 ]
                 .spacing(SP2)
                 .align_y(Alignment::Center)

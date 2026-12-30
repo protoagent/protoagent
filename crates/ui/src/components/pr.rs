@@ -617,6 +617,7 @@ pub fn pr_review_state_icon<'a, M: 'a>(state: &str) -> Element<'a, M> {
     match state {
         "APPROVED" => oi("check", GH_OPEN, ICON_S),
         "CHANGES_REQUESTED" => oi("x", GH_CLOSED, ICON_S),
+        "PENDING" => oi("dot", GH_PENDING, ICON_S),
         _ => oi("comment", FG_3, ICON_S),
     }
 }
