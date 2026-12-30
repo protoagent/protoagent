@@ -172,10 +172,22 @@ pub fn apply_event(feed: &mut Feed, _scope_id: Option<&str>, event: &CanonicalEv
                 schema: schema.clone(),
             });
         }
-        CanonicalEvent::Compaction { summary, .. } => {
-            let text = summary
-                .clone()
-                .unwrap_or_else(|| "context compacted".to_string());
+        CanonicalEvent::Compaction {
+            before_tokens,
+            after_tokens,
+            summary,
+        } => {
+            let text = match summary {
+                Some(s) if !s.is_empty() => s.clone(),
+                _ => match (before_tokens, after_tokens) {
+                    (Some(before), Some(after)) => format!(
+                        "Context compacted · {} → {}",
+                        fmt_compact_tokens(*before),
+                        fmt_compact_tokens(*after)
+                    ),
+                    _ => "context compacted".to_string(),
+                },
+            };
             feed.push_item(Item::Notice { text });
         }
         CanonicalEvent::Notice { message, .. } => {
@@ -219,6 +231,26 @@ pub fn apply_event(feed: &mut Feed, _scope_id: Option<&str>, event: &CanonicalEv
     }
 }
 
+fn fmt_compact_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        let m = n as f64 / 1_000_000.0;
+        if (m - m.round()).abs() < 0.05 {
+            format!("{:.0}M", m.round())
+        } else {
+            format!("{m:.1}M")
+        }
+    } else if n >= 1_000 {
+        let k = n as f64 / 1_000.0;
+        if (k - k.round()).abs() < 0.05 {
+            format!("{:.0}k", k.round())
+        } else {
+            format!("{k:.1}k")
+        }
+    } else {
+        n.to_string()
+    }
+}
+
 fn map_tool_kind(kind: &str) -> ToolKind {
     match kind {
         "read" => ToolKind::Read,
@@ -237,6 +269,29 @@ mod tests {
     use super::*;
     use protoagent_protocol::events::{CanonicalEnvelope, PermissionOption, TokenUsage};
     use protoagent_protocol::PermissionScope;
+
+    #[test]
+    fn stream_push_routes_acp_envelope_and_formats_compaction() {
+        let env = CanonicalEnvelope {
+            v: 1,
+            proto: "acp".into(),
+            ts_ms: 0,
+            scope_id: None,
+            event: CanonicalEvent::Compaction {
+                before_tokens: Some(184_000),
+                after_tokens: Some(42_100),
+                summary: None,
+            },
+        };
+        let mut line = serde_json::to_string(&env).expect("serialize compaction envelope");
+        line.push('\n');
+        let mut stream = super::super::Stream::default();
+        stream.push(line.as_bytes());
+        assert!(matches!(
+            &stream.feed.items[..],
+            [Item::Notice { text }] if text == "Context compacted · 184k → 42.1k"
+        ));
+    }
 
     #[test]
     fn apply_event_folds_core_acp_lifecycle() {

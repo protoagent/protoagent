@@ -1514,7 +1514,9 @@ impl Stream {
                 let line = String::from_utf8_lossy(&self.line);
                 if let Ok(ev) = serde_json::from_str::<Value>(&line) {
                     on_event(&ev);
-                    if let Some(kind) = self.kind {
+                    if ev.get("proto").and_then(Value::as_str) == Some("acp") {
+                        acp::apply(&mut self.feed, &line);
+                    } else if let Some(kind) = self.kind {
                         if let Some(hp) = crate::backend::backend(kind).headless() {
                             hp.apply_feed_value(&mut self.feed, &ev, &line);
                         }
