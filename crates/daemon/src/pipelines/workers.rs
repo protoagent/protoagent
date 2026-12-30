@@ -345,19 +345,39 @@ fn confirmed_pipeline(home: &Path, job: &CreateStepJob) -> anyhow::Result<Pipeli
     snap.pipeline()
 }
 
+const OUTPUT_TAIL_RAW_BYTES: usize = 256 * 1024;
 const FEEDBACK_TAIL_MAX_LINES: usize = 200;
 const FEEDBACK_TAIL_MAX_BYTES: usize = 16 * 1024;
 const STREAM_JSON_TYPES: &[&str] = &["stream_event", "assistant", "user", "system", "result"];
 
+fn drop_leading_partial_line(raw: &[u8]) -> &[u8] {
+    if raw.len() == OUTPUT_TAIL_RAW_BYTES {
+        if let Some(pos) = raw.iter().position(|&b| b == b'\n') {
+            return &raw[pos + 1..];
+        }
+    }
+    raw
+}
+
 fn is_stream_json_line(line: &str) -> bool {
     let trimmed = line.trim();
-    let Some(rest) = trimmed.strip_prefix("{\"type\":\"") else {
+    if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
+        return false;
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
         return false;
     };
-    trimmed.ends_with('}')
-        && STREAM_JSON_TYPES
-            .iter()
-            .any(|kind| rest.strip_prefix(kind).is_some_and(|r| r.starts_with('"')))
+    if v.get("proto").and_then(serde_json::Value::as_str) == Some("acp") {
+        return true;
+    }
+    v.get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|kind| {
+            STREAM_JSON_TYPES.contains(&kind)
+                || kind.starts_with("thread.")
+                || kind.starts_with("turn.")
+                || kind.starts_with("item.")
+        })
 }
 
 fn filter_feedback_lines(text: &str) -> String {
@@ -402,8 +422,8 @@ pub(super) fn output_tail(m: &Manager, assignment: &str) -> String {
     let Ok(s) = m.reg.get(assignment) else {
         return String::new();
     };
-    let raw = s.log.lock().unwrap().tail(256 * 1024);
-    let text = protoagent_core::extract::strip_ansi(&raw);
+    let raw = s.log.lock().unwrap().tail(OUTPUT_TAIL_RAW_BYTES);
+    let text = protoagent_core::extract::strip_ansi(drop_leading_partial_line(&raw));
     filter_feedback_lines(&text)
 }
 
@@ -524,5 +544,31 @@ mod tests {
         assert!(out.len() <= FEEDBACK_TAIL_MAX_BYTES, "len={}", out.len());
         assert!(out.ends_with(&format!("59:{line}")));
         assert!(out.lines().all(|l| l.len() == 503));
+    }
+
+    #[test]
+    fn sanitize_feedback_tail_handles_reordered_keys_acp_and_codex() {
+        let raw = concat!(
+            "{\"session_id\":\"s1\", \"type\": \"stream_event\"}\n",
+            "{\"proto\":\"acp\",\"event\":\"text\"}\n",
+            "{\"type\":\"turn.completed\"}\n",
+            "{\"type\":\"thread.started\"}\n",
+            "{\"type\":\"item.completed\"}\n",
+            "{\"error\":\"boom\"}\n",
+        );
+        assert_eq!(sanitize_feedback_tail(raw), "{\"error\":\"boom\"}");
+    }
+
+    #[test]
+    fn drop_leading_partial_line_only_when_at_raw_cap() {
+        let mut at_cap = vec![b'x'; OUTPUT_TAIL_RAW_BYTES];
+        at_cap[10] = b'\n';
+        assert_eq!(
+            drop_leading_partial_line(&at_cap).len(),
+            OUTPUT_TAIL_RAW_BYTES - 11
+        );
+
+        let short = b"partial\nnext";
+        assert_eq!(drop_leading_partial_line(short), short);
     }
 }
