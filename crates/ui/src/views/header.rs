@@ -19,9 +19,7 @@ pub(super) fn header<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
         .width(22)
         .height(22)
         .into();
-    let brand = row![badge, semi("protoagent", T_BODY, FG)]
-        .spacing(SP2)
-        .align_y(Alignment::Center);
+    let brand = badge;
     // the logo leads to Today, where the projects are
     let brand = mouse_area(brand)
         .interaction(iced::mouse::Interaction::Pointer)
@@ -88,6 +86,14 @@ pub(super) fn header<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
         .into()
     };
 
+    let drag_spacer: El = if protoagent_sys::IS_MACOS {
+        mouse_area(space::horizontal().height(Length::Fill))
+            .on_press(Msg::Window(WindowMsg::Drag))
+            .into()
+    } else {
+        space::horizontal().into()
+    };
+
     let mut items: Vec<El> = vec![
         // the panel itself shows whether it is open: the toggle stays borderless
         icon_btn(
@@ -99,7 +105,7 @@ pub(super) fn header<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
         icon_btn(ICON_FILES, Kind::Quiet, Msg::Files(crate::FilesMsg::Toggle)).into(),
         brand.into(),
         container(search).padding(Padding::ZERO.left(SP4)).into(),
-        space::horizontal().into(),
+        drag_spacer,
         attention(&frame.attention.items),
     ];
     if let Some(rel) = &app.update.available {
@@ -132,13 +138,19 @@ pub(super) fn header<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
         .into(),
     ]);
 
+    let left_pad = if protoagent_sys::IS_MACOS {
+        theme::MACOS_TRAFFIC_LIGHTS_W
+    } else {
+        SP2
+    };
+
     container(
         Row::with_children(items)
             .spacing(SP2)
             .align_y(Alignment::Center),
     )
     .height(theme::H_HEADER)
-    .padding(Padding::from([0.0, SP3]).left(SP2))
+    .padding(Padding::from([0.0, SP3]).left(left_pad))
     .align_y(Alignment::Center)
     .into()
 }

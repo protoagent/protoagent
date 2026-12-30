@@ -13,6 +13,9 @@ pub use macos::*;
 
 pub mod sandbox;
 
+/// Whether this build targets macOS (used for macOS-specific UI layout such as the unified header).
+pub const IS_MACOS: bool = cfg!(target_os = "macos");
+
 /// One process as the OS reports it.
 #[derive(Debug, Clone, Default)]
 pub struct ProcInfo {
