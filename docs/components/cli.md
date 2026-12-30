@@ -16,7 +16,7 @@ over an SSH tunnel (fleet.md, "Transport"); `--workdir` is the project directory
 
 ```
 protoagent init [-n name] [-d description]
-protoagent new  [-a agent=claude] [-n name] [-d dir] [--no-attach] [--worktree]   # requires init; default name <agent>-<4 chars>; --worktree — git worktree on branch pa/<name>
+protoagent new  [-a agent=claude] [-n name] [-d dir] [--no-attach] [--worktree] [--role <id|name>]   # requires init; default name <agent>-<4 chars>; --worktree — git worktree on branch pa/<name>; --role conflicts with --agent/--worktree
 protoagent open <name|id> [--no-attach]          # ensure + attach
 protoagent attach <name|id>                      # interactive raw attach
 protoagent ls [-a|--all] [--json]                # --all — projects from global index
@@ -27,17 +27,20 @@ protoagent log <name|id>                         # output stream without raw mod
 protoagent prompt <name|id> <text>               # send structured prompt to a headless ACP/RPC session
 protoagent signal <name|id> [sig=15]             # signal to the session process group
 protoagent halt [on|off]                         # stop all sessions and disallow launching / clear; without arg — state
-protoagent notify [--kind wait|stop|clear] [message]   # from agent hook: session is waiting for user / not
+protoagent notify [--kind wait|stop|clear] [message]   # from agent hook: session is waiting for user / not (reads stdin JSON when piped)
+protoagent hook [payload]                        # internal agent hook forwarder (Claude stdin JSON or Codex notify arg); always exits 0
 protoagent pipelines                             # project pipelines with parse errors (JSON)
 protoagent triggers check                        # .protoagent/triggers.toml: spec, pipeline names, trust status
 protoagent triggers trust                        # same checks, then confirms the file: the daemon starts runs from it
-protoagent run <pipeline> "<task>" | --task-file F [--trust] [--headless]   # start run (JSON); --headless — headless steps without TUI (experimental)
+protoagent run <pipeline> "<task>" | --task-file F [--ticket <url|id>] [--trust] [--no-headless]   # start run (JSON); headless is default (`--headless` hidden alias); `--no-headless` forces PTY
 protoagent run <approve|reject|retry|skip|pause|resume|abort|rm> <run> [reason]
 protoagent run replay <run> <step> [feedback]    # run a paused or finished run again from step id <step>
-protoagent runs                                  # project runs (JSON)
-protoagent handoff [--blocked <reason>]          # from pipeline step: step done / blocked
+protoagent run link <key> <value>                # from a step session: attach run metadata (e.g. `pr`)
+protoagent runs [--stats]                        # project runs (JSON); --stats prints aggregated metrics (JSON)
+protoagent handoff [--blocked <reason> | --verdict ok|reject [--finding <text>]... [--findings-file <path>]]   # from pipeline step: done, blocked, or structured review verdict
 protoagent move <name|id> --from <node> [--dest <dir>]   # move session from node to here (fleet.md, "Session transfer"); --workdir — project on node, defaults to searching all
 protoagent daemon [--restart]                    # protoagentd in foreground / restart with resume
+protoagent update [--check] [--version <tag>]    # check for or install the latest release (or a specific tag, e.g. v0.8.8)
 protoagent node add <id> <ssh-host>              # step-by-step check (ssh, protoagent, version, socket) and write to nodes.json
 protoagent node rm <id>                          # tunnels to the node in all processes close within ~1s
 protoagent node rename <id> <new-id>             # new node name; tunnel reopens under it, nothing changes on the node
@@ -46,15 +49,24 @@ protoagent node info <id>                        # same checks for a known node
 protoagent node-info                             # JSON {socket, proto, version}; invoked by `node add` over ssh
 ```
 
-Common flags: `--node <id>` (not on `init`, `sync`, `daemon`, `notify`, `move`, `triggers`, `node*`) and `--workdir <dir>`.
+Common flags: `--node <id>` (not on `init`, `notify`, `hook`, `handoff`, `move`, `triggers`, `node`, `node-info`, `daemon`, `update`; also refused inside a step session when `PROTOAGENT_CTL` is set) and `--workdir <dir>`.
 With `--node`, the CLI keeps its own `ssh` process running for the duration of the command and terminates it on exit.
 
-`new` adds `SKIP_PERMISSIONS` for agents with `AgentCaps::default_bypass` (`claude`, `agy`), matching the UI default.
+`new` rejects pipeline-only agent profiles (non-`pickable`). With `--role <id|name>`, it copies the project role's
+agent, args, prompt, and worktree (defaulting `-n` to the role name, made unique by the daemon) and records the run
+on the role. Without `--role`, it passes the profile's permission-bypass flag for agents with
+`AgentCaps::default_bypass` (`claude`, `agy`), matching the UI default.
 
-`notify` is called by the agent from its session: it reads the session from `PROTOAGENT_SESSION` (no-op
-without it), does not spawn the daemon, waits for it for at most 1s, and always exits with 0—a hook must
-not break the agent. `handoff` reads the same variable and does not spawn the daemon either, but it
-waits up to 5s for the ack, prints what the daemon received, and exits non-zero on any failure.
+`notify` and `hook` are called by the agent from its session: they read the session from `PROTOAGENT_SESSION`
+(no-op without it), do not spawn the daemon, wait at most 1s, and always exit with 0—a hook must not break the
+agent. `hook [payload]` forwards a Codex `notify` JSON argument via `Request::Hook` (falling back to `Notify` on
+older daemons); without `payload`, it delegates to `notify --kind wait` (which reads Claude hook JSON from stdin
+when piped). `handoff` reads the same variable and does not spawn the daemon either, waits up to 5s for the ack,
+prints what the daemon received, and exits non-zero on any failure. `--blocked` cannot be combined with `--verdict`,
+`--finding`, or `--findings-file`; `--verdict` accepts `ok` (no findings) or `reject` (at least one finding).
+`run` enables headless mode by default (`--headless` is kept hidden for backwards compatibility; pass `--no-headless`
+to run headless-capable steps in a PTY terminal). `run link <key> <value>` requires `PROTOAGENT_SESSION` inside a
+pipeline step session.
 Pipelines, runs, and steps — see `pipeline.md`.
 
 `triggers check` reads the local project without a daemon. A missing file, a spec error, or a
@@ -97,12 +109,15 @@ command; attach uses a dedicated connection.
 
 - `crates/cli/tests/cli.rs` — real `protoagent` binary against real `protoagentd` in a
   temp home (separate `PROTOAGENT_HOME` and `HOME` per test via `Command::env`): `init`,
-  `new -a <fake> --no-attach` → `ls` / `ls --json` → `rm`, `new` without `init`, `--node` on a local
-  command, `node ls` on an empty home, `sync`, `run` of a nonexistent pipeline (error names the file),
-  `triggers check` (spec error, missing pipeline, trust before and after an edit; no daemon starts), `triggers trust` (refused in a session),
-  `handoff` (prints the ack; non-zero without daemon, which it does not spawn). Agent is a fake profile (`[detect] kind = "none"`,
+  `new -a <fake> --no-attach` → `ls` / `ls --json` → `rm`, `halt`, `new` without `init`, `--node` on a local
+  command, `node ls` on an empty home, `run` of a nonexistent pipeline (error names the file),
+  `run replay`, `triggers check` (spec error, missing pipeline, trust before and after an edit; no daemon starts),
+  `handoff` (prints the ack; non-zero without daemon, which it does not spawn), `handoff --verdict` validation
+  and old-daemon capability check, and `log` streaming until session status. Agent is a fake profile (`[detect] kind = "none"`,
   `sleep`). The test builds the daemon (`cargo build -p protoagent-daemon`, next to CLI) and starts it itself;
   a `Cleanup` guard terminates it with SIGTERM. `tests/recent.rs` — `init` writes the project to `recent.json`.
+- Unit tests in `crates/cli/src/main.rs` (`hook_tests`, `tests`): `Request::Hook` capability gating and fallback
+  to `Notify`, `--node` gating across subcommands, and char-boundary truncation in `short_sid`.
 - Requests sent by the CLI are also covered in `crates/daemon/tests/` (`assignments.rs`, `e2e.rs`,
   `error_codes.rs`) and `crates/core/tests/core_tests.rs` (store, index).
 - Planned: clap help/error snapshots; `log`/`signal`/daemon restart; PTY attach test.

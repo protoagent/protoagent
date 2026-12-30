@@ -21,13 +21,21 @@ GPL-3.0-only license, see [`LICENSE`](LICENSE) (bundled JetBrains Mono and Geist
 - **macOS & Linux desktop → remote Linux nodes over SSH:** Drive a fleet of agents running on remote
   Linux servers from your laptop, or move live sessions between nodes.
 - **Multi-agent & structured visibility:** One interface for `claude`, `codex`, `opencode`, `agy`, and
-  `shell` with real-time *busy / idle / waiting* state tracking, plus a structured headless feed
-  (messages, tool diffs, permission prompts) for Claude Code.
-- **Worktrees, diffs & PR review built in:** Spawn agents in isolated `pa/<name>` git worktrees,
-  review diffs/CI checks in the built-in PR viewer, and surface GitHub PR and Linear issue status
-  next to each session.
-- **Step pipelines:** Orchestrate repeatable `agent → check → human decision` workflows with
-  parallel fan-out/fan-in and review verdicts.
+  `shell` with real-time *busy / idle / waiting* state tracking. Alongside the GPU terminal, the
+  headless feed shows structured messages, inline tool diffs, permission cards, `Fork` / `Undo`
+  actions, per-turn cost, subagent status cards, and a scroll minimap.
+- **Worktrees, Files editor & PR review built in:** Spawn agents in isolated `pa/<name>` git
+  worktrees, browse and edit files with GFM Markdown preview (`Preview` / `Split` / `Source`),
+  review diffs, CI checks, and submit reviews (`Approve`, `Request changes`, `Comment`, `Merge`) in
+  the built-in PR viewer with 1-click `Send log` for failed CI checks, and surface GitHub PR and
+  Linear issue status next to each session.
+- **Project Config studio & roles:** Manage project `Instructions`, `Skills & Commands` (with
+  `Run`), `Hooks`, `Settings & MCP`, and `Integrations` inside the app, and launch sessions from
+  reusable project roles (`new --role`).
+- **Step pipelines:** Orchestrate repeatable `agent → check → human decision` workflows — headless
+  by default — with parallel fan-out/fan-in, structured review verdicts and consensus clustering,
+  `max_minutes` / `max_usd` budgets, `Not verified` guards, and remote fleet execution via
+  `Step.node`.
 - **Native Rust, GPU terminal:** Built with `iced` and a `wgpu` GPU terminal renderer — fast
   startup, low memory footprint, no browser runtime.
 
@@ -125,11 +133,14 @@ protoagent new -a claude -n demo # create an assignment, start the agent, attach
 protoagent ls                    # list assignments
 protoagent attach demo           # attach to the live session again
 protoagent open demo             # or: start it if it is stopped, then attach
+protoagent run <pipeline> "task" # start a pipeline run (headless by default)
+protoagent update --check        # check for a newer release
 ```
 
 `-a` takes a profile: `claude` (default), `agy`, `codex`, `opencode`, `shell`. `new --worktree`
-runs the agent in a new git worktree on branch `pa/<name>`. See `protoagent --help` for the rest
-(`log`, `rm`, `pipelines`, `run`, `node`, `move`, …).
+runs the agent in a new git worktree on branch `pa/<name>`, and `new --role <id|name>` starts from
+a project role. See `protoagent --help` for the rest (`rm`, `log`, `prompt`, `pipelines`, `runs`,
+`triggers`, `node`, `move`, `halt`, …).
 
 ## Documentation
 
