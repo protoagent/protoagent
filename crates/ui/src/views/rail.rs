@@ -389,7 +389,7 @@ fn files_row<'a>(
         t("Files", T_BODY, fg)
     };
     let r = row![
-        components::icon(components::ICON_FOLDER, theme::ICON_BTN_S, fg),
+        components::icon(components::ICON_FILES, theme::ICON_BTN_S, fg),
         title,
         space::horizontal(),
     ]

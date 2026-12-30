@@ -62,7 +62,7 @@ pub(in crate::views) fn run_state(state: &str) -> SessionState {
 
 /// The run's title: its task's first line, else its branch, else its id (the task is a
 /// file of the run dir, not read from a node).
-pub(in crate::views) fn run_title<'a>(p: &'a ProjectState, r: &'a Run) -> &'a str {
+pub(crate) fn run_title<'a>(p: &'a ProjectState, r: &'a Run) -> &'a str {
     match p.run_files.get(&r.id).map(|f| f.task.as_str()) {
         Some(task) if !task.is_empty() => task,
         _ if r.branch.is_empty() => &r.id,
