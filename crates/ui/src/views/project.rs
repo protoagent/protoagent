@@ -62,7 +62,7 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     .spacing(SP3)
     .align_y(Alignment::Center);
 
-    let cur = app.project_tab;
+    let cur = app.project_tab_of(&key);
     let hist_count = p.history.len() + p.closed.len();
     let tabs = column![
         row![
@@ -96,10 +96,8 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     ];
 
     let inline_run = (cur == ProjectTab::Pipelines)
-        .then_some(app.runs.open_run.as_ref())
-        .flatten()
-        .filter(|(rk, _)| rk == &key)
-        .map(|(_, rid)| rid.as_str());
+        .then(|| app.runs.open_run_of(&key))
+        .flatten();
     let body: El = if let Some(rid) = inline_run {
         super::run::run_inline(app, p, rid)
     } else {

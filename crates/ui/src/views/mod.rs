@@ -69,14 +69,14 @@ pub(crate) fn show_inspector(app: &App) -> bool {
     if !app.layout.inspector_open {
         return false;
     }
-    let tab_wide =
-        matches!(app.screen, Screen::Project(_)) && app.project_tab != crate::ProjectTab::Sessions;
+    let tab_wide = matches!(&app.screen, Screen::Project(pk) if app.project_tab_of(pk) != crate::ProjectTab::Sessions);
     let only_wide_tabs = if app.screen == Screen::Terminal {
         let is_wide_tab = |k: &SessionKey| {
             k.is_settings()
                 || k.is_config()
                 || k.is_run()
-                || (k.is_project() && app.project_tab != crate::ProjectTab::Sessions)
+                || k.project_key()
+                    .is_some_and(|pk| app.project_tab_of(&pk) != crate::ProjectTab::Sessions)
         };
         let mut shown = app
             .ws

@@ -299,7 +299,8 @@ pub struct App {
     pub rail: app::RailUi,
     /// the header's halt popover is open
     pub halt_menu: bool,
-    pub project_tab: ProjectTab,
+    /// Active section tab per project (defaults to `ProjectTab::Sessions`).
+    pub project_tabs: HashMap<ProjectKey, ProjectTab>,
     pub session_filter: SessionFilter,
     /// active section of the `:settings` workspace tab
     pub settings_page: SettingsPage,
@@ -358,7 +359,7 @@ impl Default for App {
             launch: app::LaunchUi::default(),
             rail: app::RailUi::default(),
             halt_menu: false,
-            project_tab: ProjectTab::default(),
+            project_tabs: HashMap::new(),
             session_filter: SessionFilter::default(),
             settings_page: SettingsPage::default(),
             settings_return: None,
@@ -815,23 +816,37 @@ impl App {
             .unwrap_or_else(|| std::borrow::Cow::Borrowed(pk.path.as_str()))
     }
 
+    /// Active section tab for `pk` (defaults to [`ProjectTab::Sessions`]).
+    pub(crate) fn project_tab_of(&self, pk: &ProjectKey) -> ProjectTab {
+        self.project_tabs.get(pk).copied().unwrap_or_default()
+    }
+
+    /// Sets the active section tab for `pk`.
+    pub(crate) fn set_project_tab(&mut self, pk: ProjectKey, tab: ProjectTab) {
+        self.project_tabs.insert(pk, tab);
+    }
+
+    /// Project currently shown on screen (either `Screen::Project(k)` or a focused `:project:`
+    /// tab on `Screen::Terminal`).
+    pub(crate) fn active_project_key(&self) -> Option<ProjectKey> {
+        match &self.screen {
+            Screen::Project(k) => Some(k.clone()),
+            Screen::Terminal => self.ws.focused_key().and_then(SessionKey::project_key),
+            _ => None,
+        }
+    }
+
     /// Returns `(project_key, run_id)` when `key` represents a pipeline run tab — either a
-    /// dedicated `:run:` tab or, when `active_project` is `true`, a `:project:` tab displaying an
-    /// inline run on `ProjectTab::Pipelines`.
-    pub(crate) fn open_run_for(
-        &self,
-        key: &SessionKey,
-        active_project: bool,
-    ) -> Option<(ProjectKey, String)> {
+    /// dedicated `:run:` tab or a `:project:` tab displaying an inline run on
+    /// `ProjectTab::Pipelines`.
+    pub(crate) fn open_run_for(&self, key: &SessionKey) -> Option<(ProjectKey, String)> {
         if let Some(rk) = key.run_key() {
             return Some(rk);
         }
-        if active_project && self.project_tab == ProjectTab::Pipelines {
-            if let Some(pk) = key.project_key() {
-                if let Some((rk, rid)) = &self.runs.open_run {
-                    if rk == &pk {
-                        return Some((pk, rid.clone()));
-                    }
+        if let Some(pk) = key.project_key() {
+            if self.project_tab_of(&pk) == ProjectTab::Pipelines {
+                if let Some(rid) = self.runs.open_run_of(&pk) {
+                    return Some((pk, rid.to_string()));
                 }
             }
         }
@@ -839,9 +854,9 @@ impl App {
     }
 
     /// Resolves a human-readable title for any workspace tab key (never returning raw `:...` ids).
-    /// When `active_project` is `true`, a `:project:` tab reflects the active [`ProjectTab`]
-    /// (including an inline open pipeline run on `ProjectTab::Pipelines`).
-    pub(crate) fn tab_title(&self, key: &SessionKey, active_project: bool) -> String {
+    /// A `:project:` tab always reflects that project's own [`ProjectTab`] (including an inline
+    /// open pipeline run on `ProjectTab::Pipelines`), regardless of whether the tab is focused.
+    pub(crate) fn tab_title(&self, key: &SessionKey) -> String {
         if key.is_files() {
             return format!("Files · {}", self.node_host(&self.files.node));
         }
@@ -851,7 +866,7 @@ impl App {
         if let Some(pk) = key.config_project() {
             return format!("Config · {}", self.project_name_of(&pk));
         }
-        if let Some((pk, run_id)) = self.open_run_for(key, active_project) {
+        if let Some((pk, run_id)) = self.open_run_for(key) {
             return self
                 .states
                 .get(&pk)
@@ -865,15 +880,12 @@ impl App {
         }
         if let Some(pk) = key.project_key() {
             let proj_name = self.project_name_of(&pk);
-            if active_project {
-                return match self.project_tab {
-                    ProjectTab::Sessions => proj_name.into_owned(),
-                    ProjectTab::Roles => format!("Roles · {proj_name}"),
-                    ProjectTab::Pipelines => format!("Pipelines · {proj_name}"),
-                    ProjectTab::Config => format!("Config · {proj_name}"),
-                };
-            }
-            return proj_name.into_owned();
+            return match self.project_tab_of(&pk) {
+                ProjectTab::Sessions => proj_name.into_owned(),
+                ProjectTab::Roles => format!("Roles · {proj_name}"),
+                ProjectTab::Pipelines => format!("Pipelines · {proj_name}"),
+                ProjectTab::Config => format!("Config · {proj_name}"),
+            };
         }
         if let Some(pr_key) = key.pr_key() {
             return self
@@ -888,7 +900,7 @@ impl App {
     }
 
     fn name_of(&self, s: &SessionKey) -> String {
-        self.tab_title(s, self.ws.focused_key() == Some(s))
+        self.tab_title(s)
     }
 
     /// Projects of every node in rail order (pinned, manual, new), grouped by node: this

@@ -759,14 +759,14 @@ fn project_and_run_open_as_workspace_tabs() {
     assert_eq!(app.current_project(), Some(p.clone()));
     // Project tab on Sessions keeps inspector visible.
     assert!(views::show_inspector(&app));
-    app.project_tab = ProjectTab::Pipelines;
+    app.set_project_tab(p.clone(), ProjectTab::Pipelines);
     assert!(!views::show_inspector(&app));
 
     let _ = app.update(Msg::View(ViewMsg::OpenRun(p.clone(), "ddce93d4".into())));
     assert_eq!(app.screen, Screen::Terminal);
     assert_eq!(app.ws.focused_key(), Some(&proj_tab));
-    assert_eq!(app.project_tab, ProjectTab::Pipelines);
-    assert_eq!(app.runs.open_run, Some((p.clone(), "ddce93d4".into())));
+    assert_eq!(app.project_tab_of(&p), ProjectTab::Pipelines);
+    assert_eq!(app.runs.open_run_of(&p), Some("ddce93d4"));
     assert_eq!(app.current_project(), Some(p.clone()));
     assert!(!views::show_inspector(&app));
 
@@ -776,7 +776,7 @@ fn project_and_run_open_as_workspace_tabs() {
         false,
     )));
     assert_eq!(app.ws.focused_key(), Some(&proj_tab));
-    assert_eq!(app.runs.open_run, Some((p.clone(), "ddce93d4".into())));
+    assert_eq!(app.runs.open_run_of(&p), Some("ddce93d4"));
 
     // Explicit Back clears the inline run and returns to the Pipelines list.
     let _ = app.update(Msg::Run(RunMsg::Back {
@@ -784,13 +784,13 @@ fn project_and_run_open_as_workspace_tabs() {
         pipeline: "parallel-audit".into(),
     }));
     assert_eq!(app.ws.focused_key(), Some(&proj_tab));
-    assert_eq!(app.runs.open_run, None);
+    assert_eq!(app.runs.open_run_of(&p), None);
 
     // Switching project tabs also clears the inline run.
     let _ = app.update(Msg::View(ViewMsg::OpenRun(p.clone(), "ddce93d4".into())));
-    assert_eq!(app.runs.open_run, Some((p, "ddce93d4".into())));
+    assert_eq!(app.runs.open_run_of(&p), Some("ddce93d4"));
     let _ = app.update(Msg::View(ViewMsg::ProjectTab(ProjectTab::Pipelines)));
-    assert_eq!(app.runs.open_run, None);
+    assert_eq!(app.runs.open_run_of(&p), None);
 }
 
 #[test]

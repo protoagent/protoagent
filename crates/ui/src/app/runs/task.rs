@@ -282,7 +282,7 @@ impl App {
         let Screen::Project(key) = &self.screen else {
             return None;
         };
-        let on_tab = self.project_tab == ProjectTab::Pipelines && !self.runs.creating;
+        let on_tab = self.project_tab_of(key) == ProjectTab::Pipelines && !self.runs.creating;
         let p = self.states.get(key).filter(|_| on_tab)?;
         let name = self.runs.shown(p)?;
         let valid = p
@@ -478,7 +478,7 @@ mod tests {
     fn a_run_needs_a_task_that_is_not_blank() {
         let (mut app, key) = app();
         app.screen = Screen::Project(key.clone());
-        app.project_tab = ProjectTab::Pipelines;
+        app.set_project_tab(key.clone(), ProjectTab::Pipelines);
         let toml = "name = \"p\"\n[[step]]\nid = \"code\"\nagent = \"claude\"\n";
         let spec = protoagent_core::pipeline::parse(toml, &[]).unwrap();
         app.states.get_mut(&key).unwrap().pipelines = vec![("p".into(), Ok(spec))];
@@ -492,7 +492,7 @@ mod tests {
         app.runs.starting = true;
         assert!(app.start_shown_pipeline().is_none());
         app.runs.starting = false;
-        app.project_tab = ProjectTab::Roles;
+        app.set_project_tab(key.clone(), ProjectTab::Roles);
         assert!(app.start_shown_pipeline().is_none());
     }
 }

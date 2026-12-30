@@ -276,8 +276,7 @@ pub(crate) fn tab_strip<'a>(
             let k = item.key();
             let view = view_of(app, k);
             let preview = app.ws.is_preview(k);
-            let on = matches!(item, TabItem::Real { index, .. } if index == grp.active);
-            let (name, font) = tab_label_from_view(app, k, view.as_ref(), preview, on);
+            let (name, font) = tab_label_from_view(app, k, view.as_ref(), preview);
             TabMeta {
                 item,
                 view,
@@ -490,7 +489,6 @@ fn tab_icon<'a>(
     app: &'a App,
     key: &SessionKey,
     view: Option<&SessionView>,
-    active: bool,
     fg: iced::Color,
 ) -> El<'a> {
     if let Some(v) = view {
@@ -504,18 +502,14 @@ fn tab_icon<'a>(
         components::ICON_GEAR
     } else if key.is_config() {
         components::ICON_SLIDERS
-    } else if app.open_run_for(key, active).is_some() {
+    } else if app.open_run_for(key).is_some() {
         components::ICON_PIPELINE
-    } else if key.is_project() {
-        if active {
-            match app.project_tab {
-                crate::ProjectTab::Sessions => components::ICON_FOLDER,
-                crate::ProjectTab::Roles => components::ICON_ROLES,
-                crate::ProjectTab::Pipelines => components::ICON_PIPELINE,
-                crate::ProjectTab::Config => components::ICON_SLIDERS,
-            }
-        } else {
-            components::ICON_FOLDER
+    } else if let Some(pk) = key.project_key() {
+        match app.project_tab_of(&pk) {
+            crate::ProjectTab::Sessions => components::ICON_FOLDER,
+            crate::ProjectTab::Roles => components::ICON_ROLES,
+            crate::ProjectTab::Pipelines => components::ICON_PIPELINE,
+            crate::ProjectTab::Config => components::ICON_SLIDERS,
         }
     } else {
         components::ICON_FILE
@@ -529,7 +523,6 @@ fn tab_label_from_view(
     key: &SessionKey,
     view: Option<&SessionView>,
     preview: bool,
-    active_project: bool,
 ) -> (String, iced::Font) {
     let name = if key.is_files() {
         let dot = if app.files.editor.is_any_dirty() {
@@ -537,11 +530,11 @@ fn tab_label_from_view(
         } else {
             ""
         };
-        format!("{}{dot}", app.tab_title(key, false))
+        format!("{}{dot}", app.tab_title(key))
     } else if key.is_tool_tab() {
-        app.tab_title(key, active_project)
+        app.tab_title(key)
     } else {
-        view.map_or_else(|| app.tab_title(key, false), |v| v.name.clone())
+        view.map_or_else(|| app.tab_title(key), |v| v.name.clone())
     };
     let font = if preview { theme::SANS_ITALIC } else { SANS };
     (name, font)
@@ -572,7 +565,7 @@ fn tab_face<'a>(
             (false, _) => FG_3,
         },
     };
-    let mark: El = tab_icon(app, key, v, on, fg);
+    let mark: El = tab_icon(app, key, v, fg);
     let label: El = if preview {
         iced::widget::text(name)
             .size(T_BODY)
@@ -718,9 +711,8 @@ pub(crate) fn drag_ghost<'a>(app: &'a App, win: Win) -> El<'a> {
         return space::horizontal().width(0).into();
     }
     let v = view_of(app, key);
-    let active = app.ws.focused_key() == Some(key);
-    let (name, _) = tab_label_from_view(app, key, v.as_ref(), false, active);
-    let mark: El = tab_icon(app, key, v.as_ref(), active, theme::FG_2);
+    let (name, _) = tab_label_from_view(app, key, v.as_ref(), false);
+    let mark: El = tab_icon(app, key, v.as_ref(), theme::FG_2);
     let chip = row![
         mark,
         t(components::cut(&name, 220.0, T_BODY, SANS), T_BODY, FG)
@@ -1205,44 +1197,40 @@ mod tests {
         let run_key = SessionKey::run(&pk, &run_id);
 
         // Plain project tab without an open run.
-        assert_eq!(app.open_run_for(&proj_key, true), None);
+        assert_eq!(app.open_run_for(&proj_key), None);
         assert_eq!(
-            tab_label_from_view(&app, &proj_key, None, false, true).0,
+            tab_label_from_view(&app, &proj_key, None, false).0,
             "protoagent"
         );
 
         // Dedicated `:run:` tab always shows the run title and resolves as a pipeline tab.
         assert_eq!(
-            app.open_run_for(&run_key, false),
+            app.open_run_for(&run_key),
             Some((pk.clone(), run_id.clone()))
         );
         assert_eq!(
-            tab_label_from_view(&app, &run_key, None, false, false).0,
+            tab_label_from_view(&app, &run_key, None, false).0,
             "feat(acp): wave 0b — AI control plane"
         );
 
-        // Project tab on Pipelines with an inline open run shows the run title when active.
-        app.runs.open_run = Some((pk.clone(), run_id.clone()));
-        app.project_tab = ProjectTab::Pipelines;
+        // Project tab on Pipelines with an inline open run always shows the run title, even
+        // when unfocused.
+        app.runs.open_runs.insert(pk.clone(), run_id.clone());
+        app.set_project_tab(pk.clone(), ProjectTab::Pipelines);
         assert_eq!(
-            app.open_run_for(&proj_key, true),
+            app.open_run_for(&proj_key),
             Some((pk.clone(), run_id.clone()))
         );
-        assert_eq!(app.open_run_for(&proj_key, false), None);
         assert_eq!(
-            tab_label_from_view(&app, &proj_key, None, false, true).0,
+            tab_label_from_view(&app, &proj_key, None, false).0,
             "feat(acp): wave 0b — AI control plane"
-        );
-        assert_eq!(
-            tab_label_from_view(&app, &proj_key, None, false, false).0,
-            "protoagent"
         );
 
         // Switching away from Pipelines restores the project tab name and key.
-        app.project_tab = ProjectTab::Sessions;
-        assert_eq!(app.open_run_for(&proj_key, true), None);
+        app.set_project_tab(pk.clone(), ProjectTab::Sessions);
+        assert_eq!(app.open_run_for(&proj_key), None);
         assert_eq!(
-            tab_label_from_view(&app, &proj_key, None, false, true).0,
+            tab_label_from_view(&app, &proj_key, None, false).0,
             "protoagent"
         );
     }
@@ -1253,13 +1241,19 @@ mod tests {
         let mut p = ProjectState::default();
         p.info.name = "protoagent".into();
 
+        let pk_b = ProjectKey::local("/proj-b");
+        let mut p_b = ProjectState::default();
+        p_b.info.name = "other".into();
+
         let mut app = App::default();
         app.states.insert(pk.clone(), p);
+        app.states.insert(pk_b.clone(), p_b);
 
         let files_key = SessionKey::files();
         let settings_key = SessionKey::settings();
         let config_key = SessionKey::config(&pk);
         let proj_key = SessionKey::project(&pk);
+        let proj_b_key = SessionKey::project(&pk_b);
         let pr_key = crate::ids::PrKey {
             node: crate::ids::NodeId::local(),
             owner: "acme".into(),
@@ -1280,23 +1274,42 @@ mod tests {
             (ProjectTab::Pipelines, "Pipelines · protoagent"),
             (ProjectTab::Config, "Config · protoagent"),
         ] {
-            app.project_tab = tab;
+            app.set_project_tab(pk.clone(), tab);
             assert_eq!(
-                tab_label_from_view(&app, &proj_key, None, false, true).0,
+                tab_label_from_view(&app, &proj_key, None, false).0,
                 expected
             );
+            // A second project keeps its own tab independently.
             assert_eq!(
-                tab_label_from_view(&app, &proj_key, None, false, false).0,
-                "protoagent"
+                tab_label_from_view(&app, &proj_b_key, None, false).0,
+                "other"
             );
         }
 
-        // Focused project tab reflects active section in `App::name_of` (e.g. OS window titles).
-        app.project_tab = ProjectTab::Roles;
-        app.ws.adopt(
-            crate::workspace::Win::Main,
-            crate::workspace::Group::new(proj_key.clone()),
+        // Two projects can have independent sections and inline open runs simultaneously.
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../core/tests/fixtures/pipeline/run-running.json"
         );
+        let mut run_b: protoagent_core::pipeline::Run =
+            serde_json::from_str(&std::fs::read_to_string(dir).expect("fixture")).expect("run");
+        let run_b_id = "run-b-1".to_string();
+        run_b.id = run_b_id.clone();
+        let st_b = app.states.get_mut(&pk_b).unwrap();
+        st_b.run_files.insert(
+            run_b_id.clone(),
+            data::RunFiles {
+                task: "second project run".into(),
+                ..Default::default()
+            },
+        );
+        st_b.runs.push(run_b);
+        app.set_project_tab(pk.clone(), ProjectTab::Roles);
+        app.set_project_tab(pk_b.clone(), ProjectTab::Pipelines);
+        app.runs.open_runs.insert(pk_b.clone(), run_b_id.clone());
         assert_eq!(app.name_of(&proj_key), "Roles · protoagent");
+        assert_eq!(app.name_of(&proj_b_key), "second project run");
+        assert_eq!(app.open_run_for(&proj_key), None);
+        assert_eq!(app.open_run_for(&proj_b_key), Some((pk_b, run_b_id)));
     }
 }

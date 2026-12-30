@@ -163,7 +163,7 @@ fn icons_showcase() {
 fn project_roles() {
     let mut app = live(Screen::Home);
     let (p, _) = busiest(&app);
-    app.project_tab = ProjectTab::Roles;
+    app.set_project_tab(p.clone(), ProjectTab::Roles);
     app.screen = Screen::Project(p);
     check("project-roles", &app);
 }
@@ -190,7 +190,7 @@ fn project_pipelines() {
         ];
         st.runs = vec![run];
     }
-    app.project_tab = ProjectTab::Pipelines;
+    app.set_project_tab(p.clone(), ProjectTab::Pipelines);
     app.screen = Screen::Project(p.clone());
     check("project-pipelines", &app);
 
@@ -226,7 +226,7 @@ fn project_pipelines_composer() {
         )
         .into();
     }
-    app.project_tab = ProjectTab::Pipelines;
+    app.set_project_tab(p.clone(), ProjectTab::Pipelines);
     app.screen = Screen::Project(p.clone());
     let text = "Follow /epic-spec for @crates/ui/src/views/run.rs:\n\n\
                 - keep the graph above the fold\n- add tests\n\n";
@@ -869,7 +869,7 @@ fn project_pipelines_cleanup() {
         ];
         st.runs = vec![active, aborted, done];
     }
-    app.project_tab = ProjectTab::Pipelines;
+    app.set_project_tab(p.clone(), ProjectTab::Pipelines);
     app.screen = Screen::Project(p);
     check("project-pipelines-cleanup", &app);
 }

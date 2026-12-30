@@ -233,8 +233,10 @@ impl App {
                 Task::none()
             }
             ViewMsg::ProjectTab(t) => {
-                self.project_tab = t;
-                self.runs.open_run = None;
+                if let Some(pk) = self.active_project_key() {
+                    self.set_project_tab(pk.clone(), t);
+                    self.runs.open_runs.remove(&pk);
+                }
                 Task::none()
             }
             ViewMsg::SessionFilter(f) => {
@@ -244,8 +246,8 @@ impl App {
             ViewMsg::OpenRun(project, run) => {
                 let key = SessionKey::project(&project);
                 self.open_tool_tab(&project, &key);
-                self.project_tab = ProjectTab::Pipelines;
-                self.runs.open_run = Some((project, run));
+                self.set_project_tab(project.clone(), ProjectTab::Pipelines);
+                self.runs.open_runs.insert(project, run);
                 self.runs.sel = None;
                 self.runs.over_tab = crate::app::OverTab::Summary;
                 self.runs.doc_open = None;
