@@ -90,7 +90,7 @@ impl TokenUsage {
     /// Ratio of prompt tokens served from cache (`cache_read / (uncached + read + write)`).
     pub fn cache_hit_ratio(&self) -> Option<f64> {
         let denom = self.uncached_input_tokens + self.cache_read_tokens + self.cache_write_tokens;
-        (denom > 0).then(|| self.cache_read_tokens as f64 / denom as f64)
+        (denom > 0).then_some(self.cache_read_tokens as f64 / denom as f64)
     }
 
     /// Context window occupancy in `[0.0, ∞)` when both `context_used` and `context_window` exist.
