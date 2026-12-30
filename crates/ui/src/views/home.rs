@@ -69,10 +69,7 @@ pub(super) fn home<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
                         project: project.clone(),
                         session: session.clone(),
                     }),
-                    action: Msg::Session(SessionMsg::OpenTerminal {
-                        project: project.clone(),
-                        session: session.clone(),
-                    }),
+                    action: queue_row_action(*st, project.clone(), session.clone()),
                     terminal: Msg::Session(SessionMsg::OpenTerminal { project, session }),
                 },
             ))
@@ -91,7 +88,7 @@ pub(super) fn home<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
             } else {
                 "Agents that ask, fail or finish show up here.".into()
             },
-            action: None,
+            action: empty_today_action(!all.is_empty(), cards.iter().any(|c| !c.general)),
         })
     } else {
         boxed_list(rows)
@@ -104,7 +101,10 @@ pub(super) fn home<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
     let mine = for_me(all.iter().flat_map(|(c, a)| {
         let node = &c.node;
         let me = app.gh(node).login();
-        app.session_prs(node, a).into_iter().map(move |s| (s, me))
+        let workdir = c.path.as_str();
+        app.session_prs(node, a)
+            .into_iter()
+            .map(move |s| (s, me, node.clone(), workdir))
     }));
     // a node's GitHub problem first; then loading while a node is still connecting
     let ghs = || app.nodes.values().map(|n| &n.gh);
@@ -130,22 +130,22 @@ pub(super) fn home<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
         gh_box(
             None,
             mine.into_iter()
-                .map(|(v, url)| {
+                .map(|(v, url, node, workdir)| {
                     let o = PrOpt {
                         diff: true,
                         ..Default::default()
                     };
                     let open = Msg::Pr(PrMsg::Click {
-                        node: crate::NodeId::local(),
+                        node: node.clone(),
                         url: url.clone(),
                         session: None,
-                        workdir: String::new(),
+                        workdir,
                     });
                     super::prs::pr_row_menu(
                         app,
                         crate::app::PrMenuAt::Home,
                         &url,
-                        crate::NodeId::local(),
+                        node,
                         None,
                         pr_row(&v, o, open.clone(), open),
                     )
@@ -313,21 +313,48 @@ fn removable(live: &ProjectState, c: &HomeCard) -> bool {
     !c.general && !c.assignments.iter().any(alive)
 }
 
+/// Inline recovery action for `Var::Queue` rows: errored sessions restart in place; other
+/// actionable states open their terminal.
+pub(super) fn queue_row_action(
+    state: SessionState,
+    project: ProjectKey,
+    session: SessionKey,
+) -> Msg {
+    match state {
+        SessionState::Error => Msg::Session(SessionMsg::Restart { project, session }),
+        _ => Msg::Session(SessionMsg::OpenTerminal { project, session }),
+    }
+}
+
+/// Primary CTA for the empty `Today` card; stays `None` when sessions exist (`"All clear"`).
+fn empty_today_action(has_sessions: bool, has_project: bool) -> Option<(&'static str, Msg)> {
+    if has_sessions {
+        None
+    } else if has_project {
+        Some(("New session", Msg::Fleet(crate::FleetMsg::NewOpen)))
+    } else {
+        Some(("Add project", Msg::Fleet(crate::FleetMsg::ProjectsOpen)))
+    }
+}
+
 /// PRs for you: authored by you or asking your review, open and waiting on an action;
-/// each PR once, most blocking first, five at most. `prs` pairs a PR with the login of the
-/// node that sees it. Pairs the row with its URL.
-fn for_me<'a>(prs: impl Iterator<Item = (&'a Status, &'a str)>) -> Vec<(PrView, String)> {
+/// each PR once, most blocking first, five at most. `prs` pairs a PR with the login, owning node,
+/// and workdir of the session that tracks it. Returns `(view, url, node, workdir)`.
+fn for_me<'a>(
+    prs: impl Iterator<Item = (&'a Status, &'a str, crate::NodeId, &'a str)>,
+) -> Vec<(PrView, String, crate::NodeId, String)> {
     let mut seen = std::collections::HashSet::new();
-    let mut out: Vec<(PrView, String)> = prs
-        .filter(|(s, me)| {
+    let mut out: Vec<(PrView, String, crate::NodeId, String)> = prs
+        .filter(|(s, me, _, _)| {
             !me.is_empty() && (s.author == *me || s.review_requests.iter().any(|r| r == me))
         })
-        .map(|(s, _)| s)
-        .filter(|s| seen.insert(s.url.as_str()))
-        .filter_map(|s| pr_view(s).map(|v| (v, s.url.clone())))
-        .filter(|(v, _)| ORDER.contains(&v.state()))
+        .filter(|(s, _, _, _)| seen.insert(s.url.as_str()))
+        .filter_map(|(s, _, node, workdir)| {
+            pr_view(s).map(|v| (v, s.url.clone(), node, workdir.to_string()))
+        })
+        .filter(|(v, _, _, _)| ORDER.contains(&v.state()))
         .collect();
-    out.sort_by_key(|(v, _)| ORDER.iter().position(|o| *o == v.state()));
+    out.sort_by_key(|(v, _, _, _)| ORDER.iter().position(|o| *o == v.state()));
     out.truncate(5);
     out
 }
@@ -410,12 +437,62 @@ mod tests {
             pr(6, "me", State::Merged, None),             // merged: no action
             asked,                                        // review asked of me
         ];
-        let got: Vec<u32> = for_me(list.iter().map(|s| (s, "me")))
-            .iter()
-            .map(|(v, _)| v.number)
-            .collect();
+        let got: Vec<u32> = for_me(
+            list.iter()
+                .map(|s| (s, "me", crate::NodeId::local(), "/work")),
+        )
+        .iter()
+        .map(|(v, _, _, _)| v.number)
+        .collect();
         assert_eq!(got, [2, 1, 4]);
-        let none = for_me(list.iter().map(|s| (s, "")));
+        let none = for_me(
+            list.iter()
+                .map(|s| (s, "", crate::NodeId::local(), "/work")),
+        );
         assert!(none.is_empty(), "no login, no match");
+    }
+
+    #[test]
+    fn for_me_preserves_owning_node_and_workdir() {
+        let remote = pr(9, "me", State::Open, Some(Checks::Fail));
+        let got = for_me(std::iter::once((
+            &remote,
+            "me",
+            crate::NodeId::new("gpu"),
+            "/srv/repo",
+        )));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].2, crate::NodeId::new("gpu"));
+        assert_eq!(got[0].3, "/srv/repo");
+    }
+
+    #[test]
+    fn empty_today_action_offers_next_step() {
+        assert!(empty_today_action(true, true).is_none());
+        assert!(empty_today_action(true, false).is_none());
+        let (label, msg) = empty_today_action(false, true).expect("project exists");
+        assert_eq!(label, "New session");
+        assert!(matches!(msg, Msg::Fleet(crate::FleetMsg::NewOpen)));
+        let (label, msg) = empty_today_action(false, false).expect("no project");
+        assert_eq!(label, "Add project");
+        assert!(matches!(msg, Msg::Fleet(crate::FleetMsg::ProjectsOpen)));
+    }
+
+    #[test]
+    fn queue_row_action_restarts_errored_in_place() {
+        let project = ProjectKey::local("/p");
+        let session = project.session("s1");
+        assert!(matches!(
+            queue_row_action(SessionState::Error, project.clone(), session.clone()),
+            Msg::Session(SessionMsg::Restart { .. })
+        ));
+        assert!(matches!(
+            queue_row_action(SessionState::Waiting, project.clone(), session.clone()),
+            Msg::Session(SessionMsg::OpenTerminal { .. })
+        ));
+        assert!(matches!(
+            queue_row_action(SessionState::Ready, project, session),
+            Msg::Session(SessionMsg::OpenTerminal { .. })
+        ));
     }
 }

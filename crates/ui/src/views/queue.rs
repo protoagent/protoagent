@@ -152,7 +152,7 @@ fn queue_panel(app: &App) -> El<'_> {
                     right: None,
                     project: &c.name,
                     press: Msg::Queue(QueueMsg::Peek(i.clone())),
-                    action: Msg::Noop,
+                    action: super::home::queue_row_action(v.state, project.clone(), i.clone()),
                     terminal: Msg::Session(SessionMsg::OpenTerminal {
                         project: project.clone(),
                         session: i.clone(),

@@ -178,7 +178,7 @@ pub fn session_row<'a, M: Clone + 'a>(
         }
         Var::Queue => {
             let main = column![fit(s.name.clone(), T_BODY, FG, SANS), line2(s)].spacing(2);
-            let r = row![
+            let mut r = row![
                 m,
                 container(main).width(Length::Fill),
                 id(cx.project.to_string(), FG_3)
@@ -186,6 +186,9 @@ pub fn session_row<'a, M: Clone + 'a>(
             .spacing(SP3)
             .align_y(Alignment::Center)
             .padding([SP2, SP3]);
+            if let Some(l) = action_label(s.state) {
+                r = r.push(btn(l, Kind::Normal, true, None, cx.action));
+            }
             area(
                 container(r).height(H_ROW).align_y(Alignment::Center),
                 cx.on,
