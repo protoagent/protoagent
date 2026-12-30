@@ -233,6 +233,11 @@ struct PendingExit {
     reg: Registry,
     pid: i32,
     deadline: Instant,
+    wire_ring: Option<(
+        std::path::PathBuf,
+        crate::driver_runtime::WireRing,
+        Option<Arc<crate::fs_workers::FsWorkers>>,
+    )>,
 }
 
 #[derive(Default)]
@@ -423,20 +428,53 @@ fn finalize_session(session: &Arc<Session>, reg: &Registry, pid: i32, code: i32)
     reg.persist(); // stopped/failed sessions are not resumed on the next start
 }
 
+fn submit_exit_wire_flush(
+    path: std::path::PathBuf,
+    mut ring: crate::driver_runtime::WireRing,
+    workers: Option<Arc<crate::fs_workers::FsWorkers>>,
+) {
+    let Some(chunk) = ring.take_unflushed_chunk() else {
+        return;
+    };
+    let disk_max_bytes = ring.disk_max_bytes();
+    if let Some(w) = workers {
+        let _ = w
+            .blob_io
+            .try_submit_wire_flush(crate::fs_workers::WireFlushJob {
+                path,
+                chunk,
+                disk_max_bytes,
+                done: Vec::new(),
+            });
+    } else {
+        let _ = crate::driver_runtime::write_wire_chunk_capped(&path, &chunk, disk_max_bytes);
+    }
+}
+
 fn finish_entry(mut entry: OutEntry, pending_exits: &mut Vec<PendingExit>) {
+    let mut wire_ring = None;
     if let Some(driver) = entry.driver.as_mut() {
         driver.on_eof(&entry.session, &entry.reg, &entry.assign_lock);
+        wire_ring = driver.take_wire_ring();
     }
     let _ = entry.extractor.flush();
     // Release the PTY master / stdout pipe fd immediately before awaiting the exit code.
     drop(entry.file);
     match entry.reg.try_exit(entry.pid) {
-        Some(code) => finalize_session(&entry.session, &entry.reg, entry.pid, code),
+        Some(code) => {
+            if code != 0 {
+                if let Some((path, ring, workers)) = wire_ring {
+                    submit_exit_wire_flush(path, ring, workers);
+                }
+            }
+            finalize_session(&entry.session, &entry.reg, entry.pid, code);
+        }
         None => pending_exits.push(PendingExit {
             session: entry.session,
             reg: entry.reg,
             pid: entry.pid,
             deadline: Instant::now() + EXIT_WAIT_TIMEOUT,
+            wire_ring,
         }),
     }
 }
@@ -453,6 +491,11 @@ fn drain_pending_exits(pending: &mut Vec<PendingExit>, now: Instant) {
         });
         if let Some(code) = code {
             let p = pending.swap_remove(i);
+            if code != 0 {
+                if let Some((path, ring, workers)) = p.wire_ring {
+                    submit_exit_wire_flush(path, ring, workers);
+                }
+            }
             finalize_session(&p.session, &p.reg, p.pid, code);
         } else {
             i += 1;

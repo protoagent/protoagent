@@ -393,6 +393,14 @@ impl Manager {
                     max_auto_scope: protoagent_protocol::PermissionScope::Once,
                 };
                 let (pricing, _) = protoagent_core::pricing::PricingCatalog::load(&self.reg.home);
+                let mut fs_policy = crate::fs_workers::FsPathPolicy::new(
+                    PathBuf::from(&cwd),
+                    Vec::new(),
+                    read_only_workdir,
+                );
+                if let Some(h) = holdout.as_ref() {
+                    fs_policy.denylist.extend(h.hidden());
+                }
                 let model_name = String::new();
                 crate::driver_runtime::DriverRuntime::new(
                     crate::driver_runtime::DriverRuntimeInit {
@@ -404,6 +412,9 @@ impl Manager {
                         pricing,
                         max_usd: step_max_usd,
                         model_name,
+                        fs_workers: Some(Arc::clone(&self.fs_workers)),
+                        fs_policy: Some(fs_policy),
+                        wire_log_path: Some(self.reg.logs_dir.join(format!("{name}.wire.jsonl"))),
                     },
                 )
             });

@@ -153,6 +153,10 @@ pub struct Manager {
     pub(crate) engine: crate::pipelines::Queue,
     /// per-session `ctl.sock` listeners (`server/ctl.rs`)
     pub(crate) ctl: crate::server::CtlHub,
+    /// per-session content-addressed blob store (`blobs.rs`)
+    pub blobs: Arc<crate::blobs::BlobStore>,
+    /// isolated `"blob-io"` thread and `"fs-callbacks"` worker pool (`fs_workers.rs`)
+    pub fs_workers: Arc<crate::fs_workers::FsWorkers>,
     /// the serialized `SessionsUpdate` of a `changes` generation, shared by all watch clients
     watch_cache: Mutex<Option<(u64, Arc<[u8]>)>>,
     /// generation-cached snapshot for `Request::WatchDelta` clients
@@ -185,6 +189,21 @@ impl Manager {
     pub fn new(home: PathBuf, daemon_pid: i32) -> Self {
         let reg = Registry::new(home);
         std::fs::create_dir_all(&reg.logs_dir).ok();
+        let blobs = Arc::new(crate::blobs::BlobStore::new(reg.logs_dir.clone()));
+        let sessions_for_gc = Arc::clone(&reg.sessions);
+        let active_sessions_fn: Arc<dyn Fn() -> std::collections::HashSet<String> + Send + Sync> =
+            Arc::new(move || {
+                let sessions: Vec<_> = sessions_for_gc.read().unwrap().values().cloned().collect();
+                sessions
+                    .into_iter()
+                    .filter(|s| s.status() == Status::Running)
+                    .map(|s| s.name.clone())
+                    .collect()
+            });
+        let fs_workers = Arc::new(
+            crate::fs_workers::FsWorkers::spawn(Arc::clone(&blobs), active_sessions_fn)
+                .expect("spawn blob-io and fs-callbacks worker threads"),
+        );
         Self {
             shutdown: Arc::clone(&reg.shutdown),
             reg,
@@ -196,6 +215,8 @@ impl Manager {
             linear: Mutex::default(),
             engine: Default::default(),
             ctl: Default::default(),
+            blobs,
+            fs_workers,
             watch_cache: Mutex::default(),
             watch_snapshot_cache: Mutex::default(),
             summarizer: Default::default(),
@@ -824,6 +845,7 @@ impl Manager {
         for p in protoagent_core::paths::session_logs(&self.reg.logs_dir, name) {
             let _ = std::fs::remove_file(p);
         }
+        self.blobs.delete_session(name);
         let removed = self.reg.sessions.write().unwrap().remove(name);
         if let Some(s) = removed {
             if let Some(pid) = s.child.lock().unwrap().as_ref().map(|c| c.pid) {
@@ -831,6 +853,85 @@ impl Manager {
             }
         }
         self.persist();
+        Ok(())
+    }
+
+    /// Names of sessions currently in [`Status::Running`] (pinned against blob GC).
+    pub fn active_session_names(&self) -> std::collections::HashSet<String> {
+        let sessions: Vec<_> = self
+            .reg
+            .sessions
+            .read()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        sessions
+            .into_iter()
+            .filter(|s| s.status() == Status::Running)
+            .map(|s| s.name.clone())
+            .collect()
+    }
+
+    /// Persists a base64-encoded blob (`<= 2 MiB` raw) and enforces the global blob cap
+    /// against stopped sessions.
+    pub fn blob_put(
+        &self,
+        session: &str,
+        mime: &str,
+        data_b64: &str,
+    ) -> anyhow::Result<protoagent_protocol::BlobRef> {
+        let r = self.blobs.put_b64(session, mime, data_b64)?;
+        let active = self.active_session_names();
+        let _ = self.blobs.gc(&active);
+        Ok(r)
+    }
+
+    /// Reads a bounded slice (`limit <= 1 MiB`) from a session's content-addressed blob store.
+    pub fn blob_get(
+        &self,
+        session: &str,
+        sha256: &str,
+        offset: u64,
+        limit: u32,
+    ) -> anyhow::Result<crate::blobs::BlobSlice> {
+        Ok(self.blobs.get(session, sha256, offset, limit)?)
+    }
+
+    /// Requests live redacted [`WireRing`](crate::driver_runtime::WireRing) flush to
+    /// `{name}.wire.jsonl` for one session (or all running sessions when `name` is `None`),
+    /// waiting briefly on `rpc-io` for the off-shard `"blob-io"` write to finish so
+    /// `protoagent doctor` sees up-to-date dumps immediately.
+    pub fn flush_wire_rings(&self, name: Option<&str>) -> anyhow::Result<()> {
+        let targets: Vec<Arc<Session>> = if let Some(target) = name {
+            let s = self.reg.get(target)?;
+            vec![s]
+        } else {
+            self.reg
+                .sessions
+                .read()
+                .unwrap()
+                .values()
+                .cloned()
+                .collect()
+        };
+        let mut rxs = Vec::new();
+        for s in targets {
+            if let Some(mb) = &s.driver_mailbox {
+                let (tx, rx) = crossbeam_channel::bounded(1);
+                mb.request_wire_flush_ack(tx);
+                rxs.push((s.name.clone(), rx));
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for (sname, rx) in rxs {
+            let remain = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(remain) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => dwarn!("daemon", "{sname}: live wire ring flush failed: {e}"),
+                Err(_) => dwarn!("daemon", "{sname}: live wire ring flush timed out"),
+            }
+        }
         Ok(())
     }
 

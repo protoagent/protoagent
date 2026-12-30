@@ -73,6 +73,14 @@ enum Cmd {
     Log { name: String },
     /// send a structured prompt to a headless ACP/RPC session
     Prompt { name: String, text: String },
+    /// inspect daemon status and redacted ACP/RPC wire diagnostics (`*.wire.jsonl`)
+    Doctor {
+        /// Optional session id/name to dump only its `<session>.wire.jsonl`
+        session: Option<String>,
+        /// Output diagnostics as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// send a signal to the session process group
     Signal {
         name: String,
@@ -906,6 +914,7 @@ impl Cmd {
             | Cmd::Node { .. }
             | Cmd::NodeInfo
             | Cmd::Daemon { .. }
+            | Cmd::Doctor { .. }
             | Cmd::Update { .. } => false,
         }
     }
@@ -961,6 +970,7 @@ fn run(cli: Cli) -> Result<()> {
             let a = find_assignment(&mut conn, &wd, &name)?;
             conn.session_prompt(&a.id, &text, Vec::new())
         }
+        Cmd::Doctor { session, json } => doctor(&home, session.as_deref(), json),
         Cmd::Signal { name, sig } => signal(&mut connect()?, &wd, &name, sig),
         Cmd::Halt { to } => halt(&mut connect()?, to.as_deref()),
         Cmd::Notify { .. } | Cmd::Hook { .. } => Ok(()), // handled in main: always exit 0
@@ -1437,6 +1447,135 @@ fn reattach(
     }
 }
 
+fn doctor(home: &Path, session: Option<&str>, json: bool) -> Result<()> {
+    let logs = protoagent_core::paths::logs_dir(home);
+    let sock = protoagent_core::paths::daemon_sock(home);
+    let mut flushed_live = false;
+    let daemon_reachable = match Connection::connect() {
+        Ok(mut conn) => {
+            if let Some(s) = session {
+                if !s.is_empty()
+                    && !s.contains('/')
+                    && !s.contains('\\')
+                    && !s.contains('\0')
+                    && !s.contains("..")
+                {
+                    flushed_live = conn.flush_wire_ring(Some(s)).unwrap_or(false);
+                }
+            } else {
+                flushed_live = conn.flush_wire_ring(None).unwrap_or(false);
+            }
+            true
+        }
+        Err(_) => false,
+    };
+
+    let wire_files: Vec<std::path::PathBuf> = if let Some(s) = session {
+        if s.is_empty()
+            || s.contains('/')
+            || s.contains('\\')
+            || s.contains('\0')
+            || s.contains("..")
+        {
+            bail!("invalid session name: {s}");
+        }
+        let p = logs.join(format!("{s}.wire.jsonl"));
+        if !p.exists() {
+            bail!("no wire diagnostic dump found at {}", p.display());
+        }
+        vec![p]
+    } else {
+        let mut found = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&logs) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.ends_with(".wire.jsonl"))
+                {
+                    found.push(p);
+                }
+            }
+        }
+        found.sort();
+        found
+    };
+
+    if json {
+        let mut dumps = Vec::with_capacity(wire_files.len());
+        for p in &wire_files {
+            let content = std::fs::read_to_string(p).unwrap_or_default();
+            let lines: Vec<&str> = content.lines().collect();
+            let bytes = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .strip_suffix(".wire.jsonl")
+                .unwrap_or_default();
+            dumps.push(serde_json::json!({
+                "session": name,
+                "path": p.display().to_string(),
+                "bytes": bytes,
+                "lines": lines.len(),
+                "frames": lines,
+            }));
+        }
+        print_json(&serde_json::json!({
+            "home": home.display().to_string(),
+            "logs_dir": logs.display().to_string(),
+            "daemon_sock": sock.display().to_string(),
+            "daemon_reachable": daemon_reachable,
+            "flushed_live": flushed_live,
+            "wire_dumps": dumps,
+        }))?;
+        return Ok(());
+    }
+
+    println!("home:             {}", home.display());
+    println!("logs_dir:         {}", logs.display());
+    println!(
+        "daemon:           {} ({})",
+        if daemon_reachable {
+            "reachable"
+        } else {
+            "unreachable"
+        },
+        sock.display()
+    );
+    if daemon_reachable {
+        println!(
+            "live_wire_flush:  {}",
+            if flushed_live {
+                "flushed"
+            } else {
+                "unsupported by daemon"
+            }
+        );
+    }
+    if wire_files.is_empty() {
+        println!("wire diagnostics: none");
+        return Ok(());
+    }
+    println!("wire diagnostics: {}", wire_files.len());
+    for p in &wire_files {
+        let bytes = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let content = std::fs::read_to_string(p).unwrap_or_default();
+        let line_count = content.lines().count();
+        println!(
+            "--- {} ({} bytes, {} frames) ---",
+            p.display(),
+            bytes,
+            line_count
+        );
+        for line in content.lines() {
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1476,6 +1615,7 @@ mod tests {
             &["node", "ls"],
             &["node-info"],
             &["daemon"],
+            &["doctor"],
         ] {
             assert!(!takes_node(args), "{args:?}");
         }
@@ -1488,5 +1628,25 @@ mod tests {
         assert_eq!(short_sid("0123456789abcdefX"), "0123456789abcdef…");
         // byte 16 falls inside a two-byte char: this used to panic
         assert_eq!(short_sid("aжжжжжжжжжжжжжжжжж"), "aжжжжжжжжжжжжжжж…");
+    }
+
+    #[test]
+    fn doctor_rejects_traversal_and_reads_wire_dumps() {
+        let home = std::env::temp_dir().join(format!("pa-cli-doctor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let logs = protoagent_core::paths::logs_dir(&home);
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(
+            logs.join("s1.wire.jsonl"),
+            "{\"ts_ms\":1,\"dir\":\"in\",\"frame\":\"{\\\"ok\\\":true}\"}\n",
+        )
+        .unwrap();
+
+        assert!(doctor(&home, Some("../evil"), false).is_err());
+        assert!(doctor(&home, Some("missing"), false).is_err());
+        assert!(doctor(&home, None, false).is_ok());
+        assert!(doctor(&home, Some("s1"), true).is_ok());
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

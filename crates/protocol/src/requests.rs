@@ -302,6 +302,25 @@ pub enum Request {
         offset: u64,
         limit: u32,
     },
+    /// Flushes live session redacted wire rings to `{name}.wire.jsonl` (all running sessions when
+    /// `name` is omitted). Used by `protoagent doctor`.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let r = Request::FlushWireRing { name: Some("s1".into()) };
+    /// assert_eq!(
+    ///     serde_json::to_value(r).unwrap(),
+    ///     serde_json::json!({"action": "flush_wire_ring", "name": "s1"})
+    /// );
+    /// let all: Request = serde_json::from_value(
+    ///     serde_json::json!({"action": "flush_wire_ring"}),
+    /// ).unwrap();
+    /// assert!(matches!(all, Request::FlushWireRing { name: None }));
+    /// ```
+    FlushWireRing {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
     /// Legacy raw answer to a headless agent's `can_use_tool` question: `response` is the CLI's
     /// own object (`{"behavior":"allow","updatedInput":…}` or `{"behavior":"deny",
     /// "message":…}`), passed through. Once per question; an old daemon rejects it.

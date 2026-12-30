@@ -19,16 +19,16 @@ const REUSABLE_BUF_CAP: usize = 64 * 1024;
 /// Control response serialized directly from pre-encoded JSON `RawValue` data without building
 /// an intermediate `serde_json::Value` DOM on the daemon.
 #[derive(Default, Serialize)]
-struct ServerResponse {
+pub(crate) struct ServerResponse {
     #[serde(default)]
-    id: u64,
-    ok: bool,
+    pub(crate) id: u64,
+    pub(crate) ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
+    pub(crate) error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    code: Option<String>,
+    pub(crate) code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    data: Option<Box<RawValue>>,
+    pub(crate) data: Option<Box<RawValue>>,
 }
 
 fn shrink_buf(buf: &mut Vec<u8>) {
@@ -41,9 +41,9 @@ fn shrink_buf(buf: &mut Vec<u8>) {
 mod ctl;
 mod dispatch;
 mod event_loop;
-mod worker_pool;
+pub(crate) mod worker_pool;
 pub use ctl::{ClientRole, CtlHub, PermissionDenied};
-use dispatch::dispatch;
+pub(crate) use dispatch::dispatch;
 pub use event_loop::serve_listener;
 pub use event_loop::serve_listener_with_timeouts;
 
@@ -400,6 +400,17 @@ fn error_response(e: &anyhow::Error) -> ServerResponse {
         Some(protoagent_protocol::ERR_CONFLICT.to_string())
     } else if e.is::<PermissionDenied>() {
         Some(protoagent_protocol::ERR_DENIED.to_string())
+    } else if let Some(be) = e.downcast_ref::<crate::blobs::BlobError>() {
+        match be {
+            crate::blobs::BlobError::NotFound { .. } => {
+                Some(protoagent_protocol::ERR_NOT_FOUND.to_string())
+            }
+            crate::blobs::BlobError::TooLarge { .. }
+            | crate::blobs::BlobError::LimitExceeded { .. } => {
+                Some(protoagent_protocol::ERR_TOO_LARGE.to_string())
+            }
+            _ => None,
+        }
     } else if e.is::<crate::driver_runtime::DriverBusy>()
         || e.downcast_ref::<std::io::Error>()
             .is_some_and(|io| io.kind() == std::io::ErrorKind::WouldBlock)
@@ -1466,27 +1477,32 @@ mod tests {
             prompt_resp.code.as_deref(),
             Some(protoagent_protocol::ERR_NOT_FOUND)
         );
-        // BlobPut and BlobGet remain ERR_UNSUPPORTED until Wave 1B.
-        for req in [
+        // Wave 1B wired BlobPut and BlobGet onto rpc-io backed by BlobStore.
+        let put_resp = dispatch(
+            &mgr,
             Request::BlobPut {
                 session: "s1".into(),
                 mime: "text/plain".into(),
                 data_b64: "aGVsbG8=".into(),
             },
+        );
+        assert!(put_resp.ok, "blob_put failed: {:?}", put_resp.error);
+        let blob: protoagent_protocol::BlobRef =
+            serde_json::from_str(put_resp.data.unwrap().get()).unwrap();
+        let get_resp = dispatch(
+            &mgr,
             Request::BlobGet {
                 session: "s1".into(),
-                sha256: "deadbeef".into(),
+                sha256: blob.sha256,
                 offset: 0,
                 limit: 1024,
             },
-        ] {
-            let resp = dispatch(&mgr, req);
-            assert!(!resp.ok);
-            assert_eq!(
-                resp.code.as_deref(),
-                Some(protoagent_protocol::ERR_UNSUPPORTED)
-            );
-        }
+        );
+        assert!(get_resp.ok, "blob_get failed: {:?}", get_resp.error);
+        let slice: crate::blobs::BlobSlice =
+            serde_json::from_str(get_resp.data.unwrap().get()).unwrap();
+        assert_eq!(slice.data_b64, "aGVsbG8=");
+        assert!(slice.eof);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

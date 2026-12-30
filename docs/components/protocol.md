@@ -97,8 +97,9 @@ watch_delta                          // connect → WatchDeltaFrame stream (cap 
 session_permission {name, request_id, decision} // semantic permission reply (`Allow`, `Deny`, `SelectOption`)
 session_control    {name, control}              // semantic control (`SetConfigOption`, `Steer`, `Compact`, `Authenticate`, `ElicitationReply`, `ExtCommand`, ...)
 session_prompt     {name, text, images?}        // cap `acp`: structured ACP/RPC prompt via `DriverMailbox` (returns `ERR_BUSY` when command queue or 2 MiB stdin soft limit is full)
-blob_put           {session, mime, data_b64}    // cap `acp`: upload blob <= 2 MiB raw (daemon stub returns `ERR_UNSUPPORTED` until Wave 1B)
-blob_get           {session, sha256, offset, limit} // cap `acp`: fetch blob chunk <= 1 MiB (daemon stub returns `ERR_UNSUPPORTED` until Wave 1B)
+blob_put           {session, mime, data_b64}    // cap `acp`: upload blob <= 2 MiB raw onto `rpc-io` (`BlobStore`), returns `BlobRef`
+blob_get           {session, sha256, offset, limit} // cap `acp`: fetch blob slice <= 1 MiB on `rpc-io`, returns `BlobSlice {sha256, offset, total_bytes, eof, data_b64}`
+flush_wire_ring    {name?}                      // flush live redacted `WireRing` buffer(s) off-shard via `blob-io` to `{name}.wire.jsonl` (used by `protoagent doctor`; falls back on `is_unknown_request`)
 attach  {name, after_off, feed?, mode?} // connect → output stream (mode: interactive|read_only|follow; omitted when interactive)
 ```
 

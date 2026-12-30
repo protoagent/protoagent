@@ -78,10 +78,11 @@ others (`Continue`), and an unclaimed request yields a "misplaced action" error.
 the `projects` domain handler via `core::project_config::set_project_secret` (atomic `0600` write
 to `<workdir>/.env.proto`, keys validated as `[A-Z_][A-Z0-9_]*`, values never logged or returned).
 `SessionPrompt` is routed to `Manager::session_prompt` (enqueuing onto the session's
-`DriverMailbox`, returning `ERR_BUSY` when full). `BlobPut` and `BlobGet` remain dispatched in
-`sessions` as stubs returning `ERR_UNSUPPORTED` until `BlobStore` lands in Wave 1B.
+`DriverMailbox`, returning `ERR_BUSY` when full). `BlobPut` and `BlobGet` are dispatched onto the
+`"rpc-io"` worker pool (`is_fast_request == false`) via `Manager::blob_put` / `Manager::blob_get`,
+backed by `BlobStore` (`blobs.rs`).
 
-## ACP/RPC Driver Runtime (Wave 1A)
+## ACP/RPC Driver Runtime (Wave 1A & 1B)
 
 Headless sessions whose profile defines `[acp]` (or `AgentKind::Acp`) own a single
 `Box<dyn SessionDriver>` exclusively inside `OutEntry::driver` on their assigned `out-mux-<k>`
@@ -98,6 +99,38 @@ shard (`driver_runtime.rs`). There is **no driver `Mutex`**, and `lock_order.rs`
   upper `2 MiB` of `MAX_QUEUED_INPUT = 4 MiB` for control/RPC replies (preserving the empty-queue
   bypass for single large frames). `MuxEntry::stalled_since` tracks `WouldBlock` duration; the
   watchdog triggers `DriverMailbox::request_shutdown()` past `STDIN_STALL_TIMEOUT_MS = 30_000`.
+- **Crash-consistent `BlobStore` (`blobs.rs`):** Stores content-addressed blobs under
+  `<logs_dir>/<session>.blobs/<sha256>` via unique temp file + `sync_data` + atomic `rename`.
+  Enforces strict session-name and lowercase-hex SHA-256 allowlists, `MAX_BLOB_PUT_RAW_BYTES = 2 MiB`,
+  and `MAX_BLOB_GET_LIMIT = 1 MiB`. `Manager::delete` and `Store::delete` remove both the
+  session's `.blobs` directory and `.wire.jsonl` dump (`paths::session_logs` / `Store::data_files`).
+  Global `GLOBAL_BLOB_CAP_BYTES = 512 MiB` GC runs on both `BlobPut` and `"blob-io"` spills (taking
+  the running-session set at GC time), evicting **stopped** sessions oldest-first and never
+  evicting blobs pinned by running sessions.
+- **Split async I/O (`fs_workers.rs`) & ordered spill barrier FIFO:** Isolates a dedicated
+  single-thread `"blob-io"` worker (`bounded(64)`, off-shard SHA-256 + atomic temp+rename for
+  `DriverAction::SpillBlob`, live GC, and off-shard `WireRing` flushes) from a 3-thread
+  `"fs-callbacks"` pool (`bounded(64)`, per-session cap `MAX_CONCURRENT_FS_CALLS = 16`).
+  `FsReadTextFile` opens files via `protoagent_sys::open_regular_nonblocking` (`O_NONBLOCK` +
+  `is_file()`) so FIFOs/devices fail fast without stalling the pool; `FsWriteTextFile` preserves
+  existing file permissions across temp+rename. `FsPathPolicy` enforces strict allowlist
+  containment (`cwd` + `additional_directories`, `read_only_workdir` write denial, denylist for
+  `~/.ssh`, `~/.aws`, `~/.protoagent`, and `Holdout::hidden()`). `DriverMailbox` isolates
+  `blob_replies` (`MAX_INFLIGHT_BLOB_REPLIES = 16`) from `host_replies` so `fs-callbacks` cannot
+  drop or starve blob completions. While spills are in flight, `DriverRuntime` keeps
+  `SpillBarrier`, coalesced `Feed`, and `Turn` items in one ordered FIFO
+  (`MAX_PENDING_SPILL_EVENTS = 256`, `MAX_PENDING_SPILL_BYTES = 4 MiB`,
+  `MAX_CONCURRENT_SPILLS = 8`), releasing only the ready prefix; overflow fails & drains in order
+  before processing the triggering event so zero events are lost.
+- **Zero-alloc redacted `WireRing` (`driver_runtime.rs`):** Per-session `256 KiB` RAM ring buffer
+  (charging per-frame heap overhead so tiny frames stay strictly bounded) using a zero-allocation
+  ASCII case-insensitive byte-window scan (`eq_ignore_ascii_case`) before JSON parsing for
+  `authenticate`, `token`, `secret`, `api_key`, `apikey`, `authorization`, `bearer`, and `cookie`
+  (redacting secret keys, `{name|key, value}` pairs, and any string value containing a secret
+  keyword). Valid oversized lines (`> 256 KiB`) are omitted without flushing. Redacted JSONL frames
+  are flushed off-shard via `"blob-io"` to `<logs_dir>/<session>.wire.jsonl` (capped at `2 MiB`)
+  on parse error, `-32603`/`-32700`, non-zero crash exit (including deferred reaper exits via
+  `PendingExit`), or explicit `Request::FlushWireRing` (`protoagent doctor`).
 - **Hot-path single-batch commit:** Adjacent `TextDelta`/`ThoughtDelta` coalesce via
   `DeltaCoalescer`, share one `ts_ms` per burst, pass through in-shard `PermissionPolicy::evaluate`
   (allowlist-first, auto-allowing/denying without a UI round-trip), `PricingCatalog` +

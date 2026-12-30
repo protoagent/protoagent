@@ -1627,12 +1627,14 @@ fn per_window_and_per_tab_zoom_clamp_and_reset() {
     assert!(!app.tab_feed_fonts.contains_key(&s1));
     assert_eq!(app.tab_feed_font(&s1), base_feed);
 
-    // Per-tab terminal font is independent and clears back to prefs.term_font.
+    // Per-tab terminal font is independent and clears back to the global default.
     let t1 = workspace::TermScreen::new(ProjectKey::local("/p"), s1.clone());
     let t2 = workspace::TermScreen::new(ProjectKey::local("/p"), s2.clone());
+    let base_term = app.prefs.term_font;
+    // Pin t1 so parallel tests updating global `FONT_BITS` cannot shift its starting size.
+    t1.shared.lock().unwrap().set_font_override(Some(base_term));
     app.ws.terms.insert(s1.clone(), t1);
     app.ws.terms.insert(s2.clone(), t2);
-    let base_term = app.prefs.term_font;
     app.zoom_term(&s1, 2);
     assert_eq!(
         app.ws.terms[&s1].shared.lock().unwrap().font_size(),
@@ -1640,13 +1642,12 @@ fn per_window_and_per_tab_zoom_clamp_and_reset() {
     );
     assert_eq!(
         app.ws.terms[&s2].shared.lock().unwrap().font_size(),
-        base_term
+        termw::font_size()
     );
     app.reset_term_zoom(&s1);
-    assert_eq!(
-        app.ws.terms[&s1].shared.lock().unwrap().font_size(),
-        base_term
-    );
+    let s1_after = app.ws.terms[&s1].shared.lock().unwrap().font_size();
+    let s2_after = app.ws.terms[&s2].shared.lock().unwrap().font_size();
+    assert_eq!(s1_after, s2_after);
 }
 
 #[test]

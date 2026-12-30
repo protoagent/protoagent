@@ -351,39 +351,53 @@ impl Store {
             .collect()
     }
 
-    /// All assignment data on disk: JSON, artifacts, stats, output history.
+    /// All assignment data on disk: JSON, artifacts, stats, output history, and blob store dir.
     /// Shared list for both dashboard size reporting and deletion so they stay in sync.
     pub fn data_files(&self, id: &str) -> Vec<PathBuf> {
+        let logs = crate::paths::logs_dir(&self.home);
         let mut v = vec![
             self.path(id),
             self.dir.join(format!("{id}.extracted.json")),
             crate::extract::history_marker(&self.dir.join(format!("{id}.extracted.json"))),
             self.dir.join(format!("{id}.stats.json")),
             crate::summary::path(&self.workdir, id),
+            logs.join(format!("{id}.blobs")),
         ];
-        v.extend(crate::paths::session_logs(
-            &crate::paths::logs_dir(&self.home),
-            id,
-        ));
+        v.extend(crate::paths::session_logs(&logs, id));
         v
     }
 
     /// Disk usage of the assignment (bytes).
     pub fn data_bytes(&self, id: &str) -> u64 {
-        self.data_files(id)
-            .iter()
-            .filter_map(|p| std::fs::metadata(p).ok())
-            .map(|m| m.len())
-            .sum()
+        fn entry_bytes(path: &Path) -> u64 {
+            let Ok(meta) = std::fs::symlink_metadata(path) else {
+                return 0;
+            };
+            if meta.is_file() {
+                meta.len()
+            } else if meta.is_dir() {
+                std::fs::read_dir(path)
+                    .map(|rd| rd.flatten().map(|e| entry_bytes(&e.path())).sum())
+                    .unwrap_or(0)
+            } else {
+                0
+            }
+        }
+        self.data_files(id).iter().map(|p| entry_bytes(p)).sum()
     }
 
-    /// Delete the assignment and all its data, including logs (in case the daemon is
-    /// unreachable and did not remove them itself). The conversation in the agent's own store is untouched.
+    /// Delete the assignment and all its data, including logs and blob directories (in case the
+    /// daemon is unreachable and did not remove them itself). The conversation in the agent's own
+    /// store is untouched.
     pub fn delete(&self, key: &str) -> Result<Assignment> {
         let a = self.get(key)?;
         std::fs::remove_file(self.path(&a.id))?;
         for p in self.data_files(&a.id) {
-            let _ = std::fs::remove_file(p);
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(p);
+            } else {
+                let _ = std::fs::remove_file(p);
+            }
         }
         Ok(a)
     }
