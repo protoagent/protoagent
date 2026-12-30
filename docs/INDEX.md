@@ -31,7 +31,10 @@ depend on `daemon`.
 - `agent.rs` — CLI agent families (`AgentKind`) and their domain capabilities (`AgentCaps`)
 - `backend/` — static `&'static dyn AgentBackend` facade and sub-traits (`CliAdapter`, `ConversationStore`, `MoveBundle`, `TranscriptAdapter`, `HeadlessProtocol`, `HookAdapter`) per agent family (`claude`, `agy`, `codex`, `opencode`, `acp`, `generic`)
 - `acp.rs` — minimal pre-spawn ACP profile config (`AcpProfileCfg`), unconditional defensive normalizers, and turn-level `LoadReconciler`
-- `driver/` — Sans-I/O headless session driver trait (`SessionDriver`), `DriverError`, shared primitives (`common.rs`: `LineSplitter`, `RpcCorrelationTable`, `DeltaCoalescer`, `TurnFingerprinter`, `BlobSpillPolicy`), and `AcpDriver` (`acp.rs`)
+- `driver/` — Sans-I/O headless session driver trait (`SessionDriver`), `DriverError`, shared primitives (`common.rs`: `LineSplitter`, `RpcCorrelationTable`, `DeltaCoalescer`, `TurnFingerprinter`, `BlobSpillPolicy`), `AcpDriver` (`acp.rs`), and TDD-safe `LoopDetector` / `TurnErrorKind` classifier (`guard.rs`)
+- `pricing.rs` — model pricing catalog (`PricingCatalog`, `PricingRate`), inclusive-input subtraction, and scope-aware `UsageAggregator` for canonical `TokenUsage`
+- `policy.rs` — allowlist-first semantic `PermissionPolicy` / `PolicyVerdict` reusing `activity::read_only`
+- `handoff.rs` — cross-agent `PortableHandoff` builder with `max_bytes` priority truncation and raw `ThoughtDelta` stripping
 - `profiles.rs` — agent profiles (TOML, layers); `roles.rs` — project roles (`roles.json`); `project_config/` (`mod`, `cache`, `scan`, `edit`) — 5-category agent configuration scanner, multi-file skill bundles, reference resolver, and write-only `.env.proto` integrations
 - `detect/` — agent session id detection, history and live sessions (`claude`, `agy`, `codex`, `opencode`, `live`); `extract/` (`mod`, `pty`, `transcript`, `merge`) — artifacts from output (ANSI-strip + regex + OSC 8/9/99/777/7501)
 - `activity/` — Claude, `agy`, and Codex transcripts by turns and notable steps (Activity tab), plus `pricing.rs` (model token pricing estimates); `summary.rs` — session summaries

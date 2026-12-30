@@ -286,12 +286,12 @@ impl AcpDriver {
                 .and_then(Value::as_str)
                 .unwrap_or("unknown error")
                 .to_string();
-            let auth_match = self
-                .cfg
-                .auth_matchers
-                .iter()
-                .any(|m| m.matches(code, &message))
-                || (code == -32000 && err.get("data").and_then(|d| d.get("authMethods")).is_some());
+            let data_str = err.get("data").and_then(Value::as_str);
+            let auth_match =
+                self.cfg.auth_matchers.iter().any(|m| {
+                    m.matches(code, &message) || data_str.is_some_and(|d| m.matches(code, d))
+                }) || (code == -32000
+                    && err.get("data").and_then(|d| d.get("authMethods")).is_some());
             if auth_match {
                 let auth_methods = err.get("data").map(parse_auth_methods).unwrap_or_default();
                 if matches!(pending, PendingRpc::SessionLoad) {

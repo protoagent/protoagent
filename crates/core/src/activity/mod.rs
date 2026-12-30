@@ -855,7 +855,7 @@ fn explore(steps: &mut Vec<Step>, file: Option<&str>) -> Option<usize> {
 }
 
 /// ponytail: a word list, not a shell parser; an unknown program counts as a command.
-pub(super) fn read_only(cmd: &str) -> bool {
+pub fn read_only(cmd: &str) -> bool {
     const READS: [&str; 14] = [
         "cat", "sed", "grep", "rg", "ls", "head", "tail", "wc", "find", "jq", "echo", "pwd",
         "stat", "du",
