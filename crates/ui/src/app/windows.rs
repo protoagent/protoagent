@@ -36,14 +36,15 @@ pub(crate) fn settings() -> window::Settings {
     window::Settings {
         size: iced::Size::new(900.0, 640.0),
         exit_on_close_request: false,
-        ..crate::app::window_settings()
+        // Group windows do not render the app header, so keep the standard macOS titlebar.
+        ..crate::app::window_settings(false)
     }
 }
 
 impl App {
     /// The main window at start.
     pub(crate) fn open_main() -> Task<Msg> {
-        let (_, open) = window::open(crate::app::window_settings());
+        let (_, open) = window::open(crate::app::window_settings(true));
         open.map(|id| Msg::Window(WindowMsg::MainOpened(id)))
     }
 

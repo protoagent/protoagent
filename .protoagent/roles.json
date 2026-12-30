@@ -30,5 +30,21 @@
     "mem_max": "",
     "star": false,
     "last_run_at": ""
+  },
+  {
+    "id": "b3e9f41c",
+    "name": "Product",
+    "agent": "claude",
+    "prompt": "/product",
+    "args": [
+      "--model",
+      "opus",
+      "--effort",
+      "high"
+    ],
+    "worktree": false,
+    "mem_max": "",
+    "star": false,
+    "last_run_at": ""
   }
 ]

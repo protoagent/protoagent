@@ -11,6 +11,7 @@ for mandatory rules, and [`../CLAUDE.md`](../CLAUDE.md) for engineering lessons.
 | Bug fix, small issue, local refactor | **Track A** — GitHub Issue / `Issue Loop` or direct worktree PR | No | `PR Merger` or human |
 | Cross-crate feature, new subsystem, wire-protocol change, multi-PR epic | **Track B** — `/epic-spec` (`Clarify -> spec.md + contract.json -> Analyze -> Waves -> Close-out`) | Yes | `PR Merger` (per wave) or human |
 | UI improvement, visual defect, new screen | **Track C** — `Designer` role / `/design` + snapshot baselines | Only for multi-PR UI epics | `PR Merger` (after PNG check) or human |
+| Product strategy, UX audit, feature evaluation, backlog prioritization | `Product` role / `/product` (hands off to `/design`, `/epic-spec`, or Track A) | Feeds into `/epic-spec` when needed | Human (product docs / `.claude/skills/`) |
 | PR verification and merging | **Track D** — `PR Merger` role (`/pr-merger`) | No | Human only for `.claude/skills/`, `.protoagent/hooks/`, `scripts/arch-check.sh`, `crates/ui/clippy.toml`, `skill/*-lessons` |
 
 ## 2. Track Details
@@ -61,6 +62,7 @@ Lifecycle:
 - **`Issue Loop`** — autonomous GitHub issue solver (`/loop 15m /issue-loop`, reflection Stop hook).
 - **`PR Merger`** — autonomous local PR verifier and merger (`/loop 15m /pr-merger`, reflection Stop hook).
 - **`Designer`** — interactive UI design workflow (`/design`).
+- **`Product`** — interactive product strategy, UX audit, and feature prioritization workflow (`/product`).
 - **`Release`** — automated end-to-end release preparation and publication workflow (`/release`; `--draft` pauses before merge/tag).
 
 ### Skills (`.claude/skills/`)
@@ -71,6 +73,7 @@ Lifecycle:
 - **`/release`** — prepare, verify, merge, tag, and publish a release end-to-end: collect `CHANGELOG.md` since the last tag, bump version (patch by default or as specified), open and merge the release PR, tag the exact merge commit, monitor `release.yml`, publish GitHub Release notes, and verify/update the website. Pass `--draft` to pause for manual review before merging and tagging.
 - **`/rust-engineer`** — default role for writing and reviewing Rust code across `issue-loop`, `pr-merger`, `design`, `epic-spec`, and `CLAUDE.md`. Where generic guidance differs from project rules (no `tokio` outside `crates/ui`, `lock().unwrap()` stays), `ARCHITECTURE.md` and `CLAUDE.md` win.
 - **`/design`** — snapshot-driven UI design iteration.
+- **`/product`** — product success & end-to-end UX expert (audits on UI snapshots/CLI/docs, competitive benchmarking, feature triage, and handoffs to `/design`, `/epic-spec`, and `/rust-engineer`).
 
 ### Hooks (`.protoagent/hooks/`)
 - **`reflect.py`** (`reflect.json`) — Stop hook for loop roles requiring a `Reflection:` line before ending a pass.
