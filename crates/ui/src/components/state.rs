@@ -25,6 +25,11 @@ const MARK_STOPPED: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="
 
 /// `MARK` px mark
 pub fn mark<'a, M: 'a>(kind: MarkKind) -> Element<'a, M> {
+    mark_sized(kind, MARK)
+}
+
+/// StateMark rendered at an explicit square pixel size.
+pub fn mark_sized<'a, M: 'a>(kind: MarkKind, size: f32) -> Element<'a, M> {
     use SessionState::*;
     let src = match kind {
         MarkKind::Ok => MARK_OK,
@@ -36,14 +41,18 @@ pub fn mark<'a, M: 'a>(kind: MarkKind) -> Element<'a, M> {
         MarkKind::State(Stopped) => MARK_STOPPED,
     };
     svg(svg::Handle::from_memory(src.as_bytes()))
-        .width(MARK)
-        .height(MARK)
+        .width(size)
+        .height(size)
         .style(|_, _| svg::Style { color: None })
         .into()
 }
 
 pub fn state_mark<'a, M: 'a>(s: SessionState) -> Element<'a, M> {
     mark(MarkKind::State(s))
+}
+
+pub fn state_mark_sized<'a, M: 'a>(s: SessionState, size: f32) -> Element<'a, M> {
+    mark_sized(MarkKind::State(s), size)
 }
 
 /// Small green checkmark (`OK` hue) for healthy capability indicators like `gh`.

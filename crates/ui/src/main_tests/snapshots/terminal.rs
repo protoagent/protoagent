@@ -10,7 +10,23 @@ fn pane_head() {
     app.ws.terms.insert(s.clone(), t);
     check_el(
         "pane-head",
-        (1000.0, 44.0),
+        (1000.0, 48.0),
+        views::terminal::pane_head(&app, &s),
+    );
+}
+
+/// Colour-tagged terminal pane header: 28px state mark, 3px left tag bar, 7% tint, project & node chips.
+#[test]
+fn pane_head_tagged() {
+    let mut app = live(Screen::Terminal);
+    let (p, s) = busiest(&app);
+    let mut t = workspace::TermScreen::new(p, s.clone());
+    t.conn = termworker::Conn::Connected;
+    app.ws.terms.insert(s.clone(), t);
+    app.rail.tab_colors.insert(s.clone(), 3); // blue
+    check_el(
+        "pane-head-tagged",
+        (1000.0, 48.0),
         views::terminal::pane_head(&app, &s),
     );
 }
