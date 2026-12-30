@@ -108,6 +108,7 @@ impl App {
                 self.keys.cmd_held = m.command() || m.control();
                 self.keys.ctrl_held = m.control();
                 self.keys.alt_held = m.alt();
+                self.keys.zoom_mod_held = m.contains(self.keys.map.mouse_mods());
                 Task::none()
             }
             ViewMsg::WindowFocused(on) => {

@@ -3,7 +3,7 @@
 //! top keeps input, the hover link and the scrollbar.
 
 use super::frame::{Run, Snapshot};
-use super::{cell_h, cell_w, font_size, TermShared, BG, PAD_X, PAD_Y};
+use super::{TermShared, BG, PAD_X, PAD_Y};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::CursorShape;
@@ -48,10 +48,12 @@ pub struct Grid {
     pub shared: Arc<Mutex<TermShared>>,
 }
 
+type CachedFrame = (u64, Size, u32, Arc<Frame>);
+
 /// Frame of the last content generation: redraws without new output reuse it.
 #[derive(Default)]
 pub struct GridState {
-    cached: RefCell<Option<(u64, Size, Arc<Frame>)>>,
+    cached: RefCell<Option<CachedFrame>>,
     snapshot: RefCell<Snapshot>,
 }
 
@@ -65,31 +67,40 @@ impl<M> shader::Program<M> for Grid {
         super::prof::add(&super::prof::LOCK_WAIT_NS, t_wait);
         let t_hold = std::time::Instant::now();
         let size = bounds.size();
+        let font = s.font_size();
+        let font_bits = font.to_bits();
+        let cw = s.cell_w();
+        let ch = s.cell_h();
+        let half_spacing = s.letter_spacing() / 2.0;
         let mut cached = st.cached.borrow_mut();
         let mut snapshot = st.snapshot.borrow_mut();
         let hit = cached
             .as_ref()
-            .filter(|(gen, sz, _)| *gen == s.gen && *sz == size)
-            .map(|(_, _, f)| Arc::clone(f));
+            .filter(|(gen, sz, fb, _)| *gen == s.gen && *sz == size && *fb == font_bits)
+            .map(|(_, _, _, f)| Arc::clone(f));
         let t_frame = std::time::Instant::now();
         if hit.is_none() {
-            snapshot.capture(&s, s.rows().min((size.height / cell_h()) as usize + 1));
+            snapshot.capture(&s, s.rows().min((size.height / ch) as usize + 1));
         }
         let gen = s.gen;
-        let cursor = cursor(&s);
+        let cursor = cursor(&s, cw, ch);
         let pane = Arc::as_ptr(&self.shared) as usize;
         super::prof::add(&super::prof::LOCK_HOLD_NS, t_hold);
         drop(s);
         let frame = hit.unwrap_or_else(|| {
-            let f = Arc::new(build_frame(&snapshot, size));
+            let f = Arc::new(build_frame(&snapshot, size, cw, ch));
             super::prof::add(&super::prof::FRAME_NS, t_frame);
             super::prof::FRAMES.fetch_add(1, super::prof::R);
-            *cached = Some((gen, size, Arc::clone(&f)));
+            *cached = Some((gen, size, font_bits, Arc::clone(&f)));
             f
         });
         GridPrimitive {
             pane,
             gen,
+            font,
+            cw,
+            ch,
+            half_spacing,
             frame,
             cursor,
         }
@@ -138,23 +149,20 @@ fn style_of(run: &Run) -> Style {
 }
 
 /// Rects of a finished run: background, then underline and strikeout.
-fn push_run_rects(f: &mut Frame, row: usize, run: &Run) {
-    let y = PAD_Y + row as f32 * cell_h();
-    let w = run.len as f32 * cell_w();
-    let x = PAD_X + run.col as f32 * cell_w();
+fn push_run_rects(f: &mut Frame, row: usize, run: &Run, cw: f32, ch: f32) {
+    let y = PAD_Y + row as f32 * ch;
+    let w = run.len as f32 * cw;
+    let x = PAD_X + run.col as f32 * cw;
     if run.bg != BG {
         f.rects.push(Rect {
             x,
             y,
             w,
-            h: cell_h(),
+            h: ch,
             color: run.bg,
         });
     }
-    for (on, dy) in [
-        (run.underline, cell_h() - 3.0),
-        (run.strike, cell_h() / 2.0),
-    ] {
+    for (on, dy) in [(run.underline, ch - 3.0), (run.strike, ch / 2.0)] {
         if on {
             f.rects.push(Rect {
                 x,
@@ -167,7 +175,7 @@ fn push_run_rects(f: &mut Frame, row: usize, run: &Run) {
     }
 }
 
-fn build_frame(snap: &Snapshot, size: Size) -> Frame {
+fn build_frame(snap: &Snapshot, size: Size, cw: f32, ch: f32) -> Frame {
     let mut f = Frame::default();
     f.glyphs.reserve(snap.cells.len());
     f.rects.push(Rect {
@@ -181,7 +189,7 @@ fn build_frame(snap: &Snapshot, size: Size) -> Frame {
     for cell in &snap.cells {
         let row = (cell.point.line.0 + snap.display_offset) as usize;
         if let Some((r, run)) = open.filter(|(r, _)| *r != row) {
-            push_run_rects(&mut f, r, &run);
+            push_run_rects(&mut f, r, &run, cw, ch);
             open = None;
         }
         // a wide char (CJK, emoji) takes two cells; the spacer only widens its run
@@ -198,7 +206,7 @@ fn build_frame(snap: &Snapshot, size: Size) -> Frame {
             Some((_, run)) if run.joins(&next) => run.len += 1,
             _ => {
                 if let Some((r, run)) = open {
-                    push_run_rects(&mut f, r, &run);
+                    push_run_rects(&mut f, r, &run, cw, ch);
                 }
                 open = Some((row, next));
             }
@@ -207,14 +215,14 @@ fn build_frame(snap: &Snapshot, size: Size) -> Frame {
             f.glyphs.push(Glyph {
                 c,
                 style: style_of(&next),
-                x: PAD_X + next.col as f32 * cell_w(),
-                y: PAD_Y + row as f32 * cell_h(),
+                x: PAD_X + next.col as f32 * cw,
+                y: PAD_Y + row as f32 * ch,
                 color: next.fg,
             });
         }
     }
     if let Some((r, run)) = open {
-        push_run_rects(&mut f, r, &run);
+        push_run_rects(&mut f, r, &run, cw, ch);
     }
     f
 }
@@ -222,7 +230,7 @@ fn build_frame(snap: &Snapshot, size: Size) -> Frame {
 /// Port of the canvas `draw_cursor`: DECSCUSR shapes, hollow when the pane is unfocused,
 /// the glyph under a block cursor in the background color.
 /// Blinking shapes draw steady: a blink timer would repaint the whole window twice a second.
-fn cursor(s: &TermShared) -> Cursor {
+fn cursor(s: &TermShared, cw: f32, ch: f32) -> Cursor {
     let mut out = Cursor::default();
     let Some(term) = s.term() else {
         return out;
@@ -241,23 +249,20 @@ fn cursor(s: &TermShared) -> Cursor {
     if shape == CursorShape::Hidden || row < 0 || row as usize >= s.rows() {
         return out;
     }
-    let (x, y) = (
-        PAD_X + point.column.0 as f32 * cell_w(),
-        PAD_Y + row as f32 * cell_h(),
-    );
+    let (x, y) = (PAD_X + point.column.0 as f32 * cw, PAD_Y + row as f32 * ch);
     let c = crate::theme::FG;
     let rect = |x, y, w, h, color| Rect { x, y, w, h, color };
     match (shape, s.focused) {
-        (CursorShape::Beam, _) => out.push(&[rect(x, y, 2.0, cell_h(), c)]),
-        (CursorShape::Underline, _) => out.push(&[rect(x, y + cell_h() - 2.0, cell_w(), 2.0, c)]),
+        (CursorShape::Beam, _) => out.push(&[rect(x, y, 2.0, ch, c)]),
+        (CursorShape::Underline, _) => out.push(&[rect(x, y + ch - 2.0, cw, 2.0, c)]),
         (CursorShape::HollowBlock, _) | (_, false) => out.push(&[
-            rect(x, y, cell_w(), 1.0, c),
-            rect(x, y + cell_h() - 1.0, cell_w(), 1.0, c),
-            rect(x, y, 1.0, cell_h(), c),
-            rect(x + cell_w() - 1.0, y, 1.0, cell_h(), c),
+            rect(x, y, cw, 1.0, c),
+            rect(x, y + ch - 1.0, cw, 1.0, c),
+            rect(x, y, 1.0, ch, c),
+            rect(x + cw - 1.0, y, 1.0, ch, c),
         ]),
         _ => {
-            out.push(&[rect(x, y, cell_w(), cell_h(), Color { a: 0.85, ..c })]);
+            out.push(&[rect(x, y, cw, ch, Color { a: 0.85, ..c })]);
             let ch = term.grid()[point].c;
             if ch != ' ' && ch != '\0' {
                 out.glyph = Some(Glyph {
@@ -278,6 +283,10 @@ pub struct GridPrimitive {
     /// panes share the pipeline and atlas; each one has its own instance buffers
     pane: usize,
     gen: u64,
+    font: f32,
+    cw: f32,
+    ch: f32,
+    half_spacing: f32,
     frame: Arc<Frame>,
     /// rebuilt every draw: blinking must not invalidate the cached frame
     cursor: Cursor,

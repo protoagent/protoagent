@@ -276,6 +276,28 @@ impl App {
                 _ => None,
             }),
         ];
+        if self.keys.zoom_mod_held {
+            // Ctrl/Cmd + wheel outside a captured terminal widget zooms the active feed/editor tab or window
+            subs.push(iced::event::listen_with(|e, status, id| {
+                if status != iced::event::Status::Ignored {
+                    return None;
+                }
+                let iced::Event::Mouse(iced::mouse::Event::WheelScrolled { delta }) = e else {
+                    return None;
+                };
+                let y = match delta {
+                    iced::mouse::ScrollDelta::Lines { y, .. } => y,
+                    iced::mouse::ScrollDelta::Pixels { y, .. } => y,
+                };
+                if y.abs() < 0.01 {
+                    return None;
+                }
+                Some(Msg::Window(WindowMsg::ZoomWheel(
+                    id,
+                    if y > 0.0 { 1 } else { -1 },
+                )))
+            }));
+        }
         if self.dragging() {
             // a release a widget captured (the feed editor) misses the shell's `on_release`;
             // widgets' messages of the same event are handled first, so a drop still lands

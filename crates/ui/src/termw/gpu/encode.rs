@@ -142,17 +142,17 @@ impl shader::Primitive for GridPrimitive {
             self.gen,
             [bounds.x, bounds.y, bounds.width, bounds.height].map(f32::to_bits),
             scale.to_bits(),
-            font_size().to_bits(),
+            self.font.to_bits(),
         );
-        let (sk, _) = p.atlas_for(scale);
+        let (sk, _) = p.atlas_for(scale, self.font);
         let geo = Geo {
             scale,
             origin: (bounds.x * scale, bounds.y * scale),
             size: (bounds.width * scale, bounds.height * scale),
             linear: p.linear,
-            cw: cell_w(),
-            ch: cell_h(),
-            half_spacing: super::super::letter_spacing() / 2.0,
+            cw: self.cw,
+            ch: self.ch,
+            half_spacing: self.half_spacing,
         };
         let atlas = p.atlases.get_mut(&sk).expect("atlas inserted above");
         let epoch = atlas.epoch;
@@ -284,8 +284,8 @@ pub(super) struct PaneBufs {
     /// the cursor in its buffers, with the (bounds, scale, font) and atlas epoch they were
     /// built for: an unchanged cursor is not uploaded again on every draw
     pub(super) cursor_drawn: Option<(Cursor, [u32; 4], u32, u32, u64)>,
-    /// quantized DPI scale bucket whose atlas matches the current glyph UVs
-    pub(super) scale_key: u16,
+    /// quantized DPI scale + font bucket whose atlas matches the current glyph UVs
+    pub(super) scale_key: AtlasKey,
     pub(super) atlas_epoch: u64,
     /// drawn since the last trim; closed panes free their buffers
     pub(super) used: bool,
@@ -316,7 +316,7 @@ impl PaneBufs {
             cursor_glyph_count: 0,
             key: None,
             cursor_drawn: None,
-            scale_key: 0,
+            scale_key: (0, 0),
             atlas_epoch: 0,
             used: false,
         }

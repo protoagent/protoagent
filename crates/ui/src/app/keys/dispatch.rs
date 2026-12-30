@@ -57,6 +57,14 @@ impl App {
             Action::OpenSettings => Some(Msg::Modal(ModalMsg::OpenSettings)),
             Action::ToggleRail => Some(Msg::Layout(LayoutMsg::ToggleRail)),
             Action::ToggleFiles => Some(Msg::Files(FilesMsg::Toggle)),
+            Action::ZoomIn => Some(Msg::Window(WindowMsg::ZoomFocused(1))),
+            Action::ZoomOut => Some(Msg::Window(WindowMsg::ZoomFocused(-1))),
+            Action::ZoomReset => Some(Msg::Window(WindowMsg::ZoomResetFocused)),
+            Action::WindowZoomIn => Some(Msg::Window(WindowMsg::ZoomWindow(self.os.focused, 1))),
+            Action::WindowZoomOut => Some(Msg::Window(WindowMsg::ZoomWindow(self.os.focused, -1))),
+            Action::WindowZoomReset => {
+                Some(Msg::Window(WindowMsg::ZoomResetWindow(self.os.focused)))
+            }
             Action::SplitRight => Some(Msg::Pane(PaneMsg::Split(Axis::Vertical))),
             Action::SplitDown => Some(Msg::Pane(PaneMsg::Split(Axis::Horizontal))),
             Action::ClosePane => Some(Msg::Pane(PaneMsg::Close(None))),

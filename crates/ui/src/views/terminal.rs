@@ -1159,7 +1159,7 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
             kind,
             &defaults,
             super::feed::FeedLook {
-                font: app.prefs.feed_font,
+                font: app.tab_feed_font(&t.session),
                 width: app.prefs.feed_width,
             },
             &app.keys.map,

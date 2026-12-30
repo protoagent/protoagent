@@ -228,7 +228,7 @@ impl Chord {
     pub(super) fn key_label(self, g: Glyphs) -> String {
         match self.key {
             KeyName::Char(c) => c.to_ascii_uppercase().to_string(),
-            KeyName::Digit => "1–0".into(),
+            KeyName::Digit => "1–9".into(),
             KeyName::Named(Named::Delete) if g == Glyphs::Mac => "⌦".into(),
             KeyName::Named(n) => NAMED
                 .iter()
@@ -238,15 +238,24 @@ impl Chord {
         }
     }
 
+    /// Whether Shift participates in matching/overlap for this chord.
+    /// Symbols like `?` are stored as the shifted character without `SHIFT`, whereas
+    /// zoom keys (`=`, `-`, `+`, `_`) distinguish shifted (`Ctrl+Shift+=`) from unshifted (`Ctrl+=`).
+    fn shift_matters(self) -> bool {
+        match self.key {
+            KeyName::Char(c) => c.is_ascii_alphanumeric() || matches!(c, '=' | '-' | '+' | '_'),
+            _ => true,
+        }
+    }
+
     /// The press is this chord: `Some(n)` with the digit's number for `Digit`, else 0.
     /// `typed` is the key with Shift applied: a symbol typed with Shift (`?`) does not name
     /// Shift in its chord.
     pub(super) fn matches(self, key: &Key, typed: &Key, m: Modifiers) -> Option<i32> {
-        let symbol = matches!(self.key, KeyName::Char(c) if !c.is_ascii_alphanumeric());
-        let mask = if symbol {
-            Modifiers::CTRL | Modifiers::ALT | Modifiers::LOGO
-        } else {
+        let mask = if self.shift_matters() {
             Modifiers::CTRL | Modifiers::ALT | Modifiers::LOGO | Modifiers::SHIFT
+        } else {
+            Modifiers::CTRL | Modifiers::ALT | Modifiers::LOGO
         };
         if m & mask != self.mods & mask {
             return None;
@@ -254,24 +263,34 @@ impl Chord {
         match self.key {
             KeyName::Digit => match key {
                 Key::Character(c) if c.len() == 1 => {
-                    c.parse::<i32>().ok().map(|d| if d == 0 { 10 } else { d })
+                    let ch = c.chars().next()?;
+                    ('1'..='9').contains(&ch).then(|| (ch as u8 - b'0') as i32)
                 }
                 _ => None,
             },
             KeyName::Named(n) => (*key == Key::Named(n)).then_some(0),
-            KeyName::Char(want) => [key, typed]
-                .iter()
-                .any(|k| matches!(k, Key::Character(c) if c.to_lowercase() == want.to_string()))
-                .then_some(0),
+            KeyName::Char(want) => {
+                let s = want.to_string();
+                let keys: &[&Key] = if self.mods.contains(Modifiers::SHIFT) && self.shift_matters()
+                {
+                    // match unmodified base key (`=`, `-`, `0`) when Shift is explicit so
+                    // `Ctrl+Shift+=` (typed `+`) does not fall through or misread Shift
+                    &[key]
+                } else {
+                    &[key, typed]
+                };
+                keys.iter()
+                    .any(|k| matches!(k, Key::Character(c) if c.to_lowercase() == s))
+                    .then_some(0)
+            }
         }
     }
 
     /// Some press matches both chords (the same rules as `matches`). Shifted symbol pairs
     /// (`/` and `?`) depend on the layout and are not seen.
     pub fn overlaps(self, other: Chord) -> bool {
-        let symbol = |c: Chord| matches!(c.key, KeyName::Char(ch) if !ch.is_ascii_alphanumeric());
         let mut mask = Modifiers::CTRL | Modifiers::ALT | Modifiers::LOGO;
-        if !symbol(self) && !symbol(other) {
+        if self.shift_matters() && other.shift_matters() {
             mask |= Modifiers::SHIFT;
         }
         if self.mods & mask != other.mods & mask {
@@ -279,7 +298,7 @@ impl Chord {
         }
         match (self.key, other.key) {
             (KeyName::Digit, KeyName::Char(c)) | (KeyName::Char(c), KeyName::Digit) => {
-                c.is_ascii_digit()
+                ('1'..='9').contains(&c)
             }
             (x, y) => x == y,
         }

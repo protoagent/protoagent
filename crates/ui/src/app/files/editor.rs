@@ -128,6 +128,8 @@ pub struct TextDoc {
     pub lsp_root: Option<String>,
     /// Hover tooltip & completion menu state for the attached local LSP server.
     pub lsp_overlay: LspOverlayState,
+    /// Per-tab font size override (logical px, `11.0..=22.0`); `None` follows `prefs.editor.font_size`.
+    pub font_override: Option<f32>,
 }
 
 impl std::fmt::Debug for TextDoc {
@@ -188,7 +190,7 @@ impl TextDoc {
         editor.set_virtual_text_enabled(true);
         editor.set_wrap_enabled(is_markdown);
         editor.set_vim_enabled(prefs.vim_default);
-        apply_prefs_to_editor(&mut editor, prefs);
+        apply_prefs_to_editor(&mut editor, prefs, None);
         editor.mark_saved();
 
         let diagnostics = validate_config(path, text);
@@ -244,6 +246,7 @@ impl TextDoc {
             lsp_server: None,
             lsp_root: None,
             lsp_overlay: LspOverlayState::new(),
+            font_override: None,
         }
     }
 
@@ -280,7 +283,7 @@ impl TextDoc {
 
     /// Re-applies live [`crate::persist::EditorPrefs`] to this editor instance.
     pub fn apply_prefs(&mut self, prefs: &crate::persist::EditorPrefs) {
-        apply_prefs_to_editor(&mut self.editor, prefs);
+        apply_prefs_to_editor(&mut self.editor, prefs, self.font_override);
     }
 
     pub fn is_dirty(&self) -> bool {

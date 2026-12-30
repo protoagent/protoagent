@@ -66,6 +66,8 @@ pub struct KeysUi {
     pub ctrl_held: bool,
     /// Alt (Option on macOS) is held: opens a PR in the built-in viewer on click
     pub alt_held: bool,
+    /// The configured zoom/mouse modifier (`keys.map.mouse_mods()`, Ctrl on Linux / Cmd on macOS) is held
+    pub zoom_mod_held: bool,
 }
 
 /// A chord being captured in Settings: the action and the slot it replaces (`None` adds one).

@@ -108,6 +108,12 @@ actions! {
     OpenSettings = "open_settings",
     ToggleRail = "toggle_rail",
     ToggleFiles = "toggle_files",
+    ZoomIn = "zoom_in",
+    ZoomOut = "zoom_out",
+    ZoomReset = "zoom_reset",
+    WindowZoomIn = "window_zoom_in",
+    WindowZoomOut = "window_zoom_out",
+    WindowZoomReset = "window_zoom_reset",
     SplitRight = "split_right",
     SplitDown = "split_down",
     ClosePane = "close_pane",
@@ -156,6 +162,12 @@ impl Action {
             OpenSettings => "settings & shortcuts",
             ToggleRail => "show / hide sessions rail",
             ToggleFiles => "show / hide file browser",
+            ZoomIn => "zoom in tab (or window)",
+            ZoomOut => "zoom out tab (or window)",
+            ZoomReset => "reset zoom of tab (or window)",
+            WindowZoomIn => "zoom in window",
+            WindowZoomOut => "zoom out window",
+            WindowZoomReset => "reset window zoom",
             SplitRight => "split pane right",
             SplitDown => "split pane down",
             ClosePane => "close pane (agent keeps running)",
@@ -180,7 +192,8 @@ impl Action {
             PickAnswer | SendReply => Group::Peek,
             Merge | Review | SendCiLog | OpenPr => Group::Pr,
             NewTerminal | NewSession | Projects | Search | StartRun | KeySheet => Group::App,
-            OpenSettings | ToggleRail | ToggleFiles => Group::Window,
+            OpenSettings | ToggleRail | ToggleFiles | ZoomIn | ZoomOut | ZoomReset
+            | WindowZoomIn | WindowZoomOut | WindowZoomReset => Group::Window,
             SplitRight | SplitDown | ClosePane | TabNext | TabPrev | FocusLeft | FocusRight
             | FocusUp | FocusDown | SessionNextGlobal | SessionPrevGlobal | Copy | Paste => {
                 Group::Panes
@@ -192,7 +205,8 @@ impl Action {
     pub fn ctxs(self) -> &'static [Ctx] {
         match self {
             SessionByNumber | NextNeedsMe | PrevNeedsMe | Queue | SessionPrs | ToggleInspector
-            | NewTerminal | NewSession | Projects | Search => EVERYWHERE,
+            | NewTerminal | NewSession | Projects | Search | ZoomIn | ZoomOut | ZoomReset
+            | WindowZoomIn | WindowZoomOut | WindowZoomReset => EVERYWHERE,
             SessionPrev | SessionNext | Close | KeySheet => OFF_TERMINAL,
             OpenPeek | OpenTerminal => ON_SCREEN,
             // the Pipelines tab; its editor reads the key itself, also in a workspace tab
@@ -242,6 +256,12 @@ impl Action {
             OpenSettings => &["Ctrl+,"],
             ToggleRail => &["Ctrl+B"],
             ToggleFiles => &["Ctrl+Shift+F"],
+            ZoomIn => &["Ctrl+=", "Ctrl++"],
+            ZoomOut => &["Ctrl+-"],
+            ZoomReset => &["Ctrl+0"],
+            WindowZoomIn => &["Ctrl+Shift+="],
+            WindowZoomOut => &["Ctrl+Shift+-"],
+            WindowZoomReset => &["Ctrl+Shift+0"],
             // Warp layout (Linux): Ctrl+Shift+D/E split, W closes the pane
             SplitRight => &["Ctrl+Shift+D"],
             SplitDown => &["Ctrl+Shift+E"],

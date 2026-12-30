@@ -20,7 +20,7 @@ fn at(key: Key, m: Modifiers, ctx: Ctx) -> Option<Hit> {
 
 /// Every key and modifier combination worth probing.
 fn probes() -> Vec<(Key, Modifiers)> {
-    let mut keys: Vec<Key> = "abcdefghijklmnopqrstuvwxyz0123456789?,./"
+    let mut keys: Vec<Key> = "abcdefghijklmnopqrstuvwxyz0123456789?,./=-+"
         .chars()
         .map(|c| ch(&c.to_string()))
         .collect();
@@ -267,7 +267,7 @@ fn parse_forms() {
 fn labels_keep_the_b4_look() {
     let k = linux();
     assert_eq!(k.label(NextNeedsMe), "Ctrl ⇧ J");
-    assert_eq!(k.label(SessionByNumber), "Ctrl 1–0");
+    assert_eq!(k.label(SessionByNumber), "Ctrl 1–9");
     assert_eq!(k.label(KeySheet), "?");
     assert_eq!(k.label(OpenSettings), "Ctrl ,");
     assert_eq!(k.pair_label(SessionPrev, SessionNext), "Alt ↑↓");
@@ -482,7 +482,23 @@ fn remapped_keys() {
     assert_eq!(at(ch("t"), c, InTerm), h(NewTerminal, 0));
     assert_eq!(at(ch("i"), c, InTerm), h(ToggleInspector, 0));
     assert_eq!(at(ch("p"), c, InScreen), h(Search, 0));
-    assert_eq!(at(ch("0"), c, InScreen), h(SessionByNumber, 10));
+    assert_eq!(at(ch("0"), c, InScreen), h(ZoomReset, 0));
+    assert_eq!(at(ch("9"), c, InScreen), h(SessionByNumber, 9));
+    assert_eq!(at(ch("="), c, InTerm), h(ZoomIn, 0));
+    assert_eq!(at(ch("+"), c, InTerm), h(ZoomIn, 0));
+    assert_eq!(at(ch("-"), c, InTerm), h(ZoomOut, 0));
+    assert_eq!(
+        linux().hit(&ch("="), &ch("+"), cs, InTerm),
+        h(WindowZoomIn, 0)
+    );
+    assert_eq!(
+        linux().hit(&ch("-"), &ch("_"), cs, InTerm),
+        h(WindowZoomOut, 0)
+    );
+    assert_eq!(
+        linux().hit(&ch("0"), &ch(")"), cs, InTerm),
+        h(WindowZoomReset, 0)
+    );
     assert_eq!(at(ch("J"), cs, InTerm), h(NextNeedsMe, 0));
     for ctx in CTXS {
         assert_eq!(at(ch("Q"), cs, ctx), h(Queue, 0));

@@ -118,6 +118,7 @@ impl App {
             win => {
                 self.ws.merge_into_main(win);
                 self.os.open.remove(&id);
+                self.window_scales.remove(&win);
                 if self.os.focused == win {
                     self.os.focused = Win::Main;
                 }
@@ -142,6 +143,7 @@ impl App {
             .collect();
         for id in &gone {
             self.os.open.remove(id);
+            self.window_scales.remove(&Win::Os(*id));
             if self.os.focused == Win::Os(*id) {
                 self.os.focused = Win::Main;
             }

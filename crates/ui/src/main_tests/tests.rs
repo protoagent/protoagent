@@ -1577,3 +1577,59 @@ fn tab_colors_are_scoped_per_node_and_color_saved_does_not_flicker() {
     assert!(!app.rail.tab_colors.contains_key(&s2));
     assert!(!app.rail.tab_colors_cleared.contains_key(&s2));
 }
+
+#[test]
+fn per_window_and_per_tab_zoom_clamp_and_reset() {
+    let mut app = App::default();
+    let base_scale = app.prefs.scale;
+    let main_win = workspace::Win::Main;
+    let aux_win = workspace::Win::Os(iced::window::Id::unique());
+
+    // Per-window scale is independent, clamped to 0.8..=2.0, and cleared at prefs.scale.
+    app.zoom_window(main_win, 2);
+    assert!((app.window_scale(main_win) - (base_scale + 0.20)).abs() < 1e-6);
+    assert!((app.window_scale(aux_win) - base_scale).abs() < 1e-6);
+    app.zoom_window(main_win, 50);
+    assert!((app.window_scale(main_win) - 2.0).abs() < 1e-6);
+    app.zoom_window(aux_win, -50);
+    assert!((app.window_scale(aux_win) - 0.8).abs() < 1e-6);
+    app.reset_window_zoom(main_win);
+    assert!(!app.window_scales.contains_key(&main_win));
+    assert!((app.window_scale(main_win) - base_scale).abs() < 1e-6);
+
+    // Per-tab feed font is independent, clamped to 11..=22, and cleared at prefs.feed_font.
+    let s1 = SessionKey::local("s1");
+    let s2 = SessionKey::local("s2");
+    let base_feed = app.prefs.feed_font;
+    app.zoom_feed(&s1, 2);
+    assert_eq!(app.tab_feed_font(&s1), (base_feed + 2.0).clamp(11.0, 22.0));
+    assert_eq!(app.tab_feed_font(&s2), base_feed);
+    app.zoom_feed(&s1, 50);
+    assert_eq!(app.tab_feed_font(&s1), 22.0);
+    app.zoom_feed(&s1, -50);
+    assert_eq!(app.tab_feed_font(&s1), 11.0);
+    app.reset_feed_zoom(&s1);
+    assert!(!app.tab_feed_fonts.contains_key(&s1));
+    assert_eq!(app.tab_feed_font(&s1), base_feed);
+
+    // Per-tab terminal font is independent and clears back to prefs.term_font.
+    let t1 = workspace::TermScreen::new(ProjectKey::local("/p"), s1.clone());
+    let t2 = workspace::TermScreen::new(ProjectKey::local("/p"), s2.clone());
+    app.ws.terms.insert(s1.clone(), t1);
+    app.ws.terms.insert(s2.clone(), t2);
+    let base_term = app.prefs.term_font;
+    app.zoom_term(&s1, 2);
+    assert_eq!(
+        app.ws.terms[&s1].shared.lock().unwrap().font_size(),
+        termw::font_clamp(base_term + 2.0)
+    );
+    assert_eq!(
+        app.ws.terms[&s2].shared.lock().unwrap().font_size(),
+        base_term
+    );
+    app.reset_term_zoom(&s1);
+    assert_eq!(
+        app.ws.terms[&s1].shared.lock().unwrap().font_size(),
+        base_term
+    );
+}

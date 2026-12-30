@@ -1,10 +1,11 @@
 use super::super::frame::{blend, color_of, SELECTION};
+use super::super::{cell_h, cell_w};
 use super::*;
 
 fn snapshot_frame(s: &TermShared, size: Size) -> Frame {
     let mut snap = Snapshot::default();
-    snap.capture(s, s.rows().min((size.height / cell_h()) as usize + 1));
-    build_frame(&snap, size)
+    snap.capture(s, s.rows().min((size.height / s.cell_h()) as usize + 1));
+    build_frame(&snap, size, s.cell_w(), s.cell_h())
 }
 
 /// The frame builder as it was under the lock: cells straight from the grid, runs with
@@ -209,7 +210,10 @@ fn a_taller_pty_shows_its_bottom() {
         !f.glyphs.iter().any(|g| g.c == 'T'),
         "the top row is cropped"
     );
-    assert!(cursor(&s).len > 0, "the cursor is in view");
+    assert!(
+        cursor(&s, s.cell_w(), s.cell_h()).len > 0,
+        "the cursor is in view"
+    );
 }
 
 #[test]
@@ -239,12 +243,12 @@ fn underline_is_a_rect() {
 fn block_cursor_shows_the_glyph_under_it() {
     let mut s = TermShared::new(20, 3);
     s.feed(b"ab\x1b[D"); // cursor back onto `b`
-    let c = cursor(&s);
+    let c = cursor(&s, s.cell_w(), s.cell_h());
     assert_eq!(c.len, 1);
     assert_eq!(c.glyph.map(|g| g.c), Some('b'));
     // unfocused pane: hollow outline, no glyph
     s.focused = false;
-    let c = cursor(&s);
+    let c = cursor(&s, s.cell_w(), s.cell_h());
     assert_eq!(c.len, 4);
     assert!(c.glyph.is_none());
 }
@@ -532,12 +536,12 @@ fn mixed_dpi_scales_keep_atlases_without_clearing() {
     assert_eq!(pipeline.atlas(2.0).expect("2.0 atlas").epoch, epoch_2);
 
     // Exceeding MAX_SCALE_ATLASES evicts the least-recently-used scale bucket.
-    for scale in [1.25_f32, 1.5, 1.75] {
-        let _ = pipeline.atlas_for(scale);
+    for scale in [1.25_f32, 1.5, 1.75, 2.25, 2.5, 2.75, 3.0] {
+        let _ = pipeline.atlas_for(scale, crate::termw::font_size());
     }
     assert!(pipeline.atlases.len() <= MAX_SCALE_ATLASES);
     assert!(pipeline.atlas(1.0).is_none(), "oldest scale 1.0 evicted");
-    assert!(pipeline.atlas(1.75).is_some(), "newest scale retained");
+    assert!(pipeline.atlas(3.0).is_some(), "newest scale retained");
 }
 
 /// Parser-under-load benchmark; numbers live in terminal-render.md §9.

@@ -16,7 +16,7 @@ pub struct Pipeline {
     pub(super) atlas_layout: wgpu::BindGroupLayout,
     pub(super) atlas_sampler: wgpu::Sampler,
     pub(super) atlas_max: u32,
-    pub(super) atlases: HashMap<u16, Atlas>,
+    pub(super) atlases: HashMap<AtlasKey, Atlas>,
     pub(super) atlas_use_seq: u64,
     pub(super) rect_scratch: Vec<u8>,
     pub(super) glyph_scratch: Vec<u8>,
@@ -26,8 +26,8 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
-    pub(super) fn atlas_for(&mut self, scale: f32) -> (u16, &mut Atlas) {
-        let sk = scale_key(scale);
+    pub(super) fn atlas_for(&mut self, scale: f32, font: f32) -> (AtlasKey, &mut Atlas) {
+        let sk = atlas_key(scale, font);
         self.atlas_use_seq = self.atlas_use_seq.wrapping_add(1);
         let seq = self.atlas_use_seq;
         if !self.atlases.contains_key(&sk) {
@@ -48,24 +48,26 @@ impl Pipeline {
                 self.atlas_sampler.clone(),
                 self.atlas_max,
                 scale,
+                font,
                 seq,
             );
             self.atlases.insert(sk, atlas);
         }
         let atlas = self.atlases.get_mut(&sk).expect("atlas inserted above");
         atlas.last_used = seq;
-        atlas.set_scale(scale);
+        atlas.set_scale(scale, font);
         (sk, atlas)
     }
 
     #[cfg(test)]
     pub(super) fn atlas_mut(&mut self, scale: f32) -> &mut Atlas {
-        self.atlas_for(scale).1
+        self.atlas_for(scale, super::super::font_size()).1
     }
 
     #[cfg(test)]
     pub(super) fn atlas(&self, scale: f32) -> Option<&Atlas> {
-        self.atlases.get(&scale_key(scale))
+        self.atlases
+            .get(&atlas_key(scale, super::super::font_size()))
     }
 }
 
