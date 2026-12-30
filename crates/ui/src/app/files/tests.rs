@@ -1266,7 +1266,7 @@ fn return_to_handles_os_window_and_stale_targets() {
     let mut app = App::default();
     let p = ProjectKey::local("/proj");
     app.screen = Screen::Project(p.clone());
-    app.project_tab = ProjectTab::Roles;
+    app.set_project_tab(p.clone(), ProjectTab::Roles);
 
     // Direct open sets return_to to Project(Roles).
     let _ = app.open_file_on(NodeId::local(), "/proj/a.rs".into(), false);
@@ -1294,7 +1294,7 @@ fn return_to_handles_os_window_and_stale_targets() {
 
     // Forgetting the originating project clears return_to.
     app.screen = Screen::Project(p.clone());
-    app.project_tab = ProjectTab::Roles;
+    app.set_project_tab(p.clone(), ProjectTab::Roles);
     let _ = app.open_file_on(NodeId::local(), "/proj/e.rs".into(), false);
     assert!(app.valid_return_target().is_some());
     let _ = app.handle_nav(NavMsg::Forget(p));

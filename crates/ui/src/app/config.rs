@@ -605,7 +605,7 @@ mod tests {
         app.screen = Screen::Project(p.clone());
 
         let _ = app.handle(Msg::View(ViewMsg::ProjectTab(ProjectTab::Config)));
-        assert_eq!(app.project_tab, ProjectTab::Config);
+        assert_eq!(app.project_tab_of(&p), ProjectTab::Config);
         assert_eq!(app.screen, Screen::Project(p.clone()));
 
         let _ = app.handle_config(ConfigMsg::OpenFile(
@@ -625,8 +625,8 @@ mod tests {
         );
 
         let _ = app.handle_files(FilesMsg::Editor(app::EditorMsg::GoBack));
-        assert_eq!(app.screen, Screen::Project(p));
-        assert_eq!(app.project_tab, ProjectTab::Config);
+        assert_eq!(app.screen, Screen::Project(p.clone()));
+        assert_eq!(app.project_tab_of(&p), ProjectTab::Config);
     }
 
     #[test]

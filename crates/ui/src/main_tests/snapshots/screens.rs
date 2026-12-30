@@ -268,7 +268,7 @@ fn project_history() {
         ),
         ("claude".into(), conv("c3", "", 3 * 86_400, false)),
     ];
-    app.project_tab = ProjectTab::Sessions;
+    app.set_project_tab(p.clone(), ProjectTab::Sessions);
     app.screen = Screen::Project(p);
     check("project-history", &app);
 }
@@ -1282,7 +1282,7 @@ fn project_roles_entity_refs() {
         st.roles = roles;
         st.config.role_refs = role_refs;
     }
-    app.project_tab = ProjectTab::Roles;
+    app.set_project_tab(p.clone(), ProjectTab::Roles);
     app.screen = Screen::Project(p);
     check("project-roles-entity-refs", &app);
 }

@@ -250,8 +250,8 @@ impl App {
 
     fn current_return_target(&self) -> Option<ReturnTarget> {
         match &self.screen {
-            Screen::Project(_) => {
-                let label = match self.project_tab {
+            Screen::Project(pk) => {
+                let label = match self.project_tab_of(pk) {
                     ProjectTab::Roles => "Roles",
                     ProjectTab::Pipelines => "Pipelines",
                     ProjectTab::Config => "Config",
@@ -287,8 +287,8 @@ impl App {
                     "Config"
                 } else if k.is_settings() {
                     "Settings"
-                } else if k.is_project() {
-                    match self.project_tab {
+                } else if let Some(pk) = k.project_key() {
+                    match self.project_tab_of(&pk) {
                         ProjectTab::Roles => "Roles",
                         ProjectTab::Pipelines => "Pipelines",
                         ProjectTab::Config => "Config",
