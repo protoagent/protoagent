@@ -40,6 +40,9 @@ pub struct Profile {
     /// Extra host env var names permitted through the sandbox allowlist.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sandbox_env: Vec<String>,
+    /// Optional ACP / headless RPC configuration (`[acp]` table).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp: Option<crate::acp::AcpProfileCfg>,
 }
 
 /// How the agent's session id is found. An unknown value fails the profile parse,

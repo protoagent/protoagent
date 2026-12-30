@@ -10,6 +10,7 @@ const VARIANTS: &[&str] = &[
     "AgentKind::Agy",
     "AgentKind::Codex",
     "AgentKind::Opencode",
+    "AgentKind::Acp",
     "AgentKind::Generic",
 ];
 

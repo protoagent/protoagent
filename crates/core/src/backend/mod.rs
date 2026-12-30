@@ -6,6 +6,7 @@
 //! [`HeadlessProtocol`], [`HookAdapter`]). Adding a new coding agent adds one module here
 //! and one arm in [`backend`] and [`store_for_detect`].
 
+mod acp;
 mod agy;
 mod claude;
 mod codex;
@@ -305,17 +306,19 @@ pub fn backend(kind: AgentKind) -> &'static dyn AgentBackend {
         AgentKind::Agy => &agy::BACKEND,
         AgentKind::Codex => &codex::BACKEND,
         AgentKind::Opencode => &opencode::BACKEND,
+        AgentKind::Acp => &acp::BACKEND,
         AgentKind::Generic => &generic::BACKEND,
     }
 }
 
 /// All registered agent backends (used for hook placeholder expansion and dialect fallback).
 pub fn all_backends() -> &'static [&'static dyn AgentBackend] {
-    static ALL: [&dyn AgentBackend; 5] = [
+    static ALL: [&dyn AgentBackend; 6] = [
         &claude::BACKEND,
         &agy::BACKEND,
         &codex::BACKEND,
         &opencode::BACKEND,
+        &acp::BACKEND,
         &generic::BACKEND,
     ];
     &ALL

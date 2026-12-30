@@ -3,6 +3,7 @@
 //! One pure function serves the live stream and a log reread after a restart, so an item
 //! looks the same in both.
 
+pub mod acp;
 pub(crate) mod agy;
 
 use serde::{Deserialize, Serialize};
@@ -351,6 +352,26 @@ pub enum Item {
         input: Value,
         suggestions: Value,
         state: PermissionState,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<protoagent_protocol::events::PermissionOption>,
+    },
+    /// Structured plan update emitted by ACP/RPC agents.
+    Plan {
+        entries: Vec<protoagent_protocol::events::PlanEntry>,
+    },
+    /// Agent-initiated structured elicitation request awaiting user input.
+    Elicitation {
+        request_id: String,
+        message: String,
+        schema: Value,
+    },
+    /// Authentication prompt surfaced when an ACP/RPC agent requires login.
+    AuthRequired {
+        message: String,
+        #[serde(default)]
+        auth_methods: Vec<protoagent_protocol::events::AuthMethod>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal_cmd: Option<String>,
     },
     /// The end of a turn: its cost so far and, if it failed, the result subtype.
     TurnEnd {
@@ -577,8 +598,22 @@ impl Feed {
         feed
     }
 
-    /// Folds one stdout line using the explicit backend dialect for `kind`.
+    /// Zero-reparse hot-path consumer for an in-memory canonical ACP/RPC event.
+    pub fn apply_event(
+        &mut self,
+        scope_id: Option<&str>,
+        event: &protoagent_protocol::events::CanonicalEvent,
+    ) {
+        acp::apply_event(self, scope_id, event);
+    }
+
+    /// Folds one stdout line using the explicit backend dialect for `kind`, dispatching
+    /// canonical `"proto":"acp"` lines cleanly even inside mixed-transport logs.
     pub fn apply_for(&mut self, kind: crate::agent::AgentKind, line: &str) {
+        if acp::is_acp_line(line) {
+            acp::apply(self, line);
+            return;
+        }
         if let Some(hp) = crate::backend::backend(kind).headless() {
             hp.apply_feed_line(self, line);
         }
@@ -588,6 +623,9 @@ impl Feed {
     /// Lines that are not JSON and events that carry nothing to show (system, stream deltas,
     /// control responses, rate limits) change nothing.
     pub fn apply(&mut self, line: &str) {
+        if acp::is_acp_line(line) {
+            return acp::apply(self, line);
+        }
         let Ok(ev) = serde_json::from_str::<Value>(line) else {
             return;
         };
@@ -753,6 +791,7 @@ impl Feed {
                         input: r["input"].clone(),
                         suggestions: r["permission_suggestions"].clone(),
                         state: PermissionState::Pending,
+                        options: Vec::new(),
                     });
                 }
                 Some(Control::Cancel { request_id }) => {

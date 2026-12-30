@@ -884,3 +884,210 @@ fn read_frame_into_handles_partial_reads_and_max_frame_boundary() {
         Err(FrameError::TooLarge(_))
     ));
 }
+
+#[test]
+fn acp_wire_types_and_requests_roundtrip() {
+    use protoagent_protocol::{
+        cap, BlobRef, HeadlessTransport, PermissionDecision, PermissionScope, SessionControl,
+    };
+
+    assert!(cap::ALL.contains(&cap::ACP));
+    assert_eq!(AgentKind::from_wire_lossy("acp"), AgentKind::Acp);
+    assert_eq!(AgentKind::Acp.config_client_name(), "acp");
+    assert!(AgentKind::Acp.caps().headless);
+    assert!(AgentKind::Acp.caps().control_requests);
+    assert!(!AgentKind::Acp.caps().echoes_input);
+    assert!(!AgentKind::Acp.caps().has_transcript);
+    assert!(!AgentKind::Acp.caps().movable);
+    assert!(AgentKind::Acp.caps().supports_model);
+    assert!(AgentKind::Acp.caps().supports_effort);
+    assert!(!AgentKind::Acp.caps().default_bypass);
+
+    for t in [
+        HeadlessTransport::StreamJson,
+        HeadlessTransport::Acp,
+        HeadlessTransport::CodexAppServer,
+        HeadlessTransport::PiRpc,
+    ] {
+        let j = serde_json::to_string(&t).expect("serialize transport");
+        let b: HeadlessTransport = serde_json::from_str(&j).expect("deserialize transport");
+        assert_eq!(b, t);
+    }
+
+    let scope = PermissionScope::CommandPrefix;
+    let sj = serde_json::to_string(&scope).expect("serialize scope");
+    assert_eq!(sj, r#""command_prefix""#);
+    assert_eq!(
+        serde_json::from_str::<PermissionScope>(&sj).expect("deserialize scope"),
+        scope
+    );
+
+    let sel = PermissionDecision::SelectOption {
+        option_id: "0".into(),
+    };
+    let val = serde_json::to_value(&sel).expect("serialize select_option");
+    assert_eq!(
+        val,
+        serde_json::json!({"decision": "select_option", "option_id": "0"})
+    );
+    assert_eq!(sel.to_legacy_claude(), serde_json::Value::Null);
+    assert_eq!(
+        serde_json::from_value::<PermissionDecision>(val).expect("deserialize select_option"),
+        sel
+    );
+
+    let raw_payload =
+        serde_json::value::RawValue::from_string(r#"{"x":1}"#.into()).expect("valid raw json");
+    let new_controls = [
+        SessionControl::SetConfigOption {
+            config_id: "model".into(),
+            value: serde_json::json!("sonnet"),
+        },
+        SessionControl::Steer {
+            text: "focus on tests".into(),
+        },
+        SessionControl::Compact,
+        SessionControl::Authenticate {
+            method_id: "oauth".into(),
+        },
+        SessionControl::ElicitationReply {
+            request_id: "e1".into(),
+            action: "accept".into(),
+            content: Some(serde_json::json!({"ok": true})),
+        },
+        SessionControl::ExtCommand {
+            namespace: "qwen".into(),
+            kind: "a2ui".into(),
+            payload: raw_payload,
+        },
+    ];
+    for ctrl in new_controls {
+        assert_eq!(ctrl.to_legacy_claude(), serde_json::Value::Null);
+        let j = serde_json::to_string(&ctrl).expect("serialize control");
+        let back: SessionControl = serde_json::from_str(&j).expect("deserialize control");
+        assert_eq!(back, ctrl);
+
+        let req = Request::SessionControl {
+            name: "s1".into(),
+            control: ctrl.clone(),
+        };
+        let rj = serde_json::to_string(&req).expect("serialize request");
+        let rback: Request = serde_json::from_str(&rj).expect("deserialize request");
+        assert!(matches!(rback, Request::SessionControl { control, .. } if control == ctrl));
+    }
+
+    let blob = BlobRef {
+        sha256: "deadbeef".into(),
+        mime: "image/png".into(),
+        bytes: 4096,
+        preview: "[png]".into(),
+    };
+    let prompt_req = Request::SessionPrompt {
+        name: "s1".into(),
+        text: "describe".into(),
+        images: vec![blob.clone()],
+    };
+    let v = serde_json::to_value(&prompt_req).expect("serialize session_prompt");
+    assert_eq!(v["action"], "session_prompt");
+    assert_eq!(v["images"][0]["sha256"], "deadbeef");
+    assert!(matches!(
+        serde_json::from_value::<Request>(v).expect("deserialize session_prompt"),
+        Request::SessionPrompt { name, text, images }
+            if name == "s1" && text == "describe" && images == vec![blob]
+    ));
+
+    let put_req = Request::BlobPut {
+        session: "s1".into(),
+        mime: "text/plain".into(),
+        data_b64: "aGVsbG8=".into(),
+    };
+    let v = serde_json::to_value(&put_req).expect("serialize blob_put");
+    assert_eq!(
+        v,
+        serde_json::json!({"action": "blob_put", "session": "s1", "mime": "text/plain", "data_b64": "aGVsbG8="})
+    );
+    assert!(matches!(
+        serde_json::from_value::<Request>(v).expect("deserialize blob_put"),
+        Request::BlobPut { .. }
+    ));
+
+    let get_req = Request::BlobGet {
+        session: "s1".into(),
+        sha256: "abcd".into(),
+        offset: 128,
+        limit: 1024,
+    };
+    let v = serde_json::to_value(&get_req).expect("serialize blob_get");
+    assert_eq!(
+        v,
+        serde_json::json!({"action": "blob_get", "session": "s1", "sha256": "abcd", "offset": 128, "limit": 1024})
+    );
+    assert!(matches!(
+        serde_json::from_value::<Request>(v).expect("deserialize blob_get"),
+        Request::BlobGet { .. }
+    ));
+}
+
+#[test]
+fn acp_only_variants_refuse_legacy_null_fallback() {
+    use protoagent_protocol::{
+        client::Connection, is_unsupported, read_json, write_json, Hello, HelloAck,
+        PermissionDecision, Response, SessionControl, PROTO_VERSION,
+    };
+    use std::os::unix::net::UnixListener;
+
+    let sock = std::env::temp_dir().join(format!("pa-acp-null-guard-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).expect("bind mock daemon");
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let _hello: Hello = read_json(&mut stream).expect("hello");
+        write_json(
+            &mut stream,
+            &HelloAck {
+                proto: PROTO_VERSION,
+                server: "mock-old".into(),
+                caps: Some(vec![]), // lacks SEMANTIC_CONTROL
+            },
+        )
+        .expect("hello ack");
+        // On legacy fallback without SEMANTIC_CONTROL, nothing should be sent for ACP-only variants.
+        // We send a health probe next to confirm the socket stayed clean.
+        let req: serde_json::Value = read_json(&mut stream).expect("health probe");
+        let id = req["id"].as_u64().unwrap_or(0);
+        assert_eq!(req["action"], "health");
+        write_json(
+            &mut stream,
+            &Response {
+                id,
+                ok: true,
+                error: None,
+                code: None,
+                data: None,
+            },
+        )
+        .expect("health ok");
+    });
+
+    let mut conn = Connection::connect_to(&sock).expect("connect");
+    let perm_err = conn
+        .session_permission(
+            "s1",
+            "r1",
+            PermissionDecision::SelectOption {
+                option_id: "0".into(),
+            },
+        )
+        .expect_err("select_option must not fall back to null");
+    assert!(is_unsupported(&perm_err), "got: {perm_err:?}");
+
+    let ctrl_err = conn
+        .session_control("s1", SessionControl::Compact)
+        .expect_err("compact must not fall back to null");
+    assert!(is_unsupported(&ctrl_err), "got: {ctrl_err:?}");
+
+    conn.call(&Request::Health)
+        .expect("socket stays clean after refusals");
+    handle.join().expect("mock daemon");
+    let _ = std::fs::remove_file(&sock);
+}

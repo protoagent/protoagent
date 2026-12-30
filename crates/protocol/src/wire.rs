@@ -359,7 +359,8 @@ mod frame_tests {
                     "handoff_verdict",
                     "run_replay",
                     "run_link",
-                    "step_start"
+                    "step_start",
+                    "acp"
                 ]
             })
         );

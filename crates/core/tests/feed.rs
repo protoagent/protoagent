@@ -27,6 +27,9 @@ fn shape(item: &Item) -> String {
         Item::Permission {
             tool_name, state, ..
         } => format!("ask {tool_name}:{state:?}"),
+        Item::Plan { .. } => "plan".into(),
+        Item::Elicitation { .. } => "elicitation".into(),
+        Item::AuthRequired { .. } => "auth_required".into(),
         Item::TurnEnd { error, .. } => format!("end:{}", error.as_deref().unwrap_or("ok")),
         Item::Notice { text } => format!("notice:{text}"),
         Item::Unknown(_) => "unknown".into(),

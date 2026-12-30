@@ -105,6 +105,9 @@ pub(super) fn is_fast_request(req: &Request) -> bool {
         | Request::RoleMarkRun { .. }
         | Request::BudgetSet { .. }
         | Request::AgentCatalog { .. }
+        | Request::SessionPrompt { .. }
+        | Request::BlobPut { .. }
+        | Request::BlobGet { .. }
         | Request::Attach { .. } => false,
     }
 }

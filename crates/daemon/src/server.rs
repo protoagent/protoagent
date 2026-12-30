@@ -1438,4 +1438,40 @@ mod tests {
             "msg: {msg}"
         );
     }
+
+    #[test]
+    fn acp_dispatch_stubs_return_err_unsupported() {
+        let dir = std::env::temp_dir().join(format!("pa-acp-stubs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mgr = std::sync::Arc::new(crate::manager::Manager::new(
+            dir.clone(),
+            std::process::id() as i32,
+        ));
+        for req in [
+            Request::SessionPrompt {
+                name: "s1".into(),
+                text: "hi".into(),
+                images: vec![],
+            },
+            Request::BlobPut {
+                session: "s1".into(),
+                mime: "text/plain".into(),
+                data_b64: "aGVsbG8=".into(),
+            },
+            Request::BlobGet {
+                session: "s1".into(),
+                sha256: "deadbeef".into(),
+                offset: 0,
+                limit: 1024,
+            },
+        ] {
+            let resp = dispatch(&mgr, req);
+            assert!(!resp.ok);
+            assert_eq!(
+                resp.code.as_deref(),
+                Some(protoagent_protocol::ERR_UNSUPPORTED)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

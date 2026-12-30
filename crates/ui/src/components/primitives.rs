@@ -410,7 +410,7 @@ pub const fn agent_ui_spec(kind: protoagent_core::agent::AgentKind) -> &'static 
         AgentKind::Agy => &SPEC_AGY,
         AgentKind::Codex => &SPEC_CODEX,
         AgentKind::Opencode => &SPEC_OPENCODE,
-        AgentKind::Generic => &SPEC_GENERIC,
+        AgentKind::Acp | AgentKind::Generic => &SPEC_GENERIC,
     }
 }
 

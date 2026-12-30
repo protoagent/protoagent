@@ -25,7 +25,7 @@ replies `HelloAck{proto, server}`. `proto != PROTO_VERSION` (2) → ack with
 
 `HelloAck.caps` (optional, since #614): which of the requests named in
 `protoagent_protocol::cap` this daemon knows — including `assignments`, `linear`, `hook`,
-`read_file`, `write_file`, `move_read_packed`, `watch_delta`, `project_secrets`, `node_config`, `handoff_verdict`, `run_replay`, `step_start`, etc. (see `cap::ALL`). Absent (an older daemon) means "unknown": the client sends the request and falls
+`read_file`, `write_file`, `move_read_packed`, `watch_delta`, `project_secrets`, `node_config`, `handoff_verdict`, `run_replay`, `step_start`, `acp`, etc. (see `cap::ALL`). Absent (an older daemon) means "unknown": the client sends the request and falls
 back on `is_unknown_request`. Present, a missing `cap` name means the daemon lacks that request:
 `Connection::lacks(cap)` lets the client take its fallback without sending it. The list covers
 only names defined in `cap`; it says nothing about other requests. Other `is_unknown_request`
@@ -94,6 +94,11 @@ step_poll {token}                    // StepReport {phase: working|done|failed, 
 step_drop {token, discard?}          // the asking node is done: delete the step's run and worktree (discard) or only abort it
 watch                                // connect → SessionsUpdate stream (legacy full-list)
 watch_delta                          // connect → WatchDeltaFrame stream (cap `watch_delta`)
+session_permission {name, request_id, decision} // semantic permission reply (`Allow`, `Deny`, `SelectOption`)
+session_control    {name, control}              // semantic control (`SetConfigOption`, `Steer`, `Compact`, `Authenticate`, `ElicitationReply`, `ExtCommand`, ...)
+session_prompt     {name, text, images?}        // cap `acp`: structured ACP/RPC prompt (daemon stub returns `ERR_UNSUPPORTED` until Wave 1A)
+blob_put           {session, mime, data_b64}    // cap `acp`: upload blob <= 2 MiB raw (daemon stub returns `ERR_UNSUPPORTED` until Wave 1B)
+blob_get           {session, sha256, offset, limit} // cap `acp`: fetch blob chunk <= 1 MiB (daemon stub returns `ERR_UNSUPPORTED` until Wave 1B)
 attach  {name, after_off, feed?, mode?} // connect → output stream (mode: interactive|read_only|follow; omitted when interactive)
 ```
 
@@ -112,12 +117,28 @@ so clients don't parse text: `ERR_NOT_FOUND = "not_found"` (session missing), `E
 "untrusted"` (`run_start` of a pipeline whose commands a human hasn't confirmed: text lists the commands,
 retry with `trust: true`), `ERR_CONFLICT = "conflict"` (`write_file`, if `mtime_ms` of the file on
 disk changed since it was opened), and `ERR_TOO_LARGE = "too_large"` (serialized reply exceeded
-`MAX_FRAME`; connection stays open); on client — `DaemonError` / `is_not_found()` / `is_conflict()` /
-`is_too_large()`. Unparseable request → response with `id: 0`. `list_files`, `find_files`, and
+`MAX_FRAME`; connection stays open) and `ERR_UNSUPPORTED = "unsupported"` (recognized request not yet implemented); on client — `DaemonError` / `is_not_found()` / `is_conflict()` /
+`is_too_large()` / `is_unsupported()`. Unparseable request → response with `id: 0`. `list_files`, `find_files`, and
 `git_repo_status` also apply a 2 MiB estimated JSON byte budget so large listings stay below `MAX_FRAME`.
 `ok` to `input` means "queued": the agent may not have read it, and loses it if it dies first. An
 agent that is 4 MB behind gets no more: `input`, `session_permission` and `session_control` then fail
 at once with "the agent is not reading its input" and leave no trace, so they can be sent again.
+
+### Canonical ACP/RPC Event Stream (`crates/protocol/src/events.rs`)
+
+Wave 0A adds frozen v1 canonical wire DTOs directly in `protoagent-protocol` (`ARCH-01`: zero
+`protocol -> core` dependency):
+
+- `CanonicalEnvelope { v, proto, ts_ms, scope_id?, event }` with hand-written `Serialize` /
+  `Deserialize` (flat object, no `#[serde(flatten)]` / `Content` buffering, out-of-order `data`
+  before `event`, `Box<RawValue>` for `Ext`, `serde::de::IgnoredAny` → `CanonicalEvent::Unknown`).
+- `SessionCapabilities`, `TokenUsage` (`UsageScope::{TurnDelta, SessionCumulative}`),
+  `TurnErrorKind`, `PermissionScope`, `PermissionOption`, `NormalizedConfigOption`,
+  `AuthMethod`, `PlanEntry`, and `SlashCommandInfo`.
+- `AgentKind::Acp`, `ACP_CAPS`, `HeadlessTransport`, `BlobRef` (`BLOB_PREVIEW_BYTES = 2 KiB`),
+  and `cap::ACP = "acp"`.
+- ACP-only `PermissionDecision::SelectOption` and `SessionControl::{SetConfigOption, Steer, Compact,
+  Authenticate, ElicitationReply, ExtCommand}` return `Value::Null` from `to_legacy_claude()`.
 
 ### Semantic Session Control (`cap::SEMANTIC_CONTROL`)
 

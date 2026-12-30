@@ -83,6 +83,11 @@ writes TOML faster than a human drags arrows.
 `Assignment.run`; `fork_from` on `AssignmentNew`/`Ensure` (Claude conversation fork) — not used by
 pipelines; session env — `PROTOAGENT_SESSION`, `PROTOAGENT_HOME`.
 
+**ACP/RPC foundation (Wave 0A):** `protoagent_protocol::events` defines `TokenUsage`
+  (`UsageScope`), `TurnErrorKind`, `PermissionScope`, and `SessionCapabilities`; `crates/core/src/acp.rs`
+  adds `AcpProfileCfg::intents` (`ModelIntentMap`) and `drops_mcp_servers` for upcoming pipeline
+  cost tracking, error reactions, permission policy, and cross-agent handoffs (Wave 0B+).
+
 **Decisions:**
 1. **Context is passed via artifacts, not history.** The handoff file remains the primary channel
    (as in Claude Code agent teams: a teammate does not inherit the lead's history). Conversation fork is

@@ -77,6 +77,8 @@ others (`Continue`), and an unclaimed request yields a "misplaced action" error.
 `protoagent_sys::output_timeout` (wrapping `spawn_own`). `SetProjectSecret` is handled in
 the `projects` domain handler via `core::project_config::set_project_secret` (atomic `0600` write
 to `<workdir>/.env.proto`, keys validated as `[A-Z_][A-Z0-9_]*`, values never logged or returned).
+`SessionPrompt`, `BlobPut`, and `BlobGet` are currently dispatched in `sessions` as stubs returning
+`ERR_UNSUPPORTED` until the ACP shard runtime and `BlobStore` land in Waves 1A/1B.
 
 Log rotation happens in `append` when a segment overflows; there is no separate tick.
 

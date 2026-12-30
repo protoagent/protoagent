@@ -23,6 +23,7 @@ toml = "0.8"
 crossbeam-channel = "0.5"
 base64 = "0.22"
 imara-diff = "0.2"
+sha2 = "0.10"
 mimalloc = { version = "0.1", default-features = false }
 
 [profile.dev]
