@@ -259,17 +259,28 @@ pub(super) fn permission<'c, 'e>(
     if !saved.is_empty() && !is_plan {
         col = col.push(t(format!("Always saves: {saved}"), fs(T_CAP), FG_3));
     }
-    container(col)
-        .padding(SP3)
-        .width(Length::Fill)
-        .style(|_| {
-            surface(
-                TERM_ASK,
-                wait_ring(SessionState::Waiting).unwrap_or(LINE),
-                R_L,
-            )
-        })
-        .into()
+    let bar_color = wait_ring(SessionState::Waiting).unwrap_or(LINE_2);
+    let accent_bar = container(space::vertical())
+        .width(3)
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(bar_color)),
+            border: Border {
+                radius: R_PILL.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    let inner = container(col).padding(SP3).width(Length::Fill);
+    container(
+        row![accent_bar, inner]
+            .height(Length::Shrink)
+            .width(Length::Fill),
+    )
+    .padding(Padding::ZERO.left(SP1).top(SP1).bottom(SP1))
+    .width(Length::Fill)
+    .style(|_| surface(RAISED, LINE_2, R_L))
+    .into()
 }
 
 pub(super) fn editable(kind: ToolKind, tool: &str) -> Option<&'static str> {

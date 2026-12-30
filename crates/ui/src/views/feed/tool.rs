@@ -192,6 +192,13 @@ pub(super) fn tool<'c, 'e>(rcx: CardRenderCtx<'c, 'e>, idx: usize, call: ToolCal
 
     let has_body = !lines.is_empty() || !substeps.is_empty() || inline_image.is_some();
     if !open || !has_body {
+        let is_subagent = kind == ToolKind::Subagent || !substeps.is_empty();
+        if !is_bash && !is_subagent && !is_error {
+            return container(head_el)
+                .padding([SP1, SP1])
+                .width(Length::Fill)
+                .into();
+        }
         return container(head_el)
             .padding([SP1 + SP_XS, SP2])
             .width(Length::Fill)

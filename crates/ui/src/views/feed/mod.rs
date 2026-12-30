@@ -59,7 +59,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use theme::{
     CANVAS, DEPTH, FG, FG_2, FG_3, LINE, LINE_2, MONO, MONO_SEMI, OVERLAY, RAISED, R_L, R_M,
-    R_PILL, R_S, SANS, SANS_SEMI, SP1, SP2, SP3, SP4, SP_XS, TERM_ASK, T_BODY, T_CAP, T_META,
+    R_PILL, R_S, SANS, SANS_SEMI, SP1, SP2, SP3, SP4, SP5, SP_XS, T_BODY, T_CAP, T_META,
 };
 
 pub(super) use protoagent_ui_lib::components::agent_accent;
@@ -67,6 +67,142 @@ pub(super) use protoagent_ui_lib::components::agent_accent;
 /// Human-facing agent display name used in feed composer/permission copy.
 pub(super) const fn agent_display_name(kind: AgentKind) -> &'static str {
     protoagent_ui_lib::components::agent_ui_spec(kind).feed_name
+}
+
+struct ScrollMinimap {
+    session: SessionKey,
+    ticks: Vec<bool>,
+    scroll_ratio: f32,
+}
+
+impl ScrollMinimap {
+    fn from_items(session: SessionKey, items: &[Item], scroll_ratio: f32) -> Self {
+        let mut raw: Vec<bool> = items
+            .iter()
+            .filter(|it| {
+                !matches!(
+                    it,
+                    Item::TurnEnd { error: None, .. } | Item::Notice { .. } | Item::Unknown(_)
+                )
+            })
+            .map(|it| matches!(it, Item::User { text, .. } if !is_interruption_notice(text)))
+            .collect();
+        if raw.is_empty() {
+            raw.push(false);
+        }
+        let max_ticks = 40usize;
+        let ticks = if raw.len() > max_ticks {
+            (0..max_ticks)
+                .map(|b| {
+                    let s = b * raw.len() / max_ticks;
+                    let e = ((b + 1) * raw.len() / max_ticks).max(s + 1).min(raw.len());
+                    raw[s..e].iter().any(|&u| u)
+                })
+                .collect()
+        } else if raw.len() < 16 {
+            let target = 20usize;
+            let mut out = vec![false; target];
+            for (i, &is_user) in raw.iter().enumerate() {
+                if is_user {
+                    let idx = i * (target - 1) / raw.len().saturating_sub(1).max(1);
+                    out[idx] = true;
+                }
+            }
+            out
+        } else {
+            raw
+        };
+        Self {
+            session,
+            ticks,
+            scroll_ratio: if scroll_ratio.is_finite() {
+                scroll_ratio.clamp(0.0, 1.0)
+            } else {
+                1.0
+            },
+        }
+    }
+
+    fn tick_geometry(&self, bounds: iced::Rectangle) -> (usize, f32, f32) {
+        let n = self.ticks.len();
+        let pitch = 6.0_f32;
+        let total_h = (n.saturating_sub(1) as f32) * pitch + 2.0;
+        let y0 = ((bounds.height - total_h) / 2.0).max(SP3);
+        (n, pitch, y0)
+    }
+}
+
+impl iced::widget::canvas::Program<Msg> for ScrollMinimap {
+    type State = ();
+
+    fn update(
+        &self,
+        _: &mut (),
+        event: &iced::Event,
+        bounds: iced::Rectangle,
+        cursor: iced::mouse::Cursor,
+    ) -> Option<iced::widget::canvas::Action<Msg>> {
+        if let iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) =
+            event
+        {
+            let pos = cursor.position_in(bounds)?;
+            let (n, pitch, y0) = self.tick_geometry(bounds);
+            if n <= 1 {
+                return None;
+            }
+            let ratio = ((pos.y - y0) / ((n - 1) as f32 * pitch)).clamp(0.0, 1.0);
+            return Some(iced::widget::canvas::Action::publish(Msg::Term(
+                TermMsg::FeedScrollTo(self.session.clone(), ratio),
+            )));
+        }
+        None
+    }
+
+    fn mouse_interaction(
+        &self,
+        _: &(),
+        bounds: iced::Rectangle,
+        cursor: iced::mouse::Cursor,
+    ) -> iced::mouse::Interaction {
+        if cursor.position_in(bounds).is_some() {
+            iced::mouse::Interaction::Pointer
+        } else {
+            iced::mouse::Interaction::default()
+        }
+    }
+
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &iced::Renderer,
+        _: &iced::Theme,
+        bounds: iced::Rectangle,
+        _: iced::mouse::Cursor,
+    ) -> Vec<iced::widget::canvas::Geometry> {
+        use iced::widget::canvas;
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let (n, pitch, y0) = self.tick_geometry(bounds);
+        if n == 0 {
+            return vec![frame.into_geometry()];
+        }
+        let active = ((n.saturating_sub(1) as f32) * self.scroll_ratio).round() as usize;
+        for (i, &is_user) in self.ticks.iter().enumerate() {
+            let (w, h, color) = if i == active {
+                (14.0, 2.0, FG)
+            } else if is_user {
+                (12.0, 1.5, FG_3)
+            } else {
+                (8.0, 1.5, LINE_2)
+            };
+            let x = (bounds.width - w).max(0.0);
+            let y = y0 + (i as f32) * pitch - h / 2.0;
+            if y + h < 0.0 || y > bounds.height {
+                continue;
+            }
+            frame.fill_rectangle(iced::Point::new(x, y), iced::Size::new(w, h), color);
+        }
+        vec![frame.into_geometry()]
+    }
 }
 
 /// Lines of a tool's result or diff shown under its call; the rest is cut with a count.
@@ -780,6 +916,7 @@ fn build_feed_list<'a>(
     let last_grouped_active = partial_cached.is_none()
         && matches!(live, LivePhase::ToolInput { .. })
         && last_group_is_active(&visible);
+    let minimap = ScrollMinimap::from_items(pane.session.clone(), &visible, pane.feed_scroll_ratio);
     let settled_col: Option<El<'a>> = if !has_settled {
         None
     } else if !pane.editing.is_empty() {
@@ -852,8 +989,9 @@ fn build_feed_list<'a>(
 
     let sel_key = pane.session.clone();
     let scroll_key = pane.session.clone();
+    let on_scroll_key = pane.session.clone();
     let copy_key = pane.session.clone();
-    let list = scrollable(
+    let list_scroll = scrollable(
         selectable::selection_area(pane.session.clone(), framed_col, move |sel| {
             Msg::Term(TermMsg::FeedSelect(sel_key.clone(), sel))
         })
@@ -861,10 +999,38 @@ fn build_feed_list<'a>(
         .on_select_end(move || Msg::Term(TermMsg::FeedCopySelection(copy_key.clone()))),
     )
     .id(feed_scroll_id(&pane.session))
-    .anchor_bottom()
+    .direction(scrollable::Direction::Vertical(
+        scrollable::Scrollbar::new()
+            .width(0)
+            .scroller_width(0)
+            .anchor(scrollable::Anchor::End),
+    ))
+    .on_scroll(move |vp| {
+        let raw = vp.relative_offset().y;
+        let ratio = if raw.is_finite() {
+            (1.0 - raw).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        Msg::Term(TermMsg::FeedScroll(on_scroll_key.clone(), ratio))
+    })
     .height(Length::Fill)
-    .width(Length::Fill)
-    .into();
+    .width(Length::Fill);
+
+    let list: El<'a> = if !empty {
+        let minimap_overlay =
+            container(iced::widget::canvas(minimap).width(20).height(Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::End)
+                .padding(Padding::ZERO.right(SP1));
+        iced::widget::stack![list_scroll, minimap_overlay]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    } else {
+        list_scroll.into()
+    };
 
     FeedListOutput {
         list,
@@ -1022,8 +1188,36 @@ fn build_settled_cards<'c, 'e>(
     if skip > 0 {
         rendered.push(t(format!("{skip} earlier items"), fs(T_META), FG_3).into());
     }
+    let record_turn_file = |files: &mut Vec<(String, usize, usize)>, it: &Item| {
+        if let Item::Tool {
+            name,
+            kind,
+            input,
+            is_error: false,
+            patch,
+            ..
+        } = it
+        {
+            if matches!(kind.resolve(name), ToolKind::Edit | ToolKind::Write) {
+                let path = input["file_path"].as_str().unwrap_or_default();
+                let base = path.rsplit('/').next().unwrap_or(path);
+                if !base.is_empty() {
+                    if let Some((a, r)) = tool_diff_header_stats(*kind, name, input, patch) {
+                        if let Some(existing) = files.iter_mut().find(|(n, _, _)| n == base) {
+                            existing.1 += a;
+                            existing.2 += r;
+                        } else {
+                            files.push((base.to_string(), a, r));
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let mut turn_files: Vec<(String, usize, usize)> = Vec::new();
+
     // Focus View: fold consecutive runs of 2+ tool calls (with interleaved Thinking traces)
-    // into a live activity card while running and a 1-line summary once settled.
+    // into a live timeline while running and a quiet 1-line summary once settled.
     let mut rel = 0usize;
     while rel < visible.len() {
         if is_activity_item(&visible[rel]) {
@@ -1036,12 +1230,22 @@ fn build_settled_cards<'c, 'e>(
                 rel += 1;
             }
             if tool_count >= 2 {
+                for it in &visible[start..rel] {
+                    record_turn_file(&mut turn_files, it);
+                }
                 rendered.push(activity_group(rcx, skip + start, &visible[start..rel]));
                 continue;
             }
             rel = start;
         }
         let abs_idx = skip + rel;
+        let is_real_user =
+            matches!(&visible[rel], Item::User { text, .. } if !is_interruption_notice(text));
+        if is_real_user {
+            turn_files.clear();
+        } else {
+            record_turn_file(&mut turn_files, &visible[rel]);
+        }
         let el = match &visible[rel] {
             Item::Text { text } => {
                 if let Some(parsed) = rcx.cache.md.get(&abs_idx) {
@@ -1051,14 +1255,21 @@ fn build_settled_cards<'c, 'e>(
                     assistant_text(rcx.state, abs_idx, &parsed, text)
                 }
             }
+            Item::TurnEnd {
+                cost_usd,
+                error: None,
+            } => turn_footer(*cost_usd, &turn_files),
             other => item(rcx, abs_idx, other),
         };
+        if rel > 0 && is_real_user {
+            rendered.push(space::vertical().height(SP5).into());
+        }
         rendered.push(el);
         rel += 1;
     }
 
     Column::with_children(rendered)
-        .spacing(SP3)
+        .spacing(SP2)
         .width(Length::Fill)
         .into()
 }
@@ -1104,13 +1315,16 @@ fn build_streaming_tail<'e>(
             .spacing(SP1),
         )
         .padding(Padding::from([SP2, SP3]))
-        .width(Length::FillPortion(4))
-        .style(|_| surface(RAISED, LINE, R_L));
-        tail.push(
-            row![space::horizontal().width(Length::FillPortion(1)), bubble]
-                .width(Length::Fill)
-                .into(),
-        );
+        .max_width(560.0)
+        .style(|_| container::Style {
+            background: Some(Background::Color(OVERLAY)),
+            border: Border {
+                radius: R_L.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        tail.push(row![space::horizontal(), bubble].width(Length::Fill).into());
     }
     (!tail.is_empty()).then(|| {
         Column::with_children(tail)

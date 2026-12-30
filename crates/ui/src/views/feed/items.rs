@@ -95,6 +95,40 @@ pub(super) fn notice_line<'a>(text: &str) -> El<'a> {
         .into()
 }
 
+/// Quiet Conductor-style turn footer: cost metadata + chips of files edited in this turn.
+pub(super) fn turn_footer<'a>(cost_usd: f64, files: &[(String, usize, usize)]) -> El<'a> {
+    let mut r = iced::widget::Row::new()
+        .spacing(SP2)
+        .align_y(Alignment::Center);
+    if cost_usd > 0.0 {
+        r = r.push(t(format!("${cost_usd:.4}"), fs(T_CAP), FG_3).font(MONO));
+    }
+    for (name, added, removed) in files {
+        let mut chip_row = row![
+            icon(ICON_FILE, 11.0, FG_3),
+            t(name.clone(), fs(T_CAP), FG_2).font(MONO),
+        ]
+        .spacing(SP1)
+        .align_y(Alignment::Center);
+        if *added > 0 {
+            chip_row = chip_row.push(t(format!("+{added}"), fs(T_CAP), theme::POS).font(MONO));
+        }
+        if *removed > 0 {
+            chip_row = chip_row.push(t(format!("−{removed}"), fs(T_CAP), theme::NEG).font(MONO));
+        }
+        let chip = container(chip_row)
+            .padding([SP_XS, SP2])
+            .style(|_| surface(RAISED, LINE, R_S));
+        r = r.push(chip);
+    }
+    if cost_usd <= 0.0 && files.is_empty() {
+        return space::horizontal().height(1).into();
+    }
+    container(r.wrap().vertical_spacing(SP1))
+        .width(Length::Fill)
+        .into()
+}
+
 pub(super) fn turn_end<'a>(cost_usd: f64, error: Option<&str>) -> El<'a> {
     match error {
         Some(e) => {
@@ -229,10 +263,12 @@ pub(super) fn user<'c, 'e>(
     });
 
     let has_text = !text.trim().is_empty();
-    let (header_chips, mut body) = match (has_text, chips_el) {
+    let asked = ctx.rewind().filter(|(u, _)| u == uuid);
+    let show_actions = !uuid.is_empty() && asked.is_none();
+    let (header_chips, body) = match (has_text, chips_el) {
         (false, Some(chips)) => (
             None,
-            row![container(chips).width(Length::Fill)]
+            row![container(chips).width(Length::Shrink)]
                 .spacing(SP2)
                 .align_y(Alignment::Start),
         ),
@@ -241,26 +277,10 @@ pub(super) fn user<'c, 'e>(
                 .selection(current_selection())
                 .size(fs(T_BODY))
                 .wrapping(Wrapping::Word)
-                .width(Length::Fill);
+                .width(Length::Shrink);
             (chips, row![msg_text].spacing(SP2).align_y(Alignment::Start))
         }
     };
-    let asked = ctx.rewind().filter(|(u, _)| u == uuid);
-    if !uuid.is_empty() && asked.is_none() {
-        let fork = Msg::Session(crate::SessionMsg::ForkAt {
-            session: key.clone(),
-            at: uuid.to_string(),
-        });
-        let undo = Msg::Term(TermMsg::FeedRewind(key.clone(), uuid.to_string(), true));
-        body = body.push(
-            row![
-                btn("Fork", Kind::Quiet, true, None, fork),
-                btn("Undo", Kind::Quiet, true, None, undo),
-            ]
-            .spacing(SP_XS)
-            .align_y(Alignment::Center),
-        );
-    }
 
     let mut col = column![].spacing(SP2);
     if let Some(chips) = header_chips {
@@ -313,36 +333,47 @@ pub(super) fn user<'c, 'e>(
 
     let bubble = container(col)
         .padding(Padding::from([SP2 + SP_XS, SP3]))
-        .width(Length::FillPortion(4))
+        .max_width(560.0)
         .style(|_| container::Style {
             background: Some(Background::Color(OVERLAY)),
             border: Border {
-                color: LINE_2,
-                width: 1.0,
                 radius: R_L.into(),
+                ..Default::default()
             },
             ..Default::default()
         });
-
-    row![
-        space::horizontal().width(Length::FillPortion(1)),
-        container(space::horizontal())
-            .width(6)
-            .height(6)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(accent)),
-                border: Border {
-                    radius: R_PILL.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-        bubble,
-    ]
-    .spacing(SP2)
-    .align_y(Alignment::Center)
-    .width(Length::Fill)
-    .into()
+    let top_row = row![space::horizontal(), bubble]
+        .width(Length::Fill)
+        .align_y(Alignment::Center);
+    if show_actions {
+        let fork = Msg::Session(crate::SessionMsg::ForkAt {
+            session: key.clone(),
+            at: uuid.to_string(),
+        });
+        let undo = Msg::Term(TermMsg::FeedRewind(key.clone(), uuid.to_string(), true));
+        let action_txt = |label: &'static str, msg| {
+            mouse_area(t(label, fs(T_CAP), FG_3))
+                .on_press(msg)
+                .interaction(iced::mouse::Interaction::Pointer)
+        };
+        let meta_row = row![
+            space::horizontal(),
+            action_txt("Fork", fork),
+            t("·", fs(T_CAP), FG_3),
+            action_txt("Undo", undo),
+        ]
+        .spacing(SP1 + SP_XS)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+        return column![
+            top_row,
+            container(meta_row).padding(Padding::ZERO.right(SP2))
+        ]
+        .spacing(SP_XS)
+        .width(Length::Fill)
+        .into();
+    }
+    top_row.into()
 }
 
 /// Text that wraps at word boundaries.
