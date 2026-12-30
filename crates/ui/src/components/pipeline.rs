@@ -119,11 +119,19 @@ fn node<'a, M: Clone + 'a>(n: &NodeView, sel: bool, msg: M) -> Element<'a, M> {
         .into(),
     };
     let font = if n.kind == NodeKind::Run { MONO } else { SANS };
-    let mut line3 = row![fit(n.line3.clone(), T_META, FG_3, font)]
+    let line3_head: Element<'a, M> = if n.model.is_some() {
+        t(cut(&n.line3, 60.0, T_META, font), T_META, FG_3)
+            .font(font)
+            .into()
+    } else {
+        fit(n.line3.clone(), T_META, FG_3, font)
+    };
+    let mut line3 = row![line3_head]
         .spacing(SP_S)
-        .align_y(Alignment::Center);
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
     if let Some(model) = &n.model {
-        line3 = line3.push(t(format!("· {model}"), T_META, FG_2));
+        line3 = line3.push(fit(format!("· {model}"), T_META, FG_2, SANS));
     }
     if n.stale {
         line3 = line3.push(t("stale", T_META, WAIT));
@@ -138,7 +146,11 @@ fn node<'a, M: Clone + 'a>(n: &NodeView, sel: bool, msg: M) -> Element<'a, M> {
     let body = column![
         head,
         container(status).height(18).align_y(Alignment::Center),
-        container(line3).height(18).align_y(Alignment::Center),
+        container(line3)
+            .width(Length::Fill)
+            .height(18)
+            .align_y(Alignment::Center)
+            .clip(true),
     ]
     .spacing(SP1);
 
