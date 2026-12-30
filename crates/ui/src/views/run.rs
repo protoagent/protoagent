@@ -612,19 +612,25 @@ pub(super) fn panel<'a>(
                 ));
             }
             if is_headless {
-                let mut bar = Row::new().spacing(SP3).align_y(Alignment::Center);
-                bar = bar.push(ph3(
+                let mut header = Row::new().spacing(SP3).align_y(Alignment::Center);
+                header = header.push(ph3(
                     mark,
                     n.id.clone(),
                     word,
                     format!("{}{attempt}", n.line2),
                 ));
-                bar = bar.push(t(format!("· {}", facts.join(" · ")), T_META, FG_2));
+                header = header.push(t(format!("· {}", facts.join(" · ")), T_META, FG_2));
                 if let Some((doc_name, doc_path)) = &handoff_doc {
-                    bar = bar.push(workspace::doc_chip(p, doc_name, doc_path));
+                    header = header.push(workspace::doc_chip(p, doc_name, doc_path));
                 }
-                bar = bar.push(iced::widget::space::horizontal()).push(acts);
-                inner = inner.push(bar);
+                inner = inner.push(
+                    crate::w::split_bar(
+                        header.wrap().vertical_spacing(SP1),
+                        acts.wrap().vertical_spacing(SP2),
+                    )
+                    .spacing(SP3)
+                    .vertical_spacing(SP2),
+                );
             } else {
                 inner = inner.push(ph3(
                     mark,
@@ -643,7 +649,7 @@ pub(super) fn panel<'a>(
                         .align_y(Alignment::Center),
                     );
                 }
-                inner = inner.push(acts);
+                inner = inner.push(acts.wrap().vertical_spacing(SP2));
             }
             let feed_h = if card { RUN_FEED_CARD_H } else { RUN_FEED_H };
             if is_headless && !app.runs.raw_view {

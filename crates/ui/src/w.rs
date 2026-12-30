@@ -1,8 +1,8 @@
-//! Custom widgets iced lacks and `components` does not need: `popover`, `clip`, and `tab_box`.
+//! Custom widgets iced lacks and `components` does not need: `popover`, `clip`, `tab_box`, and `split_bar`.
 
 use iced::advanced::widget::{tree, Operation, Widget};
 use iced::advanced::{layout, overlay, renderer, Clipboard, Layout, Renderer as _, Shell};
-use iced::{mouse, Color, Element, Event, Length, Point, Rectangle, Size, Vector};
+use iced::{mouse, Alignment, Color, Element, Event, Length, Point, Rectangle, Size, Vector};
 use tree::Tree;
 
 /// Anchor with an optional popup drawn over everything, below the anchor with right
@@ -627,6 +627,290 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for TabBox<'_, M> {
     }
 }
 
+/// Two-slot responsive bar that keeps `left` and `right` on a single flush-right row when
+/// both fit inside the available width, and wraps `right` onto a second row before it can
+/// overflow the container.
+pub fn split_bar<'a, M: 'a>(
+    left: impl Into<Element<'a, M>>,
+    right: impl Into<Element<'a, M>>,
+) -> SplitBar<'a, M> {
+    SplitBar {
+        left: left.into(),
+        right: right.into(),
+        spacing: 0.0,
+        vertical_spacing: 0.0,
+        align_y: Alignment::Center,
+    }
+}
+
+/// Builder for [`split_bar`].
+pub struct SplitBar<'a, M> {
+    left: Element<'a, M>,
+    right: Element<'a, M>,
+    spacing: f32,
+    vertical_spacing: f32,
+    align_y: Alignment,
+}
+
+impl<'a, M> SplitBar<'a, M> {
+    /// Minimum horizontal gap between `left` and `right` when both sit on one row.
+    pub fn spacing(mut self, spacing: f32) -> Self {
+        self.spacing = if spacing.is_finite() {
+            spacing.max(0.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Vertical gap between `left` and `right` when `right` wraps onto a second row.
+    pub fn vertical_spacing(mut self, spacing: f32) -> Self {
+        self.vertical_spacing = if spacing.is_finite() {
+            spacing.max(0.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Vertical alignment of `left` and `right` when both sit on one row.
+    pub fn align_y(mut self, align_y: Alignment) -> Self {
+        self.align_y = align_y;
+        self
+    }
+}
+
+impl<'a, M: 'a> From<SplitBar<'a, M>> for Element<'a, M> {
+    fn from(bar: SplitBar<'a, M>) -> Self {
+        Element::new(bar)
+    }
+}
+
+impl<M> Widget<M, iced::Theme, iced::Renderer> for SplitBar<'_, M> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.left), Tree::new(&self.right)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&[self.left.as_widget(), self.right.as_widget()]);
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Shrink)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let max_w = limits.max().width;
+        let child_limits = layout::Limits::new(Size::ZERO, Size::new(max_w, limits.max().height));
+        let mut left_node =
+            self.left
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, &child_limits);
+        let mut right_node =
+            self.right
+                .as_widget_mut()
+                .layout(&mut tree.children[1], renderer, &child_limits);
+        let left_size = left_node.size();
+        let right_size = right_node.size();
+
+        if max_w.is_finite() && left_size.width + self.spacing + right_size.width <= max_w {
+            let row_h = left_size.height.max(right_size.height);
+            let offset_y = |h: f32| match self.align_y {
+                Alignment::Start => 0.0,
+                Alignment::Center => (row_h - h) * 0.5,
+                Alignment::End => row_h - h,
+            };
+            left_node.move_to_mut(Point::new(0.0, offset_y(left_size.height)));
+            let rx = (max_w - right_size.width).max(left_size.width + self.spacing);
+            right_node.move_to_mut(Point::new(rx, offset_y(right_size.height)));
+            layout::Node::with_children(
+                limits.resolve(Length::Fill, Length::Shrink, Size::new(max_w, row_h)),
+                vec![left_node, right_node],
+            )
+        } else {
+            left_node.move_to_mut(Point::new(0.0, 0.0));
+            right_node.move_to_mut(Point::new(0.0, left_size.height + self.vertical_spacing));
+            let content = Size::new(
+                left_size.width.max(right_size.width),
+                left_size.height + self.vertical_spacing + right_size.height,
+            );
+            layout::Node::with_children(
+                limits.resolve(Length::Fill, Length::Shrink, content),
+                vec![left_node, right_node],
+            )
+        }
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        let mut children = layout.children();
+        if let Some(left_layout) = children.next() {
+            self.left.as_widget_mut().operate(
+                &mut tree.children[0],
+                left_layout,
+                renderer,
+                operation,
+            );
+        }
+        if let Some(right_layout) = children.next() {
+            self.right.as_widget_mut().operate(
+                &mut tree.children[1],
+                right_layout,
+                renderer,
+                operation,
+            );
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        let mut children = layout.children();
+        if let Some(left_layout) = children.next() {
+            self.left.as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                left_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+        if let Some(right_layout) = children.next() {
+            self.right.as_widget_mut().update(
+                &mut tree.children[1],
+                event,
+                right_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        let mut children = layout.children();
+        let left = children
+            .next()
+            .map(|l| {
+                self.left.as_widget().mouse_interaction(
+                    &tree.children[0],
+                    l,
+                    cursor,
+                    viewport,
+                    renderer,
+                )
+            })
+            .unwrap_or_default();
+        if left != mouse::Interaction::None {
+            return left;
+        }
+        children
+            .next()
+            .map(|r| {
+                self.right.as_widget().mouse_interaction(
+                    &tree.children[1],
+                    r,
+                    cursor,
+                    viewport,
+                    renderer,
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        if layout.bounds().intersection(viewport).is_none() {
+            return;
+        }
+        let mut children = layout.children();
+        if let Some(left_layout) = children.next() {
+            self.left.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                left_layout,
+                cursor,
+                viewport,
+            );
+        }
+        if let Some(right_layout) = children.next() {
+            self.right.as_widget().draw(
+                &tree.children[1],
+                renderer,
+                theme,
+                style,
+                right_layout,
+                cursor,
+                viewport,
+            );
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, M, iced::Theme, iced::Renderer>> {
+        let mut children = layout.children();
+        let (first, rest) = tree.children.split_at_mut(1);
+        let left = children.next().and_then(|l| {
+            self.left
+                .as_widget_mut()
+                .overlay(&mut first[0], l, renderer, viewport, translation)
+        });
+        let right = children.next().and_then(|r| {
+            self.right
+                .as_widget_mut()
+                .overlay(&mut rest[0], r, renderer, viewport, translation)
+        });
+        let all: Vec<_> = left.into_iter().chain(right).collect();
+        (!all.is_empty()).then(|| overlay::Group::with_children(all).overlay())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -935,5 +1219,45 @@ mod tests {
         let _ = sim.simulate(iced_test::simulator::click());
         let msgs: Vec<u32> = sim.into_messages().collect();
         assert_eq!(msgs, vec![3]);
+    }
+
+    #[test]
+    fn split_bar_single_row_when_it_fits() {
+        let el: Element<'_, u32> = split_bar(
+            mouse_area(container(space::horizontal()).width(120).height(20)).on_press(1),
+            mouse_area(container(space::horizontal()).width(80).height(30)).on_press(2),
+        )
+        .spacing(10.0)
+        .vertical_spacing(8.0)
+        .align_y(Alignment::Center)
+        .into();
+        let mut sim = iced_test::Simulator::with_size(Settings::default(), (300.0, 100.0), el);
+        sim.point_at(Point::new(60.0, 15.0));
+        let _ = sim.simulate(iced_test::simulator::click());
+        sim.point_at(Point::new(260.0, 15.0));
+        let _ = sim.simulate(iced_test::simulator::click());
+        let msgs: Vec<u32> = sim.into_messages().collect();
+        assert_eq!(msgs, vec![1, 2]);
+    }
+
+    #[test]
+    fn split_bar_wraps_when_it_overflows() {
+        let el: Element<'_, u32> = split_bar(
+            mouse_area(container(space::horizontal()).width(180).height(20)).on_press(1),
+            mouse_area(container(space::horizontal()).width(120).height(30)).on_press(2),
+        )
+        .spacing(12.0)
+        .vertical_spacing(8.0)
+        .align_y(Alignment::Center)
+        .into();
+        let mut sim = iced_test::Simulator::with_size(Settings::default(), (250.0, 100.0), el);
+        sim.point_at(Point::new(90.0, 10.0));
+        let _ = sim.simulate(iced_test::simulator::click());
+        sim.point_at(Point::new(200.0, 10.0));
+        let _ = sim.simulate(iced_test::simulator::click());
+        sim.point_at(Point::new(60.0, 40.0));
+        let _ = sim.simulate(iced_test::simulator::click());
+        let msgs: Vec<u32> = sim.into_messages().collect();
+        assert_eq!(msgs, vec![1, 2]);
     }
 }
