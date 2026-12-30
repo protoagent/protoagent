@@ -488,6 +488,38 @@ fn run_pane<'a>(app: &'a App, key: &SessionKey) -> El<'a> {
     }
 }
 
+/// Returns `true` when `key` represents a pipeline run tab — either a dedicated `:run:` tab or a
+/// `:project:` tab currently showing an inline run on `ProjectTab::Pipelines`.
+fn is_pipeline_tab(app: &App, key: &SessionKey) -> bool {
+    if key.is_run() {
+        return true;
+    }
+    if app.project_tab == crate::ProjectTab::Pipelines {
+        if let Some((rk, _)) = &app.runs.open_run {
+            return key.project_key().is_some_and(|pk| &pk == rk);
+        }
+    }
+    false
+}
+
+/// If `key` is a `:run:` tab, or a `:project:` tab currently displaying an inline pipeline run
+/// on `ProjectTab::Pipelines`, returns `(project_key, run_id)`.
+fn tab_run_key(app: &App, key: &SessionKey) -> Option<(crate::ids::ProjectKey, String)> {
+    if let Some(rk) = key.run_key() {
+        return Some(rk);
+    }
+    if app.project_tab == crate::ProjectTab::Pipelines {
+        if let Some(pk) = key.project_key() {
+            if let Some((rk, rid)) = &app.runs.open_run {
+                if rk == &pk {
+                    return Some((pk, rid.clone()));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// A tab's name and its font from a precomputed view: a preview tab's is italic.
 fn tab_label_from_view(
     app: &App,
@@ -516,6 +548,16 @@ fn tab_label_from_view(
                     .unwrap_or_else(|| pk.path.clone())
             });
         format!("Config · {proj_name}")
+    } else if let Some((pk, run_id)) = tab_run_key(app, key) {
+        app.states
+            .get(&pk)
+            .and_then(|st| {
+                st.runs
+                    .iter()
+                    .find(|r| r.id == run_id)
+                    .map(|r| super::project::run_title(st, r).to_string())
+            })
+            .unwrap_or_else(|| format!("Run {run_id}"))
     } else if let Some(pk) = key.project_key() {
         app.states
             .get(&pk)
@@ -526,16 +568,6 @@ fn tab_label_from_view(
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| pk.path.clone())
             })
-    } else if let Some((pk, run_id)) = key.run_key() {
-        app.states
-            .get(&pk)
-            .and_then(|st| {
-                st.runs
-                    .iter()
-                    .find(|r| r.id == run_id)
-                    .map(|r| super::project::run_title(st, r).to_string())
-            })
-            .unwrap_or_else(|| format!("Run {run_id}"))
     } else if let Some(pr_key) = key.pr_key() {
         app.pr_viewer
             .open
@@ -579,10 +611,12 @@ fn tab_face<'a>(
         None if key.is_config() => {
             components::icon(components::ICON_SLIDERS, theme::ICON_BTN_S, fg)
         }
+        None if is_pipeline_tab(app, key) => {
+            components::icon(components::ICON_PIPELINE, theme::ICON_BTN_S, fg)
+        }
         None if key.is_project() => {
             components::icon(components::ICON_FOLDER, theme::ICON_BTN_S, fg)
         }
-        None if key.is_run() => components::icon(components::ICON_PLAY, theme::ICON_BTN_S, fg),
         None => space::horizontal().width(0).into(),
     };
     let label: El = if preview {
@@ -739,11 +773,11 @@ pub(crate) fn drag_ghost<'a>(app: &'a App, win: Win) -> El<'a> {
         None if key.is_config() => {
             components::icon(components::ICON_SLIDERS, theme::ICON_BTN_S, theme::FG_2)
         }
+        None if is_pipeline_tab(app, key) => {
+            components::icon(components::ICON_PIPELINE, theme::ICON_BTN_S, theme::FG_2)
+        }
         None if key.is_project() => {
             components::icon(components::ICON_FOLDER, theme::ICON_BTN_S, theme::FG_2)
-        }
-        None if key.is_run() => {
-            components::icon(components::ICON_PLAY, theme::ICON_BTN_S, theme::FG_2)
         }
         None => space::horizontal().width(0).into(),
     };
@@ -1094,7 +1128,10 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{exit_note, ram_gb, Heat};
+    use super::{exit_note, ram_gb, tab_label_from_view, tab_run_key, Heat};
+    use crate::data::{self, ProjectState};
+    use crate::ids::{ProjectKey, SessionKey};
+    use crate::{App, ProjectTab};
 
     #[test]
     fn heat_is_warn_over_the_line_alarm_over_twice() {
@@ -1114,5 +1151,71 @@ mod tests {
     fn a_failed_pane_does_not_offer_a_key() {
         assert_eq!(exit_note("failed", 1), "failed (1) — read-only");
         assert!(exit_note("stopped", 0).ends_with("press any key to resume"));
+    }
+
+    #[test]
+    fn pipeline_tab_label_and_key() {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../core/tests/fixtures/pipeline/run-running.json"
+        );
+        let run: protoagent_core::pipeline::Run =
+            serde_json::from_str(&std::fs::read_to_string(dir).expect("fixture")).expect("run");
+        let run_id = run.id.clone();
+
+        let pk = ProjectKey::local("/proj");
+        let mut p = ProjectState::default();
+        p.info.name = "protoagent".into();
+        p.run_files.insert(
+            run_id.clone(),
+            data::RunFiles {
+                task: "feat(acp): wave 0b — AI control plane".into(),
+                ..Default::default()
+            },
+        );
+        p.runs.push(run);
+
+        let mut app = App::default();
+        app.states.insert(pk.clone(), p);
+
+        let proj_key = SessionKey::project(&pk);
+        let run_key = SessionKey::run(&pk, &run_id);
+
+        // Plain project tab without an open run.
+        assert_eq!(tab_run_key(&app, &proj_key), None);
+        assert_eq!(
+            tab_label_from_view(&app, &proj_key, None, false).0,
+            "protoagent"
+        );
+
+        // Dedicated `:run:` tab always shows the run title and resolves as a pipeline tab.
+        assert_eq!(
+            tab_run_key(&app, &run_key),
+            Some((pk.clone(), run_id.clone()))
+        );
+        assert_eq!(
+            tab_label_from_view(&app, &run_key, None, false).0,
+            "feat(acp): wave 0b — AI control plane"
+        );
+
+        // Project tab on Pipelines with an inline open run shows the run title.
+        app.runs.open_run = Some((pk.clone(), run_id.clone()));
+        app.project_tab = ProjectTab::Pipelines;
+        assert_eq!(
+            tab_run_key(&app, &proj_key),
+            Some((pk.clone(), run_id.clone()))
+        );
+        assert_eq!(
+            tab_label_from_view(&app, &proj_key, None, false).0,
+            "feat(acp): wave 0b — AI control plane"
+        );
+
+        // Switching away from Pipelines restores the project tab name and key.
+        app.project_tab = ProjectTab::Sessions;
+        assert_eq!(tab_run_key(&app, &proj_key), None);
+        assert_eq!(
+            tab_label_from_view(&app, &proj_key, None, false).0,
+            "protoagent"
+        );
     }
 }
