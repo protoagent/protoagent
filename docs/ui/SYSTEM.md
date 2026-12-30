@@ -68,7 +68,7 @@ Inside project agent-configuration views (`views/project/config.rs`, `views/proj
 
 - 4px grid: `--s1` 4 · `--s2` 8 · `--s3` 12 · `--s4` 16 · `--s5` 24.
 - Heights: compact row 34, standard 52, Row 44; controls 28, small 24.
-- Icons (`theme.rs`): StateMark `MARK` 14 (terminal pane header `MARK_HEAD` 28, 2× `MARK`); octicons in rows `ICON_S` 16 / `ICON_M` 18, PR and issue state glyph `ICON_L` 20, link or file row badge `BADGE` 26 (site icon inside it — `ICON_S`), header icon-button glyph `ICON_BTN` 16 in a 28 box (`H_CTL`), below header `ICON_BTN_S` 14 in a 24 box (`H_CTL_S`), chevron ▼ ▶ in rail node and project headers `ICON_CHEV` 9. All chrome UI icons share a `1.75` stroke on a `24×24` grid.
+- Icons (`theme.rs`): StateMark `MARK` 14 (terminal pane header `MARK_HEAD` 28, 2× `MARK`); octicons in rows `ICON_XS` 12 (inline badges) / `ICON_S` 16 / `ICON_M` 18, PR and issue state glyph `ICON_L` 20, link or file row badge `BADGE` 26 (site icon inside it — `ICON_S`), header icon-button glyph `ICON_BTN` 16 in a 28 box (`H_CTL`), below header `ICON_BTN_S` 14 in a 24 box (`H_CTL_S`), chevron ▼ ▶ in rail node and project headers `ICON_CHEV` 9. All chrome UI icons share a `1.75` stroke on a `24×24` grid.
 - Icon buttons: SVG glyph only (`icon_btn` in header, `icon_btn_s` below), quiet style — no border or background, background on hover only. Text characters (+ ⋯ ☆ ×) are never buttons: they sit on the text baseline and mismatch in size. Panel toggles are also quiet: whether a panel is open is visible from the panel itself.
 - Default widths: rail 300, inspector 310 (draggable, width persisted).
 - Radii: `--r-s` 4 (kbd, agent glyph) · `--r-m` 6 (buttons, inputs, rows) · `--r-l` 10 (cards, overlays) · `--r-pill` (filters).
@@ -86,7 +86,7 @@ Inside project agent-configuration views (`views/project/config.rs`, `views/proj
 
 | Variant | Where | Slots |
 |---|---|---|
-| compact | rail | 1, 2, age (waiting/error only), agent emblem (right, before Ctrl number), 6. Second line under title (`--t-meta`, toggle in settings, default on): `↳ N agents` — running subagents only; CPU / RAM — only above configured threshold, bold `-t`. Nothing to say — single line |
+| compact | rail | 1, 2, badges (role `person`; loop: `ICON_XS` `sync` in `--fg-3` + `T_CAP` `600` `--fg-2` interval with `SP_XS` gap when known, else `ICON_S` `sync` in `--fg-2`), age (waiting/error only), agent emblem (right, before Ctrl number), 6. Second line under title (`--t-meta`, toggle in settings, default on): `↳ N agents` — running subagents only; CPU / RAM — only above configured threshold, bold `-t`. Nothing to say — single line |
 | standard | sessions table, Today | all; in table, action follows state: Answer / Restart / Review + terminal; for quiet `done` sessions with no age or "why", second line is omitted; empty CPU bar `< 0.5%` is not drawn |
 | queue | queue | queue row |
 | header | inspector (while session has no summary), peek, terminal pane | 1, 2 (`--t-head`), 3, 4 (`--t-cap`); always two lines, fixed height (`44px` inspector/peek; `48px` terminal pane with `MARK_HEAD` 28px mark, compact neutral `project` and clickable remote `node` chips in the subtitle, and optional session tag 3px left accent bar + `TAB_HEAD_TINT` 7% fill). Right side of terminal pane: connection state (and Restart when failed), ✕ (Close) and 🗑 (Delete…) buttons, rest in `⋯`; CPU and RAM are in the inspector's Resources tab |

@@ -5,8 +5,8 @@ use super::state::{state_mark, state_word, state_word_at};
 use super::text::{fit, id, t};
 use crate::model::SessionState;
 use crate::theme::{
-    FG, FG_2, FG_3, H_ROW, H_ROW_C, ICON_S, LINE, MONO, SANS, SANS_SEMI, SP1, SP2, SP3, T_BODY,
-    T_META,
+    FG, FG_2, FG_3, H_ROW, H_ROW_C, ICON_S, ICON_XS, LINE, MONO, SANS, SANS_SEMI, SP1, SP2, SP3,
+    SP_XS, T_BODY, T_CAP, T_META,
 };
 use iced::widget::{column, container, row, space};
 use iced::{Alignment, Color, Element, Length, Padding};
@@ -43,6 +43,8 @@ pub struct SessionView {
     pub role: bool,
     /// a `/loop` is scheduled in it
     pub looping: bool,
+    /// compact loop periodicity label, e.g. "10m", "3h", "1d"
+    pub loop_interval: Option<String>,
 }
 
 /// Row context: selection, Ctrl number, right slot and the messages.
@@ -299,9 +301,22 @@ fn badges<'a, M: 'a>(s: &SessionView) -> Element<'a, M> {
         r = r.push(super::oi("person", FG_3, ICON_S));
     }
     if s.looping {
-        r = r.push(super::oi("sync", FG_2, ICON_S));
+        r = r.push(loop_badge(s.loop_interval.as_deref()));
     }
     r.into()
+}
+
+fn loop_badge<'a, M: 'a>(interval: Option<&str>) -> Element<'a, M> {
+    match interval {
+        Some(iv) => row![
+            super::oi("sync", FG_3, ICON_XS),
+            t(iv.to_string(), T_CAP, FG_2).font(SANS_SEMI),
+        ]
+        .spacing(SP_XS)
+        .align_y(Alignment::Center)
+        .into(),
+        None => super::oi("sync", FG_2, ICON_S),
+    }
 }
 
 #[cfg(test)]

@@ -84,6 +84,7 @@ impl Session {
             ram: self.ram.into(),
             role: false,
             looping: false,
+            loop_interval: None,
         }
     }
 }
