@@ -220,7 +220,7 @@ pub(super) fn tool<'c, 'e>(rcx: CardRenderCtx<'c, 'e>, idx: usize, call: ToolCal
     }
     for s in substeps.iter().take(shown) {
         let mut r = row![
-            t("↳".to_string(), fs(T_CAP), FG_3),
+            icon(ICON_SUBSTEP, 11.0, FG_3),
             t(s.name.clone(), fs(T_CAP), FG_2).font(MONO_SEMI),
         ]
         .spacing(SP1)

@@ -8,7 +8,7 @@ use crate::{
     ViewMsg, WindowMsg,
 };
 
-use iced::widget::{column, container, pick_list, responsive, row, space, Column, Row};
+use iced::widget::{column, container, responsive, row, space, Column, Row};
 use iced::{Alignment, Element, Length, Padding};
 use protoagent_core::store::Assignment;
 use protoagent_ui_lib::termw::{gpu, TermWidgetMsg, TerminalWidget};

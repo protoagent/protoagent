@@ -588,6 +588,33 @@ pub fn agent_chip<'a, M: Clone + 'a>(agent: &str, on: bool, msg: Option<M>) -> E
         .into()
 }
 
+/// Square `H_CTL` 1-click agent launch button showing the agent emblem with a tooltip name.
+pub fn agent_icon_btn<'a, M: Clone + 'a>(agent: &str, msg: M) -> Element<'a, M> {
+    let btn = button(ag(agent))
+        .width(H_CTL)
+        .height(H_CTL)
+        .padding(0)
+        .style(|_, s| {
+            let hot = matches!(s, button::Status::Hovered);
+            button::Style {
+                background: Some(Background::Color(if hot { HOVER } else { CANVAS })),
+                border: edge(if hot { DECOR } else { LINE }, R_S),
+                ..Default::default()
+            }
+        })
+        .on_press(msg);
+    let tip = boxed(
+        container(t(agent.to_string(), T_META, FG)).padding([SP1, SP2]),
+        OVERLAY,
+        LINE_2,
+        R_M,
+    );
+    iced::widget::tooltip(btn, tip, iced::widget::tooltip::Position::Bottom)
+        .gap(SP1)
+        .snap_within_viewport(true)
+        .into()
+}
+
 /// Node selector chip with status mark and monospace host label. When `msg` is `None`, the
 /// node is rendered dimmed and non-interactive (e.g. offline).
 pub fn node_chip<'a, M: Clone + 'a>(
@@ -750,6 +777,9 @@ pub const ICON_PANEL_L: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewB
 
 /// right panel (inspector) toggle glyph for `icon_btn`
 pub const ICON_PANEL_R: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2.5"/><path d="M15 3v18"/><rect x="16" y="4" width="4" height="16" rx="1" fill="#fff" fill-opacity="0.24" stroke="none"/></svg>"##;
+
+/// Corner-down-right substep indicator (replaces raw `↳` glyph for cross-OS font determinism).
+pub const ICON_SUBSTEP: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 10 20 15 15 20"/><path d="M4 4v7a4 4 0 0 0 4 4h12"/></svg>"##;
 
 pub const ICON_FILE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>"##;
 

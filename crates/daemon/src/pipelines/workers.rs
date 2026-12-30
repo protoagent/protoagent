@@ -280,13 +280,15 @@ fn run_step_job(m: &Manager, job: StepJob) -> Done {
             } = *job;
             let tail = match (from_assignment, file.parent()) {
                 (Some(a), Some(run_dir)) if transport::on_node(&a).is_some() => {
-                    transport::saved_output(run_dir, &from)
+                    sanitize_feedback_tail(&transport::saved_output(run_dir, &from))
                 }
                 (Some(a), _) => output_tail(m, &a),
                 (None, _) => String::new(),
             };
             let body = if from.is_empty() {
                 format!("# Feedback from the user\n\n{reason}\n")
+            } else if tail.trim().is_empty() {
+                format!("# Step `{from}` failed\n\n{reason}\n")
             } else {
                 format!("# Step `{from}` failed\n\n{reason}\n\nLast output:\n\n```\n{tail}\n```\n")
             };
@@ -343,15 +345,86 @@ fn confirmed_pipeline(home: &Path, job: &CreateStepJob) -> anyhow::Result<Pipeli
     snap.pipeline()
 }
 
-/// The last 200 lines session `assignment` printed; empty when there is no such session.
+const OUTPUT_TAIL_RAW_BYTES: usize = 256 * 1024;
+const FEEDBACK_TAIL_MAX_LINES: usize = 200;
+const FEEDBACK_TAIL_MAX_BYTES: usize = 16 * 1024;
+const STREAM_JSON_TYPES: &[&str] = &["stream_event", "assistant", "user", "system", "result"];
+
+fn drop_leading_partial_line(raw: &[u8]) -> &[u8] {
+    if raw.len() == OUTPUT_TAIL_RAW_BYTES {
+        if let Some(pos) = raw.iter().position(|&b| b == b'\n') {
+            return &raw[pos + 1..];
+        }
+    }
+    raw
+}
+
+fn is_stream_json_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
+        return false;
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return false;
+    };
+    if v.get("proto").and_then(serde_json::Value::as_str) == Some("acp") {
+        return true;
+    }
+    v.get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|kind| {
+            STREAM_JSON_TYPES.contains(&kind)
+                || kind.starts_with("thread.")
+                || kind.starts_with("turn.")
+                || kind.starts_with("item.")
+        })
+}
+
+fn filter_feedback_lines(text: &str) -> String {
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|line| !is_stream_json_line(line))
+        .collect();
+    let slice = &kept[kept.len().saturating_sub(FEEDBACK_TAIL_MAX_LINES)..];
+    let mut start = slice.len();
+    let mut bytes = 0usize;
+    for (idx, line) in slice.iter().enumerate().rev() {
+        let added = line.len() + usize::from(start < slice.len());
+        if bytes + added > FEEDBACK_TAIL_MAX_BYTES {
+            break;
+        }
+        bytes += added;
+        start = idx;
+    }
+    if start == slice.len() {
+        if let Some(last) = slice.last() {
+            let mut cut = last.len().saturating_sub(FEEDBACK_TAIL_MAX_BYTES);
+            while cut < last.len() && !last.is_char_boundary(cut) {
+                cut += 1;
+            }
+            return last[cut..].to_string();
+        }
+        return String::new();
+    }
+    slice[start..].join("\n")
+}
+
+/// Strips ANSI escapes and raw headless `stream-json` event lines, keeping up to the last
+/// 200 lines and 16 KiB truncated on a line boundary.
+fn sanitize_feedback_tail(raw: &str) -> String {
+    let text = protoagent_core::extract::strip_ansi(raw.as_bytes());
+    filter_feedback_lines(&text)
+}
+
+/// The last 200 sanitized lines (at most 16 KiB) session `assignment` printed; empty when there
+/// is no such session.
 pub(super) fn output_tail(m: &Manager, assignment: &str) -> String {
     let Ok(s) = m.reg.get(assignment) else {
         return String::new();
     };
-    let raw = s.log.lock().unwrap().tail(256 * 1024);
-    let text = protoagent_core::extract::strip_ansi(&raw);
-    let lines: Vec<&str> = text.lines().collect();
-    lines[lines.len().saturating_sub(200)..].join("\n")
+    let raw = s.log.lock().unwrap().tail(OUTPUT_TAIL_RAW_BYTES);
+    let text = protoagent_core::extract::strip_ansi(drop_leading_partial_line(&raw));
+    filter_feedback_lines(&text)
 }
 
 fn run_cleanup_job(m: &Manager, done: &Sender<Done>, job: CleanupJob) {
@@ -431,4 +504,71 @@ pub(super) fn delete_run_files(
         .ok_or_else(|| anyhow::anyhow!("bad run path"))?;
     std::fs::remove_dir_all(dir)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_feedback_tail_strips_stream_json_and_keeps_errors() {
+        let raw = concat!(
+            "{\"type\":\"system\",\"subtype\":\"init\"}\n",
+            "{\"type\":\"stream_event\",\"event\":{\"delta\":\"hi\"}}\n",
+            "\x1b[31merror[E0308]\x1b[0m: mismatched types\n",
+            "{\"type\":\"assistant\",\"message\":{}}\n",
+            "{\"type\":\"user\",\"message\":{}}\n",
+            "{\"type\":\"result\",\"is_error\":false}\n",
+            "test result: FAILED. 1 passed; 1 failed\n",
+        );
+        assert_eq!(
+            sanitize_feedback_tail(raw),
+            "error[E0308]: mismatched types\ntest result: FAILED. 1 passed; 1 failed"
+        );
+    }
+
+    #[test]
+    fn sanitize_feedback_tail_only_stream_json_becomes_empty() {
+        let raw = "{\"type\":\"stream_event\",\"event\":{}}\n{\"type\":\"result\",\"ok\":true}\n";
+        assert!(sanitize_feedback_tail(raw).is_empty());
+    }
+
+    #[test]
+    fn sanitize_feedback_tail_caps_bytes_on_line_boundary() {
+        let line = "x".repeat(500);
+        let raw = (0..60)
+            .map(|i| format!("{i:02}:{line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let out = sanitize_feedback_tail(&raw);
+        assert!(out.len() <= FEEDBACK_TAIL_MAX_BYTES, "len={}", out.len());
+        assert!(out.ends_with(&format!("59:{line}")));
+        assert!(out.lines().all(|l| l.len() == 503));
+    }
+
+    #[test]
+    fn sanitize_feedback_tail_handles_reordered_keys_acp_and_codex() {
+        let raw = concat!(
+            "{\"session_id\":\"s1\", \"type\": \"stream_event\"}\n",
+            "{\"proto\":\"acp\",\"event\":\"text\"}\n",
+            "{\"type\":\"turn.completed\"}\n",
+            "{\"type\":\"thread.started\"}\n",
+            "{\"type\":\"item.completed\"}\n",
+            "{\"error\":\"boom\"}\n",
+        );
+        assert_eq!(sanitize_feedback_tail(raw), "{\"error\":\"boom\"}");
+    }
+
+    #[test]
+    fn drop_leading_partial_line_only_when_at_raw_cap() {
+        let mut at_cap = vec![b'x'; OUTPUT_TAIL_RAW_BYTES];
+        at_cap[10] = b'\n';
+        assert_eq!(
+            drop_leading_partial_line(&at_cap).len(),
+            OUTPUT_TAIL_RAW_BYTES - 11
+        );
+
+        let short = b"partial\nnext";
+        assert_eq!(drop_leading_partial_line(short), short);
+    }
 }

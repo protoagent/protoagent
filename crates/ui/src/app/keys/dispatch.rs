@@ -139,6 +139,15 @@ impl App {
         if self.dragged().is_some() && key == Key::Named(Named::Escape) {
             return Task::done(Msg::Pane(PaneMsg::CancelDrag));
         }
+        if self.modal.is_none()
+            && !self.palette.open
+            && self.fl.dialog.is_none()
+            && self.rail.quick_launch.is_some()
+            && key == Key::Named(Named::Escape)
+        {
+            self.rail.quick_launch = None;
+            return Task::none();
+        }
         // Global project text search (Ctrl+Shift+F / Cmd+Shift+F) when no modal/palette is open
         if self.modal.is_none()
             && !self.palette.open

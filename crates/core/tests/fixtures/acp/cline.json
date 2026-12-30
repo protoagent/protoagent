@@ -1,0 +1,54 @@
+{
+  "agent": "cline",
+  "version": {
+    "ok": true,
+    "rc": 0,
+    "stdout": "3.0.77\n",
+    "stderr": "",
+    "ms": 1297
+  },
+  "transport": "acp",
+  "captured_at": "2026-12-29",
+  "init_response": {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "result": {
+      "protocolVersion": 1,
+      "agentCapabilities": {
+        "loadSession": true,
+        "promptCapabilities": {
+          "image": true,
+          "audio": false,
+          "embeddedContext": false
+        }
+      },
+      "agentInfo": {
+        "name": "cline",
+        "version": "3.0.77"
+      },
+      "authMethods": [
+        {
+          "id": "cline",
+          "name": "Sign in with Cline"
+        },
+        {
+          "id": "cline-pass",
+          "name": "Sign in with ClinePass"
+        },
+        {
+          "id": "openai-codex",
+          "name": "Sign in with ChatGPT Subscription"
+        }
+      ]
+    }
+  },
+  "session_new_response": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "error": {
+      "code": -32000,
+      "message": "Authentication required: Call authenticate before starting a session"
+    }
+  },
+  "session_new_notifications": []
+}

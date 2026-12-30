@@ -1,0 +1,57 @@
+{
+  "agent": "codex",
+  "version": {
+    "ok": true,
+    "rc": 0,
+    "stdout": "codex-cli 0.180.0\n",
+    "stderr": "",
+    "ms": 25
+  },
+  "transport": "codex_app_server",
+  "captured_at": "2026-12-29",
+  "has_jsonrpc_field": false,
+  "init_response": {
+    "id": 1,
+    "result": {
+      "userAgent": "protoagent-probe/0.180.0 (Ubuntu 26.4.0; x86_64) dumb (protoagent-probe; 0.1.0)",
+      "codexHome": "/tmp/codex-home",
+      "platformFamily": "unix",
+      "platformOs": "linux"
+    }
+  },
+  "account_read_response": {
+    "response": {
+      "id": 2,
+      "result": {
+        "account": null,
+        "userId": null,
+        "requiresOpenaiAuth": true,
+        "workspaceRouting": null
+      }
+    },
+    "notes": [
+      {
+        "method": "remoteControl/status/changed",
+        "params": {
+          "status": "disabled",
+          "serverName": "workstation",
+          "installationId": "c5cc83cf-80f2-4008-bcde-030bb4f64481",
+          "environmentId": null
+        },
+        "emittedAtMs": 1798532462638
+      }
+    ]
+  },
+  "thread_list_response": {
+    "response": {
+      "id": 4,
+      "result": {
+        "data": [],
+        "readStates": {},
+        "nextCursor": null,
+        "backwardsCursor": null
+      }
+    },
+    "notes": []
+  }
+}

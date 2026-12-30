@@ -659,3 +659,47 @@ fn ctrl_w_and_cmd_w_close_pane_without_closing_session() {
     };
     assert_eq!(msg(&mac_term, ch("w"), M::LOGO), expected);
 }
+
+#[test]
+fn quick_launch_toggles_and_clears() {
+    let mut a = app();
+    let p1 = ProjectKey::local("/proj-1");
+    let p2 = ProjectKey::local("/proj-2");
+
+    let _ = a.update(Msg::Session(SessionMsg::ToggleQuickLaunch(p1.clone())));
+    assert_eq!(a.rail.quick_launch, Some(p1.clone()));
+
+    // Switching directly to another project replaces the open strip.
+    let _ = a.update(Msg::Session(SessionMsg::ToggleQuickLaunch(p2.clone())));
+    assert_eq!(a.rail.quick_launch, Some(p2.clone()));
+
+    // Pressing `+` on the same project closes it.
+    let _ = a.update(Msg::Session(SessionMsg::ToggleQuickLaunch(p2)));
+    assert_eq!(a.rail.quick_launch, None);
+
+    // Esc closes an open quick-launch strip when no overlay owns focus.
+    let _ = a.update(Msg::Session(SessionMsg::ToggleQuickLaunch(p1.clone())));
+    let _ = press(&mut a, "Esc");
+    assert_eq!(a.rail.quick_launch, None);
+
+    // Esc closes an active modal instead of consuming quick_launch first.
+    let _ = a.update(Msg::Session(SessionMsg::ToggleQuickLaunch(p1.clone())));
+    a.modal = Some(modal::Kind::Launch {
+        agent: "claude".into(),
+    });
+    let _ = press(&mut a, "Esc");
+    assert_eq!(a.rail.quick_launch, Some(p1.clone()));
+    a.modal = None;
+
+    // Opening Launch settings clears quick_launch.
+    let _ = a.update(Msg::View(ViewMsg::OpenLaunch));
+    assert_eq!(a.rail.quick_launch, None);
+
+    // Launching a session via NewAdhoc also clears quick_launch.
+    let _ = a.update(Msg::Session(SessionMsg::ToggleQuickLaunch(p1.clone())));
+    let _ = a.update(Msg::Session(SessionMsg::NewAdhoc {
+        project: p1,
+        agent: "claude".into(),
+    }));
+    assert_eq!(a.rail.quick_launch, None);
+}

@@ -436,6 +436,8 @@ fn project_header<'a>(
 ) -> El<'a> {
     let key = c.key();
     let hover = app.rail.drag.proj_hover.as_ref() == Some(&key);
+    let quick_open = app.rail.quick_launch.as_ref() == Some(&key);
+    let show_actions = hover || quick_open;
     let pinned = app.rail.pinned.contains(&key);
     let badge: El = match by_project.get(&key) {
         Some((top, count)) => row![state_mark(*top), semi(count.to_string(), T_META, FG)]
@@ -474,16 +476,13 @@ fn project_header<'a>(
             } else {
                 components::ICON_STAR
             },
-            hover,
+            show_actions,
             Msg::Session(SessionMsg::PinProject(key.clone()))
         ),
         glyph(
             components::ICON_PLUS,
-            hover,
-            Msg::Session(SessionMsg::NewAdhoc {
-                project: key.clone(),
-                agent: app.launch.agent.clone(),
-            })
+            show_actions,
+            Msg::Session(SessionMsg::ToggleQuickLaunch(key.clone()))
         ),
     ]
     .spacing(SP2)
@@ -511,7 +510,7 @@ fn project_header<'a>(
     .on_exit(Msg::Drag(DragMsg::ProjExit(key.clone())));
     // insertion line: the dragged project lands before this one
     let drop = app.rail.drag.proj_drop.as_ref() == Some(&key);
-    column![
+    let mut out = column![
         container(space::horizontal())
             .height(theme::SP_XS)
             .width(Length::Fill)
@@ -520,8 +519,51 @@ fn project_header<'a>(
                 ..Default::default()
             }),
         head,
-    ]
-    .into()
+    ];
+    if quick_open {
+        let mut avail = app.new_session_node_agents(&key.node).0;
+        if avail.is_empty() {
+            avail.push(app.launch.agent.clone());
+        }
+        let mut clients = Row::new().spacing(SP1).align_y(Alignment::Center);
+        for a in avail {
+            let msg = Msg::Session(SessionMsg::NewAdhoc {
+                project: key.clone(),
+                agent: a.clone(),
+            });
+            clients = clients.push(components::agent_icon_btn(&a, msg));
+        }
+        let gear = iced::widget::tooltip(
+            components::icon_btn_s(
+                components::ICON_GEAR,
+                Kind::Quiet,
+                Msg::View(ViewMsg::OpenLaunch),
+            ),
+            components::boxed(
+                container(t("Launch settings", T_META, FG)).padding([SP1, SP2]),
+                theme::OVERLAY,
+                theme::LINE_2,
+                R_M,
+            ),
+            iced::widget::tooltip::Position::Bottom,
+        )
+        .gap(SP1)
+        .snap_within_viewport(true);
+        let strip = container(
+            row![
+                clients.wrap().vertical_spacing(SP1),
+                space::horizontal(),
+                gear,
+            ]
+            .spacing(SP1)
+            .align_y(Alignment::Center),
+        )
+        .padding([SP1, SP2])
+        .width(Length::Fill)
+        .style(|_| components::surface(theme::OVERLAY, theme::LINE_2, R_M));
+        out = out.push(container(strip).padding([0.0, SP1]));
+    }
+    out.into()
 }
 
 enum RailEntry<'a> {

@@ -1,0 +1,96 @@
+{
+  "agent": "pi",
+  "version": {
+    "ok": true,
+    "rc": 0,
+    "stdout": "1.12.0\n",
+    "stderr": "",
+    "ms": 233
+  },
+  "transport": "pi_rpc",
+  "captured_at": "2026-12-29",
+  "get_state_response": {
+    "response": {
+      "id": "probe-1",
+      "type": "response",
+      "command": "get_state",
+      "success": true,
+      "data": {
+        "model": {
+          "id": "unknown",
+          "name": "unknown",
+          "api": "unknown",
+          "provider": "unknown",
+          "baseUrl": "",
+          "reasoning": false,
+          "input": [],
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "contextWindow": 0,
+          "maxTokens": 0
+        },
+        "thinkingLevel": "off",
+        "isStreaming": false,
+        "isCompacting": false,
+        "steeringMode": "one-at-a-time",
+        "followUpMode": "one-at-a-time",
+        "sessionId": "sess-fixture-pi-001",
+        "autoCompactionEnabled": true,
+        "messageCount": 0,
+        "pendingMessageCount": 0
+      }
+    },
+    "notes": []
+  },
+  "get_available_models_response": {
+    "response": {
+      "id": "probe-2",
+      "type": "response",
+      "command": "get_available_models",
+      "success": true,
+      "data": {
+        "models": []
+      }
+    },
+    "notes": []
+  },
+  "get_commands_response": {
+    "response": {
+      "id": "probe-3",
+      "type": "response",
+      "command": "get_commands",
+      "success": true,
+      "data": {
+        "commands": [
+          {
+            "name": "llama",
+            "description": "Manage llama.cpp router models",
+            "source": "extension",
+            "sourceInfo": {
+              "path": "builtin:llama.cpp",
+              "source": "builtin",
+              "scope": "temporary",
+              "origin": "top-level"
+            }
+          },
+          {
+            "name": "mcp",
+            "description": "Manage MCP servers: sign in, reconnect, enable or disable, and change exposure",
+            "source": "extension",
+            "sourceInfo": {
+              "path": "builtin:mcp",
+              "source": "builtin",
+              "scope": "temporary",
+              "origin": "top-level"
+            }
+          }
+        ]
+      }
+    },
+    "notes": []
+  }
+}

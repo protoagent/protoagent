@@ -154,6 +154,7 @@ impl App {
                 Task::none()
             }
             ViewMsg::OpenLaunch => {
+                self.rail.quick_launch = None;
                 let (node, wd) = match self.current_project() {
                     Some(p) => (p.node, Some(p.path)),
                     None => (NodeId::local(), None),

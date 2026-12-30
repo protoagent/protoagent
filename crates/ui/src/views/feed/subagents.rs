@@ -232,8 +232,15 @@ fn subagent_row<'a>(
     .align_y(Alignment::Center);
 
     if let Some(ref last) = sub.last_step {
-        let prefix = format!("↳ {last}");
-        r = r.push(container(fit(prefix, fs(T_CAP), FG_3, MONO)).width(Length::Fill));
+        r = r.push(
+            row![
+                icon(ICON_SUBSTEP, 11.0, FG_3),
+                container(fit(last.clone(), fs(T_CAP), FG_3, MONO)).width(Length::Fill),
+            ]
+            .spacing(SP_XS)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        );
     } else {
         r = r.push(space::horizontal());
     }

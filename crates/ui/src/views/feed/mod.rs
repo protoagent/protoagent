@@ -31,7 +31,7 @@ use crate::data::SessionState;
 use components::{
     btn, chevron, edge, icon, icon_btn_s, semi, state_mark, state_word_at, surface, t, wait_ring,
     Kind, ICON_CLOSE, ICON_COPY, ICON_EDIT, ICON_EXTERNAL, ICON_FILE, ICON_IMAGE, ICON_SEARCH,
-    ICON_SPARK, ICON_STOP, ICON_SYMLINK, ICON_TERM,
+    ICON_SPARK, ICON_STOP, ICON_SUBSTEP, ICON_SYMLINK, ICON_TERM,
 };
 pub(in crate::views) use diff::split_path;
 pub(crate) use diff::tool_diff_copy_text;
