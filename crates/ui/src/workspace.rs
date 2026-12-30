@@ -56,6 +56,8 @@ pub struct TermScreen {
     pub split_diffs: std::collections::HashSet<String>,
     /// active mouse text selection range in a headless feed (content coordinates inside `scrollable`)
     pub feed_selection: Option<crate::views::feed::selectable::SelectionRange>,
+    /// visual scroll position of the headless feed (`0.0` = top/oldest, `1.0` = bottom/newest)
+    pub feed_scroll_ratio: f32,
     /// the model, permission mode, and effort level set from this pane
     pub model: Option<String>,
     pub mode: Option<String>,
@@ -212,6 +214,7 @@ impl TermScreen {
             uploading: Vec::new(),
             split_diffs: Default::default(),
             feed_selection: None,
+            feed_scroll_ratio: 1.0,
             model: None,
             mode: None,
             effort: None,

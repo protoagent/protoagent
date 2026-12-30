@@ -130,6 +130,10 @@ pub enum TermMsg {
     FeedSelectionCollected(Option<String>),
     /// auto-scroll the feed scrollable while dragging a text selection near/past viewport edges
     FeedAutoScroll(SessionKey, f32),
+    /// update the minimap indicator from the feed scrollable's viewport (`0.0` = top, `1.0` = bottom)
+    FeedScroll(SessionKey, f32),
+    /// jump the feed scrollable to a visual ratio (`0.0` = top, `1.0` = bottom)
+    FeedScrollTo(SessionKey, f32),
     /// copy the current feed text selection immediately on mouse release (copy-on-select)
     FeedCopySelection(SessionKey),
 }
@@ -418,6 +422,33 @@ impl App {
                 iced::widget::operation::scroll_by(
                     crate::views::feed::feed_scroll_id(&session),
                     iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: -dy },
+                )
+            }
+            TermMsg::FeedScroll(session, ratio) => {
+                let ratio = if ratio.is_finite() {
+                    ratio.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                if let Some(t) = self.run_feed_pane_mut(&session) {
+                    if (t.feed_scroll_ratio - ratio).abs() > 0.005 {
+                        t.feed_scroll_ratio = ratio;
+                    }
+                }
+                Task::none()
+            }
+            TermMsg::FeedScrollTo(session, ratio) => {
+                let ratio = ratio.clamp(0.0, 1.0);
+                if let Some(t) = self.run_feed_pane_mut(&session) {
+                    t.feed_scroll_ratio = ratio;
+                }
+                // `Anchor::End` reverses relative Y internally (`0.0` = bottom, `1.0` = top).
+                iced::widget::operation::snap_to(
+                    crate::views::feed::feed_scroll_id(&session),
+                    iced::widget::scrollable::RelativeOffset {
+                        x: Some(0.0),
+                        y: Some(1.0 - ratio),
+                    },
                 )
             }
             TermMsg::FeedCopySelection(session) => {

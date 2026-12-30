@@ -234,13 +234,61 @@ pub(super) fn activity_group<'c, 'e>(
             .enumerate()
             .map(|(k, i)| item(rcx, base_idx + k, i))
             .collect();
-        container(Column::with_children(children).spacing(SP1))
-            .padding(Padding::ZERO.left(SP3))
-            .width(Length::Fill)
-            .into()
+        row![
+            container(space::vertical())
+                .width(2)
+                .height(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(LINE_2)),
+                    ..Default::default()
+                }),
+            container(Column::with_children(children).spacing(SP1))
+                .padding(Padding::ZERO.left(SP3))
+                .width(Length::Fill),
+        ]
+        .height(Length::Shrink)
+        .width(Length::Fill)
+        .into()
     };
 
     if !is_running {
+        if !open {
+            let mut r = row![
+                chevron(false),
+                t(step_count_label(stats.total_steps), fs(T_META), FG_3),
+            ]
+            .spacing(SP1 + SP_XS)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+            let mut icons = row![].spacing(SP1).align_y(Alignment::Center);
+            if stats.reads > 0 || stats.edits > 0 {
+                icons = icons.push(icon(ICON_FILE, 12.0, FG_3));
+            }
+            if stats.searches > 0 {
+                icons = icons.push(icon(ICON_SEARCH, 12.0, FG_3));
+            }
+            if stats.commands > 0 {
+                icons = icons.push(icon(ICON_TERM, 12.0, FG_3));
+            }
+            if stats.subagents > 0 {
+                icons = icons.push(icon(ICON_SPARK, 12.0, FG_3));
+            }
+            r = r.push(icons).push(space::horizontal());
+            if let Some(err) = error_badge(stats.errors) {
+                r = r.push(err);
+            }
+            if let Some(ds) = diff_stats_row(stats.added, stats.removed) {
+                r = r.push(ds);
+            }
+            return container(
+                mouse_area(r)
+                    .on_press(toggle)
+                    .interaction(iced::mouse::Interaction::Pointer),
+            )
+            .padding([SP1, 0.0])
+            .width(Length::Fill)
+            .into();
+        }
         let mut r = row![
             chevron(open),
             state_mark(state),
@@ -269,12 +317,8 @@ pub(super) fn activity_group<'c, 'e>(
                 .on_press(toggle)
                 .interaction(iced::mouse::Interaction::Pointer),
         )
-        .padding([SP1 + SP_XS, SP2])
-        .width(Length::Fill)
-        .style(|_| surface(RAISED, LINE, R_M));
-        if !open {
-            return head_card.into();
-        }
+        .padding([SP1, SP1])
+        .width(Length::Fill);
         return column![head_card, children_el()]
             .spacing(SP1)
             .width(Length::Fill)
@@ -317,19 +361,14 @@ pub(super) fn activity_group<'c, 'e>(
             .on_press(toggle)
             .interaction(iced::mouse::Interaction::Pointer),
     )
-    .padding([SP1 + SP_XS, SP2])
+    .padding([SP1, SP1])
     .width(Length::Fill);
 
     if open {
-        return column![
-            container(head_el)
-                .width(Length::Fill)
-                .style(|_| surface(RAISED, LINE_2, R_M)),
-            children_el(),
-        ]
-        .spacing(SP1)
-        .width(Length::Fill)
-        .into();
+        return column![head_el, children_el()]
+            .spacing(SP1)
+            .width(Length::Fill)
+            .into();
     }
 
     let mut bar = row![];
@@ -413,17 +452,22 @@ pub(super) fn activity_group<'c, 'e>(
         ticker.push(r.into());
     }
 
-    let ticker_box = container(Column::with_children(ticker).spacing(SP1))
-        .padding([SP1 + SP_XS, SP3])
+    let ticker_list = row![
+        container(space::vertical())
+            .width(2)
+            .height(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(LINE_2)),
+                ..Default::default()
+            }),
+        container(Column::with_children(ticker).spacing(SP1))
+            .padding([SP1, SP3])
+            .width(Length::Fill),
+    ]
+    .height(Length::Shrink)
+    .width(Length::Fill);
+    column![head_el, bar.width(Length::Fill), ticker_list]
+        .spacing(SP1)
         .width(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(DEPTH)),
-            ..Default::default()
-        });
-
-    container(column![head_el, bar.width(Length::Fill), ticker_box])
-        .width(Length::Fill)
-        .clip(true)
-        .style(|_| surface(RAISED, LINE_2, R_M))
         .into()
 }
