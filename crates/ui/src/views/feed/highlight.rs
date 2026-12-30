@@ -94,7 +94,7 @@ pub(crate) fn bash_spans(cmd: &str) -> Vec<Span<'static, ()>> {
         .collect()
 }
 
-/// Highlight `/slash-commands` and `@file` mentions inside a sent user message.
+/// Highlight `/slash-commands`, `@file` mentions, and filesystem paths inside a sent user message.
 pub(crate) fn user_message_spans(text: &str) -> Vec<Span<'static, ()>> {
     let ranges = scan_composer_tokens(text);
     if ranges.is_empty() {
@@ -110,14 +110,14 @@ pub(crate) fn user_message_spans(text: &str) -> Vec<Span<'static, ()>> {
                     .color(FG),
             );
         }
-        let bg = match kind {
-            TokenKind::SlashCmd => SYN_CMD_BG,
-            TokenKind::FileMention => SYN_FILE_BG,
-            _ => SYN_CMD_BG,
+        let (bg, font) = match kind {
+            TokenKind::SlashCmd => (SYN_CMD_BG, MONO_SEMI),
+            TokenKind::FileMention => (SYN_FILE_BG, MONO),
+            _ => (SYN_CMD_BG, MONO_SEMI),
         };
         out.push(
             Span::new(text[r.clone()].to_string())
-                .font(MONO_SEMI)
+                .font(font)
                 .color(kind.color())
                 .background(bg)
                 .border(Border {
@@ -180,7 +180,27 @@ pub(crate) fn composer_format(kind: &TokenKind, _theme: &iced::Theme) -> highlig
     }
 }
 
-/// Find `/command` and `@file/path` spans on a single line (or message).
+/// Scan forward from `start` until whitespace or a token delimiter, then trim trailing sentence punctuation.
+fn scan_path_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < bytes.len()
+        && !bytes[end].is_ascii_whitespace()
+        && !matches!(bytes[end], b',' | b';' | b')' | b']' | b'"' | b'\'' | b'`')
+    {
+        end += 1;
+    }
+    while end > start
+        && matches!(
+            bytes[end - 1],
+            b'.' | b',' | b';' | b':' | b')' | b']' | b'?' | b'!'
+        )
+    {
+        end -= 1;
+    }
+    end
+}
+
+/// Find `/command`, `@file/path`, and filesystem path spans on a single line (or message).
 pub(crate) fn scan_composer_tokens(line: &str) -> Vec<(Range<usize>, TokenKind)> {
     let mut out = Vec::new();
     let bytes = line.as_bytes();
@@ -189,28 +209,44 @@ pub(crate) fn scan_composer_tokens(line: &str) -> Vec<(Range<usize>, TokenKind)>
         let at_boundary = i == 0 || bytes[i - 1].is_ascii_whitespace();
         if at_boundary && bytes[i] == b'/' {
             let start = i;
-            i += 1;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b':'))
-            {
-                i += 1;
-            }
-            if i > start + 1 {
-                out.push((start..i, TokenKind::SlashCmd));
+            let end = scan_path_end(bytes, start);
+            let rest = &line[start + 1..end];
+            if !rest.is_empty() {
+                if rest.contains('/') || rest.contains('.') {
+                    out.push((start..end, TokenKind::FileMention));
+                } else if rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+                {
+                    out.push((start..end, TokenKind::SlashCmd));
+                }
+                i = end;
                 continue;
             }
-        } else if at_boundary && bytes[i] == b'@' {
-            let start = i;
-            i += 1;
-            while i < bytes.len()
-                && !bytes[i].is_ascii_whitespace()
-                && !matches!(bytes[i], b',' | b';' | b')' | b']')
-            {
-                i += 1;
-            }
-            if i > start + 1 {
-                out.push((start..i, TokenKind::FileMention));
-                continue;
+        } else if at_boundary {
+            let prefix_len = if line[i..].starts_with("~/") || line[i..].starts_with("./") {
+                Some(2)
+            } else if line[i..].starts_with("../") {
+                Some(3)
+            } else {
+                None
+            };
+            if let Some(prefix_len) = prefix_len {
+                let start = i;
+                let end = scan_path_end(bytes, start);
+                if end > start + prefix_len {
+                    out.push((start..end, TokenKind::FileMention));
+                    i = end;
+                    continue;
+                }
+            } else if bytes[i] == b'@' {
+                let start = i;
+                let end = scan_path_end(bytes, start);
+                if end > start + 1 {
+                    out.push((start..end, TokenKind::FileMention));
+                    i = end;
+                    continue;
+                }
             }
         }
         i += 1;
@@ -364,6 +400,71 @@ mod tests {
                 ("/compact", TokenKind::SlashCmd),
             ]
         );
+    }
+
+    #[test]
+    fn classifies_paths_as_file_mentions_not_slash_commands() {
+        let s = "Read /home/mike/projects/protoagent/.protoagent/runs/3a014c61/task.md.";
+        let parts: Vec<(&str, TokenKind)> = scan_composer_tokens(s)
+            .into_iter()
+            .map(|(r, k)| (&s[r], k))
+            .collect();
+        assert_eq!(
+            parts,
+            vec![(
+                "/home/mike/projects/protoagent/.protoagent/runs/3a014c61/task.md",
+                TokenKind::FileMention
+            )]
+        );
+
+        let slash = "/rust-engineer /review /compact. /plugin:cmd";
+        let slash_parts: Vec<(&str, TokenKind)> = scan_composer_tokens(slash)
+            .into_iter()
+            .map(|(r, k)| (&slash[r], k))
+            .collect();
+        assert_eq!(
+            slash_parts,
+            vec![
+                ("/rust-engineer", TokenKind::SlashCmd),
+                ("/review", TokenKind::SlashCmd),
+                ("/compact", TokenKind::SlashCmd),
+                ("/plugin:cmd", TokenKind::SlashCmd),
+            ]
+        );
+
+        let rel = "Check ~/projects/app, ./scripts/run.sh and ../Cargo.toml.";
+        let rel_parts: Vec<(&str, TokenKind)> = scan_composer_tokens(rel)
+            .into_iter()
+            .map(|(r, k)| (&rel[r], k))
+            .collect();
+        assert_eq!(
+            rel_parts,
+            vec![
+                ("~/projects/app", TokenKind::FileMention),
+                ("./scripts/run.sh", TokenKind::FileMention),
+                ("../Cargo.toml", TokenKind::FileMention),
+            ]
+        );
+
+        let mixed = "Work as /rust-engineer and read /home/mike/projects/protoagent/.protoagent/runs/3a014c61/task.md. Also check and/or and /.env and `/tmp/out.txt`.";
+        let mixed_parts: Vec<(&str, TokenKind)> = scan_composer_tokens(mixed)
+            .into_iter()
+            .map(|(r, k)| (&mixed[r], k))
+            .collect();
+        assert_eq!(
+            mixed_parts,
+            vec![
+                ("/rust-engineer", TokenKind::SlashCmd),
+                (
+                    "/home/mike/projects/protoagent/.protoagent/runs/3a014c61/task.md",
+                    TokenKind::FileMention
+                ),
+                ("/.env", TokenKind::FileMention),
+            ]
+        );
+
+        // Prose with slashes like `and/or` is not highlighted.
+        assert!(scan_composer_tokens("Choose either and/or both.").is_empty());
     }
 
     #[test]
