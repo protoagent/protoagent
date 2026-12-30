@@ -669,14 +669,14 @@ impl App {
         self.tab_pr_zooms.get(pr).copied().unwrap_or(1.0)
     }
 
-    /// Adjusts a PR viewer tab's content zoom by `delta` steps of `0.10`, clamped to `0.75..=1.75`.
+    /// Adjusts a PR viewer tab's content zoom by `delta` steps of `0.10`, clamped to `0.8..=1.8`.
     pub(crate) fn zoom_pr(&mut self, pr: &PrKey, delta: i32) {
         if delta == 0 {
             return;
         }
         let cur = self.tab_pr_zoom(pr);
         let next = ((cur + delta as f32 * 0.10) * 100.0).round() / 100.0;
-        let next = next.clamp(0.75, 1.75);
+        let next = next.clamp(0.8, 1.8);
         if (next - 1.0).abs() <= 0.005 {
             self.tab_pr_zooms.remove(pr);
         } else {

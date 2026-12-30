@@ -334,6 +334,8 @@ fn render_precomputed_unified_row<'a, M: Clone + 'a>(
     let row_h = DIFF_ROW_H * sc;
     let t_cap = T_CAP * sc;
     let t_meta = T_META * sc;
+    let num_w = (34.0 * sc).round();
+    let sign_w = (16.0 * sc).round();
     let l = &p.line;
     if l.sign == '@' {
         return container(t(l.text.clone(), t_cap, FG_3).font(MONO))
@@ -358,10 +360,10 @@ fn render_precomputed_unified_row<'a, M: Clone + 'a>(
     let new_s = l.new_no.map_or_else(String::new, |n| n.to_string());
     let mut gutter_row = row![
         container(t(old_s, t_cap, SYN_COMMENT).font(MONO))
-            .width(34)
+            .width(num_w)
             .align_x(Alignment::End),
         container(t(new_s, t_cap, SYN_COMMENT).font(MONO))
-            .width(34)
+            .width(num_w)
             .align_x(Alignment::End),
     ]
     .spacing(SP1)
@@ -370,7 +372,7 @@ fn render_precomputed_unified_row<'a, M: Clone + 'a>(
         gutter_row = gutter_row.push(
             iced::widget::mouse_area(
                 container(t("+", t_cap, FG_3).font(MONO_SEMI))
-                    .width(16)
+                    .width(sign_w)
                     .height(Length::Fixed(row_h))
                     .align_x(Alignment::Center)
                     .align_y(Alignment::Center),
@@ -389,7 +391,7 @@ fn render_precomputed_unified_row<'a, M: Clone + 'a>(
         });
 
     let sign_cell = container(t(l.sign.to_string(), t_meta, sign_color).font(MONO_SEMI))
-        .width(16)
+        .width(sign_w)
         .height(Length::Fixed(row_h))
         .align_x(Alignment::Center)
         .align_y(Alignment::Center);
@@ -435,6 +437,8 @@ fn render_precomputed_split_row<'a, M: Clone + 'a>(
     let row_h = DIFF_ROW_H * sc;
     let t_cap = T_CAP * sc;
     let t_meta = T_META * sc;
+    let num_w = (34.0 * sc).round();
+    let sign_w = (14.0 * sc).round();
     let cell = |idx: Option<usize>, is_right: bool| -> Element<'a, M> {
         let Some(p) = idx.and_then(|i| lines.get(i)) else {
             return container(t(" ", t_meta, FG_3).font(MONO))
@@ -454,7 +458,7 @@ fn render_precomputed_split_row<'a, M: Clone + 'a>(
             match (on_comment_line, num.and_then(|n| u32::try_from(n).ok())) {
                 (Some(cb), Some(ln)) => iced::widget::mouse_area(
                     container(t(n_s, t_cap, SYN_COMMENT).font(MONO))
-                        .width(34)
+                        .width(num_w)
                         .height(Length::Fixed(row_h))
                         .align_x(Alignment::End)
                         .align_y(Alignment::Center),
@@ -463,7 +467,7 @@ fn render_precomputed_split_row<'a, M: Clone + 'a>(
                 .on_press(cb(ln, if is_right { "RIGHT" } else { "LEFT" }))
                 .into(),
                 _ => container(t(n_s, t_cap, SYN_COMMENT).font(MONO))
-                    .width(34)
+                    .width(num_w)
                     .height(Length::Fixed(row_h))
                     .align_x(Alignment::End)
                     .align_y(Alignment::Center)
@@ -476,7 +480,7 @@ fn render_precomputed_split_row<'a, M: Clone + 'a>(
                 ..Default::default()
             });
         let sign = container(t(l.sign.to_string(), t_meta, sign_color).font(MONO_SEMI))
-            .width(14)
+            .width(sign_w)
             .height(Length::Fixed(row_h))
             .align_x(Alignment::Center)
             .align_y(Alignment::Center);

@@ -1664,13 +1664,17 @@ fn pr_viewer_tab_zoom_scales_only_focused_pr_tab() {
     assert!((app.tab_pr_zoom(&pr2) - 1.0).abs() < 1e-6);
     assert!((app.window_scale(workspace::Win::Main) - base_scale).abs() < 1e-6);
 
-    // Clamps to 0.75..=1.75.
+    // Clamps to 0.8..=1.8 so stepping back by 0.10 always lands cleanly on 1.0.
     app.zoom_in_window(workspace::Win::Main, 50);
-    assert!((app.tab_pr_zoom(&pr1) - 1.75).abs() < 1e-6);
+    assert!((app.tab_pr_zoom(&pr1) - 1.8).abs() < 1e-6);
     app.zoom_in_window(workspace::Win::Main, -50);
-    assert!((app.tab_pr_zoom(&pr1) - 0.75).abs() < 1e-6);
+    assert!((app.tab_pr_zoom(&pr1) - 0.8).abs() < 1e-6);
+    app.zoom_in_window(workspace::Win::Main, 2);
+    assert!(!app.tab_pr_zooms.contains_key(&pr1));
+    assert!((app.tab_pr_zoom(&pr1) - 1.0).abs() < 1e-6);
 
     // Resetting clears the override cleanly.
+    app.zoom_in_window(workspace::Win::Main, 3);
     app.reset_zoom_in_window(workspace::Win::Main);
     assert!(!app.tab_pr_zooms.contains_key(&pr1));
     assert!((app.tab_pr_zoom(&pr1) - 1.0).abs() < 1e-6);

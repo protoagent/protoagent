@@ -63,8 +63,6 @@ pub enum TermWidgetMsg {
     Changed,
     /// a mouse selection ended with this text: it goes to the clipboard
     Selected(String),
-    /// Ctrl/Cmd + mouse wheel inside the pane: +1 zooms in, -1 zooms out
-    Zoom(i32),
 }
 
 #[derive(Clone)]
@@ -367,9 +365,10 @@ impl TerminalWidget {
         if lines == 0 {
             return (Status::Captured, None);
         }
-        // Ctrl (Cmd on macOS) + wheel zooms this terminal pane
+        // Ctrl (Cmd on macOS) + wheel is handled by the window subscription; capture here so the
+        // terminal does not also scroll or double-zoom.
         if st.mods.contains(self.mouse_mods) {
-            return (Status::Captured, Some(TermWidgetMsg::Zoom(lines.signum())));
+            return (Status::Captured, None);
         }
         let (col, row, _) = cell_at(p, s);
         // scrolling is always fast using the configured step (`ctrl_scroll`, default 10)

@@ -710,7 +710,7 @@ fn image_probe_cached_on_ingest_and_cleared_on_reset() {
 }
 
 #[test]
-fn wheel_with_mouse_mod_emits_zoom_and_font_override_updates_metrics() {
+fn wheel_with_mouse_mod_is_captured_and_font_override_updates_metrics() {
     let shared = Arc::new(Mutex::new(TermShared::new(80, 24)));
     let base_w = shared.lock().unwrap().cell_w();
     let base_h = shared.lock().unwrap().cell_h();
@@ -740,10 +740,10 @@ fn wheel_with_mouse_mod_emits_zoom_and_font_override_updates_metrics() {
     });
     assert!(matches!(
         w.handle::<TermWidgetMsg>(&mut st, up, bounds, at),
-        (Status::Captured, Some(TermWidgetMsg::Zoom(1)))
+        (Status::Captured, None)
     ));
     assert!(matches!(
         w.handle::<TermWidgetMsg>(&mut st, down, bounds, at),
-        (Status::Captured, Some(TermWidgetMsg::Zoom(-1)))
+        (Status::Captured, None)
     ));
 }
