@@ -27,7 +27,7 @@ pub(super) fn files_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
                 let key = key.clone();
                 move |s| Msg::PrViewer(PrViewerMsg::FilterFiles(key.clone(), s))
             })
-            .size(T_META)
+            .size(fs(T_META))
             .padding([SP1, SP1])
             .style(|_, s| {
                 let mut st = components::input_style(s);
@@ -63,10 +63,13 @@ pub(super) fn files_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
                 let dir_label = dir.trim_end_matches('/');
                 list = list.push(
                     area(
-                        row![chevron(open), fit(dir_label.to_string(), T_CAP, FG_3, MONO),]
-                            .spacing(SP1)
-                            .padding([SP1, SP2])
-                            .align_y(Alignment::Center),
+                        row![
+                            chevron(open),
+                            fit(dir_label.to_string(), fs(T_CAP), FG_3, MONO),
+                        ]
+                        .spacing(SP1)
+                        .padding([SP1, SP2])
+                        .align_y(Alignment::Center),
                         false,
                         Msg::PrViewer(PrViewerMsg::ToggleDir(key.clone(), dir.to_string())),
                     )
@@ -90,26 +93,26 @@ pub(super) fn files_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
                     .copied()
                     .unwrap_or(0);
                 let mut meta = row![
-                    t(format!("+{}", f.additions), T_CAP, POS).font(MONO),
-                    t(format!("−{}", f.deletions), T_CAP, NEG).font(MONO),
+                    t(format!("+{}", f.additions), fs(T_CAP), POS).font(MONO),
+                    t(format!("−{}", f.deletions), fs(T_CAP), NEG).font(MONO),
                 ]
                 .spacing(SP1);
                 if threads > 0 {
                     meta = meta.push(
                         row![
                             oi("comment", FG_3, theme::ICON_BTN_S),
-                            t(threads.to_string(), T_CAP, FG_3),
+                            t(threads.to_string(), fs(T_CAP), FG_3),
                         ]
                         .spacing(SP_XS),
                     );
                 }
                 if f.viewed {
-                    meta = meta.push(t("viewed", T_CAP, FG_3));
+                    meta = meta.push(t("viewed", fs(T_CAP), FG_3));
                 }
                 let indent = if dir.is_empty() { SP2 } else { SP4 };
                 let row_body = row![
-                    t(badge, T_CAP, FG_3).font(MONO_SEMI),
-                    column![fit(name.to_string(), T_META, FG, MONO), meta]
+                    t(badge, fs(T_CAP), FG_3).font(MONO_SEMI),
+                    column![fit(name.to_string(), fs(T_META), FG, MONO), meta]
                         .spacing(SP_XS)
                         .width(Length::Fill),
                 ]
@@ -155,7 +158,7 @@ pub(super) fn files_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
             let bg = if on { PICKED } else { iced::Color::TRANSPARENT };
             let bd = if on { LINE_2 } else { iced::Color::TRANSPARENT };
             area(
-                container(t(label_txt, T_CAP, if on { FG } else { FG_3 }))
+                container(t(label_txt, fs(T_CAP), if on { FG } else { FG_3 }))
                     .padding([SP_XS, SP2])
                     .style(move |_| surface(bg, bd, R_S)),
                 false,
@@ -168,7 +171,7 @@ pub(super) fn files_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
                 Kind::Quiet,
                 Msg::PrViewer(PrViewerMsg::ToggleSidebar(key.clone())),
             ),
-            fit(path.clone(), T_META, FG, MONO),
+            fit(path.clone(), fs(T_META), FG, MONO),
             space::horizontal(),
         ]
         .spacing(SP2)
@@ -190,7 +193,7 @@ pub(super) fn files_tab<'a>(st: &'a PrTabState, ov: &'a PrOverview) -> El<'a> {
             } else {
                 "GitHub API"
             };
-            toolbar = toolbar.push(t(src_label, T_CAP, FG_3));
+            toolbar = toolbar.push(t(src_label, fs(T_CAP), FG_3));
         }
         toolbar = toolbar
             .push(pill_btn(
@@ -386,7 +389,7 @@ pub(super) fn inline_slot<'a>(
             move |s| Msg::PrViewer(PrViewerMsg::InlineDraft(k.clone(), s))
         })
         .on_submit(Msg::PrViewer(PrViewerMsg::SubmitInlineComment(key.clone())))
-        .size(T_META)
+        .size(fs(T_META))
         .padding([SP1, SP2])
         .width(Length::Fill)
         .style(|_, s| components::input_style(s));
@@ -445,7 +448,7 @@ pub(super) fn image_diff_view<'a>(
         let bg = if on { PICKED } else { iced::Color::TRANSPARENT };
         let bd = if on { LINE_2 } else { iced::Color::TRANSPARENT };
         mode_row = mode_row.push(area(
-            container(t(m.label(), T_CAP, if on { FG } else { FG_3 }))
+            container(t(m.label(), fs(T_CAP), if on { FG } else { FG_3 }))
                 .padding([SP_XS, SP2])
                 .style(move |_| surface(bg, bd, R_S)),
             false,
@@ -456,7 +459,7 @@ pub(super) fn image_diff_view<'a>(
     let img_card = |title: &'static str, handle: Option<&'a ImageHandle>| -> El<'a> {
         let inner: El<'a> = match handle {
             Some(h) => image(h.clone()).width(Length::Fill).into(),
-            None => t("Not present", T_META, FG_3).into(),
+            None => t("Not present", fs(T_META), FG_3).into(),
         };
         boxed(
             column![label(title), inner]

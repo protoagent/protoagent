@@ -252,11 +252,12 @@ fn render_precomputed_window<'a, M: Clone + 'a>(
         return space::horizontal().into();
     }
     let vh = if viewport_h > 1.0 { viewport_h } else { 800.0 };
-    let first = ((scroll_y.max(0.0) / DIFF_ROW_H).floor() as usize).saturating_sub(OVERSCAN_ROWS);
-    let visible = (vh / DIFF_ROW_H).ceil() as usize + OVERSCAN_ROWS * 2;
+    let row_h = DIFF_ROW_H * crate::components::content_scale();
+    let first = ((scroll_y.max(0.0) / row_h).floor() as usize).saturating_sub(OVERSCAN_ROWS);
+    let visible = (vh / row_h).ceil() as usize + OVERSCAN_ROWS * 2;
     let end = (first + visible).min(total);
-    let top_h = first as f32 * DIFF_ROW_H;
-    let bot_h = (total.saturating_sub(end)) as f32 * DIFF_ROW_H;
+    let top_h = first as f32 * row_h;
+    let bot_h = (total.saturating_sub(end)) as f32 * row_h;
 
     let mut rows: Vec<Element<'a, M>> = Vec::with_capacity(end.saturating_sub(first) + 8);
     if top_h > 0.0 {
@@ -329,11 +330,15 @@ fn render_precomputed_unified_row<'a, M: Clone + 'a>(
     p: &'a PrecomputedLine,
     on_comment_line: Option<&dyn Fn(u32, &'static str) -> M>,
 ) -> Element<'a, M> {
+    let sc = crate::components::content_scale();
+    let row_h = DIFF_ROW_H * sc;
+    let t_cap = T_CAP * sc;
+    let t_meta = T_META * sc;
     let l = &p.line;
     if l.sign == '@' {
-        return container(t(l.text.clone(), T_CAP, FG_3).font(MONO))
+        return container(t(l.text.clone(), t_cap, FG_3).font(MONO))
             .padding([0.0, SP3])
-            .height(Length::Fixed(DIFF_ROW_H))
+            .height(Length::Fixed(row_h))
             .align_y(Alignment::Center)
             .width(Length::Fill)
             .style(|_| container::Style {
@@ -352,10 +357,10 @@ fn render_precomputed_unified_row<'a, M: Clone + 'a>(
     let old_s = l.old_no.map_or_else(String::new, |n| n.to_string());
     let new_s = l.new_no.map_or_else(String::new, |n| n.to_string());
     let mut gutter_row = row![
-        container(t(old_s, T_CAP, SYN_COMMENT).font(MONO))
+        container(t(old_s, t_cap, SYN_COMMENT).font(MONO))
             .width(34)
             .align_x(Alignment::End),
-        container(t(new_s, T_CAP, SYN_COMMENT).font(MONO))
+        container(t(new_s, t_cap, SYN_COMMENT).font(MONO))
             .width(34)
             .align_x(Alignment::End),
     ]
@@ -364,9 +369,9 @@ fn render_precomputed_unified_row<'a, M: Clone + 'a>(
     if let (Some(cb), Some((ln, side))) = (on_comment_line, line_target(l)) {
         gutter_row = gutter_row.push(
             iced::widget::mouse_area(
-                container(t("+", T_CAP, FG_3).font(MONO_SEMI))
+                container(t("+", t_cap, FG_3).font(MONO_SEMI))
                     .width(16)
-                    .height(Length::Fixed(DIFF_ROW_H))
+                    .height(Length::Fixed(row_h))
                     .align_x(Alignment::Center)
                     .align_y(Alignment::Center),
             )
@@ -376,24 +381,24 @@ fn render_precomputed_unified_row<'a, M: Clone + 'a>(
     }
     let gutter = container(gutter_row)
         .padding([0.0, SP1 + SP_XS])
-        .height(Length::Fixed(DIFF_ROW_H))
+        .height(Length::Fixed(row_h))
         .align_y(Alignment::Center)
         .style(move |_| container::Style {
             background: gutter_bg.map(Background::Color),
             ..Default::default()
         });
 
-    let sign_cell = container(t(l.sign.to_string(), T_META, sign_color).font(MONO_SEMI))
+    let sign_cell = container(t(l.sign.to_string(), t_meta, sign_color).font(MONO_SEMI))
         .width(16)
-        .height(Length::Fixed(DIFF_ROW_H))
+        .height(Length::Fixed(row_h))
         .align_x(Alignment::Center)
         .align_y(Alignment::Center);
 
     let code_cell: Element<'a, M> = if p.spans.is_empty() {
-        t(" ", T_META, FG).font(MONO).into()
+        t(" ", t_meta, FG).font(MONO).into()
     } else {
         rich_text(p.spans.as_slice())
-            .size(T_META)
+            .size(t_meta)
             .wrapping(Wrapping::None)
             .into()
     };
@@ -404,7 +409,7 @@ fn render_precomputed_unified_row<'a, M: Clone + 'a>(
             sign_cell,
             container(code_cell)
                 .padding([0.0, SP2])
-                .height(Length::Fixed(DIFF_ROW_H))
+                .height(Length::Fixed(row_h))
                 .align_y(Alignment::Center)
                 .width(Length::Fill)
                 .clip(true),
@@ -412,7 +417,7 @@ fn render_precomputed_unified_row<'a, M: Clone + 'a>(
         .align_y(Alignment::Center)
         .width(Length::Fill),
     )
-    .height(Length::Fixed(DIFF_ROW_H))
+    .height(Length::Fixed(row_h))
     .width(Length::Fill)
     .style(move |_| container::Style {
         background: row_bg.map(Background::Color),
@@ -426,11 +431,15 @@ fn render_precomputed_split_row<'a, M: Clone + 'a>(
     pair: SplitIndex,
     on_comment_line: Option<&dyn Fn(u32, &'static str) -> M>,
 ) -> Element<'a, M> {
+    let sc = crate::components::content_scale();
+    let row_h = DIFF_ROW_H * sc;
+    let t_cap = T_CAP * sc;
+    let t_meta = T_META * sc;
     let cell = |idx: Option<usize>, is_right: bool| -> Element<'a, M> {
         let Some(p) = idx.and_then(|i| lines.get(i)) else {
-            return container(t(" ", T_META, FG_3).font(MONO))
+            return container(t(" ", t_meta, FG_3).font(MONO))
                 .width(Length::FillPortion(1))
-                .height(Length::Fixed(DIFF_ROW_H))
+                .height(Length::Fixed(row_h))
                 .padding([0.0, SP2])
                 .into();
         };
@@ -444,18 +453,18 @@ fn render_precomputed_split_row<'a, M: Clone + 'a>(
         let gutter_inner: Element<'a, M> =
             match (on_comment_line, num.and_then(|n| u32::try_from(n).ok())) {
                 (Some(cb), Some(ln)) => iced::widget::mouse_area(
-                    container(t(n_s, T_CAP, SYN_COMMENT).font(MONO))
+                    container(t(n_s, t_cap, SYN_COMMENT).font(MONO))
                         .width(34)
-                        .height(Length::Fixed(DIFF_ROW_H))
+                        .height(Length::Fixed(row_h))
                         .align_x(Alignment::End)
                         .align_y(Alignment::Center),
                 )
                 .interaction(iced::mouse::Interaction::Pointer)
                 .on_press(cb(ln, if is_right { "RIGHT" } else { "LEFT" }))
                 .into(),
-                _ => container(t(n_s, T_CAP, SYN_COMMENT).font(MONO))
+                _ => container(t(n_s, t_cap, SYN_COMMENT).font(MONO))
                     .width(34)
-                    .height(Length::Fixed(DIFF_ROW_H))
+                    .height(Length::Fixed(row_h))
                     .align_x(Alignment::End)
                     .align_y(Alignment::Center)
                     .into(),
@@ -466,16 +475,16 @@ fn render_precomputed_split_row<'a, M: Clone + 'a>(
                 background: gutter_bg.map(Background::Color),
                 ..Default::default()
             });
-        let sign = container(t(l.sign.to_string(), T_META, sign_color).font(MONO_SEMI))
+        let sign = container(t(l.sign.to_string(), t_meta, sign_color).font(MONO_SEMI))
             .width(14)
-            .height(Length::Fixed(DIFF_ROW_H))
+            .height(Length::Fixed(row_h))
             .align_x(Alignment::Center)
             .align_y(Alignment::Center);
         let code: Element<'a, M> = if p.spans.is_empty() {
-            t(" ", T_META, FG).font(MONO).into()
+            t(" ", t_meta, FG).font(MONO).into()
         } else {
             rich_text(p.spans.as_slice())
-                .size(T_META)
+                .size(t_meta)
                 .wrapping(Wrapping::None)
                 .into()
         };
@@ -485,7 +494,7 @@ fn render_precomputed_split_row<'a, M: Clone + 'a>(
                 sign,
                 container(code)
                     .padding([0.0, SP1 + SP_XS])
-                    .height(Length::Fixed(DIFF_ROW_H))
+                    .height(Length::Fixed(row_h))
                     .align_y(Alignment::Center)
                     .width(Length::Fill)
                     .clip(true),
@@ -494,7 +503,7 @@ fn render_precomputed_split_row<'a, M: Clone + 'a>(
             .width(Length::Fill),
         )
         .width(Length::FillPortion(1))
-        .height(Length::Fixed(DIFF_ROW_H))
+        .height(Length::Fixed(row_h))
         .style(move |_| container::Style {
             background: row_bg.map(Background::Color),
             ..Default::default()
@@ -503,9 +512,9 @@ fn render_precomputed_split_row<'a, M: Clone + 'a>(
     };
 
     match pair {
-        SplitIndex::Hunk(i) => container(t(lines[i].line.text.clone(), T_CAP, FG_3).font(MONO))
+        SplitIndex::Hunk(i) => container(t(lines[i].line.text.clone(), t_cap, FG_3).font(MONO))
             .padding([0.0, SP3])
-            .height(Length::Fixed(DIFF_ROW_H))
+            .height(Length::Fixed(row_h))
             .align_y(Alignment::Center)
             .width(Length::Fill)
             .style(|_| container::Style {
@@ -517,28 +526,28 @@ fn render_precomputed_split_row<'a, M: Clone + 'a>(
             cell(Some(i), false),
             container(space::vertical())
                 .width(1)
-                .height(Length::Fixed(DIFF_ROW_H))
+                .height(Length::Fixed(row_h))
                 .style(|_| container::Style {
                     background: Some(Background::Color(LINE)),
                     ..Default::default()
                 }),
             cell(Some(i), true),
         ]
-        .height(Length::Fixed(DIFF_ROW_H))
+        .height(Length::Fixed(row_h))
         .width(Length::Fill)
         .into(),
         SplitIndex::Side { left, right } => row![
             cell(left, false),
             container(space::vertical())
                 .width(1)
-                .height(Length::Fixed(DIFF_ROW_H))
+                .height(Length::Fixed(row_h))
                 .style(|_| container::Style {
                     background: Some(Background::Color(LINE)),
                     ..Default::default()
                 }),
             cell(right, true),
         ]
-        .height(Length::Fixed(DIFF_ROW_H))
+        .height(Length::Fixed(row_h))
         .width(Length::Fill)
         .into(),
     }
@@ -844,7 +853,7 @@ where
 
 fn default_diff_spans<'a, M: 'a>(spans: Vec<Span<'static, ()>>) -> Element<'a, M> {
     rich_text(spans)
-        .size(T_META)
+        .size(T_META * crate::components::content_scale())
         .line_height(1.4)
         .wrapping(Wrapping::Word)
         .into()

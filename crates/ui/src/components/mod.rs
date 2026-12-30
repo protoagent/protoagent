@@ -28,3 +28,26 @@ pub use primitives::*;
 pub use session_row::*;
 pub use state::*;
 pub use text::*;
+
+thread_local! {
+    static CONTENT_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
+/// Active per-tab content scale factor (`1.0` by default).
+pub fn content_scale() -> f32 {
+    CONTENT_SCALE.with(std::cell::Cell::get)
+}
+
+/// Runs `f` with [`content_scale`] temporarily set to `scale`, restoring the previous value
+/// on return or unwind.
+pub fn with_content_scale<R>(scale: f32, f: impl FnOnce() -> R) -> R {
+    struct Restore(f32);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CONTENT_SCALE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = CONTENT_SCALE.with(|c| c.replace(scale));
+    let _guard = Restore(prev);
+    f()
+}

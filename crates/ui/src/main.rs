@@ -249,6 +249,8 @@ pub struct App {
     pub window_scales: HashMap<workspace::Win, f64>,
     /// per-session headless feed font size overrides (absent = `prefs.feed_font`)
     pub tab_feed_fonts: HashMap<SessionKey, f32>,
+    /// per-PR-viewer-tab content zoom overrides (absent = `1.0`)
+    pub tab_pr_zooms: HashMap<PrKey, f32>,
     pub status_msg: String,
     pub events: Vec<Event>,
     /// the user's settings (Settings tab, `ui.json` → keys); saved as is
@@ -319,6 +321,7 @@ impl Default for App {
             os: Default::default(),
             window_scales: HashMap::new(),
             tab_feed_fonts: HashMap::new(),
+            tab_pr_zooms: HashMap::new(),
             status_msg: String::new(),
             events: vec![],
             prefs: persist::Prefs::default(),
@@ -661,6 +664,31 @@ impl App {
         self.tab_feed_fonts.remove(session);
     }
 
+    /// Effective content zoom factor for a built-in PR viewer tab (default `1.0`).
+    pub(crate) fn tab_pr_zoom(&self, pr: &PrKey) -> f32 {
+        self.tab_pr_zooms.get(pr).copied().unwrap_or(1.0)
+    }
+
+    /// Adjusts a PR viewer tab's content zoom by `delta` steps of `0.10`, clamped to `0.75..=1.75`.
+    pub(crate) fn zoom_pr(&mut self, pr: &PrKey, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let cur = self.tab_pr_zoom(pr);
+        let next = ((cur + delta as f32 * 0.10) * 100.0).round() / 100.0;
+        let next = next.clamp(0.75, 1.75);
+        if (next - 1.0).abs() <= 0.005 {
+            self.tab_pr_zooms.remove(pr);
+        } else {
+            self.tab_pr_zooms.insert(pr.clone(), next);
+        }
+    }
+
+    /// Resets a PR viewer tab's content zoom back to `1.0`.
+    pub(crate) fn reset_pr_zoom(&mut self, pr: &PrKey) {
+        self.tab_pr_zooms.remove(pr);
+    }
+
     /// Adjusts the active code/Markdown editor tab's font size by `delta` px (`11.0..=22.0`).
     pub(crate) fn zoom_active_editor(&mut self, delta: i32) {
         if delta == 0 {
@@ -708,6 +736,10 @@ impl App {
             })
             .flatten();
         if let Some(key) = focused {
+            if let Some(pr_key) = key.pr_key() {
+                self.zoom_pr(&pr_key, delta);
+                return;
+            }
             if key.is_files() && self.files.editor.active_tab().is_some() {
                 self.zoom_active_editor(delta);
                 return;
@@ -736,6 +768,10 @@ impl App {
             })
             .flatten();
         if let Some(key) = focused {
+            if let Some(pr_key) = key.pr_key() {
+                self.reset_pr_zoom(&pr_key);
+                return;
+            }
             if key.is_files() && self.files.editor.active_tab().is_some() {
                 self.reset_active_editor_zoom();
                 return;
