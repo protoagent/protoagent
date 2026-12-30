@@ -669,6 +669,7 @@ Linear: https://linear.app/cancore/issue/BUG-1972
                 submitted_at: "2026-12-18T13:45:00Z".into(),
             },
         ],
+        requested_reviewers: Vec::new(),
         comments: vec![PrComment {
             id: "c1".into(),
             author: "linear".into(),

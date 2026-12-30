@@ -153,6 +153,8 @@ pub struct PrOverview {
     #[serde(default)]
     pub reviews: Vec<PrReview>,
     #[serde(default)]
+    pub requested_reviewers: Vec<String>,
+    #[serde(default)]
     pub comments: Vec<PrComment>,
     #[serde(default)]
     pub threads: Vec<PrThread>,
@@ -199,6 +201,7 @@ pub fn overview_query(owner: &str, repo: &str, number: u64) -> String {
     labels(first: 20) {{ nodes {{ name color }} }}
     comments(first: 50) {{ nodes {{ id author {{ login }} body createdAt }} }}
     reviews(first: 30) {{ nodes {{ id author {{ login }} state body submittedAt }} }}
+    reviewRequests(first: 20) {{ nodes {{ requestedReviewer {{ ... on User {{ login }} ... on Team {{ name }} }} }} }}
     reviewThreads(first: 50) {{ nodes {{
       id path line isResolved isOutdated
       comments(first: 20) {{ nodes {{ id author {{ login }} body createdAt }} }}
@@ -290,6 +293,20 @@ pub fn parse_overview(body: &str) -> Result<PrOverview, String> {
         })
         .collect();
 
+    let requested_reviewers = nodes(&p["reviewRequests"])
+        .iter()
+        .filter_map(|req| {
+            let r = &req["requestedReviewer"];
+            let login = s(r, "login");
+            if !login.is_empty() {
+                Some(login)
+            } else {
+                let name = s(r, "name");
+                (!name.is_empty()).then_some(name)
+            }
+        })
+        .collect();
+
     let threads = nodes(&p["reviewThreads"])
         .iter()
         .map(|th| PrThread {
@@ -378,6 +395,7 @@ pub fn parse_overview(body: &str) -> Result<PrOverview, String> {
         merge_method,
         labels,
         reviews,
+        requested_reviewers,
         comments,
         threads,
         files,
@@ -520,6 +538,11 @@ mod tests {
             "labels": { "nodes": [{ "name": "ui", "color": "3fb950" }] },
             "comments": { "nodes": [{ "id": "C1", "author": { "login": "alice" }, "body": "Nice!", "createdAt": "2026-12-14T11:00:00Z" }] },
             "reviews": { "nodes": [{ "id": "R1", "author": { "login": "bob" }, "state": "APPROVED", "body": "LGTM", "submittedAt": "2026-12-14T11:30:00Z" }] },
+            "reviewRequests": { "nodes": [
+              { "requestedReviewer": { "login": "goodmai" } },
+              { "requestedReviewer": { "name": "core-team" } },
+              { "requestedReviewer": null }
+            ] },
             "reviewThreads": { "nodes": [{
               "id": "T1", "path": "src/lib.rs", "line": 12, "isResolved": false, "isOutdated": false,
               "comments": { "nodes": [{ "id": "TC1", "author": { "login": "bob" }, "body": "Check edge case", "createdAt": "2026-12-14T11:20:00Z" }] }
@@ -559,6 +582,7 @@ mod tests {
         assert_eq!(pr.labels.len(), 1);
         assert_eq!(pr.comments.len(), 1);
         assert_eq!(pr.reviews.len(), 1);
+        assert_eq!(pr.requested_reviewers, vec!["goodmai", "core-team"]);
         assert_eq!(pr.threads.len(), 1);
         assert_eq!(pr.threads[0].line, Some(12));
         assert_eq!(pr.files.len(), 1);

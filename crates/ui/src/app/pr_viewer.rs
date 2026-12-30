@@ -684,6 +684,7 @@ mod tests {
             merge_method: Some("SQUASH".into()),
             labels: Vec::new(),
             reviews: Vec::new(),
+            requested_reviewers: Vec::new(),
             comments: Vec::new(),
             threads: vec![PrThread {
                 id: "T1".into(),

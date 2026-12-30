@@ -157,6 +157,9 @@ impl App {
             for rv in &ov.reviews {
                 try_push(&rv.author);
             }
+            for req in &ov.requested_reviewers {
+                try_push(req);
+            }
             for c in &ov.comments {
                 try_push(&c.author);
             }
