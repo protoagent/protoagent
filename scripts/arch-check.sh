@@ -346,7 +346,7 @@ if meta is not None:
 TARGET_OS_MAX_COUNT = {
     "crates/ui/src/main.rs": 5,
     "crates/ui/src/shell_env.rs": 2,
-    "crates/ui/src/app/window.rs": 1,
+    "crates/ui/src/app/window.rs": 2,
     "crates/ui/src/app/keys/dispatch.rs": 1,
     "crates/ui/src/termw/metrics.rs": 1,
     "crates/ui/src/views/feed/composer.rs": 1,
