@@ -514,6 +514,7 @@ impl Step {
                     if verdict.ok {
                         self.log(Some(idx), "verdict_ok", "");
                     } else {
+                        self.r.steps[idx].tree = self.r.tree.clone();
                         let detail = verdict.format_reason();
                         self.log(Some(idx), "verdict_reject", &detail);
                     }
@@ -624,31 +625,47 @@ impl Step {
                         })
                         .collect();
                     if !failed.is_empty() {
-                        self.r.state = Running;
-                        self.release();
-                        for idx in failed {
-                            self.log(Some(idx), "retry", "");
-                            self.restart_single(idx);
-                            // keeps feedback that never reached the session
-                            if self.r.steps[idx].pending_input.is_none()
-                                && matches!(self.r.steps[idx].state, StepState::Starting { .. })
-                            {
-                                let why = format!(
-                                    "Step `{}` starts again after it failed.",
-                                    self.id(idx)
+                        let unchanged_reject = failed.iter().all(|&idx| {
+                            self.r.pipeline.steps[idx].verdict
+                                && self.r.steps[idx].verdict.as_ref().is_some_and(|v| !v.ok)
+                                && !self.r.steps[idx].tree.is_empty()
+                                && self.r.steps[idx].tree == self.r.tree
+                        });
+                        if unchanged_reject {
+                            for idx in failed {
+                                self.log(
+                                    Some(idx),
+                                    "retry_blocked",
+                                    "tree unchanged since verdict reject; replay from the fix step instead",
                                 );
-                                self.r.steps[idx].pending_input = self.again_text(idx, &why);
                             }
-                        }
-                        for idx in unopened {
-                            match self.r.steps[idx].state.clone() {
-                                StepState::Starting { assignment } => {
-                                    self.acts.push(Action::OpenStep {
-                                        step: idx,
-                                        assignment,
-                                    });
+                        } else {
+                            self.r.state = Running;
+                            self.release();
+                            for idx in failed {
+                                self.log(Some(idx), "retry", "");
+                                self.restart_single(idx);
+                                // keeps feedback that never reached the session
+                                if self.r.steps[idx].pending_input.is_none()
+                                    && matches!(self.r.steps[idx].state, StepState::Starting { .. })
+                                {
+                                    let why = format!(
+                                        "Step `{}` starts again after it failed.",
+                                        self.id(idx)
+                                    );
+                                    self.r.steps[idx].pending_input = self.again_text(idx, &why);
                                 }
-                                _ => self.start_single(idx),
+                            }
+                            for idx in unopened {
+                                match self.r.steps[idx].state.clone() {
+                                    StepState::Starting { assignment } => {
+                                        self.acts.push(Action::OpenStep {
+                                            step: idx,
+                                            assignment,
+                                        });
+                                    }
+                                    _ => self.start_single(idx),
+                                }
                             }
                         }
                     }

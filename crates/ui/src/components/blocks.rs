@@ -111,7 +111,7 @@ pub enum Block<'a, M> {
         title: String,
         why: String,
         lines: Vec<(String, bool)>,
-        actions: Vec<(&'a str, M)>,
+        actions: Vec<(String, M)>,
     },
 }
 
@@ -173,8 +173,11 @@ pub fn state_block<'a, M: Clone + 'a>(b: Block<'a, M>) -> Element<'a, M> {
             terminal,
             fork,
         } => {
-            let mut actions = vec![("Restart", restart), ("Open terminal", terminal)];
-            actions.extend(fork.map(|f| ("Fork", f)));
+            let mut actions = vec![
+                ("Restart".into(), restart),
+                ("Open terminal".into(), terminal),
+            ];
+            actions.extend(fork.map(|f| ("Fork".into(), f)));
             error_box(title, None, lines, actions)
         }
         Block::Failed {
@@ -191,7 +194,7 @@ fn error_box<'a, M: Clone + 'a>(
     title: String,
     why: Option<String>,
     lines: Vec<(String, bool)>,
-    actions: Vec<(&'a str, M)>,
+    actions: Vec<(String, M)>,
 ) -> Element<'a, M> {
     // show the output tail box only when there is actual output
     let tail = !lines.is_empty();
@@ -202,7 +205,7 @@ fn error_box<'a, M: Clone + 'a>(
     );
     let buttons = row(actions.into_iter().enumerate().map(|(i, (l, m))| {
         let kind = if i == 0 { Kind::Primary } else { Kind::Normal };
-        btn(l, kind, true, None, m).into()
+        btn(&l, kind, true, None, m).into()
     }))
     .spacing(SP2);
     let mut c = column![

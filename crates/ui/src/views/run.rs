@@ -11,7 +11,7 @@ use crate::persist::AgentKind;
 use components::{boxed, btn, id, label, semi, state_block, t, Block, Kind};
 use iced::widget::{column, pick_list, text_input};
 use protoagent_core::pipeline::verdict::MergedFinding;
-use protoagent_core::pipeline::{JoinPolicy, Pipeline, Run, RunState, StepKind};
+use protoagent_core::pipeline::{JoinPolicy, Pipeline, Run, RunState, StepKind, StepState};
 use protoagent_protocol::RunVerb;
 use protoagent_ui_lib::pipeline_studio::{
     self as ps, FindingsFilter, PipelinePreset, StepDraft, StepPill,
@@ -772,19 +772,33 @@ pub(super) fn panel<'a>(
             }
         }
         Panel::Failed => {
-            let mut actions = vec![
-                ("Retry", act(p, r, RunVerb::Retry)),
-                ("Skip", act(p, r, RunVerb::Skip)),
-            ];
+            let (why, plan) = failed_recovery(r, i, &n.id, &n.line2, &attempt);
+            let mut actions: Vec<(String, Msg)> = plan
+                .into_iter()
+                .map(|a| match a {
+                    FailedAction::Replay {
+                        label,
+                        step,
+                        feedback,
+                    } => (
+                        label,
+                        Msg::Run(RunMsg::Replay {
+                            project: p.key(),
+                            run: r.id.clone(),
+                            step,
+                            feedback,
+                        }),
+                    ),
+                    FailedAction::Retry => ("Retry".into(), act(p, r, RunVerb::Retry)),
+                    FailedAction::Skip => ("Skip".into(), act(p, r, RunVerb::Skip)),
+                })
+                .collect();
             if let Some(s) = session {
-                actions.push(("Open terminal", terminal(p, s)));
+                actions.push(("Open terminal".into(), terminal(p, s)));
             }
             c = c.push(state_block(Block::Failed {
                 title: format!("{} failed — run paused", n.id),
-                why: format!(
-                    "{}{attempt}. Retry runs {} once more; Skip goes on to the next step.",
-                    n.line2, n.id
-                ),
+                why,
                 lines: tail.to_vec(),
                 actions,
             }));
@@ -849,7 +863,7 @@ pub(super) fn pipelines<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
                 why: "Fix the file; the list reads it again on the next refresh.".into(),
                 lines: e.lines().map(|l| (l.to_string(), false)).collect(),
                 actions: vec![(
-                    "Edit TOML",
+                    "Edit TOML".into(),
                     Msg::Window(WindowMsg::OpenUrl(crate::app::toml_path(&p.path, name))),
                 )],
             }),
@@ -1462,10 +1476,265 @@ fn pipeline<'a>(app: &'a App, p: &'a ProjectState, name: &str, spec: &Pipeline) 
     out.push(column![composer, below]).into()
 }
 
+/// Recovery action plan for a paused failed step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FailedAction {
+    /// Replay from a stale dependency or fix target (with optional feedback).
+    Replay {
+        label: String,
+        step: usize,
+        feedback: String,
+    },
+    Retry,
+    Skip,
+}
+
+/// Computes the explanation text and ordered recovery actions for a paused failed step.
+fn failed_recovery(
+    r: &Run,
+    i: usize,
+    step_id: &str,
+    line2: &str,
+    attempt: &str,
+) -> (String, Vec<FailedAction>) {
+    // Case A: stale `requires` dependency -> replay from that dependency; omit Retry.
+    if let Some(dep) = r.stale_dep(i) {
+        if let Ok(from) = r.replay_start(dep) {
+            let from_id = &r.pipeline.steps[from].id;
+            return (
+                format!("{line2}{attempt}. Replay from {from_id} to re-check on the current tree; Skip goes on to the next step."),
+                vec![
+                    FailedAction::Replay {
+                        label: format!("Replay from {from_id}"),
+                        step: from,
+                        feedback: String::new(),
+                    },
+                    FailedAction::Skip,
+                ],
+            );
+        }
+    }
+    // Case B: rejected verdict with a fix target -> Fix in target + Retry + Skip.
+    if r.pipeline.steps.get(i).is_some_and(|s| s.verdict) {
+        if let Some(v) = r
+            .steps
+            .get(i)
+            .and_then(|s| s.verdict.as_ref())
+            .filter(|v| !v.ok)
+        {
+            if let Some(fix_step) = ps::fix_target(r, None).filter(|&f| f != i) {
+                if let Ok(from) = r.replay_start(fix_step) {
+                    let from_id = &r.pipeline.steps[from].id;
+                    let feedback = if v.findings.is_empty() {
+                        match &r.steps[i].state {
+                            StepState::Failed { reason, .. } => reason.clone(),
+                            _ => String::new(),
+                        }
+                    } else {
+                        v.findings.join("\n")
+                    };
+                    return (
+                        format!("{line2}{attempt}. Fix in {from_id} replays with these findings; Retry re-runs {step_id} on the current tree."),
+                        vec![
+                            FailedAction::Replay {
+                                label: format!("Fix in {from_id}"),
+                                step: from,
+                                feedback,
+                            },
+                            FailedAction::Retry,
+                            FailedAction::Skip,
+                        ],
+                    );
+                }
+            }
+        }
+    }
+    // Case C: normal failure.
+    (
+        format!("{line2}{attempt}. Retry runs {step_id} once more; Skip goes on to the next step."),
+        vec![FailedAction::Retry, FailedAction::Skip],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protoagent_core::pipeline::StepResult;
+    use protoagent_core::pipeline::verdict::Verdict;
+    use protoagent_core::pipeline::{Step, StepResult, StepRun};
+
+    fn test_run() -> Run {
+        let step = |id: &str,
+                    kind: StepKind,
+                    requires: Vec<&str>,
+                    verdict: bool,
+                    on_fail: Option<&str>| Step {
+            id: id.into(),
+            kind,
+            timeout: None,
+            on_fail: on_fail.map(Into::into),
+            max_attempts: None,
+            headless: false,
+            requires: requires.into_iter().map(Into::into).collect(),
+            verdict,
+            sandbox: None,
+            parallel: None,
+            join: JoinPolicy::Collect,
+            model: None,
+            cacheable: false,
+            holdout_dir: None,
+            node: None,
+        };
+        let done = |tree: &str| StepRun {
+            attempt: 0,
+            state: StepState::Done {
+                assignment: None,
+                ended_at: String::new(),
+            },
+            pending_input: None,
+            prev_assignment: None,
+            has_handoff: None,
+            waiting_since: String::new(),
+            tree: tree.into(),
+            skipped: false,
+            verdict: None,
+            spend: Default::default(),
+            last_feedback_hash: String::new(),
+            unverified: Vec::new(),
+        };
+        let failed = StepRun {
+            attempt: 0,
+            state: StepState::Failed {
+                assignment: None,
+                reason: "boom".into(),
+            },
+            pending_input: None,
+            prev_assignment: None,
+            has_handoff: None,
+            waiting_since: String::new(),
+            tree: "t2".into(),
+            skipped: false,
+            verdict: None,
+            spend: Default::default(),
+            last_feedback_hash: String::new(),
+            unverified: Vec::new(),
+        };
+        Run {
+            v: 1,
+            id: "r1".into(),
+            pipeline: Pipeline {
+                name: "p".into(),
+                description: String::new(),
+                worktree: false,
+                max_minutes: 0,
+                max_usd: None,
+                steps: vec![
+                    step(
+                        "implement",
+                        StepKind::Agent {
+                            agent: "claude".into(),
+                            args: Vec::new(),
+                            prompt: String::new(),
+                            mem_max: String::new(),
+                        },
+                        vec![],
+                        false,
+                        None,
+                    ),
+                    step(
+                        "gate",
+                        StepKind::Run { run: "true".into() },
+                        vec![],
+                        false,
+                        Some("implement"),
+                    ),
+                    step(
+                        "audit",
+                        StepKind::Agent {
+                            agent: "claude".into(),
+                            args: Vec::new(),
+                            prompt: String::new(),
+                            mem_max: String::new(),
+                        },
+                        vec!["gate"],
+                        true,
+                        Some("implement"),
+                    ),
+                ],
+            },
+            roles: Vec::new(),
+            workdir: String::new(),
+            worktree: String::new(),
+            branch: String::new(),
+            base: String::new(),
+            tree: "t2".into(),
+            state: RunState::Paused,
+            cursor: 2,
+            steps: vec![done("t2"), done("t2"), failed],
+            history: Vec::new(),
+            created_at: String::new(),
+            now: String::new(),
+            held_secs: 0,
+            held_since: String::new(),
+            headless: false,
+            replay_base_usd: 0.0,
+            replay_stale: Vec::new(),
+            ticket: String::new(),
+            links: Default::default(),
+        }
+    }
+
+    #[test]
+    fn failed_recovery_stale_dep_replays_without_retry() {
+        let mut r = test_run();
+        r.steps[1].tree = "t1".into();
+        let (why, actions) = failed_recovery(&r, 2, "audit", "stale", "");
+        assert!(why.contains("Replay from gate"), "{why}");
+        assert_eq!(
+            actions,
+            vec![
+                FailedAction::Replay {
+                    label: "Replay from gate".into(),
+                    step: 1,
+                    feedback: String::new(),
+                },
+                FailedAction::Skip,
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_recovery_verdict_reject_offers_fix_in_target_then_retry() {
+        let mut r = test_run();
+        r.steps[2].verdict = Some(Verdict {
+            ok: false,
+            findings: vec!["bug A".into(), "bug B".into()],
+        });
+        let (why, actions) = failed_recovery(&r, 2, "audit", "verdict: rejected", "");
+        assert!(why.contains("Fix in implement"), "{why}");
+        assert_eq!(
+            actions,
+            vec![
+                FailedAction::Replay {
+                    label: "Fix in implement".into(),
+                    step: 0,
+                    feedback: "bug A\nbug B".into(),
+                },
+                FailedAction::Retry,
+                FailedAction::Skip,
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_recovery_normal_failure_keeps_retry_and_skip() {
+        let r = test_run();
+        let (why, actions) = failed_recovery(&r, 2, "audit", "exit 1", " · attempt 1 of 2");
+        assert_eq!(
+            why,
+            "exit 1 · attempt 1 of 2. Retry runs audit once more; Skip goes on to the next step."
+        );
+        assert_eq!(actions, vec![FailedAction::Retry, FailedAction::Skip]);
+    }
 
     #[test]
     fn step_result_text_names_cost_turns_and_what_went_wrong() {

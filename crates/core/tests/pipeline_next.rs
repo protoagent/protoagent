@@ -2483,3 +2483,42 @@ fn hand_over_carries_the_work_and_no_path_of_this_machine() {
     assert!(prompt.contains("{run_dir}/feedback-code-2.md"), "{prompt}");
     assert!(hand_over(&r, 2).is_none(), "a gate stays here");
 }
+
+#[test]
+fn retry_blocked_when_tree_unchanged_after_verdict_reject() {
+    let mut review = agent("review");
+    review.verdict = true;
+    let mut r = new_run(vec![agent("code"), review]);
+    r.tree = "tree-v1".into();
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, _) = drive(&r, handoff(0));
+    let rej_ev = Event::Verdict {
+        assignment: a(1),
+        verdict: protoagent_core::pipeline::verdict::Verdict {
+            ok: false,
+            findings: vec!["policy.rs:10 bypass".into()],
+        },
+    };
+    let (r, _) = next(&r, &rej_ev);
+    let (r, _) = drive(&r, handoff(1));
+    assert_eq!(r.state, RunState::Paused);
+    assert_eq!(r.steps[1].tree, "tree-v1");
+
+    // Retrying without changing the tree stays paused and logs `retry_blocked`.
+    let (blocked, acts) = next(&r, &Event::Retry);
+    assert_eq!(blocked.state, RunState::Paused);
+    assert!(acts.is_empty(), "expected no actions, got {acts:?}");
+    let last = blocked.history.last().expect("history entry");
+    assert_eq!(last.event, "retry_blocked");
+
+    // Changing the tree fingerprint allows Retry to proceed normally.
+    let mut changed = blocked;
+    changed.tree = "tree-v2".into();
+    let (retried, acts) = next(&changed, &Event::Retry);
+    assert_eq!(retried.state, RunState::Running);
+    assert!(
+        acts.iter()
+            .any(|act| matches!(act, Action::OpenStep { step: 1, .. })),
+        "expected OpenStep for retry, got {acts:?}"
+    );
+}

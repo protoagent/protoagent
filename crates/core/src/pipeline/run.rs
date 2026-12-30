@@ -185,6 +185,20 @@ impl Run {
             .flat_map(|(p, s)| s.unverified.iter().map(|u| (p.id.as_str(), u.as_str())))
     }
 
+    /// If step `i` has a `requires` dependency whose recorded `tree` no longer matches `self.tree`,
+    /// returns the earliest such dependency's step index.
+    pub fn stale_dep(&self, i: usize) -> Option<usize> {
+        let reqs = &self.pipeline.steps.get(i)?.requires;
+        reqs.iter()
+            .filter_map(|req| self.pipeline.steps[..i].iter().position(|s| &s.id == req))
+            .filter(|&j| {
+                self.steps.get(j).is_some_and(|s| {
+                    matches!(s.state, StepState::Done { .. }) && s.tree != self.tree
+                })
+            })
+            .min()
+    }
+
     /// Where a replay from step `step` starts: the step itself, or the first member of its
     /// `parallel` group (the join needs every member). Err says why the run cannot replay.
     pub fn replay_start(&self, step: usize) -> Result<usize, String> {
@@ -702,5 +716,35 @@ mod tests {
         let got = step_results(&home, std::slice::from_ref(&r));
         assert_eq!(got.keys().collect::<Vec<_>>(), ["a1"]);
         std::fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    #[test]
+    fn stale_dep_returns_earliest_mismatched_requirement() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/pipeline/run-done.json");
+        let mut r: Run =
+            serde_json::from_str(&std::fs::read_to_string(fixture).expect("fixture")).expect("run");
+        assert!(r.pipeline.steps.len() >= 3);
+        let a_id = r.pipeline.steps[0].id.clone();
+        let b_id = r.pipeline.steps[1].id.clone();
+        r.pipeline.steps[2].requires = vec![b_id, a_id];
+        r.tree = "newtree".into();
+        r.steps[0].state = StepState::Done {
+            assignment: None,
+            ended_at: String::new(),
+        };
+        r.steps[1].state = StepState::Done {
+            assignment: None,
+            ended_at: String::new(),
+        };
+        r.steps[0].tree = "newtree".into();
+        r.steps[1].tree = "newtree".into();
+        assert_eq!(r.stale_dep(2), None);
+
+        r.steps[1].tree = "oldtree".into();
+        assert_eq!(r.stale_dep(2), Some(1));
+
+        r.steps[0].tree = "older".into();
+        assert_eq!(r.stale_dep(2), Some(0));
     }
 }
