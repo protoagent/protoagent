@@ -62,11 +62,12 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
     .align_y(Alignment::Center);
 
     let cur = app.project_tab;
+    let hist_count = p.history.len() + p.closed.len();
     let tabs = column![
         row![
             tab(
                 "Sessions",
-                Some(p.assignments.len()),
+                Some(p.assignments.len() + hist_count),
                 cur == ProjectTab::Sessions,
                 Msg::View(ViewMsg::ProjectTab(ProjectTab::Sessions))
             ),
@@ -88,12 +89,6 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
                 cur == ProjectTab::Config,
                 Msg::View(ViewMsg::ProjectTab(ProjectTab::Config))
             ),
-            tab(
-                "History",
-                Some(p.history.len() + p.closed.len()),
-                cur == ProjectTab::History,
-                Msg::View(ViewMsg::ProjectTab(ProjectTab::History))
-            ),
         ]
         .spacing(SP1),
         components::hline(),
@@ -112,31 +107,6 @@ pub(super) fn project<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
             ProjectTab::Roles => roles(app, p),
             ProjectTab::Pipelines => super::run::pipelines(app, p),
             ProjectTab::Config => config::view(app, p),
-            ProjectTab::History if p.history.is_empty() && p.closed.is_empty() => {
-                state_block(Block::Empty {
-                    title: "No agent sessions here".into(),
-                    why:
-                        "Conversations from the claude / opencode stores for this folder show up here."
-                            .into(),
-                    action: None,
-                })
-            }
-            ProjectTab::History => {
-                let mut inner = column![].spacing(0);
-                for (i, r) in history(p, &app.rail.expanded_runs, usize::MAX)
-                    .into_iter()
-                    .enumerate()
-                {
-                    if i > 0 {
-                        inner = inner.push(components::hline());
-                    }
-                    inner = inner.push(r);
-                }
-                boxed(inner, RAISED, Color::TRANSPARENT, R_L)
-                    .padding(SP1)
-                    .width(Length::Fill)
-                    .into()
-            }
         }
     };
 
@@ -346,34 +316,141 @@ fn role_last_run(rfc: &str) -> String {
     }
 }
 
-fn sessions<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
-    let mut c = column![newbar(app, p)].spacing(SP4);
-    c = c.push(if p.assignments.is_empty() {
-        state_block(Block::Empty {
-            title: "No sessions yet".into(),
-            why: "Pick an agent above and press Start — your first message goes straight into the agent TUI.".into(),
-            action: None,
-        })
-    } else {
-        table(app, p)
-    });
-    if !p.history.is_empty() || !p.closed.is_empty() {
-        c = c.push(column![
-            components::lhead(
-                "Recent",
-                Some(
-                    btn(
-                        "All history",
-                        Kind::Quiet,
-                        true,
-                        None,
-                        Msg::View(ViewMsg::ProjectTab(ProjectTab::History))
-                    )
-                    .into()
+fn history_card<'a>(
+    p: &'a ProjectState,
+    expanded_runs: &std::collections::BTreeSet<(ProjectKey, String)>,
+) -> El<'a> {
+    let mut inner = column![].spacing(0);
+    for (i, r) in history(p, expanded_runs, usize::MAX)
+        .into_iter()
+        .enumerate()
+    {
+        if i > 0 {
+            inner = inner.push(components::hline());
+        }
+        inner = inner.push(r);
+    }
+    boxed(inner, RAISED, Color::TRANSPARENT, R_L)
+        .padding(SP1)
+        .width(Length::Fill)
+        .into()
+}
+
+fn session_filter_tabs<'a>(cur: crate::SessionFilter, active: usize, hist: usize) -> El<'a> {
+    use crate::SessionFilter;
+    let items = [
+        ("All", active + hist, SessionFilter::All),
+        ("Active", active, SessionFilter::Active),
+        ("History", hist, SessionFilter::History),
+    ];
+    let mut r = row![].spacing(SP4).align_y(Alignment::Center);
+    for (lbl, count, val) in items {
+        let on = cur == val;
+        let label_el = if on {
+            semi(lbl.to_string(), T_BODY, FG)
+        } else {
+            t(lbl.to_string(), T_BODY, FG_2)
+        };
+        let badge = container(t(count.to_string(), T_META, if on { FG_2 } else { FG_3 }))
+            .padding([1.0, 6.0])
+            .style(move |_| {
+                components::surface(
+                    if on { OVERLAY } else { RAISED },
+                    Color::TRANSPARENT,
+                    theme::R_PILL,
                 )
-            ),
-            column(history(p, &app.rail.expanded_runs, 4)).spacing(theme::SP_XS),
-        ]);
+            });
+        let inner = row![label_el, badge].spacing(6).align_y(Alignment::Center);
+        let underline = container(
+            container(space::horizontal())
+                .width(Length::Fill)
+                .height(2)
+                .style(move |_| {
+                    components::surface(
+                        if on { FG } else { Color::TRANSPARENT },
+                        Color::TRANSPARENT,
+                        0.0,
+                    )
+                }),
+        )
+        .height(Length::Fill)
+        .align_y(Alignment::End);
+        r = r.push(components::area(
+            iced::widget::stack![
+                container(inner).padding(Padding {
+                    top: SP2,
+                    right: 2.0,
+                    bottom: SP2 + 2.0,
+                    left: 2.0,
+                }),
+                underline,
+            ],
+            false,
+            Msg::View(ViewMsg::SessionFilter(val)),
+        ));
+    }
+    column![
+        row![r, space::horizontal()]
+            .spacing(SP3)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        components::hline(),
+    ]
+    .spacing(0)
+    .into()
+}
+
+fn sessions<'a>(app: &'a App, p: &'a ProjectState) -> El<'a> {
+    use crate::SessionFilter;
+    let active_count = p.assignments.len();
+    let hist_count = p.history.len() + p.closed.len();
+    let has_history = hist_count > 0;
+    let active_block = || -> El<'a> {
+        if p.assignments.is_empty() {
+            state_block(Block::Empty {
+                title: "No sessions yet".into(),
+                why: "Pick an agent above and press Start — your first message goes straight into the agent TUI.".into(),
+                action: None,
+            })
+        } else {
+            table(app, p)
+        }
+    };
+    let mut c = column![
+        newbar(app, p),
+        session_filter_tabs(app.session_filter, active_count, hist_count),
+    ]
+    .spacing(SP4);
+    match app.session_filter {
+        SessionFilter::All => {
+            c = c.push(active_block());
+            if has_history {
+                c = c.push(
+                    column![
+                        components::lhead(
+                            "History",
+                            Some(t(format!("{hist_count}"), T_META, FG_3).into()),
+                        ),
+                        history_card(p, &app.rail.expanded_runs),
+                    ]
+                    .spacing(SP1),
+                );
+            }
+        }
+        SessionFilter::Active => {
+            c = c.push(active_block());
+        }
+        SessionFilter::History => {
+            if has_history {
+                c = c.push(history_card(p, &app.rail.expanded_runs));
+            } else {
+                c = c.push(state_block(Block::Empty {
+                    title: "No agent sessions here".into(),
+                    why: "Conversations from the claude / opencode stores for this folder show up here.".into(),
+                    action: None,
+                }));
+            }
+        }
     }
     c.into()
 }
