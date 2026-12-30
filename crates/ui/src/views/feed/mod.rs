@@ -4,6 +4,7 @@
 //! traces, live static streaming phase, Plan Mode review cards, subagent progress, and a
 //! VS Code-style multiline composer with `/` & `@` menus (Variant C: Claude Accent).
 
+mod acp_cards;
 mod explore;
 mod init;
 mod items;
@@ -1060,6 +1061,7 @@ pub(crate) fn feed_pane<'a>(
     } else {
         &pane.mcp_servers
     };
+    let ctx_used = out.facts.2;
     let comp = composer::composer(
         pane,
         out.facts,
@@ -1080,6 +1082,29 @@ pub(crate) fn feed_pane<'a>(
         .push(out.list);
     if let Some(el) = render_subagents(pane, caps.control_requests, &out.subagents) {
         body = body.push(el);
+    }
+    if agent_kind == AgentKind::Acp {
+        let tok = (ctx_used > 0).then(|| format!("{} tok", tokens(ctx_used)));
+        let cost_usd = {
+            let s = pane.shared.lock().unwrap();
+            let f = s.feed.lock().unwrap();
+            f.feed()
+                .items
+                .iter()
+                .rev()
+                .find_map(|it| match it {
+                    Item::TurnEnd { cost_usd, .. } if *cost_usd > 0.0 => Some(*cost_usd),
+                    _ => None,
+                })
+                .unwrap_or(0.0)
+        };
+        if let Some(pill) = acp_cards::usage_pill(tok.as_deref(), None, cost_usd, false) {
+            body = body.push(
+                container(pill)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
+            );
+        }
     }
     body = body.push(comp);
 

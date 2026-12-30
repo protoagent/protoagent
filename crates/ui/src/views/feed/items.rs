@@ -52,21 +52,42 @@ pub(super) fn item<'c, 'e>(rcx: CardRenderCtx<'c, 'e>, idx: usize, item: &Item) 
             input,
             suggestions,
             state,
+            options,
             ..
-        } => permission(
-            rcx,
-            request_id,
-            tool_name,
-            *kind,
-            input,
-            suggestions,
-            *state,
-        ),
-        Item::Plan { entries } => notice_line(&format!("Plan ({} steps)", entries.len())),
-        Item::Elicitation { message, .. } => notice_line(message),
-        Item::AuthRequired { message, .. } => notice_line(message),
+        } => {
+            if !options.is_empty() {
+                acp_cards::acp_permission_card(tool_name, &summary(input), options, *state)
+            } else {
+                permission(
+                    rcx,
+                    request_id,
+                    tool_name,
+                    *kind,
+                    input,
+                    suggestions,
+                    *state,
+                )
+            }
+        }
+        Item::Plan { entries } => acp_cards::plan_card(entries),
+        Item::Elicitation {
+            message, schema, ..
+        } => acp_cards::elicitation_card(message, schema),
+        Item::AuthRequired {
+            message,
+            auth_methods,
+            terminal_cmd,
+        } => acp_cards::auth_required_card(message, auth_methods, terminal_cmd.as_deref()),
         Item::TurnEnd { cost_usd, error } => turn_end(*cost_usd, error.as_deref()),
-        Item::Notice { text } => notice_line(text),
+        Item::Notice { text } => {
+            if text.starts_with("Context compacted") || text.starts_with("Compacted") {
+                acp_cards::compaction_divider(text)
+            } else if text.starts_with("Loop guard") {
+                acp_cards::loop_warning_card(text)
+            } else {
+                notice_line(text)
+            }
+        }
         Item::Unknown(raw) => t(raw.chars().take(200).collect::<String>(), fs(T_CAP), FG_3)
             .font(MONO)
             .wrapping(Wrapping::WordOrGlyph)

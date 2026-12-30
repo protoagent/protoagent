@@ -286,6 +286,154 @@ fn feed_agy() {
     );
 }
 
+/// Design review snapshot for ACP feed cards: Plan, Compaction divider, LoopDetector warning,
+/// Permission with dynamic options + `PermissionScope::WorkspacePersistent`, Elicitation,
+/// AuthRequired, and the docked usage/cache/cost pill.
+#[test]
+fn feed_acp_cards() {
+    use protoagent_protocol::control::PermissionScope;
+    use protoagent_protocol::events::{
+        AuthMethod, CanonicalEnvelope, CanonicalEvent, PermissionOption, PlanEntry, TokenUsage,
+    };
+
+    let t = workspace::TermScreen::new(ProjectKey::local("/p"), SessionKey::local("acp1"));
+    let envs = vec![
+        CanonicalEvent::User {
+            text: "Upgrade auth flow and verify ACP host callbacks".into(),
+            attachments: vec![],
+        },
+        CanonicalEvent::Plan {
+            entries: vec![
+                PlanEntry {
+                    content: "Audit token refresh lifecycle".into(),
+                    status: "completed".into(),
+                    priority: None,
+                },
+                PlanEntry {
+                    content: "Add strict allowlist for fs/read_text_file".into(),
+                    status: "completed".into(),
+                    priority: None,
+                },
+                PlanEntry {
+                    content: "Update integration tests for expiry edge case".into(),
+                    status: "in_progress".into(),
+                    priority: Some("high".into()),
+                },
+                PlanEntry {
+                    content: "Run cargo clippy and ci.sh".into(),
+                    status: "pending".into(),
+                    priority: None,
+                },
+            ],
+        },
+        CanonicalEvent::Compaction {
+            before_tokens: Some(184_000),
+            after_tokens: Some(42_100),
+            summary: None,
+        },
+        CanonicalEvent::Notice {
+            severity: "warn".into(),
+            message: "Loop guard: 3 identical failing cargo test calls detected".into(),
+        },
+        CanonicalEvent::PermissionRequest {
+            request_id: "perm-acp-1".into(),
+            tool_call_id: "tc-1".into(),
+            title: "Run command".into(),
+            kind: "execute".into(),
+            input: serde_json::json!({ "command": "cargo test -p protoagent-daemon --test inv_acp" }),
+            patch: None,
+            patch_blob: None,
+            options: vec![
+                PermissionOption {
+                    option_id: "0".into(),
+                    name: "Allow once".into(),
+                    kind: "allow_once".into(),
+                    scope: PermissionScope::Once,
+                },
+                PermissionOption {
+                    option_id: "1".into(),
+                    name: "Always allow".into(),
+                    kind: "allow_always".into(),
+                    scope: PermissionScope::WorkspacePersistent,
+                },
+                PermissionOption {
+                    option_id: "2".into(),
+                    name: "Reject".into(),
+                    kind: "reject_once".into(),
+                    scope: PermissionScope::Once,
+                },
+            ],
+        },
+        CanonicalEvent::ElicitationRequest {
+            request_id: "el-1".into(),
+            message: "Select target region for the sandbox smoke test".into(),
+            schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "region": { "type": "string", "description": "us-east-1 or eu-central-1" },
+                    "timeout_s": { "type": "integer", "description": "default 30" }
+                }
+            }),
+        },
+        CanonicalEvent::AuthRequired {
+            message: "Goose provider is not configured yet (GOOSE_PROVIDER missing).".into(),
+            auth_methods: vec![
+                AuthMethod {
+                    id: "terminal".into(),
+                    name: "Run goose configure".into(),
+                    description: None,
+                    kind: Some("terminal".into()),
+                },
+                AuthMethod {
+                    id: "env".into(),
+                    name: "Use API key".into(),
+                    description: None,
+                    kind: None,
+                },
+            ],
+            terminal_cmd: Some("goose configure".into()),
+        },
+        CanonicalEvent::TurnEnd {
+            stop_reason: "end_turn".into(),
+            error: None,
+            error_kind: None,
+            usage: Some(TokenUsage {
+                cost_usd: Some(0.142),
+                ..Default::default()
+            }),
+        },
+    ];
+    let mut stream = String::new();
+    for event in envs {
+        let env = CanonicalEnvelope {
+            v: 1,
+            proto: "acp".into(),
+            ts_ms: 1_735_480_000_000,
+            scope_id: None,
+            event,
+        };
+        stream.push_str(&serde_json::to_string(&env).expect("serialize envelope"));
+        stream.push('\n');
+    }
+    protoagent_ui_lib::termw::feed_chunks(&t.shared, stream.as_bytes());
+    check_el(
+        "feed-acp-cards",
+        (900.0, 1280.0),
+        views::feed::feed_pane(
+            &t,
+            true,
+            protoagent_core::agent::AgentKind::Acp,
+            &views::feed::ComposerDefaults::default(),
+            views::feed::FeedLook {
+                font: crate::persist::default_feed_font(),
+                width: crate::persist::default_feed_width(),
+            },
+            &crate::keys_table::Keymap::linux(),
+            false,
+        ),
+    );
+}
+
 /// Text-rich feed response showcasing the unified Markdown typography (headings, links,
 /// inline code pills, bullet lists, task checkboxes, and blockquote).
 #[test]
