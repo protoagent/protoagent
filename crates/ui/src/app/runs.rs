@@ -589,6 +589,17 @@ fn collect_summary_context(
     }
 }
 
+/// Formats a token count compactly for summary output (e.g. `18.6M`, `140.1k`, `512`).
+fn format_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
 /// Deterministic markdown summary written to `<run_dir>/summary.md`.
 fn build_summary_md(r: &protoagent_core::pipeline::Run, ctx: &SummaryContext) -> String {
     use protoagent_core::pipeline::{RunState, StepState};
@@ -643,11 +654,18 @@ fn build_summary_md(r: &protoagent_core::pipeline::Run, ctx: &SummaryContext) ->
             StepState::Done { .. } => {
                 done_any = true;
                 let _ = write!(out, "- `{}`", step.id);
-                if sr.attempt > 1 {
-                    let _ = write!(out, " ({} attempts)", sr.attempt);
+                if sr.attempt > 0 {
+                    let _ = write!(out, " ({} attempts)", sr.attempt + 1);
                 }
                 if sr.spend.cost_usd > 0.0 {
                     let _ = write!(out, " — `${:.4}`", sr.spend.cost_usd);
+                } else if sr.spend.input > 0 || sr.spend.output > 0 {
+                    let _ = write!(
+                        out,
+                        " — {} in / {} out",
+                        format_tokens(sr.spend.input),
+                        format_tokens(sr.spend.output)
+                    );
                 }
                 if let Some(v) = &sr.verdict {
                     let label = if v.ok {
@@ -718,7 +736,9 @@ fn retro_sources(r: &protoagent_core::pipeline::Run, dir: &str, home: &Path) -> 
         .map(|e| e.path())
         .filter(|p| {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-            name == "run.json" || (name.ends_with(".md") && name != "retro.md")
+            name == "run.json"
+                || (name.ends_with(".md") && name != "retro.md")
+                || (name.starts_with("unverified-") && name.ends_with(".txt"))
         })
         .collect();
     docs.sort();
@@ -750,7 +770,9 @@ fn retro_sources(r: &protoagent_core::pipeline::Run, dir: &str, home: &Path) -> 
 /// cannot list a folder, and the prompt rules out shell commands.
 fn retro_prompt(r: &protoagent_core::pipeline::Run, dir: &str, sources: &[String]) -> String {
     let read = if sources.is_empty() {
-        format!("Read `task.md`, `summary.md` (if present), and `handoff-*.md` in `{dir}`.")
+        format!(
+            "Read `task.md`, `summary.md` (if present), `run.json`, `unverified-*.txt`, and `handoff-*.md` in `{dir}`."
+        )
     } else {
         format!(
             "Read these files; you may read all of them without asking:\n{}\n\
@@ -1940,9 +1962,27 @@ mod tests {
         let md = build_summary_md(&run, &SummaryContext::default());
         assert!(md.contains("- State: `aborted`"));
         assert!(md.contains("- Cost: `$1.2500`"));
-        assert!(md.contains("- `plan` (2 attempts) — `$1.2500`"));
+        assert!(md.contains("- `plan` (3 attempts) — `$1.2500`"));
         assert!(md.contains("- `test` failed: exit code 128"));
         assert!(md.contains("- Returned to `plan` from `test`"));
+    }
+
+    #[test]
+    fn summary_markdown_shows_two_attempts_and_tokens_without_cost() {
+        use protoagent_core::pipeline::{Run, StepSpend};
+        let mut run: Run = serde_json::from_str(include_str!(
+            "../../../core/tests/fixtures/pipeline/run-running.json"
+        ))
+        .expect("run-running.json parses");
+        run.steps[0].attempt = 1;
+        run.steps[0].spend = StepSpend {
+            cost_usd: 0.0,
+            input: 18_622_165,
+            output: 140_069,
+            seen_usd: 0.0,
+        };
+        let md = build_summary_md(&run, &SummaryContext::default());
+        assert!(md.contains("- `plan` (2 attempts) — 18.6M in / 140.1k out"));
     }
 
     #[test]
@@ -2139,6 +2179,7 @@ mod tests {
             "handoff-code.md",
             "feedback-code-1.md",
             "run.json",
+            "unverified-gate.txt",
         ] {
             std::fs::write(dir.join(f), "x").unwrap();
         }
@@ -2157,6 +2198,7 @@ mod tests {
                 at(&dir, "handoff-code.md"),
                 at(&dir, "run.json"),
                 at(&dir, "task.md"),
+                at(&dir, "unverified-gate.txt"),
                 at(&logs, "a-plan.log"),
                 at(&logs, "a-prev.log"),
             ]
@@ -2167,7 +2209,10 @@ mod tests {
             "{prompt}"
         );
         // a remote node: nothing is listed from here
-        assert!(retro_prompt(&run, &dir_s, &[]).contains("handoff-*.md"));
+        let fallback = retro_prompt(&run, &dir_s, &[]);
+        assert!(fallback.contains("run.json"));
+        assert!(fallback.contains("unverified-*.txt"));
+        assert!(fallback.contains("handoff-*.md"));
         let _ = std::fs::remove_dir_all(&home);
     }
 
