@@ -156,8 +156,8 @@ pub enum RunMsg {
         pipeline: String,
         result: Result<String, (bool, String)>,
     },
-    /// the last lines of a step session: (session id, lines)
-    Tail(String, Vec<(String, bool)>),
+    /// the last lines of a step session: (execution key, lines)
+    Tail(TailKey, Vec<(String, bool)>),
     /// Pipeline Studio `1B`: open/close preset creator panel
     OpenCreate,
     CloseCreate,
@@ -225,6 +225,59 @@ impl StepEdit {
     }
 }
 
+/// Execution identity and lifecycle state for a polled step session tail.
+///
+/// Keying by attempt, daemon session instance id, timestamps, and `alive` ensures a step
+/// that transitions from running to failed/stopped re-fetches its final screen and drops any
+/// stale in-flight mid-run response instead of staying frozen on an early snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TailKey {
+    session: String,
+    attempt: u32,
+    instance: String,
+    started_at: String,
+    finished_at: String,
+    alive: bool,
+    known: bool,
+}
+
+impl TailKey {
+    pub(crate) fn for_step(
+        session: &str,
+        attempt: u32,
+        info: Option<&protoagent_protocol::SessionInfo>,
+        alive: bool,
+    ) -> Self {
+        match info {
+            Some(s) => Self {
+                session: session.to_string(),
+                attempt,
+                instance: s.id.clone(),
+                started_at: s.started_at.clone(),
+                finished_at: s.finished_at.clone(),
+                alive,
+                known: true,
+            },
+            None => Self {
+                session: session.to_string(),
+                attempt,
+                known: false,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// True when both keys refer to the same run attempt and daemon session instance
+    /// (differing only in lifecycle phase or `finished_at`).
+    fn same_execution(&self, other: &Self) -> bool {
+        self.session == other.session
+            && self.attempt == other.attempt
+            && self.instance == other.instance
+            && self.started_at == other.started_at
+            && self.known == other.known
+    }
+}
+
 /// Run screen and Pipelines tab state of the window.
 pub struct RunsUi {
     /// the step the user picked on the run screen
@@ -245,6 +298,8 @@ pub struct RunsUi {
     pub starting: bool,
     /// the last lines of the step session the run screen shows: (session id, lines)
     pub tail: (String, Vec<(String, bool)>),
+    /// execution key corresponding to `tail`, used to re-fetch after exit or retry
+    pub(crate) tail_key: TailKey,
     /// reads of `tail`'s session so far: a session that is over and answers empty (gone, an old
     /// daemon) is asked `TAIL_TRIES` times, not on every tick
     pub tail_tries: u8,
@@ -295,6 +350,7 @@ impl Default for RunsUi {
             task_files: None,
             starting: false,
             tail: (String::new(), Vec::new()),
+            tail_key: TailKey::default(),
             tail_tries: 0,
             creating: false,
             new_name: String::new(),
@@ -323,6 +379,12 @@ impl RunsUi {
         (self.pipeline.as_deref())
             .filter(|s| p.pipelines.iter().any(|(n, _)| n == s))
             .or_else(|| p.pipelines.first().map(|(n, _)| n.as_str()))
+    }
+
+    fn clear_tail(&mut self) {
+        self.tail = Default::default();
+        self.tail_key = TailKey::default();
+        self.tail_tries = 0;
     }
 
     fn clear_preview(&mut self) {
@@ -1404,9 +1466,9 @@ impl App {
                     }
                 }
             }
-            RunMsg::Tail(id, lines) => {
-                if self.runs.tail.0 == id {
-                    self.runs.tail.1 = lines;
+            RunMsg::Tail(key, lines) => {
+                if self.runs.tail_key == key {
+                    self.runs.tail = (key.session, lines);
                 }
                 Task::none()
             }
@@ -1736,24 +1798,26 @@ impl App {
     /// or a live feed preview for headless pipeline steps.
     pub(crate) fn run_tail_poll(&mut self) -> Task<Msg> {
         use protoagent_ui_lib::pipeline_view::step_session;
-        let (pk, id, alive) = {
+        let (pk, id, attempt, info, alive) = {
             let Some((p, r, sel)) = self.run_shown() else {
                 self.runs.feed = None;
                 return Task::none();
             };
             let (i, _) = protoagent_ui_lib::pipeline_view::panel(r, sel);
             let id = step_session(r, i).map(str::to_string);
-            let alive = id.as_ref().and_then(|id| p.info_of(id)).is_some_and(|s| {
+            let attempt = r.steps.get(i).map_or(0, |s| s.attempt);
+            let info = id.as_ref().and_then(|id| p.info_of(id)).cloned();
+            let alive = info.as_ref().is_some_and(|s| {
                 matches!(
                     s.status,
                     protoagent_protocol::Status::Running | protoagent_protocol::Status::Restarting
                 )
             });
-            (p.key(), id, alive)
+            (p.key(), id, attempt, info, alive)
         };
         let Some(id) = id else {
             self.runs.feed = None;
-            self.runs.tail = Default::default();
+            self.runs.clear_tail();
             return Task::none();
         };
         let sk = pk.session(&id);
@@ -1786,20 +1850,26 @@ impl App {
                 feed_buf.lock().unwrap().set_kind(kind);
             }
             if !self.runs.raw_view {
-                self.runs.tail = Default::default();
+                self.runs.clear_tail();
                 return Task::none();
             }
         } else {
             self.runs.feed = None;
         }
-        let d = Daemon::for_node(&pk.node);
-        if !alive && !views::tail_stale(&self.runs.tail, &id, self.runs.tail_tries) {
+        let key = TailKey::for_step(&id, attempt, info.as_ref(), alive);
+        let key_changed = self.runs.tail_key != key;
+        if !alive && !key_changed && !views::tail_stale(&self.runs.tail, &id, self.runs.tail_tries)
+        {
             return Task::none();
         }
-        if self.runs.tail.0 != id {
+        let d = Daemon::for_node(&pk.node);
+        if self.runs.tail.0 != id || (key_changed && !self.runs.tail_key.same_execution(&key)) {
             self.runs.tail = (id.clone(), Vec::new());
             self.runs.tail_tries = 0;
+        } else if key_changed {
+            self.runs.tail_tries = 0;
         }
+        self.runs.tail_key = key.clone();
         self.runs.tail_tries = self.runs.tail_tries.saturating_add(1);
         perform(
             move || {
@@ -1808,9 +1878,9 @@ impl App {
                     .map(views::tail_lines)
                     // an old daemon or a session it no longer holds: no tail
                     .unwrap_or_default();
-                (id, lines)
+                (key, lines)
             },
-            |(id, lines)| Msg::Run(RunMsg::Tail(id, lines)),
+            |(key, lines)| Msg::Run(RunMsg::Tail(key, lines)),
         )
     }
 }
@@ -2543,5 +2613,174 @@ mod tests {
         app.screen = Screen::Project(pk);
         let _ = app.run_tail_poll();
         assert!(app.runs.feed.is_none());
+    }
+
+    #[test]
+    fn run_tail_poll_refetches_after_exit_and_drops_stale_inflight_tail() {
+        use protoagent_core::pipeline::{Run, RunState, StepState};
+        use protoagent_protocol::{ScreenLine, Segment, SessionInfo, Status};
+
+        let mut app = App::default();
+        let mut run: Run = serde_json::from_str(include_str!(
+            "../../../core/tests/fixtures/pipeline/run-step-failed.json"
+        ))
+        .expect("run-step-failed.json parses");
+        run.id = "249cf6aa".into();
+        run.state = RunState::Running;
+        let idx = run.cursor;
+        run.steps[idx].attempt = 2;
+        run.steps[idx].state = StepState::Running {
+            assignment: "c76afb19".into(),
+            since: "2026-12-30T18:00:00Z".into(),
+        };
+
+        let live_info = SessionInfo {
+            id: "inst-2".into(),
+            name: "c76afb19".into(),
+            status: Status::Running,
+            started_at: "2026-12-30T18:00:00Z".into(),
+            ..Default::default()
+        };
+        let mut st = ProjectState {
+            path: "/proj".into(),
+            runs: vec![run],
+            ..Default::default()
+        };
+        st.set_sessions(&std::sync::Arc::new(vec![live_info.clone()]));
+        let pk = st.key();
+        app.states.insert(pk.clone(), st);
+        app.screen = Screen::Run(pk.clone(), "249cf6aa".into());
+
+        // Mid-run poll captures only the first line of the retry.
+        let _ = app.run_tail_poll();
+        let live_key = TailKey::for_step("c76afb19", 2, Some(&live_info), true);
+        assert_eq!(app.runs.tail_key, live_key);
+        let _ = app.handle_runs(RunMsg::Tail(
+            live_key.clone(),
+            vec![("== arch-check ==".into(), false)],
+        ));
+        assert_eq!(app.runs.tail.1, vec![("== arch-check ==".into(), false)]);
+
+        // Gate fails after printing arch-check OK and a fmt diff.
+        let failed_info = SessionInfo {
+            status: Status::Failed,
+            exit_code: 1,
+            finished_at: "2026-12-30T18:00:05Z".into(),
+            ..live_info
+        };
+        let st = app.states.get_mut(&pk).expect("project exists");
+        st.runs[0].state = RunState::Paused;
+        st.runs[0].steps[idx].state = StepState::Failed {
+            assignment: Some("c76afb19".into()),
+            reason: "exit 1".into(),
+        };
+        st.set_sessions(&std::sync::Arc::new(vec![failed_info.clone()]));
+
+        // Transition from alive -> failed must invalidate the cached mid-run tail and re-poll.
+        let _ = app.run_tail_poll();
+        let done_key = TailKey::for_step("c76afb19", 2, Some(&failed_info), false);
+        assert_eq!(app.runs.tail_key, done_key);
+        assert_eq!(app.runs.tail_tries, 1);
+
+        // Late response from the mid-run poll must be ignored.
+        let _ = app.handle_runs(RunMsg::Tail(
+            live_key,
+            vec![("== arch-check ==".into(), false)],
+        ));
+
+        // Simulate the daemon's post-exit tail for a multi-section gate log where arch-check
+        // succeeded and fmt failed.
+        let row = |text: &str| -> ScreenLine {
+            vec![Segment {
+                text: text.into(),
+                ..Default::default()
+            }]
+        };
+        let screen = vec![
+            row("== arch-check =="),
+            row("arch-check: passed (5 checks)"),
+            row("== fmt =="),
+            row("Diff in /repo/crates/daemon/src/driver_runtime.rs:535:"),
+            row("-    let a = 1;"),
+            row("+    let a=1;"),
+            row(""),
+        ];
+        let fmt_tail = views::tail_lines(screen);
+        let _ = app.handle_runs(RunMsg::Tail(done_key, fmt_tail));
+        assert_eq!(app.runs.tail.0, "c76afb19");
+        let rendered: Vec<&str> = app.runs.tail.1.iter().map(|(s, _)| s.as_str()).collect();
+        assert!(rendered.contains(&"== fmt =="), "{rendered:?}");
+        assert!(
+            rendered
+                .iter()
+                .any(|l| l.contains("Diff in /repo/crates/daemon/src/driver_runtime.rs:535:")),
+            "{rendered:?}"
+        );
+
+        // Once the final tail is populated, subsequent ticks must stop polling.
+        let _ = app.run_tail_poll();
+        assert_eq!(app.runs.tail_tries, 1);
+    }
+
+    #[test]
+    fn run_tail_poll_clears_previous_attempt_on_fast_retry_failure() {
+        use protoagent_core::pipeline::{Run, RunState, StepState};
+        use protoagent_protocol::{SessionInfo, Status};
+
+        let mut app = App::default();
+        let mut run: Run = serde_json::from_str(include_str!(
+            "../../../core/tests/fixtures/pipeline/run-step-failed.json"
+        ))
+        .expect("run-step-failed.json parses");
+        run.id = "249cf6aa".into();
+        run.state = RunState::Paused;
+        let idx = run.cursor;
+        run.steps[idx].attempt = 1;
+        run.steps[idx].state = StepState::Failed {
+            assignment: Some("c76afb19".into()),
+            reason: "exit 1".into(),
+        };
+
+        let attempt1 = SessionInfo {
+            id: "inst-1".into(),
+            name: "c76afb19".into(),
+            status: Status::Failed,
+            started_at: "2026-12-30T17:59:00Z".into(),
+            finished_at: "2026-12-30T17:59:10Z".into(),
+            ..Default::default()
+        };
+        let mut st = ProjectState {
+            path: "/proj".into(),
+            runs: vec![run],
+            ..Default::default()
+        };
+        st.set_sessions(&std::sync::Arc::new(vec![attempt1.clone()]));
+        let pk = st.key();
+        app.states.insert(pk.clone(), st);
+        app.screen = Screen::Run(pk.clone(), "249cf6aa".into());
+
+        let _ = app.run_tail_poll();
+        let key1 = TailKey::for_step("c76afb19", 1, Some(&attempt1), false);
+        let _ = app.handle_runs(RunMsg::Tail(key1, vec![("== gate ok ==".into(), false)]));
+        assert_eq!(app.runs.tail.1, vec![("== gate ok ==".into(), false)]);
+
+        // Retry finishes before any tick observes Status::Running.
+        let attempt2 = SessionInfo {
+            id: "inst-2".into(),
+            name: "c76afb19".into(),
+            status: Status::Failed,
+            started_at: "2026-12-30T18:00:00Z".into(),
+            finished_at: "2026-12-30T18:00:02Z".into(),
+            ..Default::default()
+        };
+        let st = app.states.get_mut(&pk).expect("project exists");
+        st.runs[0].steps[idx].attempt = 2;
+        st.set_sessions(&std::sync::Arc::new(vec![attempt2.clone()]));
+
+        let _ = app.run_tail_poll();
+        let key2 = TailKey::for_step("c76afb19", 2, Some(&attempt2), false);
+        assert_eq!(app.runs.tail_key, key2);
+        assert_eq!(app.runs.tail_tries, 1);
+        assert!(app.runs.tail.1.is_empty(), "previous attempt tail cleared");
     }
 }

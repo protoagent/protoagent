@@ -17,9 +17,10 @@ args = ["--model", "opus", "--permission-mode", "bypassPermissions"]
 sandbox = true
 timeout = "90m"
 prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md.
-Read the task in {task}.{?feedback} Fix every reported issue in {feedback}.{/feedback}
+Read the task in {task}.{?feedback} Fix every reported issue in {feedback}; fix root-cause invariants rather than layering boolean flags or band-aids on top of a broken loop or state machine.{/feedback}
 Implement the smallest complete change with tests and updated docs, but do not commit or push.
-Before handoff, check timeout/error state-cleanup paths (e.g. pending flags, queued work, partial-turn recovery) and verify each new regression test fails without its fix.
+Before handoff, check timeout/error state-cleanup paths (e.g. pending flags, queued work, partial-turn recovery), verify each new regression test fails without its fix, and test burst ordering and transport-error paths with real components/drivers (not only mocks).
+Run `./scripts/arch-check.sh`, `cargo fmt --all --check`, and `cargo clippy --workspace --all-targets -- -D warnings` before handoff.
 Summarize what changed, what was verified, and any closed contract.json criteria in {run_dir}/handoff-implement.md.
 Write the pull request text in {run_dir}/pr.md, in English: line 1 is a conventional commit title (`feat(ui): ...`; keep the task's own if it has one), then a blank line and the description: what changed, behaviour to know about, changes outside the task, what was and was not verified. It describes the final state: rewrite it on every round, with no round history and no notes about the run."""
 
@@ -48,7 +49,7 @@ prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md
 Read `BASE_SHA` from `{run_dir}/stack-run.env` if present (otherwise use `{base}`).
 Review `git diff <base_sha>` against {task} and {handoff} in two passes:
 Pass 1 (spec & scope): task/contract solved, no scope creep, affected docs updated, no dead code.
-Pass 2 (invariants & lessons): lock order, turn.rs single owner, protocol wire tests / is_unknown_request / serde(default), non-lock unwrap(), unsafe soundness (not just comment presence), timeout/error state cleanup, regression tests (verify they actually reproduce the bug), UI tokens/snapshots.
+Pass 2 (invariants & lessons): lock order, turn.rs single owner, protocol wire tests / is_unknown_request / serde(default), non-lock unwrap(), unsafe soundness (not just comment presence), timeout/error state cleanup, stream-order barriers around buffers/coalescers, cross-layer state synchronization on I/O or transport errors (no orphaned state when one layer resets), regression tests (verify they actually reproduce the bug), real component/driver integration paths (not just mock tests), UI tokens/snapshots.
 Run targeted tests or edge-case probes rather than only reading the diff.
 Do not modify repository files; write concise notes only to {run_dir}/handoff-audit-claude.md, then finish with `protoagent handoff --verdict ok` or `protoagent handoff --verdict reject --finding "..."`."""
 
@@ -69,7 +70,7 @@ prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md
 Read `BASE_SHA` from `{run_dir}/stack-run.env` if present (otherwise use `{base}`).
 Review `git diff <base_sha>` against {task} and {handoff} in two passes:
 Pass 1 (spec & scope): task/contract solved, no scope creep, affected docs updated, no dead code.
-Pass 2 (invariants & lessons): lock order, turn.rs single owner, protocol wire tests / is_unknown_request / serde(default), non-lock unwrap(), unsafe soundness (not just comment presence), timeout/error state cleanup, regression tests (verify they actually reproduce the bug), UI tokens/snapshots.
+Pass 2 (invariants & lessons): lock order, turn.rs single owner, protocol wire tests / is_unknown_request / serde(default), non-lock unwrap(), unsafe soundness (not just comment presence), timeout/error state cleanup, stream-order barriers around buffers/coalescers, cross-layer state synchronization on I/O or transport errors (no orphaned state when one layer resets), regression tests (verify they actually reproduce the bug), real component/driver integration paths (not just mock tests), UI tokens/snapshots.
 Run targeted tests or edge-case probes rather than only reading the diff.
 Do not modify repository files; write concise notes only to {run_dir}/handoff-audit-agy.md, then finish with `protoagent handoff --verdict ok` or `protoagent handoff --verdict reject --finding "..."`."""
 
