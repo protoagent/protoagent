@@ -390,7 +390,16 @@ fn merged_findings_card<'a>(app: &'a App, p: &'a ProjectState, r: &'a Run) -> Op
             }
             let text = f.canonical.message.clone();
             line = line
-                .push(container(t(text, T_META, FG).font(theme::MONO)).width(Length::Fill))
+                .push(
+                    container(
+                        t(text, T_META, FG)
+                            .font(theme::MONO)
+                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                            .width(Length::Fill),
+                    )
+                    .width(Length::Fill)
+                    .clip(true),
+                )
                 .push(btn(
                     "Dismiss",
                     Kind::Quiet,
