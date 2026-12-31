@@ -119,10 +119,13 @@ to remote daemons over SSH and manages their sessions just like local ones.
 ### Transport: SSH tunnel to unix socket
 
 - **Nothing listens on the network on the node.** As before, the daemon is exposed only on a unix socket in a 0700 home directory.
-- **The client keeps one process per node:** `ssh -N -L <local.sock>:<remote.sock> <host>` with
-  `BatchMode=yes` (key from `ssh-agent` or `~/.ssh/config`, no password prompt),
-  `ExitOnForwardFailure=yes`, `StreamLocalBindUnlink=yes`, `ServerAliveInterval=5`. SSH provides the
-  heartbeat from the original design. Host key verification is handled by ssh via `known_hosts`; we do not touch those options.
+- **The client keeps one process per node:** `ssh -N -L <local.sock>:<remote.sock> <host>` via
+  `nodes::ssh()`, which sets `BatchMode=yes` (key from `ssh-agent` or `~/.ssh/config`, no password
+  prompt), `ConnectTimeout=10`, `ServerAliveInterval=5`, and `ServerAliveCountMax=3` for every
+  non-interactive SSH call (tunnel, probes, uploads, remote daemon restarts, and file fallback),
+  plus `ExitOnForwardFailure=yes` and `StreamLocalBindUnlink=yes` on the tunnel itself. SSH provides
+  the heartbeat from the original design. Host key verification is handled by ssh via `known_hosts`;
+  we do not touch those options.
 - **Local endpoint** is `~/.protoagent/nodes/<id>.sock`. To the client it is an ordinary socket:
   `Connection` opens it by path, and the wire protocol stays unchanged.
 - **Each `Connection` is a separate channel in the same SSH session**, so `attach` and `watch` get one-connection-per-stream
@@ -131,7 +134,10 @@ to remote daemons over SSH and manages their sessions just like local ones.
 - **Compression**: `ssh -C` if WAN benchmarks show it is needed; there is no custom zstd.
 - **Remote socket path.** `-L` does not expand `~`. When adding a node, the client runs
   `ssh <host> protoagent node-info`: the command starts the daemon (`connect_or_spawn`) and prints the
-  absolute socket path and protocol version. The path is saved in `nodes.json`.
+  absolute socket path and protocol version. The path is saved in `nodes.json`. Probes are wall-clock
+  bounded (25 s) and cancellable on tunnel shutdown; tunnel control prioritizes `stop` over coalesced
+  `retry` requests, and UI shutdown bounds tunnel teardown (2 s) so a stalled node cannot hang
+  window close or restart.
 - **Versions.** `protoagent` must be in `PATH` of non-interactive ssh. On protocol mismatch,
   `Hello` rejects the connection and the UI shows "update protoagent on node".
 

@@ -677,10 +677,9 @@ fn read_unless_lacking(
 /// `ssh <host> cat <path>` into `out`, for a node daemon without `ReadFile`. Not scp: its SFTP
 /// mode (OpenSSH 9+) passes the quoted path to no shell, so the quotes became part of the name.
 fn ssh_cat(host: &str, path: &str, out: std::fs::File) -> Result<(), String> {
-    let r = std::process::Command::new("ssh")
-        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host])
+    let r = protoagent_core::client::nodes::ssh()
+        .args(["--", host])
         .arg(format!("cat -- {}", remote_arg(path)))
-        .stdin(std::process::Stdio::null())
         .stdout(out)
         .output()
         .map_err(|e| format!("ssh: {e}"))?;

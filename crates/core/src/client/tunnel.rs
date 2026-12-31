@@ -22,8 +22,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Retries 1..=5 back off 1, 2, 4, 8, 16 s ("reconnecting"); then once a minute ("offline").
@@ -58,9 +57,111 @@ fn is_activity_fresh(last_ms: u64, now_ms: u64) -> bool {
     last_ms != 0 && now_ms.saturating_sub(last_ms) <= ACTIVITY_FRESH_MS
 }
 
-enum Cmd {
-    Retry,
+#[derive(Default)]
+struct ControlState {
+    stop: bool,
+    retry: bool,
+}
+
+/// Coalesced, stop-prioritized control signal for a [`Tunnel`] supervisor thread.
+struct Control {
+    state: Mutex<ControlState>,
+    cvar: Condvar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitCmd {
     Stop,
+    Retry,
+    Timeout,
+}
+
+impl Control {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(ControlState::default()),
+            cvar: Condvar::new(),
+        })
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.state.lock().unwrap().stop
+    }
+
+    fn request_stop(&self) {
+        let mut g = self.state.lock().unwrap();
+        g.stop = true;
+        self.cvar.notify_all();
+    }
+
+    fn request_retry(&self) {
+        let mut g = self.state.lock().unwrap();
+        if !g.stop {
+            g.retry = true;
+            self.cvar.notify_all();
+        }
+    }
+
+    fn clear_retry(&self) {
+        self.state.lock().unwrap().retry = false;
+    }
+
+    fn wait_timeout(&self, timeout: Duration) -> WaitCmd {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.state.lock().unwrap();
+        loop {
+            if g.stop {
+                return WaitCmd::Stop;
+            }
+            if g.retry {
+                g.retry = false;
+                return WaitCmd::Retry;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return WaitCmd::Timeout;
+            }
+            let (ng, _) = self
+                .cvar
+                .wait_timeout(g, deadline.saturating_duration_since(now))
+                .unwrap();
+            g = ng;
+        }
+    }
+
+    fn wait_blocking(&self) -> WaitCmd {
+        let mut g = self.state.lock().unwrap();
+        loop {
+            if g.stop {
+                return WaitCmd::Stop;
+            }
+            if g.retry {
+                g.retry = false;
+                return WaitCmd::Retry;
+            }
+            g = self.cvar.wait(g).unwrap();
+        }
+    }
+
+    /// Waits up to `timeout` for a stop signal without waking on or consuming `retry`.
+    fn wait_stop(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.state.lock().unwrap();
+        loop {
+            if g.stop {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (ng, _) = self
+                .cvar
+                .wait_timeout(g, deadline.saturating_duration_since(now))
+                .unwrap();
+            g = ng;
+        }
+    }
 }
 
 pub struct Tunnel {
@@ -70,7 +171,7 @@ pub struct Tunnel {
     state: Arc<Mutex<NodeState>>,
     info: Arc<Mutex<Option<NodeInfo>>>,
     last_activity: Arc<AtomicU64>,
-    cmd: Sender<Cmd>,
+    ctrl: Arc<Control>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -94,7 +195,7 @@ impl Tunnel {
         let state = Arc::new(Mutex::new(NodeState::Connecting));
         let info = Arc::new(Mutex::new(None));
         let last_activity = Arc::new(AtomicU64::new(0));
-        let (cmd, rx) = channel();
+        let ctrl = Control::new();
         let sup = Supervisor {
             node: node.clone(),
             saved,
@@ -105,7 +206,7 @@ impl Tunnel {
             state: state.clone(),
             info: info.clone(),
             last_activity: last_activity.clone(),
-            rx,
+            ctrl: ctrl.clone(),
         };
         let thread = std::thread::Builder::new()
             .name(format!("tunnel-{}", node.id))
@@ -118,7 +219,7 @@ impl Tunnel {
             state,
             info,
             last_activity,
-            cmd,
+            ctrl,
             thread,
         }
     }
@@ -149,9 +250,14 @@ impl Tunnel {
         self.last_activity.store(now_ms(), Ordering::Relaxed);
     }
 
+    /// Signals the supervisor to stop promptly without waiting to drop the last `Arc`.
+    pub fn stop(&self) {
+        self.ctrl.request_stop();
+    }
+
     /// "Retry now" / "Test again": skip the backoff, or retry a state that waits for the user.
     pub fn retry_now(&self) {
-        let _ = self.cmd.send(Cmd::Retry);
+        self.ctrl.request_retry();
     }
 
     /// Waits for [`NodeState::Connected`]; a state that needs the user ends the wait at once.
@@ -182,7 +288,7 @@ impl Tunnel {
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
-        let _ = self.cmd.send(Cmd::Stop);
+        self.ctrl.request_stop();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -230,12 +336,13 @@ struct Supervisor {
     state: Arc<Mutex<NodeState>>,
     info: Arc<Mutex<Option<NodeInfo>>>,
     last_activity: Arc<AtomicU64>,
-    rx: Receiver<Cmd>,
+    ctrl: Arc<Control>,
 }
 
 /// How one connection attempt ended.
 enum End {
     Stop,
+    Retry { was_up: bool },
     Failed { state: NodeState, was_up: bool },
 }
 
@@ -263,19 +370,19 @@ impl Supervisor {
         nodes::list(&self.home).is_ok_and(|l| !l.iter().any(|n| n.id == self.node.id))
     }
 
-    /// Waits `d` for a command; true = go on (timeout or Retry), false = stop.
-    fn pause(&self, d: Duration) -> bool {
-        match self.rx.recv_timeout(d) {
-            Ok(Cmd::Retry) | Err(RecvTimeoutError::Timeout) => true,
-            Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => false,
-        }
-    }
-
     fn run(self) {
         let (mut attempt, mut last_seen) = (0u32, 0u64);
         loop {
             let (state, was_up) = match self.attempt() {
                 End::Stop => return,
+                End::Retry { was_up } => {
+                    if was_up {
+                        last_seen = crate::time::unix_now();
+                    }
+                    attempt = 0;
+                    self.set(NodeState::Connecting);
+                    continue;
+                }
                 End::Failed { state, was_up } => (state, was_up),
             };
             if was_up {
@@ -284,7 +391,7 @@ impl Supervisor {
             if state.needs_user() {
                 self.set(state);
                 // no retries on our own: only "Test again" or the end
-                if !matches!(self.rx.recv(), Ok(Cmd::Retry)) {
+                if !matches!(self.ctrl.wait_blocking(), WaitCmd::Retry) {
                     return;
                 }
                 attempt = 0;
@@ -305,32 +412,55 @@ impl Supervisor {
                 self.set(NodeState::Offline { error, last_seen });
                 SLOW_RETRY
             };
-            if !self.pause(Duration::from_secs(delay)) {
-                return;
+            match self.ctrl.wait_timeout(Duration::from_secs(delay)) {
+                WaitCmd::Stop => return,
+                WaitCmd::Retry => {
+                    attempt = 0;
+                    self.set(NodeState::Connecting);
+                }
+                WaitCmd::Timeout => {}
             }
         }
     }
 
     fn attempt(&self) -> End {
         self.last_activity.store(0, Ordering::Relaxed);
+        self.ctrl.clear_retry();
+        if self.ctrl.is_stopped() {
+            return End::Stop;
+        }
         if answers(&self.sock) {
+            if self.ctrl.is_stopped() {
+                return End::Stop;
+            }
             return self.follow_shared();
+        }
+        if self.ctrl.is_stopped() {
+            return End::Stop;
         }
         let (info, took) = match self.probed.take() {
             Some(p) => p,
             None => {
                 let t0 = Instant::now();
-                match nodes::probe(&self.node.host, &mut |_, _| {}) {
+                match nodes::probe_cancellable(&self.node.host, &mut |_, _| {}, &mut |d| {
+                    self.ctrl.wait_stop(d)
+                }) {
                     Ok(i) => (i, t0.elapsed()),
                     Err(state) => {
+                        if self.ctrl.is_stopped() {
+                            return End::Stop;
+                        }
                         return End::Failed {
                             state,
                             was_up: false,
-                        }
+                        };
                     }
                 }
             }
         };
+        if self.ctrl.is_stopped() {
+            return End::Stop;
+        }
         *self.info.lock().unwrap() = Some(info.clone());
         let up_timeout = up_timeout(took);
         if let Some(dir) = self.sock.parent() {
@@ -342,14 +472,19 @@ impl Supervisor {
             Ok(guard) => guard,
             Err(end) => return end,
         };
+        if self.ctrl.is_stopped() {
+            return End::Stop;
+        }
         if answers(&self.sock) {
             drop(start_lock);
             return self.follow_shared();
         }
+        if self.ctrl.is_stopped() {
+            return End::Stop;
+        }
         let spawned = nodes::ssh()
             .args(["-N", "-o", "ExitOnForwardFailure=yes"])
             .args(["-o", "StreamLocalBindUnlink=yes"])
-            .args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"])
             .arg("-L")
             .arg(format!("{}:{}", self.sock.display(), info.socket))
             .args(["--", &self.node.host])
@@ -369,19 +504,16 @@ impl Supervisor {
         let started = Instant::now();
         let (mut up, mut fails) = (false, 0u32);
         for tick in 0u64.. {
-            match self.rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => {
+            match self.ctrl.wait_timeout(Duration::from_millis(200)) {
+                WaitCmd::Stop => {
                     kill(&mut child);
                     return End::Stop;
                 }
-                Ok(Cmd::Retry) => {
+                WaitCmd::Retry => {
                     kill(&mut child);
-                    return End::Failed {
-                        state: NodeState::offline("reconnect requested"),
-                        was_up: up,
-                    };
+                    return End::Retry { was_up: up };
                 }
-                Err(RecvTimeoutError::Timeout) => {}
+                WaitCmd::Timeout => {}
             }
             if let Ok(Some(status)) = child.try_wait() {
                 let mut err = stderr.join().unwrap_or_default();
@@ -394,6 +526,10 @@ impl Supervisor {
                 };
             }
             if up && tick % HEALTH_TICKS == HEALTH_TICKS - 1 {
+                if self.ctrl.is_stopped() {
+                    kill(&mut child);
+                    return End::Stop;
+                }
                 if self.has_recent_activity() || answers(&self.sock) {
                     fails = 0;
                 } else {
@@ -408,6 +544,10 @@ impl Supervisor {
                 }
             }
             if !up {
+                if self.ctrl.is_stopped() {
+                    kill(&mut child);
+                    return End::Stop;
+                }
                 // the handshake, not just a bound socket: the far end must answer
                 if answers(&self.sock) {
                     up = true;
@@ -430,7 +570,7 @@ impl Supervisor {
         unreachable!("the tick loop only ends by returning")
     }
 
-    /// Acquires `<sock>.start.lock` before spawning `ssh`, polling so `Cmd::Stop` cancels
+    /// Acquires `<sock>.start.lock` before spawning `ssh`, polling so `stop` cancels
     /// promptly and returning early if the peer's socket comes up while we wait.
     fn acquire_start_lock(&self) -> Result<Option<std::fs::File>, End> {
         let lock_path = self.sock.with_extension("start.lock");
@@ -446,14 +586,14 @@ impl Supervisor {
             match file.try_lock() {
                 Ok(()) => return Ok(Some(file)),
                 Err(std::fs::TryLockError::WouldBlock) => {
+                    if self.ctrl.is_stopped() {
+                        return Err(End::Stop);
+                    }
                     if answers(&self.sock) {
                         return Ok(None);
                     }
-                    match self.rx.recv_timeout(Duration::from_millis(100)) {
-                        Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => {
-                            return Err(End::Stop);
-                        }
-                        Ok(Cmd::Retry) | Err(RecvTimeoutError::Timeout) => {}
+                    if self.ctrl.wait_stop(Duration::from_millis(100)) {
+                        return Err(End::Stop);
                     }
                 }
                 Err(_) => return Ok(None),
@@ -467,10 +607,12 @@ impl Supervisor {
         self.set(NodeState::Connected);
         loop {
             // as often as the owner checks its daemon (`HEALTH_TICKS`); Stop/Retry wake it at once
-            if !self.pause(Duration::from_secs(5)) {
-                return End::Stop;
+            match self.ctrl.wait_timeout(Duration::from_secs(5)) {
+                WaitCmd::Stop => return End::Stop,
+                WaitCmd::Retry => return End::Retry { was_up: true },
+                WaitCmd::Timeout => {}
             }
-            if self.removed() {
+            if self.removed() || self.ctrl.is_stopped() {
                 return End::Stop;
             }
             if !self.has_recent_activity() && !answers(&self.sock) {
@@ -493,5 +635,45 @@ mod tests {
         assert!(is_activity_fresh(1_000, 5_000));
         assert!(is_activity_fresh(1_000, 1_000 + ACTIVITY_FRESH_MS));
         assert!(!is_activity_fresh(1_000, 1_000 + ACTIVITY_FRESH_MS + 1));
+    }
+
+    #[test]
+    fn control_stop_preempts_queued_retries() {
+        let ctrl = Control::new();
+        for _ in 0..100 {
+            ctrl.request_retry();
+        }
+        ctrl.request_stop();
+        assert_eq!(ctrl.wait_timeout(Duration::from_secs(1)), WaitCmd::Stop);
+        assert_eq!(ctrl.wait_blocking(), WaitCmd::Stop);
+    }
+
+    #[test]
+    fn control_coalesces_multiple_retries() {
+        let ctrl = Control::new();
+        for _ in 0..50 {
+            ctrl.request_retry();
+        }
+        assert_eq!(ctrl.wait_timeout(Duration::from_millis(50)), WaitCmd::Retry);
+        assert_eq!(
+            ctrl.wait_timeout(Duration::from_millis(10)),
+            WaitCmd::Timeout
+        );
+    }
+
+    #[test]
+    fn control_wait_stop_ignores_retry_and_wakes_on_stop() {
+        let ctrl = Control::new();
+        ctrl.request_retry();
+        assert!(!ctrl.wait_stop(Duration::from_millis(20)));
+        let c2 = ctrl.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            c2.request_stop();
+        });
+        let t0 = Instant::now();
+        assert!(ctrl.wait_stop(Duration::from_secs(5)));
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        let _ = t.join();
     }
 }
