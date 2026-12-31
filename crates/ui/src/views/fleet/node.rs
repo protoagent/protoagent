@@ -188,9 +188,6 @@ pub(in super::super) fn node_screen<'a>(app: &'a App, id: &'a NodeId) -> El<'a> 
         menu,
         Msg::Fleet(FleetMsg::Menu(false)),
     );
-    let open_shell = Msg::Fleet(FleetMsg::ShellSession(id.clone()));
-    let shell = btn("Open shell", Kind::Normal, false, None, open_shell.clone())
-        .on_press_maybe((lk.live && !id.is_local()).then_some(open_shell));
     let add_proj_msg = Msg::Fleet(FleetMsg::ProjectsOpenForNode(id.clone()));
     let add_proj = btn(
         "Add project",
@@ -200,24 +197,9 @@ pub(in super::super) fn node_screen<'a>(app: &'a App, id: &'a NodeId) -> El<'a> 
         add_proj_msg.clone(),
     )
     .on_press_maybe((lk.live || id.is_local()).then_some(add_proj_msg));
-    // the node's work mode: its daemon runs sessions, or all are stopped until resumed
-    let halted = app.node_halted(id);
-    let mode = btn(
-        if halted {
-            "Resume work"
-        } else {
-            "Stop sessions"
-        },
-        if halted { Kind::Primary } else { Kind::Danger },
-        false,
-        None,
-        Msg::Daemon(crate::DaemonMsg::Halt(Some(id.clone()), !halted)),
-    );
-    let mode = mode.on_press_maybe(
-        (lk.live || id.is_local())
-            .then(|| Msg::Daemon(crate::DaemonMsg::Halt(Some(id.clone()), !halted))),
-    );
-    let title = row![
+    let offline_remote = !id.is_local() && !lk.live;
+    let can_connect = remote.is_some_and(|v| v.state.can_connect());
+    let mut title = row![
         row![]
             .push(node_glyph(app, id, T_PAGE, FG))
             .push(semi(host.clone(), T_PAGE, FG).font(MONO_SEMI))
@@ -226,15 +208,42 @@ pub(in super::super) fn node_screen<'a>(app: &'a App, id: &'a NodeId) -> El<'a> 
         row![node_mark(lk.tone), t(lk.word.clone(), T_BODY, FG_2)]
             .spacing(SP_S)
             .align_y(Alignment::Center),
-        sessions_chip(halted),
-        id_text(sub),
-        space::horizontal(),
-        mode,
-        shell,
-        more,
     ]
     .spacing(SP3)
     .align_y(Alignment::Center);
+    let live_actions = (!offline_remote).then(|| {
+        let open_shell = Msg::Fleet(FleetMsg::ShellSession(id.clone()));
+        let shell = btn("Open shell", Kind::Normal, false, None, open_shell.clone())
+            .on_press_maybe((lk.live && !id.is_local()).then_some(open_shell));
+        // the node's work mode: its daemon runs sessions, or all are stopped until resumed
+        let halted = app.node_halted(id);
+        let mode = btn(
+            if halted {
+                "Resume work"
+            } else {
+                "Stop sessions"
+            },
+            if halted { Kind::Primary } else { Kind::Danger },
+            false,
+            None,
+            Msg::Daemon(crate::DaemonMsg::Halt(Some(id.clone()), !halted)),
+        )
+        .on_press_maybe(
+            (lk.live || id.is_local())
+                .then(|| Msg::Daemon(crate::DaemonMsg::Halt(Some(id.clone()), !halted))),
+        );
+        (halted, mode, shell)
+    });
+    if let Some((halted, _, _)) = &live_actions {
+        title = title.push(sessions_chip(*halted));
+    }
+    title = title.push(id_text(sub)).push(space::horizontal());
+    if let Some((_, mode, shell)) = live_actions {
+        title = title.push(mode).push(shell);
+    } else if can_connect {
+        title = title.push(btn("Connect", Kind::Primary, false, None, retry.clone()));
+    }
+    title = title.push(more);
 
     let agents_count = match app.fl.node_configs.get(id) {
         Some(crate::app::NodeConfigStatus::Loaded(cfg)) => {
@@ -273,7 +282,10 @@ pub(in super::super) fn node_screen<'a>(app: &'a App, id: &'a NodeId) -> El<'a> 
     // the problem first: it says why the numbers below are old
     let gh = node.gh.problem.as_ref();
     let st = remote.map(|v| v.state.clone());
-    if let Some(p) = st.as_ref().and_then(|s| problem(&host, s, retry.clone())) {
+    if let Some(p) = st
+        .as_ref()
+        .and_then(|s| offline_strip(s).or_else(|| problem(&host, s, retry.clone())))
+    {
         page = page.push(p);
     } else if lk.live && matches!(gh, Some(protoagent_core::github::Problem::NoToken)) {
         page = page.push(notice(
@@ -313,29 +325,26 @@ pub(in super::super) fn node_screen<'a>(app: &'a App, id: &'a NodeId) -> El<'a> 
     if let Some(h) = &node.home.health {
         facts.push(t(format!("daemon {}", mb(h.daemon_rss_kb)), T_META, FG_3).into());
     }
-    facts.push(match (node.gh.viewer.as_ref(), gh) {
-        (Some(_), _) => row![components::ok_check(), t("gh", T_META, FG_2)]
-            .spacing(SP1)
-            .align_y(Alignment::Center)
-            .into(),
+    match (node.gh.viewer.as_ref(), gh) {
+        (Some(_), _) => facts.push(
+            row![components::ok_check(), t("gh", T_META, FG_2)]
+                .spacing(SP1)
+                .align_y(Alignment::Center)
+                .into(),
+        ),
         (None, Some(protoagent_core::github::Problem::NoToken)) => {
-            t("gh: no token", T_META, FG_3).into()
+            facts.push(t("gh: no token", T_META, FG_3).into());
         }
-        (None, Some(p)) => t(format!("gh: {p}"), T_META, FG_3).into(),
-        (None, None) => t("gh: connecting…", T_META, FG_3).into(),
-    });
-    if let Some(v) = remote.filter(|v| !v.live() && v.seen > 0) {
-        facts.push(
-            t(
-                format!("as of {} ago", data::rel_secs(v.seen)),
-                T_META,
-                FG_3,
-            )
-            .into(),
-        );
+        (None, Some(p)) => facts.push(t(format!("gh: {p}"), T_META, FG_3).into()),
+        (None, None) if lk.live => facts.push(t("gh: connecting…", T_META, FG_3).into()),
+        (None, None) => {}
     }
-
-    page = page.push(dim(telemetry_strip(machine, facts), !lk.live));
+    if machine.is_some() || !facts.is_empty() {
+        if let Some(v) = remote.filter(|v| !v.live() && v.seen > 0) {
+            facts.push(t(format!("as of {}", data::rel_secs(v.seen)), T_META, FG_3).into());
+        }
+        page = page.push(dim(telemetry_strip(machine, facts), !lk.live));
+    }
 
     // projects on the node
     let proj_heading = match total_disk {

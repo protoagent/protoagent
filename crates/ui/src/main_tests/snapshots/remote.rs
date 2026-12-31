@@ -1136,3 +1136,18 @@ fn offline_hold() {
     app.screen = Screen::Terminal;
     check("offline-hold", &app);
 }
+
+/// Offline remote node selected in the rail alongside its Node screen.
+#[test]
+fn node_offline() {
+    use protoagent_core::client::nodes::NodeState;
+    let mut app = live(Screen::Home);
+    let state = NodeState::Offline {
+        error: "ssh: connect to host 192.168.31.181 port 22: No route to host".into(),
+        last_seen: (data::now_secs() - 840) as u64,
+    };
+    let _ = setup_offline_gpu(&mut app, state);
+    app.rail.folded_nodes.insert(NodeId::local());
+    app.screen = Screen::Node(NodeId::new("gpu"));
+    check("node-offline", &app);
+}

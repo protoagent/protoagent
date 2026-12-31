@@ -290,30 +290,16 @@ pub(super) fn rail<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
         let lk = super::fleet::look(app, &id);
         let on = app.screen == Screen::Node(id.clone());
         let is_open = !app.rail.folded_nodes.contains(&id);
-        let has_connect =
-            !id.is_local() && app.fl.fleet.get(&id).is_some_and(|v| v.state.can_connect());
-        let connect_action = has_connect.then(|| {
-            components::btn(
-                "Connect",
-                Kind::Quiet,
-                true,
-                None,
-                Msg::Fleet(crate::FleetMsg::Retry(id.clone())),
-            )
-            .into()
-        });
-        let why = if has_connect { lk.word.clone() } else { lk.why };
         let head = components::node_header(
             &app.node_host(&id),
             super::fleet::node_glyph(app, &id, theme::ICON_BTN_S, FG_2),
             lk.tone,
-            why,
+            lk.why,
             !lk.live,
             on,
             Msg::Fleet(crate::FleetMsg::Open(id.clone())),
             is_open,
             Msg::Fleet(crate::FleetMsg::Fold(id.clone())),
-            connect_action,
         );
         // project cards sit flush under the node header: the card frame is the indent
         if !is_open {

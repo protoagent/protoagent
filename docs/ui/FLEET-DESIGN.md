@@ -29,14 +29,18 @@ from `b4.html` unchanged. Transport and boundaries — `docs/components/fleet.md
    node screen on click. PRs are labeled `via gpu-box`: the node computes them with its own token.
 6. **Offline nodes & tunnel drop mid-session.** A cold-start failure parks the node in `offline`
    immediately with no background SSH polling; a drop of a live tunnel waits 3 s for one quiet
-   grace retry, then parks in `offline` until the user explicitly presses `Connect` (in the rail's
-   `NodeHeader`, the node screen, the pane card, or `Ctrl+P`). Inactive tabs belonging to offline
-   nodes are parked behind one quiet trailing `N offline` chip in the tab strip (click opens the
-   node screen) and automatically return to their positions once the node reconnects; `Ctrl+Tab`
-   and closing a live tab skip parked offline tabs. If an offline node's tab is active, output
-   freezes under a scrim with a calm card (`"<host> is offline"`, last seen + concise SSH error,
-   `"Typing is paused until reconnected."`, and `Connect` / `Node details` / `Close tab`). Input
-   into the pane is disabled meanwhile (we state this explicitly). After reconnect — toast
+   grace retry, then parks in `offline` until the user explicitly presses `Connect` (in the node
+   screen header, the pane card, or `Ctrl+P`). The rail stays a calm full-width status navigator
+   (no inline `Connect` button); the node screen hides live-only controls (`Sessions allowed`,
+   `Stop sessions`, `Open shell`) while offline, promotes `Connect` to its header (available on
+   both `Overview` and `Agents`), and shows a compact single-row last-seen/error strip below the
+   tabs. Inactive tabs belonging to offline nodes are parked behind one quiet trailing `N offline`
+   chip in the tab strip (click opens the node screen) and automatically return to their positions
+   once the node reconnects; `Ctrl+Tab` and closing a live tab skip parked offline tabs. If an
+   offline node's tab is active, output freezes under a scrim with a calm card
+   (`"<host> is offline"`, last seen + concise SSH error, `"Typing is paused until reconnected."`,
+   and `Connect` / `Node details` / `Close tab`). Input into the pane is disabled meanwhile (we
+   state this explicitly). After reconnect — toast
    `Back on <host> · screen restored, 2.1 MB of output skipped` (honest about `Gap`, see
    contradiction 4 in fleet.md: "screen is restored", not "gapless log").
 7. **Adding a node — a dialog, not a wizard.** Single field `SSH host` + suggestions from
@@ -60,8 +64,8 @@ from `b4.html` unchanged. Transport and boundaries — `docs/components/fleet.md
 |---|---|---|---|---|---|---|
 | connected | connected | ● `--ok` | normal | live gauges | live | — |
 | connecting | connecting | · `--done` | normal, word on right | gauge skeleton | — | Cancel |
-| reconnecting | reconnecting | · `--done` | dimmed | StateBlock: single grace retry in N s | last known, input paused | Connect now |
-| offline | offline | · `--done` | dimmed, `Connect` in header | StateBlock: last ssh error, last seen, manual reconnect | last known; inactive tabs parked behind `N offline` chip | Connect |
+| reconnecting | reconnecting | · `--done` | dimmed | Header `Connect` + compact strip: single grace retry in N s | last known, input paused | Connect |
+| offline | offline | · `--done` | dimmed | Header `Connect` + compact strip: last seen, ssh error | last known; inactive tabs parked behind `N offline` chip | Connect |
 | auth failed | auth failed | ◆ `--err` | dimmed, `--err-t` word | StateBlock error: ssh output + `ssh-copy-id` | last known | Test again |
 | version mismatch | outdated | ◆ `--err` | dimmed, `--err-t` word | StateBlock error: versions + update command | last known | Copy command, Test again |
 | no GitHub token | — (node is healthy) | ● `--ok` | normal | StateBlock: `gh auth login` on node | live, PRs empty with reason | — |
@@ -110,8 +114,8 @@ All five closed as recommended:
 2. **Pane input during reconnect / offline** — blocked: output freezes under scrim, calm card
    "<host> is offline … Typing is paused until reconnected" with `Connect`, `Node details`, and
    `Close tab` (`views/fleet.rs`, `views/terminal.rs`). Inactive offline tabs park behind a
-   trailing `N offline` chip in the tab strip (`app/panes.rs`, `views/terminal.rs`), and the rail's
-   `NodeHeader` exposes a quiet 1-click `Connect` button (`components/fleet.rs`, `views/rail.rs`).
+   trailing `N offline` chip in the tab strip (`app/panes.rs`, `views/terminal.rs`), and the node
+   screen header owns the Primary `Connect` action (`views/fleet/node.rs`).
 3. **Dead node sessions and `needs_me`** — excluded (`views/rail.rs`); when a node goes down with
    waiting sessions — an event and one notification (`node_changed`, `app/fleet.rs`).
 4. **Dedicated hotkey "to node" / "open shell"** — none, palette only (Nodes section,
