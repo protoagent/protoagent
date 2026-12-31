@@ -130,7 +130,11 @@ to remote daemons over SSH and manages their sessions just like local ones.
   `Connection` opens it by path, and the wire protocol stays unchanged.
 - **Each `Connection` is a separate channel in the same SSH session**, so `attach` and `watch` get one-connection-per-stream
   multiplexing for free.
-- **Disconnect.** The client restarts ssh with backoff, and `attach` reconnects by cursor (already implemented).
+- **Disconnect.** A cold-start failure parks the node in `offline` immediately with no background
+  polling. When a live tunnel drops, the client waits 3 s for one quiet grace retry (to cover brief
+  Wi-Fi blips and wake-from-sleep) and, if that fails, parks the node in `offline` until the user
+  explicitly reconnects (`Connect` in the UI / `Tunnel::retry_now`). `attach` reconnects by cursor
+  (already implemented).
 - **Compression**: `ssh -C` if WAN benchmarks show it is needed; there is no custom zstd.
 - **Remote socket path.** `-L` does not expand `~`. When adding a node, the client runs
   `ssh <host> protoagent node-info`: the command starts the daemon (`connect_or_spawn`) and prints the

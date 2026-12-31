@@ -271,7 +271,9 @@ pub(super) fn role_drawer<'a>(
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::End)
-            .padding(Padding::ZERO.top(theme::header_height())),
+            .padding(Padding::ZERO.top(theme::header_height_for(
+                protoagent_sys::IS_MACOS && !cfg!(test),
+            ))),
     )
     .on_press(Msg::Noop)
     .into()

@@ -967,3 +967,172 @@ fn run_step_feed() {
     app.screen = Screen::Run(p, id);
     check("run-step-feed", &app);
 }
+
+fn setup_offline_gpu(
+    app: &mut App,
+    state: protoagent_core::client::nodes::NodeState,
+) -> (ProjectKey, Vec<SessionKey>) {
+    use protoagent_core::client::nodes::Node;
+    let gpu = NodeId::new("gpu");
+    let (lp, _) = busiest(app);
+    let text = std::fs::read_to_string(fixture()).expect("fixture");
+    let rec: Live = serde_json::from_str(&text).expect("fixture parses");
+    let snap = (rec.snapshots.into_iter())
+        .find(|s| s.path == lp.path)
+        .expect("the busiest project has a snapshot");
+    let st = data::state_from(&gpu, snap, false);
+    let gp = st.key();
+    let remote_sessions: Vec<SessionKey> = st
+        .assignments
+        .iter()
+        .take(3)
+        .map(|a| gp.session(&a.id))
+        .collect();
+    let card = data::HomeCard {
+        node: gpu.clone(),
+        path: st.path.clone(),
+        name: st.info.name.clone(),
+        total: st.assignments.len(),
+        assignments: st.assignments.iter().take(4).cloned().collect(),
+        ..Default::default()
+    };
+    app.states.insert(gp.clone(), st);
+    app.fl.fleet.nodes.push(fleet::Remote {
+        node: Node {
+            id: "gpu".into(),
+            host: "192.168.31.181".into(),
+            socket: "/s".into(),
+            label: "GPU box".into(),
+            icon: "cpu".into(),
+        },
+        state,
+        latency_ms: 0,
+        machine: None,
+        seen: (data::now_secs() - 840),
+        busy: false,
+        last_polled: None,
+        last_machine_rev: None,
+    });
+    app.nodes.entry(gpu.clone()).or_default();
+    let _ = app.handle_daemon(app::DaemonMsg::HomeLoaded(
+        gpu,
+        data::HomeData {
+            cards: vec![card],
+            daemon_ok: true,
+            ..Default::default()
+        },
+    ));
+    (gp, remote_sessions)
+}
+
+fn fill_feed_sample(t: &mut workspace::TermScreen) {
+    {
+        let mut s = t.shared.lock().unwrap();
+        s.set_feed_view(true);
+        s.feed
+            .lock()
+            .unwrap()
+            .set_kind(protoagent_core::agent::AgentKind::Claude);
+    }
+    let stream = concat!(
+        r#"{"type":"system","subtype":"init","model":"claude-opus-5-6","permissionMode":"acceptEdits"}"#,
+        "\n",
+        r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"Check failing test in crates/core/src/client/tunnel.rs"}}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Ran the tunnel supervisor test suite against a stopped local socket. The supervisor looped through five exponential backoff attempts and then kept polling `ssh` every 60 seconds indefinitely.\n\nMoving `NodeState::Offline` onto `ctrl.wait_blocking()` stops all background SSH probes until you explicitly press **Connect**."}]}}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"cargo test -p protoagent-core --test tunnel_shutdown"}}]}} "#,
+        "\n",
+        r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"b1","type":"tool_result","content":"test result: ok. 4 passed; 0 failed; finished in 0.42s","is_error":false}]}}"#,
+        "\n",
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"All shutdown tests are green. Waiting for your go-ahead before updating `docs/ui/FLEET-DESIGN.md`."}]}}"#,
+        "\n",
+    );
+    protoagent_ui_lib::termw::feed_chunks(&t.shared, stream.as_bytes());
+}
+
+/// Crowded tab strip and rail with an offline local node (`192.168.31.181`).
+#[test]
+fn offline_tabs() {
+    use protoagent_core::client::nodes::NodeState;
+    let mut app = live(Screen::Home);
+    let (lp, _) = busiest(&app);
+    let local_sessions: Vec<SessionKey> = app.states[&lp]
+        .assignments
+        .iter()
+        .take(3)
+        .map(|a| lp.session(&a.id))
+        .collect();
+    let offline = NodeState::Offline {
+        error: "ssh: connect to host 192.168.31.181 port 22: No route to host".into(),
+        last_seen: (data::now_secs() - 840) as u64,
+    };
+    let (gp, remote_sessions) = setup_offline_gpu(&mut app, offline);
+    // Keep both the local node header and the offline GPU node + dimmed project visible in the rail.
+    app.rail.folded_nodes.insert(NodeId::local());
+    if let Some(st) = app.states.get_mut(&lp) {
+        if let Some(a) = st
+            .assignments
+            .iter_mut()
+            .find(|a| lp.session(&a.id) == local_sessions[2])
+        {
+            a.headless = true;
+        }
+    }
+    let open = |app: &mut App, p: &ProjectKey, s: &SessionKey| {
+        let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
+            project: p.clone(),
+            session: s.clone(),
+        }));
+    };
+    open(&mut app, &gp, &remote_sessions[0]);
+    open(&mut app, &lp, &local_sessions[0]);
+    open(&mut app, &lp, &local_sessions[1]);
+    open(&mut app, &gp, &remote_sessions[1]);
+    open(&mut app, &gp, &remote_sessions[2]);
+    open(&mut app, &lp, &local_sessions[2]);
+    for t in app.ws.terms.values_mut() {
+        t.conn = termworker::Conn::Connected;
+    }
+    if let Some(t) = app.ws.terms.get_mut(&local_sessions[2]) {
+        fill_feed_sample(t);
+    }
+    app.layout.inspector_open = true;
+    app.selected = Some((lp.clone(), local_sessions[2].clone()));
+    app.screen = Screen::Terminal;
+    check("offline-tabs", &app);
+}
+
+/// Active remote session whose node is offline (calm PaneHold card).
+#[test]
+fn offline_hold() {
+    use protoagent_core::client::nodes::NodeState;
+    let mut app = live(Screen::Home);
+    let state = NodeState::Offline {
+        error: "ssh: connect to host 192.168.31.181 port 22: No route to host".into(),
+        last_seen: (data::now_secs() - 840) as u64,
+    };
+    let (gp, remote_sessions) = setup_offline_gpu(&mut app, state);
+    let active = remote_sessions[0].clone();
+    if let Some(st) = app.states.get_mut(&gp) {
+        if let Some(a) = st
+            .assignments
+            .iter_mut()
+            .find(|a| gp.session(&a.id) == active)
+        {
+            a.headless = true;
+        }
+    }
+    let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
+        project: gp.clone(),
+        session: active.clone(),
+    }));
+    if let Some(t) = app.ws.terms.get_mut(&active) {
+        t.conn = termworker::Conn::Connected;
+        fill_feed_sample(t);
+    }
+    app.layout.inspector_open = true;
+    app.selected = Some((gp, active));
+    app.screen = Screen::Terminal;
+    check("offline-hold", &app);
+}

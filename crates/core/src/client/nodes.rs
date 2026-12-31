@@ -76,15 +76,15 @@ pub enum NodeState {
     /// First attempt, nothing failed yet.
     Connecting,
     Connected,
-    /// The tunnel failed or dropped; retrying by itself. Input to the node's sessions is
-    /// blocked until it is back, not buffered.
+    /// A live tunnel dropped; waiting briefly for one quiet automatic retry. Input to the node's
+    /// sessions is blocked until it is back, not buffered.
     Reconnecting {
         attempt: u32,
         /// Unix seconds of the next try.
         retry_at: u64,
         error: String,
     },
-    /// Still retrying, once a minute; sessions show their last known state.
+    /// Unreachable; no automatic retries until the user reconnects. Sessions show their last known state.
     Offline {
         error: String,
         /// Unix seconds of the last time the tunnel was up; 0 if never.
@@ -141,6 +141,21 @@ impl NodeState {
                 | NodeState::HostKeyUnknown { .. }
                 | NodeState::NoProtoagent { .. }
                 | NodeState::Outdated { .. }
+        )
+    }
+
+    /// True when the tunnel supervisor has stopped automatic retries and is waiting for an
+    /// explicit user action (`Connect` / `Test again` / `Tunnel::retry_now`).
+    pub fn is_parked(&self) -> bool {
+        self.needs_user() || matches!(self, NodeState::Offline { .. })
+    }
+
+    /// True when a direct `Connect` retry action is actionable (not already connecting and not
+    /// blocked on auth/host-key/install/version repair).
+    pub fn can_connect(&self) -> bool {
+        matches!(
+            self,
+            NodeState::Offline { .. } | NodeState::Reconnecting { .. }
         )
     }
 
@@ -700,8 +715,39 @@ mod tests {
         );
         let auth = classify(Some(255), "Permission denied");
         assert!(auth.needs_user());
+        assert!(auth.is_parked());
+        assert!(!auth.can_connect());
         assert_eq!(auth.detail(), "Permission denied");
+
         assert!(!NodeState::Connecting.needs_user());
-        assert!(!classify(Some(255), "Connection refused").needs_user());
+        assert!(!NodeState::Connecting.is_parked());
+        assert!(!NodeState::Connecting.can_connect());
+
+        assert!(!NodeState::Connected.is_parked());
+        assert!(!NodeState::Connected.can_connect());
+
+        let offline = classify(Some(255), "Connection refused");
+        assert!(!offline.needs_user());
+        assert!(offline.is_parked());
+        assert!(offline.can_connect());
+
+        let reconnecting = NodeState::Reconnecting {
+            attempt: 1,
+            retry_at: 10,
+            error: "dropped".into(),
+        };
+        assert!(!reconnecting.needs_user());
+        assert!(!reconnecting.is_parked());
+        assert!(reconnecting.can_connect());
+
+        for state in [
+            classify(Some(255), "Host key verification failed.\n"),
+            classify(Some(127), "protoagent: command not found"),
+            classify(Some(2), "error: unrecognized subcommand 'node-info'"),
+        ] {
+            assert!(state.needs_user());
+            assert!(state.is_parked());
+            assert!(!state.can_connect());
+        }
     }
 }

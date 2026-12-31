@@ -177,3 +177,224 @@ printf '{{"socket":"/tmp/unused.sock","proto":{proto},"version":"0.8.31"}}\n'
         "expected stop to preempt retry backlog without probe loop, got {probes} probes"
     );
 }
+
+#[test]
+fn cold_start_unreachable_parks_offline_without_retrying() {
+    use protoagent_core::client::nodes::NodeState;
+    let _path_guard_lock = PATH_LOCK.lock().unwrap();
+    let dir = std::env::temp_dir().join(format!("pa-tunnel-cold-offline-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _rm = RmDir(dir.clone());
+    let home = dir.join("home");
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+
+    let probe_count = dir.join("probe.count");
+    let ssh_path = bin.join("ssh");
+    let script = format!(
+        r#"#!/bin/sh
+echo 1 >> '{count}'
+echo "ssh: connect to host example-host port 22: No route to host" >&2
+exit 255
+"#,
+        count = probe_count.display()
+    );
+    std::fs::write(&ssh_path, script).unwrap();
+    std::fs::set_permissions(&ssh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let _path = PathGuard::prepend(&bin);
+    let node = Node {
+        id: "cold-node".into(),
+        host: "example-host".into(),
+        socket: "/tmp/unused.sock".into(),
+        ..Default::default()
+    };
+    let tunnel = Tunnel::start(&home, node, false);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let NodeState::Offline { last_seen, error } = tunnel.state() {
+            assert_eq!(last_seen, 0);
+            assert!(error.contains("No route to host"), "{error}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected Offline, got {:?}",
+            tunnel.state()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let count_of = || {
+        std::fs::read_to_string(&probe_count)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    assert_eq!(count_of(), 1, "cold start should attempt once");
+    let wait_t0 = Instant::now();
+    assert_eq!(
+        tunnel.wait_connected(Duration::from_secs(30)),
+        Err(NodeState::Offline {
+            error: "ssh: connect to host example-host port 22: No route to host".into(),
+            last_seen: 0,
+        })
+    );
+    assert!(
+        wait_t0.elapsed() < Duration::from_secs(2),
+        "wait_connected must fail fast on Offline instead of waiting 30s"
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(count_of(), 1, "offline node must not retry on its own");
+
+    tunnel.retry_now();
+    let retry_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if count_of() == 2 && matches!(tunnel.state(), NodeState::Offline { last_seen: 0, .. }) {
+            break;
+        }
+        assert!(
+            Instant::now() < retry_deadline,
+            "expected manual retry to run once and park again (count={}, state={:?})",
+            count_of(),
+            tunnel.state()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(tunnel);
+}
+
+#[test]
+fn live_drop_retries_once_then_parks_offline() {
+    use protoagent_core::client::nodes::NodeState;
+    let _path_guard_lock = PATH_LOCK.lock().unwrap();
+    let dir = std::env::temp_dir().join(format!("pa-tunnel-live-drop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _rm = RmDir(dir.clone());
+    let home = dir.join("home");
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(home.join("nodes")).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+
+    // Serve a minimal protocol Hello handshake on the tunnel's local socket so the tunnel
+    // reaches Connected without spawning a full daemon binary.
+    let sock = home.join("nodes").join("drop-node.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let alive_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let server_flag = alive_flag.clone();
+    let _server = std::thread::spawn(move || {
+        listener.set_nonblocking(true).ok();
+        while server_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    s.set_nonblocking(false).ok();
+                    if protoagent_protocol::read_json::<_, protoagent_protocol::Hello>(&mut s)
+                        .is_ok()
+                    {
+                        let ack = protoagent_protocol::HelloAck {
+                            proto: protoagent_protocol::PROTO_VERSION,
+                            server: "fake".into(),
+                            caps: Some(Vec::new()),
+                        };
+                        let _ = protoagent_protocol::write_json(&mut s, &ack);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let probe_count = dir.join("probe.count");
+    let ssh_path = bin.join("ssh");
+    let script = format!(
+        r#"#!/bin/sh
+echo 1 >> '{count}'
+echo "ssh: connect to host example-host port 22: No route to host" >&2
+exit 255
+"#,
+        count = probe_count.display()
+    );
+    std::fs::write(&ssh_path, script).unwrap();
+    std::fs::set_permissions(&ssh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let _path = PathGuard::prepend(&bin);
+    let node = Node {
+        id: "drop-node".into(),
+        host: "example-host".into(),
+        socket: "/tmp/unused.sock".into(),
+        ..Default::default()
+    };
+    let tunnel = Tunnel::start(&home, node, false);
+    tunnel
+        .wait_connected(Duration::from_secs(5))
+        .expect("connected via fake local socket");
+
+    // Take the fake node down and trigger a tunnel failure (`was_up = true` -> follow_shared drop).
+    alive_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::fs::remove_file(&sock);
+    let mut saw_reconnecting = false;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        match tunnel.state() {
+            NodeState::Reconnecting { attempt, .. } => {
+                assert_eq!(attempt, 1);
+                saw_reconnecting = true;
+            }
+            NodeState::Offline { last_seen, .. } => {
+                assert!(
+                    saw_reconnecting,
+                    "expected one grace Reconnecting before Offline"
+                );
+                assert!(last_seen > 0, "expected last_seen to be recorded");
+                break;
+            }
+            _ => {}
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected Offline after single grace retry, got {:?} (saw_reconnecting={saw_reconnecting})",
+            tunnel.state()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let count_of = || {
+        std::fs::read_to_string(&probe_count)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    assert_eq!(
+        count_of(),
+        1,
+        "expected exactly one grace SSH probe after drop"
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        count_of(),
+        1,
+        "must stay quiet in Offline after grace retry fails"
+    );
+
+    tunnel.retry_now();
+    let retry_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if count_of() == 2
+            && matches!(tunnel.state(), NodeState::Offline { last_seen, .. } if last_seen > 0)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < retry_deadline,
+            "expected manual retry to invoke ssh once more (count={}, state={:?})",
+            count_of(),
+            tunnel.state()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(tunnel);
+}

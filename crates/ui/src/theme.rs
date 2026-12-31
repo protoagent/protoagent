@@ -214,9 +214,10 @@ pub const H_HEADER_MACOS: f32 = 44.0;
 /// Left padding reserved for macOS traffic-light window controls in the unified header.
 pub const MACOS_TRAFFIC_LIGHTS_W: f32 = 88.0;
 
-/// Active platform header height (matches Linux in tests so snapshots stay machine-independent).
-pub const fn header_height() -> f32 {
-    if protoagent_sys::IS_MACOS && !cfg!(test) {
+/// Active platform header height. Pass `protoagent_sys::IS_MACOS && !cfg!(test)` from the
+/// binary crate so snapshot tests match Linux baselines regardless of host OS.
+pub const fn header_height_for(unified_macos: bool) -> f32 {
+    if unified_macos {
         H_HEADER_MACOS
     } else {
         H_HEADER

@@ -84,7 +84,77 @@ impl TabDrag {
     }
 }
 
+/// Partition of a group's tabs into visible strip slots and parked offline remote tabs.
+/// Local tabs never park: local daemon outages use their own banner (`Fleet::live`).
+pub(crate) struct StripTabs {
+    /// Original indices into `Group::tabs` shown in the strip (live tabs + active tab).
+    pub visible: Vec<usize>,
+    /// Inactive tabs on unreachable remote nodes hidden behind the trailing `N offline` pill.
+    pub parked_count: usize,
+    /// Distinct unreachable remote nodes represented in `parked_count`, in tab order.
+    pub parked_nodes: Vec<NodeId>,
+}
+
 impl App {
+    /// Whether a tab's backing node is considered live for strip parking and cycling.
+    /// Delegates to `Fleet::live` so local daemon restarts never park local tabs.
+    pub(crate) fn tab_is_live(&self, key: &SessionKey) -> bool {
+        self.fl.fleet.live(&key.node)
+    }
+
+    /// Computes visible strip tab indices and parked offline remote tab metadata in one pass.
+    pub(crate) fn strip_tabs(&self, grp: &crate::workspace::Group) -> StripTabs {
+        let mut visible = Vec::with_capacity(grp.tabs.len());
+        let mut parked_count = 0usize;
+        let mut parked_nodes: Vec<NodeId> = Vec::new();
+        for (i, k) in grp.tabs.iter().enumerate() {
+            if i == grp.active || self.tab_is_live(k) {
+                visible.push(i);
+            } else {
+                parked_count += 1;
+                if !parked_nodes.contains(&k.node) {
+                    parked_nodes.push(k.node.clone());
+                }
+            }
+        }
+        StripTabs {
+            visible,
+            parked_count,
+            parked_nodes,
+        }
+    }
+
+    fn visible_active_slot(&self, pane: At) -> usize {
+        self.ws.get(pane).map_or(0, |grp| {
+            self.strip_tabs(grp)
+                .visible
+                .iter()
+                .position(|&i| i == grp.active)
+                .unwrap_or(0)
+        })
+    }
+
+    fn ensure_live_active_tab(&mut self, at: At) {
+        let fallback_live = self.ws.get(at).and_then(|grp| {
+            let active_offline = grp
+                .tabs
+                .get(grp.active)
+                .is_some_and(|k| !self.tab_is_live(k));
+            if !active_offline {
+                return None;
+            }
+            grp.tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, k)| self.tab_is_live(k))
+                .min_by_key(|(i, _)| i.abs_diff(grp.active))
+                .map(|(i, _)| i)
+        });
+        if let Some(live_idx) = fallback_live {
+            self.ws.activate(at, live_idx);
+        }
+    }
+
     /// The session being dragged onto the groups: a tab, or a rail row.
     pub(crate) fn dragged(&self) -> Option<&SessionKey> {
         self.tab_drag
@@ -216,10 +286,10 @@ impl App {
                     // Still keep `edge_scroll` synced with the latest pointer X so a concurrent
                     // `StripAutoScroll` bump cannot leave auto-scrolling stuck after the cursor
                     // returns to the interior of the strip.
+                    let active_slot = self.visible_active_slot(pane);
                     if let Some(strip) = self.tab_drag.strip.as_mut().filter(|s| s.pane == pane) {
                         if let Some(es) = strip.edge_scroll.as_mut() {
-                            let active = self.ws.get(pane).map_or(0, |g| g.active);
-                            let cur_offset = self.strips.offset(&pane, &es.layout, active);
+                            let cur_offset = self.strips.offset(&pane, &es.layout, active_slot);
                             match es.layout.edge_scroll_delta(
                                 cur_offset,
                                 local_x,
@@ -272,13 +342,13 @@ impl App {
                 if self.dragged().is_none() {
                     return Task::none();
                 }
-                let Some(active) = self.ws.get(pane).map(|g| g.active) else {
-                    return Task::none();
-                };
+                let active_slot = self.visible_active_slot(pane);
                 let alive = self.ws.all_panes();
                 self.strips
-                    .scroll(pane, &es.layout, active, es.delta_px, |p| alive.contains(p));
-                let new_offset = self.strips.offset(&pane, &es.layout, active);
+                    .scroll(pane, &es.layout, active_slot, es.delta_px, |p| {
+                        alive.contains(p)
+                    });
+                let new_offset = self.strips.offset(&pane, &es.layout, active_slot);
                 self.apply_strip_drag(pane, &mut es.layout, new_offset, es.local_x);
                 Task::none()
             }
@@ -346,7 +416,43 @@ impl App {
             PaneMsg::CycleTab(d) => {
                 let prev = self.ws.focused_key().cloned();
                 self.tab_drag.menu = None;
-                self.ws.cycle_tab(d);
+                let target = self
+                    .ws
+                    .focus_at()
+                    .and_then(|at| self.ws.get(at).map(|grp| (at, grp)))
+                    .and_then(|(at, grp)| {
+                        let live: Vec<usize> = grp
+                            .tabs
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, k)| self.tab_is_live(k).then_some(i))
+                            .collect();
+                        if live.len() > 1 {
+                            let pos = live.iter().position(|&i| i == grp.active);
+                            let next_idx = match pos {
+                                Some(p) => {
+                                    live[(p as i32 + d).rem_euclid(live.len() as i32) as usize]
+                                }
+                                None if d >= 0 => live[0],
+                                None => *live.last()?,
+                            };
+                            Some((at, next_idx))
+                        } else if live.len() == 1
+                            && grp
+                                .tabs
+                                .get(grp.active)
+                                .is_some_and(|k| !self.tab_is_live(k))
+                        {
+                            Some((at, live[0]))
+                        } else {
+                            None
+                        }
+                    });
+                if let Some((at, next_idx)) = target {
+                    self.ws.activate(at, next_idx);
+                } else {
+                    self.ws.cycle_tab(d);
+                }
                 self.unfocus_for_pane(prev.as_ref())
             }
             PaneMsg::Clicked(pane) => {
@@ -397,11 +503,15 @@ impl App {
                     if tool.is_settings() {
                         return self.close_settings_tab();
                     }
+                    let closed_pane = self.ws.locate(tool).map(|(at, _)| at);
                     if let Some(pr_key) = tool.pr_key() {
                         self.pr_viewer.open.remove(&pr_key);
                         self.tab_pr_zooms.remove(&pr_key);
                     }
                     self.ws.close_session(tool);
+                    if let Some(at) = closed_pane {
+                        self.ensure_live_active_tab(at);
+                    }
                     return self.after_close();
                 }
                 if let Some(session) = session.filter(|s| !s.is_tool_tab()) {
@@ -415,8 +525,12 @@ impl App {
                         self.runs.feed = None;
                         return Task::none();
                     }
+                    let closed_pane = self.ws.locate(&session).map(|(at, _)| at);
                     let name = self.name_of(&session);
                     self.ws.close_session(&session);
+                    if let Some(at) = closed_pane {
+                        self.ensure_live_active_tab(at);
+                    }
                     self.push_event(
                         &format!("{name}: detached — keeps running in the daemon"),
                         Some(session),
@@ -453,6 +567,17 @@ impl App {
                 None => return Task::none(),
             },
         };
+        let zone = match zone {
+            Zone::Tab(slot) => match self.ws.get(pane) {
+                Some(grp) => {
+                    let strip = self.strip_tabs(grp);
+                    let raw = strip.visible.get(slot).copied().unwrap_or(grp.tabs.len());
+                    Zone::Tab(raw)
+                }
+                None => zone,
+            },
+            other => other,
+        };
         if self.ws.place(&project, &session, pane, zone) {
             return self.attached(project, session);
         }
@@ -475,10 +600,11 @@ impl App {
             self.tab_drag.strip = None;
             return;
         };
-        let Some(tab_len) = self.ws.get(pane).map(|g| g.tabs.len()) else {
+        let Some(visible) = self.ws.get(pane).map(|g| self.strip_tabs(g).visible) else {
             self.tab_drag.clear_drag();
             return;
         };
+        let vis_len = visible.len();
         let content_x = local_x + offset;
         let mut layout_matches_next_view = true;
 
@@ -487,19 +613,29 @@ impl App {
                 if self.tab_drag.over.is_some() {
                     self.tab_drag.over = None;
                 }
-                if layout.tab_count() != tab_len {
+                if layout.tab_count() != vis_len {
                     self.tab_drag.strip = Some(StripDragState {
                         pane,
                         edge_scroll: None,
                     });
                     return;
                 }
-                let target = layout.reorder_target(cur, content_x);
-                if target != cur && self.ws.reorder_tab(pane, cur, target) {
-                    self.ws.pin(dragged);
-                    Arc::make_mut(layout).move_tab(cur, target);
-                    self.strips.sync_active(pane, layout, target);
-                    self.tab_drag.layout_gen = self.tab_drag.layout_gen.wrapping_add(1);
+                let Some(cur_slot) = visible.iter().position(|&idx| idx == cur) else {
+                    self.tab_drag.strip = Some(StripDragState {
+                        pane,
+                        edge_scroll: None,
+                    });
+                    return;
+                };
+                let target_slot = layout.reorder_target(cur_slot, content_x);
+                if target_slot != cur_slot {
+                    let target = visible[target_slot];
+                    if self.ws.reorder_tab(pane, cur, target) {
+                        self.ws.pin(dragged);
+                        Arc::make_mut(layout).move_tab(cur_slot, target_slot);
+                        self.strips.sync_active(pane, layout, target_slot);
+                        self.tab_drag.layout_gen = self.tab_drag.layout_gen.wrapping_add(1);
+                    }
                 }
             }
             _ => {
@@ -507,7 +643,7 @@ impl App {
                     matches!(self.tab_drag.over, Some((p, Zone::Tab(_))) if p == pane);
                 if previewing_here {
                     if let Some((_, Zone::Tab(cur_slot))) = self.tab_drag.over {
-                        if layout.tab_count() != tab_len + 1 {
+                        if layout.tab_count() != vis_len + 1 {
                             self.tab_drag.strip = Some(StripDragState {
                                 pane,
                                 edge_scroll: None,
@@ -522,7 +658,7 @@ impl App {
                         }
                     }
                 } else {
-                    if layout.tab_count() != tab_len {
+                    if layout.tab_count() != vis_len {
                         self.tab_drag.strip = Some(StripDragState {
                             pane,
                             edge_scroll: None,
@@ -539,8 +675,8 @@ impl App {
         }
 
         let edge_scroll = if layout_matches_next_view {
-            let active = self.ws.get(pane).map_or(0, |g| g.active);
-            let cur_offset = self.strips.offset(&pane, layout, active);
+            let active_slot = self.visible_active_slot(pane);
+            let cur_offset = self.strips.offset(&pane, layout, active_slot);
             layout
                 .edge_scroll_delta(cur_offset, local_x, STRIP_EDGE_ZONE, STRIP_EDGE_STEP_PX)
                 .map(|delta_px| StripEdgeScroll {
@@ -933,5 +1069,129 @@ mod tests {
         assert!(app.dragged().is_none());
         assert!(app.tab_drag.over.is_none());
         assert!(app.tab_drag.in_strip().is_none());
+    }
+
+    fn add_offline_gpu(app: &mut App) -> ProjectKey {
+        use protoagent_core::client::nodes::{Node, NodeState};
+        let gpu = NodeId::new("gpu");
+        app.fl.fleet.nodes.push(crate::fleet::Remote {
+            node: Node {
+                id: "gpu".into(),
+                host: "192.168.31.181".into(),
+                socket: "/s".into(),
+                label: "GPU box".into(),
+                icon: "cpu".into(),
+            },
+            state: NodeState::Offline {
+                error: "No route to host".into(),
+                last_seen: 0,
+            },
+            latency_ms: 0,
+            machine: None,
+            seen: 0,
+            busy: false,
+            last_polled: None,
+            last_machine_rev: None,
+        });
+        ProjectKey {
+            node: gpu,
+            path: "/rp".into(),
+        }
+    }
+
+    #[test]
+    fn strip_tabs_parks_inactive_offline_tabs() {
+        let mut app = app_with_card("/p", &["a", "b"]);
+        let gp = add_offline_gpu(&mut app);
+        let lp = ProjectKey::local("/p");
+        let [a, b] = ["a", "b"].map(SessionKey::local);
+        let r1 = gp.session("r1");
+        app.ws.open(&gp, &r1, None);
+        app.ws.open(&lp, &a, None);
+        app.ws.open(&lp, &b, None);
+        let (pane, _) = app.ws.locate(&a).expect("pane");
+        let grp = app.ws.get(pane).expect("grp");
+        let strip = app.strip_tabs(grp);
+        assert_eq!(strip.visible, vec![1, 2]);
+        assert_eq!(strip.parked_count, 1);
+        assert_eq!(strip.parked_nodes, vec![NodeId::new("gpu")]);
+        // When the offline tab itself is active, it stays visible so PaneHold renders.
+        app.ws.activate(pane, 0);
+        let grp = app.ws.get(pane).expect("grp");
+        let strip = app.strip_tabs(grp);
+        assert_eq!(strip.visible, vec![0, 1, 2]);
+        assert_eq!(strip.parked_count, 0);
+        assert!(strip.parked_nodes.is_empty());
+    }
+
+    #[test]
+    fn local_daemon_down_never_parks_local_tabs() {
+        let mut app = app_with_card("/p", &["a", "b"]);
+        app.local_node().ok = false;
+        let lp = ProjectKey::local("/p");
+        let [a, b] = ["a", "b"].map(SessionKey::local);
+        app.ws.open(&lp, &a, None);
+        app.ws.open(&lp, &b, None);
+        let (pane, _) = app.ws.locate(&a).expect("pane");
+        let grp = app.ws.get(pane).expect("grp");
+        let strip = app.strip_tabs(grp);
+        assert_eq!(strip.visible, vec![0, 1]);
+        assert_eq!(strip.parked_count, 0);
+        assert!(strip.parked_nodes.is_empty());
+    }
+
+    #[test]
+    fn cycle_tab_skips_parked_offline_tabs() {
+        let mut app = app_with_card("/p", &["a", "b"]);
+        let gp = add_offline_gpu(&mut app);
+        let lp = ProjectKey::local("/p");
+        let [a, b] = ["a", "b"].map(SessionKey::local);
+        let r1 = gp.session("r1");
+        app.ws.open(&lp, &a, None);
+        app.ws.open(&gp, &r1, None);
+        app.ws.open(&lp, &b, None);
+        let (pane, _) = app.ws.locate(&a).expect("pane");
+        app.ws.activate(pane, 0);
+        let _ = app.handle(Msg::Pane(PaneMsg::CycleTab(1)));
+        assert_eq!(app.ws.focused_key(), Some(&b));
+        let _ = app.handle(Msg::Pane(PaneMsg::CycleTab(-1)));
+        assert_eq!(app.ws.focused_key(), Some(&a));
+    }
+
+    #[test]
+    fn close_live_tab_lands_on_nearest_live_tab_not_offline() {
+        let mut app = app_with_card("/p", &["a", "b"]);
+        let gp = add_offline_gpu(&mut app);
+        let lp = ProjectKey::local("/p");
+        let [a, b] = ["a", "b"].map(SessionKey::local);
+        let r1 = gp.session("r1");
+        app.ws.open(&lp, &a, None);
+        app.ws.open(&gp, &r1, None);
+        app.ws.open(&lp, &b, None);
+        let _ = app.handle(Msg::Pane(PaneMsg::Close(Some(b))));
+        assert_eq!(app.ws.focused_key(), Some(&a));
+    }
+
+    #[test]
+    fn strip_drag_reorders_live_tabs_with_parked_offline_tabs() {
+        let mut app = app_with_card("/p", &["a", "b"]);
+        let gp = add_offline_gpu(&mut app);
+        let lp = ProjectKey::local("/p");
+        let [a, b] = ["a", "b"].map(SessionKey::local);
+        let r1 = gp.session("r1");
+        app.ws.open(&gp, &r1, None);
+        app.ws.open(&lp, &a, None);
+        app.ws.open(&lp, &b, None);
+        let (pane, _) = app.ws.locate(&a).expect("pane");
+        let _ = app.handle(Msg::Pane(PaneMsg::TabPress(pane, 1)));
+        let layout_gen = app.tab_drag.layout_gen;
+        let _ = app.handle(Msg::Pane(PaneMsg::StripDrag {
+            pane,
+            layout: equal_layout(200.0, 100.0, 2),
+            offset: 0.0,
+            local_x: 160.0,
+            layout_gen,
+        }));
+        assert_eq!(tab_ids(&app, pane), vec!["r1", "b", "a"]);
     }
 }

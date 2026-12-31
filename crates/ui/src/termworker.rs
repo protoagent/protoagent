@@ -361,6 +361,9 @@ struct Worker {
     opened: std::time::Instant,
     /// `TermCmd::Send` bytes not yet taken by a live attach, in order.
     outbox: Vec<u8>,
+    /// Edge-trigger guard so repeated reconnect backoffs while a node is offline do not emit
+    /// redundant `Conn::Lost` messages (and full-window redraws) every 1.5 s.
+    conn_lost_sent: bool,
 }
 
 /// Pre-parses and syntax-highlights any uncached visible `Item::Text` entries outside
@@ -455,6 +458,7 @@ fn worker_loop(
         restoring: None,
         opened: std::time::Instant::now(),
         outbox: Vec::new(),
+        conn_lost_sent: false,
     };
     let mut phase = Phase::Attach;
     loop {
@@ -464,8 +468,22 @@ fn worker_loop(
             Phase::Attach => w.attach(),
             Phase::Stream(stream, t_attach) => w.stream(stream, t_attach),
             Phase::Backoff(pause) => {
-                std::thread::sleep(pause);
-                Phase::Attach
+                let deadline = std::time::Instant::now() + pause;
+                loop {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        break Phase::Attach;
+                    }
+                    match w.cmd_rx.recv_timeout(left) {
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+                        Ok(TermCmd::Wake) | Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                            break Phase::Attach;
+                        }
+                        // Drop stray input/resize while disconnected (FLEET-DESIGN decision 2)
+                        // without spinning `attach()`.
+                        Ok(_) => {}
+                    }
+                }
             }
             Phase::Exited(status) => w.exited(&status),
             Phase::Dormant => w.dormant(),
@@ -487,9 +505,11 @@ impl Worker {
         }
         let Ok(conn) = c else {
             self.lost = self.attached;
-            let _ = self
-                .tx
-                .send_control(Msg::Term(TermMsg::Conn(self.key.clone(), Conn::Lost)));
+            if !std::mem::replace(&mut self.conn_lost_sent, true) {
+                let _ = self
+                    .tx
+                    .send_control(Msg::Term(TermMsg::Conn(self.key.clone(), Conn::Lost)));
+            }
             return Phase::Backoff(RECONNECT);
         };
         if self.restart_ok {
@@ -508,6 +528,7 @@ impl Worker {
         match conn.attach_with(&self.key.id, self.cursor, true) {
             Ok(stream) => {
                 // back after a drop: once the tail is in, a toast says the screen is whole
+                self.conn_lost_sent = false;
                 self.restoring = std::mem::take(&mut self.lost).then_some((self.cursor, false));
                 debug(|| format!("{}: attached, restoring {:?}", self.key.id, self.restoring));
                 self.attached = true;

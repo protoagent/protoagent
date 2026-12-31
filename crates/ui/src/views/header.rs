@@ -150,7 +150,7 @@ pub(super) fn header<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
             .spacing(SP2)
             .align_y(Alignment::Center),
     )
-    .height(theme::header_height())
+    .height(theme::header_height_for(is_macos))
     .padding(Padding::from([0.0, SP3]).left(left_pad))
     .align_y(Alignment::Center)
     .into()

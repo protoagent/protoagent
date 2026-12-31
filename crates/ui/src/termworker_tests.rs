@@ -264,6 +264,7 @@ fn a_resize_wake_leaves_an_exited_pane_alone() {
         restoring: None,
         opened: std::time::Instant::now(),
         outbox: Vec::new(),
+        conn_lost_sent: false,
     };
     assert!(matches!(w.exited("stopped"), Phase::Done));
     assert_eq!(shared.lock().unwrap().pending_pty, None);
@@ -298,6 +299,7 @@ fn a_message_to_an_exited_session_is_kept() {
         restoring: None,
         opened: std::time::Instant::now(),
         outbox: Vec::new(),
+        conn_lost_sent: false,
     };
     assert!(matches!(w.exited("failed"), Phase::Done));
     assert_eq!(w.outbox, b"a\nb\n");
@@ -364,6 +366,7 @@ fn test_worker() -> (
         restoring: None,
         opened: std::time::Instant::now(),
         outbox: Vec::new(),
+        conn_lost_sent: false,
     };
     (w, cmd_tx, rx)
 }
