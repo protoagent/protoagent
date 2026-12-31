@@ -73,10 +73,6 @@ pub(super) fn look(app: &App, id: &NodeId) -> Look {
     let word = v.state.word().to_string();
     let why = match &v.state {
         NodeState::Connected => String::new(),
-        NodeState::Reconnecting { .. } => word.clone(),
-        NodeState::Offline { last_seen, .. } if *last_seen > 0 => {
-            format!("{word} · {}", data::rel_secs(*last_seen as i64))
-        }
         _ => word.clone(),
     };
     Look {
@@ -95,6 +91,74 @@ pub(super) fn install_cmd(host: &str) -> String {
     )
 }
 
+/// Compact single-row status strip for transient/manual-reconnect node states on the Node screen,
+/// where the header owns the Primary `Connect` button.
+pub(super) fn offline_strip<'a>(st: &NodeState) -> Option<El<'a>> {
+    let now = data::now_secs();
+    let inner = match st {
+        NodeState::Reconnecting {
+            retry_at, error, ..
+        } => {
+            let mut inner = row![
+                node_mark(NodeTone::Quiet),
+                t(
+                    format!(
+                        "The tunnel dropped; trying once more in {}s",
+                        (*retry_at as i64 - now).max(0)
+                    ),
+                    T_META,
+                    FG_2
+                ),
+            ]
+            .spacing(SP2)
+            .align_y(Alignment::Center);
+            let err = error.trim();
+            if !err.is_empty() {
+                inner = inner.push(t("·", T_META, FG_3)).push(components::fit(
+                    err.to_string(),
+                    T_META,
+                    FG_3,
+                    MONO,
+                ));
+            }
+            inner
+        }
+        NodeState::Offline { error, last_seen } => {
+            let err = error.trim();
+            let mut inner = row![node_mark(NodeTone::Quiet)]
+                .spacing(SP2)
+                .align_y(Alignment::Center);
+            if *last_seen > 0 {
+                inner = inner.push(t(
+                    format!("Last seen {}", data::rel_secs(*last_seen as i64)),
+                    T_META,
+                    FG_2,
+                ));
+                if !err.is_empty() {
+                    inner = inner.push(t("·", T_META, FG_3));
+                }
+            }
+            if !err.is_empty() {
+                inner = inner.push(components::fit(err.to_string(), T_META, FG_3, MONO));
+            } else if *last_seen == 0 {
+                inner = inner.push(t(
+                    "Unreachable · reconnect manually when the node is available.",
+                    T_META,
+                    FG_3,
+                ));
+            }
+            inner
+        }
+        _ => return None,
+    };
+    Some(
+        boxed(inner, RAISED, LINE, R_M)
+            .padding([SP2, SP3])
+            .width(Length::Fill)
+            .into(),
+    )
+}
+
 /// The StateBlock of a node that is not fine, None when it is. `retry` is "Test again".
 pub(super) fn problem<'a>(host: &str, st: &NodeState, retry: Msg) -> Option<El<'a>> {
     let shell = |label: String| {
@@ -110,39 +174,45 @@ pub(super) fn problem<'a>(host: &str, st: &NodeState, retry: Msg) -> Option<El<'
         NodeState::Connected | NodeState::Connecting => return None,
         NodeState::Reconnecting {
             retry_at, error, ..
-        } => notice(
-            false,
-            Some(NodeTone::Quiet),
-            format!("Reconnecting to {host}"),
-            vec![
-                Part::Text(format!(
-                    "The tunnel dropped; trying once more in {}s. Agents keep running on the node.",
-                    (*retry_at as i64 - now).max(0)
-                )),
-                Part::Cmd(error.clone()),
-            ],
-            vec![("Connect now".into(), Kind::Normal, retry)],
-        ),
-        NodeState::Offline { error, last_seen } => notice(
-            false,
-            Some(NodeTone::Quiet),
-            if *last_seen > 0 {
-                format!(
-                    "{host} is offline · last seen {}",
-                    data::rel_secs(*last_seen as i64)
-                )
+        } => {
+            let mut parts = vec![Part::Text(format!(
+                "The tunnel dropped; trying once more in {}s. Agents keep running on the node.",
+                (*retry_at as i64 - now).max(0)
+            ))];
+            let err = error.trim();
+            if !err.is_empty() {
+                parts.push(Part::Cmd(err.to_string()));
+            }
+            notice(
+                false,
+                Some(NodeTone::Quiet),
+                format!("Reconnecting to {host}"),
+                parts,
+                vec![again],
+            )
+        }
+        NodeState::Offline { error, last_seen } => {
+            let err = error.trim();
+            let parts = if err.is_empty() {
+                vec![Part::Text("The node did not answer.".into())]
             } else {
-                format!("{host} is offline")
-            },
-            vec![
-                Part::Text(
-                    "Sessions below show their last known state. Reconnect manually when the node is reachable."
-                        .into(),
-                ),
-                Part::Cmd(error.clone()),
-            ],
-            vec![("Connect".into(), Kind::Normal, retry)],
-        ),
+                vec![Part::Cmd(err.to_string())]
+            };
+            notice(
+                false,
+                Some(NodeTone::Quiet),
+                if *last_seen > 0 {
+                    format!(
+                        "{host} is offline · last seen {}",
+                        data::rel_secs(*last_seen as i64)
+                    )
+                } else {
+                    format!("{host} is unreachable")
+                },
+                parts,
+                vec![again],
+            )
+        }
         NodeState::AuthFailed { error } => {
             notice(
                 true,
