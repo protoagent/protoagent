@@ -1,5 +1,7 @@
-//! The SSH tunnel to one node: `ssh -N -L <local.sock>:<remote.sock> <host>`, restarted with
-//! backoff, killed when the [`Tunnel`] drops or the node leaves `nodes.json`.
+//! The SSH tunnel to one node: `ssh -N -L <local.sock>:<remote.sock> <host>`.
+//! A cold-start failure parks the node in `offline` immediately; a drop of a live tunnel waits
+//! once for a brief grace retry, then parks in `offline` until the user calls [`Tunnel::retry_now`].
+//! Killed when the [`Tunnel`] drops or the node leaves `nodes.json`.
 //!
 //! Every (re)connect first runs `protoagent node-info` on the node: it starts the node's
 //! daemon if it is down (after a reboot, say) and catches a version change. A [`Connection`]
@@ -25,9 +27,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// Retries 1..=5 back off 1, 2, 4, 8, 16 s ("reconnecting"); then once a minute ("offline").
-const FAST_TRIES: u32 = 5;
-const SLOW_RETRY: u64 = 60;
+/// After a live tunnel drops, wait this long before making one quiet automatic retry
+/// (covers brief Wi-Fi blips and laptop wake-from-sleep).
+const GRACE_RETRY_SECS: u64 = 3;
 const UP_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How long a new `ssh -N` gets to answer: [`UP_TIMEOUT`], or three times what the probe's
@@ -260,7 +262,7 @@ impl Tunnel {
         self.ctrl.request_retry();
     }
 
-    /// Waits for [`NodeState::Connected`]; a state that needs the user ends the wait at once.
+    /// Waits for [`NodeState::Connected`]; a parked state (needs user or offline) ends the wait at once.
     pub fn wait_connected(&self, timeout: Duration) -> Result<(), NodeState> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -268,7 +270,7 @@ impl Tunnel {
             if st == NodeState::Connected {
                 return Ok(());
             }
-            if st.needs_user() || Instant::now() >= deadline {
+            if st.is_parked() || Instant::now() >= deadline {
                 return Err(st);
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -346,6 +348,33 @@ enum End {
     Failed { state: NodeState, was_up: bool },
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum FailureAction {
+    Park(NodeState),
+    GraceRetry(NodeState),
+}
+
+/// Pure supervisor transition after a connection attempt fails:
+/// - states needing user repair park immediately;
+/// - the first drop of a live tunnel schedules one quiet grace retry;
+/// - a cold-start failure or a failed grace retry (`was_up == false`) parks in `Offline`.
+fn next_after_failure(state: NodeState, was_up: bool, last_seen: u64, now: u64) -> FailureAction {
+    if state.needs_user() {
+        return FailureAction::Park(state);
+    }
+    if was_up {
+        return FailureAction::GraceRetry(NodeState::Reconnecting {
+            attempt: 1,
+            retry_at: now + GRACE_RETRY_SECS,
+            error: state.detail(),
+        });
+    }
+    FailureAction::Park(NodeState::Offline {
+        error: state.detail(),
+        last_seen,
+    })
+}
+
 impl Supervisor {
     fn set(&self, s: NodeState) {
         *self.state.lock().unwrap() = s;
@@ -371,7 +400,7 @@ impl Supervisor {
     }
 
     fn run(self) {
-        let (mut attempt, mut last_seen) = (0u32, 0u64);
+        let mut last_seen = 0u64;
         loop {
             let (state, was_up) = match self.attempt() {
                 End::Stop => return,
@@ -379,46 +408,37 @@ impl Supervisor {
                     if was_up {
                         last_seen = crate::time::unix_now();
                     }
-                    attempt = 0;
                     self.set(NodeState::Connecting);
                     continue;
                 }
                 End::Failed { state, was_up } => (state, was_up),
             };
+            let now = crate::time::unix_now();
             if was_up {
-                (attempt, last_seen) = (0, crate::time::unix_now());
+                last_seen = now;
             }
-            if state.needs_user() {
-                self.set(state);
-                // no retries on our own: only "Test again" or the end
-                if !matches!(self.ctrl.wait_blocking(), WaitCmd::Retry) {
-                    return;
-                }
-                attempt = 0;
-                self.set(NodeState::Connecting);
-                continue;
-            }
-            attempt += 1;
-            let error = state.detail();
-            let delay = if attempt <= FAST_TRIES {
-                let d = 1u64 << (attempt - 1);
-                self.set(NodeState::Reconnecting {
-                    attempt,
-                    retry_at: crate::time::unix_now() + d,
-                    error,
-                });
-                d
-            } else {
-                self.set(NodeState::Offline { error, last_seen });
-                SLOW_RETRY
-            };
-            match self.ctrl.wait_timeout(Duration::from_secs(delay)) {
-                WaitCmd::Stop => return,
-                WaitCmd::Retry => {
-                    attempt = 0;
+            match next_after_failure(state, was_up, last_seen, now) {
+                FailureAction::Park(parked) => {
+                    self.set(parked);
+                    // No retries on our own: only manual Connect / Test again or stop.
+                    if !matches!(self.ctrl.wait_blocking(), WaitCmd::Retry) {
+                        return;
+                    }
                     self.set(NodeState::Connecting);
                 }
-                WaitCmd::Timeout => {}
+                FailureAction::GraceRetry(reconnecting) => {
+                    self.set(reconnecting);
+                    match self
+                        .ctrl
+                        .wait_timeout(Duration::from_secs(GRACE_RETRY_SECS))
+                    {
+                        WaitCmd::Stop => return,
+                        WaitCmd::Retry | WaitCmd::Timeout => {
+                            // Leave Reconnecting before starting the probe so the UI does not sit at 0s.
+                            self.set(NodeState::Connecting);
+                        }
+                    }
+                }
             }
         }
     }
@@ -675,5 +695,50 @@ mod tests {
         assert!(ctrl.wait_stop(Duration::from_secs(5)));
         assert!(t0.elapsed() < Duration::from_millis(500));
         let _ = t.join();
+    }
+
+    #[test]
+    fn cold_start_parks_offline() {
+        assert_eq!(
+            next_after_failure(NodeState::offline("No route to host"), false, 0, 100),
+            FailureAction::Park(NodeState::Offline {
+                error: "No route to host".into(),
+                last_seen: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn live_drop_schedules_grace_retry() {
+        assert_eq!(
+            next_after_failure(NodeState::offline("broken pipe"), true, 100, 100),
+            FailureAction::GraceRetry(NodeState::Reconnecting {
+                attempt: 1,
+                retry_at: 100 + GRACE_RETRY_SECS,
+                error: "broken pipe".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn failed_grace_retry_parks_offline_preserving_last_seen() {
+        assert_eq!(
+            next_after_failure(NodeState::offline("timeout"), false, 100, 105),
+            FailureAction::Park(NodeState::Offline {
+                error: "timeout".into(),
+                last_seen: 100,
+            })
+        );
+    }
+
+    #[test]
+    fn needs_user_parks_without_grace_retry() {
+        let auth = NodeState::AuthFailed {
+            error: "Permission denied".into(),
+        };
+        assert_eq!(
+            next_after_failure(auth.clone(), true, 100, 100),
+            FailureAction::Park(auth)
+        );
     }
 }

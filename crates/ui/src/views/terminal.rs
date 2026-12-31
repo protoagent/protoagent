@@ -264,12 +264,61 @@ pub(crate) fn tab_strip<'a>(
         }
         _ => None,
     };
-    let mut items: Vec<TabItem<'a>> = (grp.tabs.iter().enumerate())
-        .map(|(index, key)| TabItem::Real { index, key })
+    let strip = app.strip_tabs(grp);
+    let mut items: Vec<TabItem<'a>> = strip
+        .visible
+        .iter()
+        .copied()
+        .map(|index| TabItem::Real {
+            index,
+            key: &grp.tabs[index],
+        })
         .collect();
     if let Some((key, slot)) = external_preview {
-        items.insert(slot, TabItem::Preview { key });
+        let clamped = slot.min(items.len());
+        items.insert(clamped, TabItem::Preview { key });
     }
+    let parked_pill: Option<(f32, El<'a>)> = if strip.parked_count > 0 {
+        if let Some(first_node) = strip.parked_nodes.first() {
+            let label = format!("{} offline", strip.parked_count);
+            let single_node = strip.parked_nodes.len() == 1;
+            let glyph_w = if single_node {
+                super::fleet::node_glyph_width(app, first_node, 12.0)
+            } else {
+                theme::MARK
+            };
+            let pill_w = SP2 * 2.0
+                + if glyph_w > 0.0 { glyph_w + SP1 } else { 0.0 }
+                + components::text_width(&label, T_META, SANS)
+                + SP2;
+            let mut inner = row![].spacing(SP1).align_y(Alignment::Center);
+            if single_node {
+                if let Some(g) = super::fleet::node_glyph(app, first_node, 12.0, FG_3) {
+                    inner = inner.push(g);
+                }
+            } else {
+                inner = inner.push(components::node_mark(components::NodeTone::Quiet));
+            }
+            inner = inner.push(t(label, T_META, FG_3));
+            let chip = container(components::area(
+                container(inner)
+                    .padding([theme::SP_S, SP2])
+                    .style(|_| surface(theme::RAISED, theme::LINE, theme::R_M)),
+                false,
+                Msg::Fleet(crate::FleetMsg::Open(first_node.clone())),
+            ))
+            .height(TAB_H)
+            .padding(Padding::from([0.0, SP1]))
+            .align_y(Alignment::Center)
+            .into();
+            Some((pill_w, chip))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let layout_width = (width - parked_pill.as_ref().map_or(0.0, |(w, _)| *w)).max(0.0);
     let metas: Vec<TabMeta<'a>> = items
         .into_iter()
         .map(|item| {
@@ -292,10 +341,7 @@ pub(crate) fn tab_strip<'a>(
             let k = meta.item.key();
             let cut = components::cut(&meta.name, STRIP.name_min, T_BODY, meta.font);
             let glyph = super::fleet::node_glyph_width(app, &k.node, theme::ICON_BTN_S);
-            let mut extra = if glyph > 0.0 { SP2 + glyph } else { 0.0 };
-            if let Some(w) = super::fleet::where_text(app, &k.node) {
-                extra += SP2 + components::text_width(w, T_META, SANS);
-            }
+            let extra = if glyph > 0.0 { SP2 + glyph } else { 0.0 };
             (
                 components::text_width(&meta.name, T_BODY, meta.font),
                 components::text_width(&cut, T_BODY, meta.font),
@@ -303,15 +349,15 @@ pub(crate) fn tab_strip<'a>(
             )
         })
         .collect();
-    let lay = Arc::new(crate::strip::Layout::new(STRIP, width, &names));
-    let reveal_slot = match external_preview {
-        Some((_, slot)) if slot <= grp.active => grp.active + 1,
-        _ => grp.active,
-    }
-    .min(metas.len().saturating_sub(1));
+    let lay = Arc::new(crate::strip::Layout::new(STRIP, layout_width, &names));
+    let active_slot = metas
+        .iter()
+        .position(|m| matches!(m.item, TabItem::Real { index, .. } if index == grp.active))
+        .unwrap_or(0);
+    let reveal_slot = active_slot.min(metas.len().saturating_sub(1));
     let offset = app
         .strips
-        .offset_with_slot(&pane, &lay, grp.active, reveal_slot);
+        .offset_with_slot(&pane, &lay, active_slot, reveal_slot);
     let waits = |r: std::ops::Range<usize>| {
         metas[r].iter().find_map(|meta| {
             meta.view
@@ -424,7 +470,7 @@ pub(crate) fn tab_strip<'a>(
             Msg::Pane(PaneMsg::TabScroll(
                 pane,
                 (*scroll_lay).clone(),
-                grp.active,
+                active_slot,
                 -v,
             ))
         });
@@ -446,6 +492,12 @@ pub(crate) fn tab_strip<'a>(
             })
             .on_exit(Msg::Pane(PaneMsg::StripLeave(pane)))
             .on_release(Msg::Pane(PaneMsg::StripRelease(pane)));
+    }
+    if let Some((_, pill)) = parked_pill {
+        return row![container(area).width(Length::Fill), pill]
+            .height(TAB_H)
+            .align_y(Alignment::Center)
+            .into();
     }
     area.into()
 }
@@ -575,15 +627,12 @@ fn tab_face<'a>(
     } else {
         t(name, T_BODY, fg).into()
     };
-    // a remote session: the node's glyph before the name, its state word when not live
+    // a remote session: the node's glyph before the name (offline state lives on the pill & header)
     let mut r = row![mark].spacing(SP2).align_y(Alignment::Center);
     if let Some(g) = super::fleet::node_glyph(app, &key.node, theme::ICON_BTN_S, fg) {
         r = r.push(g);
     }
     r = r.push(label);
-    if let Some(w) = super::fleet::where_text(app, &key.node) {
-        r = r.push(t(w, T_META, FG_3));
-    }
     // every tab closes; the shown one's cross is brighter
     let close_msg = if interactive_close {
         Msg::Pane(PaneMsg::Close(Some(key.clone())))
@@ -1094,7 +1143,7 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
             &app.keys.map,
             overlay_open,
         );
-        return match super::fleet::hold(app, &t.session.node) {
+        return match super::fleet::hold(app, &t.session) {
             Some(h) => iced::widget::stack![body, h].into(),
             None => body,
         };
@@ -1134,7 +1183,7 @@ fn pane_body<'a>(app: &'a App, t: &'a TermScreen) -> El<'a> {
         iced::widget::stack![grid, canvas].into()
     });
     // the node's tunnel is down: the output freezes under the pane's own scrim
-    if let Some(h) = super::fleet::hold(app, &t.session.node) {
+    if let Some(h) = super::fleet::hold(app, &t.session) {
         return iced::widget::stack![body, h].into();
     }
     // the grid runs to the pane's edge: no padding around the text

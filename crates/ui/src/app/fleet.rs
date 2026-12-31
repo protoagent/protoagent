@@ -233,6 +233,9 @@ impl App {
                 ));
             }
         } else if up {
+            for key in self.ws.terms.keys().filter(|k| k.node == *id) {
+                crate::term_cmd(key, TermCmd::Recheck);
+            }
             self.push_event(&format!("{id} connected"), None);
         }
     }

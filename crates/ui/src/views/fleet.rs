@@ -73,7 +73,7 @@ pub(super) fn look(app: &App, id: &NodeId) -> Look {
     let word = v.state.word().to_string();
     let why = match &v.state {
         NodeState::Connected => String::new(),
-        NodeState::Reconnecting { attempt, .. } => format!("{word} · {attempt}"),
+        NodeState::Reconnecting { .. } => word.clone(),
         NodeState::Offline { last_seen, .. } if *last_seen > 0 => {
             format!("{word} · {}", data::rel_secs(*last_seen as i64))
         }
@@ -109,28 +109,26 @@ pub(super) fn problem<'a>(host: &str, st: &NodeState, retry: Msg) -> Option<El<'
     Some(match st {
         NodeState::Connected | NodeState::Connecting => return None,
         NodeState::Reconnecting {
-            attempt,
-            retry_at,
-            error,
+            retry_at, error, ..
         } => notice(
             false,
             Some(NodeTone::Quiet),
-            format!("Reconnecting to {host} · attempt {attempt}"),
+            format!("Reconnecting to {host}"),
             vec![
                 Part::Text(format!(
-                    "The tunnel dropped; next try in {}s. Agents keep running on the node.",
+                    "The tunnel dropped; trying once more in {}s. Agents keep running on the node.",
                     (*retry_at as i64 - now).max(0)
                 )),
                 Part::Cmd(error.clone()),
             ],
-            vec![("Retry now".into(), Kind::Normal, retry)],
+            vec![("Connect now".into(), Kind::Normal, retry)],
         ),
         NodeState::Offline { error, last_seen } => notice(
             false,
             Some(NodeTone::Quiet),
             if *last_seen > 0 {
                 format!(
-                    "{host} is offline · last seen {} ago",
+                    "{host} is offline · last seen {}",
                     data::rel_secs(*last_seen as i64)
                 )
             } else {
@@ -138,11 +136,12 @@ pub(super) fn problem<'a>(host: &str, st: &NodeState, retry: Msg) -> Option<El<'
             },
             vec![
                 Part::Text(
-                    "Sessions below show their last known state. Retrying every minute.".into(),
+                    "Sessions below show their last known state. Reconnect manually when the node is reachable."
+                        .into(),
                 ),
                 Part::Cmd(error.clone()),
             ],
-            vec![("Retry now".into(), Kind::Normal, retry)],
+            vec![("Connect".into(), Kind::Normal, retry)],
         ),
         NodeState::AuthFailed { error } => {
             notice(
@@ -279,52 +278,130 @@ pub fn dialog(app: &App) -> Option<El<'_>> {
 
 // ═══ terminal: hold and where ═══
 
+fn short_error(error: &str) -> &str {
+    let line = error
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    line.rsplit(':')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| line.trim())
+}
+
+fn offline_summary(state: &NodeState) -> String {
+    match state {
+        NodeState::Offline { error, last_seen } => {
+            let short = short_error(error);
+            if *last_seen > 0 {
+                format!("Last seen {} · {short}", data::rel_secs(*last_seen as i64))
+            } else if short.is_empty() {
+                "Node is unreachable.".into()
+            } else {
+                short.to_string()
+            }
+        }
+        NodeState::Connecting => "Opening SSH tunnel…".into(),
+        NodeState::Reconnecting { retry_at, .. } => format!(
+            "The tunnel dropped; trying once more in {}s.",
+            (*retry_at as i64 - data::now_secs()).max(0)
+        ),
+        s => {
+            let detail = s.detail();
+            let short = short_error(&detail);
+            if short.is_empty() {
+                format!("Node needs attention: {}.", s.word())
+            } else {
+                short.to_string()
+            }
+        }
+    }
+}
+
 /// PaneHold: the tunnel of this pane's node is down; output stays frozen under a scrim,
 /// typing is blocked until it is back (decision 2: not buffered).
-pub(super) fn hold<'a>(app: &'a App, node: &NodeId) -> Option<El<'a>> {
+pub(super) fn hold<'a>(app: &'a App, session: &SessionKey) -> Option<El<'a>> {
+    let node = &session.node;
     let v = app.fl.fleet.get(node)?;
     if v.live() {
         return None;
     }
-    let next = match &v.state {
-        NodeState::Reconnecting {
-            attempt, retry_at, ..
-        } => format!(
-            "Reconnecting, attempt {attempt}, next try in {}s.",
-            (*retry_at as i64 - data::now_secs()).max(0)
-        ),
-        s => format!("{}: {}", s.word(), s.detail()),
+    let host = app.node_host(node);
+    let summary = offline_summary(&v.state);
+    let close = btn(
+        "Close tab",
+        Kind::Quiet,
+        true,
+        None,
+        Msg::Pane(PaneMsg::Close(Some(session.clone()))),
+    );
+    let details = |kind: Kind| {
+        btn(
+            "Node details",
+            kind,
+            true,
+            None,
+            Msg::Fleet(FleetMsg::Open(node.clone())),
+        )
     };
-    let card = boxed(
-        column![
-            row![
-                node_mark(NodeTone::Quiet),
-                semi(format!("Tunnel to {node} dropped"), T_TITLE, FG)
-            ]
-            .spacing(SP2)
-            .align_y(Alignment::Center),
-            // one line each: a wrapped Text inside the pane's stack measured to nothing
-            t(next, T_BODY, FG_2),
-            t("The agent keeps running on the node;", T_BODY, FG_2),
-            t("the screen comes back where it stopped.", T_BODY, FG_2),
-            t("Typing is paused until then.", T_META, FG_3),
+    let (title, meta, actions) = match &v.state {
+        NodeState::Connected => return None,
+        NodeState::Offline { .. } => (
+            format!("{host} is offline"),
+            "Typing is paused until reconnected.",
             row![
                 btn(
-                    "Retry now",
+                    "Connect",
                     Kind::Primary,
                     true,
                     None,
                     Msg::Fleet(FleetMsg::Retry(node.clone()))
                 ),
-                btn(
-                    "Node details",
-                    Kind::Quiet,
-                    true,
-                    None,
-                    Msg::Fleet(FleetMsg::Open(node.clone()))
-                ),
+                details(Kind::Quiet),
+                close,
             ]
             .spacing(SP2),
+        ),
+        NodeState::Connecting => (
+            format!("Connecting to {host}…"),
+            "Typing is paused until connected.",
+            row![details(Kind::Quiet), close].spacing(SP2),
+        ),
+        NodeState::Reconnecting { .. } => (
+            format!("Reconnecting to {host}…"),
+            "Typing is paused until connected.",
+            row![
+                btn(
+                    "Connect",
+                    Kind::Primary,
+                    true,
+                    None,
+                    Msg::Fleet(FleetMsg::Retry(node.clone()))
+                ),
+                details(Kind::Quiet),
+                close,
+            ]
+            .spacing(SP2),
+        ),
+        s @ (NodeState::AuthFailed { .. }
+        | NodeState::HostKeyUnknown { .. }
+        | NodeState::NoProtoagent { .. }
+        | NodeState::Outdated { .. }) => (
+            format!("{host}: {}", s.word()),
+            "Typing is paused until fixed.",
+            row![details(Kind::Primary), close].spacing(SP2),
+        ),
+    };
+    let card = boxed(
+        column![
+            row![node_mark(NodeTone::Quiet), semi(title, T_TITLE, FG)]
+                .spacing(SP2)
+                .align_y(Alignment::Center),
+            components::fit(summary, T_BODY, FG_2, theme::SANS),
+            t(meta, T_META, FG_3),
+            actions,
         ]
         .spacing(SP2),
         OVERLAY,
@@ -332,7 +409,7 @@ pub(super) fn hold<'a>(app: &'a App, node: &NodeId) -> Option<El<'a>> {
         R_L,
     )
     .padding(SP4)
-    .width(360);
+    .width(380);
     Some(
         container(opaque(card))
             .width(Length::Fill)
@@ -538,5 +615,21 @@ mod tooltip_tests {
             node_tooltip_state(&fleet, &NodeId::new("down")),
             Some("offline")
         );
+    }
+
+    #[test]
+    fn short_error_handles_single_line_multiline_trailing_ws_and_empty() {
+        assert_eq!(
+            short_error("ssh: connect to host 192.168.31.181 port 22: No route to host"),
+            "No route to host"
+        );
+        assert_eq!(
+            short_error(
+                "banner line\n\nssh: connect to host box port 22: Connection timed out\n  \n"
+            ),
+            "Connection timed out"
+        );
+        assert_eq!(short_error("timeout:   "), "timeout:");
+        assert_eq!(short_error("   \n  "), "");
     }
 }

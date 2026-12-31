@@ -13,7 +13,9 @@ use iced::{Alignment, Color, Element, Length, Padding};
 
 /// `.nh`: the rail row of a machine, one level above the project header. `why` is the
 /// state word when the node is not fine (or "this machine"), `word` true colours it by tone.
-#[allow(clippy::too_many_arguments)] // the fold chevron needs its own message
+/// `action` is an optional trailing control (e.g. `Connect` for an offline node), rendered as a
+/// sibling of the clickable header row rather than nested inside it.
+#[allow(clippy::too_many_arguments)] // the fold chevron and optional trailing action each need their own slot
 pub fn node_header<'a, M: Clone + 'a>(
     host: &str,
     glyph: Option<Element<'a, M>>,
@@ -24,6 +26,7 @@ pub fn node_header<'a, M: Clone + 'a>(
     press: M,
     open: bool,
     fold: M,
+    action: Option<Element<'a, M>>,
 ) -> Element<'a, M> {
     let why: Element<'a, M> = if word {
         node_word(why, tone).into()
@@ -58,7 +61,16 @@ pub fn node_header<'a, M: Clone + 'a>(
     } else {
         r.into()
     };
-    area(body, on, press).width(Length::Fill).into()
+    let left = area(body, on, press).width(Length::Fill);
+    match action {
+        Some(act) => row![left, container(act).padding(Padding::from([0.0, SP1]))]
+            .spacing(SP1)
+            .align_y(Alignment::Center)
+            .height(H_ROW_C)
+            .width(Length::Fill)
+            .into(),
+        None => left.into(),
+    }
 }
 
 /// `.bar`: 3 px track, `pct` filled; brighter than FG_3 only above 50 % (SYSTEM.md §1).

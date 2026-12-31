@@ -264,6 +264,7 @@ fn a_resize_wake_leaves_an_exited_pane_alone() {
         restoring: None,
         opened: std::time::Instant::now(),
         outbox: Vec::new(),
+        conn_lost_sent: false,
     };
     assert!(matches!(w.exited("stopped"), Phase::Done));
     assert_eq!(shared.lock().unwrap().pending_pty, None);
@@ -298,6 +299,7 @@ fn a_message_to_an_exited_session_is_kept() {
         restoring: None,
         opened: std::time::Instant::now(),
         outbox: Vec::new(),
+        conn_lost_sent: false,
     };
     assert!(matches!(w.exited("failed"), Phase::Done));
     assert_eq!(w.outbox, b"a\nb\n");
@@ -364,6 +366,7 @@ fn test_worker() -> (
         restoring: None,
         opened: std::time::Instant::now(),
         outbox: Vec::new(),
+        conn_lost_sent: false,
     };
     (w, cmd_tx, rx)
 }
@@ -422,4 +425,41 @@ fn exited_clears_resume_err_on_timeout_poll_after_external_restart() {
         rx.try_recv(),
         Ok(Msg::Term(TermMsg::ResumeErr(k, None))) if k == key
     ));
+}
+
+#[test]
+fn backoff_preserves_send_drops_input_and_wakes_on_recheck() {
+    let (mut w, cmd_tx, _rx) = test_worker();
+    cmd_tx.send(TermCmd::Input(b"drop-me".to_vec())).unwrap();
+    cmd_tx.send(TermCmd::Wake).unwrap();
+    cmd_tx.send(TermCmd::Send(b"msg\n".to_vec())).unwrap();
+    cmd_tx.send(TermCmd::Recheck).unwrap();
+
+    let t0 = std::time::Instant::now();
+    assert!(matches!(w.backoff(Duration::from_secs(5)), Phase::Attach));
+    assert!(t0.elapsed() < Duration::from_millis(500));
+    assert_eq!(w.outbox, b"msg\n");
+}
+
+#[test]
+fn backoff_exits_promptly_on_disconnect() {
+    let (mut w, cmd_tx, _rx) = test_worker();
+    drop(cmd_tx);
+
+    let t0 = std::time::Instant::now();
+    assert!(matches!(w.backoff(Duration::from_secs(5)), Phase::Done));
+    assert!(t0.elapsed() < Duration::from_millis(500));
+}
+
+#[test]
+fn attach_emits_conn_lost_once_across_repeated_failures() {
+    let (mut w, _cmd_tx, mut rx) = test_worker();
+    let key = w.key.clone();
+    assert!(matches!(w.attach(), Phase::Backoff(_)));
+    assert!(matches!(w.attach(), Phase::Backoff(_)));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Msg::Term(TermMsg::Conn(k, Conn::Lost))) if k == key
+    ));
+    assert!(rx.try_recv().is_err(), "expected exactly one Conn::Lost");
 }
