@@ -7,9 +7,17 @@
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Maximum wall-clock duration for a `protoagent node-info` SSH probe.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
+/// How often `probe_cancellable` checks child exit and stop signals.
+const PROBE_POLL: Duration = Duration::from_millis(50);
+/// Maximum bytes retained from a probe's stdout or stderr while draining to EOF.
+const PROBE_OUT_LIMIT: usize = 64 * 1024;
 
 /// 2: TLS `port` and `fingerprint` gave way to the ssh host and the remote socket path.
 const VERSION: u32 = 2;
@@ -213,13 +221,48 @@ impl Step {
 /// How a step ended: a short result (latency, version) or the state it failed with.
 pub type Report<'a> = &'a mut dyn FnMut(Step, Result<String, &NodeState>);
 
-/// `ssh` with the options every call shares: never prompt, give up on a dead host in 10 s.
-/// The caller appends `-- host`; `--` keeps a host from ever being read as an option.
-pub(crate) fn ssh() -> Command {
+/// `ssh` with the options every non-interactive call shares: never prompt, give up on a dead
+/// host in 10 s, and detect half-open links via keepalives (`ServerAliveInterval=5`,
+/// `ServerAliveCountMax=3`). The caller appends `-- host`; `--` keeps a host from ever being
+/// read as an option.
+pub fn ssh() -> Command {
     let mut c = Command::new("ssh");
-    c.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
-        .stdin(Stdio::null());
+    c.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=5",
+        "-o",
+        "ServerAliveCountMax=3",
+    ])
+    .stdin(Stdio::null());
     c
+}
+
+fn drain_pipe<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    limit: usize,
+    keep_tail: bool,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        if let Some(mut r) = pipe {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = r.read(&mut buf) {
+                if keep_tail {
+                    out.extend_from_slice(&buf[..n]);
+                    let over = out.len().saturating_sub(limit);
+                    out.drain(..over);
+                } else if out.len() < limit {
+                    let keep = n.min(limit - out.len());
+                    out.extend_from_slice(&buf[..keep]);
+                }
+            }
+        }
+        out
+    })
 }
 
 /// The command `probe` runs on the node. ssh runs it through the login shell without a
@@ -267,20 +310,85 @@ pub fn upload(host: &str, file: &str, data: &[u8]) -> Result<String> {
 
 /// Runs `protoagent node-info` on `host`: steps Ssh, Protoagent and Version.
 pub fn probe(host: &str, report: Report) -> Result<NodeInfo, NodeState> {
+    probe_cancellable(host, report, &mut |d| {
+        if !d.is_zero() {
+            std::thread::sleep(d);
+        }
+        false
+    })
+}
+
+/// Runs `protoagent node-info` on `host` with a wall-clock bound and cancellation hook.
+/// `wait_stop(d)` sleeps up to `d` and returns `true` when the caller wants the probe stopped.
+pub(crate) fn probe_cancellable(
+    host: &str,
+    report: Report,
+    wait_stop: &mut dyn FnMut(Duration) -> bool,
+) -> Result<NodeInfo, NodeState> {
+    probe_cancellable_with_timeout(host, report, PROBE_TIMEOUT, wait_stop)
+}
+
+fn probe_cancellable_with_timeout(
+    host: &str,
+    report: Report,
+    timeout: Duration,
+    wait_stop: &mut dyn FnMut(Duration) -> bool,
+) -> Result<NodeInfo, NodeState> {
+    if wait_stop(Duration::ZERO) {
+        return Err(NodeState::offline("cancelled"));
+    }
     let t0 = Instant::now();
-    let out = ssh()
+    let deadline = t0 + timeout;
+    let mut child = ssh()
         .args(["--", host, NODE_INFO])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| NodeState::offline(format!("cannot run ssh: {e}")))?;
+    let stdout = drain_pipe(child.stdout.take(), PROBE_OUT_LIMIT, false);
+    let stderr = drain_pipe(child.stderr.take(), PROBE_OUT_LIMIT, true);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let st = NodeState::offline(format!(
+                        "ssh probe timed out after {}s",
+                        timeout.as_secs()
+                    ));
+                    report(Step::Ssh, Err(&st));
+                    return Err(st);
+                }
+                let step = PROBE_POLL.min(deadline.saturating_duration_since(now));
+                if wait_stop(step) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(NodeState::offline("cancelled"));
+                }
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let st = NodeState::offline(format!("ssh wait failed: {e}"));
+                report(Step::Ssh, Err(&st));
+                return Err(st);
+            }
+        }
+    };
+    let out_stdout = stdout.join().unwrap_or_default();
+    let out_stderr = stderr.join().unwrap_or_default();
     let ms = format!("{} ms", t0.elapsed().as_millis());
     let fail = |step: Step, st: NodeState, report: Report| {
         report(step, Err(&st));
         Err(st)
     };
-    if !out.status.success() {
-        let st = classify(out.status.code(), &String::from_utf8_lossy(&out.stderr));
+    if !status.success() {
+        let st = classify(status.code(), &String::from_utf8_lossy(&out_stderr));
         // 255 is ssh's own failure; any other code came from the remote command
-        if out.status.code() == Some(255) && !matches!(st, NodeState::NoProtoagent { .. }) {
+        if status.code() == Some(255) && !matches!(st, NodeState::NoProtoagent { .. }) {
             return fail(Step::Ssh, st, report);
         }
         report(Step::Ssh, Ok(ms));
@@ -288,7 +396,7 @@ pub fn probe(host: &str, report: Report) -> Result<NodeInfo, NodeState> {
     }
     report(Step::Ssh, Ok(ms));
     // an answer we cannot read comes from a build older than this format
-    let Ok(info) = serde_json::from_slice::<NodeInfo>(&out.stdout) else {
+    let Ok(info) = serde_json::from_slice::<NodeInfo>(&out_stdout) else {
         let st = NodeState::Outdated {
             node_version: String::new(),
             node_proto: None,

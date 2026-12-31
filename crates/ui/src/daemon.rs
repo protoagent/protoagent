@@ -62,30 +62,73 @@ pub fn clear_pool(node: &NodeId) {
     POOL.lock().unwrap().remove(node);
 }
 
+/// Maximum time `drop_tunnels` waits on the UI thread for supervisors to exit.
+const SHUTDOWN_TUNNEL_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Starts holding `node`'s tunnel, or (None) drops it: its ssh ends with the last user.
 pub fn set_tunnel(node: &NodeId, t: Option<Tunnel>) {
     if t.is_none() {
         clear_pool(node);
     }
-    let mut m = TUNNELS.lock().unwrap();
-    match t {
-        Some(t) => m.insert(node.clone(), Arc::new(t)),
-        None => m.remove(node),
+    let prev = {
+        let mut m = TUNNELS.lock().unwrap();
+        match t {
+            Some(t) => m.insert(node.clone(), Arc::new(t)),
+            None => m.remove(node),
+        }
     };
+    if let Some(old) = prev {
+        old.stop();
+        std::thread::spawn(move || drop(old));
+    }
 }
 
-/// Drops all items concurrently when there is more than one, avoiding sequential shutdown stalls.
-fn drop_all_parallel<T: Send>(items: impl IntoIterator<Item = T>) {
-    let mut items: Vec<T> = items.into_iter().collect();
-    if items.len() <= 1 {
-        drop(items);
-        return;
+/// Drops all items concurrently up to `timeout` so a stuck destructor cannot hang shutdown.
+fn drop_all_parallel_bounded<T: Send + 'static>(
+    items: impl IntoIterator<Item = T>,
+    timeout: Duration,
+) -> bool {
+    struct NotifyDone {
+        done: Arc<(Mutex<usize>, std::sync::Condvar)>,
+        total: usize,
     }
-    std::thread::scope(|scope| {
-        for item in items.drain(..) {
-            scope.spawn(move || drop(item));
+    impl Drop for NotifyDone {
+        fn drop(&mut self) {
+            let mut count = self.done.0.lock().unwrap();
+            *count += 1;
+            if *count == self.total {
+                self.done.1.notify_all();
+            }
         }
-    });
+    }
+
+    let items: Vec<T> = items.into_iter().collect();
+    let total = items.len();
+    if total == 0 {
+        return true;
+    }
+    let done = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+    for item in items {
+        let done = Arc::clone(&done);
+        std::thread::spawn(move || {
+            let _notify = NotifyDone { done, total };
+            drop(item);
+        });
+    }
+    let deadline = Instant::now() + timeout;
+    let mut count = done.0.lock().unwrap();
+    while *count < total {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let (next, _) = done
+            .1
+            .wait_timeout(count, deadline.saturating_duration_since(now))
+            .unwrap();
+        count = next;
+    }
+    true
 }
 
 /// Ends every tunnel (their ssh processes with them) before the window exits: statics are
@@ -93,7 +136,10 @@ fn drop_all_parallel<T: Send>(items: impl IntoIterator<Item = T>) {
 pub fn drop_tunnels() {
     POOL.lock().unwrap().clear();
     let all = std::mem::take(&mut *TUNNELS.lock().unwrap());
-    drop_all_parallel(all.into_values());
+    for t in all.values() {
+        t.stop();
+    }
+    let _ = drop_all_parallel_bounded(all.into_values(), SHUTDOWN_TUNNEL_TIMEOUT);
 }
 
 /// The tunnel of a remote node the window holds.
@@ -254,17 +300,9 @@ impl Daemon {
         }
         let t = tunnel(&self.node).with_context(|| format!("no node {}", self.node))?;
         let host = t.host().to_string();
-        let out = std::process::Command::new("ssh")
-            .args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=10",
-                "--",
-                &host,
-            ])
+        let out = protoagent_core::client::nodes::ssh()
+            .args(["--", &host])
             .arg(r#"sh -c 'PATH="$PATH:$HOME/.local/bin" exec protoagent daemon --restart'"#)
-            .stdin(std::process::Stdio::null())
             .output()
             .context("cannot run ssh")?;
         if !out.status.success() {
@@ -453,7 +491,33 @@ mod tests {
             WaitOnDrop(Arc::clone(&barrier)),
         ];
         // Would deadlock forever if dropped sequentially.
-        drop_all_parallel(items);
+        assert!(drop_all_parallel_bounded(items, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn drop_all_parallel_bounded_returns_on_timeout_for_hung_destructor() {
+        use std::sync::{Arc, Condvar, Mutex};
+
+        struct GateDrop(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for GateDrop {
+            fn drop(&mut self) {
+                let mut open = self.0 .0.lock().unwrap();
+                while !*open {
+                    open = self.0 .1.wait(open).unwrap();
+                }
+            }
+        }
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let t0 = Instant::now();
+        let finished =
+            drop_all_parallel_bounded(vec![GateDrop(Arc::clone(&gate))], Duration::from_millis(50));
+        assert!(!finished);
+        assert!(t0.elapsed() < Duration::from_millis(500));
+
+        // Release the gate so the background thread exits cleanly.
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
     }
 
     #[test]
