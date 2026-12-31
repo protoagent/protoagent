@@ -98,3 +98,4 @@ its lessons wait for a human merge but already apply.
   means no retest.
 - A PR that shows a state derived from a transcript: check its fixture against a real one. #943 took a
   `tool_result` as the end of a subagent; a background `Agent` gets one at launch.
+- New `protoagent_sys::IS_MACOS` UI layout branches need `&& !cfg!(test)` (matching `main.rs:16`) so they do not alter snapshot tests on macOS; compare `macos-latest` snapshot failures against `origin/main` before blaming the PR (#978).
