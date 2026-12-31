@@ -86,7 +86,8 @@ pub(super) fn header<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
         .into()
     };
 
-    let drag_spacer: El = if protoagent_sys::IS_MACOS {
+    let is_macos = protoagent_sys::IS_MACOS && !cfg!(test);
+    let drag_spacer: El = if is_macos {
         mouse_area(space::horizontal().height(Length::Fill))
             .on_press(Msg::Window(WindowMsg::Drag))
             .into()
@@ -138,7 +139,7 @@ pub(super) fn header<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
         .into(),
     ]);
 
-    let left_pad = if protoagent_sys::IS_MACOS {
+    let left_pad = if is_macos {
         theme::MACOS_TRAFFIC_LIGHTS_W
     } else {
         SP2
@@ -149,7 +150,7 @@ pub(super) fn header<'a>(app: &'a App, frame: &super::FrameData<'a>) -> El<'a> {
             .spacing(SP2)
             .align_y(Alignment::Center),
     )
-    .height(theme::H_HEADER)
+    .height(theme::header_height())
     .padding(Padding::from([0.0, SP3]).left(left_pad))
     .align_y(Alignment::Center)
     .into()

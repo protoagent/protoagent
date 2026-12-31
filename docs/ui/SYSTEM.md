@@ -67,7 +67,7 @@ Inside project agent-configuration views (`views/project/config.rs`, `views/proj
 ## 3. Space and Shape
 
 - 4px grid: `--s1` 4 · `--s2` 8 · `--s3` 12 · `--s4` 16 · `--s5` 24.
-- Heights: compact row 34, standard 52, Row 44; controls 28, small 24.
+- Heights: compact row 34, standard 52, Row 44; header 48 (`H_HEADER`; macOS unified header 44, `H_HEADER_MACOS`, with `MACOS_TRAFFIC_LIGHTS_W` 88); controls 28, small 24.
 - Icons (`theme.rs`): StateMark `MARK` 14 (terminal pane header `MARK_HEAD` 28, 2× `MARK`); octicons in rows `ICON_XS` 12 (inline badges) / `ICON_S` 16 / `ICON_M` 18, PR and issue state glyph `ICON_L` 20, link or file row badge `BADGE` 26 (site icon inside it — `ICON_S`), header icon-button glyph `ICON_BTN` 16 in a 28 box (`H_CTL`), below header `ICON_BTN_S` 14 in a 24 box (`H_CTL_S`), chevron ▼ ▶ in rail node and project headers `ICON_CHEV` 9. All chrome UI icons share a `1.75` stroke on a `24×24` grid.
 - Icon buttons: SVG glyph only (`icon_btn` in header, `icon_btn_s` below), quiet style — no border or background, background on hover only. Text characters (+ ⋯ ☆ ×) are never buttons: they sit on the text baseline and mismatch in size. Panel toggles are also quiet: whether a panel is open is visible from the panel itself.
 - Default widths: rail 300, inspector 310 (draggable, width persisted).

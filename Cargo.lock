@@ -3826,6 +3826,8 @@ name = "protoagent-sys"
 version = "0.8.31"
 dependencies = [
  "libc",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
 ]
 
 [[package]]
@@ -3849,6 +3851,7 @@ dependencies = [
  "protoagent-protocol",
  "protoagent-sys",
  "pulldown-cmark",
+ "raw-window-handle",
  "regex",
  "rfd",
  "serde",

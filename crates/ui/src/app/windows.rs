@@ -18,6 +18,8 @@ pub struct OsWindows {
     pub focused: Win,
     /// groups waiting for their window to open, by the window
     pending: std::collections::BTreeMap<window::Id, At>,
+    /// timestamp of the previous press on the unified macOS titlebar drag area
+    pub(crate) last_titlebar_press: Option<std::time::Instant>,
 }
 
 impl OsWindows {
