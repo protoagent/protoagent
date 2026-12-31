@@ -279,12 +279,16 @@ pub fn dialog(app: &App) -> Option<El<'_>> {
 // ═══ terminal: hold and where ═══
 
 fn short_error(error: &str) -> &str {
-    error
-        .rsplit(':')
+    let line = error
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    line.rsplit(':')
         .next()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| error.trim())
+        .unwrap_or_else(|| line.trim())
 }
 
 fn offline_summary(state: &NodeState) -> String {
@@ -343,6 +347,7 @@ pub(super) fn hold<'a>(app: &'a App, session: &SessionKey) -> Option<El<'a>> {
         )
     };
     let (title, meta, actions) = match &v.state {
+        NodeState::Connected => return None,
         NodeState::Offline { .. } => (
             format!("{host} is offline"),
             "Typing is paused until reconnected.",
@@ -380,26 +385,13 @@ pub(super) fn hold<'a>(app: &'a App, session: &SessionKey) -> Option<El<'a>> {
             ]
             .spacing(SP2),
         ),
-        s if s.needs_user() => (
+        s @ (NodeState::AuthFailed { .. }
+        | NodeState::HostKeyUnknown { .. }
+        | NodeState::NoProtoagent { .. }
+        | NodeState::Outdated { .. }) => (
             format!("{host}: {}", s.word()),
             "Typing is paused until fixed.",
             row![details(Kind::Primary), close].spacing(SP2),
-        ),
-        _ => (
-            format!("{host} is offline"),
-            "Typing is paused until reconnected.",
-            row![
-                btn(
-                    "Connect",
-                    Kind::Primary,
-                    true,
-                    None,
-                    Msg::Fleet(FleetMsg::Retry(node.clone()))
-                ),
-                details(Kind::Quiet),
-                close,
-            ]
-            .spacing(SP2),
         ),
     };
     let card = boxed(
@@ -407,7 +399,7 @@ pub(super) fn hold<'a>(app: &'a App, session: &SessionKey) -> Option<El<'a>> {
             row![node_mark(NodeTone::Quiet), semi(title, T_TITLE, FG)]
                 .spacing(SP2)
                 .align_y(Alignment::Center),
-            t(summary, T_BODY, FG_2),
+            components::fit(summary, T_BODY, FG_2, theme::SANS),
             t(meta, T_META, FG_3),
             actions,
         ]
@@ -623,5 +615,21 @@ mod tooltip_tests {
             node_tooltip_state(&fleet, &NodeId::new("down")),
             Some("offline")
         );
+    }
+
+    #[test]
+    fn short_error_handles_single_line_multiline_trailing_ws_and_empty() {
+        assert_eq!(
+            short_error("ssh: connect to host 192.168.31.181 port 22: No route to host"),
+            "No route to host"
+        );
+        assert_eq!(
+            short_error(
+                "banner line\n\nssh: connect to host box port 22: Connection timed out\n  \n"
+            ),
+            "Connection timed out"
+        );
+        assert_eq!(short_error("timeout:   "), "timeout:");
+        assert_eq!(short_error("   \n  "), "");
     }
 }

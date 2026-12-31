@@ -354,11 +354,7 @@ pub(crate) fn tab_strip<'a>(
         .iter()
         .position(|m| matches!(m.item, TabItem::Real { index, .. } if index == grp.active))
         .unwrap_or(0);
-    let reveal_slot = match external_preview {
-        Some((_, slot)) if slot <= active_slot => active_slot + 1,
-        _ => active_slot,
-    }
-    .min(metas.len().saturating_sub(1));
+    let reveal_slot = active_slot.min(metas.len().saturating_sub(1));
     let offset = app
         .strips
         .offset_with_slot(&pane, &lay, active_slot, reveal_slot);

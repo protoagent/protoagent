@@ -1194,4 +1194,30 @@ mod tests {
         }));
         assert_eq!(tab_ids(&app, pane), vec!["r1", "b", "a"]);
     }
+
+    #[test]
+    fn rail_drop_onto_strip_maps_slot_with_parked_offline_tabs() {
+        let mut app = app_with_card("/p", &["a", "b", "c"]);
+        let gp = add_offline_gpu(&mut app);
+        let lp = ProjectKey::local("/p");
+        let [a, b, c] = ["a", "b", "c"].map(SessionKey::local);
+        let r1 = gp.session("r1");
+        app.ws.open(&gp, &r1, None);
+        app.ws.open(&lp, &a, None);
+        app.ws.open(&lp, &b, None);
+        let (pane, _) = app.ws.locate(&a).expect("pane");
+
+        let _ = app.handle(Msg::Drag(DragMsg::SessPress(c.clone())));
+        let layout_gen = app.tab_drag.layout_gen;
+        let _ = app.handle(Msg::Pane(PaneMsg::StripDrag {
+            pane,
+            layout: equal_layout(200.0, 100.0, 2),
+            offset: 0.0,
+            local_x: 120.0,
+            layout_gen,
+        }));
+        assert_eq!(app.tab_drag.over, Some((pane, Zone::Tab(1))));
+        let _ = app.handle(Msg::Pane(PaneMsg::StripRelease(pane)));
+        assert_eq!(tab_ids(&app, pane), vec!["r1", "a", "c", "b"]);
+    }
 }

@@ -467,24 +467,7 @@ fn worker_loop(
             Phase::Attach if w.tx.is_closed() => return,
             Phase::Attach => w.attach(),
             Phase::Stream(stream, t_attach) => w.stream(stream, t_attach),
-            Phase::Backoff(pause) => {
-                let deadline = std::time::Instant::now() + pause;
-                loop {
-                    let left = deadline.saturating_duration_since(std::time::Instant::now());
-                    if left.is_zero() {
-                        break Phase::Attach;
-                    }
-                    match w.cmd_rx.recv_timeout(left) {
-                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
-                        Ok(TermCmd::Wake) | Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                            break Phase::Attach;
-                        }
-                        // Drop stray input/resize while disconnected (FLEET-DESIGN decision 2)
-                        // without spinning `attach()`.
-                        Ok(_) => {}
-                    }
-                }
-            }
+            Phase::Backoff(pause) => w.backoff(pause),
             Phase::Exited(status) => w.exited(&status),
             Phase::Dormant => w.dormant(),
             Phase::Gone => {
@@ -498,6 +481,28 @@ fn worker_loop(
 }
 
 impl Worker {
+    fn backoff(&mut self, pause: std::time::Duration) -> Phase {
+        let deadline = std::time::Instant::now() + pause;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Phase::Attach;
+            }
+            match self.cmd_rx.recv_timeout(left) {
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return Phase::Done,
+                Ok(TermCmd::Recheck) | Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                    return Phase::Attach;
+                }
+                // Never drop `TermCmd::Send` (e.g. a feed message queued during a brief local
+                // daemon restart): hold it in `outbox` for the next live attach.
+                Ok(TermCmd::Send(bytes)) => self.outbox.extend_from_slice(&bytes),
+                // Drop stray PTY keys while disconnected (FLEET-DESIGN decision 2) and ignore
+                // `Wake` (resize) so dragging a window edge does not hammer `attach()`.
+                Ok(TermCmd::Input(_) | TermCmd::Wake) => {}
+            }
+        }
+    }
+
     fn attach(&mut self) -> Phase {
         let c = self.daemon.connect();
         if let Err(e) = &c {
