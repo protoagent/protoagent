@@ -165,6 +165,7 @@ should change (verify; if not, also compare `mtime`).
   `zenity`.
 - **Links and notifications** — `sys::open_url` (`open`), `sys::notify` (`osascript`).
 - **`application_id`** — only under `cfg(target_os = "linux")`.
+- **Unified header & titlebar** — `H_HEADER_MACOS = 44` (8px above and below `28px` controls) with `MACOS_TRAFFIC_LIGHTS_W = 88`. On main-window open, `sys::configure_macos_titlebar` attaches an empty `NSToolbar` with `NSWindowToolbarStyle::UnifiedCompact` and `NSTitlebarSeparatorStyle::None` so native traffic lights sit vertically centered across resizes and fullscreen transitions. Double-clicking the header drag spacer invokes `iced::window::toggle_maximize` (AppKit `window.zoom(None)`) via a 400 ms press-pair check in `WindowMsg::Drag` (avoiding `MouseArea`'s `on_press`-before-`on_double_click` drag interference).
 - **Present mode** — `no_vsync` by default (`ICED_PRESENT_MODE`), on Metal this is Immediate;
   check visually for tearing.
 - **Environment from Finder.** An app launched from Finder/Dock inherits launchd's environment:

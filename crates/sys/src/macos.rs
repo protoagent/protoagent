@@ -277,6 +277,32 @@ pub fn notify(summary: &str) {
     ]));
 }
 
+/// Configures the macOS `NSWindow` owning `ns_view` with a compact unified toolbar so the
+/// native traffic-light buttons sit vertically centered inside the custom unified header.
+///
+/// # Safety
+/// `ns_view` must be a valid, non-null pointer to an `NSView` on the main thread.
+pub unsafe fn configure_macos_titlebar(ns_view: *mut std::ffi::c_void) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSTitlebarSeparatorStyle, NSToolbar, NSView, NSWindowToolbarStyle};
+
+    if ns_view.is_null() {
+        return;
+    }
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    // SAFETY: Caller guarantees `ns_view` is a valid, non-null `NSView` pointer on the main thread.
+    let view: &NSView = unsafe { &*ns_view.cast::<NSView>() };
+    let Some(window) = view.window() else {
+        return;
+    };
+    let toolbar = NSToolbar::new(mtm);
+    window.setToolbar(Some(&toolbar));
+    window.setToolbarStyle(NSWindowToolbarStyle::UnifiedCompact);
+    window.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
+}
+
 /// A fixed-size value of `sysctlbyname`; `None` if the name is unknown.
 fn sysctl_value<T: Copy>(name: &std::ffi::CStr) -> Option<T> {
     let mut v = std::mem::MaybeUninit::<T>::uninit();

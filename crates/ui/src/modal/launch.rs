@@ -271,7 +271,7 @@ pub(super) fn role_drawer<'a>(
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::End)
-            .padding(Padding::ZERO.top(theme::H_HEADER)),
+            .padding(Padding::ZERO.top(theme::header_height())),
     )
     .on_press(Msg::Noop)
     .into()

@@ -365,7 +365,22 @@ impl App {
             }
             WindowMsg::MainOpened(id) => {
                 self.os.main = Some(id);
-                Task::none()
+                if protoagent_sys::IS_MACOS {
+                    iced::window::run(id, |win| {
+                        if let Ok(handle) = win.window_handle() {
+                            if let raw_window_handle::RawWindowHandle::AppKit(h) = handle.as_raw() {
+                                // SAFETY: `iced::window::run` invokes this callback on the main
+                                // thread with a live `NSView` handle for the open window.
+                                unsafe {
+                                    protoagent_sys::configure_macos_titlebar(h.ns_view.as_ptr());
+                                }
+                            }
+                        }
+                    })
+                    .discard()
+                } else {
+                    Task::none()
+                }
             }
             WindowMsg::Opened(id) => self.window_opened(id),
             WindowMsg::CloseRequested(id) => self.window_close(id),
@@ -373,7 +388,19 @@ impl App {
                 self.window_focused(id);
                 Task::none()
             }
-            WindowMsg::Drag => self.os.main.map_or_else(Task::none, iced::window::drag),
+            WindowMsg::Drag => {
+                let Some(id) = self.os.main else {
+                    return Task::none();
+                };
+                if is_titlebar_double_click(
+                    &mut self.os.last_titlebar_press,
+                    std::time::Instant::now(),
+                ) {
+                    iced::window::toggle_maximize(id)
+                } else {
+                    iced::window::drag(id)
+                }
+            }
             WindowMsg::ZoomFocused(delta) => {
                 self.zoom_in_window(self.os.focused, delta);
                 Task::none()
@@ -515,6 +542,23 @@ fn save_ppm(path: &str, s: &iced::window::Screenshot) {
     let _ = std::fs::write(path, out);
 }
 
+const TITLEBAR_DOUBLE_CLICK_WINDOW: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Returns `true` when `now` completes a double-click on the titlebar drag area.
+/// Clears the stored timestamp on match so a third rapid click starts a fresh sequence.
+fn is_titlebar_double_click(
+    prev: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    if prev.is_some_and(|t| now.saturating_duration_since(t) <= TITLEBAR_DOUBLE_CLICK_WINDOW) {
+        *prev = None;
+        true
+    } else {
+        *prev = Some(now);
+        false
+    }
+}
+
 pub fn window_settings(unified_titlebar: bool) -> iced::window::Settings {
     let _ = unified_titlebar;
     iced::window::Settings {
@@ -541,6 +585,28 @@ pub fn window_settings(unified_titlebar: bool) -> iced::window::Settings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn titlebar_double_click_sequence() {
+        use std::time::{Duration, Instant};
+
+        let mut prev = None;
+        let t0 = Instant::now();
+        assert!(!super::is_titlebar_double_click(&mut prev, t0));
+        assert!(!super::is_titlebar_double_click(
+            &mut prev,
+            t0 + Duration::from_millis(500)
+        ));
+        assert!(super::is_titlebar_double_click(
+            &mut prev,
+            t0 + Duration::from_millis(750)
+        ));
+        // Third rapid click starts a fresh sequence instead of toggling again.
+        assert!(!super::is_titlebar_double_click(
+            &mut prev,
+            t0 + Duration::from_millis(900)
+        ));
+    }
+
     /// Removes a test's temp dir when the test ends, failed assertions included.
     struct RmDir(std::path::PathBuf);
     impl Drop for RmDir {

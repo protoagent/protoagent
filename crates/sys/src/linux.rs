@@ -249,6 +249,13 @@ pub fn notify(summary: &str) {
     );
 }
 
+/// No-op on Linux; macOS configures a compact unified toolbar to center native window controls.
+///
+/// # Safety
+/// `_ns_view` is ignored on Linux, but callers must satisfy the macOS safety contract:
+/// it must be a valid, non-null pointer to an `NSView` on the main thread when calling on macOS.
+pub unsafe fn configure_macos_titlebar(_ns_view: *mut std::ffi::c_void) {}
+
 /// Whole-machine CPU ticks `(busy, total)` since boot, from the `cpu` line of /proc/stat.
 pub fn cpu_ticks() -> Option<(u64, u64)> {
     parse_cpu_ticks(&std::fs::read_to_string("/proc/stat").ok()?)

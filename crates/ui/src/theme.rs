@@ -209,8 +209,19 @@ pub const H_CTL_S: f32 = 24.0;
 pub const H_ROW_C: f32 = 34.0;
 pub const H_ROW: f32 = 52.0;
 pub const H_HEADER: f32 = 48.0;
+/// Unified header height on macOS (8px above and below `H_CTL` controls to align with compact toolbar).
+pub const H_HEADER_MACOS: f32 = 44.0;
 /// Left padding reserved for macOS traffic-light window controls in the unified header.
-pub const MACOS_TRAFFIC_LIGHTS_W: f32 = 78.0;
+pub const MACOS_TRAFFIC_LIGHTS_W: f32 = 88.0;
+
+/// Active platform header height.
+pub const fn header_height() -> f32 {
+    if protoagent_sys::IS_MACOS {
+        H_HEADER_MACOS
+    } else {
+        H_HEADER
+    }
+}
 
 /// ANSI 0–15 Warp Dark: normal, then bright.
 pub const ANSI: [Color; 16] = [
