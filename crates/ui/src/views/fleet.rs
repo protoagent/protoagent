@@ -112,7 +112,7 @@ pub(super) fn offline_strip<'a>(st: &NodeState) -> Option<El<'a>> {
             ]
             .spacing(SP2)
             .align_y(Alignment::Center);
-            let err = error.trim();
+            let err = last_error_line(error);
             if !err.is_empty() {
                 inner = inner.push(t("·", T_META, FG_3)).push(components::fit(
                     err.to_string(),
@@ -124,7 +124,7 @@ pub(super) fn offline_strip<'a>(st: &NodeState) -> Option<El<'a>> {
             inner
         }
         NodeState::Offline { error, last_seen } => {
-            let err = error.trim();
+            let err = last_error_line(error);
             let mut inner = row![node_mark(NodeTone::Quiet)]
                 .spacing(SP2)
                 .align_y(Alignment::Center);
@@ -168,7 +168,7 @@ pub(super) fn problem<'a>(host: &str, st: &NodeState, retry: Msg) -> Option<El<'
             Msg::Fleet(FleetMsg::Shell(host.into())),
         )
     };
-    let again = ("Test again".to_string(), Kind::Normal, retry.clone());
+    let again = ("Test again".to_string(), Kind::Normal, retry);
     let now = data::now_secs();
     Some(match st {
         NodeState::Connected | NodeState::Connecting => return None,
@@ -348,17 +348,22 @@ pub fn dialog(app: &App) -> Option<El<'_>> {
 
 // ═══ terminal: hold and where ═══
 
-fn short_error(error: &str) -> &str {
-    let line = error
+fn last_error_line(error: &str) -> &str {
+    error
         .lines()
         .rev()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("");
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+}
+
+fn short_error(error: &str) -> &str {
+    let line = last_error_line(error);
     line.rsplit(':')
         .next()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| line.trim())
+        .unwrap_or(line)
 }
 
 fn offline_summary(state: &NodeState) -> String {
@@ -685,6 +690,67 @@ mod tooltip_tests {
             node_tooltip_state(&fleet, &NodeId::new("down")),
             Some("offline")
         );
+    }
+
+    #[test]
+    fn last_error_line_handles_single_line_multiline_trailing_ws_and_empty() {
+        assert_eq!(
+            last_error_line("ssh: connect to host 192.168.31.181 port 22: No route to host"),
+            "ssh: connect to host 192.168.31.181 port 22: No route to host"
+        );
+        assert_eq!(
+            last_error_line(
+                "Warning: Permanently added\n\n  ssh: connect to host box port 22: Connection timed out  \n  \n"
+            ),
+            "ssh: connect to host box port 22: Connection timed out"
+        );
+        assert_eq!(last_error_line("   \n  "), "");
+        assert_eq!(last_error_line(""), "");
+    }
+
+    #[test]
+    fn offline_strip_matches_only_offline_and_reconnecting() {
+        assert!(offline_strip(&NodeState::Offline {
+            error: "Warning: banner\nssh: No route to host\n".into(),
+            last_seen: 123,
+        })
+        .is_some());
+        assert!(offline_strip(&NodeState::Offline {
+            error: "   \n".into(),
+            last_seen: 0,
+        })
+        .is_some());
+        assert!(offline_strip(&NodeState::Offline {
+            error: String::new(),
+            last_seen: 123,
+        })
+        .is_some());
+        assert!(offline_strip(&NodeState::Reconnecting {
+            attempt: 1,
+            retry_at: 0,
+            error: "banner\nConnection reset".into(),
+        })
+        .is_some());
+
+        for st in [
+            NodeState::Connected,
+            NodeState::Connecting,
+            NodeState::AuthFailed {
+                error: "denied".into(),
+            },
+            NodeState::HostKeyUnknown {
+                error: "unknown".into(),
+            },
+            NodeState::NoProtoagent {
+                error: "missing".into(),
+            },
+            NodeState::Outdated {
+                node_version: "0.1.0".into(),
+                node_proto: Some(1),
+            },
+        ] {
+            assert!(offline_strip(&st).is_none(), "expected None for {st:?}");
+        }
     }
 
     #[test]

@@ -188,9 +188,6 @@ pub(in super::super) fn node_screen<'a>(app: &'a App, id: &'a NodeId) -> El<'a> 
         menu,
         Msg::Fleet(FleetMsg::Menu(false)),
     );
-    let open_shell = Msg::Fleet(FleetMsg::ShellSession(id.clone()));
-    let shell = btn("Open shell", Kind::Normal, false, None, open_shell.clone())
-        .on_press_maybe((lk.live && !id.is_local()).then_some(open_shell));
     let add_proj_msg = Msg::Fleet(FleetMsg::ProjectsOpenForNode(id.clone()));
     let add_proj = btn(
         "Add project",
@@ -200,23 +197,6 @@ pub(in super::super) fn node_screen<'a>(app: &'a App, id: &'a NodeId) -> El<'a> 
         add_proj_msg.clone(),
     )
     .on_press_maybe((lk.live || id.is_local()).then_some(add_proj_msg));
-    // the node's work mode: its daemon runs sessions, or all are stopped until resumed
-    let halted = app.node_halted(id);
-    let mode = btn(
-        if halted {
-            "Resume work"
-        } else {
-            "Stop sessions"
-        },
-        if halted { Kind::Primary } else { Kind::Danger },
-        false,
-        None,
-        Msg::Daemon(crate::DaemonMsg::Halt(Some(id.clone()), !halted)),
-    );
-    let mode = mode.on_press_maybe(
-        (lk.live || id.is_local())
-            .then(|| Msg::Daemon(crate::DaemonMsg::Halt(Some(id.clone()), !halted))),
-    );
     let offline_remote = !id.is_local() && !lk.live;
     let can_connect = remote.is_some_and(|v| v.state.can_connect());
     let mut title = row![
@@ -231,11 +211,34 @@ pub(in super::super) fn node_screen<'a>(app: &'a App, id: &'a NodeId) -> El<'a> 
     ]
     .spacing(SP3)
     .align_y(Alignment::Center);
-    if !offline_remote {
-        title = title.push(sessions_chip(halted));
+    let live_actions = (!offline_remote).then(|| {
+        let open_shell = Msg::Fleet(FleetMsg::ShellSession(id.clone()));
+        let shell = btn("Open shell", Kind::Normal, false, None, open_shell.clone())
+            .on_press_maybe((lk.live && !id.is_local()).then_some(open_shell));
+        // the node's work mode: its daemon runs sessions, or all are stopped until resumed
+        let halted = app.node_halted(id);
+        let mode = btn(
+            if halted {
+                "Resume work"
+            } else {
+                "Stop sessions"
+            },
+            if halted { Kind::Primary } else { Kind::Danger },
+            false,
+            None,
+            Msg::Daemon(crate::DaemonMsg::Halt(Some(id.clone()), !halted)),
+        )
+        .on_press_maybe(
+            (lk.live || id.is_local())
+                .then(|| Msg::Daemon(crate::DaemonMsg::Halt(Some(id.clone()), !halted))),
+        );
+        (halted, mode, shell)
+    });
+    if let Some((halted, _, _)) = &live_actions {
+        title = title.push(sessions_chip(*halted));
     }
     title = title.push(id_text(sub)).push(space::horizontal());
-    if !offline_remote {
+    if let Some((_, mode, shell)) = live_actions {
         title = title.push(mode).push(shell);
     } else if can_connect {
         title = title.push(btn("Connect", Kind::Primary, false, None, retry.clone()));
@@ -336,11 +339,10 @@ pub(in super::super) fn node_screen<'a>(app: &'a App, id: &'a NodeId) -> El<'a> 
         (None, None) if lk.live => facts.push(t("gh: connecting…", T_META, FG_3).into()),
         (None, None) => {}
     }
-    if let Some(v) = remote.filter(|v| !v.live() && v.seen > 0) {
-        facts.push(t(format!("as of {}", data::rel_secs(v.seen)), T_META, FG_3).into());
-    }
-
     if machine.is_some() || !facts.is_empty() {
+        if let Some(v) = remote.filter(|v| !v.live() && v.seen > 0) {
+            facts.push(t(format!("as of {}", data::rel_secs(v.seen)), T_META, FG_3).into());
+        }
         page = page.push(dim(telemetry_strip(machine, facts), !lk.live));
     }
 
