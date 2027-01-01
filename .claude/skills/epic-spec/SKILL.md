@@ -80,7 +80,9 @@ output) after actually running `verify`.
      `protoagent run feature-wave --task-file "$PACK_DIR/wave-<N>.md"` with periodic monitoring and
      a systemic post-run retrospective) instead of asking the owner to paste prompts into the UI.
      In All-Waves Mode, generate all `wave-1.md`..`wave-N.md` and offer `/wave-run stack <slug>`
-     (wraps `./scripts/run-epic-stack.sh <slug>`) instead (see below).
+     (wraps `./scripts/run-epic-stack.sh <slug>`) or queueing for the autonomous `local_waves`
+     trigger worker via `protoagent queue add <slug>` (pass `--workdir "$COMMON_ROOT"` from a
+     worktree) instead (see below).
 4. **Execute by Waves** — Default path: launch `$PACK_DIR/wave-<N>.md` via `/wave-run <slug> <N>`
    (or directly with `protoagent run feature-wave --task-file "$PACK_DIR/wave-<N>.md"`; headless is
    default, pass `--no-headless` to force a PTY, and pass `--trust` only with explicit owner
@@ -117,6 +119,10 @@ Use this mode when the owner asks to run all waves continuously (for example,
 
    Pass `--trust` only with explicit owner approval. Each wave runs sequentially via
    `feature-wave-draft`, opening stacked Draft PRs (`wave-1 -> main`, `wave-2 -> wave-1`, ...).
+   Alternatively, if the project has a trusted `local_waves` trigger in `.protoagent/triggers.toml`,
+   enqueue the approved pack with `protoagent queue add <slug>` (passing `--workdir "$COMMON_ROOT"`
+   when invoked from a worktree) so the daemon's `trigger-loop` executes waves sequentially in the
+   background (`protoagent queue ls|pause|resume|rm`).
 3. **Run until completion or critical error** — Do not stop early between waves. Monitor the
    runner until all waves finish in state `done` or a critical error stops the stack (`paused`,
    `failed`, `aborted`, or a non-zero exit from `run-epic-stack.sh`).

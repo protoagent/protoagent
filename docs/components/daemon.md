@@ -302,7 +302,8 @@ trigger is then handled in this order:
      run that began earlier counts in full. A step that reports tokens but no cost is priced by
      its `model`; without a `model` it counts as 0. The limit stops new runs, not those under way.
    - `serial` (**Refinery**): no unfinished run of any pipeline the trigger names.
-2. **Poll** (`TriggerSource`): GitHub issues or PRs, Linear issues, or cron. The GitHub client is
+2. **Poll** (`TriggerSource`): GitHub issues or PRs, Linear issues, cron, or local wave packs
+   (`local_waves`). The GitHub client is
    cloned out of `Manager.github` and the Linear key is read from `.env.proto`, so no lock is held
    during a request. With less than `RATE_FLOOR` of GitHub's budget left, both GitHub sources
    wait for its reset.
@@ -321,6 +322,14 @@ trigger is then handled in this order:
 
 Cron slots are in UTC. Slots missed while intake was blocked or paused become one run if the last
 is under a day old; slots missed while the daemon was down are dropped.
+
+For `local_waves`, `trigger-loop` scans queued packs (`<dir>/<slug>/queue.json`, default
+`.protoagent/changes`), ignoring draft packs without `queue.json` and paused entries. It starts the
+next `pending` wave (`wave-<N>.md`) per pack only after earlier waves (`>= from_wave`) have a
+`done` run; a `running`, `paused`, `failed`, or `aborted` wave blocks later waves of the same pack
+without blocking independent packs. The raw `wave-<N>.md` text is passed verbatim as `task.md` so
+line 1 remains the PR title, and `Run.ticket` is set to `wave:<slug>/wave-<N>`. Symlinks escaping
+`<dir>` and oversized files are rejected with a warning.
 
 Why a project or trigger starts nothing is logged to the daemon log when the reason changes.
 If the daemon dies between a claim and its run, or a push created the branch but timed out before

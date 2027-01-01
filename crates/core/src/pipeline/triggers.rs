@@ -60,6 +60,7 @@ pub enum TriggerKind {
     GithubPrs,
     LinearIssues,
     Cron,
+    LocalWaves,
 }
 
 /// How an item is claimed before its run starts.
@@ -98,6 +99,9 @@ pub struct TriggerSpec {
     /// required for `cron`: see [`super::cron::Schedule`]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<String>,
+    /// local directory of wave packs (relative to project root); default `.protoagent/changes`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
     /// pipeline to start when no label of the item is in `route_by_label`
     pub pipeline: String,
     /// item label → pipeline
@@ -116,6 +120,11 @@ impl TriggerSpec {
         std::iter::once(&self.pipeline)
             .chain(self.route_by_label.values())
             .map(String::as_str)
+    }
+
+    /// Directory containing local wave packs for a `local_waves` trigger.
+    pub fn waves_dir(&self, workdir: &Path) -> PathBuf {
+        workdir.join(self.dir.as_deref().unwrap_or(super::waves::DEFAULT_DIR))
     }
 }
 
@@ -214,10 +223,22 @@ fn validate(t: &TriggerSpec) -> Result<(), TriggerSpecError> {
             secs: d.as_secs(),
         });
     }
+    if let Some(dir) = &t.dir {
+        if t.source != TriggerKind::LocalWaves {
+            return Err(TriggerSpecError::Invalid {
+                trigger: t.id.clone(),
+                reason: "`dir` is only valid for `local_waves`".into(),
+            });
+        }
+        super::waves::validate_relative_dir(dir).map_err(|reason| TriggerSpecError::Invalid {
+            trigger: t.id.clone(),
+            reason,
+        })?;
+    }
     let interval = ("interval", t.interval.is_some());
     let set = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
     let required: &[(&'static str, bool)] = match t.source {
-        TriggerKind::GithubIssues | TriggerKind::GithubPrs => &[interval],
+        TriggerKind::GithubIssues | TriggerKind::GithubPrs | TriggerKind::LocalWaves => &[interval],
         TriggerKind::LinearIssues => &[interval, ("team", set(&t.team)), ("state", set(&t.state))],
         TriggerKind::Cron => &[("schedule", set(&t.schedule))],
     };
@@ -453,5 +474,45 @@ pipeline = "audit"
         std::fs::write(file(&wd), [0xff]).expect("write");
         assert!(matches!(load(&wd), Err(TriggerSpecError::Read { .. })));
         let _ = std::fs::remove_dir_all(&wd);
+    }
+
+    #[test]
+    fn local_waves_spec_and_dir_validation() {
+        let base = "[[trigger]]\nid = \"w\"\nsource = \"local_waves\"\ninterval = \"30s\"\npipeline = \"feature-wave-draft\"\n";
+        let cfg = parse(base).expect("valid default dir");
+        assert_eq!(cfg.triggers[0].source, TriggerKind::LocalWaves);
+        assert_eq!(
+            cfg.triggers[0].waves_dir(Path::new("/repo")),
+            PathBuf::from("/repo").join(super::super::waves::DEFAULT_DIR)
+        );
+        let roundtrip = toml::to_string(&cfg).expect("serialize");
+        assert_eq!(parse(&roundtrip).expect(&roundtrip), cfg);
+
+        let custom = parse(&format!("{base}dir = \"custom/epics\"\n")).expect("valid custom dir");
+        assert_eq!(
+            custom.triggers[0].waves_dir(Path::new("/repo")),
+            PathBuf::from("/repo/custom/epics")
+        );
+        let roundtrip = toml::to_string(&custom).expect("serialize");
+        assert_eq!(parse(&roundtrip).expect(&roundtrip), custom);
+
+        assert_eq!(
+            err(&base.replace("interval = \"30s\"\n", "")),
+            TriggerSpecError::MissingField {
+                trigger: "w".into(),
+                field: "interval"
+            }
+        );
+        for bad in ["", " custom", "custom ", "/tmp/waves", "../waves", "a/../b"] {
+            let e = err(&format!("{base}dir = \"{bad}\"\n"));
+            assert!(matches!(e, TriggerSpecError::Invalid { .. }), "{bad}: {e}");
+        }
+        let wrong_source = err(&format!("{ISSUES}dir = \"custom\"\n"));
+        assert!(
+            wrong_source
+                .to_string()
+                .contains("only valid for `local_waves`"),
+            "{wrong_source}"
+        );
     }
 }
