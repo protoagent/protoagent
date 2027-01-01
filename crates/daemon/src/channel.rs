@@ -42,6 +42,13 @@ impl SessionChannel {
         }
     }
 
+    /// Bytes currently reserved, queued, or being written for this session's stdin.
+    pub fn queued_bytes(&self) -> usize {
+        match self {
+            SessionChannel::DedicatedPipe(child) => child.input_queued_bytes(),
+        }
+    }
+
     /// Timestamp when stdin first became stalled on backpressure, if currently stalled.
     pub fn stalled_since(&self) -> Option<Instant> {
         match self {

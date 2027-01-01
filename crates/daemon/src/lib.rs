@@ -9,6 +9,7 @@ pub mod fs_workers;
 pub mod git_diff;
 pub(crate) mod holdout;
 pub mod hooks;
+pub mod host_callbacks;
 pub mod hub;
 pub mod input;
 pub mod lock_order;

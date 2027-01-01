@@ -43,6 +43,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum queued host replies (`fs`, `terminal`) in [`DriverMailbox`].
 pub const MAX_INFLIGHT_HOST_CALLS: usize = 32;
+/// Maximum queued async `terminal/create` completions in [`DriverMailbox`].
+pub const MAX_INFLIGHT_TERMINAL_CREATES: usize =
+    crate::host_callbacks::MAX_TERMINALS_PER_SESSION * 2;
+/// Maximum queued control/RPC replies (and deferred writes behind them) on `out-mux-<k>`.
+pub const MAX_PENDING_CONTROL_WRITES: usize = 64;
+/// Maximum buffered bytes across [`MAX_PENDING_CONTROL_WRITES`] (36 MiB: fits 8 full 4 MiB
+/// `terminal/output` replies plus envelope/control headroom without dropping healthy sessions).
+pub const MAX_PENDING_CONTROL_WRITE_BYTES: usize = crate::host_callbacks::MAX_TERMINALS_PER_SESSION
+    * crate::host_callbacks::MAX_TERMINAL_OUTPUT_BYTES
+    + (4 << 20);
 /// Maximum queued blob spill replies in [`DriverMailbox`] (isolated from `fs` replies).
 pub const MAX_INFLIGHT_BLOB_REPLIES: usize = MAX_CONCURRENT_SPILLS * 2;
 /// Maximum concurrent in-flight `fs/*` callbacks per session.
@@ -68,7 +78,7 @@ const MAX_REENTRANT_PASSES: usize = 8;
 /// Upper bound on the wire-ring stdout line accumulator.
 const WIRE_LINE_ACCUM_CAP: usize = 256 << 10;
 
-const SECRET_KEYS: [&[u8]; 11] = [
+const SECRET_KEYS: [&[u8]; 17] = [
     b"authenticate",
     b"token",
     b"secret",
@@ -80,25 +90,30 @@ const SECRET_KEYS: [&[u8]; 11] = [
     b"answers",
     b"password",
     b"passwd",
+    b"private_key",
+    b"private key",
+    b"credential",
+    b"auth_",
+    b"_auth",
+    b"x-auth",
 ];
+
+fn contains_ascii_ci(buf: &[u8], needle: &[u8]) -> bool {
+    let nlen = needle.len();
+    buf.len() >= nlen && buf.windows(nlen).any(|w| w.eq_ignore_ascii_case(needle))
+}
 
 /// Zero-allocation ASCII case-insensitive byte-window scan for auth/secret keys.
 pub fn contains_secret_key_ascii(buf: &[u8]) -> bool {
-    for key in SECRET_KEYS {
-        let klen = key.len();
-        if buf.len() >= klen && buf.windows(klen).any(|w| w.eq_ignore_ascii_case(key)) {
-            return true;
-        }
-    }
-    false
+    SECRET_KEYS.iter().any(|key| contains_ascii_ci(buf, key))
+}
+
+fn should_redact_wire_frame(buf: &[u8]) -> bool {
+    contains_secret_key_ascii(buf) || contains_ascii_ci(buf, b"auth")
 }
 
 fn contains_bearer_ascii(buf: &[u8]) -> bool {
-    const NEEDLE: &[u8] = b"bearer ";
-    buf.len() >= NEEDLE.len()
-        && buf
-            .windows(NEEDLE.len())
-            .any(|w| w.eq_ignore_ascii_case(NEEDLE))
+    contains_ascii_ci(buf, b"bearer ")
 }
 
 /// Direction of a frame recorded in [`WireRing`].
@@ -174,22 +189,26 @@ impl WireRing {
         &self.frames
     }
 
-    /// Records one wire frame, running [`contains_secret_key_ascii`] before any JSON parse.
+    /// Records one wire frame, short-circuiting oversized frames before scanning or JSON parsing.
     pub fn push(&mut self, dir: WireDir, raw: &[u8], ts_ms: u64) {
         let trimmed = trim_trailing_crlf(raw);
         if trimmed.is_empty() {
             return;
         }
-        let payload = if contains_secret_key_ascii(trimmed) {
-            redact_wire_frame(trimmed)
+        let payload = if trimmed.len().saturating_add(WIRE_FRAME_OVERHEAD_BYTES) > self.max_bytes {
+            // Skip cloning, scanning, and JSON parsing for frames larger than the ring cap.
+            format!("[truncated frame: {} bytes]", trimmed.len()).into_bytes()
         } else {
-            trimmed.to_vec()
-        };
-        let payload = if payload.len().saturating_add(WIRE_FRAME_OVERHEAD_BYTES) > self.max_bytes {
-            // Keep only a truncated redacted placeholder if a single frame exceeds the ring cap.
-            format!("[truncated frame: {} bytes]", payload.len()).into_bytes()
-        } else {
-            payload
+            let candidate = if should_redact_wire_frame(trimmed) {
+                redact_wire_frame(trimmed)
+            } else {
+                trimmed.to_vec()
+            };
+            if candidate.len().saturating_add(WIRE_FRAME_OVERHEAD_BYTES) > self.max_bytes {
+                format!("[truncated frame: {} bytes]", candidate.len()).into_bytes()
+            } else {
+                candidate
+            }
         };
         let entry_cost = payload.len().saturating_add(WIRE_FRAME_OVERHEAD_BYTES);
         while self.total_bytes.saturating_add(entry_cost) > self.max_bytes {
@@ -340,17 +359,19 @@ fn redact_json_value(val: &mut Value) {
                 .get("name")
                 .or_else(|| map.get("key"))
                 .and_then(Value::as_str)
-                .is_some_and(|n| contains_secret_key_ascii(n.as_bytes()));
+                .is_some_and(|n| {
+                    contains_secret_key_ascii(n.as_bytes())
+                        || contains_ascii_ci(n.as_bytes(), b"auth")
+                });
             for (k, v) in map.iter_mut() {
-                if (is_auth_method && k == "params") || (secret_pair && k == "value") {
-                    *v = Value::String("[REDACTED]".into());
-                } else if contains_secret_key_ascii(k.as_bytes()) {
-                    if k == "method"
-                        && v.as_str()
-                            .is_some_and(|s| s.eq_ignore_ascii_case("authenticate"))
-                    {
-                        continue;
-                    }
+                if is_auth_method && k == "method" {
+                    continue;
+                }
+                if (is_auth_method && k == "params")
+                    || (secret_pair && k == "value")
+                    || contains_secret_key_ascii(k.as_bytes())
+                    || k.eq_ignore_ascii_case("auth")
+                {
                     *v = Value::String("[REDACTED]".into());
                 } else {
                     redact_json_value(v);
@@ -441,8 +462,30 @@ pub struct DriverBusy {
 
 /// Priority-separated mailbox connecting external callers to a shard-owned [`SessionDriver`].
 ///
-/// Lock order: `blob_replies`, `host_replies`, `flush_wire_acks`, and `commands` are
-/// `lock_order::LEAF` and are never nested.
+/// Lock-protected queue of completed async `terminal/create` outcomes with a `closed` latch
+/// so late `"fs-callbacks"` completions after shutdown/EOF drop immediately instead of leaking.
+pub struct TerminalCreateQueue {
+    pub queue: VecDeque<crate::host_callbacks::TerminalCreateOutcome>,
+    pub closed: bool,
+}
+
+impl Default for TerminalCreateQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TerminalCreateQueue {
+    pub fn new() -> Self {
+        Self {
+            queue: VecDeque::with_capacity(MAX_INFLIGHT_TERMINAL_CREATES),
+            closed: false,
+        }
+    }
+}
+
+/// Lock order: `blob_replies`, `terminal_creates`, `host_replies`, `flush_wire_acks`, and
+/// `commands` are `lock_order::LEAF` and are never nested.
 pub struct DriverMailbox {
     /// Coalesced highest-priority shutdown signal (0 queue slots, never dropped).
     pub shutdown: AtomicBool,
@@ -452,6 +495,8 @@ pub struct DriverMailbox {
     pub flush_wire: AtomicBool,
     /// Isolated bounded queue for `"blob-io"` replies so `fs-callbacks` cannot starve spills.
     pub blob_replies: Ranked<VecDeque<HostReply>, { lock_order::LEAF }>,
+    /// Isolated bounded queue for async `terminal/create` completions from `"fs-callbacks"`.
+    pub terminal_creates: Ranked<TerminalCreateQueue, { lock_order::LEAF }>,
     /// Bounded host callback replies (`MAX_INFLIGHT_HOST_CALLS = 32`).
     pub host_replies: Ranked<VecDeque<HostReply>, { lock_order::LEAF }>,
     /// Waiters notified when an explicit live wire flush completes on `"blob-io"`.
@@ -475,6 +520,7 @@ impl DriverMailbox {
             pending_tick_ms: AtomicU64::new(0),
             flush_wire: AtomicBool::new(false),
             blob_replies: Ranked::new(VecDeque::with_capacity(MAX_INFLIGHT_BLOB_REPLIES)),
+            terminal_creates: Ranked::new(TerminalCreateQueue::new()),
             host_replies: Ranked::new(VecDeque::with_capacity(MAX_INFLIGHT_HOST_CALLS)),
             flush_wire_acks: Ranked::new(Vec::new()),
             commands: Ranked::new(VecDeque::with_capacity(MAX_PENDING_COMMANDS)),
@@ -491,7 +537,7 @@ impl DriverMailbox {
         }
     }
 
-    fn wake(&self) {
+    pub(crate) fn wake(&self) {
         let cb = self.wake.lock().unwrap().clone();
         if let Some(cb) = cb {
             cb();
@@ -504,8 +550,46 @@ impl DriverMailbox {
             || self.pending_tick_ms.load(Ordering::Acquire) != 0
             || self.flush_wire.load(Ordering::Acquire)
             || !self.blob_replies.lock().unwrap().is_empty()
+            || !self.terminal_creates.lock().unwrap().queue.is_empty()
             || !self.host_replies.lock().unwrap().is_empty()
             || !self.commands.lock().unwrap().is_empty()
+    }
+
+    /// Enqueues a completed async `terminal/create` outcome; returns `Err(outcome)` if closed or
+    /// full so the caller drops any `SpawnedTerminal` outside mailbox locks.
+    pub fn push_terminal_create(
+        &self,
+        outcome: crate::host_callbacks::TerminalCreateOutcome,
+    ) -> Result<(), Box<crate::host_callbacks::TerminalCreateOutcome>> {
+        {
+            let mut st = self.terminal_creates.lock().unwrap();
+            if st.closed || st.queue.len() >= MAX_INFLIGHT_TERMINAL_CREATES {
+                return Err(Box::new(outcome));
+            }
+            st.queue.push_back(outcome);
+        }
+        self.wake();
+        Ok(())
+    }
+
+    /// Drains all currently queued async `terminal/create` completions without closing the queue.
+    pub fn drain_terminal_creates(&self) -> Vec<crate::host_callbacks::TerminalCreateOutcome> {
+        self.terminal_creates
+            .lock()
+            .unwrap()
+            .queue
+            .drain(..)
+            .collect()
+    }
+
+    /// Marks `terminal_creates` closed and drains all queued completions under the same lock so
+    /// no late `"fs-callbacks"` push can be stranded after shutdown/EOF.
+    pub fn close_and_drain_terminal_creates(
+        &self,
+    ) -> Vec<crate::host_callbacks::TerminalCreateOutcome> {
+        let mut st = self.terminal_creates.lock().unwrap();
+        st.closed = true;
+        st.queue.drain(..).collect()
     }
 
     /// Requests graceful driver shutdown (coalesced atomic, never blocked by full `commands`).
@@ -624,6 +708,11 @@ struct EvalOut {
     flush_wire: bool,
 }
 
+struct PendingStdinWrite {
+    bytes: Vec<u8>,
+    is_control_reply: bool,
+}
+
 /// Single-owner runtime wrapping a [`SessionDriver`] and its [`SessionChannel`] on `out-mux-<k>`.
 pub struct DriverRuntime {
     driver: Box<dyn SessionDriver>,
@@ -649,10 +738,16 @@ pub struct DriverRuntime {
     coalesced_buf: Vec<(Option<String>, CanonicalEvent)>,
     fs_workers: Option<Arc<FsWorkers>>,
     fs_policy: Option<FsPathPolicy>,
+    enable_terminal_callbacks: bool,
+    terminals: Option<crate::host_callbacks::TerminalManager>,
     in_flight_fs_calls: usize,
     in_flight_spills: HashSet<SpillId>,
     pending_spill_fifo: VecDeque<PendingSpillItem>,
     pending_spill_bytes: usize,
+    pending_stdin_writes: VecDeque<PendingStdinWrite>,
+    pending_stdin_write_bytes: usize,
+    pending_close_stdin: bool,
+    control_drain_active: bool,
     wire_ring: WireRing,
     wire_log_path: Option<PathBuf>,
     wire_line_buf: Vec<u8>,
@@ -660,6 +755,15 @@ pub struct DriverRuntime {
     start_ctx: StartContext,
     started: bool,
     shutdown_done: bool,
+}
+
+impl Drop for DriverRuntime {
+    fn drop(&mut self) {
+        // Cancel TerminalManager first so workers stop before closing/draining `terminal_creates`.
+        drop(self.terminals.take());
+        let dropped = self.mailbox.close_and_drain_terminal_creates();
+        drop(dropped);
+    }
 }
 
 /// Construction parameters for [`DriverRuntime`].
@@ -674,12 +778,25 @@ pub struct DriverRuntimeInit {
     pub model_name: String,
     pub fs_workers: Option<Arc<FsWorkers>>,
     pub fs_policy: Option<FsPathPolicy>,
+    pub enable_terminal_callbacks: bool,
+    pub sandbox_policy: Option<protoagent_sys::sandbox::SandboxPolicy>,
     pub wire_log_path: Option<PathBuf>,
 }
 
 impl DriverRuntime {
     pub fn new(init: DriverRuntimeInit) -> Self {
         let recovery = init.start_ctx.recovery.clone();
+        let terminals = init
+            .enable_terminal_callbacks
+            .then(|| {
+                init.fs_policy.as_ref().map(|fp| {
+                    crate::host_callbacks::TerminalManager::new(
+                        fp.clone(),
+                        init.sandbox_policy.clone(),
+                    )
+                })
+            })
+            .flatten();
         Self {
             driver: init.driver,
             channel: init.channel,
@@ -704,10 +821,16 @@ impl DriverRuntime {
             coalesced_buf: Vec::new(),
             fs_workers: init.fs_workers,
             fs_policy: init.fs_policy,
+            enable_terminal_callbacks: init.enable_terminal_callbacks,
+            terminals,
             in_flight_fs_calls: 0,
             in_flight_spills: HashSet::new(),
             pending_spill_fifo: VecDeque::new(),
             pending_spill_bytes: 0,
+            pending_stdin_writes: VecDeque::new(),
+            pending_stdin_write_bytes: 0,
+            pending_close_stdin: false,
+            control_drain_active: false,
             wire_ring: WireRing::default(),
             wire_log_path: init.wire_log_path,
             wire_line_buf: Vec::new(),
@@ -810,6 +933,194 @@ impl DriverRuntime {
         self.shutdown_done
     }
 
+    fn note_control_write_sent(&mut self, len: usize) {
+        let queued = self.channel.queued_bytes();
+        if queued > crate::channel::STDIN_USER_SOFT_LIMIT
+            || (len > crate::channel::STDIN_USER_SOFT_LIMIT && queued > 0)
+        {
+            self.control_drain_active = true;
+        }
+    }
+
+    fn refresh_control_drain(&mut self) {
+        if self.control_drain_active && self.channel.queued_bytes() == 0 {
+            self.control_drain_active = false;
+        }
+    }
+
+    /// Returns `true` when stdin writes are queued awaiting backpressure retry or a large
+    /// control reply is actively draining in `InputQueue`.
+    pub(crate) fn has_pending_stdin_writes(&self) -> bool {
+        !self.pending_stdin_writes.is_empty()
+            || (self.control_drain_active && self.channel.queued_bytes() > 0)
+    }
+
+    /// Retries queued control/RPC (and deferred non-control) stdin writes in strict FIFO order
+    /// without blocking `out-mux-<k>`.
+    pub(crate) fn flush_pending_stdin_writes(&mut self, session: &Arc<Session>, reg: &Registry) {
+        self.refresh_control_drain();
+        let mut failed_prompt: Option<String> = None;
+        while let Some(front) = self.pending_stdin_writes.front() {
+            match self
+                .channel
+                .write_stdin(&front.bytes, front.is_control_reply)
+            {
+                Ok(()) => {
+                    if let Some(sent) = self.pending_stdin_writes.pop_front() {
+                        self.pending_stdin_write_bytes = self
+                            .pending_stdin_write_bytes
+                            .saturating_sub(sent.bytes.len());
+                        if sent.is_control_reply {
+                            self.note_control_write_sent(sent.bytes.len());
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    let is_ctrl = front.is_control_reply;
+                    dwarn!(
+                        "daemon",
+                        "{}: queued stdin write failed (control={is_ctrl}): {e}",
+                        session.name
+                    );
+                    self.pending_stdin_writes.clear();
+                    self.pending_stdin_write_bytes = 0;
+                    self.control_drain_active = false;
+                    if !is_ctrl {
+                        failed_prompt = Some(e.to_string());
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(err_msg) = failed_prompt {
+            self.fail_refused_write("prompt", err_msg, now_unix_ms(), session, reg);
+            return;
+        }
+        if self.pending_stdin_writes.is_empty() && self.pending_close_stdin {
+            self.pending_close_stdin = false;
+            self.channel.close_stdin();
+        }
+        self.refresh_control_drain();
+    }
+
+    fn fail_refused_write(
+        &mut self,
+        kind: &str,
+        err_msg: String,
+        ts_ms: u64,
+        session: &Arc<Session>,
+        reg: &Registry,
+    ) {
+        self.pending_stdin_writes.clear();
+        self.pending_stdin_write_bytes = 0;
+        self.pending_close_stdin = false;
+        self.control_drain_active = false;
+        let notice = CanonicalEnvelope {
+            v: 1,
+            proto: "acp".into(),
+            ts_ms,
+            scope_id: None,
+            event: CanonicalEvent::Notice {
+                severity: "error".into(),
+                message: format!("{kind} write refused: {err_msg}; terminating session"),
+            },
+        };
+        let turn_end = CanonicalEnvelope {
+            v: 1,
+            proto: "acp".into(),
+            ts_ms,
+            scope_id: None,
+            event: CanonicalEvent::TurnEnd {
+                stop_reason: "write_refused".into(),
+                error: Some(err_msg),
+                error_kind: Some(TurnErrorKind::ProtocolFatal),
+                usage: None,
+            },
+        };
+        let mut buf = Vec::new();
+        for env in [&notice, &turn_end] {
+            if serde_json::to_writer(&mut buf, env).is_ok() {
+                buf.push(b'\n');
+            }
+        }
+        if !buf.is_empty() {
+            let mut log = session.log.lock().unwrap();
+            log.append(&buf);
+            log.flush();
+            session.hub.broadcast_output(&buf);
+        }
+        if session.on_turn(Event::TurnEnd("write_refused".into())) {
+            reg.notify();
+        }
+        if self.recovery.in_progress_turn {
+            self.recovery.in_progress_turn = false;
+            *session.turn_recovery.lock().unwrap() = self.recovery.clone();
+            reg.persist();
+        }
+        self.channel.close_stdin();
+        self.channel.terminate();
+    }
+
+    /// Yields active host-callback terminal pipe fds for polling on `out-mux-<k>`.
+    pub(crate) fn terminal_poll_fds(
+        &self,
+    ) -> impl Iterator<Item = (u64, std::os::fd::BorrowedFd<'_>)> + '_ {
+        self.terminals.iter().flat_map(|tm| tm.poll_fds())
+    }
+
+    /// Returns `true` when any host-callback terminal has a kill escalation timer or pending reap.
+    pub(crate) fn has_pending_terminal_timers(&self) -> bool {
+        self.terminals
+            .as_ref()
+            .is_some_and(crate::host_callbacks::TerminalManager::has_pending_timers)
+    }
+
+    /// Drains ready output bytes from the host-callback terminal pipe identified by `key`.
+    pub(crate) fn on_terminal_pipe_ready(&mut self, key: u64) {
+        if let Some(tm) = self.terminals.as_mut() {
+            tm.on_pipe_ready(key);
+        }
+    }
+
+    /// Polls `ExitsState` and kill escalation timers for host-callback terminals.
+    /// Enqueues resolved replies on `DriverMailbox::host_replies`; if saturated, delivers directly
+    /// to the driver on the owning shard so no reply is ever silently dropped.
+    pub(crate) fn poll_terminals(
+        &mut self,
+        session: &Arc<Session>,
+        reg: &Registry,
+        assign_lock: &AssignLocks,
+    ) {
+        let Some(tm) = self.terminals.as_mut() else {
+            return;
+        };
+        let resolved = tm.poll_exits(reg, std::time::Instant::now());
+        let mut direct_replies = Vec::new();
+        for (id, res) in resolved {
+            let reply = HostReply::Terminal { id, res };
+            if self.mailbox.push_host_reply(reply.clone()).is_err() {
+                direct_replies.push(reply);
+            }
+        }
+        if !direct_replies.is_empty() {
+            for reply in direct_replies {
+                self.driver.on_host_reply(reply, &mut self.actions_buf);
+            }
+            self.process_actions(session, reg, assign_lock);
+        }
+    }
+
+    fn shutdown_terminals(&mut self, reg: &Registry) -> Vec<HostReply> {
+        let Some(tm) = self.terminals.as_mut() else {
+            return Vec::new();
+        };
+        tm.shutdown_all(reg)
+            .into_iter()
+            .map(|(id, res)| HostReply::Terminal { id, res })
+            .collect()
+    }
+
     /// Runs `on_start` once on the owning shard thread immediately after registration.
     pub(crate) fn ensure_started(
         &mut self,
@@ -840,6 +1151,18 @@ impl DriverRuntime {
         // 1. Shutdown (highest priority, coalesced atomic).
         if self.mailbox.shutdown.swap(false, Ordering::AcqRel) && !self.shutdown_done {
             self.shutdown_done = true;
+            self.pending_stdin_writes.clear();
+            self.pending_stdin_write_bytes = 0;
+            self.pending_close_stdin = false;
+            self.control_drain_active = false;
+            // Set cancel=true BEFORE closing and draining `terminal_creates` so no worker past
+            // its final cancel check can push into an undrained queue.
+            let term_replies = self.shutdown_terminals(reg);
+            let dropped = self.mailbox.close_and_drain_terminal_creates();
+            drop(dropped);
+            for reply in term_replies {
+                self.driver.on_host_reply(reply, &mut self.actions_buf);
+            }
             self.driver.on_shutdown(&mut self.actions_buf);
             self.process_actions(session, reg, assign_lock);
         }
@@ -896,6 +1219,20 @@ impl DriverRuntime {
             }
         }
 
+        // 2a2. Async terminal/create completions from `"fs-callbacks"` (always drained so late
+        // SpawnedTerminals after shutdown drop and kill their groups immediately).
+        for outcome in self.mailbox.drain_terminal_creates() {
+            let reply = self
+                .terminals
+                .as_mut()
+                .and_then(|tm| tm.complete_create(outcome, reg));
+            if let Some((id, res)) = reply {
+                self.driver
+                    .on_host_reply(HostReply::Terminal { id, res }, &mut self.actions_buf);
+                self.process_actions(session, reg, assign_lock);
+            }
+        }
+
         // 2b. Host fs/terminal replies (never starved by full user commands).
         let replies: Vec<HostReply> = {
             let mut q = self.mailbox.host_replies.lock().unwrap();
@@ -945,7 +1282,9 @@ impl DriverRuntime {
         reg: &Registry,
         assign_lock: &AssignLocks,
     ) {
-        if self.shutdown_done {
+        self.refresh_control_drain();
+        if self.shutdown_done || !self.pending_stdin_writes.is_empty() || self.control_drain_active
+        {
             return;
         }
         let cmds: Vec<DriverCommand> = {
@@ -1028,8 +1367,17 @@ impl DriverRuntime {
                 assign_lock,
             );
         }
+        // Always cancel, close, and drain `terminal_creates` on EOF even if `shutdown_done` was
+        // already set, so late worker completions can never leak live children or ExitsState.
+        let _ = self.shutdown_terminals(reg);
+        let dropped = self.mailbox.close_and_drain_terminal_creates();
+        drop(dropped);
         if !self.shutdown_done {
             self.shutdown_done = true;
+            self.pending_stdin_writes.clear();
+            self.pending_stdin_write_bytes = 0;
+            self.pending_close_stdin = false;
+            self.control_drain_active = false;
             self.driver.on_shutdown(&mut self.actions_buf);
             self.process_actions(session, reg, assign_lock);
         }
@@ -1728,14 +2076,48 @@ impl DriverRuntime {
                         }
                     }
                     DriverAction::HostCall { id, req } => match req {
-                        HostCall::Terminal { .. } => {
-                            followup_replies.push(HostReply::Terminal {
-                                id,
-                                res: HostCallResult::Err {
-                                    code: -32601,
-                                    message: "terminal callbacks are not enabled yet".into(),
-                                },
-                            });
+                        HostCall::Terminal { method, params } => {
+                            if !self.enable_terminal_callbacks {
+                                followup_replies.push(HostReply::Terminal {
+                                    id,
+                                    res: HostCallResult::Err {
+                                        code: -32601,
+                                        message: "terminal callbacks are not enabled".into(),
+                                    },
+                                });
+                            } else if self.shutdown_done {
+                                followup_replies.push(HostReply::Terminal {
+                                    id,
+                                    res: HostCallResult::Err {
+                                        code: -32001,
+                                        message: "session is shutting down".into(),
+                                    },
+                                });
+                            } else if let Some(tm) = self.terminals.as_mut() {
+                                let res = tm.handle_call(
+                                    id,
+                                    &method,
+                                    &params,
+                                    reg,
+                                    &self.mailbox,
+                                    self.fs_workers.as_deref(),
+                                );
+                                if let Some(imm) = res.immediate {
+                                    followup_replies.push(HostReply::Terminal { id, res: imm });
+                                }
+                                for (wid, wres) in res.resolved_waiters {
+                                    followup_replies
+                                        .push(HostReply::Terminal { id: wid, res: wres });
+                                }
+                            } else {
+                                followup_replies.push(HostReply::Terminal {
+                                    id,
+                                    res: HostCallResult::Err {
+                                        code: -32601,
+                                        message: "terminal callbacks are not configured".into(),
+                                    },
+                                });
+                            }
                         }
                         HostCall::FsReadTextFile { .. } | HostCall::FsWriteTextFile { .. } => {
                             if self.in_flight_fs_calls >= MAX_CONCURRENT_FS_CALLS {
@@ -1840,17 +2222,87 @@ impl DriverRuntime {
         }
 
         // Non-log side effects outside `session.log`.
-        let mut refused_prompt_err: Option<String> = None;
+        self.flush_pending_stdin_writes(session, reg);
+        let mut refused_write_err: Option<(&'static str, String)> = None;
         for (bytes, is_control_reply) in stdin_writes {
             self.wire_ring.push(WireDir::Out, &bytes, ts_ms);
-            if let Err(e) = self.channel.write_stdin(&bytes, is_control_reply) {
-                dwarn!(
-                    "daemon",
-                    "{}: driver stdin write failed (control={is_control_reply}): {e}",
-                    session.name
-                );
-                if !is_control_reply {
-                    refused_prompt_err = Some(e.to_string());
+            if !self.pending_stdin_writes.is_empty() {
+                if self.pending_stdin_writes.len() >= MAX_PENDING_CONTROL_WRITES
+                    || self.pending_stdin_write_bytes.saturating_add(bytes.len())
+                        > MAX_PENDING_CONTROL_WRITE_BYTES
+                {
+                    let kind = if is_control_reply {
+                        "control reply"
+                    } else {
+                        "prompt"
+                    };
+                    refused_write_err =
+                        Some((kind, "pending control reply queue limit exceeded".into()));
+                    break;
+                }
+                self.pending_stdin_write_bytes =
+                    self.pending_stdin_write_bytes.saturating_add(bytes.len());
+                self.pending_stdin_writes.push_back(PendingStdinWrite {
+                    bytes,
+                    is_control_reply,
+                });
+            } else if is_control_reply {
+                match self.channel.write_stdin(&bytes, true) {
+                    Ok(()) => {
+                        self.note_control_write_sent(bytes.len());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if bytes.len() > MAX_PENDING_CONTROL_WRITE_BYTES {
+                            refused_write_err = Some((
+                                "control reply",
+                                format!("control reply exceeds queue limit: {e}"),
+                            ));
+                            break;
+                        }
+                        self.pending_stdin_write_bytes = bytes.len();
+                        self.pending_stdin_writes.push_back(PendingStdinWrite {
+                            bytes,
+                            is_control_reply: true,
+                        });
+                    }
+                    Err(e) => {
+                        dwarn!(
+                            "daemon",
+                            "{}: driver stdin write failed (control=true): {e}",
+                            session.name
+                        );
+                    }
+                }
+            } else {
+                self.refresh_control_drain();
+                match self.channel.write_stdin(&bytes, false) {
+                    Ok(()) => {}
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && self.control_drain_active =>
+                    {
+                        if bytes.len() > MAX_PENDING_CONTROL_WRITE_BYTES {
+                            refused_write_err = Some((
+                                "prompt",
+                                "pending control reply queue limit exceeded".into(),
+                            ));
+                            break;
+                        }
+                        self.pending_stdin_write_bytes = bytes.len();
+                        self.pending_stdin_writes.push_back(PendingStdinWrite {
+                            bytes,
+                            is_control_reply: false,
+                        });
+                    }
+                    Err(e) => {
+                        dwarn!(
+                            "daemon",
+                            "{}: driver stdin write failed (control=false): {e}",
+                            session.name
+                        );
+                        refused_write_err = Some(("prompt", e.to_string()));
+                        break;
+                    }
                 }
             }
         }
@@ -1868,57 +2320,18 @@ impl DriverRuntime {
                 reg.notify();
             }
         }
-        if let Some(err_msg) = refused_prompt_err {
-            let notice = CanonicalEnvelope {
-                v: 1,
-                proto: "acp".into(),
-                ts_ms,
-                scope_id: None,
-                event: CanonicalEvent::Notice {
-                    severity: "error".into(),
-                    message: format!("prompt write refused: {err_msg}; terminating session"),
-                },
-            };
-            let turn_end = CanonicalEnvelope {
-                v: 1,
-                proto: "acp".into(),
-                ts_ms,
-                scope_id: None,
-                event: CanonicalEvent::TurnEnd {
-                    stop_reason: "write_refused".into(),
-                    error: Some(err_msg),
-                    error_kind: Some(TurnErrorKind::ProtocolFatal),
-                    usage: None,
-                },
-            };
-            let mut buf = Vec::new();
-            for env in [&notice, &turn_end] {
-                if serde_json::to_writer(&mut buf, env).is_ok() {
-                    buf.push(b'\n');
-                }
-            }
-            if !buf.is_empty() {
-                let mut log = session.log.lock().unwrap();
-                log.append(&buf);
-                log.flush();
-                session.hub.broadcast_output(&buf);
-            }
-            if session.on_turn(Event::TurnEnd("write_refused".into())) {
-                reg.notify();
-            }
-            if self.recovery.in_progress_turn {
-                self.recovery.in_progress_turn = false;
-                *session.turn_recovery.lock().unwrap() = self.recovery.clone();
-                reg.persist();
-            }
-            self.channel.close_stdin();
-            self.channel.terminate();
+        if let Some((kind, err_msg)) = refused_write_err {
+            self.fail_refused_write(kind, err_msg, ts_ms, session, reg);
         }
         for sid in session_ids {
             record_agent_session_id(session, reg, assign_lock, sid);
         }
         if close_stdin {
-            self.channel.close_stdin();
+            if self.pending_stdin_writes.is_empty() {
+                self.channel.close_stdin();
+            } else {
+                self.pending_close_stdin = true;
+            }
         }
     }
 
@@ -2202,6 +2615,8 @@ mod tests {
             model_name: "gemini-2.5-pro".into(),
             fs_workers: None,
             fs_policy: None,
+            enable_terminal_callbacks: false,
+            sandbox_policy: None,
             wire_log_path: Some(home.join("s1.wire.jsonl")),
         });
         TestRuntime {
@@ -2286,6 +2701,8 @@ mod tests {
             model_name: String::new(),
             fs_workers: None,
             fs_policy: None,
+            enable_terminal_callbacks: false,
+            sandbox_policy: None,
             wire_log_path: None,
         });
         let assign_lock = AssignLocks::default();
@@ -3052,6 +3469,8 @@ mod tests {
             model_name: String::new(),
             fs_workers: Some(Arc::clone(&workers)),
             fs_policy: Some(FsPathPolicy::new(cwd.clone(), vec![], false)),
+            enable_terminal_callbacks: false,
+            sandbox_policy: None,
             wire_log_path: Some(home.join("s1.wire.jsonl")),
         });
         let assign_lock = AssignLocks::default();
@@ -3278,6 +3697,8 @@ mod tests {
             model_name: String::new(),
             fs_workers: Some(Arc::clone(&workers)),
             fs_policy: Some(FsPathPolicy::new(cwd, vec![], false)),
+            enable_terminal_callbacks: false,
+            sandbox_policy: None,
             wire_log_path: Some(home.join("s1.wire.jsonl")),
         });
         let assign_lock = AssignLocks::default();
@@ -3350,11 +3771,7 @@ mod tests {
 
     #[test]
     fn codex_app_server_driver_runtime_dedicated_pipe_handshake_turn_approval_and_usage() {
-        if std::process::Command::new("python3")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
+        if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
             eprintln!("python3 not installed, skipping codex driver_runtime pipe test");
             return;
         }
@@ -3488,6 +3905,8 @@ for line in sys.stdin:
             model_name: "gpt-5-codex".into(),
             fs_workers: None,
             fs_policy: None,
+            enable_terminal_callbacks: false,
+            sandbox_policy: None,
             wire_log_path: Some(home.join("cx1.wire.jsonl")),
         });
         let assign_lock = AssignLocks::default();
@@ -3607,6 +4026,8 @@ for line in sys.stdin:
             model_name: "gpt-5-codex".into(),
             fs_workers: Some(Arc::clone(&workers)),
             fs_policy: Some(FsPathPolicy::new(cwd, vec![], false)),
+            enable_terminal_callbacks: false,
+            sandbox_policy: None,
             wire_log_path: Some(wire_path.clone()),
         });
         let assign_lock = AssignLocks::default();
@@ -3769,6 +4190,8 @@ for line in sys.stdin:
             model_name: "gpt-5-codex".into(),
             fs_workers: None,
             fs_policy: None,
+            enable_terminal_callbacks: false,
+            sandbox_policy: None,
             wire_log_path: None,
         });
         let assign_lock = AssignLocks::default();
@@ -3804,6 +4227,859 @@ for line in sys.stdin:
             "unattended argv with spaces must AutoDeny: {log_text}"
         );
         child.kill();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn wire_ring_redacts_terminal_secrets_pem_and_skips_oversized_parse() {
+        let mut ring = WireRing::new(WIRE_RING_MAX_BYTES, WIRE_DISK_MAX_BYTES);
+        for (raw, leak) in [
+            (
+                br#"{"method":"terminal/create","params":{"env":[{"name":"PRIVATE_KEY","value":"pk-val-1"},{"name":"CREDENTIAL","value":"cred-val-2"},{"name":"AUTH_HEADER","value":"hdr-val-3"},{"name":"AUTH","value":"raw-auth-4"}]}}"#.as_slice(),
+                &["pk-val-1", "cred-val-2", "hdr-val-3", "raw-auth-4"][..],
+            ),
+            (
+                br#"{"AUTH_HEADER":"direct-auth-hdr","auth":"direct-auth-key","private_key":"direct-pk"}"#.as_slice(),
+                &["direct-auth-hdr", "direct-auth-key", "direct-pk"][..],
+            ),
+            (
+                br#"{"result":{"output":"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY-----"}}"#.as_slice(),
+                &["MIIEowIBAAKCAQEAsecret"][..],
+            ),
+            (
+                br#"{"result":{"output":"-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEsecret\n-----END OPENSSH PRIVATE KEY-----"}}"#.as_slice(),
+                &["b3BlbnNzaC1rZXktdjEsecret"][..],
+            ),
+        ] {
+            ring.push(WireDir::In, raw, 100);
+            let txt = String::from_utf8_lossy(&ring.frames().back().unwrap().payload);
+            for secret in leak {
+                assert!(!txt.contains(secret), "secret {secret} leaked in {txt}");
+            }
+            assert!(txt.contains("[REDACTED]"), "missing marker in {txt}");
+        }
+
+        // Preserve method="authenticate" while redacting params, and preserve "Author: Alice".
+        ring.push(
+            WireDir::Out,
+            br#"{"method":"authenticate","params":{"token":"tok-9"}}"#,
+            101,
+        );
+        let auth_txt = String::from_utf8_lossy(&ring.frames().back().unwrap().payload);
+        assert!(
+            auth_txt.contains(r#""method":"authenticate""#),
+            "{auth_txt}"
+        );
+        assert!(!auth_txt.contains("tok-9"), "{auth_txt}");
+
+        ring.push(
+            WireDir::In,
+            br#"{"result":{"output":"Author: Alice"}}"#,
+            102,
+        );
+        let author_txt = String::from_utf8_lossy(&ring.frames().back().unwrap().payload);
+        assert!(
+            author_txt.contains("Author: Alice"),
+            "ordinary prose must not be redacted: {author_txt}"
+        );
+
+        // Oversized (> 256 KiB) frames short-circuit before scanning/parsing/redacting.
+        let mut huge = Vec::with_capacity(WIRE_RING_MAX_BYTES + 2048);
+        huge.extend_from_slice(br#"{"PRIVATE_KEY":"supersecret-huge","pad":""#);
+        huge.resize(WIRE_RING_MAX_BYTES + 1024, b'X');
+        huge.extend_from_slice(br#""}"#);
+        ring.push(WireDir::Out, &huge, 103);
+        let huge_txt = String::from_utf8_lossy(&ring.frames().back().unwrap().payload);
+        assert!(
+            huge_txt.starts_with("[truncated frame: "),
+            "expected truncated placeholder: {huge_txt}"
+        );
+        assert!(!huge_txt.contains("supersecret-huge"));
+        assert!(!huge_txt.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn driver_runtime_queues_and_flushes_refused_control_replies_in_fifo_order() {
+        let home = temp_home("ctrl-fifo");
+        let cwd = home.join("work");
+        let out_file = home.join("received.log");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mgr = crate::manager::Manager::new(home.clone(), std::process::id() as i32);
+        mgr.start_background_tasks();
+        let reg = mgr.reg.clone();
+        let assign_lock = AssignLocks::default();
+
+        // 1. Non-reading child: refused control replies queue in FIFO order, and overflow fails
+        // the session cleanly instead of silently dropping replies.
+        let child = PtyChild::spawn_pipes(
+            "sleep 60",
+            &cwd.to_string_lossy(),
+            &Default::default(),
+            |_| {},
+        )
+        .unwrap();
+        let mb = Arc::new(DriverMailbox::new());
+        let sess = Arc::new(Session {
+            headless: true,
+            driver_mailbox: Some(Arc::clone(&mb)),
+            ..Session::new(
+                "cf-over",
+                "acp",
+                "sleep 60",
+                SessionInfo::default(),
+                Some(Arc::clone(&child)),
+                &home,
+            )
+        });
+        struct NoopDriver;
+        impl SessionDriver for NoopDriver {
+            fn on_start(&mut self, _ctx: &StartContext, _out: &mut Vec<DriverAction>) {}
+            fn on_stdout(&mut self, _chunk: &[u8], _out: &mut Vec<DriverAction>) {}
+            fn on_tick(&mut self, _now_ms: u64, _out: &mut Vec<DriverAction>) {}
+            fn on_command(&mut self, _cmd: DriverCommand, _out: &mut Vec<DriverAction>) {}
+            fn on_host_reply(&mut self, _reply: HostReply, _out: &mut Vec<DriverAction>) {}
+            fn on_shutdown(&mut self, _out: &mut Vec<DriverAction>) {}
+        }
+        let mut rt = DriverRuntime::new(DriverRuntimeInit {
+            driver: Box::new(NoopDriver),
+            channel: SessionChannel::DedicatedPipe(Arc::clone(&child)),
+            mailbox: Arc::clone(&mb),
+            start_ctx: StartContext::default(),
+            policy_ctx: PolicyContext::default(),
+            pricing: PricingCatalog::default(),
+            max_usd: None,
+            model_name: String::new(),
+            fs_workers: None,
+            fs_policy: None,
+            enable_terminal_callbacks: false,
+            sandbox_policy: None,
+            wire_log_path: None,
+        });
+        // Use chunks larger than the kernel pipe buffer (~64 KiB) so `input-mux` cannot drain
+        // enough room to absorb queued replies on the next pass.
+        let filler = vec![b'F'; crate::input::MAX_QUEUED_INPUT];
+        rt.actions_buf.push(DriverAction::WriteStdin {
+            bytes: filler,
+            is_control_reply: true,
+        });
+        let mut first = b"FIRST:".to_vec();
+        first.resize(128 << 10, b'1');
+        let mut second = b"SECOND:".to_vec();
+        second.resize(128 << 10, b'2');
+        rt.actions_buf.push(DriverAction::WriteStdin {
+            bytes: first.clone(),
+            is_control_reply: true,
+        });
+        rt.actions_buf.push(DriverAction::WriteStdin {
+            bytes: second.clone(),
+            is_control_reply: true,
+        });
+        rt.process_actions(&sess, &reg, &assign_lock);
+        assert!(rt.has_pending_stdin_writes());
+        assert_eq!(rt.pending_stdin_writes[0].bytes, first);
+        assert_eq!(rt.pending_stdin_writes[1].bytes, second);
+
+        for _ in 0..MAX_PENDING_CONTROL_WRITES {
+            rt.actions_buf.push(DriverAction::WriteStdin {
+                bytes: vec![b'X'; 128 << 10],
+                is_control_reply: true,
+            });
+        }
+        rt.process_actions(&sess, &reg, &assign_lock);
+        assert!(!rt.has_pending_stdin_writes());
+        let log_txt = String::from_utf8_lossy(&sess.log.lock().unwrap().tail(16384)).into_owned();
+        assert!(
+            log_txt.contains("control reply write refused"),
+            "queue overflow must fail wedged session cleanly: {log_txt}"
+        );
+        child.kill();
+
+        // 2. Delayed reader: initial tiny reply + 4 MiB+ reply + trailing release reply all arrive
+        // in strict FIFO order after retrying backpressure.
+        if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_ok() {
+            let cmd = format!(
+                "python3 -c \"import sys, time; time.sleep(0.15); out=open('{}','wb'); [out.write((str(len(line))+':'+line[:12].decode()+':'+line[-6:].decode()).encode()) for line in sys.stdin.buffer]; out.close()\"",
+                out_file.display()
+            );
+            let reader_child =
+                PtyChild::spawn_pipes(&cmd, &cwd.to_string_lossy(), &Default::default(), |_| {})
+                    .unwrap();
+            let mb2 = Arc::new(DriverMailbox::new());
+            let sess2 = Arc::new(Session {
+                headless: true,
+                driver_mailbox: Some(Arc::clone(&mb2)),
+                ..Session::new(
+                    "cf-drain",
+                    "acp",
+                    "python3",
+                    SessionInfo::default(),
+                    Some(Arc::clone(&reader_child)),
+                    &home,
+                )
+            });
+            let mut rt2 = DriverRuntime::new(DriverRuntimeInit {
+                driver: Box::new(NoopDriver),
+                channel: SessionChannel::DedicatedPipe(Arc::clone(&reader_child)),
+                mailbox: Arc::clone(&mb2),
+                start_ctx: StartContext::default(),
+                policy_ctx: PolicyContext::default(),
+                pricing: PricingCatalog::default(),
+                max_usd: None,
+                model_name: String::new(),
+                fs_workers: None,
+                fs_policy: None,
+                enable_terminal_callbacks: false,
+                sandbox_policy: None,
+                wire_log_path: None,
+            });
+            let mut big = b"BIG:".to_vec();
+            big.resize(crate::input::MAX_QUEUED_INPUT + 128, b'A');
+            big.extend_from_slice(b":END!\n");
+            let big_len = big.len();
+            rt2.actions_buf.push(DriverAction::WriteStdin {
+                bytes: b"TINY:FIRST!\n".to_vec(),
+                is_control_reply: true,
+            });
+            rt2.actions_buf.push(DriverAction::WriteStdin {
+                bytes: big,
+                is_control_reply: true,
+            });
+            rt2.actions_buf.push(DriverAction::WriteStdin {
+                bytes: b"REL:RELEASE\n".to_vec(),
+                is_control_reply: true,
+            });
+            rt2.actions_buf.push(DriverAction::CloseStdin);
+            rt2.process_actions(&sess2, &reg, &assign_lock);
+            assert!(
+                rt2.has_pending_stdin_writes(),
+                "4 MiB+ reply after non-empty queue must be queued for retry"
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while rt2.has_pending_stdin_writes() {
+                rt2.flush_pending_stdin_writes(&sess2, &reg);
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "queued control replies did not drain"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(reg
+                .wait_exit(reader_child.pid, std::time::Duration::from_secs(5))
+                .is_some());
+            let received = std::fs::read_to_string(&out_file).unwrap();
+            let expected = format!(
+                "12:TINY:FIRST!\n:IRST!\n{big_len}:BIG:AAAAAAAA::END!\n12:REL:RELEASE\n:LEASE\n"
+            );
+            assert_eq!(
+                received, expected,
+                "replies must arrive intact in FIFO order"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn driver_runtime_terminal_gating_saturation_fallback_and_shutdown() {
+        use protoagent_core::driver::HostCallId;
+        let home = temp_home("term-rt");
+        let cwd = home.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mgr = crate::manager::Manager::new(home.clone(), std::process::id() as i32);
+        mgr.start_background_tasks();
+        let reg = mgr.reg.clone();
+        let assign_lock = AssignLocks::default();
+
+        // 1. Disabled gating returns -32601.
+        let child_dis =
+            PtyChild::spawn_pipes("cat", &cwd.to_string_lossy(), &Default::default(), |_| {})
+                .unwrap();
+        let mb_dis = Arc::new(DriverMailbox::new());
+        let sess_dis = Arc::new(Session {
+            headless: true,
+            driver_mailbox: Some(Arc::clone(&mb_dis)),
+            ..Session::new(
+                "t-dis",
+                "acp",
+                "cat",
+                SessionInfo::default(),
+                Some(Arc::clone(&child_dis)),
+                &home,
+            )
+        });
+        let seen_dis = Arc::new(Mutex::new(Vec::new()));
+        struct CaptureReplies {
+            seen: Arc<Mutex<Vec<HostReply>>>,
+            init: Arc<Mutex<Vec<DriverAction>>>,
+        }
+        impl SessionDriver for CaptureReplies {
+            fn on_start(&mut self, _ctx: &StartContext, out: &mut Vec<DriverAction>) {
+                out.extend(self.init.lock().unwrap().drain(..));
+            }
+            fn on_stdout(&mut self, _chunk: &[u8], _out: &mut Vec<DriverAction>) {}
+            fn on_tick(&mut self, _now_ms: u64, _out: &mut Vec<DriverAction>) {}
+            fn on_command(&mut self, _cmd: DriverCommand, _out: &mut Vec<DriverAction>) {}
+            fn on_host_reply(&mut self, reply: HostReply, _out: &mut Vec<DriverAction>) {
+                self.seen.lock().unwrap().push(reply);
+            }
+            fn on_shutdown(&mut self, _out: &mut Vec<DriverAction>) {}
+        }
+        let mut rt_dis = DriverRuntime::new(DriverRuntimeInit {
+            driver: Box::new(CaptureReplies {
+                seen: Arc::clone(&seen_dis),
+                init: Arc::new(Mutex::new(vec![DriverAction::HostCall {
+                    id: HostCallId(1),
+                    req: HostCall::Terminal {
+                        method: "terminal/create".into(),
+                        params: serde_json::json!({ "command": "true" }),
+                    },
+                }])),
+            }),
+            channel: SessionChannel::DedicatedPipe(Arc::clone(&child_dis)),
+            mailbox: Arc::clone(&mb_dis),
+            start_ctx: StartContext::default(),
+            policy_ctx: PolicyContext::default(),
+            pricing: PricingCatalog::default(),
+            max_usd: None,
+            model_name: String::new(),
+            fs_workers: None,
+            fs_policy: Some(FsPathPolicy::new(cwd.clone(), vec![], false)),
+            enable_terminal_callbacks: false,
+            sandbox_policy: None,
+            wire_log_path: None,
+        });
+        rt_dis.ensure_started(&sess_dis, &reg, &assign_lock);
+        assert!(matches!(
+            seen_dis.lock().unwrap().as_slice(),
+            [HostReply::Terminal {
+                id: HostCallId(1),
+                res: HostCallResult::Err { code: -32601, .. }
+            }]
+        ));
+        child_dis.kill();
+
+        // 2. Enabled: saturation of DriverMailbox::host_replies falls back to direct delivery
+        // (zero silent drop), and shutdown cleans up running terminals.
+        let child =
+            PtyChild::spawn_pipes("cat", &cwd.to_string_lossy(), &Default::default(), |_| {})
+                .unwrap();
+        let mb = Arc::new(DriverMailbox::new());
+        let sess = Arc::new(Session {
+            headless: true,
+            driver_mailbox: Some(Arc::clone(&mb)),
+            ..Session::new(
+                "t-en",
+                "acp",
+                "cat",
+                SessionInfo::default(),
+                Some(Arc::clone(&child)),
+                &home,
+            )
+        });
+        let blobs = Arc::new(crate::blobs::BlobStore::new(home.join("logs")));
+        let workers = Arc::new(FsWorkers::spawn(blobs, Arc::new(HashSet::new)).unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = DriverRuntime::new(DriverRuntimeInit {
+            driver: Box::new(CaptureReplies {
+                seen: Arc::clone(&seen),
+                init: Arc::new(Mutex::new(vec![DriverAction::HostCall {
+                    id: HostCallId(10),
+                    req: HostCall::Terminal {
+                        method: "terminal/create".into(),
+                        params: serde_json::json!({ "command": "sh", "args": ["-c", "exit 5"] }),
+                    },
+                }])),
+            }),
+            channel: SessionChannel::DedicatedPipe(Arc::clone(&child)),
+            mailbox: Arc::clone(&mb),
+            start_ctx: StartContext::default(),
+            policy_ctx: PolicyContext::default(),
+            pricing: PricingCatalog::default(),
+            max_usd: None,
+            model_name: String::new(),
+            fs_workers: Some(workers),
+            fs_policy: Some(FsPathPolicy::new(cwd.clone(), vec![], false)),
+            enable_terminal_callbacks: true,
+            sandbox_policy: None,
+            wire_log_path: None,
+        });
+        rt.ensure_started(&sess, &reg, &assign_lock);
+        let wait_create_reply = |rt: &mut DriverRuntime,
+                                 seen: &Arc<Mutex<Vec<HostReply>>>,
+                                 want: HostCallId|
+         -> String {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                rt.drain_high_priority(&sess, &reg, &assign_lock);
+                let found = {
+                    let mut guard = seen.lock().unwrap();
+                    guard
+                        .iter()
+                        .position(|r| matches!(r, HostReply::Terminal { id, .. } if *id == want))
+                        .map(|idx| guard.remove(idx))
+                };
+                if let Some(reply) = found {
+                    return match reply {
+                        HostReply::Terminal {
+                            id,
+                            res: HostCallResult::Ok(v),
+                        } if id == want => v["terminalId"].as_str().unwrap().to_string(),
+                        other => panic!("unexpected create reply: {other:?}"),
+                    };
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for async create reply {want:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let tid = wait_create_reply(&mut rt, &seen, HostCallId(10));
+        let pid = rt.terminals.as_ref().unwrap().terminal_pid(&tid).unwrap();
+        rt.actions_buf.push(DriverAction::HostCall {
+            id: HostCallId(11),
+            req: HostCall::Terminal {
+                method: "terminal/wait_for_exit".into(),
+                params: serde_json::json!({ "terminalId": tid }),
+            },
+        });
+        rt.process_actions(&sess, &reg, &assign_lock);
+
+        // Fill host_replies to capacity before polling exit.
+        for i in 0..MAX_INFLIGHT_HOST_CALLS {
+            mb.push_host_reply(HostReply::Terminal {
+                id: HostCallId(500 + i as u64),
+                res: HostCallResult::Ok(serde_json::json!({})),
+            })
+            .unwrap();
+        }
+        assert!(reg
+            .wait_exit(pid, std::time::Duration::from_secs(5))
+            .is_some());
+        rt.poll_terminals(&sess, &reg, &assign_lock);
+        assert!(
+            seen.lock().unwrap().iter().any(|r| matches!(
+                r,
+                HostReply::Terminal {
+                    id: HostCallId(11),
+                    res: HostCallResult::Ok(v)
+                } if v["exitCode"] == 5
+            )),
+            "saturated host_replies must fall back to direct delivery without dropping exit"
+        );
+        // Drain dummy items and verify shutdown cleans up active terminal.
+        mb.host_replies.lock().unwrap().clear();
+        rt.actions_buf.push(DriverAction::HostCall {
+            id: HostCallId(12),
+            req: HostCall::Terminal {
+                method: "terminal/create".into(),
+                params: serde_json::json!({ "command": "sleep", "args": ["60"] }),
+            },
+        });
+        rt.process_actions(&sess, &reg, &assign_lock);
+        let tid2 = wait_create_reply(&mut rt, &seen, HostCallId(12));
+        let pid2 = rt.terminals.as_ref().unwrap().terminal_pid(&tid2).unwrap();
+        mb.request_shutdown();
+        rt.drain_high_priority(&sess, &reg, &assign_lock);
+        assert_eq!(rt.terminals.as_ref().unwrap().active_len(), 0);
+        assert!(reg
+            .wait_exit(pid2, std::time::Duration::from_secs(2))
+            .is_some());
+        child.kill();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn driver_runtime_eof_closes_terminal_creates_and_drops_late_spawned_process() {
+        use protoagent_core::driver::HostCallId;
+        let home = temp_home("eof-close");
+        let cwd = home.join("work");
+        let pid_file = cwd.join("late.pid");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mgr = crate::manager::Manager::new(home.clone(), std::process::id() as i32);
+        mgr.start_background_tasks();
+        let reg = mgr.reg.clone();
+        let assign_lock = AssignLocks::default();
+
+        struct NoopDriver;
+        impl SessionDriver for NoopDriver {
+            fn on_start(&mut self, _ctx: &StartContext, _out: &mut Vec<DriverAction>) {}
+            fn on_stdout(&mut self, _chunk: &[u8], _out: &mut Vec<DriverAction>) {}
+            fn on_tick(&mut self, _now_ms: u64, _out: &mut Vec<DriverAction>) {}
+            fn on_command(&mut self, _cmd: DriverCommand, _out: &mut Vec<DriverAction>) {}
+            fn on_host_reply(&mut self, _reply: HostReply, _out: &mut Vec<DriverAction>) {}
+            fn on_shutdown(&mut self, _out: &mut Vec<DriverAction>) {}
+        }
+
+        // 1. After on_eof (including when shutdown_done was already true), terminal_creates is
+        // closed so a late push returns Err and dropping it kills + reaps the child.
+        let child =
+            PtyChild::spawn_pipes("cat", &cwd.to_string_lossy(), &Default::default(), |_| {})
+                .unwrap();
+        let mb = Arc::new(DriverMailbox::new());
+        let sess = Arc::new(Session {
+            headless: true,
+            driver_mailbox: Some(Arc::clone(&mb)),
+            ..Session::new(
+                "eof-late",
+                "acp",
+                "cat",
+                SessionInfo::default(),
+                Some(Arc::clone(&child)),
+                &home,
+            )
+        });
+        let mut rt = DriverRuntime::new(DriverRuntimeInit {
+            driver: Box::new(NoopDriver),
+            channel: SessionChannel::DedicatedPipe(Arc::clone(&child)),
+            mailbox: Arc::clone(&mb),
+            start_ctx: StartContext::default(),
+            policy_ctx: PolicyContext::default(),
+            pricing: PricingCatalog::default(),
+            max_usd: None,
+            model_name: String::new(),
+            fs_workers: None,
+            fs_policy: Some(FsPathPolicy::new(cwd.clone(), vec![], false)),
+            enable_terminal_callbacks: true,
+            sandbox_policy: None,
+            wire_log_path: None,
+        });
+        // Trigger shutdown_done first, then EOF, proving EOF still closes & drains unconditionally.
+        mb.request_shutdown();
+        rt.drain_high_priority(&sess, &reg, &assign_lock);
+        assert!(rt.is_shutdown_done());
+        rt.on_eof(&sess, &reg, &assign_lock);
+
+        let temp_mb = Arc::new(DriverMailbox::new());
+        let job = crate::host_callbacks::TerminalCreateJob {
+            id: HostCallId(77),
+            terminal_key: 1,
+            params: serde_json::json!({
+                "command": "sh",
+                "args": ["-c", format!("echo $$ > '{}'; exec sleep 60", pid_file.display())],
+            }),
+            fs_policy: FsPathPolicy::new(cwd.clone(), vec![], false),
+            sandbox_policy: None,
+            reg: reg.clone(),
+            mailbox: Arc::clone(&temp_mb),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        crate::host_callbacks::run_terminal_create_job(job);
+        let outcome = temp_mb.drain_terminal_creates().pop().expect("spawned");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !pid_file.exists() {
+            assert!(std::time::Instant::now() < deadline, "pid file not written");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let late_pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let rejected = mb
+            .push_terminal_create(outcome)
+            .expect_err("closed mailbox must reject late terminal/create");
+        drop(rejected);
+        assert!(reg
+            .wait_exit(late_pid, std::time::Duration::from_secs(2))
+            .is_some());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while protoagent_sys::proc_info(late_pid).is_some() {
+            assert!(std::time::Instant::now() < deadline, "late pid leaked");
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        child.kill();
+
+        // 2. Concurrent stress loop: racing real FsWorkers terminal/create against on_eof strands
+        // zero processes.
+        let pids_dir = cwd.join("race_pids");
+        std::fs::create_dir_all(&pids_dir).unwrap();
+        let blobs = Arc::new(crate::blobs::BlobStore::new(home.join("logs")));
+        let workers = Arc::new(FsWorkers::spawn(blobs, Arc::new(HashSet::new)).unwrap());
+        for i in 0..30 {
+            let c =
+                PtyChild::spawn_pipes("cat", &cwd.to_string_lossy(), &Default::default(), |_| {})
+                    .unwrap();
+            let mb_r = Arc::new(DriverMailbox::new());
+            let sess_r = Arc::new(Session {
+                headless: true,
+                driver_mailbox: Some(Arc::clone(&mb_r)),
+                ..Session::new(
+                    &format!("eof-race-{i}"),
+                    "acp",
+                    "cat",
+                    SessionInfo::default(),
+                    Some(Arc::clone(&c)),
+                    &home,
+                )
+            });
+            let mut rt_r = DriverRuntime::new(DriverRuntimeInit {
+                driver: Box::new(NoopDriver),
+                channel: SessionChannel::DedicatedPipe(Arc::clone(&c)),
+                mailbox: Arc::clone(&mb_r),
+                start_ctx: StartContext::default(),
+                policy_ctx: PolicyContext::default(),
+                pricing: PricingCatalog::default(),
+                max_usd: None,
+                model_name: String::new(),
+                fs_workers: Some(Arc::clone(&workers)),
+                fs_policy: Some(FsPathPolicy::new(cwd.clone(), vec![], false)),
+                enable_terminal_callbacks: true,
+                sandbox_policy: None,
+                wire_log_path: None,
+            });
+            let pf = pids_dir.join(format!("p{i}.pid"));
+            rt_r.actions_buf.push(DriverAction::HostCall {
+                id: HostCallId(1),
+                req: HostCall::Terminal {
+                    method: "terminal/create".into(),
+                    params: serde_json::json!({
+                        "command": "sh",
+                        "args": ["-c", format!("echo $$ > '{}'; exec sleep 60", pf.display())],
+                    }),
+                },
+            });
+            rt_r.process_actions(&sess_r, &reg, &assign_lock);
+            rt_r.on_eof(&sess_r, &reg, &assign_lock);
+            c.kill();
+        }
+        drop(workers); // joins all fs-callbacks workers
+        if let Ok(entries) = std::fs::read_dir(&pids_dir) {
+            for ent in entries.flatten() {
+                if let Ok(text) = std::fs::read_to_string(ent.path()) {
+                    if let Ok(pid) = text.trim().parse::<i32>() {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(2);
+                        while protoagent_sys::proc_info(pid).is_some() {
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "raced pid {pid} stranded after EOF"
+                            );
+                            std::thread::sleep(std::time::Duration::from_millis(15));
+                        }
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn driver_runtime_defers_commands_and_queues_non_control_writes_during_control_drain() {
+        if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+            eprintln!("python3 not installed, skipping non-control write deferral test");
+            return;
+        }
+        let home = temp_home("defer-nonctrl");
+        let cwd = home.join("work");
+        let out_file = home.join("received.log");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mgr = crate::manager::Manager::new(home.clone(), std::process::id() as i32);
+        mgr.start_background_tasks();
+        let reg = mgr.reg.clone();
+        let assign_lock = AssignLocks::default();
+
+        let cmd = format!(
+            "python3 -c \"import sys, time; time.sleep(0.15); out=open('{}','wb'); [out.write((str(len(line))+':'+line[:12].decode()+':'+line[-6:].decode()).encode()) for line in sys.stdin.buffer]; out.close()\"",
+            out_file.display()
+        );
+        let child =
+            PtyChild::spawn_pipes(&cmd, &cwd.to_string_lossy(), &Default::default(), |_| {})
+                .unwrap();
+        let mb = Arc::new(DriverMailbox::new());
+        let sess = Arc::new(Session {
+            headless: true,
+            driver_mailbox: Some(Arc::clone(&mb)),
+            ..Session::new(
+                "defer-nc",
+                "acp",
+                "python3",
+                SessionInfo::default(),
+                Some(Arc::clone(&child)),
+                &home,
+            )
+        });
+        struct PromptEchoDriver;
+        impl SessionDriver for PromptEchoDriver {
+            fn on_start(&mut self, _ctx: &StartContext, _out: &mut Vec<DriverAction>) {}
+            fn on_stdout(&mut self, _chunk: &[u8], _out: &mut Vec<DriverAction>) {}
+            fn on_tick(&mut self, _now_ms: u64, _out: &mut Vec<DriverAction>) {}
+            fn on_command(&mut self, cmd: DriverCommand, out: &mut Vec<DriverAction>) {
+                if let DriverCommand::Prompt { text, .. } = cmd {
+                    out.push(DriverAction::WriteStdin {
+                        bytes: format!("CMD:{text}\n").into_bytes(),
+                        is_control_reply: false,
+                    });
+                    out.push(DriverAction::CloseStdin);
+                }
+            }
+            fn on_host_reply(&mut self, _reply: HostReply, _out: &mut Vec<DriverAction>) {}
+            fn on_shutdown(&mut self, _out: &mut Vec<DriverAction>) {}
+        }
+        let mut rt = DriverRuntime::new(DriverRuntimeInit {
+            driver: Box::new(PromptEchoDriver),
+            channel: SessionChannel::DedicatedPipe(Arc::clone(&child)),
+            mailbox: Arc::clone(&mb),
+            start_ctx: StartContext::default(),
+            policy_ctx: PolicyContext::default(),
+            pricing: PricingCatalog::default(),
+            max_usd: None,
+            model_name: String::new(),
+            fs_workers: None,
+            fs_policy: None,
+            enable_terminal_callbacks: false,
+            sandbox_policy: None,
+            wire_log_path: None,
+        });
+
+        let mut big = b"BIG:".to_vec();
+        big.resize(crate::input::MAX_QUEUED_INPUT + 128, b'A');
+        big.extend_from_slice(b":END!\n");
+        let big_len = big.len();
+        rt.actions_buf.push(DriverAction::WriteStdin {
+            bytes: b"TINY:FIRST!\n".to_vec(),
+            is_control_reply: true,
+        });
+        rt.actions_buf.push(DriverAction::WriteStdin {
+            bytes: big,
+            is_control_reply: true,
+        });
+        rt.process_actions(&sess, &reg, &assign_lock);
+        assert!(rt.has_pending_stdin_writes());
+
+        // (a) drain_commands must defer queued prompts while control replies drain.
+        mb.push_command(DriverCommand::Prompt {
+            text: "PROMPT1".into(),
+            images: Vec::new(),
+        })
+        .unwrap();
+        rt.drain_commands(&sess, &reg, &assign_lock);
+        assert_eq!(mb.commands.lock().unwrap().len(), 1);
+
+        // (b) direct non-control WriteStdin during control drain queues behind it without killing.
+        rt.actions_buf.push(DriverAction::WriteStdin {
+            bytes: b"NONCTRL:MID\n".to_vec(),
+            is_control_reply: false,
+        });
+        rt.actions_buf.push(DriverAction::WriteStdin {
+            bytes: b"REL:LAST!!!\n".to_vec(),
+            is_control_reply: true,
+        });
+        rt.process_actions(&sess, &reg, &assign_lock);
+        assert!(rt.has_pending_stdin_writes());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while rt.has_pending_stdin_writes() {
+            rt.flush_pending_stdin_writes(&sess, &reg);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pending stdin writes did not drain"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        rt.drain_commands(&sess, &reg, &assign_lock);
+        assert!(reg
+            .wait_exit(child.pid, std::time::Duration::from_secs(5))
+            .is_some());
+        let log_txt = String::from_utf8_lossy(&sess.log.lock().unwrap().tail(16384)).into_owned();
+        assert!(
+            !log_txt.contains("write_refused"),
+            "healthy session must not be terminated during control drain: {log_txt}"
+        );
+        let received = std::fs::read_to_string(&out_file).unwrap();
+        let expected = format!(
+            "12:TINY:FIRST!\n:IRST!\n{big_len}:BIG:AAAAAAAA::END!\n12:NONCTRL:MID\n:L:MID\n12:REL:LAST!!!\n:ST!!!\n12:CMD:PROMPT1\n:OMPT1\n"
+        );
+        assert_eq!(received, expected, "all writes must arrive in FIFO order");
+
+        // Case 2: Single 4 MiB control reply written directly into an empty InputQueue (so
+        // `pending_stdin_writes` stays empty while `control_drain_active` is true).
+        let out_file2 = home.join("received2.log");
+        let cmd2 = format!(
+            "python3 -c \"import sys, time; time.sleep(0.15); out=open('{}','wb'); [out.write((str(len(line))+':'+line[:12].decode()+':'+line[-6:].decode()).encode()) for line in sys.stdin.buffer]; out.close()\"",
+            out_file2.display()
+        );
+        let child2 =
+            PtyChild::spawn_pipes(&cmd2, &cwd.to_string_lossy(), &Default::default(), |_| {})
+                .unwrap();
+        let mb2 = Arc::new(DriverMailbox::new());
+        let sess2 = Arc::new(Session {
+            headless: true,
+            driver_mailbox: Some(Arc::clone(&mb2)),
+            ..Session::new(
+                "defer-nc2",
+                "acp",
+                "python3",
+                SessionInfo::default(),
+                Some(Arc::clone(&child2)),
+                &home,
+            )
+        });
+        let mut rt2 = DriverRuntime::new(DriverRuntimeInit {
+            driver: Box::new(PromptEchoDriver),
+            channel: SessionChannel::DedicatedPipe(Arc::clone(&child2)),
+            mailbox: Arc::clone(&mb2),
+            start_ctx: StartContext::default(),
+            policy_ctx: PolicyContext::default(),
+            pricing: PricingCatalog::default(),
+            max_usd: None,
+            model_name: String::new(),
+            fs_workers: None,
+            fs_policy: None,
+            enable_terminal_callbacks: false,
+            sandbox_policy: None,
+            wire_log_path: None,
+        });
+        let mut solo = b"SOLO:".to_vec();
+        solo.resize(crate::input::MAX_QUEUED_INPUT + 128, b'S');
+        solo.extend_from_slice(b":END!\n");
+        let solo_len = solo.len();
+        rt2.actions_buf.push(DriverAction::WriteStdin {
+            bytes: solo,
+            is_control_reply: true,
+        });
+        rt2.process_actions(&sess2, &reg, &assign_lock);
+        assert!(rt2.pending_stdin_writes.is_empty());
+        assert!(rt2.control_drain_active);
+        assert!(rt2.has_pending_stdin_writes());
+
+        mb2.push_command(DriverCommand::Prompt {
+            text: "PROMPT2".into(),
+            images: Vec::new(),
+        })
+        .unwrap();
+        rt2.drain_commands(&sess2, &reg, &assign_lock);
+        assert_eq!(mb2.commands.lock().unwrap().len(), 1);
+
+        rt2.actions_buf.push(DriverAction::WriteStdin {
+            bytes: b"NONCTRL:SOL\n".to_vec(),
+            is_control_reply: false,
+        });
+        rt2.process_actions(&sess2, &reg, &assign_lock);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while rt2.has_pending_stdin_writes() {
+            rt2.flush_pending_stdin_writes(&sess2, &reg);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pending solo drain did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        rt2.drain_commands(&sess2, &reg, &assign_lock);
+        assert!(!rt2.control_drain_active);
+        assert!(reg
+            .wait_exit(child2.pid, std::time::Duration::from_secs(5))
+            .is_some());
+        let log_txt2 = String::from_utf8_lossy(&sess2.log.lock().unwrap().tail(16384)).into_owned();
+        assert!(
+            !log_txt2.contains("write_refused"),
+            "healthy session must not fail during solo 4 MiB control drain: {log_txt2}"
+        );
+        let received2 = std::fs::read_to_string(&out_file2).unwrap();
+        let expected2 = format!(
+            "{solo_len}:SOLO:SSSSSSS::END!\n12:NONCTRL:SOL\n:L:SOL\n12:CMD:PROMPT2\n:OMPT2\n"
+        );
+        assert_eq!(received2, expected2, "solo drain writes must stay FIFO");
         let _ = std::fs::remove_dir_all(&home);
     }
 }

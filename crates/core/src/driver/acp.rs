@@ -9,8 +9,8 @@ use crate::driver::common::{
     BlobSpillPolicy, LineSplitter, RpcCorrelationTable, SplitEvent, TurnFingerprinter,
 };
 use crate::driver::{
-    DriverAction, DriverCommand, HostReply, SessionDriver, SpillId, StartContext, TurnSignal,
-    MAX_INFLIGHT_RPC, MAX_PENDING_PROMPTS,
+    DriverAction, DriverCommand, HostCall, HostCallId, HostCallResult, HostReply, SessionDriver,
+    SpillId, StartContext, TurnSignal, MAX_INFLIGHT_RPC, MAX_PENDING_PROMPTS,
 };
 use protoagent_protocol::events::{
     AuthMethod, CanonicalEvent, PermissionOption, PlanEntry, SessionCapabilities, SlashCommandInfo,
@@ -125,6 +125,8 @@ pub struct AcpDriver {
     load_turns: Vec<ReplayedTurn>,
     next_spill_id: u64,
     pending_spills: HashMap<SpillId, (Option<String>, CanonicalEvent)>,
+    next_host_call_id: u64,
+    pending_host_calls: HashMap<HostCallId, Value>,
 }
 
 impl AcpDriver {
@@ -152,6 +154,8 @@ impl AcpDriver {
             load_turns: Vec::new(),
             next_spill_id: 1,
             pending_spills: HashMap::new(),
+            next_host_call_id: 1,
+            pending_host_calls: HashMap::new(),
         }
     }
 
@@ -1282,6 +1286,35 @@ impl AcpDriver {
                     },
                 });
             }
+            "terminal/create"
+            | "terminal/output"
+            | "terminal/wait_for_exit"
+            | "terminal/kill"
+            | "terminal/release" => {
+                if !self.cfg.enable_terminal_callbacks {
+                    Self::send_error_reply(
+                        rpc_id,
+                        -32601,
+                        "terminal callbacks are not enabled",
+                        out,
+                    );
+                    return;
+                }
+                if self.pending_host_calls.len() >= MAX_INFLIGHT_RPC {
+                    Self::send_error_reply(rpc_id, -32603, "too many in-flight host calls", out);
+                    return;
+                }
+                let id = HostCallId(self.next_host_call_id);
+                self.next_host_call_id = self.next_host_call_id.saturating_add(1);
+                self.pending_host_calls.insert(id, rpc_id);
+                out.push(DriverAction::HostCall {
+                    id,
+                    req: HostCall::Terminal {
+                        method: method.to_string(),
+                        params: params.clone(),
+                    },
+                });
+            }
             _ => {
                 Self::send_error_reply(rpc_id, -32601, "method not supported", out);
             }
@@ -1590,11 +1623,21 @@ impl SessionDriver for AcpDriver {
                     });
                 }
             }
-            HostReply::Fs { .. } | HostReply::Terminal { .. } => {}
+            HostReply::Fs { id, res } | HostReply::Terminal { id, res } => {
+                if let Some(rpc_id) = self.pending_host_calls.remove(&id) {
+                    match res {
+                        HostCallResult::Ok(val) => Self::send_reply(rpc_id, val, out),
+                        HostCallResult::Err { code, message } => {
+                            Self::send_error_reply(rpc_id, code, &message, out);
+                        }
+                    }
+                }
+            }
         }
     }
 
     fn on_shutdown(&mut self, out: &mut Vec<DriverAction>) {
+        self.pending_host_calls.clear();
         if let Some(session_id) = self.state.session_ref().and_then(|s| s.session_id.clone()) {
             Self::send_notification("session/cancel", json!({ "sessionId": session_id }), out);
         }
@@ -2831,5 +2874,121 @@ mod tests {
                 ..
             } if request_id == &perm_rid && outcome == "cancelled"
         )));
+    }
+
+    #[test]
+    fn terminal_callbacks_gate_correlate_and_bound_in_flight() {
+        let mut disabled = AcpDriver::new(AcpProfileCfg::default());
+        let mut out = Vec::new();
+        disabled.on_start(&StartContext::default(), &mut out);
+        out.clear();
+        disabled.on_stdout(
+            br#"{"jsonrpc":"2.0","id":7,"method":"terminal/create","params":{"command":"echo"}}"#,
+            &mut out,
+        );
+        disabled.on_stdout(b"\n", &mut out);
+        assert!(
+            !out.iter()
+                .any(|a| matches!(a, DriverAction::HostCall { .. })),
+            "disabled terminal callbacks must not emit HostCall"
+        );
+        let reply: Value = out
+            .iter()
+            .find_map(|a| match a {
+                DriverAction::WriteStdin { bytes, .. } => serde_json::from_slice(bytes).ok(),
+                _ => None,
+            })
+            .expect("error reply");
+        assert_eq!(reply["id"], 7);
+        assert_eq!(reply["error"]["code"], -32601);
+
+        let cfg = AcpProfileCfg {
+            enable_terminal_callbacks: true,
+            ..AcpProfileCfg::default()
+        };
+        let mut drv = AcpDriver::new(cfg);
+        out.clear();
+        drv.on_start(&StartContext::default(), &mut out);
+        out.clear();
+
+        // Numeric and string rpc_id correlation for both Ok and Err replies.
+        drv.on_stdout(
+            b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"terminal/create\",\"params\":{\"command\":\"echo\"}}\n\
+              {\"jsonrpc\":\"2.0\",\"id\":\"str-12\",\"method\":\"terminal/output\",\"params\":{\"terminalId\":\"term-1\"}}\n",
+            &mut out,
+        );
+        let calls: Vec<HostCallId> = out
+            .iter()
+            .filter_map(|a| match a {
+                DriverAction::HostCall {
+                    id,
+                    req: HostCall::Terminal { .. },
+                } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 2);
+
+        out.clear();
+        drv.on_host_reply(
+            HostReply::Terminal {
+                id: calls[0],
+                res: HostCallResult::Ok(json!({ "terminalId": "term-1" })),
+            },
+            &mut out,
+        );
+        drv.on_host_reply(
+            HostReply::Terminal {
+                id: calls[1],
+                res: HostCallResult::Err {
+                    code: -32002,
+                    message: "not found".into(),
+                },
+            },
+            &mut out,
+        );
+        let replies: Vec<Value> = out
+            .iter()
+            .filter_map(|a| match a {
+                DriverAction::WriteStdin { bytes, .. } => serde_json::from_slice(bytes).ok(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["id"], 11);
+        assert_eq!(replies[0]["result"]["terminalId"], "term-1");
+        assert_eq!(replies[1]["id"], "str-12");
+        assert_eq!(replies[1]["error"]["code"], -32002);
+        assert!(drv.pending_host_calls.is_empty());
+
+        // Saturation at MAX_INFLIGHT_RPC rejects cleanly with -32603.
+        for i in 0..MAX_INFLIGHT_RPC {
+            out.clear();
+            let req = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"terminal/wait_for_exit\",\"params\":{{\"terminalId\":\"t\"}}}}\n",
+                100 + i
+            );
+            drv.on_stdout(req.as_bytes(), &mut out);
+        }
+        assert_eq!(drv.pending_host_calls.len(), MAX_INFLIGHT_RPC);
+        out.clear();
+        drv.on_stdout(
+            b"{\"jsonrpc\":\"2.0\",\"id\":999,\"method\":\"terminal/create\",\"params\":{\"command\":\"echo\"}}\n",
+            &mut out,
+        );
+        assert!(
+            !out.iter()
+                .any(|a| matches!(a, DriverAction::HostCall { .. })),
+            "saturated pending_host_calls must reject without emitting HostCall"
+        );
+        let sat_reply: Value = out
+            .iter()
+            .find_map(|a| match a {
+                DriverAction::WriteStdin { bytes, .. } => serde_json::from_slice(bytes).ok(),
+                _ => None,
+            })
+            .expect("saturation error reply");
+        assert_eq!(sat_reply["id"], 999);
+        assert_eq!(sat_reply["error"]["code"], -32603);
     }
 }

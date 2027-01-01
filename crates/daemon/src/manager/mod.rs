@@ -736,6 +736,9 @@ impl Manager {
             }
             s.user_stopped
                 .store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(mb) = &s.driver_mailbox {
+                mb.request_shutdown();
+            }
             if let Some(child) = s.child.lock().unwrap().clone() {
                 children.push(child);
             }

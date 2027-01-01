@@ -248,6 +248,19 @@ pub fn wrap_shell_command(
     cmd_line: &str,
     extra_env: &[(String, String)],
 ) -> io::Result<SandboxedCommand> {
+    let args = vec!["-c".to_string(), cmd_line.to_string()];
+    wrap_exec_command_in(policy, &policy.workdir, "sh", &args, extra_env)
+}
+
+/// Wraps a direct executable invocation (`program` + `program_args`, no `sh -c` interpolation)
+/// inside the platform OS sandbox rooted at `chdir` with a secret-free environment.
+pub fn wrap_exec_command_in(
+    policy: &SandboxPolicy,
+    chdir: &Path,
+    program: &str,
+    program_args: &[String],
+    extra_env: &[(String, String)],
+) -> io::Result<SandboxedCommand> {
     for dir in policy.ro_mounts.iter().chain(&policy.deny_paths) {
         if !dir.is_dir() {
             return Err(io::Error::new(
@@ -260,7 +273,7 @@ pub fn wrap_shell_command(
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect();
     let env = sanitize_env_with_allowlist(&host_env, extra_env, &policy.extra_env_allowlist);
-    wrap_platform(policy, cmd_line, env)
+    wrap_platform(policy, chdir, program, program_args, env)
 }
 
 #[cfg(target_os = "linux")]
@@ -296,7 +309,9 @@ fn find_bwrap(policy: &SandboxPolicy) -> io::Result<PathBuf> {
 #[cfg(target_os = "linux")]
 fn wrap_platform(
     policy: &SandboxPolicy,
-    cmd_line: &str,
+    chdir: &Path,
+    program: &str,
+    program_args: &[String],
     env: Vec<(String, String)>,
 ) -> io::Result<SandboxedCommand> {
     let bwrap = find_bwrap(policy)?;
@@ -389,11 +404,15 @@ fn wrap_platform(
     }
 
     args.push("--chdir".into());
-    args.push(policy.workdir.to_string_lossy().into_owned());
+    let chdir_arg = if chdir.exists() {
+        canonical_or_orig(chdir)
+    } else {
+        chdir.to_path_buf()
+    };
+    args.push(chdir_arg.to_string_lossy().into_owned());
     args.push("--".into());
-    args.push("sh".into());
-    args.push("-c".into());
-    args.push(cmd_line.to_string());
+    args.push(program.to_string());
+    args.extend(program_args.iter().cloned());
 
     Ok(SandboxedCommand {
         program: bwrap.to_string_lossy().into_owned(),
@@ -405,7 +424,9 @@ fn wrap_platform(
 #[cfg(target_os = "macos")]
 fn wrap_platform(
     policy: &SandboxPolicy,
-    cmd_line: &str,
+    _chdir: &Path,
+    program: &str,
+    program_args: &[String],
     env: Vec<(String, String)>,
 ) -> io::Result<SandboxedCommand> {
     let seatbelt = Path::new("/usr/bin/sandbox-exec");
@@ -416,16 +437,11 @@ fn wrap_platform(
         ));
     }
     let profile = macos_seatbelt_profile(policy);
+    let mut args = vec!["-p".into(), profile, "--".into(), program.to_string()];
+    args.extend(program_args.iter().cloned());
     Ok(SandboxedCommand {
         program: seatbelt.to_string_lossy().into_owned(),
-        args: vec![
-            "-p".into(),
-            profile,
-            "--".into(),
-            "sh".into(),
-            "-c".into(),
-            cmd_line.to_string(),
-        ],
+        args,
         env,
     })
 }
@@ -433,7 +449,9 @@ fn wrap_platform(
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn wrap_platform(
     _policy: &SandboxPolicy,
-    _cmd_line: &str,
+    _chdir: &Path,
+    _program: &str,
+    _program_args: &[String],
     _env: Vec<(String, String)>,
 ) -> io::Result<SandboxedCommand> {
     Err(io::Error::new(
@@ -818,5 +836,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         assert!(ok, "bwrap ro script failed: {stderr}");
         assert!(work_blocked && run_ok);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wrap_exec_command_in_avoids_shell_and_honors_chdir_and_ro_workdir() {
+        let (base, mut p, _holdout) = holdout_policy("exec-in");
+        p.bwrap_bin = Some(PathBuf::from("/bin/sh"));
+        p.read_only_workdir = true;
+        let sub = p.workdir.join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+
+        let args = vec!["-n".to_string(), "hello; echo injected".to_string()];
+        let boxed = wrap_exec_command_in(&p, &sub, "echo", &args, &[]).expect("wrap exec");
+        let wd = p.workdir.to_string_lossy().into_owned();
+        let sub_s = sub.to_string_lossy().into_owned();
+        assert!(
+            boxed.args.windows(3).any(|w| w == ["--ro-bind", &wd, &wd]),
+            "missing ro-bind: {:?}",
+            boxed.args
+        );
+        assert!(
+            boxed.args.windows(2).any(|w| w == ["--chdir", &sub_s]),
+            "missing chdir: {:?}",
+            boxed.args
+        );
+        let tail = &boxed.args[boxed.args.len() - 4..];
+        assert_eq!(tail, ["--", "echo", "-n", "hello; echo injected"]);
+        assert!(
+            !boxed.args.windows(2).any(|w| w == ["sh", "-c"]),
+            "must not wrap direct exec in sh -c: {:?}",
+            boxed.args
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

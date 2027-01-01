@@ -125,15 +125,57 @@ preserving Codex's existing PTY + `notify` fallback when `headless = false`. The
   (`MAX_PENDING_SPILL_EVENTS = 256`, `MAX_PENDING_SPILL_BYTES = 4 MiB`,
   `MAX_CONCURRENT_SPILLS = 8`), releasing only the ready prefix; overflow fails & drains in order
   before processing the triggering event so zero events are lost.
+- **Non-blocking `terminal/*` host callbacks (`host_callbacks.rs`):** Gated on the profile's
+  `enable_terminal_callbacks` (returns JSON-RPC `-32601` when `false` without spawning). Owns a
+  per-session `TerminalManager` directly inside `DriverRuntime` on `out-mux-<k>` (zero
+  per-terminal threads, zero `tokio`). `terminal/create` offloads blocking path validation,
+  sandbox resolution, and `Command::spawn` onto the `"fs-callbacks"` worker pool (zero blocking
+  fs syscalls on `out-mux-<k>`), counting `in_flight_creates` against
+  `MAX_TERMINALS_PER_SESSION = 8` and honoring cooperative cancellation on shutdown. Enforces
+  `MAX_TERMINAL_OUTPUT_BYTES = 4 MiB` (UTF-8-boundary ring truncation setting `truncated: true`)
+  and `MAX_TERMINAL_WAITERS_PER_SESSION = 16`. Validates `cwd` and relative command paths via
+  `FsPathPolicy` (rejecting `..`, symlink escapes, and denylist paths), blocks dangerous/secret
+  caller env vars (`PROTOAGENT_*`, `LD_*`, `DYLD_*`, shell/socket vars, secret names), strips
+  host LLM keys and control sockets (`ctl_sock = None`), mounts `additional_directories` via
+  `ro_mounts` when `read_only_workdir` is `true` (emitting `--ro-bind` on Linux and
+  `(deny file-write*)` on macOS Seatbelt), and fails closed if `read_only_workdir` is set without
+  an OS sandbox. Commands spawn via `protoagent_sys::sandbox::wrap_exec_command_in`
+  (`SandboxedCommand`, no `sh -c` interpolation) + `setpgid(0, 0)` — never `spawn_own`, so the
+  single unified `reaper` thread reaps children into `ExitsState` and wakes `out-mux-<k>` via
+  `Registry::watch_exit` (zero zombies). `terminal/output` bounds its JSON-escaped string body to
+  `4 MiB` via `truncate_tail_for_json` (setting `truncated: true` if control-char escaping or UTF-8
+  replacement trims leading chars), omits `exitStatus` while running, and returns
+  `exitStatus: { exitCode, signal }` after exit; `terminal/wait_for_exit` returns top-level
+  `{ exitCode, signal }` immediately if exited or when exit/`kill`/`release`/shutdown completes
+  (falling back to direct shard delivery if `host_replies` is saturated). Process-group signaling
+  decides on `killpg(pgid, None)` liveness plus a `pgid_dead` latch (probed immediately on reap)
+  rather than pipe state: `terminal/kill` sends `SIGTERM` to `-pgid` and arms the `250 ms`
+  `SIGKILL` escalation timer only if the group is still alive (covering descendants on `/dev/null`
+  without signaling stale PGIDs); `terminal/release` and session shutdown (`stop` /
+  `stop_all_running` / EOF) cancel in-flight creates first, then close and drain
+  `DriverMailbox::terminal_creates` under its lock (rejecting late worker pushes so
+  `SpawnedTerminal::drop` kills and unwatches them outside mailbox locks), `SIGKILL` still-live
+  groups, close pipes, unwatch PIDs, and resolve pending waiters.
+- **Ordered stdin write retry queue (`driver_runtime.rs`, `manager/reader.rs`):** When a large
+  control/RPC reply (e.g. up to 8 pipelined `4 MiB` `terminal/output` replies) hits `WouldBlock`
+  on `InputQueue`, `DriverRuntime` queues writes in strict FIFO order (`pending_stdin_writes`,
+  capped at `64` items / `36 MiB` to accommodate 8 full `4 MiB` outputs plus headroom), defers
+  `drain_commands` and queues non-control writes behind draining control replies without killing
+  healthy sessions, retries on every `out-mux-<k>` poll pass (`NVAL_RETRY_MS = 5 ms`) and wake,
+  and fails the session cleanly on queue overflow or fatal non-control write errors.
 - **Zero-alloc redacted `WireRing` (`driver_runtime.rs`):** Per-session `256 KiB` RAM ring buffer
-  (charging per-frame heap overhead so tiny frames stay strictly bounded) using a zero-allocation
-  ASCII case-insensitive byte-window scan (`eq_ignore_ascii_case`) before JSON parsing for
-  `authenticate`, `token`, `secret`, `api_key`, `apikey`, `authorization`, `bearer`, and `cookie`
-  (redacting secret keys, `{name|key, value}` pairs, and any string value containing a secret
-  keyword). Valid oversized lines (`> 256 KiB`) are omitted without flushing. Redacted JSONL frames
-  are flushed off-shard via `"blob-io"` to `<logs_dir>/<session>.wire.jsonl` (capped at `2 MiB`)
-  on parse error, `-32603`/`-32700`, non-zero crash exit (including deferred reaper exits via
-  `PendingExit`), or explicit `Request::FlushWireRing` (`protoagent doctor`).
+  (charging per-frame heap overhead so tiny frames stay strictly bounded) that short-circuits
+  frames larger than `max_bytes` before cloning, scanning, or JSON parsing. For frames within cap,
+  uses a zero-allocation ASCII case-insensitive byte-window scan (`eq_ignore_ascii_case`) before
+  JSON parsing for `authenticate`, `token`, `secret`, `api_key`, `apikey`, `authorization`,
+  `bearer`, `cookie`, `answers`, `password`, `passwd`, `private_key`, `private key`,
+  `credential`, `auth_`, `_auth`, `x-auth`, and `auth` (redacting secret keys, `{name|key, value}`
+  pairs including `auth` env/header names, and string values containing secret keywords or PEM
+  private keys while preserving `"method": "authenticate"` and ordinary prose like
+  `"Author: Alice"`). Valid oversized lines (`> 256 KiB`) are omitted without flushing. Redacted
+  JSONL frames are flushed off-shard via `"blob-io"` to `<logs_dir>/<session>.wire.jsonl` (capped
+  at `2 MiB`) on parse error, `-32603`/`-32700`, non-zero crash exit (including deferred reaper
+  exits via `PendingExit`), or explicit `Request::FlushWireRing` (`protoagent doctor`).
 - **Hot-path single-batch commit:** Adjacent `TextDelta`/`ThoughtDelta` coalesce via
   `DeltaCoalescer`, share one `ts_ms` per burst, pass through in-shard `PermissionPolicy::evaluate`
   (allowlist-first, auto-allowing/denying without a UI round-trip), `PricingCatalog` +
