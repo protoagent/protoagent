@@ -60,6 +60,7 @@ record_stack_base() {
 
 if EXISTING_URL="$(gh pr view --json url -q .url 2>/dev/null)" && [ -n "$EXISTING_URL" ]; then
     echo "Draft/existing PR already exists: $EXISTING_URL"
+    protoagent run link pr "$EXISTING_URL" || true
     record_stack_base
     exit 0
 fi
@@ -91,9 +92,19 @@ BODY_FILE="$RUN_DIR/pr-body.md"
         cat "$RUN_DIR/handoff-audit-agy.md"
         echo ""
     fi
+    if [ -n "${PROTOAGENT_UNVERIFIED:-}" ]; then
+        echo "## Checks that did not run"
+        echo ""
+        sed 's/^/- /' <<< "$PROTOAGENT_UNVERIFIED"
+        echo ""
+    fi
     echo "---"
     echo "Pipeline: \`feature-wave-draft\` · Base: \`$BASE_BRANCH\` (\`${BASE_SHA:0:12}\`) · Tree: \`${TREE_SHA:0:12}\`"
 } > "$BODY_FILE"
 
-gh pr create --draft --base "$BASE_BRANCH" --title "$TITLE" --body-file "$BODY_FILE"
+PR_URL="$(gh pr create --draft --base "$BASE_BRANCH" --title "$TITLE" --body-file "$BODY_FILE" | tail -n 1)"
+echo "$PR_URL"
+if [ -n "$PR_URL" ]; then
+    protoagent run link pr "$PR_URL" || true
+fi
 record_stack_base
