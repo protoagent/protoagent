@@ -283,17 +283,7 @@ impl App {
                 let iced::Event::Mouse(iced::mouse::Event::WheelScrolled { delta }) = e else {
                     return None;
                 };
-                let y = match delta {
-                    iced::mouse::ScrollDelta::Lines { y, .. } => y,
-                    iced::mouse::ScrollDelta::Pixels { y, .. } => y,
-                };
-                if y.abs() < 0.01 {
-                    return None;
-                }
-                Some(Msg::Window(WindowMsg::ZoomWheel(
-                    id,
-                    if y > 0.0 { 1 } else { -1 },
-                )))
+                Some(Msg::Window(WindowMsg::ZoomWheel(id, delta)))
             }));
         }
         if self.dragging() {

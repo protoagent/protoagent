@@ -156,7 +156,7 @@ pub struct Prefs {
         skip_serializing_if = "is_default_feed_width"
     )]
     pub feed_width: f32,
-    /// lines per wheel notch with Ctrl held (Settings window)
+    /// lines per wheel notch (and proportional trackpad speed) in the terminal; key name kept for v1 compatibility
     #[serde(default = "default_ctrl_scroll")]
     pub ctrl_scroll: u32,
     /// scrollback lines kept per terminal pane in memory
@@ -480,7 +480,7 @@ fn is_default_keys(k: &crate::keys_table::KeysConfig) -> bool {
 }
 
 pub fn default_ctrl_scroll() -> u32 {
-    10
+    protoagent_ui_lib::scroll::DEFAULT_WHEEL_LINES
 }
 
 pub fn default_scrollback() -> usize {

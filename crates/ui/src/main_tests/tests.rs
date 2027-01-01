@@ -1721,3 +1721,89 @@ fn pr_viewer_tab_zoom_scales_only_focused_pr_tab() {
     assert!(!app.tab_pr_zooms.contains_key(&pr1));
     assert!((app.tab_pr_zoom(&pr1) - 1.0).abs() < 1e-6);
 }
+
+#[test]
+fn zoom_wheel_accumulates_trackpad_pixels_and_resets_on_mod_release() {
+    let mut app = App::default();
+    let win_id = iced::window::Id::unique();
+    app.os.main = Some(win_id);
+    let base_scale = app.window_scale(workspace::Win::Main);
+
+    let zoom_mod = app.keys.map.mouse_mods();
+    let _ = app.handle_view(ViewMsg::ModifiersChanged(zoom_mod));
+    assert!(app.keys.zoom_mod_held);
+
+    // 4 × 10 px = 40 px (< ZOOM_WHEEL_PX = 48 px): no zoom yet.
+    for _ in 0..4 {
+        let _ = app.handle_window(WindowMsg::ZoomWheel(
+            win_id,
+            iced::mouse::ScrollDelta::Pixels { x: 0.0, y: 10.0 },
+        ));
+    }
+    assert!((app.window_scale(workspace::Win::Main) - base_scale).abs() < 1e-6);
+
+    // 5th 10 px event reaches 50 px: zooms exactly one step.
+    let _ = app.handle_window(WindowMsg::ZoomWheel(
+        win_id,
+        iced::mouse::ScrollDelta::Pixels { x: 0.0, y: 10.0 },
+    ));
+    let zoomed = app.window_scale(workspace::Win::Main);
+    assert!(zoomed > base_scale, "expected zoom in, got {zoomed}");
+    let one_step = zoomed - base_scale;
+
+    // Partial pixels (30 px) are discarded when releasing the zoom modifier.
+    let _ = app.handle_window(WindowMsg::ZoomWheel(
+        win_id,
+        iced::mouse::ScrollDelta::Pixels { x: 0.0, y: 30.0 },
+    ));
+    let _ = app.handle_view(ViewMsg::ModifiersChanged(keyboard::Modifiers::empty()));
+    assert!(!app.keys.zoom_mod_held);
+    let _ = app.handle_view(ViewMsg::ModifiersChanged(zoom_mod));
+    let _ = app.handle_window(WindowMsg::ZoomWheel(
+        win_id,
+        iced::mouse::ScrollDelta::Pixels { x: 0.0, y: 20.0 },
+    ));
+    assert!(
+        (app.window_scale(workspace::Win::Main) - zoomed).abs() < 1e-6,
+        "stale partial pixel delta should have been cleared on mod release"
+    );
+
+    // Discrete wheel notch (even gentle 0.1) zooms immediately by 1 step.
+    let _ = app.handle_window(WindowMsg::ZoomWheel(
+        win_id,
+        iced::mouse::ScrollDelta::Lines { x: 0.0, y: 0.1 },
+    ));
+    let after_line = app.window_scale(workspace::Win::Main);
+    assert!((after_line - (zoomed + one_step)).abs() < 1e-5);
+
+    // Losing window focus discards partial pixel accumulation.
+    let _ = app.handle_window(WindowMsg::ZoomWheel(
+        win_id,
+        iced::mouse::ScrollDelta::Pixels { x: 0.0, y: 30.0 },
+    ));
+    let _ = app.handle_view(ViewMsg::WindowFocused(false));
+    let _ = app.handle_window(WindowMsg::ZoomWheel(
+        win_id,
+        iced::mouse::ScrollDelta::Pixels { x: 0.0, y: 20.0 },
+    ));
+    assert!(
+        (app.window_scale(workspace::Win::Main) - after_line).abs() < 1e-6,
+        "stale partial pixel delta should have been cleared on focus loss"
+    );
+
+    // Switching target OS windows discards partial pixel accumulation.
+    let other_win_id = iced::window::Id::unique();
+    let other_base = app.window_scale(workspace::Win::Os(other_win_id));
+    let _ = app.handle_window(WindowMsg::ZoomWheel(
+        win_id,
+        iced::mouse::ScrollDelta::Pixels { x: 0.0, y: 30.0 },
+    ));
+    let _ = app.handle_window(WindowMsg::ZoomWheel(
+        other_win_id,
+        iced::mouse::ScrollDelta::Pixels { x: 0.0, y: 20.0 },
+    ));
+    assert!(
+        (app.window_scale(workspace::Win::Os(other_win_id)) - other_base).abs() < 1e-6,
+        "stale partial pixel delta from another window should have been cleared"
+    );
+}

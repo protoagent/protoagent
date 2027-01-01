@@ -68,6 +68,10 @@ pub struct KeysUi {
     pub alt_held: bool,
     /// The configured zoom/mouse modifier (`keys.map.mouse_mods()`, Ctrl on Linux / Cmd on macOS) is held
     pub zoom_mod_held: bool,
+    /// Fractional trackpad pixel accumulator for `Ctrl/Cmd + wheel` zoom.
+    pub zoom_wheel_accum: protoagent_ui_lib::scroll::ScrollAccum,
+    /// Last OS window that received a `ZoomWheel` delta (switching windows resets `zoom_wheel_accum`).
+    pub zoom_wheel_win: Option<iced::window::Id>,
 }
 
 /// A chord being captured in Settings: the action and the slot it replaces (`None` adds one).

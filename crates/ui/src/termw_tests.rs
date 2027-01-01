@@ -747,3 +747,375 @@ fn wheel_with_mouse_mod_is_captured_and_font_override_updates_metrics() {
         (Status::Captured, None)
     ));
 }
+
+fn feed_lines(shared: &Arc<Mutex<TermShared>>, n: usize) {
+    let mut s = shared.lock().unwrap();
+    let mut buf = String::new();
+    for i in 0..n {
+        buf.push_str(&format!("line {i}\r\n"));
+    }
+    s.feed(buf.as_bytes());
+}
+
+fn display_offset(shared: &Arc<Mutex<TermShared>>) -> usize {
+    shared
+        .lock()
+        .unwrap()
+        .term()
+        .expect("term initialized")
+        .grid()
+        .display_offset()
+}
+
+fn wheel_event(delta: mouse::ScrollDelta) -> Event {
+    Event::Mouse(mouse::Event::WheelScrolled { delta })
+}
+
+#[test]
+fn wheel_accumulates_gentle_trackpad_pixels_and_scales_proportionally() {
+    let shared = Arc::new(Mutex::new(TermShared::new(40, 10)));
+    feed_lines(&shared, 80);
+    let cell_h = shared.lock().unwrap().cell_h();
+    let w = TerminalWidget::new(Arc::clone(&shared), 10, keyboard::Modifiers::CTRL);
+    let mut st = WidgetState::default();
+    let bounds = Rectangle::new(Point::ORIGIN, Size::new(400.0, 300.0));
+    let at = Cursor::Available(Point::new(20.0, 20.0));
+
+    // Gentle 4 px trackpad deltas (< cell_h / 2) accumulate instead of rounding to 0.
+    let step_px = 4.0_f32;
+    let events = ((cell_h * 2.5) / step_px).ceil() as usize;
+    let mut scrolled_events = 0;
+    let mut seen_offsets = Vec::new();
+    for _ in 0..events {
+        let res = w.handle::<TermWidgetMsg>(
+            &mut st,
+            wheel_event(mouse::ScrollDelta::Pixels { x: 0.0, y: step_px }),
+            bounds,
+            at,
+        );
+        if matches!(res, (Status::Captured, Some(TermWidgetMsg::Changed))) {
+            scrolled_events += 1;
+            seen_offsets.push(display_offset(&shared));
+        }
+    }
+    let total_px = events as f32 * step_px;
+    let expected = (total_px / cell_h).floor() as usize;
+    assert!(
+        expected >= 2,
+        "expected at least 2 lines in {total_px} px (cell_h = {cell_h})"
+    );
+    assert_eq!(scrolled_events, expected);
+    assert_eq!(display_offset(&shared), expected);
+    // Moves 1 line at a time, never jumping by 10 lines on trackpad input.
+    assert_eq!(seen_offsets, (1..=expected).collect::<Vec<_>>());
+
+    // Scales proportionally with `ctrl_scroll`: 20 is 2× baseline, 5 is 0.5× baseline.
+    let scroll_with = |ctrl_scroll: u32| -> usize {
+        let sh = Arc::new(Mutex::new(TermShared::new(40, 10)));
+        feed_lines(&sh, 120);
+        let tw = TerminalWidget::new(Arc::clone(&sh), ctrl_scroll, keyboard::Modifiers::CTRL);
+        let mut wst = WidgetState::default();
+        let ch = sh.lock().unwrap().cell_h();
+        for _ in 0..10 {
+            tw.handle::<TermWidgetMsg>(
+                &mut wst,
+                wheel_event(mouse::ScrollDelta::Pixels { x: 0.0, y: ch }),
+                bounds,
+                at,
+            );
+        }
+        display_offset(&sh)
+    };
+    let base = scroll_with(10);
+    assert_eq!(base, 10);
+    assert_eq!(scroll_with(20), 20);
+    assert_eq!(scroll_with(5), 5);
+}
+
+#[test]
+fn wheel_accumulates_gentle_line_deltas() {
+    let bounds = Rectangle::new(Point::ORIGIN, Size::new(400.0, 300.0));
+    let at = Cursor::Available(Point::new(20.0, 20.0));
+
+    // At default ctrl_scroll = 10, a 0.1-line macOS wheel click moves 1 line immediately.
+    let sh10 = Arc::new(Mutex::new(TermShared::new(40, 10)));
+    feed_lines(&sh10, 60);
+    let w10 = TerminalWidget::new(Arc::clone(&sh10), 10, keyboard::Modifiers::CTRL);
+    let mut st10 = WidgetState::default();
+    let res = w10.handle::<TermWidgetMsg>(
+        &mut st10,
+        wheel_event(mouse::ScrollDelta::Lines { x: 0.0, y: 0.1 }),
+        bounds,
+        at,
+    );
+    assert!(matches!(
+        res,
+        (Status::Captured, Some(TermWidgetMsg::Changed))
+    ));
+    assert_eq!(display_offset(&sh10), 1);
+
+    // At ctrl_scroll = 3, 0.1-line clicks produce 0.3 each and cross 1.0 on the 4th click.
+    let sh3 = Arc::new(Mutex::new(TermShared::new(40, 10)));
+    feed_lines(&sh3, 60);
+    let w3 = TerminalWidget::new(Arc::clone(&sh3), 3, keyboard::Modifiers::CTRL);
+    let mut st3 = WidgetState::default();
+    for _ in 0..3 {
+        let res = w3.handle::<TermWidgetMsg>(
+            &mut st3,
+            wheel_event(mouse::ScrollDelta::Lines { x: 0.0, y: 0.1 }),
+            bounds,
+            at,
+        );
+        assert!(matches!(res, (Status::Captured, None)));
+        assert_eq!(display_offset(&sh3), 0);
+    }
+    let res = w3.handle::<TermWidgetMsg>(
+        &mut st3,
+        wheel_event(mouse::ScrollDelta::Lines { x: 0.0, y: 0.1 }),
+        bounds,
+        at,
+    );
+    assert!(matches!(
+        res,
+        (Status::Captured, Some(TermWidgetMsg::Changed))
+    ));
+    assert_eq!(display_offset(&sh3), 1);
+}
+
+#[test]
+fn wheel_accumulates_in_app_mouse_and_alt_screen_modes() {
+    let bounds = Rectangle::new(Point::ORIGIN, Size::new(400.0, 300.0));
+    let at = Cursor::Available(Point::new(20.0, 20.0));
+
+    // SGR mouse mode: gentle Pixels accumulate into 1 SGR report (not 0 and not 10).
+    let sh = Arc::new(Mutex::new(TermShared::new(40, 10)));
+    sh.lock().unwrap().feed(b"\x1b[?1000h\x1b[?1006h");
+    let cell_h = sh.lock().unwrap().cell_h();
+    let w = TerminalWidget::new(Arc::clone(&sh), 10, keyboard::Modifiers::CTRL);
+    let mut st = WidgetState::default();
+    let half = cell_h * 0.55;
+    assert!(matches!(
+        w.handle::<TermWidgetMsg>(
+            &mut st,
+            wheel_event(mouse::ScrollDelta::Pixels { x: 0.0, y: half }),
+            bounds,
+            at,
+        ),
+        (Status::Captured, None)
+    ));
+    match w.handle::<TermWidgetMsg>(
+        &mut st,
+        wheel_event(mouse::ScrollDelta::Pixels { x: 0.0, y: half }),
+        bounds,
+        at,
+    ) {
+        (Status::Captured, Some(TermWidgetMsg::Input(bytes))) => {
+            let s = String::from_utf8(bytes).expect("valid utf8");
+            assert_eq!(s.matches("\x1b[<64;").count(), 1, "got {s:?}");
+        }
+        other => panic!("expected single SGR wheel report, got {other:?}"),
+    }
+
+    // Gentle Lines { y: 0.1 } with ctrl_scroll = 10 emits 1 SGR report.
+    match w.handle::<TermWidgetMsg>(
+        &mut st,
+        wheel_event(mouse::ScrollDelta::Lines { x: 0.0, y: 0.1 }),
+        bounds,
+        at,
+    ) {
+        (Status::Captured, Some(TermWidgetMsg::Input(bytes))) => {
+            let s = String::from_utf8(bytes).expect("valid utf8");
+            assert_eq!(s.matches("\x1b[<64;").count(), 1, "got {s:?}");
+        }
+        other => panic!("expected single SGR wheel report, got {other:?}"),
+    }
+
+    // Alternate screen without mouse mode (ALT_SCREEN | ALTERNATE_SCROLL): single arrows.
+    let sh_alt = Arc::new(Mutex::new(TermShared::new(40, 10)));
+    sh_alt.lock().unwrap().feed(b"\x1b[?1049h");
+    let ch = sh_alt.lock().unwrap().cell_h();
+    let w_alt = TerminalWidget::new(Arc::clone(&sh_alt), 10, keyboard::Modifiers::CTRL);
+    let mut st_alt = WidgetState::default();
+    assert!(matches!(
+        w_alt.handle::<TermWidgetMsg>(
+            &mut st_alt,
+            wheel_event(mouse::ScrollDelta::Pixels {
+                x: 0.0,
+                y: ch * 0.6
+            }),
+            bounds,
+            at,
+        ),
+        (Status::Captured, None)
+    ));
+    match w_alt.handle::<TermWidgetMsg>(
+        &mut st_alt,
+        wheel_event(mouse::ScrollDelta::Pixels {
+            x: 0.0,
+            y: ch * 0.6,
+        }),
+        bounds,
+        at,
+    ) {
+        (Status::Captured, Some(TermWidgetMsg::Input(bytes))) => {
+            assert_eq!(bytes, b"\x1b[A");
+        }
+        other => panic!("expected single Up arrow, got {other:?}"),
+    }
+    assert!(matches!(
+        w_alt.handle::<TermWidgetMsg>(
+            &mut st_alt,
+            wheel_event(mouse::ScrollDelta::Pixels {
+                x: 0.0,
+                y: -ch * 1.1,
+            }),
+            bounds,
+            at,
+        ),
+        (Status::Captured, Some(TermWidgetMsg::Input(bytes))) if bytes == b"\x1b[B"
+    ));
+}
+
+#[test]
+fn wheel_resets_remainder_on_reversal_boundary_zoom_and_target_change() {
+    let bounds = Rectangle::new(Point::ORIGIN, Size::new(400.0, 300.0));
+    let at = Cursor::Available(Point::new(20.0, 20.0));
+    let sh = Arc::new(Mutex::new(TermShared::new(40, 10)));
+    feed_lines(&sh, 60);
+    let ch = sh.lock().unwrap().cell_h();
+    let w = TerminalWidget::new(Arc::clone(&sh), 10, keyboard::Modifiers::CTRL);
+    let mut st = WidgetState::default();
+
+    // Direction reversal discards buffered upward remainder.
+    assert!(matches!(
+        w.handle::<TermWidgetMsg>(
+            &mut st,
+            wheel_event(mouse::ScrollDelta::Pixels {
+                x: 0.0,
+                y: ch * 0.8
+            }),
+            bounds,
+            at,
+        ),
+        (Status::Captured, None)
+    ));
+    assert!(matches!(
+        w.handle::<TermWidgetMsg>(
+            &mut st,
+            wheel_event(mouse::ScrollDelta::Pixels {
+                x: 0.0,
+                y: ch * -0.3
+            }),
+            bounds,
+            at,
+        ),
+        (Status::Captured, None)
+    ));
+    assert!(matches!(
+        w.handle::<TermWidgetMsg>(
+            &mut st,
+            wheel_event(mouse::ScrollDelta::Pixels {
+                x: 0.0,
+                y: ch * 0.3
+            }),
+            bounds,
+            at,
+        ),
+        (Status::Captured, None)
+    ));
+    assert_eq!(display_offset(&sh), 0);
+
+    // Hitting the bottom boundary resets remainder so a tiny downward move doesn't stay buffered.
+    assert!(matches!(
+        w.handle::<TermWidgetMsg>(
+            &mut st,
+            wheel_event(mouse::ScrollDelta::Pixels {
+                x: 0.0,
+                y: -ch * 1.9
+            }),
+            bounds,
+            at,
+        ),
+        (Status::Captured, None)
+    ));
+    // First upward event of 0.8 should not trigger anything; remainder was reset.
+    assert!(matches!(
+        w.handle::<TermWidgetMsg>(
+            &mut st,
+            wheel_event(mouse::ScrollDelta::Pixels {
+                x: 0.0,
+                y: ch * 0.8
+            }),
+            bounds,
+            at,
+        ),
+        (Status::Captured, None)
+    ));
+    // Holding mouse_mods captures without modifying buffered scroll remainder.
+    w.handle::<TermWidgetMsg>(
+        &mut st,
+        Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::CTRL)),
+        bounds,
+        at,
+    );
+    assert!(matches!(
+        w.handle::<TermWidgetMsg>(
+            &mut st,
+            wheel_event(mouse::ScrollDelta::Pixels {
+                x: 0.0,
+                y: -ch * 2.0
+            }),
+            bounds,
+            at,
+        ),
+        (Status::Captured, None)
+    ));
+    w.handle::<TermWidgetMsg>(
+        &mut st,
+        Event::Keyboard(keyboard::Event::ModifiersChanged(
+            keyboard::Modifiers::empty(),
+        )),
+        bounds,
+        at,
+    );
+    assert!(matches!(
+        w.handle::<TermWidgetMsg>(
+            &mut st,
+            wheel_event(mouse::ScrollDelta::Pixels {
+                x: 0.0,
+                y: ch * 0.25
+            }),
+            bounds,
+            at,
+        ),
+        (Status::Captured, Some(TermWidgetMsg::Changed))
+    ));
+    assert_eq!(display_offset(&sh), 1);
+
+    // Switching from History to AppMouse resets any buffered remainder.
+    assert!(matches!(
+        w.handle::<TermWidgetMsg>(
+            &mut st,
+            wheel_event(mouse::ScrollDelta::Pixels {
+                x: 0.0,
+                y: ch * 0.8
+            }),
+            bounds,
+            at,
+        ),
+        (Status::Captured, None)
+    ));
+    sh.lock().unwrap().feed(b"\x1b[?1000h\x1b[?1006h");
+    assert!(matches!(
+        w.handle::<TermWidgetMsg>(
+            &mut st,
+            wheel_event(mouse::ScrollDelta::Pixels {
+                x: 0.0,
+                y: ch * 0.4
+            }),
+            bounds,
+            at,
+        ),
+        (Status::Captured, None)
+    ));
+}
