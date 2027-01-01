@@ -86,7 +86,10 @@ backed by `BlobStore` (`blobs.rs`).
 
 Headless sessions whose profile defines `[acp]` (or `AgentKind::Acp`) own a single
 `Box<dyn SessionDriver>` exclusively inside `OutEntry::driver` on their assigned `out-mux-<k>`
-shard (`driver_runtime.rs`). There is **no driver `Mutex`**, and `lock_order.rs` stays unchanged.
+shard (`driver_runtime.rs`). This includes `CodexAppServerDriver` (`codex app-server --listen
+stdio://`, `HeadlessTransport::CodexAppServer`) wired onto `SessionChannel::DedicatedPipe`, while
+preserving Codex's existing PTY + `notify` fallback when `headless = false`. There is **no driver
+`Mutex`**, and `lock_order.rs` stays unchanged.
 
 - **Priority-separated `DriverMailbox`:** `shutdown` (`AtomicBool`), `pending_tick_ms`
   (`AtomicU64`), `host_replies` (cap `MAX_INFLIGHT_HOST_CALLS = 32`), and `commands`

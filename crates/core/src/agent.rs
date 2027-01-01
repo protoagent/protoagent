@@ -144,7 +144,16 @@ mod tests {
         assert!(agy.supports_sub_roles);
         assert!(agy.effort_requires_model);
 
-        for kind in [AgentKind::Codex, AgentKind::Opencode, AgentKind::Generic] {
+        let codex = AgentKind::Codex.caps();
+        assert!(codex.headless);
+        assert!(codex.headless_images);
+        assert!(codex.supports_fork_at);
+        assert!(codex.control_requests);
+        assert!(!codex.supports_no_settings);
+        assert!(!codex.supports_sub_roles);
+        assert!(!codex.effort_requires_model);
+
+        for kind in [AgentKind::Opencode, AgentKind::Generic] {
             let caps = kind.caps();
             assert!(!caps.headless_images);
             assert!(!caps.supports_fork_at);

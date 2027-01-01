@@ -695,3 +695,219 @@ fn real_acp_refused_prompt_write_terminates_session_cleanly() {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+const MOCK_CODEX_APP_SERVER_PY: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    assert "jsonrpc" not in obj, f"must omit jsonrpc: {obj}"
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+active_turn = None
+thread_id = "codex-thr-1"
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    assert "jsonrpc" not in msg, f"unexpected jsonrpc field: {msg}"
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"id": mid, "result": {"userAgent": "codex/0.180.0 (linux)"}})
+    elif method == "initialized":
+        continue
+    elif method == "thread/start":
+        assert "effort" not in params, f"thread/start must not send effort: {params}"
+        ap = params.get("approvalPolicy")
+        if ap is not None and ap not in ("untrusted", "on-request", "never"):
+            send({"id": mid, "error": {"code": -32600, "message": f"unknown approvalPolicy variant: {ap!r}"}})
+            continue
+        thread_id = "codex-thr-1"
+        send({"id": mid, "result": {"thread": {"id": thread_id, "model": "gpt-5-codex"}}})
+    elif method == "thread/fork":
+        last_turn = params.get("lastTurnId", "")
+        assert params.get("threadId") == "codex-thr-1", params
+        assert last_turn == "turn-1", f"expected lastTurnId=turn-1, got {params}"
+        thread_id = "codex-thr-forked"
+        send({"id": mid, "result": {"thread": {"id": thread_id, "model": "gpt-5-codex"}}})
+    elif method == "turn/interrupt":
+        if not params.get("turnId"):
+            send({"id": mid, "error": {"code": -32602, "message": "turnId required"}})
+        else:
+            send({"id": mid, "result": {}})
+    elif method == "turn/start":
+        ap = params.get("approvalPolicy")
+        if ap is not None and ap not in ("untrusted", "on-request", "never"):
+            send({"id": mid, "error": {"code": -32600, "message": f"unknown approvalPolicy variant: {ap!r}"}})
+            continue
+        sp = params.get("sandboxPolicy")
+        if not isinstance(sp, dict) or sp.get("type") not in ("readOnly", "workspaceWrite", "dangerFullAccess"):
+            send({"id": mid, "error": {"code": -32600, "message": f"invalid sandboxPolicy: {sp!r}"}})
+            continue
+        for item in params.get("input") or []:
+            assert item.get("type") in ("text", "localImage"), item
+        active_turn = "turn-1"
+        send({"id": mid, "result": {"turn": {"id": active_turn}}})
+        send({"method": "turn/started", "params": {"threadId": thread_id, "turn": {"id": active_turn}}})
+        send({
+            "id": 8001,
+            "method": "item/commandExecution/requestApproval",
+            "params": {"itemId": "c1", "command": ["sh", "-c", "echo need-approval; true"]}
+        })
+        reply = json.loads(sys.stdin.readline())
+        assert reply["id"] == 8001 and reply["result"]["decision"] == "accept", reply
+        steer = json.loads(sys.stdin.readline())
+        assert steer["method"] == "turn/steer" and steer["params"]["expectedTurnId"] == active_turn, steer
+        send({"id": steer["id"], "result": {}})
+        send({"method": "item/agentMessage/delta", "params": {"itemId": "m1", "delta": "codex-ok"}})
+        send({
+            "method": "thread/tokenUsage/updated",
+            "params": {
+                "tokenUsage": {
+                    "total": {"inputTokens": 500, "cachedInputTokens": 200, "cacheWriteInputTokens": 100, "outputTokens": 50},
+                    "modelContextWindow": 200000
+                }
+            }
+        })
+        send({"method": "turn/completed", "params": {"turn": {"id": active_turn, "status": "completed"}}})
+"#;
+
+#[test]
+fn mock_codex_app_server_e2e_spawn_steer_approval_and_fork_with_last_turn_id() {
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("python3 not installed, skipping codex app-server E2E");
+        return;
+    }
+    let home = TempDir::new("codex-home");
+    let proj = TempDir::new("codex-proj");
+    let wd = proj.0.to_string_lossy().to_string();
+    project_init(&wd, "codex-e2e", "mock Codex app-server E2E").unwrap();
+
+    let script_path = home.0.join("mockcodex.py");
+    std::fs::write(&script_path, MOCK_CODEX_APP_SERVER_PY).unwrap();
+    let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).unwrap();
+    let agents_d = home.0.join("agents.d");
+    std::fs::create_dir_all(&agents_d).unwrap();
+    std::fs::write(
+        agents_d.join("mockcodex.toml"),
+        format!(
+            r#"name = "mockcodex"
+family = "codex"
+launch = "unused"
+
+[detect]
+kind = "none"
+
+[acp]
+binary = "{}"
+args = []
+transport = "codex-app-server"
+enable_fs_callbacks = false
+enable_terminal_callbacks = false
+"#,
+            script_path.display()
+        ),
+    )
+    .unwrap();
+
+    let mgr = Manager::new(home.0.clone(), std::process::id() as i32);
+    let store = Store::open_in(&home.0, &wd).unwrap();
+    let a = Assignment {
+        id: "cx-e2e".into(),
+        name: "cx-e2e".into(),
+        agent: "mockcodex".into(),
+        workdir: wd.clone(),
+        headless: true,
+        prompt: "hello codex".into(),
+        ..Assignment::default()
+    };
+    store.save(&a).unwrap();
+
+    mgr.create("cx-e2e", "mockcodex", &wd, None, BTreeMap::new())
+        .unwrap();
+    let session = mgr.reg.get("cx-e2e").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let log_text =
+            String::from_utf8_lossy(&session.log.lock().unwrap().tail(16384)).into_owned();
+        if log_text.contains(r#""request_id":"8001""#) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for codex approval request, log={log_text}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    mgr.session_permission(
+        "cx-e2e",
+        "8001",
+        PermissionDecision::SelectOption {
+            option_id: "accept".into(),
+        },
+    )
+    .unwrap();
+    mgr.session_control(
+        "cx-e2e",
+        protoagent_protocol::SessionControl::Steer {
+            text: "steer message".into(),
+        },
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let log_text =
+            String::from_utf8_lossy(&session.log.lock().unwrap().tail(16384)).into_owned();
+        if log_text.contains("codex-ok") && log_text.contains(r#""event":"turn_end""#) {
+            assert!(
+                log_text.contains(r#""uncached_input_tokens":200"#),
+                "expected 500-300=200 uncached input tokens: {log_text}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for codex turn_end, log={log_text}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(session.snapshot().agent_session_id, "codex-thr-1");
+    mgr.user_stop("cx-e2e").unwrap();
+
+    // Fork with fork_at -> sends thread/fork with lastTurnId="turn-1".
+    let forked_a = Assignment {
+        id: "cx-fork".into(),
+        name: "cx-fork".into(),
+        agent: "mockcodex".into(),
+        workdir: wd.clone(),
+        headless: true,
+        fork_at: "turn-1".into(),
+        ..Assignment::default()
+    };
+    store.save(&forked_a).unwrap();
+    mgr.fork("cx-fork", "mockcodex", &wd, "codex-thr-1", BTreeMap::new())
+        .unwrap();
+    let forked_sess = mgr.reg.get("cx-fork").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while forked_sess.snapshot().agent_session_id != "codex-thr-forked" {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for forked codex thread id, got {:?}",
+            forked_sess.snapshot().agent_session_id
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    mgr.user_stop("cx-fork").unwrap();
+}

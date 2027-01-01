@@ -1,18 +1,21 @@
 //! OpenAI Codex CLI backend implementation.
 
 use super::{
-    format_default_cmd_suffix, AgentBackend, CliAdapter, ConversationStore, HookAdapter,
-    TranscriptAdapter,
+    format_default_cmd_suffix, AgentBackend, CliAdapter, ConversationStore, HeadlessEvent,
+    HeadlessProtocol, HookAdapter, TranscriptAdapter,
 };
 use crate::activity::{self, Activity, Subagent};
 use crate::agent::{AgentCaps, AgentKind};
 use crate::command_tracker::CommandTracker;
 use crate::detect::{self, AgentSession, Marker, TitlesAndTurns};
 use crate::extract::{ArtifactSink, McpGithubCall, TranscriptParser};
+use crate::feed::Feed;
+use crate::pipeline::StepResult;
 use crate::profiles::Profile;
 use crate::storage::{ClientStorage, CodexStorage};
 use crate::store::Assignment;
 use anyhow::Result;
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 pub(super) static BACKEND: CodexBackend = CodexBackend;
@@ -40,6 +43,10 @@ impl AgentBackend for CodexBackend {
         Some(&CodexTranscript)
     }
 
+    fn headless(&self) -> Option<&'static dyn HeadlessProtocol> {
+        Some(&CodexHeadless)
+    }
+
     fn hooks(&self) -> Option<&'static dyn HookAdapter> {
         Some(&CodexHooks)
     }
@@ -62,9 +69,13 @@ impl CliAdapter for CodexCli {
     }
 
     fn validate_session_id(&self, session_id: &str) -> Result<()> {
-        // `codex resume <id>`: an id like `--last` would be read as a flag.
+        // `codex resume <id>`: an id like `--last` would be read as a flag; reject whitespace
+        // and control characters too so IDs stay safe across shell and RPC boundaries.
         anyhow::ensure!(
-            !session_id.starts_with('-'),
+            !session_id.starts_with('-')
+                && !session_id
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace()),
             "invalid Codex session id: {session_id:?}"
         );
         Ok(())
@@ -327,6 +338,30 @@ impl TranscriptAdapter for CodexTranscript {
     }
 }
 
+struct CodexHeadless;
+
+impl HeadlessProtocol for CodexHeadless {
+    fn parse_event_value(&self, _v: &Value, _capture_init: bool) -> Option<HeadlessEvent> {
+        None
+    }
+
+    fn apply_feed_line(&self, feed: &mut Feed, line: &str) {
+        crate::feed::acp::apply(feed, line);
+    }
+
+    fn apply_feed_value(&self, feed: &mut Feed, _ev: &Value, line: &str) {
+        crate::feed::acp::apply(feed, line);
+    }
+
+    fn parse_step_result(&self, _line: &str) -> Option<StepResult> {
+        None
+    }
+
+    fn user_message_with_images(&self, text: &str, images: &[(String, String)]) -> String {
+        AgentKind::Codex.headless_user_message_with_images(text, images)
+    }
+}
+
 struct CodexHooks;
 
 impl HookAdapter for CodexHooks {
@@ -336,5 +371,26 @@ impl HookAdapter for CodexHooks {
 
     fn expand(&self) -> String {
         crate::profiles::codex_hooks()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_validate_session_id_allows_safe_ids_and_rejects_flags_whitespace_control() {
+        let cli = CodexCli;
+        assert!(cli.validate_session_id("").is_ok());
+        assert!(cli
+            .validate_session_id("0195f0a2-3b4c-7d8e-9f01-23456789abcd")
+            .is_ok());
+        assert!(cli.validate_session_id("thread_123").is_ok());
+        assert!(cli.validate_session_id("--last").is_err());
+        assert!(cli.validate_session_id("-x").is_err());
+        assert!(cli.validate_session_id("has space").is_err());
+        assert!(cli.validate_session_id("bad\tid").is_err());
+        assert!(cli.validate_session_id("bad\nid").is_err());
+        assert!(cli.validate_session_id("bad\x00id").is_err());
     }
 }

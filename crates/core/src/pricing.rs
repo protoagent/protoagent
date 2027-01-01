@@ -344,13 +344,20 @@ impl PricingCatalog {
     }
 }
 
+/// Maximum per-scope usage entries retained inside [`UsageAggregator`] before folding excess
+/// subagent scopes into `archived` (keeps memory bounded without losing spend).
+const MAX_USAGE_SCOPES: usize = 64;
+
 /// Scope-aware running token and cost accumulator.
 ///
-/// Sums [`UsageScope::TurnDelta`] reports and replaces the running total on
-/// [`UsageScope::SessionCumulative`] reports so cumulative agents (`codex`, `auggie`) never
-/// quadratically overcount `max_usd` budgets.
+/// Tracks root (`None`) and subagent (`Some(scope_id)`) scopes independently: sums
+/// [`UsageScope::TurnDelta`] reports within a scope and replaces only that scope on
+/// [`UsageScope::SessionCumulative`] reports so subagent cumulative totals never overwrite the
+/// root session total or quadratically overcount `max_usd` budgets.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UsageAggregator {
+    scopes: BTreeMap<Option<String>, TokenUsage>,
+    archived: TokenUsage,
     total: TokenUsage,
 }
 
@@ -359,46 +366,54 @@ impl UsageAggregator {
         Self::default()
     }
 
-    /// Records a [`TokenUsage`] report honoring its [`UsageScope`].
+    /// Records a root-scope [`TokenUsage`] report honoring its [`UsageScope`].
     pub fn record(&mut self, usage: &TokenUsage) {
-        match usage.scope {
-            UsageScope::TurnDelta => {
-                self.total.uncached_input_tokens = self
-                    .total
-                    .uncached_input_tokens
-                    .saturating_add(usage.uncached_input_tokens);
-                self.total.output_tokens =
-                    self.total.output_tokens.saturating_add(usage.output_tokens);
-                self.total.cache_read_tokens = self
-                    .total
-                    .cache_read_tokens
-                    .saturating_add(usage.cache_read_tokens);
-                self.total.cache_write_tokens = self
-                    .total
-                    .cache_write_tokens
-                    .saturating_add(usage.cache_write_tokens);
-                self.total.reasoning_tokens = self
-                    .total
-                    .reasoning_tokens
-                    .saturating_add(usage.reasoning_tokens);
-                if usage.context_used.is_some() {
-                    self.total.context_used = usage.context_used;
-                }
-                if usage.context_window.is_some() {
-                    self.total.context_window = usage.context_window;
-                }
-                if let Some(cost) = usage.cost_usd {
-                    self.total.cost_usd = Some(self.total.cost_usd.unwrap_or(0.0) + cost);
-                    self.total.cost_estimated |= usage.cost_estimated;
-                }
-            }
-            UsageScope::SessionCumulative => {
-                self.total = usage.clone();
-            }
-        }
+        self.record_scoped(None, usage);
     }
 
-    /// Returns the current aggregated usage snapshot.
+    /// Records a [`TokenUsage`] report for `scope_id` (`None` = root session, `Some(id)` =
+    /// subagent) honoring its [`UsageScope`].
+    pub fn record_scoped(&mut self, scope_id: Option<&str>, usage: &TokenUsage) {
+        let key = scope_id.map(str::to_string);
+        if !self.scopes.contains_key(&key) && self.scopes.len() >= MAX_USAGE_SCOPES {
+            // Fold an evicted subagent scope (never the root scope) into `archived` so spend is
+            // preserved while memory stays bounded.
+            if let Some(evict_key) = self.scopes.keys().find(|k| k.is_some()).cloned() {
+                if let Some(evicted) = self.scopes.remove(&evict_key) {
+                    add_usage_into(&mut self.archived, &evicted);
+                }
+            }
+        }
+        let entry = self.scopes.entry(key).or_default();
+        match usage.scope {
+            UsageScope::TurnDelta => {
+                add_usage_into(entry, usage);
+            }
+            UsageScope::SessionCumulative => {
+                *entry = usage.clone();
+            }
+        }
+        self.recompute_total();
+    }
+
+    fn recompute_total(&mut self) {
+        let mut total = self.archived.clone();
+        for usage in self.scopes.values() {
+            add_usage_into(&mut total, usage);
+        }
+        // Prefer the root session's context window fill over subagent windows.
+        if let Some(root) = self.scopes.get(&None) {
+            if root.context_used.is_some() {
+                total.context_used = root.context_used;
+            }
+            if root.context_window.is_some() {
+                total.context_window = root.context_window;
+            }
+        }
+        self.total = total;
+    }
+
+    /// Returns the current aggregated usage snapshot across root and subagent scopes.
     pub fn total(&self) -> &TokenUsage {
         &self.total
     }
@@ -406,6 +421,28 @@ impl UsageAggregator {
     /// Returns the current total USD cost, if any report carried or estimated cost.
     pub fn total_cost_usd(&self) -> Option<f64> {
         self.total.cost_usd
+    }
+}
+
+fn add_usage_into(dst: &mut TokenUsage, src: &TokenUsage) {
+    dst.uncached_input_tokens = dst
+        .uncached_input_tokens
+        .saturating_add(src.uncached_input_tokens);
+    dst.output_tokens = dst.output_tokens.saturating_add(src.output_tokens);
+    dst.cache_read_tokens = dst.cache_read_tokens.saturating_add(src.cache_read_tokens);
+    dst.cache_write_tokens = dst
+        .cache_write_tokens
+        .saturating_add(src.cache_write_tokens);
+    dst.reasoning_tokens = dst.reasoning_tokens.saturating_add(src.reasoning_tokens);
+    if src.context_used.is_some() {
+        dst.context_used = src.context_used;
+    }
+    if src.context_window.is_some() {
+        dst.context_window = src.context_window;
+    }
+    if let Some(cost) = src.cost_usd {
+        dst.cost_usd = Some(dst.cost_usd.unwrap_or(0.0) + cost);
+        dst.cost_estimated |= src.cost_estimated;
     }
 }
 
@@ -510,6 +547,50 @@ mod tests {
         assert_eq!(cum_agg.total().uncached_input_tokens, 180);
         assert_eq!(cum_agg.total().output_tokens, 90);
         assert!((cum_agg.total_cost_usd().unwrap_or(0.0) - 0.22).abs() < 1e-9);
+    }
+
+    #[test]
+    fn usage_aggregator_keeps_root_and_subagent_cumulative_scopes_separate() {
+        let mut agg = UsageAggregator::new();
+        agg.record_scoped(
+            None,
+            &TokenUsage {
+                uncached_input_tokens: 800,
+                cost_usd: Some(0.80),
+                context_used: Some(50_000),
+                context_window: Some(200_000),
+                scope: UsageScope::SessionCumulative,
+                ..TokenUsage::default()
+            },
+        );
+        agg.record_scoped(
+            Some("sub-1"),
+            &TokenUsage {
+                uncached_input_tokens: 50,
+                cost_usd: Some(0.05),
+                context_used: Some(2_000),
+                context_window: Some(128_000),
+                scope: UsageScope::SessionCumulative,
+                ..TokenUsage::default()
+            },
+        );
+        assert!((agg.total_cost_usd().unwrap_or(0.0) - 0.85).abs() < 1e-9);
+        assert_eq!(agg.total().uncached_input_tokens, 850);
+        assert_eq!(agg.total().context_used, Some(50_000));
+        assert_eq!(agg.total().context_window, Some(200_000));
+
+        // Subagent cumulative update replaces only sub-1, keeping root intact.
+        agg.record_scoped(
+            Some("sub-1"),
+            &TokenUsage {
+                uncached_input_tokens: 120,
+                cost_usd: Some(0.12),
+                scope: UsageScope::SessionCumulative,
+                ..TokenUsage::default()
+            },
+        );
+        assert!((agg.total_cost_usd().unwrap_or(0.0) - 0.92).abs() < 1e-9);
+        assert_eq!(agg.total().uncached_input_tokens, 920);
     }
 
     #[test]

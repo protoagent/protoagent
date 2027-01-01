@@ -5,6 +5,7 @@ use protoagent_core::acp::{
     select_permission_option, AcpAuthMatcher, AcpProfileCfg, LoadReconciler, TurnRecoveryState,
 };
 use protoagent_core::driver::acp::AcpDriver;
+use protoagent_core::driver::codex_rpc::CodexAppServerDriver;
 use protoagent_core::driver::common::{
     BlobSpillPolicy, DeltaCoalescer, LineSplitter, SplitEvent, TurnFingerprinter,
     LINE_SHRINK_TARGET,
@@ -135,6 +136,52 @@ fn all_13_cli_fixtures_conform_offline() {
                 assert_eq!(fx["has_jsonrpc_field"].as_bool(), Some(false));
                 assert!(fx["init_response"].get("jsonrpc").is_none());
                 assert!(fx["init_response"]["result"].is_object());
+
+                let mut drv = CodexAppServerDriver::new(AcpProfileCfg::default());
+                let mut out = Vec::new();
+                drv.on_start(
+                    &StartContext {
+                        cwd: PathBuf::from("/tmp/repo"),
+                        now_ms: 1000,
+                        ..StartContext::default()
+                    },
+                    &mut out,
+                );
+                let mut line = serde_json::to_vec(&fx["init_response"]).expect("serialize init");
+                line.push(b'\n');
+                out.clear();
+                drv.on_stdout(&line, &mut out);
+                let has_initialized = out.iter().any(|a| {
+                    matches!(a, DriverAction::WriteStdin { bytes, .. } if serde_json::from_slice::<Value>(bytes).is_ok_and(|v| v["method"] == "initialized" && v.get("jsonrpc").is_none()))
+                });
+                assert!(
+                    has_initialized,
+                    "codex driver must send initialized without jsonrpc"
+                );
+                let has_thread_start = out.iter().any(|a| {
+                    matches!(a, DriverAction::WriteStdin { bytes, .. } if serde_json::from_slice::<Value>(bytes).is_ok_and(|v| v["method"] == "thread/start" && v.get("jsonrpc").is_none()))
+                });
+                assert!(
+                    has_thread_start,
+                    "codex driver must send thread/start after initialized"
+                );
+
+                // Replay recorded notification from fixture (`remoteControl/status/changed`).
+                if let Some(notes) = fx["account_read_response"]["notes"].as_array() {
+                    for note in notes {
+                        let mut nline = serde_json::to_vec(note).expect("serialize note");
+                        nline.push(b'\n');
+                        out.clear();
+                        drv.on_stdout(&nline, &mut out);
+                        assert!(out.iter().any(|a| matches!(
+                            a,
+                            DriverAction::EmitFeed {
+                                event: CanonicalEvent::Ext { namespace, kind, .. },
+                                ..
+                            } if namespace == "codex" && kind == "remoteControl/status/changed"
+                        )));
+                    }
+                }
                 non_acp_seen.push(name);
             }
             "pi_rpc" => {
@@ -617,4 +664,177 @@ fn ai_control_plane_primitives_conform_together() {
     let rendered = handoff.render();
     assert!(!rendered.contains("PRIVATE_CHAIN_OF_THOUGHT"));
     assert!(rendered.len() <= 128);
+}
+
+#[test]
+fn codex_app_server_driver_full_conformance() {
+    let mut drv = CodexAppServerDriver::new(AcpProfileCfg::default());
+    let mut out = Vec::new();
+    drv.on_start(
+        &StartContext {
+            cwd: PathBuf::from("/tmp/repo"),
+            fork_from: Some("thr-base".into()),
+            fork_at: Some("turn-3".into()),
+            now_ms: 0,
+            ..StartContext::default()
+        },
+        &mut out,
+    );
+    let feed = |d: &mut CodexAppServerDriver, v: Value, o: &mut Vec<DriverAction>| {
+        let mut b = serde_json::to_vec(&v).expect("encode json");
+        b.push(b'\n');
+        d.on_stdout(&b, o);
+    };
+    feed(
+        &mut drv,
+        json!({ "id": 1, "result": { "userAgent": "codex/0.180.0 (linux)" } }),
+        &mut out,
+    );
+    assert!(out.iter().any(|a| matches!(
+        a,
+        DriverAction::WriteStdin { bytes, .. }
+            if serde_json::from_slice::<Value>(bytes).is_ok_and(|v| {
+                v["method"] == "thread/fork"
+                    && v["params"]["threadId"] == "thr-base"
+                    && v["params"]["lastTurnId"] == "turn-3"
+                    && v.get("jsonrpc").is_none()
+            })
+    )));
+    out.clear();
+    feed(
+        &mut drv,
+        json!({ "id": 2, "result": { "thread": { "id": "thr-forked", "model": "gpt-5-codex" } } }),
+        &mut out,
+    );
+    assert_eq!(drv.thread_id(), Some("thr-forked"));
+
+    // Start a turn, confirm tagged sandboxPolicy object, confirm turn/started, steer with expectedTurnId.
+    out.clear();
+    drv.on_command(
+        DriverCommand::Prompt {
+            text: "implement feature".into(),
+            images: vec![],
+        },
+        &mut out,
+    );
+    assert!(out.iter().any(|a| matches!(
+        a,
+        DriverAction::WriteStdin { bytes, .. }
+            if serde_json::from_slice::<Value>(bytes).is_ok_and(|v| {
+                v["method"] == "turn/start"
+                    && v["params"]["sandboxPolicy"] == json!({ "type": "workspaceWrite" })
+                    && v["params"]["input"][0]["type"] == "text"
+            })
+    )));
+    feed(
+        &mut drv,
+        json!({ "method": "turn/started", "params": { "threadId": "thr-forked", "turn": { "id": "t-10" } } }),
+        &mut out,
+    );
+    out.clear();
+    drv.on_command(
+        DriverCommand::Control {
+            control: SessionControl::Steer {
+                text: "keep it compact".into(),
+            },
+        },
+        &mut out,
+    );
+    assert!(out.iter().any(|a| matches!(
+        a,
+        DriverAction::WriteStdin { bytes, .. }
+            if serde_json::from_slice::<Value>(bytes).is_ok_and(|v| {
+                v["method"] == "turn/steer" && v["params"]["expectedTurnId"] == "t-10"
+            })
+    )));
+
+    // Stream delta, diff, patchUpdated (changes[{path,diff,kind}]), plan, compaction,
+    // usage subtraction (incl. cacheWriteInputTokens) + PricingCatalog + UsageAggregator.
+    out.clear();
+    for note in [
+        json!({ "method": "item/agentMessage/delta", "params": { "itemId": "m1", "delta": "Working." } }),
+        json!({ "method": "turn/diff/updated", "params": { "turnId": "t-10", "diff": "+fn ok() {}" } }),
+        json!({
+            "method": "item/fileChange/patchUpdated",
+            "params": {
+                "itemId": "fc-1",
+                "changes": [{ "path": "src/lib.rs", "diff": "+pub fn x() {}", "kind": "update" }]
+            }
+        }),
+        json!({ "method": "turn/plan/updated", "params": { "plan": [{ "step": "Code", "status": "completed" }] } }),
+        json!({ "method": "thread/compacted", "params": { "beforeTokens": 5000, "afterTokens": 1200 } }),
+        json!({
+            "method": "thread/tokenUsage/updated",
+            "params": {
+                "tokenUsage": {
+                    "total": { "inputTokens": 2000, "cachedInputTokens": 1200, "cacheWriteInputTokens": 300, "outputTokens": 100 },
+                    "modelContextWindow": 128000
+                }
+            }
+        }),
+    ] {
+        feed(&mut drv, note, &mut out);
+    }
+    assert!(out.iter().any(|a| matches!(
+        a,
+        DriverAction::EmitFeed {
+            event: CanonicalEvent::ToolUpdate { id, patch: Some(p), .. },
+            ..
+        } if id == "fc-1" && p == "+pub fn x() {}"
+    )));
+    let mut agg = UsageAggregator::new();
+    let catalog = PricingCatalog::default();
+    for a in &out {
+        if let DriverAction::EmitFeed {
+            event: CanonicalEvent::Usage(u),
+            ..
+        } = a
+        {
+            let mut copy = u.clone();
+            assert_eq!(copy.uncached_input_tokens, 500);
+            assert_eq!(copy.cache_write_tokens, 300);
+            catalog.apply_estimate("gpt-5-codex", &mut copy);
+            assert!(copy.cost_estimated);
+            agg.record(&copy);
+        }
+    }
+    assert_eq!(agg.total().uncached_input_tokens, 500);
+    assert_eq!(agg.total().cache_read_tokens, 1200);
+    assert_eq!(agg.total().cache_write_tokens, 300);
+
+    // Approval + requestUserInput + serverRequest/resolved + turn end cancels leftover request.
+    out.clear();
+    feed(
+        &mut drv,
+        json!({ "id": 50, "method": "item/commandExecution/requestApproval", "params": { "itemId": "c1", "command": ["ls"] } }),
+        &mut out,
+    );
+    feed(
+        &mut drv,
+        json!({ "id": 51, "method": "item/tool/requestUserInput", "params": { "questions": [{ "id": "q1", "question": "Name?" }] } }),
+        &mut out,
+    );
+    feed(
+        &mut drv,
+        json!({ "method": "serverRequest/resolved", "params": { "requestId": 50, "outcome": "accept" } }),
+        &mut out,
+    );
+    assert!(out.iter().any(|a| matches!(
+        a,
+        DriverAction::EmitFeed {
+            event: CanonicalEvent::PermissionResolved { request_id, outcome },
+            ..
+        } if request_id == "50" && outcome == "accept"
+    )));
+    out.clear();
+    feed(
+        &mut drv,
+        json!({ "method": "turn/completed", "params": { "turn": { "status": "completed" } } }),
+        &mut out,
+    );
+    assert!(out.iter().any(|a| matches!(
+        a,
+        DriverAction::WriteStdin { bytes, .. }
+            if serde_json::from_slice::<Value>(bytes).is_ok_and(|v| v["id"] == 51 && v["result"]["answers"] == json!({}))
+    )));
 }

@@ -198,10 +198,10 @@ const CODEX_CAPS: AgentCaps = AgentCaps {
     supports_sandbox: false,
     supports_custom_agent: false,
     default_bypass: false,
-    headless: false,
-    headless_images: false,
+    headless: true,
+    headless_images: true,
     reports_cost: false,
-    supports_fork_at: false,
+    supports_fork_at: true,
     supports_no_settings: false,
     supports_sub_roles: false,
     effort_requires_model: false,
@@ -210,7 +210,7 @@ const CODEX_CAPS: AgentCaps = AgentCaps {
     has_transcript: true,
     movable: false,
     echoes_input: false,
-    control_requests: false,
+    control_requests: true,
     osc7501_turns: false,
 };
 
