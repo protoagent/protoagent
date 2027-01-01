@@ -65,7 +65,10 @@ Synchronized output (DEC 2026): BSU…ESU applied atomically; without ESU — di
   path references.
 - Mouse: if TUI enabled mouse mode — events in SGR/X10 (`mouse_report`); Shift — bypass
   and select locally. Wheel: TUI with mouse → forwarded to it; alternate screen without mouse (less/man) →
-  arrow keys; otherwise — local scrollback. Ctrl+wheel — step from settings.
+  arrow keys; otherwise — local scrollback. Fractional wheel and trackpad deltas accumulate across
+  events (`scroll::ScrollAccum`) instead of rounding small steps to zero; the Settings wheel speed
+  scales wheel notches directly and trackpad speed proportionally to the `10`-line baseline.
+  Ctrl/Cmd + wheel zooms the focused tab or window (accumulating trackpad pixel travel).
 - Mouse selection (double/triple click — word/line) is immediately copied to clipboard
   (`TermWidgetMsg::Selected`); Ctrl+Shift+C/V — copy/paste; Ctrl+click — open
   link (OSC 8 and inline URLs).

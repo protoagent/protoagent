@@ -328,7 +328,7 @@ fn terminal(app: &App) -> El<'_> {
             ),
         ),
         line(
-            format!("{} + wheel, lines", app.keys.map.mouse_label()),
+            "Wheel scroll, lines",
             choice(
                 app.prefs.ctrl_scroll,
                 &[(3, "3"), (5, "5"), (10, "10"), (20, "20"), (50, "50")],

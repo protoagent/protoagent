@@ -66,7 +66,7 @@ App keybindings are configured in config and Settings rather than hardcoded. OS 
   symbol, `Digit`, or a name from `NAMED`: `Up`, `Down`, `Left`, `Right`, `Space`, `Enter`, `Esc`,
   `Tab`, `PageUp`, `PageDown`, `Home`, `End`, `Delete` (`⌦` on Mac), `Insert`, `F1`…`F12`.
   Backspace clears a binding during capture, so it cannot be bound itself.
-- `mouse` — link click and wheel step modifiers without a key (`"Alt"`, `"Ctrl+Shift"`);
+- `mouse` — link click and wheel zoom modifiers without a key (`"Alt"`, `"Ctrl+Shift"`);
   empty → preset (Ctrl on Linux, Cmd on macOS). Unparseable value or empty set →
   warning, preset stays; Shift → warning (taken by "Shift drag").
 - Empty `preset` → by OS. `bind` — overrides only: an action in `bind` completely replaces the

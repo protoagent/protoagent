@@ -69,8 +69,8 @@ pub enum WindowMsg {
     ZoomWindow(crate::workspace::Win, i32),
     /// reset a specific OS window's UI scale back to `prefs.scale`
     ZoomResetWindow(crate::workspace::Win),
-    /// Ctrl/Cmd + mouse wheel outside a captured terminal widget
-    ZoomWheel(iced::window::Id, i32),
+    /// Ctrl/Cmd + mouse wheel or trackpad scroll delta for zoom
+    ZoomWheel(iced::window::Id, iced::mouse::ScrollDelta),
     /// check GitHub Releases for a newer version (`force` bypasses the 1h cache)
     CheckUpdate(bool),
     UpdateChecked(
@@ -418,8 +418,32 @@ impl App {
                 Task::none()
             }
             WindowMsg::ZoomWheel(id, delta) => {
-                let win = self.os.win(id);
-                self.zoom_in_window(win, delta);
+                if self.keys.zoom_wheel_win != Some(id) {
+                    self.keys.zoom_wheel_accum.reset();
+                    self.keys.zoom_wheel_win = Some(id);
+                }
+                let steps = match delta {
+                    iced::mouse::ScrollDelta::Lines { y, .. } => {
+                        if !y.is_finite() || y.abs() < 0.01 {
+                            0
+                        } else {
+                            self.keys.zoom_wheel_accum.reset();
+                            if y > 0.0 {
+                                1
+                            } else {
+                                -1
+                            }
+                        }
+                    }
+                    iced::mouse::ScrollDelta::Pixels { y, .. } => self
+                        .keys
+                        .zoom_wheel_accum
+                        .push(y / protoagent_ui_lib::scroll::ZOOM_WHEEL_PX),
+                };
+                if steps != 0 {
+                    let win = self.os.win(id);
+                    self.zoom_in_window(win, steps);
+                }
                 Task::none()
             }
             WindowMsg::Close => {

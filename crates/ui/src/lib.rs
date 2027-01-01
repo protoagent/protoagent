@@ -7,5 +7,6 @@ pub mod files_model;
 pub mod model;
 pub mod pipeline_studio;
 pub mod pipeline_view;
+pub mod scroll;
 pub mod termw;
 pub mod theme;

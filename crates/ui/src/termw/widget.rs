@@ -68,9 +68,9 @@ pub enum TermWidgetMsg {
 #[derive(Clone)]
 pub struct TerminalWidget {
     pub shared: Arc<Mutex<TermShared>>,
-    /// lines per wheel notch when Ctrl is held
+    /// lines per wheel notch (and proportional trackpad speed baseline)
     pub ctrl_scroll: u32,
-    /// Held for a link click, its hover and the `ctrl_scroll` wheel step: Ctrl on Linux,
+    /// Held for a link click, its hover, and `Ctrl/Cmd + wheel` zoom: Ctrl on Linux,
     /// Cmd on a Mac (the key preset's)
     pub mouse_mods: keyboard::Modifiers,
 }
@@ -87,6 +87,13 @@ impl TerminalWidget {
             mouse_mods,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrollTarget {
+    History,
+    AppMouse,
+    AltScreen,
 }
 
 pub struct WidgetState {
@@ -106,6 +113,10 @@ pub struct WidgetState {
     drag_pos: Option<Point>,
     /// the next autoscroll step during a selection
     next_autoscroll: Option<Instant>,
+    /// buffered fractional wheel/trackpad scroll lines
+    scroll_accum: crate::scroll::ScrollAccum,
+    /// active scroll destination for `scroll_accum` (switching resets remainder)
+    scroll_target: Option<ScrollTarget>,
 }
 
 impl Default for WidgetState {
@@ -120,6 +131,8 @@ impl Default for WidgetState {
             mods: keyboard::Modifiers::empty(),
             drag_pos: None,
             next_autoscroll: None,
+            scroll_accum: crate::scroll::ScrollAccum::default(),
+            scroll_target: None,
         }
     }
 }
@@ -358,46 +371,65 @@ impl TerminalWidget {
         let Some(p) = inside else {
             return (Status::Ignored, None);
         };
-        let lines = match delta {
-            mouse::ScrollDelta::Lines { y, .. } => y.round() as i32,
-            mouse::ScrollDelta::Pixels { y, .. } => (y / s.cell_h()).round() as i32,
-        };
-        if lines == 0 {
-            return (Status::Captured, None);
-        }
-        // Ctrl (Cmd on macOS) + wheel is handled by the window subscription; capture here so the
-        // terminal does not also scroll or double-zoom.
+        // Ctrl (Cmd on macOS) + wheel is handled by the window subscription; capture before
+        // touching `scroll_accum` so zoom gestures never pollute scroll remainder.
         if st.mods.contains(self.mouse_mods) {
             return (Status::Captured, None);
         }
-        let (col, row, _) = cell_at(p, s);
-        // scrolling is always fast using the configured step (`ctrl_scroll`, default 10)
-        let fast = lines * self.ctrl_scroll as i32;
-        if app_mouse {
-            let code = if lines > 0 { 64 } else { 65 };
-            let n = fast.unsigned_abs().min(30);
-            let bytes: Vec<u8> = (0..n)
-                .flat_map(|_| mouse_report(mode, code, col, row, true, st.mods))
-                .collect();
-            return (Status::Captured, Some(TermWidgetMsg::Input(bytes)));
+        let target = if app_mouse {
+            ScrollTarget::AppMouse
+        } else if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
+            ScrollTarget::AltScreen
+        } else {
+            ScrollTarget::History
+        };
+        if st.scroll_target != Some(target) {
+            st.scroll_accum.reset();
+            st.scroll_target = Some(target);
         }
-        // alternate screen without mouse mode (less, man): map wheel to arrow keys
-        if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
-            let app = mode.contains(TermMode::APP_CURSOR);
-            let key: &[u8] = match (lines > 0, app) {
-                (true, true) => b"\x1bOA",
-                (true, false) => b"\x1b[A",
-                (false, true) => b"\x1bOB",
-                (false, false) => b"\x1b[B",
-            };
-            let n = fast.unsigned_abs().min(30);
-            let bytes = key.repeat(n as usize);
-            return (Status::Captured, Some(TermWidgetMsg::Input(bytes)));
-        }
-        if !s.scroll_display(fast) {
+        let cell_h = s.cell_h().max(1.0);
+        let step = self.ctrl_scroll.max(1) as f32;
+        let raw_lines = match delta {
+            mouse::ScrollDelta::Lines { y, .. } => y * step,
+            mouse::ScrollDelta::Pixels { y, .. } => {
+                (y / cell_h) * (step / crate::scroll::BASELINE_WHEEL_LINES)
+            }
+        };
+        let steps = st.scroll_accum.push(raw_lines);
+        if steps == 0 {
             return (Status::Captured, None);
         }
-        (Status::Captured, Some(TermWidgetMsg::Changed))
+        let (col, row, _) = cell_at(p, s);
+        match target {
+            ScrollTarget::AppMouse => {
+                let code = if steps > 0 { 64 } else { 65 };
+                let n = steps.unsigned_abs().min(30);
+                let bytes: Vec<u8> = (0..n)
+                    .flat_map(|_| mouse_report(mode, code, col, row, true, st.mods))
+                    .collect();
+                (Status::Captured, Some(TermWidgetMsg::Input(bytes)))
+            }
+            // alternate screen without mouse mode (less, man): map wheel to arrow keys
+            ScrollTarget::AltScreen => {
+                let app = mode.contains(TermMode::APP_CURSOR);
+                let key: &[u8] = match (steps > 0, app) {
+                    (true, true) => b"\x1bOA",
+                    (true, false) => b"\x1b[A",
+                    (false, true) => b"\x1bOB",
+                    (false, false) => b"\x1b[B",
+                };
+                let n = steps.unsigned_abs().min(30);
+                let bytes = key.repeat(n as usize);
+                (Status::Captured, Some(TermWidgetMsg::Input(bytes)))
+            }
+            ScrollTarget::History => {
+                if !s.scroll_display(steps) {
+                    st.scroll_accum.reset();
+                    return (Status::Captured, None);
+                }
+                (Status::Captured, Some(TermWidgetMsg::Changed))
+            }
+        }
     }
 }
 

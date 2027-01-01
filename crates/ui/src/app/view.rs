@@ -109,7 +109,12 @@ impl App {
                 self.keys.cmd_held = m.command() || m.control();
                 self.keys.ctrl_held = m.control();
                 self.keys.alt_held = m.alt();
-                self.keys.zoom_mod_held = m.contains(self.keys.map.mouse_mods());
+                let zoom_held = m.contains(self.keys.map.mouse_mods());
+                if !zoom_held {
+                    self.keys.zoom_wheel_accum.reset();
+                    self.keys.zoom_wheel_win = None;
+                }
+                self.keys.zoom_mod_held = zoom_held;
                 Task::none()
             }
             ViewMsg::WindowFocused(on) => {
@@ -117,6 +122,8 @@ impl App {
                 // a chord half typed elsewhere is not this window's
                 if !on {
                     self.keys.rebinding = None;
+                    self.keys.zoom_wheel_accum.reset();
+                    self.keys.zoom_wheel_win = None;
                     self.files.drag = super::files::FileDrag::Idle;
                     self.tab_drag.stop_edge_scroll();
                 }
