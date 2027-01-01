@@ -162,22 +162,50 @@ fn context_bar<'a>(app: &'a App) -> El<'a> {
     column![inp, attach].spacing(SP_S).into()
 }
 
-/// Top node selector pills showing status dot, host name, and offline hint.
+/// Splits nodes into live (selectable) and unreachable while keeping each group's order.
+fn partition_nodes<T>(items: Vec<T>, is_live: impl Fn(&T) -> bool) -> (Vec<T>, Vec<T>) {
+    items.into_iter().partition(is_live)
+}
+
+/// Top node selector: live clickable chips first, then a subtle divider and borderless
+/// dimmed offline labels (hover tooltip carries the state word).
 fn node_pills<'a>(app: &'a App, active: &NodeId) -> El<'a> {
+    let nodes: Vec<_> = app
+        .node_ids()
+        .into_iter()
+        .map(|id| {
+            let lk = look(app, &id);
+            (id, lk)
+        })
+        .collect();
+    let (live, dead) = partition_nodes(nodes, |(_, lk)| lk.live);
+    let has_both = !live.is_empty() && !dead.is_empty();
     let mut r = Row::new().spacing(SP1).align_y(Alignment::Center);
-    for id in app.node_ids() {
-        let lk = look(app, &id);
+    for (id, lk) in live {
         let host = app.node_host(&id);
         let on = &id == active;
-        let label = if lk.live {
-            host
-        } else {
-            format!("{host} · {}", lk.word)
-        };
-        let pick_msg = lk
-            .live
-            .then(|| Msg::Fleet(FleetMsg::NewPickNode(id.clone())));
-        r = r.push(components::node_chip(lk.tone, label, on, pick_msg));
+        r = r.push(components::node_chip(
+            lk.tone,
+            host,
+            on,
+            Msg::Fleet(FleetMsg::NewPickNode(id)),
+        ));
+    }
+    if has_both {
+        r = r.push(
+            container(
+                container(space::vertical())
+                    .width(1)
+                    .height(14)
+                    .style(|_| components::surface(LINE_2, LINE_2, 0.0)),
+            )
+            .padding([0.0, SP1]),
+        );
+    }
+    for (id, lk) in dead {
+        let host = app.node_host(&id);
+        let tip = format!("{host} · {}", lk.word);
+        r = r.push(components::node_chip_offline(lk.tone, host, tip));
     }
     r.wrap().vertical_spacing(SP1).into()
 }
@@ -485,4 +513,33 @@ pub(super) fn new_session_setup(app: &App, at: usize) -> El<'_> {
     ]
     .align_y(Alignment::Center);
     frame("New session".into(), true, body.into(), foot.into(), 560.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::partition_nodes;
+
+    #[test]
+    fn partition_nodes_keeps_order_within_live_and_dead_groups() {
+        let items = vec![
+            ("local", true),
+            ("gpu-box", false),
+            ("place", true),
+            ("alf", false),
+        ];
+        let (live, dead) = partition_nodes(items, |(_, is_live)| *is_live);
+        assert_eq!(live, vec![("local", true), ("place", true)]);
+        assert_eq!(dead, vec![("gpu-box", false), ("alf", false)]);
+    }
+
+    #[test]
+    fn partition_nodes_handles_all_live_and_all_offline() {
+        let (live, dead) = partition_nodes(vec![("a", true), ("b", true)], |(_, ok)| *ok);
+        assert_eq!(live.len(), 2);
+        assert!(dead.is_empty());
+
+        let (live, dead) = partition_nodes(vec![("a", false), ("b", false)], |(_, ok)| *ok);
+        assert!(live.is_empty());
+        assert_eq!(dead.len(), 2);
+    }
 }

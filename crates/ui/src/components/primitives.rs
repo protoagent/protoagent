@@ -615,22 +615,17 @@ pub fn agent_icon_btn<'a, M: Clone + 'a>(agent: &str, msg: M) -> Element<'a, M> 
         .into()
 }
 
-/// Node selector chip with status mark and monospace host label. When `msg` is `None`, the
-/// node is rendered dimmed and non-interactive (e.g. offline).
+/// Text opacity applied to non-interactive offline node labels in the `Where` bar.
+const OFFLINE_CHIP_ALPHA: f32 = 0.55;
+
+/// Interactive node selector chip with status mark and monospace host label.
 pub fn node_chip<'a, M: Clone + 'a>(
     tone: super::NodeTone,
     label: impl Into<String>,
     on: bool,
-    msg: Option<M>,
+    msg: M,
 ) -> Element<'a, M> {
-    let interactive = msg.is_some();
-    let fg = if !interactive {
-        FG_3
-    } else if on {
-        FG
-    } else {
-        FG_2
-    };
+    let fg = if on { FG } else { FG_2 };
     let content = row![
         super::node_mark(tone),
         t(label.into(), T_META, fg).font(MONO)
@@ -640,20 +635,54 @@ pub fn node_chip<'a, M: Clone + 'a>(
     button(content)
         .padding([SP_XS, SP2])
         .style(move |_, s| {
-            let hot = interactive && matches!(s, button::Status::Hovered);
+            let hot = matches!(s, button::Status::Hovered);
             button::Style {
-                background: Some(Background::Color(if on && interactive {
+                background: Some(Background::Color(if on {
                     PICKED
                 } else if hot {
                     HOVER
                 } else {
                     Color::TRANSPARENT
                 })),
-                border: edge(if on && interactive { DECOR } else { LINE }, R_S),
+                border: edge(if on { DECOR } else { LINE }, R_S),
                 ..Default::default()
             }
         })
-        .on_press_maybe(msg)
+        .on_press(msg)
+        .into()
+}
+
+/// Non-interactive dimmed node label for offline/unreachable nodes in the `Where` bar:
+/// borderless, muted hollow ring for quiet states (preserving `Err` diamond), and a
+/// hover tooltip carrying the exact state word.
+pub fn node_chip_offline<'a, M: 'a>(
+    tone: super::NodeTone,
+    label: impl Into<String>,
+    tip_text: impl Into<String>,
+) -> Element<'a, M> {
+    let mark = if tone == super::NodeTone::Quiet {
+        super::node_mark_offline()
+    } else {
+        super::node_mark(tone)
+    };
+    let chip = container(
+        row![
+            mark,
+            t(label.into(), T_META, FG_3.scale_alpha(OFFLINE_CHIP_ALPHA)).font(MONO),
+        ]
+        .spacing(SP_S)
+        .align_y(Alignment::Center),
+    )
+    .padding([SP_XS, SP1]);
+    let tip = boxed(
+        container(t(tip_text.into(), T_META, FG)).padding([SP1, SP2]),
+        OVERLAY,
+        LINE_2,
+        R_M,
+    );
+    iced::widget::tooltip(chip, tip, iced::widget::tooltip::Position::Bottom)
+        .gap(SP1)
+        .snap_within_viewport(true)
         .into()
 }
 

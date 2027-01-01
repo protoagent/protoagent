@@ -54,9 +54,11 @@ from `b4.html` unchanged. Transport and boundaries — `docs/components/fleet.md
    ssh, nothing restarts on the node), Copy ssh target, Remove node. Removal is reversible
    (nothing is deleted on the node, sessions keep running), so the button is a normal primary, not a
    danger exception in `EXCEPTIONS`.
-9. **New session** — single "project on node" list with filter; current project preselected; unreachable
-   nodes are visible but disabled with their state word; remote nodes show CPU/RAM load to pick a
-   free machine. The button names the node: `Start on build-01`.
+9. **New session** — single "project on node" list with filter; current project preselected; in the
+   `Where` bar, live clickable nodes come first, followed after a subtle divider by unreachable
+   nodes as borderless dimmed labels with a hollow ring and a hover state tooltip (no repeated
+   `offline` text; error states keep the red diamond); remote nodes show CPU/RAM load to pick a free
+   machine. The button names the node: `Start on build-01`.
 
 ## Node States
 
