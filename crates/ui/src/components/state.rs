@@ -22,6 +22,7 @@ const MARK_READY: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 
 const MARK_ERROR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 2.2 21.8 12 12 21.8 2.2 12Z" fill="#e5484d" fill-opacity="0.22" stroke="#e5484d" stroke-opacity="0.8" stroke-width="1.7" stroke-linejoin="round"/><path d="M12 7.8v4.8" stroke="#ff9592" stroke-width="2.2" stroke-linecap="round"/><circle cx="12" cy="15.8" r="1.25" fill="#ff9592"/></svg>"##;
 const MARK_DONE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.6" fill="#696e77" fill-opacity="0.14" stroke="#696e77" stroke-opacity="0.5" stroke-width="1.6"/><path d="m8.6 12.2 2.3 2.3 4.6-4.7" fill="none" stroke="#8b8d98" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 const MARK_STOPPED: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="4.2" y="4.2" width="15.6" height="15.6" rx="3.8" fill="#696e77" fill-opacity="0.14" stroke="#696e77" stroke-opacity="0.5" stroke-width="1.6"/><rect x="9" y="9" width="6" height="6" rx="1.2" fill="#8b8d98"/></svg>"##;
+const MARK_OFFLINE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.5" fill="none" stroke="#696e77" stroke-opacity="0.65" stroke-width="1.8"/></svg>"##;
 
 /// `MARK` px mark
 pub fn mark<'a, M: 'a>(kind: MarkKind) -> Element<'a, M> {
@@ -113,4 +114,13 @@ pub fn node_mark<'a, M: 'a>(tone: NodeTone) -> Element<'a, M> {
 pub fn node_word<'a>(s: impl Into<String>, tone: NodeTone) -> Text<'a> {
     let c = if tone == NodeTone::Err { ERR_T } else { FG_3 };
     semi(s, T_META, c)
+}
+
+/// Hollow muted ring mark for an offline node.
+pub fn node_mark_offline<'a, M: 'a>() -> Element<'a, M> {
+    svg(svg::Handle::from_memory(MARK_OFFLINE.as_bytes()))
+        .width(MARK)
+        .height(MARK)
+        .style(|_, _| svg::Style { color: None })
+        .into()
 }

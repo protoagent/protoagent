@@ -183,6 +183,145 @@ fn new_session_fleet() {
     check("new-session-fleet", &app);
 }
 
+/// The new-session dialog with mixed live and offline fleet nodes.
+#[test]
+fn new_session_fleet_offline() {
+    use protoagent_core::agent::AgentKind;
+    use protoagent_core::client::nodes::{Node, NodeState};
+    use protoagent_protocol::{AgentCatalog, CatalogModel, Machine};
+    let mut app = live(Screen::Home);
+    let place = NodeId::new("place");
+    let gpu = NodeId::new("gpu-box");
+    let alf = NodeId::new("alf");
+    let machine = |cpu: f32, used_pct: f64| Machine {
+        cpu_pct: cpu,
+        cores: 16,
+        mem_used: (used_pct * 1_000_000_000.0) as u64,
+        mem_total: 100_000_000_000,
+        disk_used: 414_464_344_064,
+        disk_total: 1_922_000_000_000,
+        disk_path: "/home/mike/.protoagent".into(),
+        load1: 0.4,
+        uptime_s: 86_400,
+        agents: 6,
+    };
+    app.fl.fleet.local_machine = Some(machine(12.0, 66.0));
+    app.fl.fleet.nodes.push(fleet::Remote {
+        node: Node {
+            id: "gpu-box".into(),
+            host: "gpu-box".into(),
+            socket: "/s".into(),
+            ..Default::default()
+        },
+        state: NodeState::Offline {
+            error: "ssh: connect to host 192.168.31.63 port 22: No route to host".into(),
+            last_seen: 123,
+        },
+        latency_ms: 0,
+        machine: None,
+        seen: 123,
+        busy: false,
+        last_polled: None,
+        last_machine_rev: None,
+    });
+    app.fl.fleet.nodes.push(fleet::Remote {
+        node: Node {
+            id: "place".into(),
+            host: "Place".into(),
+            socket: "/s".into(),
+            ..Default::default()
+        },
+        state: NodeState::Connected,
+        latency_ms: 12,
+        machine: Some(machine(3.0, 57.0)),
+        seen: 0,
+        busy: false,
+        last_polled: None,
+        last_machine_rev: None,
+    });
+    app.fl.fleet.nodes.push(fleet::Remote {
+        node: Node {
+            id: "alf".into(),
+            host: "Alf".into(),
+            socket: "/s".into(),
+            ..Default::default()
+        },
+        state: NodeState::Offline {
+            error: "ssh: connect to host 192.168.31.181 port 22: No route to host".into(),
+            last_seen: 123,
+        },
+        latency_ms: 0,
+        machine: None,
+        seen: 123,
+        busy: false,
+        last_polled: None,
+        last_machine_rev: None,
+    });
+    let card = |node: &NodeId, name: &str, path: &str, general: bool| data::HomeCard {
+        node: node.clone(),
+        name: name.into(),
+        path: path.into(),
+        general,
+        ..Default::default()
+    };
+    let place_node = app.nodes.entry(place.clone()).or_default();
+    place_node.ok = true;
+    place_node.home.cards = vec![
+        card(&place, "General", "/home/mike", true),
+        card(&place, "Cancore", "/home/mike/projects/cancore/meta", false),
+    ];
+    for id in [&gpu, &alf] {
+        let n = app.nodes.entry(id.clone()).or_default();
+        n.ok = false;
+        n.home.cards = vec![card(id, "General", "/home/mike", true)];
+    }
+    for st in app.states.values_mut() {
+        for name in ["agy", "opencode"] {
+            if !st.profiles.iter().any(|p| p.name == name) {
+                st.profiles.push(data::ProfileInfo {
+                    name: name.into(),
+                    mem_max: None,
+                    detects: true,
+                    forks: false,
+                    pickable: true,
+                });
+            }
+        }
+    }
+    app.launch
+        .catalogs
+        .entry(NodeId::local())
+        .or_default()
+        .insert(
+            AgentKind::Agy,
+            AgentCatalog {
+                kind: AgentKind::Agy,
+                models: [
+                    ("neon", "Gemini Neon"),
+                    ("carbon", "Gemini Carbon"),
+                    ("helium", "Gemini Helium"),
+                    ("hydrogen", "Gemini Hydrogen"),
+                    ("orch-neon", "Orchestrator (Neon)"),
+                    ("orch-carbon", "Orchestrator (Carbon)"),
+                    ("opus-5.5", "Opus 5.5"),
+                    ("sonnet-5.5", "Sonnet 5.5"),
+                ]
+                .into_iter()
+                .map(|(id, label)| CatalogModel {
+                    id: id.into(),
+                    label: label.into(),
+                    efforts: vec![],
+                })
+                .collect(),
+                custom_agents: vec![],
+            },
+        );
+    app.launch.agent = "agy".into();
+    let _ = app.update(Msg::Fleet(crate::FleetMsg::NewOpen));
+    let _ = app.update(Msg::Fleet(crate::FleetMsg::NewPickNode(NodeId::local())));
+    check("new-session-fleet-offline", &app);
+}
+
 /// The halt popover while sessions run.
 #[test]
 fn halt_menu() {
