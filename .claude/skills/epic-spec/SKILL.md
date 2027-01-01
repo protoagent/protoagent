@@ -32,7 +32,8 @@ generated wave task files (`wave-<N>.md`) for pipeline runs:
    - **Clarified Decisions** — choices locked during Clarify so later sessions do not revisit them.
    - **Architecture & Boundaries** — crates, locks, wire formats, UI tokens, and invariants touched.
    - **Docs to Update on Close-out** — exact `docs/components/*.md`, `docs/INDEX.md`, or `CLAUDE.md` files.
-   - **Waves** — independent PR-sized slices, each executable in a fresh session/worktree.
+   - **Waves** — independent PR-sized slices, each executable in a fresh session/worktree. Keep
+     each wave PR scoped to 1–2 subsystems (~15–20 files) to avoid multi-round audit rework.
 
 2. **`contract.json`** (machine-checkable validation contract):
 
