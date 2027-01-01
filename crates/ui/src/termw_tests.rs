@@ -782,12 +782,14 @@ fn wheel_accumulates_gentle_trackpad_pixels_and_scales_proportionally() {
     let at = Cursor::Available(Point::new(20.0, 20.0));
 
     // Gentle 4 px trackpad deltas (< cell_h / 2) accumulate instead of rounding to 0.
+    let step_px = 4.0_f32;
+    let events = ((cell_h * 2.5) / step_px).ceil() as usize;
     let mut scrolled_events = 0;
     let mut seen_offsets = Vec::new();
-    for _ in 0..10 {
+    for _ in 0..events {
         let res = w.handle::<TermWidgetMsg>(
             &mut st,
-            wheel_event(mouse::ScrollDelta::Pixels { x: 0.0, y: 4.0 }),
+            wheel_event(mouse::ScrollDelta::Pixels { x: 0.0, y: step_px }),
             bounds,
             at,
         );
@@ -796,8 +798,12 @@ fn wheel_accumulates_gentle_trackpad_pixels_and_scales_proportionally() {
             seen_offsets.push(display_offset(&shared));
         }
     }
-    let expected = (40.0 / cell_h).floor() as usize;
-    assert!(expected >= 2, "expected at least 2 lines in 40 px");
+    let total_px = events as f32 * step_px;
+    let expected = (total_px / cell_h).floor() as usize;
+    assert!(
+        expected >= 2,
+        "expected at least 2 lines in {total_px} px (cell_h = {cell_h})"
+    );
     assert_eq!(scrolled_events, expected);
     assert_eq!(display_offset(&shared), expected);
     // Moves 1 line at a time, never jumping by 10 lines on trackpad input.
