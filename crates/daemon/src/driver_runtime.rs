@@ -68,7 +68,7 @@ const MAX_REENTRANT_PASSES: usize = 8;
 /// Upper bound on the wire-ring stdout line accumulator.
 const WIRE_LINE_ACCUM_CAP: usize = 256 << 10;
 
-const SECRET_KEYS: [&[u8]; 8] = [
+const SECRET_KEYS: [&[u8]; 11] = [
     b"authenticate",
     b"token",
     b"secret",
@@ -77,6 +77,9 @@ const SECRET_KEYS: [&[u8]; 8] = [
     b"authorization",
     b"bearer",
     b"cookie",
+    b"answers",
+    b"password",
+    b"passwd",
 ];
 
 /// Zero-allocation ASCII case-insensitive byte-window scan for auth/secret keys.
@@ -1314,7 +1317,7 @@ impl DriverRuntime {
         let recovery_dirty = &mut out.recovery_dirty;
         let flush_log = &mut out.flush_log;
         let flush_wire = &mut out.flush_wire;
-        for (_, ev) in batch.iter_mut() {
+        for (scope_id, ev) in batch.iter_mut() {
             if is_semantic_boundary(ev) {
                 *flush_log = true;
             }
@@ -1473,12 +1476,24 @@ impl DriverRuntime {
                     }
                 }
                 CanonicalEvent::Usage(usage) => {
-                    self.record_usage(usage, followup_cmds, synthetic_events, flush_log);
+                    self.record_usage(
+                        scope_id.as_deref(),
+                        usage,
+                        followup_cmds,
+                        synthetic_events,
+                        flush_log,
+                    );
                 }
                 CanonicalEvent::TurnEnd {
                     usage: Some(usage), ..
                 } => {
-                    self.record_usage(usage, followup_cmds, synthetic_events, flush_log);
+                    self.record_usage(
+                        scope_id.as_deref(),
+                        usage,
+                        followup_cmds,
+                        synthetic_events,
+                        flush_log,
+                    );
                     if self.recovery.in_progress_turn
                         || !self.pending_turn_text.is_empty()
                         || !self.pending_turn_tools.is_empty()
@@ -1909,13 +1924,14 @@ impl DriverRuntime {
 
     fn record_usage(
         &mut self,
+        scope_id: Option<&str>,
         usage: &mut TokenUsage,
         followup_cmds: &mut Vec<DriverCommand>,
         synthetic_events: &mut Vec<(Option<String>, CanonicalEvent)>,
         flush_log: &mut bool,
     ) {
         self.pricing.apply_estimate(&self.model_name, usage);
-        self.usage_agg.record(usage);
+        self.usage_agg.record_scoped(scope_id, usage);
         if let Some(max_usd) = self.max_usd {
             let spent = self.usage_agg.total().cost_usd.unwrap_or(0.0);
             if spent > max_usd && !self.budget_exceeded {
@@ -2851,6 +2867,24 @@ mod tests {
     }
 
     #[test]
+    fn wire_ring_redacts_user_input_answers_on_disk() {
+        let home = temp_home("wire_answers");
+        let path = home.join("s1.wire.jsonl");
+        let mut ring = WireRing::new(WIRE_RING_MAX_BYTES, WIRE_DISK_MAX_BYTES);
+        let raw = br#"{"id":10,"result":{"answers":{"q1":{"answers":["hunter2"]},"db_password":{"answers":["s3cr3t"]}}}}"#;
+        ring.push(WireDir::Out, raw, 100);
+        ring.flush_to_disk(&path).unwrap();
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!disk.contains("hunter2"), "answer leaked to disk: {disk}");
+        assert!(!disk.contains("s3cr3t"), "password leaked to disk: {disk}");
+        assert!(
+            disk.contains("[REDACTED]"),
+            "missing redaction marker on disk: {disk}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn wire_ring_enforces_overhead_accounting_for_tiny_frames() {
         let mut ring = WireRing::new(WIRE_RING_MAX_BYTES, WIRE_DISK_MAX_BYTES);
         for i in 0..10_000u64 {
@@ -3311,6 +3345,465 @@ mod tests {
 
         child.kill();
         drop(workers);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn codex_app_server_driver_runtime_dedicated_pipe_handshake_turn_approval_and_usage() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("python3 not installed, skipping codex driver_runtime pipe test");
+            return;
+        }
+        let home = temp_home("codex_pipe");
+        let cwd = home.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let target_file = cwd.join("Cargo.toml");
+        std::fs::write(&target_file, "[package]\nname = \"demo\"\n").unwrap();
+
+        let script = r#"import json, sys
+
+def send(obj):
+    assert "jsonrpc" not in obj, obj
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    assert "jsonrpc" not in msg, f"unexpected jsonrpc field: {msg}"
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        send({"id": mid, "result": {"userAgent": "codex/0.180.0 (linux)"}})
+    elif method == "initialized":
+        continue
+    elif method == "thread/start":
+        p = msg.get("params") or {}
+        assert "effort" not in p, msg
+        ap = p.get("approvalPolicy")
+        if ap is not None and ap not in ("untrusted", "on-request", "never"):
+            send({"id": mid, "error": {"code": -32600, "message": f"unknown approvalPolicy variant: {ap!r}"}})
+            continue
+        send({"id": mid, "result": {"thread": {"id": "thr-pipe-1", "model": "gpt-5-codex"}}})
+    elif method == "turn/interrupt":
+        p = msg.get("params") or {}
+        if not p.get("turnId"):
+            send({"id": mid, "error": {"code": -32602, "message": "turnId required"}})
+        else:
+            send({"id": mid, "result": {}})
+    elif method == "turn/start":
+        p = msg.get("params") or {}
+        ap = p.get("approvalPolicy")
+        if ap is not None and ap not in ("untrusted", "on-request", "never"):
+            send({"id": mid, "error": {"code": -32600, "message": f"unknown approvalPolicy variant: {ap!r}"}})
+            continue
+        sp = p.get("sandboxPolicy")
+        if not isinstance(sp, dict) or sp.get("type") not in ("readOnly", "workspaceWrite", "dangerFullAccess"):
+            send({"id": mid, "error": {"code": -32600, "message": f"invalid sandboxPolicy: {sp!r}"}})
+            continue
+        for item in p.get("input") or []:
+            assert item.get("type") in ("text", "localImage"), item
+        send({"id": mid, "result": {"turn": {"id": "turn-pipe-1"}}})
+        send({"method": "turn/started", "params": {"threadId": "thr-pipe-1", "turn": {"id": "turn-pipe-1"}}})
+        d1 = json.dumps({"method": "item/agentMessage/delta", "params": {"itemId": "m1", "delta": "hel"}})
+        d2 = json.dumps({"method": "item/agentMessage/delta", "params": {"itemId": "m1", "delta": "lo"}})
+        sys.stdout.write(d1 + "\n" + d2 + "\n")
+        sys.stdout.flush()
+        # Safe read-only command auto-allowed by PermissionPolicy.
+        send({
+            "id": 7001,
+            "method": "item/commandExecution/requestApproval",
+            "params": {"itemId": "c1", "command": ["git", "status"]}
+        })
+        r1 = json.loads(sys.stdin.readline())
+        assert r1["id"] == 7001 and r1["result"]["decision"] == "accept", r1
+        # Mutating command requires human decision.
+        send({
+            "id": 7002,
+            "method": "item/commandExecution/requestApproval",
+            "params": {"itemId": "c2", "command": ["sh", "-c", "rm -f tmp; echo ok"]}
+        })
+        r2 = json.loads(sys.stdin.readline())
+        assert r2["id"] == 7002 and r2["result"]["decision"] == "accept", r2
+        send({
+            "method": "thread/tokenUsage/updated",
+            "params": {
+                "tokenUsage": {
+                    "total": {"inputTokens": 1000, "cachedInputTokens": 500, "cacheWriteInputTokens": 100, "outputTokens": 100},
+                    "modelContextWindow": 200000
+                }
+            }
+        })
+        send({"method": "turn/completed", "params": {"turn": {"id": "turn-pipe-1", "status": "completed"}}})
+"#;
+        let script_path = home.join("mock_codex.py");
+        std::fs::write(&script_path, script).unwrap();
+        let cmd = format!("python3 {}", script_path.display());
+        let env = std::collections::BTreeMap::new();
+        let child = PtyChild::spawn_pipes(&cmd, cwd.to_str().unwrap(), &env, |_| {}).unwrap();
+        let mut reader = child.take_reader_file().unwrap();
+
+        let reg = Registry::new(home.clone());
+        let info = SessionInfo {
+            name: "cx1".into(),
+            workdir: cwd.display().to_string(),
+            status: crate::registry::Status::Running,
+            pid: child.pid,
+            ..Default::default()
+        };
+        let mb = Arc::new(DriverMailbox::new());
+        let session = Arc::new(Session {
+            headless: true,
+            driver_mailbox: Some(Arc::clone(&mb)),
+            ..Session::new("cx1", "codex", &cmd, info, Some(Arc::clone(&child)), &home)
+        });
+        let driver = protoagent_core::driver::create_driver(
+            protoagent_protocol::agent::HeadlessTransport::CodexAppServer,
+            &protoagent_core::acp::AcpProfileCfg::default(),
+        );
+        let mut rt = DriverRuntime::new(DriverRuntimeInit {
+            driver,
+            channel: SessionChannel::DedicatedPipe(Arc::clone(&child)),
+            mailbox: Arc::clone(&mb),
+            start_ctx: StartContext {
+                cwd: cwd.clone(),
+                now_ms: now_unix_ms(),
+                ..Default::default()
+            },
+            policy_ctx: PolicyContext {
+                cwd: cwd.clone(),
+                allowed_paths: vec![cwd.clone()],
+                unattended: false,
+                max_auto_scope: protoagent_protocol::PermissionScope::Once,
+                bypass: false,
+            },
+            pricing: PricingCatalog::default(),
+            max_usd: None,
+            model_name: "gpt-5-codex".into(),
+            fs_workers: None,
+            fs_policy: None,
+            wire_log_path: Some(home.join("cx1.wire.jsonl")),
+        });
+        let assign_lock = AssignLocks::default();
+        rt.ensure_started(&session, &reg, &assign_lock);
+
+        let mut buf = [0u8; 8192];
+        let mut sent_prompt = false;
+        let mut sent_human = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match std::io::Read::read(&mut reader, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => rt.on_stdout(&buf[..n], &session, &reg, &assign_lock),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("read child stdout: {e}"),
+            }
+            if !sent_prompt && session.snapshot().agent_session_id == "thr-pipe-1" {
+                sent_prompt = true;
+                mb.push_command(DriverCommand::Prompt {
+                    text: "run demo".into(),
+                    images: Vec::new(),
+                })
+                .unwrap();
+                rt.drain_commands(&session, &reg, &assign_lock);
+            }
+            let log_text =
+                String::from_utf8_lossy(&session.log.lock().unwrap().tail(16384)).into_owned();
+            if !sent_human && log_text.contains(r#""request_id":"7002""#) {
+                sent_human = true;
+                mb.push_command(DriverCommand::Permission {
+                    request_id: "7002".into(),
+                    decision: PermissionDecision::SelectOption {
+                        option_id: "accept".into(),
+                    },
+                })
+                .unwrap();
+                rt.drain_commands(&session, &reg, &assign_lock);
+            }
+            if log_text.contains(r#""event":"turn_end""#) && log_text.contains("end_turn") {
+                assert!(
+                    log_text.contains("hello"),
+                    "expected coalesced delta: {log_text}"
+                );
+                assert!(
+                    log_text.contains(r#""uncached_input_tokens":400"#),
+                    "expected uncached_input_tokens=400 (1000-600): {log_text}"
+                );
+                assert!(
+                    log_text.contains(r#""cost_estimated":true"#),
+                    "expected PricingCatalog estimate: {log_text}"
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for codex pipe turn completion, log={log_text}"
+            );
+        }
+
+        child.kill();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn codex_app_server_driver_runtime_burst_spill_ordering_and_transport_errors() {
+        let home = temp_home("codex_burst_err");
+        let logs = home.join("logs");
+        let cwd = home.join("work");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let blobs = Arc::new(crate::blobs::BlobStore::new(logs));
+        let workers =
+            Arc::new(FsWorkers::spawn(Arc::clone(&blobs), Arc::new(HashSet::new)).unwrap());
+        let reg = Registry::new(home.clone());
+        let env = std::collections::BTreeMap::new();
+        let child = PtyChild::spawn_pipes("sleep 10", "/tmp", &env, |_| {}).unwrap();
+        let info = SessionInfo {
+            name: "cx2".into(),
+            workdir: cwd.display().to_string(),
+            status: crate::registry::Status::Running,
+            pid: child.pid,
+            ..Default::default()
+        };
+        let mb = Arc::new(DriverMailbox::new());
+        let session = Arc::new(Session {
+            headless: true,
+            driver_mailbox: Some(Arc::clone(&mb)),
+            ..Session::new(
+                "cx2",
+                "codex",
+                "sleep 10",
+                info,
+                Some(Arc::clone(&child)),
+                &home,
+            )
+        });
+        let wire_path = home.join("cx2.wire.jsonl");
+        let mut rt = DriverRuntime::new(DriverRuntimeInit {
+            driver: Box::new(
+                protoagent_core::driver::codex_rpc::CodexAppServerDriver::new(
+                    protoagent_core::acp::AcpProfileCfg::default(),
+                ),
+            ),
+            channel: SessionChannel::DedicatedPipe(Arc::clone(&child)),
+            mailbox: Arc::clone(&mb),
+            start_ctx: StartContext {
+                cwd: cwd.clone(),
+                now_ms: 1000,
+                ..Default::default()
+            },
+            policy_ctx: PolicyContext::default(),
+            pricing: PricingCatalog::default(),
+            max_usd: None,
+            model_name: "gpt-5-codex".into(),
+            fs_workers: Some(Arc::clone(&workers)),
+            fs_policy: Some(FsPathPolicy::new(cwd, vec![], false)),
+            wire_log_path: Some(wire_path.clone()),
+        });
+        let assign_lock = AssignLocks::default();
+        rt.ensure_started(&session, &reg, &assign_lock);
+        rt.on_stdout(
+            b"{\"id\":1,\"result\":{\"userAgent\":\"codex/0.180.0\"}}\n{\"id\":2,\"result\":{\"thread\":{\"id\":\"thr-b\"}}}\n",
+            &session,
+            &reg,
+            &assign_lock,
+        );
+
+        // Emit turn/started, two >256 KiB spills interleaved with deltas, and turn/completed
+        // in one stdout burst (no "jsonrpc").
+        let big_out = "O".repeat(260 * 1024);
+        let big_diff = "D".repeat(260 * 1024);
+        let mut burst = String::new();
+        burst.push_str("{\"method\":\"turn/started\",\"params\":{\"turn\":{\"id\":\"tb1\"}}}\n");
+        burst.push_str(&format!(
+            "{{\"method\":\"item/completed\",\"params\":{{\"item\":{{\"id\":\"cmd-b\",\"type\":\"commandExecution\",\"status\":\"completed\",\"aggregatedOutput\":\"{big_out}\"}}}}}}\n"
+        ));
+        burst.push_str(
+            "{\"method\":\"item/agentMessage/delta\",\"params\":{\"itemId\":\"mb1\",\"delta\":\"MID_MARK\"}}\n",
+        );
+        burst.push_str(&format!(
+            "{{\"method\":\"turn/diff/updated\",\"params\":{{\"turnId\":\"tb1\",\"diff\":\"{big_diff}\"}}}}\n"
+        ));
+        burst.push_str(
+            "{\"method\":\"item/agentMessage/delta\",\"params\":{\"itemId\":\"mb1\",\"delta\":\"END_MARK\"}}\n",
+        );
+        burst.push_str(
+            "{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"tb1\",\"status\":\"completed\"}}}\n",
+        );
+        rt.on_stdout(burst.as_bytes(), &session, &reg, &assign_lock);
+        assert_eq!(rt.in_flight_spill_len(), 2);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while mb.blob_replies.lock().unwrap().len() < 2 {
+            assert!(std::time::Instant::now() < deadline, "blob-io timed out");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // Reverse reply order to verify FIFO spill barrier preserves exact burst ordering.
+        {
+            let mut q = mb.blob_replies.lock().unwrap();
+            let first = q.pop_front().unwrap();
+            q.push_back(first);
+        }
+        rt.drain_high_priority(&session, &reg, &assign_lock);
+        assert_eq!(rt.in_flight_spill_len(), 0);
+        assert_eq!(rt.pending_spill_len(), 0);
+
+        let log_text =
+            String::from_utf8_lossy(&session.log.lock().unwrap().tail(32 * 1024)).into_owned();
+        let p_cmd = log_text.find("cmd-b").expect("cmd-b event");
+        let p_mid = log_text.find("MID_MARK").expect("MID_MARK");
+        let p_diff = log_text.find("turn-diff:tb1").expect("turn-diff:tb1");
+        let p_end = log_text.find("END_MARK").expect("END_MARK");
+        let p_done = log_text.find(r#""event":"turn_end""#).expect("turn_end");
+        assert!(
+            p_cmd < p_mid && p_mid < p_diff && p_diff < p_end && p_end < p_done,
+            "burst ordering violated: {p_cmd} {p_mid} {p_diff} {p_end} {p_done}"
+        );
+
+        // Secret frame + malformed frame trigger redacted off-shard wire.jsonl flush.
+        rt.on_stdout(
+            br#"{"method":"remoteControl/status/changed","params":{"accessToken":"secret-tok-123","env":[{"name":"OPENAI_API_KEY","value":"sk-secret-456"}]}}
+{malformed
+"#,
+            &session,
+            &reg,
+            &assign_lock,
+        );
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        mb.request_wire_flush_ack(tx);
+        rt.drain_high_priority(&session, &reg, &assign_lock);
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let wire_text = loop {
+            if let Ok(text) = std::fs::read_to_string(&wire_path) {
+                if text.contains("[REDACTED]") {
+                    break text;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for off-shard wire.jsonl flush"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(!wire_text.contains("secret-tok-123"), "leaked: {wire_text}");
+        assert!(!wire_text.contains("sk-secret-456"), "leaked: {wire_text}");
+        assert!(wire_text.contains("[REDACTED]"), "expected redaction");
+
+        // on_eof fails any remaining in-flight spill cleanly without stalling.
+        let spill3 = format!(
+            "{{\"method\":\"turn/diff/updated\",\"params\":{{\"turnId\":\"tb2\",\"diff\":\"{big_diff}\"}}}}\n"
+        );
+        rt.on_stdout(spill3.as_bytes(), &session, &reg, &assign_lock);
+        assert_eq!(rt.in_flight_spill_len(), 1);
+        rt.on_eof(&session, &reg, &assign_lock);
+        assert_eq!(rt.in_flight_spill_len(), 0);
+        assert_eq!(rt.pending_spill_len(), 0);
+
+        child.kill();
+        drop(workers);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn codex_subagent_cumulative_usage_does_not_clobber_root_max_usd_and_argv_denylist() {
+        let home = temp_home("codex_sub_budget");
+        let cwd = home.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let reg = Registry::new(home.clone());
+        let env = std::collections::BTreeMap::new();
+        let child = PtyChild::spawn_pipes("sleep 10", "/tmp", &env, |_| {}).unwrap();
+        let info = SessionInfo {
+            name: "cx3".into(),
+            workdir: cwd.display().to_string(),
+            status: crate::registry::Status::Running,
+            pid: child.pid,
+            ..Default::default()
+        };
+        let mb = Arc::new(DriverMailbox::new());
+        let session = Arc::new(Session {
+            headless: true,
+            driver_mailbox: Some(Arc::clone(&mb)),
+            ..Session::new(
+                "cx3",
+                "codex",
+                "sleep 10",
+                info,
+                Some(Arc::clone(&child)),
+                &home,
+            )
+        });
+        let mut rt = DriverRuntime::new(DriverRuntimeInit {
+            driver: Box::new(
+                protoagent_core::driver::codex_rpc::CodexAppServerDriver::new(
+                    protoagent_core::acp::AcpProfileCfg::default(),
+                ),
+            ),
+            channel: SessionChannel::DedicatedPipe(Arc::clone(&child)),
+            mailbox: Arc::clone(&mb),
+            start_ctx: StartContext {
+                cwd: cwd.clone(),
+                now_ms: 1000,
+                ..Default::default()
+            },
+            policy_ctx: PolicyContext {
+                cwd,
+                allowed_paths: Vec::new(),
+                unattended: true,
+                max_auto_scope: protoagent_protocol::PermissionScope::Once,
+                bypass: false,
+            },
+            pricing: PricingCatalog::default(),
+            max_usd: Some(0.15),
+            model_name: "gpt-5-codex".into(),
+            fs_workers: None,
+            fs_policy: None,
+            wire_log_path: None,
+        });
+        let assign_lock = AssignLocks::default();
+        rt.ensure_started(&session, &reg, &assign_lock);
+        rt.on_stdout(
+            b"{\"id\":1,\"result\":{\"userAgent\":\"codex/0.180.0\"}}\n{\"id\":2,\"result\":{\"thread\":{\"id\":\"thr-root\"}}}\n",
+            &session,
+            &reg,
+            &assign_lock,
+        );
+        // Root cumulative usage: 100k uncached input ($0.125) -> under $0.15 budget.
+        // Subagent cumulative usage: 30k uncached input ($0.0375) -> combined $0.1625 > $0.15!
+        // Also send a denylisted argv command with spaces -> must AutoDeny (never AskHuman).
+        rt.on_stdout(
+            concat!(
+                "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"thr-root\",\"tokenUsage\":{\"total\":{\"inputTokens\":100000,\"outputTokens\":0}}}}\n",
+                "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"sub-1\",\"tokenUsage\":{\"total\":{\"inputTokens\":30000,\"outputTokens\":0}}}}\n",
+                "{\"id\":901,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"itemId\":\"c9\",\"command\":[\"rm\",\"-rf\",\"/tmp/my dir\"]}}\n",
+            )
+            .as_bytes(),
+            &session,
+            &reg,
+            &assign_lock,
+        );
+        let log_text =
+            String::from_utf8_lossy(&session.log.lock().unwrap().tail(16384)).into_owned();
+        assert!(
+            log_text.contains("budget_exceeded"),
+            "subagent cumulative usage must combine with root to trigger max_usd: {log_text}"
+        );
+        assert!(
+            log_text.contains("denylisted recursive forced delete"),
+            "unattended argv with spaces must AutoDeny: {log_text}"
+        );
+        child.kill();
         let _ = std::fs::remove_dir_all(&home);
     }
 }

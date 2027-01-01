@@ -223,13 +223,17 @@ impl Manager {
         });
 
         // id is unknown and the profile does not assign it (opencode) — snapshot before launch
-        let discover_from = session_id
-            .is_empty()
+        let kind = protoagent_core::agent::for_profile(profile);
+        let use_driver = headless
+            && match profile.acp.as_ref() {
+                Some(c) => c.transport != protoagent_protocol::agent::HeadlessTransport::StreamJson,
+                None => kind.config_client_name() == "acp",
+            };
+        let discover_from = (!use_driver && session_id.is_empty())
             .then(|| protoagent_core::detect::snapshot(profile, &cwd))
             .filter(|_| profile.detect.kind != protoagent_core::profiles::DetectKind::None);
         let echo =
             Arc::<crate::lock_order::Ranked<Vec<u8>, { crate::lock_order::ECHO }>>::default();
-        let kind = protoagent_core::agent::for_profile(profile);
         let spawned = if headless {
             for (k, v) in protoagent_core::backend::backend(kind).cli().headless_env() {
                 merged_env.insert((*k).into(), (*v).into());
@@ -273,11 +277,6 @@ impl Manager {
                 sandbox_policy.as_ref(),
             )
         };
-        let use_driver = headless
-            && match profile.acp.as_ref() {
-                Some(c) => c.transport != protoagent_protocol::agent::HeadlessTransport::StreamJson,
-                None => kind.config_client_name() == "acp",
-            };
         let child = match spawned {
             Ok(c) => c,
             Err(e) => {
@@ -358,7 +357,15 @@ impl Manager {
                         control: protoagent_protocol::SessionControl::SetModel { model },
                     });
                 }
-                if let Some(effort) = extract_flag(&a.args, "--effort") {
+                let initial_effort = extract_flag(&a.args, "--effort").or_else(|| {
+                    match profile.kind().caps().effort_arg {
+                        Some(protoagent_core::agent::EffortArg::ConfigPrefix(flag, prefix)) => {
+                            extract_config_prefix(&a.args, flag, prefix)
+                        }
+                        _ => None,
+                    }
+                });
+                if let Some(effort) = initial_effort {
                     let _ = mb.push_command(protoagent_core::driver::DriverCommand::Control {
                         control: protoagent_protocol::SessionControl::SetEffort { effort },
                     });
@@ -390,11 +397,19 @@ impl Manager {
                         .permissions
                         .map(|p| p.bypass)
                         .is_some_and(|b| !b.is_empty() && a.args.iter().any(|arg| arg == b));
-                    matches_cfg || matches_profile
+                    let matches_generic_bypass = a.args.iter().any(|arg| arg == "--bypass");
+                    matches_cfg || matches_profile || matches_generic_bypass
                 });
                 let start_ctx = protoagent_core::driver::StartContext {
                     cwd: PathBuf::from(&cwd),
                     resume_id: (!session_id.is_empty()).then(|| session_id.clone()),
+                    fork_from: fork_from.filter(|s| !s.is_empty()).map(str::to_string),
+                    fork_at: assignment
+                        .as_ref()
+                        .map(|a| a.fork_at.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    blobs_dir: self.blobs.session_dir(name).ok(),
                     recovery: prev_recovery,
                     local_epoch: 0,
                     bypass,
@@ -417,7 +432,10 @@ impl Manager {
                 if let Some(h) = holdout.as_ref() {
                     fs_policy.denylist.extend(h.hidden());
                 }
-                let model_name = String::new();
+                let model_name = assignment
+                    .as_ref()
+                    .and_then(|a| extract_flag(&a.args, "--model"))
+                    .unwrap_or_default();
                 crate::driver_runtime::DriverRuntime::new(
                     crate::driver_runtime::DriverRuntimeInit {
                         driver,
@@ -646,6 +664,35 @@ fn build_command(
     protoagent_core::backend::backend(kind)
         .cli()
         .validate_session_id(session_id)?;
+    let headless = assignment.filter(|a| a.headless);
+    let acp_cfg = headless.and_then(|_| {
+        profile
+            .acp
+            .as_ref()
+            .filter(|c| c.transport != protoagent_protocol::agent::HeadlessTransport::StreamJson)
+    });
+    if let (Some(acp), Some(from)) = (
+        acp_cfg.filter(|c| protoagent_core::driver::driver_supports_fork(c.transport)),
+        fork_from,
+    ) {
+        anyhow::ensure!(!from.is_empty(), "fork source session id is empty");
+        protoagent_core::backend::backend(kind)
+            .cli()
+            .validate_session_id(from)?;
+        let at = assignment.map_or("", |a| a.fork_at.as_str());
+        if !at.is_empty() {
+            anyhow::ensure!(
+                kind.caps().supports_fork_at,
+                "profile \"{}\" cannot fork at a message",
+                profile.name
+            );
+        }
+        let cmdline = protoagent_core::budgets::wrap_command(
+            &build_acp_command(profile, acp, assignment),
+            &session_budgets(profile, assignment),
+        );
+        return Ok((String::new(), cmdline, None));
+    }
     let (session_id, mut cmdline, fresh) = match fork_from {
         // fork: the agent assigns a new id, and discovery finds it
         Some(from) => {
@@ -681,13 +728,6 @@ fn build_command(
             (sid, cmd, !resume)
         }
     };
-    let headless = assignment.filter(|a| a.headless);
-    let acp_cfg = headless.and_then(|_| {
-        profile
-            .acp
-            .as_ref()
-            .filter(|c| c.transport != protoagent_protocol::agent::HeadlessTransport::StreamJson)
-    });
     let (cmdline, first_input) = if let Some(acp) = acp_cfg {
         // Return `Some(prompt)` so `spawn.rs` queues `DriverCommand::Prompt` on the ACP mailbox
         // (stdin raw-write is skipped whenever `use_driver` is true).
@@ -730,6 +770,21 @@ fn extract_flag(args: &[String], flag: &str) -> Option<String> {
         if let Some(val) = arg.strip_prefix(&prefix) {
             if !val.is_empty() {
                 return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extracts the value of `<flag> <prefix><val>` (e.g. `-c model_reasoning_effort=high`) from `args`.
+fn extract_config_prefix(args: &[String], flag: &str, prefix: &str) -> Option<String> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            if let Some(val) = iter.next().and_then(|v| v.strip_prefix(prefix)) {
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
             }
         }
     }
@@ -1024,6 +1079,69 @@ mod tests {
             )
         );
         assert!(build_command(&p, "--last", None, Some(&a), |_| true).is_err());
+    }
+
+    #[test]
+    fn codex_headless_builds_app_server_command_and_supports_fork_at() {
+        let p = Profile::builtin("codex").expect("builtin codex profile");
+        let a = Assignment {
+            agent: "codex".into(),
+            headless: true,
+            args: vec![
+                "--model".into(),
+                "gpt-5-codex".into(),
+                "-c".into(),
+                "model_reasoning_effort=high".into(),
+                "--dangerously-skip-permissions".into(),
+            ],
+            prompt: "review patch".into(),
+            ..Default::default()
+        };
+        let (_, cmd, first) = build_command(&p, "", None, Some(&a), |_| false).unwrap();
+        assert_eq!(cmd, wrapped(&p, "codex app-server --listen stdio://"));
+        assert_eq!(first.as_deref(), Some("review patch"));
+        assert_eq!(
+            extract_config_prefix(&a.args, "-c", "model_reasoning_effort=").as_deref(),
+            Some("high")
+        );
+
+        let (_, resumed_cmd, resumed_first) =
+            build_command(&p, "thr-1", None, Some(&a), |_| true).unwrap();
+        assert_eq!(
+            resumed_cmd,
+            wrapped(&p, "codex app-server --listen stdio://")
+        );
+        assert_eq!(resumed_first, None);
+
+        let fork_a = Assignment {
+            fork_at: "turn-5".into(),
+            ..a.clone()
+        };
+        let (fork_sid, fork_cmd, fork_first) =
+            build_command(&p, "", Some("thr-src"), Some(&fork_a), |_| true).unwrap();
+        assert_eq!(fork_sid, "");
+        assert_eq!(fork_cmd, wrapped(&p, "codex app-server --listen stdio://"));
+        assert_eq!(fork_first, None);
+
+        assert!(build_command(&p, "", Some("--last"), Some(&fork_a), |_| true).is_err());
+    }
+
+    #[test]
+    fn non_codex_acp_profiles_do_not_bypass_fork_validation() {
+        for name in ["agy", "opencode", "gemini"] {
+            let p = Profile::builtin(name).expect("builtin ACP profile");
+            let a = Assignment {
+                agent: name.into(),
+                headless: true,
+                ..Default::default()
+            };
+            let err = build_command(&p, "", Some("src-sess"), Some(&a), |_| true)
+                .expect_err(&format!("{name}: must reject fork without profile.fork"));
+            assert!(
+                err.to_string().contains("cannot fork sessions"),
+                "{name}: unexpected error: {err}"
+            );
+        }
     }
 
     #[test]

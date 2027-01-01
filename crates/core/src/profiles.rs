@@ -221,6 +221,13 @@ sandbox_env = ["OPENAI_API_KEY"]
 [detect]
 kind = "codex"
 dir = "{codex_dir}"
+
+[acp]
+binary = "codex"
+args = ["app-server", "--listen", "stdio://"]
+transport = "codex-app-server"
+enable_fs_callbacks = false
+enable_terminal_callbacks = false
 "#;
 
 /// A plain terminal: the user's login shell ($SHELL; launchd sets it for GUI apps too).
@@ -727,5 +734,22 @@ kind = "none"
                 .and_then(|v| v.as_bool()),
             Some(true)
         );
+    }
+
+    #[test]
+    fn codex_profile_enables_app_server_and_keeps_pty_fallback() {
+        let codex = Profile::builtin("codex").expect("builtin codex profile");
+        codex.validate().expect("codex profile validates");
+        let acp = codex.acp.as_ref().expect("codex acp config present");
+        assert_eq!(
+            acp.transport,
+            protoagent_protocol::agent::HeadlessTransport::CodexAppServer
+        );
+        assert_eq!(acp.binary.as_deref(), Some("codex"));
+        assert_eq!(acp.args, vec!["app-server", "--listen", "stdio://"]);
+        assert!(!acp.enable_fs_callbacks);
+        assert!(!acp.enable_terminal_callbacks);
+        assert!(codex.launch.contains("{codex_hooks}"));
+        assert!(codex.resume.contains("codex resume {session_id}"));
     }
 }

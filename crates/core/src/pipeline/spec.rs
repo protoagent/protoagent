@@ -763,6 +763,8 @@ mod tests {
         assert!(ok.steps[0].headless);
         let ok_agy = parse(&one("agent = \"agy\""), &roles).expect("inline agy");
         assert!(ok_agy.steps[0].headless);
+        let ok_codex = parse(&one("agent = \"codex\""), &roles).expect("inline codex");
+        assert!(ok_codex.steps[0].headless);
         assert!(
             parse(&one("role = \"coder\""), &roles).is_ok(),
             "a claude role"
@@ -771,16 +773,17 @@ mod tests {
         // Headless defaults to true for headless-capable agents and roles.
         assert!(parse(&bare("agent = \"claude\""), &roles).unwrap().steps[0].headless);
         assert!(parse(&bare("agent = \"agy\""), &roles).unwrap().steps[0].headless);
+        assert!(parse(&bare("agent = \"codex\""), &roles).unwrap().steps[0].headless);
         assert!(parse(&bare("role = \"coder\""), &roles).unwrap().steps[0].headless);
 
         // Explicit headless = false opts out.
         assert!(!parse(&off("agent = \"claude\""), &roles).unwrap().steps[0].headless);
         assert!(!parse(&off("agent = \"agy\""), &roles).unwrap().steps[0].headless);
+        assert!(!parse(&off("agent = \"codex\""), &roles).unwrap().steps[0].headless);
         assert!(!parse(&off("role = \"coder\""), &roles).unwrap().steps[0].headless);
 
         // Non-headless agents, run, and gate default to false and reject headless = true.
         for bad in [
-            "agent = \"codex\"",
             "agent = \"opencode\"",
             "role = \"oc\"",
             "run = \"make\"",

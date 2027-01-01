@@ -5,6 +5,7 @@
 //! ticks, commands, and async host replies through [`SessionDriver`].
 
 pub mod acp;
+pub mod codex_rpc;
 pub mod common;
 pub mod guard;
 
@@ -30,6 +31,13 @@ pub const MAX_TURN_FINGERPRINTS: usize = 32;
 pub struct StartContext {
     pub cwd: PathBuf,
     pub resume_id: Option<String>,
+    /// Source thread/session id when starting a forked headless session (`thread/fork`).
+    pub fork_from: Option<String>,
+    /// Optional inclusive turn/message id at which to fork (`lastTurnId` in Codex `thread/fork`).
+    pub fork_at: Option<String>,
+    /// Per-session `BlobStore` directory containing `<sha256>` files (for `localImage` paths
+    /// without driver-side disk I/O).
+    pub blobs_dir: Option<PathBuf>,
     pub recovery: TurnRecoveryState,
     pub local_epoch: u64,
     pub bypass: bool,
@@ -158,7 +166,7 @@ pub trait SessionDriver: Send {
     fn on_shutdown(&mut self, out: &mut Vec<DriverAction>);
 }
 
-/// Fallback driver for transports not yet implemented in Wave 0A (`CodexAppServer`, `PiRpc`).
+/// Fallback driver for transports not yet implemented (`PiRpc`).
 struct UnimplementedTransportDriver {
     transport: HeadlessTransport,
     notified: bool,
@@ -190,16 +198,22 @@ impl SessionDriver for UnimplementedTransportDriver {
     }
 }
 
+/// Whether the Sans-I/O driver for `transport` implements [`StartContext::fork_from`].
+pub const fn driver_supports_fork(transport: HeadlessTransport) -> bool {
+    matches!(transport, HeadlessTransport::CodexAppServer)
+}
+
 /// Central driver constructor selecting the protocol family from [`HeadlessTransport`].
 pub fn create_driver(transport: HeadlessTransport, cfg: &AcpProfileCfg) -> Box<dyn SessionDriver> {
     match transport {
         HeadlessTransport::Acp => Box::new(acp::AcpDriver::new(cfg.clone())),
-        HeadlessTransport::CodexAppServer | HeadlessTransport::PiRpc => {
-            Box::new(UnimplementedTransportDriver {
-                transport,
-                notified: false,
-            })
+        HeadlessTransport::CodexAppServer => {
+            Box::new(codex_rpc::CodexAppServerDriver::new(cfg.clone()))
         }
+        HeadlessTransport::PiRpc => Box::new(UnimplementedTransportDriver {
+            transport,
+            notified: false,
+        }),
         HeadlessTransport::StreamJson => {
             unreachable!("stream-json uses legacy passthrough, not SessionDriver")
         }

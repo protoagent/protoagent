@@ -141,6 +141,10 @@ Wave 0A adds frozen v1 canonical wire DTOs directly in `protoagent-protocol` (`A
   and `cap::ACP = "acp"`.
 - ACP-only `PermissionDecision::SelectOption` and `SessionControl::{SetConfigOption, Steer, Compact,
   Authenticate, ElicitationReply, ExtCommand}` return `Value::Null` from `to_legacy_claude()`.
+- `CodexAppServerDriver` (`crates/core/src/driver/codex_rpc.rs`) emits the same canonical
+  `protoagent_acp_v1` events for `codex app-server --listen stdio://`. Note the verified wire
+  quirk: `codex app-server` omits `"jsonrpc": "2.0"` on all messages, so outbound frames omit it
+  and inbound decoding accepts frames with or without `"jsonrpc"`.
 
 ### Semantic Session Control (`cap::SEMANTIC_CONTROL`)
 

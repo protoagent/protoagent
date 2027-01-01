@@ -459,9 +459,10 @@ mod tests {
         assert!(codex.store().is_some());
         assert!(codex.store().unwrap().move_bundle().is_none());
         assert!(codex.transcript().is_some());
-        assert!(codex.headless().is_none());
+        assert!(codex.headless().is_some());
         assert!(codex.hooks().is_some());
         assert!(codex.cli().validate_session_id("--last").is_err());
+        assert!(codex.cli().validate_session_id("bad\nid").is_err());
 
         let opencode = backend(AgentKind::Opencode);
         assert_eq!(opencode.kind(), AgentKind::Opencode);
