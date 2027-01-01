@@ -3,6 +3,7 @@
 //! `run.json` alone; nothing here reads a clock.
 
 use super::run::Run;
+use crate::pricing::PricingCatalog;
 use crate::time::secs;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -113,6 +114,7 @@ fn failure_group(detail: &str) -> String {
 }
 
 pub fn aggregate(runs: &[Run]) -> Metrics {
+    let catalog = PricingCatalog::default();
     let mut m = Metrics {
         runs: runs.len(),
         ..Metrics::default()
@@ -124,9 +126,14 @@ pub fn aggregate(runs: &[Run]) -> Metrics {
         if run.links.contains_key("pr") {
             m.pr_runs += 1;
         }
-        m.total_micro_usd = m
-            .total_micro_usd
-            .saturating_add(to_micro_usd(run.total_usd()));
+        let run_usd: f64 = run
+            .pipeline
+            .steps
+            .iter()
+            .zip(&run.steps)
+            .map(|(spec, st)| st.spend.effective_usd(spec.model.as_deref(), &catalog))
+            .sum();
+        m.total_micro_usd = m.total_micro_usd.saturating_add(to_micro_usd(run_usd));
         let state = serde_json::to_value(run.state).ok();
         let state = state.as_ref().and_then(|v| v.as_str()).unwrap_or("?");
         *m.states.entry(state.into()).or_default() += 1;
@@ -139,8 +146,15 @@ pub fn aggregate(runs: &[Run]) -> Metrics {
             s.runs += 1;
             s.attempts += st.attempt + 1;
             s.max_attempts = s.max_attempts.max(st.attempt + 1);
-            s.micro_usd = s.micro_usd.saturating_add(to_micro_usd(st.spend.cost_usd));
-            let rework: f64 = run.rounds(i).iter().skip(1).map(|r| r.cost_usd).sum();
+            s.micro_usd = s.micro_usd.saturating_add(to_micro_usd(
+                st.spend.effective_usd(spec.model.as_deref(), &catalog),
+            ));
+            let rework: f64 = run
+                .rounds(i)
+                .iter()
+                .skip(1)
+                .map(|r| r.effective_usd(spec.model.as_deref(), &catalog))
+                .sum();
             s.rework_micro_usd = s.rework_micro_usd.saturating_add(to_micro_usd(rework));
             s.unverified += st.unverified.len();
         }

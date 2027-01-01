@@ -5,6 +5,8 @@
 //! to agy's stdin (`{"event": "user", "message": {"content"}}`).
 
 use super::{Feed, Item, LivePhase, McpServer};
+use crate::pricing::PricingCatalog;
+use protoagent_protocol::events::TokenUsage;
 use serde_json::{Map, Value};
 
 fn s(v: &Value) -> String {
@@ -77,8 +79,10 @@ pub(crate) fn apply(feed: &mut Feed, ev: &Value, line: &str) {
             feed.partial.clear();
             feed.live = LivePhase::Idle;
             let u = &r["usage"];
-            let used = u["input_tokens"].as_u64().unwrap_or(0)
-                + u["cache_read_tokens"].as_u64().unwrap_or(0);
+            let input_tokens = u["input_tokens"].as_u64().unwrap_or(0);
+            let cache_read_tokens = u["cache_read_tokens"].as_u64().unwrap_or(0);
+            let output_tokens = u["output_tokens"].as_u64().unwrap_or(0);
+            let used = input_tokens + cache_read_tokens;
             if used > 0 {
                 feed.context = used;
             }
@@ -89,10 +93,34 @@ pub(crate) fn apply(feed: &mut Feed, ev: &Value, line: &str) {
             {
                 feed.context_window = win;
             }
+            let model = r["model"]
+                .as_str()
+                .or_else(|| ev["model"].as_str())
+                .or_else(|| (!feed.model.is_empty()).then_some(feed.model.as_str()));
+            let cost_usd = r["total_cost_usd"]
+                .as_f64()
+                .filter(|c| c.is_finite() && *c > 0.0)
+                .unwrap_or_else(|| {
+                    if let (Some(model), true) = (
+                        model,
+                        input_tokens > 0 || cache_read_tokens > 0 || output_tokens > 0,
+                    ) {
+                        let usage = TokenUsage {
+                            uncached_input_tokens: input_tokens,
+                            cache_read_tokens,
+                            output_tokens,
+                            ..Default::default()
+                        };
+                        PricingCatalog::default()
+                            .estimate_usd(model, &usage)
+                            .unwrap_or(0.0)
+                    } else {
+                        0.0
+                    }
+                });
             let status = s(&r["status"]);
             feed.push_item(Item::TurnEnd {
-                // agy reports tokens, not money
-                cost_usd: 0.0,
+                cost_usd,
                 error: (status != "SUCCESS").then(|| status.to_lowercase()),
                 error_kind: None,
             });
@@ -365,5 +393,20 @@ mod tests {
             };
             assert_eq!(*kind, *expected, "Agy tool {name}");
         }
+    }
+
+    #[test]
+    fn agy_result_estimates_cost_usd_from_usage_and_model() {
+        let f = Feed::from_lines([
+            r#"{"event":"result","result":{"status":"SUCCESS","model":"gemini-pro-orchestrator-neon","usage":{"input_tokens":100000,"cache_read_tokens":50000,"output_tokens":20000}}}"#,
+        ]);
+        let Some(Item::TurnEnd {
+            cost_usd, error, ..
+        }) = f.items.last()
+        else {
+            panic!("expected TurnEnd");
+        };
+        assert!(error.is_none());
+        assert!(*cost_usd > 0.0, "expected estimated cost, got {cost_usd}");
     }
 }

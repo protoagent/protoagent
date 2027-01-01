@@ -803,14 +803,14 @@ fn build_summary_md(r: &protoagent_core::pipeline::Run, ctx: &SummaryContext) ->
     if !r.branch.is_empty() {
         let _ = writeln!(out, "- Branch: `{}`", r.branch);
     }
-    let total_cost: f64 = r.steps.iter().map(|s| s.spend.cost_usd).sum();
+    let total_cost = r.total_usd();
     if total_cost > 0.0 {
         let _ = writeln!(out, "- Cost: `${total_cost:.4}`");
     }
     let _ = writeln!(out, "\n## Completed steps");
     let mut done_any = false;
     let mut fail_lines = Vec::new();
-    for (step, sr) in r.pipeline.steps.iter().zip(&r.steps) {
+    for (i, (step, sr)) in r.pipeline.steps.iter().zip(&r.steps).enumerate() {
         match &sr.state {
             StepState::Done { .. } => {
                 done_any = true;
@@ -818,8 +818,9 @@ fn build_summary_md(r: &protoagent_core::pipeline::Run, ctx: &SummaryContext) ->
                 if sr.attempt > 0 {
                     let _ = write!(out, " ({} attempts)", sr.attempt + 1);
                 }
-                if sr.spend.cost_usd > 0.0 {
-                    let _ = write!(out, " — `${:.4}`", sr.spend.cost_usd);
+                let step_cost = r.step_usd(i);
+                if step_cost > 0.0 {
+                    let _ = write!(out, " — `${step_cost:.4}`");
                 } else if sr.spend.input > 0 || sr.spend.output > 0 {
                     let _ = write!(
                         out,
