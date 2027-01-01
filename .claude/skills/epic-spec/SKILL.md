@@ -75,13 +75,15 @@ output) after actually running `verify`.
        line 1 of `pr.md`, which `.protoagent/steps/pr.sh` uses as the PR and commit title).
      - **Body:** wave goal, exact paths to `$PACK_DIR/spec.md` and `$PACK_DIR/contract.json`,
        criterion IDs (`C*`) to close, and their exact `verify` commands.
-   - **Explicitly offer to launch** the wave in the `feature-wave` pipeline
-     (`protoagent run feature-wave --headless --task-file "$PACK_DIR/wave-<N>.md"`) instead of asking the
-     owner to paste prompts into the UI. In All-Waves Mode, generate all `wave-1.md`..`wave-N.md`
-     and offer `./scripts/run-epic-stack.sh <slug>` instead (see below).
-4. **Execute by Waves** — Default path: launch `$PACK_DIR/wave-<N>.md` in the `feature-wave`
-   pipeline (`protoagent run feature-wave --headless --task-file "$PACK_DIR/wave-<N>.md"`; pass `--trust`
-   only with explicit owner approval). For continuous multi-wave execution as stacked Draft PRs,
+   - **Explicitly offer to launch** the wave via `/wave-run <slug> <N>` (wraps
+     `protoagent run feature-wave --task-file "$PACK_DIR/wave-<N>.md"` with periodic monitoring and
+     a systemic post-run retrospective) instead of asking the owner to paste prompts into the UI.
+     In All-Waves Mode, generate all `wave-1.md`..`wave-N.md` and offer `/wave-run stack <slug>`
+     (wraps `./scripts/run-epic-stack.sh <slug>`) instead (see below).
+4. **Execute by Waves** — Default path: launch `$PACK_DIR/wave-<N>.md` via `/wave-run <slug> <N>`
+   (or directly with `protoagent run feature-wave --task-file "$PACK_DIR/wave-<N>.md"`; headless is
+   default, pass `--no-headless` to force a PTY, and pass `--trust` only with explicit owner
+   approval). For continuous multi-wave execution as stacked Draft PRs,
    see **All-Waves Mode** below. Each wave runs in a fresh worktree and context. When running
    a wave interactively instead of via pipeline:
    - Work as `/rust-engineer`: read `spec.md` and `contract.json` from `$PACK_DIR`.
@@ -104,7 +106,9 @@ Use this mode when the owner asks to run all waves continuously (for example,
    `$PACK_DIR/wave-N.md` for every planned wave. Keep line 1 of each file as its English
    conventional commit / PR title, and include exact paths to `$PACK_DIR/spec.md` and
    `$PACK_DIR/contract.json`, criterion IDs (`C*`), and their exact `verify` commands.
-2. **Offer and launch the stack runner** — After owner approval, run:
+2. **Offer and launch the stack runner** — After owner approval, use `/wave-run stack <slug>` (adds
+   periodic monitoring and one unified post-run retrospective with separated fix PRs) or run the
+   script directly:
 
    ```sh
    ./scripts/run-epic-stack.sh <slug>

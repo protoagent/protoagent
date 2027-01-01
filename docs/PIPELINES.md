@@ -84,8 +84,7 @@ keeps the pipeline it started with; the edit applies to new runs.
   lasts for that session only; your `settings.json` is not changed. A step with its own `--settings`
   in `args` must list the folder itself. With `worktree = false`, trust the main checkout once by hand.
 - **Headless consent:** `headless = true` steps run headless only if the client that starts the run
-  allows it. The UI does by default (Settings); `protoagent run` needs `--headless`, and runs started
-  by triggers always use the terminal.
+  allows it. The UI and `protoagent run` enable headless mode by default (pass `--no-headless` to force a PTY terminal; `--headless` is kept as a hidden alias), and runs started by triggers always use the terminal.
 
 ---
 

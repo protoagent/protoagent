@@ -39,8 +39,8 @@ Every parallel `git worktree` sees the same pack, containing **2 core files** (`
 Lifecycle:
 1. **Clarify** — Read relevant `docs/components/*.md`, `docs/ARCHITECTURE.md`, and code; ask 3–5 concrete questions with recommended defaults.
 2. **Draft** — Write `$PACK_DIR/spec.md` (Goal/Non-goals, Clarified Decisions, Architecture & Boundaries, Docs to Update, Waves) and `$PACK_DIR/contract.json` (`criteria` with exact `verify` commands and `passes: false`).
-3. **Analyze** — Cross-check the draft against `ARCHITECTURE.md` and `CLAUDE.md`; get owner sign-off before coding. Once approved, generate `$PACK_DIR/wave-<N>.md` and offer to launch it via `protoagent run feature-wave --headless --task-file "$PACK_DIR/wave-<N>.md"`.
-4. **Execute by Waves** — Default: launch `$PACK_DIR/wave-<N>.md` in `.protoagent/pipelines/feature-wave.toml` (`implement -> gate -> parallel audit (claude + agy) -> approve -> pr`; see [`PIPELINES.md`](PIPELINES.md)). To prepare multiple waves sequentially as stacked Draft PRs without merging, run `./scripts/run-epic-stack.sh <slug>` (uses `.protoagent/pipelines/feature-wave-draft.toml`). One wave per worktree/PR in a fresh context (prevents context rot). Do not rewrite or drop approved `description`/`verify` fields without owner approval — only flip `passes: true` with real `evidence` after running `verify`. Run `./scripts/ci.sh` and include the closed criteria table in the PR body.
+3. **Analyze** — Cross-check the draft against `ARCHITECTURE.md` and `CLAUDE.md`; get owner sign-off before coding. Once approved, generate `$PACK_DIR/wave-<N>.md` and offer to launch it via `/wave-run <slug> <N>` (wraps `protoagent run feature-wave --task-file "$PACK_DIR/wave-<N>.md"`).
+4. **Execute by Waves** — Default: launch `$PACK_DIR/wave-<N>.md` via `/wave-run <slug> <N>` (monitored execution of `.protoagent/pipelines/feature-wave.toml`: `implement -> gate -> parallel audit (claude + agy) -> approve -> pr`, followed by a systemic retro that opens separated `/rust-engineer`-audited fix PRs; see [`PIPELINES.md`](PIPELINES.md)). To prepare multiple waves sequentially as stacked Draft PRs without merging, use `/wave-run stack <slug>` or `./scripts/run-epic-stack.sh <slug>` (uses `.protoagent/pipelines/feature-wave-draft.toml`). One wave per worktree/PR in a fresh context (prevents context rot). Do not rewrite or drop approved `description`/`verify` fields without owner approval — only flip `passes: true` with real `evidence` after running `verify`. Run `./scripts/ci.sh` and include the closed criteria table in the PR body.
 5. **Close-out** — When all criteria pass, update every file in `docs_targets` (`docs/components/*.md`, `docs/INDEX.md`) in the final PR and delete `$PACK_DIR`. `docs/` stays the single source of truth.
 
 ### Track C — UI & Design
@@ -67,6 +67,7 @@ Lifecycle:
 
 ### Skills (`.claude/skills/`)
 - **`/epic-spec`** — local change-pack planning and wave execution for multi-PR / cross-crate epics.
+- **`/wave-run`** — launch a pipeline wave (or stacked epic via `run-epic-stack.sh`), monitor execution every 3–5 minutes, and run a systemic post-run retro that immediately opens separated fix PRs (engine, gates, pipelines, rules/skills) with a `/rust-engineer` two-pass audit.
 - **`/issue-loop`** — single pass of the autonomous issue solver.
 - **`/pr-merger`** — single pass of the local PR verifier and merger (two-pass review).
 - **`/doc-gardener`** — periodic doc-drift audit verifying `docs/INDEX.md` and `docs/components/*.md` against the codebase and opening one small sync PR when needed.
