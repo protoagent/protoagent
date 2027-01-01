@@ -1,7 +1,7 @@
 name = "feature-wave"
 description = "implement -> gate (CI) -> parallel audit (claude + agy) -> approve -> PR"
 worktree = true
-max_minutes = 180
+max_minutes = 240
 
 [[step]]
 id = "implement"
@@ -13,9 +13,10 @@ timeout = "90m"
 prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md.
 Read the task in {task}.{?feedback} Fix every reported issue in {feedback}; fix root-cause invariants rather than layering boolean flags or band-aids on top of a broken loop or state machine.{/feedback}
 Implement the smallest complete change with tests and updated docs, but do not commit or push.
-Before handoff, check timeout/error state-cleanup paths (e.g. pending flags, queued work, partial-turn recovery), multi-in-flight barrier/FIFO ordering (including overflow-triggering items and `Turn` barriers), dead-code wiring (verify production callers pass live state, not `None`/empty), off-shard diagnostic flushes, verify each new regression test fails without its fix, and test burst ordering and transport-error paths with real components/drivers (not only mocks).
-Run `./scripts/arch-check.sh`, `cargo fmt --all --check`, and `cargo clippy --workspace --all-targets -- -D warnings` before handoff.
-For security, policy, or parser code, default to strict allowlists (reject or AskHuman on anything not explicitly allowlisted) rather than blacklists, redact string values and `{name|key, value}` pairs for secret keys, and probe edge-case bypasses before handoff.
+Before handoff, check timeout/error state-cleanup paths (e.g. pending flags, queued work, partial-turn recovery), every state latch (`auth_blocked`, `*_in_flight`, `Failed`, pending maps) for both activation and recovery/reset paths (no one-way deadlocks, no silent drops on RPC saturation, no stale cross-turn correlation), multi-in-flight barrier/FIFO ordering (including overflow-triggering items and `Turn` barriers), dead-code wiring (verify production callers pass live state, not `None`/empty), and off-shard diagnostic flushes.
+Verify outbound and inbound wire shapes against real schemas, dossiers, and fixtures (never invent permissive mock shapes); test burst ordering, error recovery, and transport-error paths with real components/drivers (not only mocks), and verify each new regression test fails without its fix.
+For security, policy, approval, or parser code: default to strict allowlists (reject or AskHuman on anything not explicitly allowlisted), validate request `cwd`/`workdir`/`workingDirectory` against workspace bounds, fail closed on escalation fields, surface every command/argv and escalation field (`grantRoot`, `networkApprovalContext`, `additionalPermissions`, `writeStdin`, `url`, `serverName`, scope) in human-visible titles/messages, redact string values, `{name|key, value}` pairs, and sensitive user answers in wire logs, and probe edge-case bypasses before handoff.
+Before running `protoagent handoff`, perform a brief adversarial self-audit of `git diff {base}` checking the exact criteria above and run `./scripts/arch-check.sh`, `cargo fmt --all --check`, and `cargo clippy --workspace --all-targets -- -D warnings`.
 Summarize what changed, what was verified, and any closed contract.json criteria in {run_dir}/handoff-implement.md.
 Write each check that could not run here (a skipped test, another OS) on its own line in {run_dir}/unverified-implement.txt, again on every round; no file when everything ran.
 Write the pull request text in {run_dir}/pr.md, in English: line 1 is a conventional commit title (`feat(ui): ...`; keep the task's own if it has one), then a blank line and the description: what changed, behaviour to know about, changes outside the task, what was and was not verified. It describes the final state: rewrite it on every round, with no round history and no notes about the run."""
@@ -28,7 +29,7 @@ cacheable = true
 sandbox = true
 timeout = "40m"
 on_fail = "implement"
-max_attempts = 3
+max_attempts = 5
 
 [[step]]
 id = "audit-claude"
@@ -42,7 +43,7 @@ verdict = true
 requires = ["gate"]
 timeout = "30m"
 on_fail = "implement"
-max_attempts = 2
+max_attempts = 5
 prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md.
 Review `git diff {base}` against {task} and {handoff} in two passes:
 Pass 1 (spec & scope): task/contract solved, no scope creep, affected docs updated, no dead code.
@@ -64,7 +65,7 @@ verdict = true
 requires = ["gate"]
 timeout = "30m"
 on_fail = "implement"
-max_attempts = 2
+max_attempts = 5
 prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md.
 Review `git diff {base}` against {task} and {handoff} in two passes:
 Pass 1 (spec & scope): task/contract solved, no scope creep, affected docs updated, no dead code.
