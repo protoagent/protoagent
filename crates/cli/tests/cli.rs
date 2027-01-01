@@ -360,6 +360,158 @@ fn triggers_check_reports_spec_pipelines_and_trust() {
 }
 
 #[test]
+fn queue_add_ls_pause_resume_rm_without_daemon() {
+    let t = Cleanup::new("queue");
+    let proj = t.proj();
+    let changes = proj.join(".protoagent/changes");
+    std::fs::create_dir_all(&changes).unwrap();
+
+    // Reject --node on queue.
+    let out = t.run(&proj, &["--node", "x", "queue", "ls"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        text(&out.stderr),
+        "error: this command does not take --node\n"
+    );
+
+    // Invalid slug, missing pack, empty pack, --from 0, and --from past last wave.
+    for args in [
+        &["queue", "add", "../bad"][..],
+        &["queue", "add", "missing"],
+    ] {
+        let out = t.run(&proj, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+    }
+    std::fs::create_dir_all(changes.join("empty")).unwrap();
+    let out = t.run(&proj, &["queue", "add", "empty"]);
+    assert_eq!(out.status.code(), Some(1));
+
+    let alpha = changes.join("alpha");
+    std::fs::create_dir_all(&alpha).unwrap();
+    std::fs::write(alpha.join("wave-1.md"), "feat: a1\n").unwrap();
+    std::fs::write(alpha.join("wave-2.md"), "feat: a2\n").unwrap();
+    let beta = changes.join("beta");
+    std::fs::create_dir_all(&beta).unwrap();
+    std::fs::write(beta.join("wave-1.md"), "feat: b1\n").unwrap();
+
+    for args in [
+        &["queue", "add", "alpha", "--from", "0"][..],
+        &["queue", "add", "alpha", "--from", "3"],
+    ] {
+        let out = t.run(&proj, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+    }
+
+    // Enqueue alpha (priority 1) and beta (priority 0, label approve).
+    let out = t.run(
+        &proj,
+        &["queue", "add", "alpha", "--priority", "1", "--from", "1"],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let q_alpha_1: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(alpha.join("queue.json")).unwrap()).unwrap();
+    let first_enqueued = q_alpha_1["enqueued_at"].as_u64().unwrap();
+
+    // Repeat add preserves enqueued_at.
+    std::thread::sleep(Duration::from_millis(1100));
+    let out = t.run(
+        &proj,
+        &["queue", "add", "alpha", "--priority", "5", "--label", "ui"],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let q_alpha_2: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(alpha.join("queue.json")).unwrap()).unwrap();
+    assert_eq!(q_alpha_2["enqueued_at"].as_u64().unwrap(), first_enqueued);
+    assert_eq!(q_alpha_2["priority"].as_i64().unwrap(), 5);
+
+    let out = t.run(
+        &proj,
+        &[
+            "queue",
+            "add",
+            "beta",
+            "--priority",
+            "0",
+            "--label",
+            "approve",
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+
+    // ls --json orders by priority and never starts a daemon.
+    let out = t.run(&proj, &["queue", "ls", "--json"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let items: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(items[0]["slug"], "beta");
+    assert_eq!(items[1]["slug"], "alpha");
+    assert_eq!(items[1]["labels"], serde_json::json!(["ui"]));
+    assert_eq!(items[1]["waves"][0]["state"], "pending");
+
+    let out = t.run(&proj, &["queue", "ls"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let table = text(&out.stdout);
+    assert!(table.contains("SLUG") && table.contains("beta") && table.contains("alpha"));
+
+    // Pause / resume toggle paused flag.
+    assert!(t.run(&proj, &["queue", "pause", "alpha"]).status.success());
+    let q: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(alpha.join("queue.json")).unwrap()).unwrap();
+    assert_eq!(q["paused"], true);
+    assert!(t.run(&proj, &["queue", "resume", "alpha"]).status.success());
+    let q: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(alpha.join("queue.json")).unwrap()).unwrap();
+    assert_eq!(q["paused"], false);
+
+    // Step sessions (`PROTOAGENT_CTL`) cannot mutate the wave queue, but can list it.
+    for args in [
+        &["queue", "add", "alpha"][..],
+        &["queue", "pause", "alpha"],
+        &["queue", "resume", "alpha"],
+        &["queue", "rm", "alpha"],
+    ] {
+        let out = hermetic(env!("CARGO_BIN_EXE_protoagent"))
+            .args(args)
+            .current_dir(&proj)
+            .env("PROTOAGENT_HOME", t.home())
+            .env("HOME", &t.root)
+            .env("PROTOAGENT_CTL", "/nonexistent")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(
+            text(&out.stderr).contains("not allowed from a step session"),
+            "{args:?}: {}",
+            text(&out.stderr)
+        );
+    }
+    let out = hermetic(env!("CARGO_BIN_EXE_protoagent"))
+        .args(["queue", "ls"])
+        .current_dir(&proj)
+        .env("PROTOAGENT_HOME", t.home())
+        .env("HOME", &t.root)
+        .env("PROTOAGENT_CTL", "/nonexistent")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+
+    // Corrupt queue.json reports a parse error rather than "not queued".
+    std::fs::write(alpha.join("queue.json"), "{broken").unwrap();
+    let out = t.run(&proj, &["queue", "pause", "alpha"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("invalid"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    // rm deletes only queue.json, leaving wave files intact.
+    assert!(t.run(&proj, &["queue", "rm", "alpha"]).status.success());
+    assert!(!alpha.join("queue.json").exists());
+    assert!(alpha.join("wave-1.md").exists());
+    assert!(!t.home().join("daemon.sock").exists());
+}
+
+#[test]
 fn node_ls_on_an_empty_home() {
     let t = Cleanup::new("nodels");
     let out = t.run(&t.proj(), &["node", "ls"]);

@@ -16,6 +16,7 @@ pub mod triggers;
 pub mod trust;
 pub mod unverified;
 pub mod verdict;
+pub mod waves;
 
 pub use next::{
     group_range, hand_over, headless, next, render_prompt, run_dir, HEADLESS_CONTRACT,

@@ -206,9 +206,10 @@ max_consecutive_failures = 3
 
 [[trigger]]                     # at least one
 id = "ready-issues"             # unique, [a-z0-9-]+
-source = "github_issues"        # github_issues | github_prs | linear_issues | cron
+source = "github_issues"        # github_issues | github_prs | linear_issues | cron | local_waves
 interval = "2m"                 # >= 30s; required except for cron
 label = "ready"                 # optional filter
+# dir = ".protoagent/changes"   # local_waves only: project-relative directory of wave packs
 pipeline = "feature"
 route_by_label = { bug = "fix" }  # item label -> another pipeline
 serial = false                  # true: one run of this trigger at a time (Refinery)
@@ -217,7 +218,9 @@ claim = "branch"                # none (default) | branch
 
 - `linear_issues` also requires `team` (key, "CAN") and `state` (workflow state name); `cron`
   requires `schedule` (`pipeline/cron.rs`): `minute hour day month weekday` in UTC, each a comma list
-  of `*`, `n` or `a-b` with an optional `/step`; no names, no `@daily`.
+  of `*`, `n` or `a-b` with an optional `/step`; no names, no `@daily`; `local_waves` accepts an
+  optional project-relative `dir` (defaults to `.protoagent/changes`, rejects absolute paths and
+  `..` segments) and rejects `dir` on other sources.
 - Unknown keys are errors, so a misspelled limit cannot silently mean "no limit". `daily_max_usd`
   must be finite and > 0 and is held as `daily_max_micro_usd`; the other limits must be at least 1.
 - `TriggerSpecError` names the trigger. `load` returns `None` when there is no file.
@@ -225,9 +228,14 @@ claim = "branch"                # none (default) | branch
   the text byte for byte with the copy in `~/.protoagent/trusted/`. Code that acts on triggers
   parses the text of the trusted snapshot rather than reading the file again. The pipelines a
   trigger names are not in this snapshot: each has its own trust record.
-- Queues: `github::list_open_issues` / `list_open_prs` (github.md §4) and
+- Queues: `github::list_open_issues` / `list_open_prs` (github.md §4),
   `linear::list_issues_by_state` (the oldest issues, up to 100, with the key from
-  `linear::project_key`).
+  `linear::project_key`), and local wave packs (`pipeline/waves.rs`): each pack lives under
+  `<dir>/<slug>/` with `wave-<N>.md` (`N >= 1`) and becomes visible only when `queue.json` exists
+  (`{v, enqueued_at, priority, paused, from_wave, labels}`). Reads are canonicalized inside `<dir>`
+  and size-bounded (`64 KiB` for `queue.json`, `1 MiB` for `wave-<N>.md`). Packs are ordered by
+  `(priority, enqueued_at, slug)` and each wave maps to ticket `wave:<slug>/wave-<N>`; a wave starts
+  only after every earlier wave (`>= from_wave`) has a `done` run.
 
 ## Resources and budgets (`stats.rs`, `budgets.rs`)
 

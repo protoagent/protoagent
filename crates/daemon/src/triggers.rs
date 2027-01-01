@@ -13,7 +13,7 @@ use protoagent_core::activity::pricing::PricingTable;
 use protoagent_core::pipeline::cron::Schedule;
 use protoagent_core::pipeline::triggers::{self, ClaimMode, TriggerKind, TriggerLimits};
 use protoagent_core::pipeline::triggers::{TriggerSpec, TriggersConfig};
-use protoagent_core::pipeline::{metrics, trust, Run, RunState, StepState};
+use protoagent_core::pipeline::{metrics, trust, waves, Run, RunState, StepState};
 use protoagent_core::time::{secs, unix_now};
 use protoagent_core::{github, linear};
 use std::collections::{HashMap, HashSet};
@@ -45,12 +45,16 @@ pub(crate) struct WorkItem {
     pub labels: Vec<String>,
     /// the branch [`GitBranchClaim`] creates
     pub branch_hint: String,
+    /// when true, `body` is passed verbatim as `task.md` (preserving line 1 for wave PR titles)
+    pub raw_task: bool,
 }
 
 pub(crate) struct PollCtx<'a> {
     pub manager: &'a Manager,
     /// canonical project path
     pub workdir: &'a Path,
+    /// existing project runs (used by `local_waves` to gate sequential waves)
+    pub runs: &'a [Run],
     /// unix seconds; slots up to `since` were handled (cron)
     pub since: u64,
     pub now: u64,
@@ -72,6 +76,7 @@ struct GithubIssuesSource;
 struct GithubPrsSource;
 struct LinearIssuesSource;
 struct CronSource;
+struct LocalWavesSource;
 
 impl TriggerSource for GithubIssuesSource {
     fn poll(&self, ctx: &PollCtx<'_>, spec: &TriggerSpec) -> anyhow::Result<Vec<WorkItem>> {
@@ -87,6 +92,7 @@ impl TriggerSource for GithubIssuesSource {
                 url: i.url,
                 labels: i.labels,
                 branch_hint: format!("pa/issue-{}", i.number),
+                raw_task: false,
             })
             .collect())
     }
@@ -107,6 +113,7 @@ impl TriggerSource for GithubPrsSource {
                 labels: p.labels,
                 // not the PR's own branch: that one exists, so it could never be claimed
                 branch_hint: format!("pa/pr-{}", p.number),
+                raw_task: false,
             })
             .collect())
     }
@@ -151,6 +158,7 @@ impl TriggerSource for LinearIssuesSource {
                 body: i.body,
                 url: i.url,
                 labels: i.labels,
+                raw_task: false,
             })
             .collect())
     }
@@ -172,12 +180,57 @@ impl TriggerSource for CronSource {
     }
 }
 
+impl TriggerSource for LocalWavesSource {
+    fn poll(&self, ctx: &PollCtx<'_>, spec: &TriggerSpec) -> anyhow::Result<Vec<WorkItem>> {
+        let rel_dir = spec.dir.as_deref().unwrap_or(waves::DEFAULT_DIR);
+        let (packs, warnings) = waves::load_queue(ctx.workdir, rel_dir);
+        for w in warnings {
+            dwarn!("triggers", "{}: {w}", ctx.workdir.display());
+        }
+        if packs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(base_canon) = waves::resolve_waves_dir(ctx.workdir, rel_dir)? else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for pack in packs {
+            let Some((wave_num, path)) = waves::next_ready_wave(&pack, ctx.runs) else {
+                continue;
+            };
+            let body = match waves::read_bounded_string(&path, &base_canon, waves::MAX_TASK_BYTES) {
+                Ok(text) => text,
+                Err(e) => {
+                    dwarn!(
+                        "triggers",
+                        "{}: pack `{}` wave-{wave_num}: {e:#}",
+                        ctx.workdir.display(),
+                        pack.slug
+                    );
+                    continue;
+                }
+            };
+            out.push(WorkItem {
+                key: format!("{}/wave-{wave_num}", pack.slug),
+                title: waves::first_line_title(&body),
+                body,
+                url: waves::ticket_for(&pack.slug, wave_num),
+                labels: pack.entry.labels,
+                branch_hint: format!("pa/wave-{}-{wave_num}", pack.slug),
+                raw_task: true,
+            });
+        }
+        Ok(out)
+    }
+}
+
 fn source_for(kind: TriggerKind) -> &'static dyn TriggerSource {
     match kind {
         TriggerKind::GithubIssues => &GithubIssuesSource,
         TriggerKind::GithubPrs => &GithubPrsSource,
         TriggerKind::LinearIssues => &LinearIssuesSource,
         TriggerKind::Cron => &CronSource,
+        TriggerKind::LocalWaves => &LocalWavesSource,
     }
 }
 
@@ -419,6 +472,7 @@ impl<'a> Intake<'a> {
         let ctx = PollCtx {
             manager: self.m,
             workdir: wd,
+            runs: &runs,
             since: st.since,
             now,
             github_resume: &self.github_resume,
@@ -563,7 +617,11 @@ fn started(runs: &[Run], spec: &TriggerSpec, item: &WorkItem) -> bool {
 }
 
 /// The key comes first: `steps/pr-checkout.sh` takes the first number as the PR's.
+/// For `local_waves`, `raw_task` preserves the wave file verbatim so line 1 stays the PR title.
 fn task_text(item: &WorkItem) -> String {
+    if item.raw_task {
+        return item.body.clone();
+    }
     let mut s = format!("{} {}\n", item.key, item.title);
     for part in [&item.url, &item.body] {
         if !part.is_empty() {

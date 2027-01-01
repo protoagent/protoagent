@@ -115,6 +115,14 @@ enum Cmd {
         #[command(subcommand)]
         cmd: TriggersCmd,
     },
+    /// local wave queue (`.protoagent/changes/<slug>/queue.json`) for `local_waves` triggers
+    Queue {
+        /// waves directory relative to the project root (default: `.protoagent/changes`)
+        #[arg(long)]
+        dir: Option<String>,
+        #[command(subcommand)]
+        cmd: QueueCmd,
+    },
     /// `run <pipeline> "<task>"` (or `--task-file F`) starts a run;
     /// `run <approve|reject|retry|skip|pause|resume|abort|rm> <run> [reason]` acts on one;
     /// `run replay <run> <step> [feedback]` runs a paused or finished one again from that step;
@@ -202,6 +210,37 @@ enum TriggersCmd {
     /// confirm the file as it is now, so that the daemon starts runs from it; an edit needs
     /// a new confirmation. For the human: refused inside a protoagent session
     Trust,
+}
+
+#[derive(Subcommand)]
+enum QueueCmd {
+    /// enqueue a wave pack (`.protoagent/changes/<slug>/wave-*.md`) or update its entry
+    Add {
+        slug: String,
+        /// lower values run first
+        #[arg(long, default_value_t = 0)]
+        priority: i32,
+        /// first wave number to execute (1-based)
+        #[arg(long = "from", default_value_t = 1)]
+        from_wave: u32,
+        /// optional label passed to `route_by_label` (repeatable)
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        /// enqueue in paused state
+        #[arg(long)]
+        paused: bool,
+    },
+    /// list queued packs and their wave statuses (best-effort run lookup, never starts daemon)
+    Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// pause a queued pack without removing its queue entry
+    Pause { slug: String },
+    /// resume a paused pack
+    Resume { slug: String },
+    /// remove `queue.json` from a pack (leaves `spec.md` and `wave-*.md` intact)
+    Rm { slug: String },
 }
 
 #[derive(Subcommand)]
@@ -466,6 +505,191 @@ fn triggers_cmd(home: &Path, wd: &Path, cmd: &TriggersCmd) -> Result<()> {
     );
     println!("trusted: {}", if trusted { "yes" } else { "no" });
     Ok(())
+}
+
+/// `protoagent queue add|ls|pause|resume|rm`: manages local wave packs for `local_waves` triggers.
+fn queue_cmd(wd: &Path, dir: Option<&str>, cmd: &QueueCmd) -> Result<()> {
+    use anyhow::Context;
+    use protoagent_core::pipeline::{waves, Run};
+    let rel_dir = dir.unwrap_or(waves::DEFAULT_DIR);
+    waves::validate_relative_dir(rel_dir).map_err(anyhow::Error::msg)?;
+    let mutates = !matches!(cmd, QueueCmd::Ls { .. });
+    if mutates && protoagent_protocol::client::ctl_sock_path().is_some() {
+        bail!("modifying the wave queue is not allowed from a step session");
+    }
+    let base_dir = wd.join(rel_dir);
+
+    let require_pack_dir = |slug: &str| -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+        if !waves::valid_slug(slug) {
+            bail!("invalid pack slug `{slug}` (expected [A-Za-z0-9._-]+, not `.` or `..`)");
+        }
+        let Some(base_canon) = waves::resolve_waves_dir(wd, rel_dir)? else {
+            bail!("waves directory not found: {}", base_dir.display());
+        };
+        let pack_dir = base_dir.join(slug);
+        if !pack_dir.is_dir() {
+            bail!("pack `{slug}` not found in {}", base_dir.display());
+        }
+        let pack_canon = std::fs::canonicalize(&pack_dir)
+            .with_context(|| format!("cannot resolve {}", pack_dir.display()))?;
+        if !pack_canon.starts_with(&base_canon) {
+            bail!(
+                "pack `{slug}` escapes waves directory {}",
+                base_dir.display()
+            );
+        }
+        Ok((base_canon, pack_canon))
+    };
+
+    match cmd {
+        QueueCmd::Add {
+            slug,
+            priority,
+            from_wave,
+            labels,
+            paused,
+        } => {
+            if *from_wave < 1 {
+                bail!("--from must be at least 1");
+            }
+            let (base_canon, pack_canon) = require_pack_dir(slug)?;
+            let found = waves::discover_waves(&pack_canon, &base_canon)?;
+            if !found.iter().any(|(n, _)| *n >= *from_wave) {
+                bail!(
+                    "pack `{slug}` has no wave-*.md files from wave {from_wave} in {}",
+                    pack_canon.display()
+                );
+            }
+            let existing = if pack_canon.join(waves::QUEUE_FILE).exists() {
+                waves::read_queue_entry(&pack_canon, &base_canon).ok()
+            } else {
+                None
+            };
+            let entry = waves::QueueEntry {
+                v: 1,
+                enqueued_at: existing
+                    .as_ref()
+                    .map_or_else(protoagent_core::time::unix_now, |e| e.enqueued_at),
+                priority: *priority,
+                paused: *paused,
+                from_wave: *from_wave,
+                labels: labels.clone(),
+            };
+            waves::write_queue_entry(&pack_canon, &entry)?;
+            let action = if existing.is_some() {
+                "updated"
+            } else {
+                "queued"
+            };
+            let state = if entry.paused { "paused" } else { "ready" };
+            println!(
+                "{action} {slug} ({} wave(s), from={from_wave}, priority={priority}, state={state})",
+                found.len()
+            );
+            Ok(())
+        }
+        QueueCmd::Ls { json } => {
+            let (packs, warnings) = waves::load_queue(wd, rel_dir);
+            for w in &warnings {
+                eprintln!("warning: {w}");
+            }
+            let wd_str = wd.to_string_lossy();
+            let runs: Vec<Run> = Connection::connect()
+                .and_then(|mut c| c.runs(&wd_str))
+                .ok()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            if *json {
+                let items: Vec<serde_json::Value> = packs
+                    .iter()
+                    .map(|p| {
+                        let statuses: Vec<serde_json::Value> = waves::wave_statuses(p, &runs)
+                            .into_iter()
+                            .map(|(wave, status)| {
+                                let mut obj = serde_json::to_value(&status)
+                                    .expect("WaveStatus serialization cannot fail");
+                                if let Some(map) = obj.as_object_mut() {
+                                    map.insert("wave".into(), serde_json::json!(wave));
+                                }
+                                obj
+                            })
+                            .collect();
+                        serde_json::json!({
+                            "slug": p.slug,
+                            "priority": p.entry.priority,
+                            "enqueued_at": p.entry.enqueued_at,
+                            "paused": p.entry.paused,
+                            "from_wave": p.entry.from_wave,
+                            "labels": p.entry.labels,
+                            "waves": statuses,
+                        })
+                    })
+                    .collect();
+                print_json(&serde_json::Value::Array(items))?;
+                return Ok(());
+            }
+            println!(
+                "{:<24} {:>5} {:<8} {:<16} WAVES",
+                "SLUG", "PRIO", "STATE", "LABELS"
+            );
+            for p in &packs {
+                let state = if p.entry.paused { "paused" } else { "ready" };
+                let labels = if p.entry.labels.is_empty() {
+                    "-".to_owned()
+                } else {
+                    p.entry.labels.join(",")
+                };
+                let summary: Vec<String> = waves::wave_statuses(p, &runs)
+                    .into_iter()
+                    .map(|(n, st)| {
+                        let tag = match st {
+                            waves::WaveStatus::Skipped => "skip",
+                            waves::WaveStatus::Pending => "pending",
+                            waves::WaveStatus::Running { .. } => "running",
+                            waves::WaveStatus::Paused { .. } => "paused",
+                            waves::WaveStatus::Done { .. } => "done",
+                            waves::WaveStatus::Failed { .. } => "failed",
+                            waves::WaveStatus::Aborted { .. } => "aborted",
+                        };
+                        format!("{n}:{tag}")
+                    })
+                    .collect();
+                println!(
+                    "{:<24} {:>5} {:<8} {:<16} {}",
+                    p.slug,
+                    p.entry.priority,
+                    state,
+                    labels,
+                    summary.join(" ")
+                );
+            }
+            Ok(())
+        }
+        QueueCmd::Pause { slug } | QueueCmd::Resume { slug } => {
+            let pause = matches!(cmd, QueueCmd::Pause { .. });
+            let (base_canon, pack_canon) = require_pack_dir(slug)?;
+            let queue_path = pack_canon.join(waves::QUEUE_FILE);
+            if !queue_path.exists() && std::fs::symlink_metadata(&queue_path).is_err() {
+                bail!("pack `{slug}` is not queued");
+            }
+            let mut entry = waves::read_queue_entry(&pack_canon, &base_canon)?;
+            entry.paused = pause;
+            waves::write_queue_entry(&pack_canon, &entry)?;
+            println!("{} {slug}", if pause { "paused" } else { "resumed" });
+            Ok(())
+        }
+        QueueCmd::Rm { slug } => {
+            let (_, pack_canon) = require_pack_dir(slug)?;
+            let queue_path = pack_canon.join(waves::QUEUE_FILE);
+            if !queue_path.exists() && std::fs::symlink_metadata(&queue_path).is_err() {
+                bail!("pack `{slug}` is not queued");
+            }
+            std::fs::remove_file(&queue_path)
+                .with_context(|| format!("cannot remove {}", queue_path.display()))?;
+            println!("removed {slug} from queue");
+            Ok(())
+        }
+    }
 }
 
 /// `protoagent run …`: a verb first acts on a run, anything else names a pipeline.
@@ -911,6 +1135,7 @@ impl Cmd {
             | Cmd::Handoff { .. }
             | Cmd::Move { .. }
             | Cmd::Triggers { .. }
+            | Cmd::Queue { .. }
             | Cmd::Node { .. }
             | Cmd::NodeInfo
             | Cmd::Daemon { .. }
@@ -982,6 +1207,7 @@ fn run(cli: Cli) -> Result<()> {
         } => handoff(blocked, verdict, findings, findings_file),
         Cmd::Pipelines => print_json(&connect()?.pipelines(&wd).map_err(pipeline_err)?),
         Cmd::Triggers { cmd } => triggers_cmd(&home, Path::new(&abs_path(&wd)?), &cmd),
+        Cmd::Queue { dir, cmd } => queue_cmd(Path::new(&abs_path(&wd)?), dir.as_deref(), &cmd),
         Cmd::Runs { stats } => {
             let v = connect()?.runs(&wd).map_err(pipeline_err)?;
             if stats {
@@ -1612,6 +1838,7 @@ mod tests {
             &["handoff"],
             &["triggers", "check"],
             &["triggers", "trust"],
+            &["queue", "ls"],
             &["node", "ls"],
             &["node-info"],
             &["daemon"],

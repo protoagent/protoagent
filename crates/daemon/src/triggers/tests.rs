@@ -104,6 +104,7 @@ fn item(n: u64) -> WorkItem {
         url: format!("https://github.com/o/r/issues/{n}"),
         labels: vec![],
         branch_hint: format!("pa/issue-{n}"),
+        raw_task: false,
     }
 }
 
@@ -332,6 +333,7 @@ fn cron_fires_once_per_slot() {
         let ctx = PollCtx {
             manager: &s.m,
             workdir: &s.wd,
+            runs: &[],
             since,
             now,
             github_resume: &resume,
@@ -400,4 +402,257 @@ fn a_stuck_command_is_killed_with_its_children() {
     std::thread::sleep(Duration::from_millis(1500));
     assert!(!root.join("survived").exists(), "a child outlived the kill");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+fn setup_local_waves(tag: &str, limits: &str, trigger: &str) -> Setup {
+    let root = temp(tag);
+    let (home, wd) = (root.join("home"), root.join("proj"));
+    std::fs::create_dir_all(wd.join(".protoagent/pipelines")).expect("mkdir");
+    std::fs::create_dir_all(&home).expect("mkdir");
+    for name in ["p", "fix"] {
+        std::fs::write(
+            wd.join(format!(".protoagent/pipelines/{name}.toml")),
+            format!("name = \"{name}\"\nworktree = true\n[[step]]\nid = \"s\"\nrun = \"true\"\n"),
+        )
+        .expect("write");
+        let snap = trust::snapshot(&wd, name).expect("snapshot");
+        trust::trust(&home, &snap).expect("trust");
+    }
+    std::fs::write(
+        triggers::file(&wd),
+        format!(
+            "[limits]\n{limits}\n[[trigger]]\nid = \"waves\"\nsource = \"local_waves\"\n\
+             interval = \"{STEP}s\"\npipeline = \"p\"\n{trigger}\n"
+        ),
+    )
+    .expect("write");
+    let snap = trust::snapshot_triggers(&wd).expect("snapshot");
+    trust::trust_triggers(&home, &snap).expect("trust");
+    protoagent_core::store::recent_add(&home, &wd.to_string_lossy(), &Default::default())
+        .expect("recent");
+    Setup {
+        m: Manager::new(home, 0),
+        root,
+        wd,
+        queue: Queue::default(),
+        claims: Claims::default(),
+    }
+}
+
+fn write_pack(wd: &Path, slug: &str, entry: &waves::QueueEntry, files: &[(&str, &str)]) -> PathBuf {
+    let dir = wd.join(waves::DEFAULT_DIR).join(slug);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    for (name, body) in files {
+        std::fs::write(dir.join(name), body).expect("write");
+    }
+    waves::write_queue_entry(&dir, entry).expect("write queue");
+    dir
+}
+
+#[test]
+fn local_waves_runs_waves_sequentially_and_preserves_raw_task() {
+    let s = setup_local_waves("lw-seq", "max_concurrent_runs = 2", "");
+    let w1 = "feat(core): wave one\n\nClose C1.\n";
+    let w2 = "feat(core): wave two\n\nClose C2.\n";
+    write_pack(
+        &s.wd,
+        "alpha",
+        &waves::QueueEntry {
+            v: 1,
+            enqueued_at: NOW,
+            priority: 0,
+            paused: false,
+            from_wave: 1,
+            labels: vec![],
+        },
+        &[("wave-1.md", w1), ("wave-2.md", w2)],
+    );
+    let source = |kind| source_for(kind);
+    let claim = |mode| claim_for(mode);
+    let mut intake = Intake::new(&s.m, &source, &claim);
+    intake.tick(NOW);
+    let runs = s.runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].ticket, "wave:alpha/wave-1");
+    let task_path =
+        s.wd.join(".protoagent/runs")
+            .join(&runs[0].id)
+            .join("task.md");
+    assert_eq!(std::fs::read_to_string(task_path).expect("task"), w1);
+
+    // While wave-1 is Running, wave-2 does not start.
+    intake.tick(NOW + STEP);
+    assert_eq!(s.runs().len(), 1);
+
+    // While wave-1 is Paused or Failed, wave-2 still does not start.
+    for state in [RunState::Paused, RunState::Failed] {
+        let mut r = s.runs().remove(0);
+        r.state = state;
+        let path = s.wd.join(".protoagent/runs").join(&r.id).join("run.json");
+        std::fs::write(path, serde_json::to_vec(&r).expect("json")).expect("write");
+        intake.tick(NOW + 2 * STEP);
+        assert_eq!(s.runs().len(), 1, "{state:?}");
+    }
+
+    // Once wave-1 is Done, wave-2 starts with raw contents.
+    let mut r = s.runs().remove(0);
+    r.state = RunState::Done;
+    let path = s.wd.join(".protoagent/runs").join(&r.id).join("run.json");
+    std::fs::write(path, serde_json::to_vec(&r).expect("json")).expect("write");
+    intake.tick(NOW + 3 * STEP);
+    let runs = s.runs();
+    assert_eq!(runs.len(), 2);
+    let r2 = runs
+        .iter()
+        .find(|r| r.ticket == "wave:alpha/wave-2")
+        .expect("wave-2 run");
+    let task2_path = s.wd.join(".protoagent/runs").join(&r2.id).join("task.md");
+    assert_eq!(std::fs::read_to_string(task2_path).expect("task"), w2);
+
+    // After restart (fresh Intake), completed waves are not restarted.
+    s.finish(RunState::Done, NOW + 3 * STEP, 0.0);
+    let mut fresh = Intake::new(&s.m, &source, &claim);
+    fresh.tick(NOW + 4 * STEP);
+    assert_eq!(s.runs().len(), 2);
+}
+
+#[test]
+fn local_waves_respects_priority_paused_labels_and_parallel_epics() {
+    let s = setup_local_waves(
+        "lw-prio",
+        "max_concurrent_runs = 2",
+        "route_by_label = { approve = \"fix\" }",
+    );
+    write_pack(
+        &s.wd,
+        "paused-epic",
+        &waves::QueueEntry {
+            v: 1,
+            enqueued_at: 1,
+            priority: -10,
+            paused: true,
+            from_wave: 1,
+            labels: vec![],
+        },
+        &[("wave-1.md", "feat: paused\n")],
+    );
+    write_pack(
+        &s.wd,
+        "later-low",
+        &waves::QueueEntry {
+            v: 1,
+            enqueued_at: 100,
+            priority: 1,
+            paused: false,
+            from_wave: 1,
+            labels: vec![],
+        },
+        &[("wave-1.md", "feat: low\n")],
+    );
+    write_pack(
+        &s.wd,
+        "urgent",
+        &waves::QueueEntry {
+            v: 1,
+            enqueued_at: 200,
+            priority: -1,
+            paused: false,
+            from_wave: 1,
+            labels: vec!["approve".into()],
+        },
+        &[("wave-1.md", "feat: urgent\n")],
+    );
+    write_pack(
+        &s.wd,
+        "fifo-first",
+        &waves::QueueEntry {
+            v: 1,
+            enqueued_at: 50,
+            priority: 0,
+            paused: false,
+            from_wave: 1,
+            labels: vec![],
+        },
+        &[("wave-1.md", "feat: fifo\n")],
+    );
+
+    let source = |kind| source_for(kind);
+    let claim = |mode| claim_for(mode);
+    let mut intake = Intake::new(&s.m, &source, &claim);
+    intake.tick(NOW);
+    let runs = s.runs();
+    assert_eq!(runs.len(), 2, "two independent epics run in parallel");
+    let urgent = runs
+        .iter()
+        .find(|r| r.ticket == "wave:urgent/wave-1")
+        .expect("urgent started");
+    assert_eq!(urgent.pipeline.name, "fix", "routed by label");
+    let fifo = runs
+        .iter()
+        .find(|r| r.ticket == "wave:fifo-first/wave-1")
+        .expect("fifo-first started before later-low");
+    assert_eq!(fifo.pipeline.name, "p");
+}
+
+#[cfg(unix)]
+#[test]
+fn local_waves_rejects_symlink_escape() {
+    use std::os::unix::fs::symlink;
+    let s = setup_local_waves("lw-symlink", "max_concurrent_runs = 2", "");
+    let secret = s.root.join("outside.md");
+    std::fs::write(&secret, "secret\n").expect("write");
+    let dir = s.wd.join(waves::DEFAULT_DIR).join("escape");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    symlink(&secret, dir.join("wave-1.md")).expect("symlink");
+    waves::write_queue_entry(
+        &dir,
+        &waves::QueueEntry {
+            v: 1,
+            enqueued_at: NOW,
+            priority: 0,
+            paused: false,
+            from_wave: 1,
+            labels: vec![],
+        },
+    )
+    .expect("write queue");
+
+    let source = |kind| source_for(kind);
+    let claim = |mode| claim_for(mode);
+    let mut intake = Intake::new(&s.m, &source, &claim);
+    intake.tick(NOW);
+    assert!(s.runs().is_empty(), "escaping symlink must not start a run");
+}
+
+#[cfg(unix)]
+#[test]
+fn local_waves_rejects_waves_dir_symlink_outside_workdir() {
+    use std::os::unix::fs::symlink;
+    let s = setup_local_waves("lw-dir-symlink", "max_concurrent_runs = 2", "");
+    let outside = s.root.join("outside-changes");
+    let pack = outside.join("alpha");
+    std::fs::create_dir_all(&pack).expect("mkdir");
+    std::fs::write(pack.join("wave-1.md"), "feat: escape\n").expect("write");
+    waves::write_queue_entry(
+        &pack,
+        &waves::QueueEntry {
+            v: 1,
+            enqueued_at: NOW,
+            priority: 0,
+            paused: false,
+            from_wave: 1,
+            labels: vec![],
+        },
+    )
+    .expect("write queue");
+    symlink(&outside, s.wd.join(waves::DEFAULT_DIR)).expect("symlink");
+
+    let source = |kind| source_for(kind);
+    let claim = |mode| claim_for(mode);
+    let mut intake = Intake::new(&s.m, &source, &claim);
+    intake.tick(NOW);
+    assert!(
+        s.runs().is_empty(),
+        "waves dir symlink outside workdir must not start a run"
+    );
 }

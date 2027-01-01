@@ -32,6 +32,9 @@ protoagent hook [payload]                        # internal agent hook forwarder
 protoagent pipelines                             # project pipelines with parse errors (JSON)
 protoagent triggers check                        # .protoagent/triggers.toml: spec, pipeline names, trust status
 protoagent triggers trust                        # same checks, then confirms the file: the daemon starts runs from it
+protoagent queue [--dir <rel>] add <slug> [--priority N] [--from W] [--label L]... [--paused]
+protoagent queue [--dir <rel>] ls [--json]       # queued wave packs and statuses (never starts daemon)
+protoagent queue [--dir <rel>] pause|resume|rm <slug>
 protoagent run <pipeline> "<task>" | --task-file F [--ticket <url|id>] [--trust] [--no-headless]   # start run (JSON); headless is default (`--headless` hidden alias); `--no-headless` forces PTY
 protoagent run <approve|reject|retry|skip|pause|resume|abort|rm> <run> [reason]
 protoagent run replay <run> <step> [feedback]    # run a paused or finished run again from step id <step>
@@ -49,7 +52,7 @@ protoagent node info <id>                        # same checks for a known node
 protoagent node-info                             # JSON {socket, proto, version}; invoked by `node add` over ssh
 ```
 
-Common flags: `--node <id>` (not on `init`, `notify`, `hook`, `handoff`, `move`, `triggers`, `node`, `node-info`, `daemon`, `update`; also refused inside a step session when `PROTOAGENT_CTL` is set) and `--workdir <dir>`.
+Common flags: `--node <id>` (not on `init`, `notify`, `hook`, `handoff`, `move`, `triggers`, `queue`, `node`, `node-info`, `daemon`, `update`; also refused inside a step session when `PROTOAGENT_CTL` is set) and `--workdir <dir>`.
 With `--node`, the CLI keeps its own `ssh` process running for the duration of the command and terminates it on exit.
 
 `new` rejects pipeline-only agent profiles (non-`pickable`). With `--role <id|name>`, it copies the project role's
@@ -76,6 +79,13 @@ pipeline name with no file in `.protoagent/pipelines/` exits 1; a good file prin
 confirmation. It exits 1 inside a protoagent session (`PROTOAGENT_SESSION` or `PROTOAGENT_CTL` is set).
 It does not trust the pipelines the file names: start each once with `run <pipeline> --trust`.
 The format is in `core.md`, "Triggers".
+
+`queue` manages `.protoagent/changes/<slug>/queue.json` (or `--dir <relative-path>`) for
+`local_waves` triggers without starting the daemon. Mutating subcommands (`add`, `pause`,
+`resume`, `rm`) are refused inside pipeline step sessions (`PROTOAGENT_CTL` is set). `add`
+validates the pack and preserves `enqueued_at` on repeat updates; `ls` performs a best-effort run
+lookup if a daemon is already running; `pause`/`resume` toggle the entry without losing state;
+`rm` removes only `queue.json` and leaves `spec.md` and `wave-*.md` intact.
 
 Exit codes: 0 ok, 1 operation error (`error: …` on stderr), 2 usage (clap).
 `--json` is supported by `ls` (serde, assignments or index projects); `pipelines`, `runs`, and `run <pipeline>`

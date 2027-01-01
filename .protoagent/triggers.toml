@@ -1,0 +1,11 @@
+[limits]
+max_concurrent_runs = 1
+max_consecutive_failures = 3
+
+[[trigger]]
+id = "epic-waves"
+source = "local_waves"
+interval = "30s"
+pipeline = "feature-wave-draft"
+route_by_label = { approve = "feature-wave" }
+serial = true
