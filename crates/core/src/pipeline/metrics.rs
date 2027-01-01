@@ -2,10 +2,9 @@
 //! retro agent or the pipeline inspector reads about past runs. Everything is derived from
 //! `run.json` alone; nothing here reads a clock.
 
-use super::run::{Run, StepSpend};
+use super::run::Run;
 use crate::pricing::PricingCatalog;
 use crate::time::secs;
-use protoagent_protocol::events::TokenUsage;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -114,26 +113,6 @@ fn failure_group(detail: &str) -> String {
     detail.to_string()
 }
 
-/// Uses the reported `cost_usd` when positive; otherwise estimates from `PricingCatalog` when
-/// the step names a model and recorded token counts (matches `triggers.rs::spent_today`).
-fn step_usd(catalog: &PricingCatalog, model: Option<&str>, spend: &StepSpend) -> f64 {
-    if spend.cost_usd.is_finite() && spend.cost_usd > 0.0 {
-        return spend.cost_usd;
-    }
-    let Some(model) = model else {
-        return 0.0;
-    };
-    if spend.input == 0 && spend.output == 0 {
-        return 0.0;
-    }
-    let usage = TokenUsage {
-        uncached_input_tokens: spend.input,
-        output_tokens: spend.output,
-        ..Default::default()
-    };
-    catalog.estimate_usd(model, &usage).unwrap_or(0.0)
-}
-
 pub fn aggregate(runs: &[Run]) -> Metrics {
     let catalog = PricingCatalog::default();
     let mut m = Metrics {
@@ -152,7 +131,7 @@ pub fn aggregate(runs: &[Run]) -> Metrics {
             .steps
             .iter()
             .zip(&run.steps)
-            .map(|(spec, st)| step_usd(&catalog, spec.model.as_deref(), &st.spend))
+            .map(|(spec, st)| st.spend.effective_usd(spec.model.as_deref(), &catalog))
             .sum();
         m.total_micro_usd = m.total_micro_usd.saturating_add(to_micro_usd(run_usd));
         let state = serde_json::to_value(run.state).ok();
@@ -167,16 +146,14 @@ pub fn aggregate(runs: &[Run]) -> Metrics {
             s.runs += 1;
             s.attempts += st.attempt + 1;
             s.max_attempts = s.max_attempts.max(st.attempt + 1);
-            s.micro_usd = s.micro_usd.saturating_add(to_micro_usd(step_usd(
-                &catalog,
-                spec.model.as_deref(),
-                &st.spend,
-            )));
+            s.micro_usd = s.micro_usd.saturating_add(to_micro_usd(
+                st.spend.effective_usd(spec.model.as_deref(), &catalog),
+            ));
             let rework: f64 = run
                 .rounds(i)
                 .iter()
                 .skip(1)
-                .map(|r| step_usd(&catalog, spec.model.as_deref(), r))
+                .map(|r| r.effective_usd(spec.model.as_deref(), &catalog))
                 .sum();
             s.rework_micro_usd = s.rework_micro_usd.saturating_add(to_micro_usd(rework));
             s.unverified += st.unverified.len();

@@ -42,8 +42,9 @@ fn run_summary_facts(r: &Run) -> RunSummaryFacts {
                 if sr.attempt > 1 {
                     parts.push(format!("{}/{} attempts", sr.attempt, sr.attempt));
                 }
-                if sr.spend.cost_usd > 0.0 {
-                    parts.push(format!("${:.2}", sr.spend.cost_usd));
+                let step_cost = r.step_usd(i);
+                if step_cost > 0.0 {
+                    parts.push(format!("${step_cost:.2}"));
                 }
                 if let Some(v) = &sr.verdict {
                     parts.push(if v.ok {

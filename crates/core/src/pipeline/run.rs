@@ -2,7 +2,9 @@
 //! thread writes it.
 
 use super::spec::Pipeline;
+use crate::pricing::PricingCatalog;
 use crate::roles::Role;
+use protoagent_protocol::events::TokenUsage;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -111,9 +113,34 @@ fn is_zero_usd(v: &f64) -> bool {
 }
 
 impl Run {
+    /// Cost of step `index` in USD, falling back to `catalog` estimation when the agent did not
+    /// report a positive cost.
+    pub fn step_usd_with(&self, index: usize, catalog: &PricingCatalog) -> f64 {
+        let Some(st) = self.steps.get(index) else {
+            return 0.0;
+        };
+        let model = self
+            .pipeline
+            .steps
+            .get(index)
+            .and_then(|s| s.model.as_deref());
+        st.spend.effective_usd(model, catalog)
+    }
+
+    /// Cost of step `index` in USD using the default pricing catalog.
+    pub fn step_usd(&self, index: usize) -> f64 {
+        self.step_usd_with(index, &PricingCatalog::default())
+    }
+
     /// Cost of all steps so far, every pass and replay included.
     pub fn total_usd(&self) -> f64 {
-        self.steps.iter().map(|s| s.spend.cost_usd).sum()
+        let catalog = PricingCatalog::default();
+        self.pipeline
+            .steps
+            .iter()
+            .zip(&self.steps)
+            .map(|(spec, st)| st.spend.effective_usd(spec.model.as_deref(), &catalog))
+            .sum()
     }
 
     /// The step whose session is, or was before a return or a replay, `assignment`.
@@ -133,7 +160,10 @@ impl Run {
         self.steps[i].spend.observe(reading);
         let now = self.steps[i].spend;
         if self.replay_stale.iter().any(|a| a == assignment) {
-            self.replay_base_usd += now.cost_usd - before.cost_usd;
+            let model = self.pipeline.steps.get(i).and_then(|s| s.model.as_deref());
+            let catalog = PricingCatalog::default();
+            self.replay_base_usd +=
+                now.effective_usd(model, &catalog) - before.effective_usd(model, &catalog);
         }
         now != before
     }
@@ -254,6 +284,26 @@ pub struct Reading {
 impl StepSpend {
     pub fn is_zero(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Uses the reported `cost_usd` when positive; otherwise estimates from `PricingCatalog`
+    /// when the step names a model and recorded token counts (matches `triggers.rs::spent_today`).
+    pub fn effective_usd(&self, model: Option<&str>, catalog: &PricingCatalog) -> f64 {
+        if self.cost_usd.is_finite() && self.cost_usd > 0.0 {
+            return self.cost_usd;
+        }
+        let Some(model) = model else {
+            return 0.0;
+        };
+        if self.input == 0 && self.output == 0 {
+            return 0.0;
+        }
+        let usage = TokenUsage {
+            uncached_input_tokens: self.input,
+            output_tokens: self.output,
+            ..Default::default()
+        };
+        catalog.estimate_usd(model, &usage).unwrap_or(0.0)
     }
 
     fn observe(&mut self, r: &Reading) {
@@ -746,5 +796,45 @@ mod tests {
 
         r.steps[0].tree = "older".into();
         assert_eq!(r.stale_dep(2), Some(0));
+    }
+
+    #[test]
+    fn effective_usd_estimates_zero_cost_steps_and_preserves_reported_cost() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/pipeline/run-done.json");
+        let mut r: Run =
+            serde_json::from_str(&std::fs::read_to_string(fixture).expect("fixture")).expect("run");
+        assert!(r.pipeline.steps.len() >= 2);
+        r.pipeline.steps[0].model = Some("gemini-pro-orchestrator-neon".into());
+        r.steps[0].spend = StepSpend {
+            cost_usd: 0.0,
+            input: 1_000_000,
+            output: 100_000,
+            seen_usd: 0.0,
+        };
+        r.pipeline.steps[1].model = Some("gemini-pro-orchestrator-neon".into());
+        r.steps[1].spend = StepSpend {
+            cost_usd: 0.75,
+            input: 1_000_000,
+            output: 100_000,
+            seen_usd: 0.75,
+        };
+        for st in &mut r.steps[2..] {
+            st.spend = StepSpend::default();
+        }
+        let expected_est = PricingCatalog::default()
+            .estimate_usd(
+                "gemini-pro-orchestrator-neon",
+                &TokenUsage {
+                    uncached_input_tokens: 1_000_000,
+                    output_tokens: 100_000,
+                    ..Default::default()
+                },
+            )
+            .expect("estimate");
+        assert!(expected_est > 0.0);
+        assert!((r.step_usd(0) - expected_est).abs() < 1e-9);
+        assert!((r.step_usd(1) - 0.75).abs() < 1e-9);
+        assert!((r.total_usd() - (expected_est + 0.75)).abs() < 1e-9);
     }
 }
