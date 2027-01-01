@@ -200,7 +200,10 @@ in `Contents/MacOS/` (`spawn_daemon` and `claude_hooks` look for siblings next t
 with this layout). Ad-hoc `codesign --force --deep --sign -` (required on Apple Silicon; the linker
 adds an ad-hoc signature automatically, but re-sign after copying into the bundle).
 `scripts/install-macos.sh` builds the bundle into `~/Applications`. No launchd agent needed:
-the daemon starts on demand.
+the daemon starts on demand. Standalone upgrades (`crates/core/src/update.rs` and
+`scripts/install-release.sh`) swap `Contents/` inside an existing `protoagent.app` directory so
+the bundle keeps its inode (preventing stale macOS Dock bookmarks and duplicate Dock icons) while
+replaced binaries still get new inodes for stale-daemon detection.
 
 Claude hooks bake the absolute path to `protoagent` into session arguments: moving `.app`
 breaks hooks for live sessions until restart (same as changing `PREFIX` on Linux).

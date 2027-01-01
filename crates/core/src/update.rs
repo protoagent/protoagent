@@ -388,18 +388,7 @@ fn install_standalone(
             if !app_src.is_dir() {
                 bail!("archive did not contain protoagent.app");
             }
-            let backup = app_dst.with_extension("app.old");
-            let _ = std::fs::remove_dir_all(&backup);
-            if app_dst.exists() {
-                std::fs::rename(app_dst, &backup).context("backup existing protoagent.app")?;
-            }
-            if let Err(e) = move_dir(&app_src, app_dst) {
-                if backup.exists() {
-                    let _ = std::fs::rename(&backup, app_dst);
-                }
-                return Err(e).context("install new protoagent.app");
-            }
-            let _ = std::fs::remove_dir_all(&backup);
+            replace_app_bundle(&app_src, app_dst)?;
             let lsreg = Path::new("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister");
             if lsreg.exists() {
                 let _ = Command::new(lsreg).arg("-f").arg(app_dst).status();
@@ -491,6 +480,86 @@ fn install_linux_desktop_assets(unpack: &Path, share: &Path) -> Result<()> {
             .status();
     }
     Ok(())
+}
+
+/// Replaces `app_dst` with `app_src`.
+///
+/// When `app_dst` is already a real directory, swaps only `Contents/` via sibling
+/// staging directories so the `.app` directory inode stays unchanged and macOS
+/// Dock bookmarks keep pointing at the bundle.
+fn replace_app_bundle(app_src: &Path, app_dst: &Path) -> Result<()> {
+    let src_contents = app_src.join("Contents");
+    if !src_contents.is_dir() {
+        bail!("archive protoagent.app did not contain Contents/");
+    }
+
+    let is_existing_dir = std::fs::symlink_metadata(app_dst)
+        .map(|m| m.is_dir())
+        .unwrap_or(false);
+
+    if is_existing_dir {
+        let parent = app_dst.parent().unwrap_or_else(|| Path::new("."));
+        let name = app_dst
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("protoagent.app");
+        let pid = std::process::id();
+        let staged = parent.join(format!(".{name}.contents-new.{pid}"));
+        let backup = parent.join(format!(".{name}.contents-old.{pid}"));
+        remove_path(&staged);
+        remove_path(&backup);
+
+        if let Err(e) = move_dir(&src_contents, &staged) {
+            remove_path(&staged);
+            return Err(e).context("stage new protoagent.app/Contents");
+        }
+
+        let dst_contents = app_dst.join("Contents");
+        let had_existing = std::fs::symlink_metadata(&dst_contents).is_ok();
+        if had_existing {
+            if let Err(e) = std::fs::rename(&dst_contents, &backup) {
+                remove_path(&staged);
+                return Err(e).context("backup existing protoagent.app/Contents");
+            }
+        }
+        if let Err(e) = std::fs::rename(&staged, &dst_contents) {
+            if had_existing && std::fs::symlink_metadata(&backup).is_ok() {
+                let _ = std::fs::rename(&backup, &dst_contents);
+            }
+            remove_path(&staged);
+            return Err(e).context("install new protoagent.app/Contents");
+        }
+        remove_path(&backup);
+        return Ok(());
+    }
+
+    let backup = app_dst.with_extension("app.old");
+    remove_path(&backup);
+    let had_existing = std::fs::symlink_metadata(app_dst).is_ok();
+    if had_existing {
+        std::fs::rename(app_dst, &backup).context("backup existing protoagent.app")?;
+    }
+    if let Err(e) = move_dir(app_src, app_dst) {
+        remove_path(app_dst);
+        if had_existing && std::fs::symlink_metadata(&backup).is_ok() {
+            let _ = std::fs::rename(&backup, app_dst);
+        }
+        return Err(e).context("install new protoagent.app");
+    }
+    remove_path(&backup);
+    Ok(())
+}
+
+fn remove_path(path: &Path) {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            let _ = std::fs::remove_dir_all(path);
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(path);
+        }
+        Err(_) => {}
+    }
 }
 
 fn move_dir(src: &Path, dst: &Path) -> Result<()> {
@@ -692,5 +761,141 @@ BBBB2222 *protoagent-v0.8.8-x86_64-unknown-linux-gnu.tar.gz\n";
             "<svg/>\n"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "protoagent-update-bundle-test-{}-{label}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_app_bundle_preserves_bundle_inode_and_replaces_contents() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = TempDir::new("preserve-inode");
+        let apps = root.0.join("Applications");
+        let dst = apps.join("protoagent.app");
+        let src = root.0.join("unpack/protoagent.app");
+
+        std::fs::create_dir_all(dst.join("Contents/MacOS")).unwrap();
+        std::fs::create_dir_all(dst.join("Contents/Resources")).unwrap();
+        std::fs::write(dst.join("Contents/MacOS/protoagentd"), "old").unwrap();
+        std::fs::write(dst.join("Contents/Resources/obsolete.txt"), "stale").unwrap();
+
+        let bundle_ino = std::fs::metadata(&dst).unwrap().ino();
+        let daemon_ino = std::fs::metadata(dst.join("Contents/MacOS/protoagentd"))
+            .unwrap()
+            .ino();
+
+        std::fs::create_dir_all(src.join("Contents/MacOS")).unwrap();
+        std::fs::write(src.join("Contents/MacOS/protoagentd"), "new").unwrap();
+        std::fs::write(src.join("Contents/Info.plist"), "0.9.0").unwrap();
+
+        replace_app_bundle(&src, &dst).unwrap();
+
+        assert_eq!(std::fs::metadata(&dst).unwrap().ino(), bundle_ino);
+        assert_ne!(
+            std::fs::metadata(dst.join("Contents/MacOS/protoagentd"))
+                .unwrap()
+                .ino(),
+            daemon_ino
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst.join("Contents/MacOS/protoagentd")).unwrap(),
+            "new"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst.join("Contents/Info.plist")).unwrap(),
+            "0.9.0"
+        );
+        assert!(!dst.join("Contents/Resources/obsolete.txt").exists());
+
+        let leftovers: Vec<_> = std::fs::read_dir(&apps)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".protoagent.app.contents-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover staging dirs: {leftovers:?}");
+    }
+
+    #[test]
+    fn replace_app_bundle_fresh_install_creates_bundle() {
+        let root = TempDir::new("fresh-install");
+        let dst = root.0.join("Applications/protoagent.app");
+        let src = root.0.join("unpack/protoagent.app");
+
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(src.join("Contents/MacOS")).unwrap();
+        std::fs::write(src.join("Contents/MacOS/protoagentd"), "fresh").unwrap();
+
+        replace_app_bundle(&src, &dst).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dst.join("Contents/MacOS/protoagentd")).unwrap(),
+            "fresh"
+        );
+    }
+
+    #[test]
+    fn replace_app_bundle_rejects_missing_contents_without_modifying_existing() {
+        let root = TempDir::new("missing-contents");
+        let dst = root.0.join("Applications/protoagent.app");
+        let bad_src = root.0.join("unpack/protoagent.app");
+
+        std::fs::create_dir_all(dst.join("Contents/MacOS")).unwrap();
+        std::fs::write(dst.join("Contents/MacOS/protoagentd"), "keep").unwrap();
+        std::fs::create_dir_all(&bad_src).unwrap();
+
+        assert!(replace_app_bundle(&bad_src, &dst).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dst.join("Contents/MacOS/protoagentd")).unwrap(),
+            "keep"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_app_bundle_replaces_symlink_bundle_cleanly() {
+        let root = TempDir::new("symlink-bundle");
+        let apps = root.0.join("Applications");
+        let dummy = root.0.join("dummy.app");
+        let dst = apps.join("protoagent.app");
+        let src = root.0.join("unpack/protoagent.app");
+
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::create_dir_all(dummy.join("Contents/MacOS")).unwrap();
+        std::fs::write(dummy.join("Contents/MacOS/protoagentd"), "dummy").unwrap();
+        std::os::unix::fs::symlink(&dummy, &dst).unwrap();
+
+        std::fs::create_dir_all(src.join("Contents/MacOS")).unwrap();
+        std::fs::write(src.join("Contents/MacOS/protoagentd"), "real").unwrap();
+
+        replace_app_bundle(&src, &dst).unwrap();
+
+        let meta = std::fs::symlink_metadata(&dst).unwrap();
+        assert!(meta.is_dir());
+        assert!(!meta.file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(dst.join("Contents/MacOS/protoagentd")).unwrap(),
+            "real"
+        );
+        assert!(!dst.with_extension("app.old").exists());
     }
 }
