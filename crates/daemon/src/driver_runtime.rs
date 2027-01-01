@@ -2295,6 +2295,7 @@ mod tests {
             allowed_paths: vec![home.clone()],
             unattended: true,
             max_auto_scope: PermissionScope::Once,
+            bypass: false,
         };
         let TestRuntime {
             mut rt,

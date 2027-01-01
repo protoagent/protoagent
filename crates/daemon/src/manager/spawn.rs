@@ -382,8 +382,15 @@ impl Manager {
                 let cfg = profile.acp.clone().unwrap_or_default();
                 let driver = protoagent_core::driver::create_driver(cfg.transport, &cfg);
                 let bypass = assignment.as_ref().is_some_and(|a| {
-                    !cfg.bypass_args.is_empty()
-                        && cfg.bypass_args.iter().all(|b| a.args.contains(b))
+                    let matches_cfg = !cfg.bypass_args.is_empty()
+                        && cfg.bypass_args.iter().all(|b| a.args.contains(b));
+                    let matches_profile = profile
+                        .kind()
+                        .caps()
+                        .permissions
+                        .map(|p| p.bypass)
+                        .is_some_and(|b| !b.is_empty() && a.args.iter().any(|arg| arg == b));
+                    matches_cfg || matches_profile
                 });
                 let start_ctx = protoagent_core::driver::StartContext {
                     cwd: PathBuf::from(&cwd),
@@ -399,6 +406,7 @@ impl Manager {
                     allowed_paths: vec![PathBuf::from(&cwd)],
                     unattended: assignment.as_ref().is_some_and(|a| !a.run.is_empty()),
                     max_auto_scope: protoagent_protocol::PermissionScope::Once,
+                    bypass,
                 };
                 let (pricing, _) = protoagent_core::pricing::PricingCatalog::load(&self.reg.home);
                 let mut fs_policy = crate::fs_workers::FsPathPolicy::new(

@@ -539,6 +539,7 @@ fn ai_control_plane_primitives_conform_together() {
         allowed_paths: Vec::new(),
         unattended: true,
         max_auto_scope: PermissionScope::WorkspacePersistent,
+        bypass: false,
     };
     assert_eq!(
         PermissionPolicy::evaluate(
