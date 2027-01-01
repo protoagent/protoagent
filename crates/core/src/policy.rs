@@ -93,7 +93,7 @@ impl PermissionPolicy {
 }
 
 fn extract_command(input: &Value) -> Option<&str> {
-    ["command", "cmd"]
+    ["command", "cmd", "CommandLine"]
         .into_iter()
         .find_map(|k| input.get(k).and_then(Value::as_str))
         .map(str::trim)
@@ -1802,6 +1802,46 @@ mod tests {
                 &ctx_bypass,
             ),
             PolicyVerdict::AskHuman
+        );
+    }
+
+    #[test]
+    fn agy_pascal_case_command_line_is_enforced_by_denylist_and_allowlist() {
+        let options = vec![opt("once", "allow_once", PermissionScope::Once)];
+        let unattended_bypass = PolicyContext {
+            bypass: true,
+            unattended: true,
+            max_auto_scope: PermissionScope::Once,
+            ..base_ctx()
+        };
+        let unattended_strict = PolicyContext {
+            bypass: false,
+            unattended: true,
+            max_auto_scope: PermissionScope::Once,
+            ..base_ctx()
+        };
+
+        assert!(matches!(
+            PermissionPolicy::evaluate(
+                "execute",
+                "Run",
+                &json!({ "CommandLine": "rm -rf /" }),
+                &options,
+                &unattended_bypass,
+            ),
+            PolicyVerdict::AutoDeny { .. }
+        ));
+        assert_eq!(
+            PermissionPolicy::evaluate(
+                "execute",
+                "Run",
+                &json!({ "CommandLine": "ls -la" }),
+                &options,
+                &unattended_strict,
+            ),
+            PolicyVerdict::AutoAllow {
+                option_id: "once".into()
+            }
         );
     }
 }
