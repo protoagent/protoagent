@@ -88,6 +88,43 @@ pub struct TermScreen {
     pub(crate) card_state_cache: Mutex<Option<Arc<crate::views::feed::CardViewState>>>,
     /// AskUserQuestion options picked so far: request id -> question text -> labels
     pub picks: HashMap<String, HashMap<String, Vec<String>>>,
+    /// Spilled tool output blobs fetched lazily via `Request::BlobGet` (`sha256 -> slice state`).
+    pub expanded_blobs: HashMap<String, ExpandedBlob>,
+    /// Image attachments uploaded via `Request::BlobPut`, ready for the next `SessionPrompt`.
+    pub uploaded_blobs: Vec<protoagent_protocol::BlobRef>,
+    /// Per-request text drafts for pending ACP `Item::Elicitation` prompts.
+    pub elicitation_drafts: HashMap<String, String>,
+    /// True while an ACP `SessionPrompt` (including any inline image `BlobPut` uploads) is in flight.
+    pub prompt_in_flight: bool,
+    /// Outbound ACP prompt currently in flight (restored into the composer if send/upload fails).
+    pub in_flight_prompt: Option<PendingPrompt>,
+    /// Pending ACP prompts serialized behind `prompt_in_flight` so text cannot overtake uploads.
+    pub pending_prompts: std::collections::VecDeque<PendingPrompt>,
+}
+
+/// Serialized outbound ACP prompt waiting behind an in-flight upload/send.
+#[derive(Debug, Clone)]
+pub struct PendingPrompt {
+    pub text: String,
+    pub draft: String,
+    pub attachments: Vec<AttachedFile>,
+    pub inline_imgs: Vec<(String, String)>,
+    pub uploaded: Vec<protoagent_protocol::BlobRef>,
+    pub legacy_fallback: Option<String>,
+    pub queued_id: u64,
+}
+
+/// Paginated text accumulator for a lazily fetched `BlobRef` (`Request::BlobGet`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ExpandedBlob {
+    pub text: String,
+    pub next_offset: u64,
+    pub total_bytes: u64,
+    pub eof: bool,
+    /// Offset of the currently in-flight `BlobGet` request (prevents duplicate double-click fetches).
+    pub pending_offset: Option<u64>,
+    /// Trailing incomplete UTF-8 bytes (0..3 bytes) buffered across slice boundaries.
+    pub utf8_tail: Vec<u8>,
 }
 
 /// A user message sent from a headless feed pane that has not been echoed yet.
@@ -230,6 +267,12 @@ impl TermScreen {
             composer_defaults_cache: Mutex::new(None),
             card_state_cache: Mutex::new(None),
             picks: HashMap::new(),
+            expanded_blobs: HashMap::new(),
+            uploaded_blobs: Vec::new(),
+            elicitation_drafts: HashMap::new(),
+            prompt_in_flight: false,
+            in_flight_prompt: None,
+            pending_prompts: std::collections::VecDeque::new(),
         }
     }
 

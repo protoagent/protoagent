@@ -50,6 +50,27 @@ const NODE_CLIENT_SPECS: &[NodeClientSpec] = &[
         config_rel: ".config/opencode/opencode.json",
     },
     NodeClientSpec {
+        id: "gemini",
+        label: "Gemini CLI",
+        short_label: "Gemini",
+        bin: "gemini",
+        config_rel: ".gemini/settings.json",
+    },
+    NodeClientSpec {
+        id: "kimi",
+        label: "Kimi Code CLI",
+        short_label: "Kimi",
+        bin: "kimi",
+        config_rel: ".kimi-code/config.toml",
+    },
+    NodeClientSpec {
+        id: "cursor",
+        label: "Cursor Agent CLI",
+        short_label: "Cursor",
+        bin: "cursor-agent",
+        config_rel: ".cursor/cli-config.json",
+    },
+    NodeClientSpec {
         id: "shell",
         label: "Login shell",
         short_label: "Shell",

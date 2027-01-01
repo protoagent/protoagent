@@ -158,6 +158,8 @@ pub(super) fn plan_card<'a>(entries: &[PlanEntry]) -> El<'a> {
 
 /// Dynamic ACP permission card rendered when `Item::Permission.options` is non-empty.
 pub(super) fn acp_permission_card<'a>(
+    session: SessionKey,
+    request_id: &str,
     tool_name: &str,
     target: &str,
     options: &[PermissionOption],
@@ -210,7 +212,17 @@ pub(super) fn acp_permission_card<'a>(
         } else {
             opt.name.as_str()
         };
-        buttons = buttons.push(btn(label, kind, true, None, Msg::Noop));
+        buttons = buttons.push(btn(
+            label,
+            kind,
+            true,
+            None,
+            Msg::Term(TermMsg::FeedPermissionSelect {
+                session: session.clone(),
+                request_id: request_id.to_string(),
+                option_id: opt.option_id.clone(),
+            }),
+        ));
     }
     body = body.push(buttons);
 
@@ -240,38 +252,132 @@ pub(super) fn acp_permission_card<'a>(
 }
 
 /// Structured elicitation prompt (`Item::Elicitation`).
-pub(super) fn elicitation_card<'a>(message: &str, schema: &Value) -> El<'a> {
+///
+/// When `schema.properties` defines fields, renders one `text_input` per property (stored in
+/// `drafts` under `"{request_id}\0{key}"`), validates `required` fields, and strictly coerces
+/// `integer` / `number` / `boolean` / `string` values before enabling `Submit`.
+pub(super) fn elicitation_card<'c, 'e>(
+    session: SessionKey,
+    request_id: &str,
+    message: &str,
+    schema: &Value,
+    draft_of: impl Fn(&str) -> &'c str,
+) -> El<'e> {
     let mut body = column![prose(message, fs(T_BODY), FG)].spacing(SP2);
+    let props = schema.get("properties").and_then(Value::as_object);
+    let has_props = props.is_some_and(|p| !p.is_empty());
 
-    if let Some(props) = schema.get("properties").and_then(Value::as_object) {
-        let mut fields = column![].spacing(SP1);
-        for (k, v) in props.iter().take(4) {
-            let desc = v
+    let validated = if let Some(p) = props.filter(|p| !p.is_empty()) {
+        let required: std::collections::HashSet<&str> = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let mut fields = column![].spacing(SP1 + SP_XS);
+        for (k, v) in p.iter() {
+            let is_req = required.contains(k.as_str());
+            let label = if is_req { format!("{k} *") } else { k.clone() };
+            let placeholder = v
                 .get("description")
                 .and_then(Value::as_str)
                 .or_else(|| v.get("type").and_then(Value::as_str))
-                .unwrap_or("text");
+                .unwrap_or("value");
+            let field_key = elicitation_field_key(request_id, k);
+            let field_val = draft_of(&field_key);
+            let draft_session = session.clone();
             fields = fields.push(
-                container(
-                    row![
-                        t(k.clone(), fs(T_CAP), FG_2).font(MONO),
-                        space::horizontal(),
-                        t(desc.to_string(), fs(T_CAP), FG_3),
-                    ]
-                    .align_y(Alignment::Center),
-                )
-                .padding([SP1 + SP_XS, SP2])
-                .width(Length::Fill)
-                .style(|_| surface(DEPTH, LINE, R_S)),
+                column![
+                    t(label, fs(T_CAP), FG_2).font(MONO),
+                    iced::widget::text_input(placeholder, field_val)
+                        .on_input(move |val| {
+                            Msg::Term(TermMsg::FeedElicitationDraft(
+                                draft_session.clone(),
+                                field_key.clone(),
+                                val,
+                            ))
+                        })
+                        .size(fs(T_META))
+                        .padding([SP1 + SP_XS, SP2])
+                        .style(|_, s| components::input_style(s)),
+                ]
+                .spacing(SP_XS),
             );
         }
         body = body.push(fields);
-    }
+        build_elicitation_fields_payload(schema, request_id, &draft_of).map(Some)
+    } else {
+        let draft = draft_of(request_id);
+        let draft_session = session.clone();
+        let draft_rid = request_id.to_string();
+        body = body.push(
+            iced::widget::text_input("Enter response…", draft)
+                .on_input(move |v| {
+                    Msg::Term(TermMsg::FeedElicitationDraft(
+                        draft_session.clone(),
+                        draft_rid.clone(),
+                        v,
+                    ))
+                })
+                .size(fs(T_META))
+                .padding([SP1 + SP_XS, SP2])
+                .style(|_, s| components::input_style(s)),
+        );
+        if draft.is_empty() {
+            Ok(None)
+        } else {
+            build_elicitation_payload(schema, draft).map(Some)
+        }
+    };
 
+    let (submit_content, validation_err) = match validated {
+        Ok(v) => (v, None),
+        Err(e) => (None, Some(e)),
+    };
+    let submit_enabled = validation_err.is_none();
+    if has_props {
+        if let Some(err) = validation_err {
+            body = body.push(t(err, fs(T_CAP), FG_3));
+        }
+    } else if let Some(err) = validation_err {
+        body = body.push(t(err, fs(T_CAP), FG_3));
+    }
+    let submit_msg = submit_enabled.then(|| {
+        Msg::Term(TermMsg::FeedElicitationReply {
+            session: session.clone(),
+            request_id: request_id.to_string(),
+            action: "accept".to_string(),
+            content: submit_content.clone(),
+        })
+    });
     body = body.push(
         row![
-            btn("Submit", Kind::Primary, true, None, Msg::Noop),
-            btn("Decline", Kind::Normal, true, None, Msg::Noop),
+            btn(
+                "Submit",
+                Kind::Primary,
+                submit_enabled,
+                None,
+                Msg::Term(TermMsg::FeedElicitationReply {
+                    session: session.clone(),
+                    request_id: request_id.to_string(),
+                    action: "accept".to_string(),
+                    content: submit_content,
+                }),
+            )
+            .on_press_maybe(submit_msg),
+            btn(
+                "Decline",
+                Kind::Normal,
+                true,
+                None,
+                Msg::Term(TermMsg::FeedElicitationReply {
+                    session,
+                    request_id: request_id.to_string(),
+                    action: "decline".to_string(),
+                    content: None,
+                }),
+            ),
         ]
         .spacing(SP2)
         .align_y(Alignment::Center),
@@ -288,6 +394,7 @@ pub(super) fn elicitation_card<'a>(message: &str, schema: &Value) -> El<'a> {
 
 /// Authentication required prompt (`Item::AuthRequired`).
 pub(super) fn auth_required_card<'a>(
+    session: SessionKey,
     message: &str,
     auth_methods: &[AuthMethod],
     terminal_cmd: Option<&str>,
@@ -296,25 +403,37 @@ pub(super) fn auth_required_card<'a>(
 
     if let Some(cmd) = terminal_cmd.filter(|c| !c.is_empty()) {
         body = body.push(
-            container(
-                row![
-                    icon(ICON_TERM, 12.0, FG_3),
-                    t(cmd.to_string(), fs(T_META), FG).font(MONO),
-                    space::horizontal(),
-                    t("copy", fs(T_CAP), FG_3),
-                ]
-                .spacing(SP2)
-                .align_y(Alignment::Center),
+            mouse_area(
+                container(
+                    row![
+                        icon(ICON_TERM, 12.0, FG_3),
+                        t(cmd.to_string(), fs(T_META), FG).font(MONO),
+                        space::horizontal(),
+                        t("copy", fs(T_CAP), FG_3),
+                    ]
+                    .spacing(SP2)
+                    .align_y(Alignment::Center),
+                )
+                .padding([SP1 + SP_XS, SP2])
+                .width(Length::Fill)
+                .style(|_| surface(DEPTH, LINE, R_M)),
             )
-            .padding([SP1 + SP_XS, SP2])
-            .width(Length::Fill)
-            .style(|_| surface(DEPTH, LINE, R_M)),
+            .on_press(Msg::Term(TermMsg::FeedCopy(cmd.to_string()))),
         );
     }
 
     let mut buttons = row![].spacing(SP2).align_y(Alignment::Center);
     if auth_methods.is_empty() {
-        buttons = buttons.push(btn("Authenticate", Kind::Primary, true, None, Msg::Noop));
+        buttons = buttons.push(btn(
+            "Authenticate",
+            Kind::Primary,
+            true,
+            None,
+            Msg::Term(TermMsg::FeedAuthenticate {
+                session,
+                method_id: "default".to_string(),
+            }),
+        ));
     } else {
         for (i, m) in auth_methods.iter().take(3).enumerate() {
             let label = if m.name.is_empty() {
@@ -327,7 +446,10 @@ pub(super) fn auth_required_card<'a>(
                 if i == 0 { Kind::Primary } else { Kind::Normal },
                 true,
                 None,
-                Msg::Noop,
+                Msg::Term(TermMsg::FeedAuthenticate {
+                    session: session.clone(),
+                    method_id: m.id.clone(),
+                }),
             ));
         }
     }
@@ -367,13 +489,19 @@ pub(super) fn compaction_divider<'a>(text: &str) -> El<'a> {
 }
 
 /// LoopDetector warning banner (`Loop guard` notice).
-pub(super) fn loop_warning_card<'a>(text: &str) -> El<'a> {
+pub(super) fn loop_warning_card<'a>(session: SessionKey, text: &str) -> El<'a> {
     let body = row![
         icon(ICON_WARN, 14.0, FG_2),
         t(text.to_string(), fs(T_META), FG)
             .wrapping(Wrapping::Word)
             .width(Length::Fill),
-        btn("Stop", Kind::Danger, true, None, Msg::Noop),
+        btn(
+            "Stop",
+            Kind::Danger,
+            true,
+            None,
+            Msg::Term(TermMsg::FeedStop(session)),
+        ),
     ]
     .spacing(SP2)
     .align_y(Alignment::Center);
@@ -390,6 +518,128 @@ pub(super) fn loop_warning_card<'a>(text: &str) -> El<'a> {
     .width(Length::Fill)
     .style(|_| surface(RAISED, theme::DECOR, R_L))
     .into()
+}
+
+pub(super) fn elicitation_field_key(request_id: &str, field: &str) -> String {
+    format!("{request_id}\0{field}")
+}
+
+fn coerce_schema_field(
+    props: Option<&serde_json::Map<String, Value>>,
+    key: &str,
+    raw: &str,
+) -> Result<Value, String> {
+    let ty = props
+        .and_then(|p| p.get(key))
+        .and_then(|v| v.get("type"))
+        .and_then(Value::as_str);
+    match ty {
+        Some("integer") => raw
+            .trim()
+            .parse::<i64>()
+            .map(Value::from)
+            .map_err(|_| format!("`{key}` must be an integer")),
+        Some("number") => raw
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number)
+            .ok_or_else(|| format!("`{key}` must be a number")),
+        Some("boolean") => match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Ok(Value::Bool(true)),
+            "false" | "0" | "no" => Ok(Value::Bool(false)),
+            _ => Err(format!("`{key}` must be true or false")),
+        },
+        _ => Ok(Value::String(raw.to_string())),
+    }
+}
+
+/// Builds and validates a schema-typed JSON object from per-field elicitation inputs.
+pub(super) fn build_elicitation_fields_payload<'a>(
+    schema: &Value,
+    request_id: &str,
+    draft_of: &impl Fn(&str) -> &'a str,
+) -> Result<Value, String> {
+    let props = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "schema has no properties".to_string())?;
+    let required: std::collections::HashSet<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut map = serde_json::Map::new();
+    for key in props.keys() {
+        let field_key = elicitation_field_key(request_id, key);
+        let raw = draft_of(&field_key);
+        if raw.trim().is_empty() {
+            if required.contains(key.as_str()) {
+                return Err(format!("`{key}` is required"));
+            }
+            continue;
+        }
+        map.insert(key.clone(), coerce_schema_field(Some(props), key, raw)?);
+    }
+    if map.is_empty() && !required.is_empty() {
+        return Err("fill required fields before submitting".into());
+    }
+    Ok(Value::Object(map))
+}
+
+/// Builds a schema-typed elicitation response payload from the user's draft text.
+///
+/// Supports:
+/// - A raw JSON object (`{"region":"us-east-1","timeout_s":30}`)
+/// - Multi-field newline-separated `key=value` lines (commas inside values like `region=a,b` stay
+///   intact), strictly coerced by `schema.properties[k].type` (`integer`, `number`, `boolean`,
+///   `string`)
+/// - Single-property schemas strictly coerced from the plain draft string
+/// - Fallback `{ "value": draft }` only when the schema declares no `properties`
+pub(super) fn build_elicitation_payload(schema: &Value, draft: &str) -> Result<Value, String> {
+    let props = schema.get("properties").and_then(Value::as_object);
+    if let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(draft) {
+        return Ok(parsed);
+    }
+    if let Some(p) = props {
+        if p.len() == 1 {
+            if let Some(key) = p.keys().next() {
+                let raw = draft
+                    .trim()
+                    .strip_prefix(&format!("{key}="))
+                    .unwrap_or(draft);
+                return Ok(serde_json::json!({ key: coerce_schema_field(props, key, raw)? }));
+            }
+        }
+        if !p.is_empty() {
+            let mut map = serde_json::Map::new();
+            for line in draft.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Some((k, v)) = trimmed.split_once('=') else {
+                    return Err("enter one key=value per line or a JSON object".into());
+                };
+                let key = k.trim();
+                if key.is_empty() {
+                    return Err("field name cannot be empty".into());
+                }
+                if !p.contains_key(key) {
+                    return Err(format!("unknown field `{key}`"));
+                }
+                map.insert(key.to_string(), coerce_schema_field(props, key, v.trim())?);
+            }
+            if map.is_empty() {
+                return Err("enter one key=value per line or a JSON object".into());
+            }
+            return Ok(Value::Object(map));
+        }
+    }
+    Ok(serde_json::json!({ "value": draft }))
 }
 
 /// Token, cache hit-ratio, and estimated USD cost pill docked above the composer.
@@ -439,4 +689,89 @@ pub(super) fn usage_pill<'a>(
             .max_width(read_width() + 2.0 * SP4)
             .into(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_elicitation_payload_coerces_types_and_multi_field() {
+        let single_int = serde_json::json!({
+            "properties": { "timeout_s": { "type": "integer" } }
+        });
+        assert_eq!(
+            build_elicitation_payload(&single_int, "30"),
+            Ok(serde_json::json!({ "timeout_s": 30 }))
+        );
+        assert!(build_elicitation_payload(&single_int, "abc").is_err());
+
+        let single_bool = serde_json::json!({
+            "properties": { "confirm": { "type": "boolean" } }
+        });
+        assert_eq!(
+            build_elicitation_payload(&single_bool, "true"),
+            Ok(serde_json::json!({ "confirm": true }))
+        );
+
+        let multi = serde_json::json!({
+            "properties": {
+                "region": { "type": "string" },
+                "timeout_s": { "type": "integer" },
+                "dry_run": { "type": "boolean" }
+            }
+        });
+        assert_eq!(
+            build_elicitation_payload(&multi, "region=a,b\ntimeout_s=45\ndry_run=false"),
+            Ok(serde_json::json!({
+                "region": "a,b",
+                "timeout_s": 45,
+                "dry_run": false
+            }))
+        );
+        assert!(build_elicitation_payload(&multi, "plain text without equals").is_err());
+        assert!(build_elicitation_payload(&multi, "regoin=us-east-1").is_err());
+        assert_eq!(
+            build_elicitation_payload(&multi, r#"{"region":"eu-central-1","timeout_s":15}"#),
+            Ok(serde_json::json!({ "region": "eu-central-1", "timeout_s": 15 }))
+        );
+    }
+
+    #[test]
+    fn build_elicitation_fields_payload_validates_required_and_coerces_types() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["region"],
+            "properties": {
+                "region": { "type": "string" },
+                "timeout_s": { "type": "integer" },
+                "dry_run": { "type": "boolean" }
+            }
+        });
+        let mut drafts = BTreeMap::new();
+        assert!(build_elicitation_fields_payload(&schema, "r1", &|k| {
+            drafts.get(k).map_or("", String::as_str)
+        })
+        .is_err());
+
+        drafts.insert(elicitation_field_key("r1", "region"), "a,b".into());
+        drafts.insert(elicitation_field_key("r1", "timeout_s"), "abc".into());
+        assert!(build_elicitation_fields_payload(&schema, "r1", &|k| {
+            drafts.get(k).map_or("", String::as_str)
+        })
+        .is_err());
+
+        drafts.insert(elicitation_field_key("r1", "timeout_s"), "45".into());
+        drafts.insert(elicitation_field_key("r1", "dry_run"), "true".into());
+        assert_eq!(
+            build_elicitation_fields_payload(&schema, "r1", &|k| {
+                drafts.get(k).map_or("", String::as_str)
+            }),
+            Ok(serde_json::json!({
+                "region": "a,b",
+                "timeout_s": 45,
+                "dry_run": true
+            }))
+        );
+    }
 }

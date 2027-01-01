@@ -214,7 +214,7 @@ pub enum Overlay {
 }
 
 /// An item of the attention set (`views::rail::needs_me`): a session, or a run of a project.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NeedKey {
     Session(SessionKey),
     Run(ProjectKey, String),
@@ -1216,6 +1216,10 @@ impl App {
                     .map(|p| p.node)
                     .unwrap_or_else(NodeId::local),
             };
+            let node_clients = match self.fl.node_configs.get(&modal_node) {
+                Some(crate::app::NodeConfigStatus::Loaded(cfg)) => Some(cfg.clients.as_slice()),
+                _ => None,
+            };
             layers.push(modal::view(
                 kind,
                 &self.fields,
@@ -1225,6 +1229,7 @@ impl App {
                 self.launch.node_catalogs(&modal_node),
                 project_commands,
                 project_config,
+                node_clients,
             ));
         }
         let el = iced::widget::Stack::with_children(layers).into();

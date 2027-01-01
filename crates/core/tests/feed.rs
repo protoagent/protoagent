@@ -32,6 +32,9 @@ fn shape(item: &Item) -> String {
         Item::AuthRequired { .. } => "auth_required".into(),
         Item::TurnEnd { error, .. } => format!("end:{}", error.as_deref().unwrap_or("ok")),
         Item::Notice { text } => format!("notice:{text}"),
+        Item::Ext {
+            namespace, kind, ..
+        } => format!("ext:{namespace}:{kind}"),
         Item::Unknown(_) => "unknown".into(),
     }
 }

@@ -94,6 +94,7 @@ pub(crate) fn apply(feed: &mut Feed, ev: &Value, line: &str) {
                 // agy reports tokens, not money
                 cost_usd: 0.0,
                 error: (status != "SUCCESS").then(|| status.to_lowercase()),
+                error_kind: None,
             });
         }
         _ => feed.push_item(Item::Unknown(line.to_string())),
@@ -166,6 +167,7 @@ fn step(feed: &mut Feed, u: &Value) {
                 if !text.is_empty() {
                     feed.push_item(Item::Thinking {
                         text: text.to_string(),
+                        scope_id: None,
                     });
                 }
             } else {
@@ -202,7 +204,10 @@ fn step(feed: &mut Feed, u: &Value) {
                 let text = std::mem::take(&mut feed.partial);
                 let text = text.trim_end();
                 if !text.is_empty() {
-                    feed.push_item(Item::Text { text: text.into() });
+                    feed.push_item(Item::Text {
+                        text: text.into(),
+                        scope_id: None,
+                    });
                 }
             }
         }
@@ -252,6 +257,8 @@ fn step(feed: &mut Feed, u: &Value) {
                 substeps: Vec::new(),
                 subagent_status: None,
                 subagent_task_id: None,
+                output_blob: None,
+                scope_id: None,
             };
             feed.upsert_tool(&id, call);
         }

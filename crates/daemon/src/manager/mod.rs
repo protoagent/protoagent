@@ -937,6 +937,46 @@ impl Manager {
 
     pub fn session_write(&self, name: &str, data: &[u8]) -> anyhow::Result<()> {
         let (s, child) = self.running_child(name)?;
+        if s.headless && s.driver_mailbox.is_some() {
+            let raw = std::str::from_utf8(data).unwrap_or_default().trim();
+            let text = if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+                match v.get("message").and_then(|m| m.get("content")) {
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    Some(serde_json::Value::Array(blocks)) => {
+                        let mut parts = Vec::new();
+                        for b in blocks {
+                            match b.get("type").and_then(serde_json::Value::as_str) {
+                                Some("text") => {
+                                    if let Some(t) =
+                                        b.get("text").and_then(serde_json::Value::as_str)
+                                    {
+                                        parts.push(t.to_string());
+                                    }
+                                }
+                                Some("image") => {
+                                    anyhow::bail!(
+                                        "inline image blocks are not accepted on session_write for ACP/RPC sessions; use session_prompt with blob_put"
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        parts.join("\n")
+                    }
+                    _ => v
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| raw.to_string()),
+                }
+            } else {
+                raw.to_string()
+            };
+            if text.is_empty() {
+                return Ok(());
+            }
+            return self.session_prompt(name, text, Vec::new());
+        }
         let room = child.reserve_input(data.len())?;
         let turn_changed = s.user_input(data);
         room.send(data)?;
@@ -972,8 +1012,19 @@ impl Manager {
             }
             mb.push_command(protoagent_core::driver::DriverCommand::Prompt { text, images })
                 .map_err(anyhow::Error::new)
+        } else if images.is_empty() {
+            let line = s.kind.headless_user_message(&text);
+            let bytes = line.as_bytes();
+            let room = child.reserve_input(bytes.len())?;
+            let turn_changed = s.user_input(bytes);
+            room.send(bytes)?;
+            s.queue_echo(bytes);
+            if turn_changed {
+                self.reg.notify();
+            }
+            Ok(())
         } else {
-            anyhow::bail!("session \"{name}\" does not use an ACP/RPC driver");
+            anyhow::bail!("session \"{name}\" does not use an ACP/RPC driver for image blobs");
         }
     }
 
@@ -1201,6 +1252,13 @@ impl Manager {
     pub fn signal(&self, name: &str, sig: i32) -> anyhow::Result<()> {
         let (s, child) = self.running_child(name)?;
         if s.status() == Status::Running {
+            if sig == libc::SIGINT {
+                if let Some(mb) = &s.driver_mailbox {
+                    mb.push_command(protoagent_core::driver::DriverCommand::Cancel)
+                        .map_err(anyhow::Error::new)?;
+                    return Ok(());
+                }
+            }
             let _ = nix::sys::signal::killpg(
                 nix::unistd::Pid::from_raw(child.pid),
                 nix::sys::signal::Signal::try_from(sig).unwrap_or(nix::sys::signal::SIGTERM),

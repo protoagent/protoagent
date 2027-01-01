@@ -29,6 +29,7 @@ fn step(id: &str, kind: StepKind) -> Step {
         cacheable: false,
         holdout_dir: None,
         node: None,
+        required_mcp_transports: Vec::new(),
     }
 }
 
@@ -1481,6 +1482,7 @@ fn parallel_group_fans_out_waits_for_join_and_aggregates_handoffs_and_findings()
         cacheable: false,
         holdout_dir: None,
         node: None,
+        required_mcp_transports: Vec::new(),
     };
     let r = new_run(vec![a0, a1, fix]);
     let (r, acts) = next(&r, &Event::Recover);

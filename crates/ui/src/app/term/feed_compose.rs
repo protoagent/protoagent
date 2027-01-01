@@ -326,15 +326,49 @@ impl App {
                 Task::none()
             }
             TermMsg::FeedSend(session) => {
-                // each agent reads its own message line (`AgentKind::headless_user_message`)
-                let kind = self
+                // Route by the profile's declared transport (not `feed.capabilities`, which is
+                // absent before `Init` or after tail truncation).
+                let (kind, profile_is_acp) = self
                     .find(&session)
-                    .map_or(protoagent_core::agent::AgentKind::Claude, |(p, a)| {
-                        p.resolved_kind(a)
-                    });
+                    .map(|(p, a)| {
+                        let k = p.resolved_kind(a);
+                        let prof_acp = protoagent_core::profiles::Profile::builtin(&a.agent)
+                            .and_then(|prof| prof.acp)
+                            .is_some_and(|c| {
+                                c.transport
+                                    != protoagent_protocol::agent::HeadlessTransport::StreamJson
+                            })
+                            || k.config_client_name() == "acp";
+                        (k, prof_acp)
+                    })
+                    .unwrap_or((protoagent_core::agent::AgentKind::Claude, false));
                 let Some(t) = self.ws.terms.get_mut(&session) else {
                     return Task::none();
                 };
+                let (feed_has_caps, feed_caps_supports_images) = {
+                    let s = t.shared.lock().unwrap();
+                    let f = s.feed.lock().unwrap();
+                    (
+                        f.feed().capabilities.is_some(),
+                        f.feed().capabilities.as_ref().map(|c| c.supports_images),
+                    )
+                };
+                let is_acp = profile_is_acp || feed_has_caps;
+                let has_inline_img = t.attachments.iter().any(|att| {
+                    matches!(
+                        att.payload,
+                        crate::workspace::AttachmentPayload::Inline { .. }
+                    )
+                });
+                // Check capability BEFORE taking draft/attachments or pushing a queued bubble.
+                if is_acp && has_inline_img && feed_caps_supports_images == Some(false) {
+                    self.push_event(
+                        "error: agent does not support image attachments",
+                        Some(session),
+                    );
+                    return Task::none();
+                }
+                let saved_attachments = t.attachments.clone();
                 let text = t.take_draft();
                 let attachments = std::mem::take(&mut t.attachments);
                 t.history_idx = None;
@@ -380,12 +414,35 @@ impl App {
                         format!("[{total_count} files]")
                     };
                     t.next_queued_id += 1;
+                    let queued_id = t.next_queued_id;
                     t.queued.push(crate::workspace::QueuedMessage {
-                        id: t.next_queued_id,
+                        id: queued_id,
                         text: queued_label,
                         at: f.feed().items.len(),
                     });
                     drop(f);
+                    if is_acp {
+                        let uploaded = std::mem::take(&mut t.uploaded_blobs);
+                        let legacy_fallback = inline_imgs
+                            .is_empty()
+                            .then(|| kind.headless_user_message(&send_text));
+                        let pending = crate::workspace::PendingPrompt {
+                            text: send_text,
+                            draft: text,
+                            attachments: saved_attachments,
+                            inline_imgs,
+                            uploaded,
+                            legacy_fallback,
+                            queued_id,
+                        };
+                        if t.prompt_in_flight {
+                            t.pending_prompts.push_back(pending);
+                            return Task::none();
+                        }
+                        t.prompt_in_flight = true;
+                        t.in_flight_prompt = Some(pending.clone());
+                        return super::feed_control::dispatch_acp_prompt(session, pending);
+                    }
                     let line = kind.headless_user_message_with_images(&send_text, &inline_imgs);
                     term_cmd(&session, TermCmd::Send(line.into_bytes()));
                 }

@@ -317,9 +317,17 @@ pub enum Item {
         attachments: Vec<UserAttachment>,
     },
     /// Assistant text; consecutive text blocks of one message stay separate items.
-    Text { text: String },
+    Text {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope_id: Option<String>,
+    },
     /// Assistant thinking that the CLI did not redact (it often sends it empty: skipped).
-    Thinking { text: String },
+    Thinking {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope_id: Option<String>,
+    },
     /// A tool call; `result` is `None` while it runs.
     Tool {
         id: String,
@@ -341,6 +349,12 @@ pub enum Item {
         /// Background agent/task identifier (`agentId` / `task_id`) matched against notifications.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subagent_task_id: Option<String>,
+        /// Spilled full tool output blob reference when output exceeded inline limit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_blob: Option<protoagent_protocol::BlobRef>,
+        /// Optional subagent scope ID (`None` for the root session).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope_id: Option<String>,
     },
     /// A `can_use_tool` question from the CLI.
     Permission {
@@ -364,6 +378,8 @@ pub enum Item {
         request_id: String,
         message: String,
         schema: Value,
+        #[serde(default)]
+        resolved: bool,
     },
     /// Authentication prompt surfaced when an ACP/RPC agent requires login.
     AuthRequired {
@@ -372,14 +388,26 @@ pub enum Item {
         auth_methods: Vec<protoagent_protocol::events::AuthMethod>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         terminal_cmd: Option<String>,
+        #[serde(default)]
+        resolved: bool,
     },
-    /// The end of a turn: its cost so far and, if it failed, the result subtype.
+    /// The end of a turn: its cost so far, optional failure message, and canonical error kind.
     TurnEnd {
         cost_usd: f64,
         error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_kind: Option<protoagent_protocol::events::TurnErrorKind>,
     },
     /// A line about the session itself: the context compacted, an API call retried.
     Notice { text: String },
+    /// Lossless vendor extension event routed through `ExtCardRenderer` or `FallbackExtCard`.
+    Ext {
+        namespace: String,
+        kind: String,
+        payload: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope_id: Option<String>,
+    },
     /// An event type this parser does not know, kept raw.
     Unknown(String),
 }
@@ -538,6 +566,12 @@ struct FeedIndex {
     /// Monotonically incremented whenever [`Feed::items`] is mutated (pushed, updated in place,
     /// drained, or replaced by a snapshot). Ignored by `PartialEq` and `serde`.
     items_rev: u64,
+    /// Set when `FeedReset` or `TurnReplace` invalidates indices even if a replay grows `items`
+    /// back to the same or larger length within the same chunk.
+    reset_dirty: bool,
+    /// Item indices mutated in place (e.g. `TextDelta` appending to an existing `Item::Text`)
+    /// since the last [`Feed::take_invalidation`] call.
+    mutated_indices: Vec<usize>,
 }
 
 impl PartialEq for FeedIndex {
@@ -573,6 +607,21 @@ pub struct Feed {
     /// ghost next-turn prompt suggestion from `--prompt-suggestions`, cleared on next user turn
     #[serde(default)]
     pub prompt_suggestion: Option<String>,
+    /// Typed capabilities advertised by `CanonicalEvent::Init` (drives UI controls directly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<protoagent_protocol::events::SessionCapabilities>,
+    /// Normalized ACP/RPC config options (`model`, `mode`, `thought_level`, etc.).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_options: Vec<protoagent_protocol::events::NormalizedConfigOption>,
+    /// Slash commands advertised by `CanonicalEvent::CommandsUpdate`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acp_commands: Vec<protoagent_protocol::events::SlashCommandInfo>,
+    /// Latest normalized token/cache/cost telemetry from `CanonicalEvent::Usage` or `TurnEnd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<protoagent_protocol::events::TokenUsage>,
+    /// Active subagent scopes `(subagent_id, state)` from `CanonicalEvent::SubagentScope`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_scopes: Vec<(String, String)>,
     #[serde(skip)]
     index: FeedIndex,
 }
@@ -587,6 +636,26 @@ impl Feed {
 
     pub(crate) fn bump_items_rev(&mut self) {
         self.index.items_rev = self.index.items_rev.wrapping_add(1);
+    }
+
+    pub(crate) fn mark_reset(&mut self) {
+        self.index.reset_dirty = true;
+        self.index.mutated_indices.clear();
+        self.bump_items_rev();
+    }
+
+    pub(crate) fn mark_item_mutated(&mut self, idx: usize) {
+        if !self.index.reset_dirty && self.index.mutated_indices.last() != Some(&idx) {
+            self.index.mutated_indices.push(idx);
+        }
+        self.bump_items_rev();
+    }
+
+    /// Drains per-event cache invalidation signals accumulated since the previous call.
+    pub fn take_invalidation(&mut self) -> (bool, Vec<usize>) {
+        let reset = std::mem::take(&mut self.index.reset_dirty);
+        let mutated = std::mem::take(&mut self.index.mutated_indices);
+        (reset, mutated)
     }
 
     /// A feed of a whole log.
@@ -751,9 +820,11 @@ impl Feed {
                     let item = match b["type"].as_str() {
                         Some("text") => Item::Text {
                             text: s(&b["text"]),
+                            scope_id: None,
                         },
                         Some("thinking") if !s(&b["thinking"]).is_empty() => Item::Thinking {
                             text: s(&b["thinking"]),
+                            scope_id: None,
                         },
                         Some("tool_use") => {
                             let name = s(&b["name"]);
@@ -769,6 +840,8 @@ impl Feed {
                                 substeps: Vec::new(),
                                 subagent_status: None,
                                 subagent_task_id: None,
+                                output_blob: None,
+                                scope_id: None,
                             }
                         }
                         _ => continue,
@@ -940,6 +1013,7 @@ impl Feed {
                 self.push_item(Item::TurnEnd {
                     cost_usd: ev["total_cost_usd"].as_f64().unwrap_or(0.0),
                     error: (sub != "success").then_some(sub),
+                    error_kind: None,
                 });
             }
             "system" if ev["subtype"] == "task_notification" => {
@@ -1484,6 +1558,11 @@ impl Stream {
     /// Monotonic revision of [`Feed::items`] on the underlying feed.
     pub fn items_rev(&self) -> u64 {
         self.feed.items_rev()
+    }
+
+    /// Drains per-event cache invalidation signals from the underlying feed.
+    pub fn take_invalidation(&mut self) -> (bool, Vec<usize>) {
+        self.feed.take_invalidation()
     }
 
     /// Folds `data` in. Only lines that start as a JSON object are parsed, so a terminal's

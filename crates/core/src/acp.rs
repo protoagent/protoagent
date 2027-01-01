@@ -103,6 +103,9 @@ pub struct AcpProfileCfg {
     /// True for CLIs that silently drop `mcpServers` in `session/new` (e.g. Cline 3.0.77).
     #[serde(default)]
     pub drops_mcp_servers: bool,
+    /// Optional minimum CLI version required for ACP support (e.g. `"2026.12"` for `cursor-agent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_cli_version: Option<String>,
 }
 
 impl Default for AcpProfileCfg {
@@ -122,6 +125,7 @@ impl Default for AcpProfileCfg {
             enable_terminal_callbacks: false,
             intents: ModelIntentMap::default(),
             drops_mcp_servers: false,
+            min_cli_version: None,
         }
     }
 }

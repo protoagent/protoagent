@@ -139,7 +139,7 @@ const RECONNECT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 // Wake the UI at most once per FRAME (~60 window rebuilds/sec under heavy output, not per chunk);
 // the first chunk after idle (key echo) is sent immediately.
-const FRAME: std::time::Duration = std::time::Duration::from_millis(16);
+const FRAME: std::time::Duration = crate::app::term::feed_strategy::ACP_COALESCE_INTERVAL;
 
 /// Idle wait of a worker with nothing to do. A closed pane wakes it at once: the
 /// subscription's `Unregister` guard drops the command sender.
@@ -372,24 +372,47 @@ struct Worker {
 fn prewarm_feed_md(shared: &Mutex<TermShared>) {
     let feed = {
         let s = shared.lock().unwrap();
-        if s.feed_view == Some(false) {
+        let mut hidden_rev = 0u64;
+        if s.feed_view == Some(false)
+            || !crate::app::term::feed_strategy::AcpFeedStrategy::should_rebuild_on_update(
+                s.visible,
+                &mut hidden_rev,
+            )
+        {
             return;
         }
         Arc::clone(&s.feed)
     };
     let (gen, skip, visible, md_misses) = {
         let mut f = feed.lock().unwrap();
+        let is_acp = f.feed().capabilities.is_some();
         let (skip, visible) = f.visible_items(termw::FEED_CACHE_WINDOW);
         let gen = f.gen();
-        let md_misses: Vec<usize> = visible
-            .iter()
-            .enumerate()
-            .filter_map(|(offset, it)| {
-                let idx = skip + offset;
-                (matches!(it, protoagent_core::feed::Item::Text { .. }) && !f.md.contains_key(&idx))
+        let md_misses: Vec<usize> = {
+            let mut misses: Vec<usize> = visible
+                .iter()
+                .enumerate()
+                .filter_map(|(offset, it)| {
+                    let idx = skip + offset;
+                    (matches!(it, protoagent_core::feed::Item::Text { .. })
+                        && !f.md.contains_key(&idx))
                     .then_some(idx)
-            })
-            .collect();
+                })
+                .collect();
+            if is_acp {
+                if let Some(active) =
+                    crate::app::term::feed_strategy::AcpFeedStrategy::active_markdown_target(
+                        &visible,
+                    )
+                    .map(|offset| skip + offset)
+                {
+                    if let Some(pos) = misses.iter().position(|&idx| idx == active) {
+                        misses.swap(0, pos);
+                    }
+                }
+            }
+            misses
+        };
         (gen, skip, visible, md_misses)
     };
     if md_misses.is_empty() {
@@ -398,7 +421,7 @@ fn prewarm_feed_md(shared: &Mutex<TermShared>) {
     let parsed: Vec<(usize, Arc<termw::CachedMd>)> = md_misses
         .into_iter()
         .filter_map(|idx| {
-            let protoagent_core::feed::Item::Text { text } = visible.get(idx - skip)? else {
+            let protoagent_core::feed::Item::Text { text, .. } = visible.get(idx - skip)? else {
                 return None;
             };
             let md = Arc::new(termw::CachedMd::parse_with(

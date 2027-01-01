@@ -73,6 +73,118 @@ pub enum Need<'a> {
     Run(&'a str),
 }
 
+/// Specific attention reason routed into the fleet-wide `NeedItem` inbox (`O4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NeedReason {
+    PermissionRequest,
+    ElicitationRequest,
+    AuthRequired,
+    LoopAborted,
+    BudgetExceeded,
+    Gate,
+    Paused,
+    Other,
+}
+
+impl NeedReason {
+    /// Human-readable badge label for the attention inbox.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PermissionRequest => "permission",
+            Self::ElicitationRequest => "elicitation",
+            Self::AuthRequired => "auth required",
+            Self::LoopAborted => "loop aborted",
+            Self::BudgetExceeded => "budget exceeded",
+            Self::Gate => "gate",
+            Self::Paused => "paused",
+            Self::Other => "needs attention",
+        }
+    }
+
+    /// Default attention state for this reason.
+    pub fn state(self) -> SessionState {
+        match self {
+            Self::PermissionRequest
+            | Self::ElicitationRequest
+            | Self::AuthRequired
+            | Self::Gate => SessionState::Waiting,
+            Self::LoopAborted | Self::BudgetExceeded | Self::Paused => SessionState::Error,
+            Self::Other => SessionState::Waiting,
+        }
+    }
+}
+
+/// Enriched fleet-wide attention entry combining target, urgency state, reason, and timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NeedItem<'a> {
+    pub need: Need<'a>,
+    pub state: SessionState,
+    pub reason: NeedReason,
+    pub since: &'a str,
+}
+
+/// Routes the 5 canonical ACP attention events into [`NeedItem`] inbox reasons.
+pub fn need_reason_for_event(
+    event: &protoagent_protocol::events::CanonicalEvent,
+) -> Option<(NeedReason, SessionState)> {
+    use protoagent_protocol::events::{CanonicalEvent, TurnErrorKind};
+    let reason = match event {
+        CanonicalEvent::PermissionRequest { .. } => NeedReason::PermissionRequest,
+        CanonicalEvent::ElicitationRequest { .. } => NeedReason::ElicitationRequest,
+        CanonicalEvent::AuthRequired { .. } => NeedReason::AuthRequired,
+        CanonicalEvent::TurnEnd {
+            error_kind: Some(TurnErrorKind::LoopAborted),
+            ..
+        } => NeedReason::LoopAborted,
+        CanonicalEvent::TurnEnd {
+            error_kind: Some(TurnErrorKind::BudgetExceeded),
+            ..
+        } => NeedReason::BudgetExceeded,
+        _ => return None,
+    };
+    Some((reason, reason.state()))
+}
+
+/// Maps a pipeline run's active attention condition to a [`NeedReason`].
+pub fn need_reason_for_run(run: &Run) -> Option<NeedReason> {
+    match (run.state, run.steps.get(run.cursor).map(|s| &s.state)) {
+        (RunState::Running, Some(StepState::Gate { .. })) => Some(NeedReason::Gate),
+        (RunState::Paused, _) => Some(NeedReason::Paused),
+        _ => None,
+    }
+}
+
+/// Builds enriched [`NeedItem`] entries for the fleet-wide attention inbox (`O4`).
+pub fn needs_me_items<'a>(
+    sessions: &[(&'a str, SessionState, &'a str)],
+    runs: &'a [Run],
+    seen: &BTreeMap<String, String>,
+    session_reasons: &BTreeMap<&'a str, NeedReason>,
+) -> Vec<NeedItem<'a>> {
+    needs_me(sessions, runs, seen)
+        .into_iter()
+        .map(|(need, state, since)| {
+            let reason = match need {
+                Need::Session(id) => session_reasons
+                    .get(id)
+                    .copied()
+                    .unwrap_or(NeedReason::Other),
+                Need::Run(id) => runs
+                    .iter()
+                    .find(|r| r.id == id)
+                    .and_then(need_reason_for_run)
+                    .unwrap_or(NeedReason::Other),
+            };
+            NeedItem {
+                need,
+                state,
+                reason,
+                since,
+            }
+        })
+        .collect()
+}
+
 /// A run's attention state and since when: at a gate it waits, paused it is an error.
 pub fn run_need(run: &Run) -> Option<(SessionState, &str)> {
     match (run.state, run.steps.get(run.cursor).map(|s| &s.state)) {
@@ -355,5 +467,81 @@ mod tests {
             ("Review required", Some(("Review", "R")))
         );
         assert_eq!(PrState::Merged.action(), None);
+    }
+
+    #[test]
+    fn need_item_routes_all_five_acp_attention_events() {
+        use protoagent_protocol::events::{CanonicalEvent, TurnErrorKind};
+        let cases = [
+            (
+                CanonicalEvent::PermissionRequest {
+                    request_id: "p1".into(),
+                    tool_call_id: "t1".into(),
+                    title: "Edit".into(),
+                    kind: "edit".into(),
+                    input: serde_json::Value::Null,
+                    patch: None,
+                    patch_blob: None,
+                    options: vec![],
+                },
+                NeedReason::PermissionRequest,
+                Waiting,
+            ),
+            (
+                CanonicalEvent::ElicitationRequest {
+                    request_id: "e1".into(),
+                    message: "Name?".into(),
+                    schema: serde_json::Value::Null,
+                },
+                NeedReason::ElicitationRequest,
+                Waiting,
+            ),
+            (
+                CanonicalEvent::AuthRequired {
+                    message: "Login".into(),
+                    auth_methods: vec![],
+                    terminal_cmd: None,
+                },
+                NeedReason::AuthRequired,
+                Waiting,
+            ),
+            (
+                CanonicalEvent::TurnEnd {
+                    stop_reason: "abort".into(),
+                    error: Some("loop".into()),
+                    error_kind: Some(TurnErrorKind::LoopAborted),
+                    usage: None,
+                },
+                NeedReason::LoopAborted,
+                Error,
+            ),
+            (
+                CanonicalEvent::TurnEnd {
+                    stop_reason: "budget".into(),
+                    error: Some("max_usd".into()),
+                    error_kind: Some(TurnErrorKind::BudgetExceeded),
+                    usage: None,
+                },
+                NeedReason::BudgetExceeded,
+                Error,
+            ),
+        ];
+        for (ev, want_reason, want_state) in cases {
+            assert_eq!(need_reason_for_event(&ev), Some((want_reason, want_state)));
+        }
+        assert_eq!(
+            need_reason_for_event(&CanonicalEvent::Notice {
+                severity: "info".into(),
+                message: "ok".into(),
+            }),
+            None
+        );
+
+        let mut reasons = BTreeMap::new();
+        reasons.insert("s1", NeedReason::LoopAborted);
+        let items = needs_me_items(&[("s1", Error, "t0")], &[], &BTreeMap::new(), &reasons);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].reason, NeedReason::LoopAborted);
+        assert_eq!(items[0].reason.label(), "loop aborted");
     }
 }

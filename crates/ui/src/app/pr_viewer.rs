@@ -554,8 +554,8 @@ impl App {
     }
 }
 
-/// Delivers `text` to either a headless stream-json session (`headless_user_message`) or a PTY
-/// session (`paste_bytes` + Enter).
+/// Delivers `text` to either a headless session (`session_prompt`, which the daemon routes to
+/// `DriverMailbox` for ACP/RPC or `stream-json` otherwise) or a PTY session (`paste_bytes` + Enter).
 fn deliver_to_session(
     d: &Daemon,
     sid: &str,
@@ -565,7 +565,7 @@ fn deliver_to_session(
     d.with_conn(|conn| {
         if let Some(kind) = headless_kind {
             let line = kind.headless_user_message(text);
-            conn.input(sid, line.as_bytes())?;
+            conn.session_prompt_or_fallback(sid, text, Vec::new(), Some(&line))?;
         } else {
             conn.input(sid, &paste_bytes(text, true))?;
             std::thread::sleep(std::time::Duration::from_millis(200));

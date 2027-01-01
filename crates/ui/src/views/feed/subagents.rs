@@ -381,6 +381,8 @@ mod tests {
             substeps,
             subagent_status: None,
             subagent_task_id: None,
+            output_blob: None,
+            scope_id: None,
         }
     }
 

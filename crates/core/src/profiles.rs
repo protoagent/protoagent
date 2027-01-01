@@ -122,6 +122,12 @@ sandbox_writable = [".local/share/opencode", ".config/opencode"]
 [detect]
 kind = "sqlite"
 db = "{opencode_db}"
+
+[acp]
+args = ["acp"]
+enable_fs_callbacks = false
+enable_terminal_callbacks = false
+client_meta = { "opencode/child-session-updates" = true }
 "#;
 
 pub const AGY_TOML: &str = r#"
@@ -138,6 +144,68 @@ AGY_CLI_OSC7501 = "on"
 [detect]
 kind = "agy"
 db = "{agy_db}"
+
+[acp]
+args = ["acp"]
+enable_fs_callbacks = false
+enable_terminal_callbacks = false
+"#;
+
+/// Google Gemini CLI (native ACP).
+pub const GEMINI_TOML: &str = r#"
+name = "gemini"
+description = "Gemini CLI (ACP)"
+family = "acp"
+launch = "gemini"
+sandbox_writable = [".gemini"]
+sandbox_env = ["GEMINI_API_KEY"]
+
+[detect]
+kind = "none"
+
+[acp]
+args = ["--acp"]
+enable_fs_callbacks = false
+enable_terminal_callbacks = false
+"#;
+
+/// Kimi Code CLI (native ACP). Note: `--auto` is Never Ask; `--yolo` is Ask When Needed.
+pub const KIMI_TOML: &str = r#"
+name = "kimi"
+description = "Kimi Code CLI (ACP)"
+family = "acp"
+launch = "kimi"
+sandbox_writable = [".kimi-code"]
+sandbox_env = ["MOONSHOT_API_KEY", "KIMI_API_KEY"]
+
+[detect]
+kind = "none"
+
+[acp]
+args = ["acp"]
+bypass_args = ["--auto"]
+steering_method = "_session/steering"
+enable_fs_callbacks = false
+enable_terminal_callbacks = false
+"#;
+
+/// Cursor Agent CLI (native ACP, requires cursor-agent >= 2026.12).
+pub const CURSOR_TOML: &str = r#"
+name = "cursor"
+description = "Cursor Agent CLI (ACP)"
+family = "acp"
+launch = "cursor-agent"
+sandbox_writable = [".cursor"]
+sandbox_env = ["CURSOR_API_KEY"]
+
+[detect]
+kind = "none"
+
+[acp]
+args = ["acp"]
+min_cli_version = "2026.12"
+enable_fs_callbacks = false
+enable_terminal_callbacks = false
 "#;
 
 /// OpenAI Codex CLI. Conversations are stored as rollout JSONL files under
@@ -179,7 +247,9 @@ kind = "none"
 "#;
 
 /// Profiles that exist without any `agents.d` file.
-pub const BUILTIN: [&str; 6] = ["claude", "agy", "codex", "opencode", "shell", "sh"];
+pub const BUILTIN: [&str; 9] = [
+    "claude", "agy", "codex", "opencode", "gemini", "kimi", "cursor", "shell", "sh",
+];
 
 /// Whether a user may pick this profile for a session or a role: `sh` only runs pipeline steps.
 pub fn pickable(p: &Profile) -> bool {
@@ -208,6 +278,9 @@ impl Profile {
             "agy" => AGY_TOML,
             "codex" => CODEX_TOML,
             "opencode" => OPENCODE_TOML,
+            "gemini" => GEMINI_TOML,
+            "kimi" => KIMI_TOML,
+            "cursor" => CURSOR_TOML,
             "shell" => SHELL_TOML,
             "sh" => SH_TOML,
             _ => return None,
@@ -599,5 +672,60 @@ kind = "none"
             vec![".custom", "/opt/custom-cache"]
         );
         assert_eq!(custom.sandbox_env, vec!["CUSTOM_AGENT_KEY"]);
+    }
+
+    #[test]
+    fn first_class_acp_profiles_enabled_with_wave_2a_defaults() {
+        let first_class = ["agy", "opencode", "gemini", "kimi", "cursor"];
+        for name in first_class {
+            let prof = Profile::builtin(name).expect("builtin first-class ACP profile");
+            prof.validate().expect("profile validates");
+            let acp = prof.acp.as_ref().expect("acp config present");
+            assert!(
+                !acp.enable_fs_callbacks,
+                "{name}: enable_fs_callbacks must be false in Wave 2A"
+            );
+            assert!(
+                !acp.enable_terminal_callbacks,
+                "{name}: enable_terminal_callbacks must be false in Wave 2A"
+            );
+            assert_eq!(
+                acp.transport,
+                protoagent_protocol::agent::HeadlessTransport::Acp,
+                "{name}: transport must be Acp"
+            );
+            assert!(!acp.args.is_empty(), "{name}: acp args must be non-empty");
+        }
+
+        let kimi = Profile::builtin("kimi").expect("kimi");
+        let kimi_acp = kimi.acp.as_ref().expect("kimi acp");
+        assert_eq!(kimi_acp.bypass_args, vec!["--auto"]);
+        assert_eq!(
+            kimi_acp.steering_method.as_deref(),
+            Some("_session/steering")
+        );
+
+        let cursor = Profile::builtin("cursor").expect("cursor");
+        assert_eq!(cursor.launch, "cursor-agent");
+        assert_eq!(cursor.family, Some(crate::agent::AgentKind::Acp));
+
+        let gemini = Profile::builtin("gemini").expect("gemini");
+        assert_eq!(gemini.acp.as_ref().expect("gemini acp").args, vec!["--acp"]);
+        assert_eq!(gemini.family, Some(crate::agent::AgentKind::Acp));
+
+        let opencode = Profile::builtin("opencode").expect("opencode");
+        let oc_meta = opencode
+            .acp
+            .as_ref()
+            .expect("opencode acp")
+            .client_meta
+            .as_ref()
+            .expect("opencode client_meta");
+        assert_eq!(
+            oc_meta
+                .get("opencode/child-session-updates")
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
     }
 }

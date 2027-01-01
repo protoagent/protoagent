@@ -21,12 +21,15 @@ fn node_config_returns_clients_and_user_configs_over_socket() {
         .expect("daemon advertises cap::NODE_CONFIG");
     assert!(!cfg.home.is_empty());
     let ids: Vec<&str> = cfg.clients.iter().map(|c| c.id.as_str()).collect();
-    assert_eq!(ids, ["claude", "agy", "codex", "opencode", "shell"]);
+    assert_eq!(
+        ids,
+        ["claude", "agy", "codex", "opencode", "gemini", "kimi", "cursor", "shell"]
+    );
 
     // Explicit refresh re-probes cleanly and returns the same client roster.
     let refreshed = node_config(&mut conn, true)
         .expect("refresh node_config RPC succeeds")
         .expect("daemon advertises cap::NODE_CONFIG");
-    assert_eq!(refreshed.clients.len(), 5);
+    assert_eq!(refreshed.clients.len(), 8);
     assert!(refreshed.clients.iter().any(|c| c.id == "shell"));
 }

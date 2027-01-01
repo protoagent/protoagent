@@ -572,17 +572,24 @@ impl Connection {
 
     /// Sends a structured prompt (with optional blob-referenced images) to an ACP/RPC session.
     ///
-    /// Falls back to raw [`Self::input`] on older daemons that do not know `session_prompt` when
-    /// no image blobs are attached; otherwise returns an unsupported error.
-    pub fn session_prompt(
+    /// Falls back to `legacy_fallback` (or raw `text`) via [`Self::input`] on older daemons that
+    /// lack `cap::ACP`, return `is_unknown_request`, or return `ERR_UNSUPPORTED` when no image
+    /// blobs are attached; otherwise returns an unsupported error.
+    pub fn session_prompt_or_fallback(
         &mut self,
         name: &str,
         text: &str,
         images: Vec<super::BlobRef>,
+        legacy_fallback: Option<&str>,
     ) -> Result<()> {
+        let is_unsupported = |e: &anyhow::Error| {
+            e.downcast_ref::<super::DaemonError>()
+                .and_then(|d| d.code.as_deref())
+                == Some(super::ERR_UNSUPPORTED)
+        };
         if self.lacks(super::cap::ACP) {
             if images.is_empty() {
-                return self.input(name, text.as_bytes());
+                return self.input(name, legacy_fallback.unwrap_or(text).as_bytes());
             }
             return Err(anyhow::Error::new(super::DaemonError {
                 code: Some(super::ERR_UNSUPPORTED.into()),
@@ -596,8 +603,10 @@ impl Connection {
         };
         match self.call_ok(&req) {
             Ok(()) => Ok(()),
-            Err(e) if super::is_unknown_request(&e) && images.is_empty() => {
-                self.input(name, text.as_bytes())
+            Err(e)
+                if (super::is_unknown_request(&e) || is_unsupported(&e)) && images.is_empty() =>
+            {
+                self.input(name, legacy_fallback.unwrap_or(text).as_bytes())
             }
             Err(e) if super::is_unknown_request(&e) => {
                 Err(anyhow::Error::new(super::DaemonError {
@@ -607,6 +616,19 @@ impl Connection {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Sends a structured prompt (with optional blob-referenced images) to an ACP/RPC session.
+    ///
+    /// Falls back to raw [`Self::input`] on older daemons that do not know `session_prompt` when
+    /// no image blobs are attached; otherwise returns an unsupported error.
+    pub fn session_prompt(
+        &mut self,
+        name: &str,
+        text: &str,
+        images: Vec<super::BlobRef>,
+    ) -> Result<()> {
+        self.session_prompt_or_fallback(name, text, images, None)
     }
 
     /// Uploads a base64-encoded blob (`<= 2 MiB` decoded) to a session's blob store.

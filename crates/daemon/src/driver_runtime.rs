@@ -2365,9 +2365,9 @@ mod tests {
         // Coalesced TextDelta ("hello") reached Feed directly in memory.
         let feed_guard = session.feed.lock().unwrap();
         let items = &feed_guard.as_ref().unwrap().feed.items;
-        assert!(items
-            .iter()
-            .any(|it| matches!(it, protoagent_core::feed::Item::Text { text } if text == "hello")));
+        assert!(items.iter().any(
+            |it| matches!(it, protoagent_core::feed::Item::Text { text, .. } if text == "hello")
+        ));
         drop(feed_guard);
 
         // Hub received a single broadcast batch for the coalesced envelopes.

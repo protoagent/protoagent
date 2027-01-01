@@ -470,6 +470,7 @@ pub(super) fn launch_body<'a>(
             protoagent_protocol::AgentCatalog,
         >,
     >,
+    node_clients: Option<&[protoagent_core::project_config::InstalledClient]>,
 ) -> Element<'a, Msg> {
     use crate::persist::LaunchOpts as O;
     use components::{label, Kind as Btn};
@@ -570,6 +571,7 @@ pub(super) fn launch_body<'a>(
         .font(theme::MONO)
         .into(),
     ))
+    .push(acp_profile_groups_view(agent, node_clients))
     .push(
         row![
             btn(
@@ -586,4 +588,145 @@ pub(super) fn launch_body<'a>(
         .align_y(Alignment::Center),
     )
     .into()
+}
+
+/// Partitioned ACP profiles for the Launch Modal: First-Class profiles first, Generic/Community
+/// profiles folded below, separated into installed vs missing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AcpProfileGroups {
+    pub first_class_installed: Vec<String>,
+    pub first_class_missing: Vec<String>,
+    pub generic_installed: Vec<String>,
+    pub generic_missing: Vec<String>,
+}
+
+/// Groups ACP profile names using `protoagent_core::pipeline::preflight::is_first_class_acp_profile`.
+pub(crate) fn group_acp_profiles(
+    profiles: &[String],
+    is_installed: impl Fn(&str) -> bool,
+) -> AcpProfileGroups {
+    let mut g = AcpProfileGroups::default();
+    for name in profiles {
+        let fc = protoagent_core::pipeline::preflight::is_first_class_acp_profile(name);
+        let inst = is_installed(name);
+        match (fc, inst) {
+            (true, true) => g.first_class_installed.push(name.clone()),
+            (true, false) => g.first_class_missing.push(name.clone()),
+            (false, true) => g.generic_installed.push(name.clone()),
+            (false, false) => g.generic_missing.push(name.clone()),
+        }
+    }
+    g
+}
+
+fn readiness_badge<'a>(label: &'static str) -> Element<'a, Msg> {
+    container(t(label, theme::T_CAP, FG_2))
+        .padding([theme::SP_XS, SP2])
+        .style(|_| components::surface(CANVAS, LINE_2, theme::R_PILL))
+        .into()
+}
+
+fn acp_status_pill<'a>(name: &str, status: &str, active: bool) -> Element<'a, Msg> {
+    let border = if active { FG_2 } else { LINE_2 };
+    container(
+        row![
+            t(
+                name.to_string(),
+                theme::T_CAP,
+                if active { FG } else { FG_2 }
+            ),
+            t(status.to_string(), theme::T_CAP, FG_3),
+        ]
+        .spacing(SP1)
+        .align_y(Alignment::Center),
+    )
+    .padding([theme::SP_XS, SP2])
+    .style(move |_| components::surface(CANVAS, border, theme::R_PILL))
+    .into()
+}
+
+fn acp_profile_groups_view<'a>(
+    active_agent: &str,
+    node_clients: Option<&[protoagent_core::project_config::InstalledClient]>,
+) -> Element<'a, Msg> {
+    use protoagent_core::pipeline::preflight::{
+        check_profile_readiness, is_first_class_acp_profile, ProfileReadiness,
+    };
+    let mut all_acp: Vec<String> = protoagent_core::profiles::BUILTIN
+        .iter()
+        .filter(|n| is_first_class_acp_profile(n))
+        .map(|n| (*n).to_string())
+        .collect();
+    if let Some(clients) = node_clients {
+        for c in clients {
+            if !all_acp.contains(&c.id) && c.id != "claude" && c.id != "codex" && c.id != "shell" {
+                all_acp.push(c.id.clone());
+            }
+        }
+    }
+    let Some(clients) = node_clients else {
+        return column![
+            components::label("ACP profiles · First-Class"),
+            row![
+                readiness_badge("Checking…"),
+                t(all_acp.join(", "), theme::T_CAP, FG_3),
+            ]
+            .spacing(SP2)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(SP1)
+        .into();
+    };
+    let groups = group_acp_profiles(&all_acp, |name| {
+        clients
+            .iter()
+            .find(|c| c.id == name)
+            .is_some_and(|c| c.installed)
+    });
+    let mut col = column![components::label("ACP profiles · First-Class")].spacing(SP1);
+    if !groups.first_class_installed.is_empty() {
+        let mut row_inst = row![].spacing(SP1).align_y(Alignment::Center);
+        for name in &groups.first_class_installed {
+            let client = clients.iter().find(|c| c.id == *name);
+            let status = protoagent_core::profiles::Profile::builtin(name)
+                .map(|prof| {
+                    let installed = client.is_some_and(|c| c.installed);
+                    let ver = client.and_then(|c| c.version.as_deref());
+                    check_profile_readiness(&prof, installed, ver, |k| {
+                        std::env::var_os(k).is_some_and(|v| !v.is_empty())
+                    })
+                    .label()
+                })
+                .unwrap_or(ProfileReadiness::Ready.label());
+            row_inst = row_inst.push(acp_status_pill(name, status, name == active_agent));
+        }
+        col = col.push(row_inst.wrap().vertical_spacing(SP1));
+    }
+    if !groups.first_class_missing.is_empty() {
+        let missing = groups.first_class_missing.join(", ");
+        col = col.push(
+            row![
+                readiness_badge("Not installed"),
+                t(missing, theme::T_CAP, FG_3),
+            ]
+            .spacing(SP2)
+            .align_y(Alignment::Center),
+        );
+    }
+    if !groups.generic_installed.is_empty() || !groups.generic_missing.is_empty() {
+        let total = groups.generic_installed.len() + groups.generic_missing.len();
+        let names = groups
+            .generic_installed
+            .iter()
+            .chain(groups.generic_missing.iter())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        col = col.push(t(
+            format!("Generic / Community ACP ({total}) — {names}"),
+            theme::T_CAP,
+            FG_3,
+        ));
+    }
+    col.into()
 }

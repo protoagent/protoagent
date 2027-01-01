@@ -98,6 +98,12 @@ pub enum RunMsg {
     OverTab(OverTab),
     /// Switch between live formatted feed and raw JSON tail on a headless run step.
     RawView(bool),
+    /// Human Takeover on a headless pipeline step: attach to live `feed_pane` or open in terminal.
+    Takeover {
+        project: ProjectKey,
+        run: String,
+        open_terminal: bool,
+    },
     /// Toggle inline New run composer drawer on the run screen (`prefill` replaces task editor).
     ToggleNewRun {
         prefill: Option<String>,
@@ -1195,6 +1201,11 @@ impl App {
                     Task::none()
                 }
             }
+            RunMsg::Takeover {
+                project,
+                run,
+                open_terminal,
+            } => self.handle_run_takeover(project, run, open_terminal),
             RunMsg::ToggleNewRun { prefill } => {
                 if let Some(text) = prefill {
                     self.runs.new_run_open = true;
@@ -1662,7 +1673,7 @@ impl App {
         self.runs.preview_issues = self.preview_issues(project);
     }
 
-    /// Preflight diagnostics of the picked step. Looks at `PATH`: never from `view()`.
+    /// Preflight diagnostics of the picked step using cached `node_configs` (never blocks UI thread).
     fn preview_issues(&self, project: &ProjectKey) -> Vec<String> {
         let shown = self.runs.preview_sel.zip(self.preview_spec(project));
         let Some((i, (p, _, spec))) = shown else {
@@ -1672,11 +1683,88 @@ impl App {
             return Vec::new();
         };
         let profiles = known_profiles(p);
-        protoagent_core::pipeline::preflight::check_pipeline(spec, &p.roles, &profiles)
-            .into_iter()
-            .filter(|issue| issue.step == step.id)
-            .map(|issue| issue.message)
-            .collect()
+        let clients = match self.fl.node_configs.get(&project.node) {
+            Some(crate::app::NodeConfigStatus::Loaded(cfg)) => Some(cfg.clients.as_slice()),
+            _ => None,
+        };
+        protoagent_core::pipeline::preflight::check_pipeline_with(
+            spec,
+            &p.roles,
+            &profiles,
+            |bin| {
+                clients
+                    .and_then(|list| {
+                        list.iter()
+                            .find(|c| {
+                                c.binary_path
+                                    .as_deref()
+                                    .and_then(|path| std::path::Path::new(path).file_name())
+                                    .and_then(|n| n.to_str())
+                                    == Some(bin)
+                                    || c.id == bin
+                            })
+                            .map(|c| c.installed)
+                    })
+                    .unwrap_or_else(|| {
+                        if project.node.is_local() {
+                            protoagent_sys::find_in_path(bin).is_some()
+                        } else {
+                            true
+                        }
+                    })
+            },
+            |bin| {
+                clients.and_then(|list| {
+                    list.iter()
+                        .find(|c| {
+                            c.binary_path
+                                .as_deref()
+                                .and_then(|path| std::path::Path::new(path).file_name())
+                                .and_then(|n| n.to_str())
+                                == Some(bin)
+                                || c.id == bin
+                        })
+                        .and_then(|c| c.version.clone())
+                })
+            },
+            |var| std::env::var_os(var).is_some_and(|v| !v.is_empty()),
+        )
+        .into_iter()
+        .filter(|issue| issue.step == step.id)
+        .map(|issue| issue.message)
+        .collect()
+    }
+
+    /// Attaches a human directly to a headless pipeline step's live `feed_pane` or opens its
+    /// session in a full terminal tab.
+    fn handle_run_takeover(
+        &mut self,
+        project: ProjectKey,
+        run_id: String,
+        open_terminal: bool,
+    ) -> Task<Msg> {
+        let Some(p) = self.states.get(&project) else {
+            return Task::none();
+        };
+        let Some(r) = p.runs.iter().find(|r| r.id == run_id) else {
+            return Task::none();
+        };
+        let cursor = r.cursor;
+        let session_id =
+            protoagent_ui_lib::pipeline_view::step_session(r, cursor).map(str::to_string);
+        self.runs.sel = Some(cursor);
+        if !open_terminal {
+            self.runs.raw_view = false;
+            self.screen = Screen::Run(project, run_id);
+            return Task::none();
+        }
+        if let Some(sid) = session_id {
+            return self.update(Msg::Session(SessionMsg::OpenTerminal {
+                project: project.clone(),
+                session: project.session(&sid),
+            }));
+        }
+        Task::none()
     }
 
     /// Writes the inspector's changed fields into the TOML, unless it changed on the node since
@@ -2781,5 +2869,40 @@ mod tests {
         assert_eq!(app.runs.tail_key, key2);
         assert_eq!(app.runs.tail_tries, 1);
         assert!(app.runs.tail.1.is_empty(), "previous attempt tail cleared");
+    }
+
+    #[test]
+    fn runs_takeover_attaches_live_feed_or_opens_terminal() {
+        let mut app = App::default();
+        let mut run: protoagent_core::pipeline::Run = serde_json::from_str(include_str!(
+            "../../../core/tests/fixtures/pipeline/run-running.json"
+        ))
+        .expect("run-running.json parses");
+        run.id = "takeover-1".into();
+        let cursor = run.cursor;
+        let st = ProjectState {
+            path: "/proj".into(),
+            runs: vec![run],
+            ..Default::default()
+        };
+        let pk = st.key();
+        app.states.insert(pk.clone(), st);
+        app.runs.raw_view = true;
+
+        let _ = app.handle_runs(RunMsg::Takeover {
+            project: pk.clone(),
+            run: "takeover-1".into(),
+            open_terminal: false,
+        });
+        assert!(!app.runs.raw_view);
+        assert_eq!(app.runs.sel, Some(cursor));
+        assert_eq!(app.screen, Screen::Run(pk.clone(), "takeover-1".into()));
+
+        // Missing run is a safe no-op.
+        let _ = app.handle_runs(RunMsg::Takeover {
+            project: pk,
+            run: "does-not-exist".into(),
+            open_terminal: true,
+        });
     }
 }

@@ -399,7 +399,7 @@ fn acp_driver_v2_goose_auth_vibe_tick_auggie_numeric_and_races() {
         DriverAction::EmitFeed {
             event: CanonicalEvent::PermissionResolved { request_id, outcome },
             ..
-        } if request_id == "99" && outcome == "0"
+        } if request_id == "99" && outcome == "cancelled"
     )));
 
     // Auggie numeric optionId matched strictly by kind.
