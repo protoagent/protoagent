@@ -4,6 +4,19 @@
 use super::*;
 
 impl App {
+    /// Focused workspace session eligible for `SessionMsg::Close` (excludes tool/run tabs).
+    pub(in crate::app) fn focused_closeable_session(&self) -> Option<(ProjectKey, SessionKey)> {
+        let key = self.ws.focused_key()?;
+        if key.is_tool_tab() {
+            return None;
+        }
+        let project = self
+            .find(key)
+            .map(|(p, _)| p.key())
+            .or_else(|| self.ws.terms.get(key).map(|t| t.project.clone()))?;
+        Some((project, key.clone()))
+    }
+
     /// The message for a table action; None — nothing to do (no such session number).
     pub(in crate::app) fn action_msg(&self, h: Hit) -> Option<Msg> {
         match h.action {
@@ -68,6 +81,9 @@ impl App {
             Action::SplitRight => Some(Msg::Pane(PaneMsg::Split(Axis::Vertical))),
             Action::SplitDown => Some(Msg::Pane(PaneMsg::Split(Axis::Horizontal))),
             Action::ClosePane => Some(Msg::Pane(PaneMsg::Close(None))),
+            Action::CloseSession => self
+                .focused_closeable_session()
+                .map(|(project, session)| Msg::Session(SessionMsg::Close { project, session })),
             Action::TabNext => Some(Msg::Pane(PaneMsg::CycleTab(1))),
             Action::TabPrev => Some(Msg::Pane(PaneMsg::CycleTab(-1))),
             Action::FocusLeft => Some(Msg::Pane(PaneMsg::FocusAdjacent(Direction::Left))),

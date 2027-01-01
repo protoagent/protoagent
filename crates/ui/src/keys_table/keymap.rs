@@ -82,6 +82,7 @@ pub(super) fn mac_own(a: Action) -> Option<&'static [&'static str]> {
         SplitRight => &["Cmd+D"],
         SplitDown => &["Cmd+Shift+D"],
         ClosePane => &["Cmd+W"],
+        CloseSession => &["Cmd+Shift+W"],
         FocusLeft => &["Cmd+Alt+Left"],
         FocusRight => &["Cmd+Alt+Right"],
         FocusUp => &["Cmd+Alt+Up"],

@@ -134,7 +134,7 @@ impl App {
         })
     }
 
-    fn ensure_live_active_tab(&mut self, at: At) {
+    pub(in crate::app) fn ensure_live_active_tab(&mut self, at: At) {
         let fallback_live = self.ws.get(at).and_then(|grp| {
             let active_offline = grp
                 .tabs
