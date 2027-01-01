@@ -183,7 +183,7 @@ fn new_session_fleet() {
     check("new-session-fleet", &app);
 }
 
-/// The new-session dialog with live and offline fleet nodes for offline chip design variants.
+/// The new-session dialog with mixed live and offline fleet nodes.
 #[test]
 fn new_session_fleet_offline() {
     use protoagent_core::agent::AgentKind;
