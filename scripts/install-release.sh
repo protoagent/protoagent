@@ -129,12 +129,40 @@ if [ "$OS" = "Linux" ]; then
         echo "launch UI: protoagent-ui (or open 'protoagent' from your application menu)"
     fi
 else
-    # macOS: extract protoagent.app and symlink CLI onto PATH
+    # macOS: extract protoagent.app and symlink CLI onto PATH.
+    # When upgrading an existing bundle directory, swap Contents/ in place so the
+    # bundle keeps its inode and macOS Dock bookmarks stay valid.
     mkdir -p "$APPS_DIR" "${WORK}/unpack"
     ditto -x -k "${WORK}/${ASSET}" "${WORK}/unpack"
     APP="${APPS_DIR}/protoagent.app"
-    rm -rf "$APP"
-    mv "${WORK}/unpack/protoagent.app" "$APP"
+    if [ -d "$APP" ] && [ ! -L "$APP" ]; then
+        STAGED="${APPS_DIR}/.protoagent.app.contents-new.$$"
+        BACKUP="${APPS_DIR}/.protoagent.app.contents-old.$$"
+        rm -rf "$STAGED" "$BACKUP"
+        if ! mv "${WORK}/unpack/protoagent.app/Contents" "$STAGED" 2>/dev/null; then
+            if ! ditto "${WORK}/unpack/protoagent.app/Contents" "$STAGED"; then
+                rm -rf "$STAGED"
+                exit 1
+            fi
+        fi
+        if [ -e "${APP}/Contents" ] || [ -L "${APP}/Contents" ]; then
+            if ! mv "${APP}/Contents" "$BACKUP"; then
+                rm -rf "$STAGED"
+                exit 1
+            fi
+        fi
+        if ! mv "$STAGED" "${APP}/Contents"; then
+            if [ -e "$BACKUP" ] || [ -L "$BACKUP" ]; then
+                mv "$BACKUP" "${APP}/Contents" || true
+            fi
+            rm -rf "$STAGED"
+            exit 1
+        fi
+        rm -rf "$BACKUP"
+    else
+        rm -rf "$APP"
+        mv "${WORK}/unpack/protoagent.app" "$APP"
+    fi
     ln -sf "$APP/Contents/MacOS/protoagent" "$BIN/protoagent"
     LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
     [ -x "$LSREG" ] && "$LSREG" -f "$APP" || true
