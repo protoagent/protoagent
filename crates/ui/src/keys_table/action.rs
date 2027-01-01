@@ -117,6 +117,7 @@ actions! {
     SplitRight = "split_right",
     SplitDown = "split_down",
     ClosePane = "close_pane",
+    CloseSession = "close_session",
     TabNext = "tab_next",
     TabPrev = "tab_prev",
     FocusLeft = "focus_left",
@@ -171,6 +172,7 @@ impl Action {
             SplitRight => "split pane right",
             SplitDown => "split pane down",
             ClosePane => "close pane (agent keeps running)",
+            CloseSession => "close session (stop & hide to History)",
             TabNext => "next tab",
             TabPrev => "previous tab",
             FocusLeft => "focus pane on the left",
@@ -194,10 +196,9 @@ impl Action {
             NewTerminal | NewSession | Projects | Search | StartRun | KeySheet => Group::App,
             OpenSettings | ToggleRail | ToggleFiles | ZoomIn | ZoomOut | ZoomReset
             | WindowZoomIn | WindowZoomOut | WindowZoomReset => Group::Window,
-            SplitRight | SplitDown | ClosePane | TabNext | TabPrev | FocusLeft | FocusRight
-            | FocusUp | FocusDown | SessionNextGlobal | SessionPrevGlobal | Copy | Paste => {
-                Group::Panes
-            }
+            SplitRight | SplitDown | ClosePane | CloseSession | TabNext | TabPrev | FocusLeft
+            | FocusRight | FocusUp | FocusDown | SessionNextGlobal | SessionPrevGlobal | Copy
+            | Paste => Group::Panes,
         }
     }
 
@@ -215,8 +216,8 @@ impl Action {
             Merge | Review | SendCiLog | OpenPr => &[InPr],
             OpenSettings | ToggleRail | ToggleFiles | TabNext | TabPrev | SessionNextGlobal
             | SessionPrevGlobal => NO_OVERLAY,
-            SplitRight | SplitDown | ClosePane | FocusLeft | FocusRight | FocusUp | FocusDown
-            | Copy | Paste => &[InTerm],
+            SplitRight | SplitDown | ClosePane | CloseSession | FocusLeft | FocusRight
+            | FocusUp | FocusDown | Copy | Paste => &[InTerm],
         }
     }
 
@@ -266,6 +267,7 @@ impl Action {
             SplitRight => &["Ctrl+Shift+D"],
             SplitDown => &["Ctrl+Shift+E"],
             ClosePane => &["Ctrl+W", "Ctrl+Shift+W"],
+            CloseSession => &["Ctrl+Alt+W"],
             TabNext => &["Ctrl+Tab", "Ctrl+PageDown"],
             TabPrev => &["Ctrl+Shift+Tab", "Ctrl+PageUp"],
             FocusLeft => &["Alt+Left"],

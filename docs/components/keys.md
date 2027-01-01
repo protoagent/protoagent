@@ -21,7 +21,7 @@ App keybindings are configured in config and Settings rather than hardcoded. OS 
 
 ## Model
 
-- **`Action`** — a single table for all actions (39). The enum, `ALL` order, and config id are
+- **`Action`** — a single table for all actions (46). The enum, `ALL` order, and config id are
   declared by one `actions!` macro, so an action cannot be omitted from `ALL` or lack an
   id. `Keymap` stores bindings in an array indexed by `Action as usize`: editing replaces the
   entry without duplicating or losing it. Covers table B4, former `HOTKEYS`, and the digit
@@ -47,7 +47,8 @@ App keybindings are configured in config and Settings rather than hardcoded. OS 
 
 - `linux` — current keys 1:1. First PR does not change behavior.
 - `macos` — transformation of `linux`: for app keys Ctrl is replaced with Cmd, and Ctrl goes entirely
-  to the agent. Mac-specific keys (`mac_own`): `⌘D` / `⌘⇧D` — splits, `⌘⌥←→↑↓` — pane focus
+  to the agent. Mac-specific keys (`mac_own`): `⌘D` / `⌘⇧D` — splits, `⌘W` — close pane,
+  `⌘⇧W` — close session (`close_session`), `⌘⌥←→↑↓` — pane focus
   (Option+arrows remain word jumps in the shell), `⌘⇧]` / `⌘⇧[` and Ctrl Tab — tabs,
   `⌘C` / `⌘V`. `⌘`-click on links. `logo()` is not encoded to the agent (`termw/input.rs:24,53`).
 - Default preset follows `target_os`; another can be chosen via `keys.preset` in `ui.json` (selected in Settings).

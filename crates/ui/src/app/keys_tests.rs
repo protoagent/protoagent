@@ -703,3 +703,146 @@ fn quick_launch_toggles_and_clears() {
     }));
     assert_eq!(a.rail.quick_launch, None);
 }
+
+#[test]
+fn close_session_dispatches_for_real_session_and_ignores_tool_tabs_and_overlays() {
+    use iced::keyboard::key::{Code, Physical};
+    use keyboard::Modifiers as M;
+
+    let ch = |s: &str| Key::Character(s.into());
+    let p = ProjectKey::local("/p");
+    let s = p.session("s1");
+    let want = Some(format!(
+        "{:?}",
+        Msg::Session(SessionMsg::Close {
+            project: p.clone(),
+            session: s.clone(),
+        })
+    ));
+
+    // Linux: Ctrl+Alt+W closes the focused real session
+    let mut linux_term = App {
+        screen: Screen::Terminal,
+        ..app()
+    };
+    linux_term.ws.open(&p, &s, None);
+    assert_eq!(msg(&linux_term, ch("w"), M::CTRL | M::ALT), want);
+
+    // Overlays suppress CloseSession
+    linux_term.queue.overlay = Overlay::Peek(s.clone());
+    assert_eq!(msg(&linux_term, ch("w"), M::CTRL | M::ALT), None);
+    linux_term.queue.overlay = Overlay::Queue;
+    assert_eq!(msg(&linux_term, ch("w"), M::CTRL | M::ALT), None);
+    linux_term.queue.overlay = Overlay::Closed;
+
+    // Tool tabs (Settings, Files) are no-ops
+    let settings = SessionKey::settings();
+    linux_term.ws.open(&p, &settings, None);
+    assert_eq!(msg(&linux_term, ch("w"), M::CTRL | M::ALT), None);
+    let files = SessionKey::files();
+    linux_term.ws.open(&p, &files, None);
+    assert_eq!(msg(&linux_term, ch("w"), M::CTRL | M::ALT), None);
+
+    // macOS: Cmd+Shift+W (including Russian layout physical W) dispatches CloseSession
+    let mut mac_term = App {
+        screen: Screen::Terminal,
+        keys: KeysUi {
+            map: keys_table::Keymap::macos(),
+            ..Default::default()
+        },
+        ..App::default()
+    };
+    mac_term.ws.open(&p, &s, None);
+    assert_eq!(msg(&mac_term, ch("W"), M::LOGO | M::SHIFT), want);
+    let ru = keys_table::latin_key(&ch("Ц"), Physical::Code(Code::KeyW));
+    assert_eq!(
+        mac_term
+            .key_hit(&ch("Ц"), &ch("Ц"), M::LOGO | M::SHIFT, ru.as_ref())
+            .map(|h| h.action),
+        Some(Action::CloseSession)
+    );
+
+    // Rebinding via Settings capture persists under keys.bind["close_session"] and resets cleanly
+    let mut ed = editor();
+    let _ = ed.handle_keys(KeysMsg::Capture(Action::CloseSession, Some(0)));
+    let _ = press(&mut ed, "Ctrl+Shift+Y");
+    assert_eq!(ed.keys.rebinding, None);
+    assert_eq!(
+        ed.prefs.keys.bind.get("close_session"),
+        Some(&vec!["Ctrl+Shift+Y".to_string()])
+    );
+    let _ = ed.handle_keys(KeysMsg::Reset(Action::CloseSession));
+    assert!(!ed.prefs.keys.bind.contains_key("close_session"));
+}
+
+#[test]
+fn close_session_handles_splits_and_auxiliary_windows() {
+    use keyboard::Modifiers as M;
+
+    let ch = |s: &str| Key::Character(s.into());
+    let p = ProjectKey::local("/p");
+    let s1 = p.session("s1");
+    let s2 = p.session("s2");
+    let aux_s = p.session("aux");
+
+    // 1. Auxiliary OS window: CloseSession dispatches even when main window is on Home
+    let mut a = App {
+        screen: Screen::Home,
+        ..app()
+    };
+    a.ws.open(&p, &aux_s, None);
+    let (aux_at, _) = a.ws.locate(&aux_s).expect("aux session placed");
+    let aux_id = iced::window::Id::unique();
+    let _ = a.window_opened_for_test(aux_id, aux_at);
+    assert_eq!(a.os.focused, workspace::Win::Os(aux_id));
+    assert_eq!(a.key_ctx(), Ctx::Terminal);
+    assert_eq!(
+        msg(&a, ch("w"), M::CTRL | M::ALT),
+        Some(format!(
+            "{:?}",
+            Msg::Session(SessionMsg::Close {
+                project: p.clone(),
+                session: aux_s.clone(),
+            })
+        ))
+    );
+    // macOS preset in auxiliary window too
+    a.keys.map = keys_table::Keymap::macos();
+    assert_eq!(
+        msg(&a, ch("W"), M::LOGO | M::SHIFT),
+        Some(format!(
+            "{:?}",
+            Msg::Session(SessionMsg::Close {
+                project: p.clone(),
+                session: aux_s.clone(),
+            })
+        ))
+    );
+
+    // 2. Two split panes in Win::Main: closing s1 removes its pane/term, clears tab menu, focuses s2
+    a.os.focused = workspace::Win::Main;
+    a.ws.win = workspace::Win::Main;
+    a.screen = Screen::Terminal;
+    a.ws.open(&p, &s1, None);
+    a.ws.open(&p, &s2, Some(Axis::Vertical));
+    let (s1_at, _) = a.ws.locate(&s1).expect("s1 placed");
+    a.tab_drag.menu = Some((s1_at, 0));
+    let _ = a.handle_sessions(SessionMsg::Close {
+        project: p.clone(),
+        session: s1.clone(),
+    });
+    assert!(a.tab_drag.menu.is_none());
+    assert!(!a.ws.terms.contains_key(&s1));
+    assert_eq!(a.ws.locate(&s1), None);
+    assert_eq!(a.ws.focused_key(), Some(&s2));
+    assert_eq!(a.screen, Screen::Terminal);
+
+    // 3. Closing last pane in Win::Main while aux_s stays open in Win::Os switches main screen
+    let _ = a.handle_sessions(SessionMsg::Close {
+        project: p.clone(),
+        session: s2,
+    });
+    assert!(a.ws.area(workspace::Win::Main).is_none());
+    assert_eq!(a.screen, Screen::Project(p));
+    assert!(a.ws.locate(&aux_s).is_some());
+}

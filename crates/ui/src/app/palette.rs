@@ -334,6 +334,13 @@ impl App {
                 label: "Close pane (agent keeps running)".into(),
                 msg: Msg::Pane(PaneMsg::Close(None)),
             });
+            if let Some((project, session)) = self.focused_closeable_session() {
+                items.push(Item {
+                    section: "Actions",
+                    label: "Close session (stop & hide to History)".into(),
+                    msg: Msg::Session(SessionMsg::Close { project, session }),
+                });
+            }
         }
         if self.local().stale {
             items.push(Item {
@@ -526,5 +533,24 @@ mod tests {
             url: "https://github.com/protoagent/protoagent/releases/tag/v0.9.0".into(),
         });
         assert!(has(&app, "Update protoagent to v0.9.0"));
+    }
+
+    #[test]
+    fn close_session_palette_command_tracks_focused_session() {
+        let has = |app: &App, label: &str| app.palette_items().iter().any(|i| i.label == label);
+        let label = "Close session (stop & hide to History)";
+        let mut app = App::default();
+        assert!(!has(&app, label));
+
+        let p = ProjectKey::local("/p");
+        let s = p.session("s1");
+        app.ws.open(&p, &s, None);
+        app.screen = Screen::Terminal;
+        assert!(has(&app, label));
+
+        // Non-session tool tab hides the command.
+        let settings = SessionKey::settings();
+        app.ws.open(&p, &settings, None);
+        assert!(!has(&app, label));
     }
 }

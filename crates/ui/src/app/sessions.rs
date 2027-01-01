@@ -462,20 +462,29 @@ impl App {
                 .chain(refresh)
             }
             SessionMsg::Close { project, session } => {
+                let prev = self.ws.focused_key().cloned();
+                let closed_pane = self.ws.locate(&session).map(|(at, _)| at);
                 let name = self.name_of(&session);
+                self.tab_drag.menu = None;
                 self.ws.close_session(&session);
+                if let Some(at) = closed_pane {
+                    self.ensure_live_active_tab(at);
+                }
                 self.activity.remove(&session);
                 self.activity_lru.retain(|k| *k != session);
-                if self.screen == Screen::Terminal && self.ws.is_empty() {
+                if self.screen == Screen::Terminal
+                    && self.ws.area(crate::workspace::Win::Main).is_none()
+                {
                     self.screen = Screen::Project(project.clone());
                 }
                 if self.selected.as_ref().is_some_and(|(_, s)| *s == session) {
                     self.selected = None;
                 }
+                let focus_task = self.unfocus_for_pane(prev.as_ref());
                 let refresh = self.refresh_unpushed(&project);
                 let d = Daemon::for_node(&session.node);
                 let (path, id) = (project.path, session.id.clone());
-                perform(
+                let daemon_task = perform(
                     move || {
                         let mut c = d.connect_or_start()?;
                         if c.list()?.iter().any(|i| {
@@ -489,8 +498,8 @@ impl App {
                         ))
                     },
                     move |r| done(r, Some(session)),
-                )
-                .chain(refresh)
+                );
+                Task::batch([focus_task, daemon_task.chain(refresh)])
             }
             SessionMsg::Reopen { project, session } => {
                 let d = Daemon::for_node(&session.node);

@@ -34,7 +34,9 @@ fn probes() -> Vec<(Key, Modifiers)> {
         Modifiers::SHIFT,
         Modifiers::LOGO,
         Modifiers::CTRL | Modifiers::SHIFT,
+        Modifiers::CTRL | Modifiers::ALT,
         Modifiers::ALT | Modifiers::SHIFT,
+        Modifiers::LOGO | Modifiers::SHIFT,
     ];
     keys.into_iter()
         .flat_map(|k| mods.map(|m| (k.clone(), m)))
@@ -641,4 +643,31 @@ fn close_pane_uses_ctrl_w_and_cmd_w() {
         Keymap::macos().hit(&ch("w"), &ch("w"), Modifiers::CTRL, InTerm),
         None
     );
+}
+
+#[test]
+fn close_session_defaults_and_config_override() {
+    let p = |s: &str| Chord::parse(s).unwrap();
+    let linux_map = linux();
+    let mac_map = Keymap::macos().with_glyphs(Glyphs::Mac);
+
+    assert_eq!(linux_map.chords(CloseSession), [p("Ctrl+Alt+W")]);
+    assert_eq!(
+        linux_map.chords(ClosePane),
+        [p("Ctrl+W"), p("Ctrl+Shift+W")]
+    );
+    assert_eq!(mac_map.chords(CloseSession), [p("Cmd+Shift+W")]);
+    assert_eq!(mac_map.label(CloseSession), "⇧⌘W");
+    assert_eq!(mac_map.chords(ClosePane), [p("Cmd+W")]);
+    assert_eq!(linux_map.conflicts(), []);
+    assert_eq!(mac_map.conflicts(), []);
+
+    let (rebound, warnings) =
+        Keymap::from_config(&cfg("macos", &[("close_session", &["Cmd+Alt+W"])]));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(rebound.chords(CloseSession), [p("Cmd+Alt+W")]);
+
+    let (unbound, warnings) = Keymap::from_config(&cfg("linux", &[("close_session", &[])]));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(unbound.chords(CloseSession), []);
 }
