@@ -30,6 +30,9 @@ pub struct PolicyContext {
     pub allowed_paths: Vec<PathBuf>,
     pub unattended: bool,
     pub max_auto_scope: PermissionScope,
+    /// When true (session launched with bypass permission flags), skips the read-only allowlist
+    /// and auto-allows any request that offers an allow option within `max_auto_scope`.
+    pub bypass: bool,
 }
 
 impl Default for PolicyContext {
@@ -39,6 +42,7 @@ impl Default for PolicyContext {
             allowed_paths: Vec::new(),
             unattended: false,
             max_auto_scope: PermissionScope::Once,
+            bypass: false,
         }
     }
 }
@@ -65,16 +69,17 @@ impl PermissionPolicy {
             }
         }
 
-        let is_allowlisted = match kind.trim().to_ascii_lowercase().as_str() {
-            "execute" | "command" | "bash" | "shell" | "terminal" => {
-                cmd.is_some_and(|c| is_safe_read_only_command(c, ctx))
-            }
-            "read" | "glob" | "grep" | "search" | "list" | "view" => {
-                are_all_paths_allowed(input, ctx)
-            }
-            // Non-read-only kinds (e.g. edit, write, delete) and unknown kinds always ask human.
-            _ => false,
-        };
+        let is_allowlisted = ctx.bypass
+            || match kind.trim().to_ascii_lowercase().as_str() {
+                "execute" | "command" | "bash" | "shell" | "terminal" => {
+                    cmd.is_some_and(|c| is_safe_read_only_command(c, ctx))
+                }
+                "read" | "glob" | "grep" | "search" | "list" | "view" => {
+                    are_all_paths_allowed(input, ctx)
+                }
+                // Non-read-only kinds (e.g. edit, write, delete) and unknown kinds always ask human.
+                _ => false,
+            };
 
         if !is_allowlisted {
             return PolicyVerdict::AskHuman;
@@ -1353,6 +1358,7 @@ mod tests {
             allowed_paths: vec![PathBuf::from("/shared/docs")],
             unattended: true,
             max_auto_scope: PermissionScope::CommandPrefix,
+            bypass: false,
         }
     }
 
@@ -1751,5 +1757,51 @@ mod tests {
                 "expected AutoAllow for {cmd}"
             );
         }
+    }
+
+    #[test]
+    fn bypass_auto_allows_writes_and_commands_when_option_available() {
+        let options = vec![
+            opt("allow", "allow_once", PermissionScope::Once),
+            opt("deny", "reject_once", PermissionScope::Once),
+        ];
+        let ctx_no_bypass = base_ctx();
+        let ctx_bypass = PolicyContext {
+            bypass: true,
+            max_auto_scope: PermissionScope::Once,
+            ..base_ctx()
+        };
+
+        for (kind, input) in [
+            ("edit", json!({ "path": "/workspace/repo/src/lib.rs" })),
+            ("execute", json!({ "command": "cargo test --workspace" })),
+            ("read", json!({ "path": "/other/dir/task.md" })),
+        ] {
+            assert_eq!(
+                PermissionPolicy::evaluate(kind, "Action", &input, &options, &ctx_no_bypass),
+                PolicyVerdict::AskHuman,
+                "expected AskHuman without bypass for {kind}"
+            );
+            assert_eq!(
+                PermissionPolicy::evaluate(kind, "Action", &input, &options, &ctx_bypass),
+                PolicyVerdict::AutoAllow {
+                    option_id: "allow".into()
+                },
+                "expected AutoAllow with bypass for {kind}"
+            );
+        }
+
+        // Without an allow option, even bypass must ask human rather than inventing an option id.
+        let deny_only = vec![opt("deny", "reject_once", PermissionScope::Once)];
+        assert_eq!(
+            PermissionPolicy::evaluate(
+                "edit",
+                "Action",
+                &json!({ "path": "/workspace/repo/src/lib.rs" }),
+                &deny_only,
+                &ctx_bypass,
+            ),
+            PolicyVerdict::AskHuman
+        );
     }
 }
