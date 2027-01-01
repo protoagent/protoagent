@@ -391,22 +391,6 @@ impl FeedBuf {
         }
     }
 
-    /// Marks the latest `Item::AuthRequired` resolved so the attention inbox clears immediately.
-    pub fn mark_auth_resolved(&mut self) {
-        if let Some(protoagent_core::feed::Item::AuthRequired { resolved, .. }) = self
-            .stream
-            .feed
-            .items
-            .iter_mut()
-            .rev()
-            .find(|it| matches!(it, protoagent_core::feed::Item::AuthRequired { .. }))
-        {
-            *resolved = true;
-            self.items_rev = self.items_rev.wrapping_add(1);
-            self.visible_snapshot = None;
-        }
-    }
-
     /// Output into the feed; a snapshot from the daemon replaces it and clears all derived caches.
     pub fn push(&mut self, data: &[u8]) {
         let _ = self.push_and_collect_images(data);

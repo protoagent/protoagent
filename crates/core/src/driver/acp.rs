@@ -324,6 +324,7 @@ impl AcpDriver {
                     if let Some(s) = self.state.session_mut() {
                         s.active_prompt_id = None;
                     }
+                    self.cancel_pending_requests(out);
                     out.push(DriverAction::EmitFeed {
                         scope_id: None,
                         event: CanonicalEvent::TurnEnd {
@@ -2667,6 +2668,154 @@ mod tests {
                 if serde_json::from_slice::<Value>(bytes)
                     .ok()
                     .is_some_and(|v| v["id"] == 101 && v["result"]["outcome"]["outcome"] == "cancelled")
+        )));
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::Notice { severity, message },
+                ..
+            } if severity == "internal" && message == &format!("elicitation_resolved:{el_rid}")
+        )));
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::PermissionResolved { request_id, outcome },
+                ..
+            } if request_id == &perm_rid && outcome == "cancelled"
+        )));
+    }
+
+    #[test]
+    fn auth_error_on_session_prompt_cancels_pending_requests() {
+        let mut drv = AcpDriver::new(AcpProfileCfg::default());
+        let mut out = Vec::new();
+        drv.on_start(
+            &StartContext {
+                cwd: std::path::PathBuf::from("/tmp"),
+                ..Default::default()
+            },
+            &mut out,
+        );
+        let init_reply = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "protocolVersion": 1, "agentInfo": { "name": "test" } }
+        });
+        out.clear();
+        drv.on_stdout(format!("{init_reply}\n").as_bytes(), &mut out);
+        let new_id: u64 = out
+            .iter()
+            .find_map(|a| match a {
+                DriverAction::WriteStdin { bytes, .. } => {
+                    let v: Value = serde_json::from_slice(bytes).ok()?;
+                    (v["method"] == "session/new").then(|| v["id"].as_u64())?
+                }
+                _ => None,
+            })
+            .expect("session/new sent");
+        out.clear();
+        drv.on_stdout(
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": new_id,
+                    "result": { "sessionId": "sid-auth-cancel" }
+                })
+            )
+            .as_bytes(),
+            &mut out,
+        );
+
+        out.clear();
+        drv.on_command(
+            DriverCommand::Prompt {
+                text: "go".into(),
+                images: vec![],
+            },
+            &mut out,
+        );
+        let prompt_id: u64 = out
+            .iter()
+            .find_map(|a| match a {
+                DriverAction::WriteStdin { bytes, .. } => {
+                    let v: Value = serde_json::from_slice(bytes).ok()?;
+                    (v["method"] == "session/prompt").then(|| v["id"].as_u64())?
+                }
+                _ => None,
+            })
+            .expect("session/prompt sent");
+
+        // Open both an elicitation and a permission request mid-turn.
+        out.clear();
+        drv.on_stdout(
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 200,
+                    "method": "elicitation/create",
+                    "params": { "message": "pick", "requestedSchema": { "type": "object" } }
+                }),
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 201,
+                    "method": "session/request_permission",
+                    "params": {
+                        "toolCall": { "toolCallId": "tc2", "title": "Bash", "kind": "execute", "rawInput": {} },
+                        "options": [{ "optionId": "0", "name": "Allow", "kind": "allow_once" }]
+                    }
+                })
+            )
+            .as_bytes(),
+            &mut out,
+        );
+        let el_rid = drv
+            .pending_elicitations
+            .keys()
+            .next()
+            .cloned()
+            .expect("el id");
+        let perm_rid = drv
+            .pending_permissions
+            .keys()
+            .next()
+            .cloned()
+            .expect("perm id");
+
+        // Prompt fails with auth error -> must cancel/clear both pending requests.
+        out.clear();
+        drv.on_stdout(
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt_id,
+                    "error": {
+                        "code": -32000,
+                        "message": "auth expired",
+                        "data": { "authMethods": [{ "id": "oauth", "name": "OAuth" }] }
+                    }
+                })
+            )
+            .as_bytes(),
+            &mut out,
+        );
+        assert!(drv.pending_elicitations.is_empty());
+        assert!(drv.pending_permissions.is_empty());
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::WriteStdin { bytes, .. }
+                if serde_json::from_slice::<Value>(bytes)
+                    .ok()
+                    .is_some_and(|v| v["id"] == 200 && v["result"]["action"] == "cancel")
+        )));
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::WriteStdin { bytes, .. }
+                if serde_json::from_slice::<Value>(bytes)
+                    .ok()
+                    .is_some_and(|v| v["id"] == 201 && v["result"]["outcome"]["outcome"] == "cancelled")
         )));
         assert!(out.iter().any(|a| matches!(
             a,

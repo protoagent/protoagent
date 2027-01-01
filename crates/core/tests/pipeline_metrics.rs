@@ -177,3 +177,27 @@ fn ticket_pr_and_cost_aggregates_serialize() {
     assert_eq!(json["pr_runs"], 1);
     assert_eq!(json["total_micro_usd"], 2_000_000);
 }
+
+#[test]
+fn zero_cost_steps_estimate_from_pricing_catalog_and_preserve_reported_cost() {
+    let mut r = fixtures().into_iter().next().expect("a fixture");
+    r.pipeline.steps[0].model = Some("gemini-pro-orchestrator-neon".into());
+    r.steps[0].spend.cost_usd = 0.0;
+    r.steps[0].spend.input = 1_000_000;
+    r.steps[0].spend.output = 100_000;
+    // Reported positive cost on step 1 must stay exact (not overwritten by catalog).
+    r.pipeline.steps[1].model = Some("claude-opus".into());
+    r.steps[1].spend.cost_usd = 0.25;
+    r.steps[1].spend.input = 500_000;
+    r.steps[1].spend.output = 50_000;
+
+    let m = aggregate(&[r]);
+    let s0_id = fixtures()[0].pipeline.steps[0].id.clone();
+    let s1_id = fixtures()[0].pipeline.steps[1].id.clone();
+    assert!(
+        m.steps[&s0_id].micro_usd > 0,
+        "expected estimated cost for zero-cost agy/gemini step"
+    );
+    assert_eq!(m.steps[&s1_id].micro_usd, 250_000);
+    assert_eq!(m.total_micro_usd, m.steps[&s0_id].micro_usd + 250_000);
+}
