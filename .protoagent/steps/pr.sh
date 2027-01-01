@@ -49,6 +49,7 @@ git push -u origin HEAD
 # Idempotency: if a PR already exists for this branch, report it and exit 0.
 if EXISTING_URL="$(gh pr view --json url -q .url 2>/dev/null)" && [ -n "$EXISTING_URL" ]; then
     echo "PR already exists: $EXISTING_URL"
+    protoagent run link pr "$EXISTING_URL" || true
     exit 0
 fi
 
@@ -96,4 +97,8 @@ BODY_FILE="$RUN_DIR/pr-body.md"
     echo "Pipeline: \`feature-wave\` · Base: \`${BASE_SHA:0:12}\` · Tree: \`${TREE_SHA:0:12}\`"
 } > "$BODY_FILE"
 
-gh pr create --title "$TITLE" --body-file "$BODY_FILE"
+PR_URL="$(gh pr create --title "$TITLE" --body-file "$BODY_FILE" | tail -n 1)"
+echo "$PR_URL"
+if [ -n "$PR_URL" ]; then
+    protoagent run link pr "$PR_URL" || true
+fi
