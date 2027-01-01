@@ -630,6 +630,8 @@ impl OutMuxShard {
         let mut ready: Vec<(usize, bool, bool, bool)> = Vec::new();
         let mut nval_indices: Vec<usize> = Vec::new();
         let mut eof_indices: Vec<usize> = Vec::new();
+        let mut term_polled: Vec<(usize, u64)> = Vec::new();
+        let mut term_ready: Vec<(usize, u64)> = Vec::new();
         let mut new_entries: Vec<OutEntry> = Vec::new();
         let mut last_nval_try = Instant::now();
         #[cfg(test)]
@@ -642,6 +644,18 @@ impl OutMuxShard {
             ready.clear();
             nval_indices.clear();
             eof_indices.clear();
+            term_polled.clear();
+            term_ready.clear();
+            let any_term_timers = entries.iter().any(|e| {
+                e.driver
+                    .as_ref()
+                    .is_some_and(crate::driver_runtime::DriverRuntime::has_pending_terminal_timers)
+            });
+            let any_control_writes = entries.iter().any(|e| {
+                e.driver
+                    .as_ref()
+                    .is_some_and(crate::driver_runtime::DriverRuntime::has_pending_stdin_writes)
+            });
             {
                 let mut fds = Vec::with_capacity(1 + entries.len());
                 fds.push(PollFd::new(wake_rx.as_fd(), PollFlags::POLLIN));
@@ -653,9 +667,18 @@ impl OutMuxShard {
                     fds.push(PollFd::new(entry.file.as_fd(), PollFlags::POLLIN));
                     polled_indices.push(idx);
                 }
-                let timeout = if !nval_indices.is_empty() {
+                let session_fd_count = 1 + polled_indices.len();
+                for (idx, entry) in entries.iter().enumerate() {
+                    if let Some(driver) = entry.driver.as_ref() {
+                        for (term_key, term_fd) in driver.terminal_poll_fds() {
+                            fds.push(PollFd::new(term_fd, PollFlags::POLLIN));
+                            term_polled.push((idx, term_key));
+                        }
+                    }
+                }
+                let timeout = if !nval_indices.is_empty() || any_control_writes {
                     PollTimeout::from(NVAL_RETRY_MS)
-                } else if !pending_exits.is_empty() {
+                } else if !pending_exits.is_empty() || any_term_timers {
                     PollTimeout::from(EXIT_POLL_MS)
                 } else {
                     PollTimeout::NONE
@@ -673,7 +696,7 @@ impl OutMuxShard {
                 wake_ready = fds[0].revents().is_some_and(|r| {
                     r.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR)
                 });
-                for (fd, &idx) in fds[1..].iter().zip(&polled_indices) {
+                for (fd, &idx) in fds[1..session_fd_count].iter().zip(&polled_indices) {
                     if let Some(rev) = fd.revents() {
                         let is_nval = rev.contains(PollFlags::POLLNVAL);
                         let is_pollin = rev.contains(PollFlags::POLLIN);
@@ -682,6 +705,37 @@ impl OutMuxShard {
                             ready.push((idx, is_nval, is_pollin, is_hangup));
                         }
                     }
+                }
+                for (fd, &(idx, term_key)) in fds[session_fd_count..].iter().zip(&term_polled) {
+                    if fd.revents().is_some_and(|r| {
+                        r.intersects(
+                            PollFlags::POLLIN
+                                | PollFlags::POLLHUP
+                                | PollFlags::POLLERR
+                                | PollFlags::POLLNVAL,
+                        )
+                    }) {
+                        term_ready.push((idx, term_key));
+                    }
+                }
+            }
+
+            // Retry queued control/RPC and deferred stdin writes before terminal polls and reads.
+            for entry in &mut entries {
+                if let Some(driver) = entry.driver.as_mut() {
+                    driver.flush_pending_stdin_writes(&entry.session, &entry.reg);
+                }
+            }
+
+            // Drain ready host-callback terminal pipes and check reaper exits / kill timers.
+            for (idx, term_key) in term_ready.iter().copied() {
+                if let Some(driver) = entries[idx].driver.as_mut() {
+                    driver.on_terminal_pipe_ready(term_key);
+                }
+            }
+            for entry in &mut entries {
+                if let Some(driver) = entry.driver.as_mut() {
+                    driver.poll_terminals(&entry.session, &entry.reg, &entry.assign_lock);
                 }
             }
 
@@ -776,6 +830,8 @@ impl OutMuxShard {
                 // for stdout activity.
                 for entry in &mut entries {
                     if let Some(driver) = entry.driver.as_mut() {
+                        driver.flush_pending_stdin_writes(&entry.session, &entry.reg);
+                        driver.poll_terminals(&entry.session, &entry.reg, &entry.assign_lock);
                         driver.drain_high_priority(&entry.session, &entry.reg, &entry.assign_lock);
                         driver.drain_commands(&entry.session, &entry.reg, &entry.assign_lock);
                     }

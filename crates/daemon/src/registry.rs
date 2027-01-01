@@ -21,12 +21,15 @@ pub struct ScopeCache {
     pub settled: bool,
 }
 
-/// Exit codes recorded by the reaper together with active `wait_exit` waiters so bounded
-/// pruning never discards a code a reader is still waiting for.
+type ExitWaker = Arc<dyn Fn() + Send + Sync>;
+
+/// Exit codes recorded by the reaper together with active `wait_exit` / `watch_exit` waiters so
+/// bounded pruning never discards a code a reader or terminal manager is still waiting for.
 #[derive(Default)]
 pub struct ExitsState {
     codes: HashMap<i32, (i32, std::time::Instant)>,
     waiting: HashMap<i32, usize>,
+    wakers: HashMap<i32, Vec<ExitWaker>>,
 }
 
 fn decrement_waiting(st: &mut ExitsState, pid: i32) {
@@ -926,13 +929,52 @@ impl Registry {
     }
 
     pub fn record_exit(&self, pid: i32, code: i32) {
-        self.exits
-            .0
-            .lock()
-            .unwrap()
-            .codes
-            .insert(pid, (code, std::time::Instant::now()));
+        let wakers = {
+            let mut st = self.exits.0.lock().unwrap();
+            st.codes.insert(pid, (code, std::time::Instant::now()));
+            st.wakers.remove(&pid).unwrap_or_default()
+        };
         self.exits.1.notify_all();
+        // Invoke wake callbacks strictly after dropping `lock_order::SIGNAL`.
+        for wake in wakers {
+            wake();
+        }
+    }
+
+    /// Non-blocking exit registration: returns `Some(code)` immediately if `pid` already exited
+    /// at or after `spawned_at` (purging any stale exit recorded before `spawned_at` from an
+    /// earlier process that reused `pid`), otherwise increments the pin count and invokes `wake`
+    /// once the reaper records the exit.
+    ///
+    /// Callers receiving `None` must call [`Self::unwatch_exit`] once done (including after
+    /// observing the exit via `try_exit`) so `exits` pruning is not pinned indefinitely.
+    pub fn watch_exit(
+        &self,
+        pid: i32,
+        spawned_at: std::time::Instant,
+        wake: ExitWaker,
+    ) -> Option<i32> {
+        let mut st = self.exits.0.lock().unwrap();
+        if let Some(&(code, at)) = st.codes.get(&pid) {
+            if at >= spawned_at {
+                return Some(code);
+            }
+            // Stale exit code from an earlier process that reused this PID: purge it so
+            // neither `watch_exit` nor subsequent `try_exit` calls mistake it for the new child.
+            st.codes.remove(&pid);
+        }
+        *st.waiting.entry(pid).or_insert(0) += 1;
+        st.wakers.entry(pid).or_default().push(wake);
+        None
+    }
+
+    /// Releases a watch registered via [`Self::watch_exit`].
+    pub fn unwatch_exit(&self, pid: i32) {
+        let mut st = self.exits.0.lock().unwrap();
+        decrement_waiting(&mut st, pid);
+        if !st.waiting.contains_key(&pid) {
+            st.wakers.remove(&pid);
+        }
     }
 
     /// The exit code the reaper recorded for `pid`, without blocking.
@@ -982,7 +1024,7 @@ impl Registry {
         if st.codes.len() <= max_len {
             return;
         }
-        let ExitsState { codes, waiting } = &mut *st;
+        let ExitsState { codes, waiting, .. } = &mut *st;
         let now = std::time::Instant::now();
         codes.retain(|pid, &mut (_, at)| {
             waiting.contains_key(pid)
@@ -1598,5 +1640,104 @@ mod tests {
         assert!(snap.waiting_since.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_exit_fires_waker_outside_lock_and_pins_until_unwatch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!("pa-watch-exit-{}", std::process::id()));
+        let reg = Registry::new(dir);
+
+        // Already exited at or after spawned_at: returns code immediately without pinning or storing a waker.
+        let before = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        reg.record_exit(10, 0);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        assert_eq!(
+            reg.watch_exit(
+                10,
+                before,
+                Arc::new(move || {
+                    hits_c.fetch_add(1, Ordering::Relaxed);
+                })
+            ),
+            Some(0)
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+        assert!(reg.exits.0.lock().unwrap().waiting.is_empty());
+
+        // Stale exit recorded before spawned_at (PID reuse): purged, returns None, and new exit wakes.
+        let hits_s = Arc::clone(&hits);
+        let stale_spawn = std::time::Instant::now();
+        assert_eq!(
+            reg.watch_exit(
+                10,
+                stale_spawn,
+                Arc::new(move || {
+                    hits_s.fetch_add(1, Ordering::Relaxed);
+                })
+            ),
+            None
+        );
+        assert_eq!(reg.try_exit(10), None);
+        reg.record_exit(10, 9);
+        assert_eq!(reg.try_exit(10), Some(9));
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        reg.unwatch_exit(10);
+
+        // Not yet exited: waker runs on record_exit after SIGNAL lock is released.
+        let reg_check = reg.clone();
+        let hits_w = Arc::clone(&hits);
+        assert_eq!(
+            reg.watch_exit(
+                20,
+                std::time::Instant::now(),
+                Arc::new(move || {
+                    // Re-acquiring exits lock inside waker proves SIGNAL is already dropped.
+                    assert_eq!(reg_check.try_exit(20), Some(17));
+                    hits_w.fetch_add(1, Ordering::Relaxed);
+                })
+            ),
+            None
+        );
+        assert!(reg.exits.0.lock().unwrap().waiting.contains_key(&20));
+
+        reg.record_exit(20, 17);
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        // Pinned against pruning until unwatch_exit.
+        {
+            let mut st = reg.exits.0.lock().unwrap();
+            let old = std::time::Instant::now() - std::time::Duration::from_secs(60);
+            st.codes.insert(20, (17, old));
+            st.codes.insert(21, (0, old));
+            st.codes.insert(22, (0, old));
+        }
+        reg.prune_exits(
+            1,
+            std::time::Duration::from_secs(30),
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(reg.try_exit(20), Some(17));
+
+        reg.unwatch_exit(20);
+        assert!(reg.exits.0.lock().unwrap().waiting.is_empty());
+        assert!(reg.exits.0.lock().unwrap().wakers.is_empty());
+
+        // Unwatching before exit drops the waker cleanly.
+        let hits_u = Arc::clone(&hits);
+        assert_eq!(
+            reg.watch_exit(
+                30,
+                std::time::Instant::now(),
+                Arc::new(move || {
+                    hits_u.fetch_add(1, Ordering::Relaxed);
+                })
+            ),
+            None
+        );
+        reg.unwatch_exit(30);
+        reg.record_exit(30, 0);
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
     }
 }

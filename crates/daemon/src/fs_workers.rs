@@ -364,9 +364,15 @@ pub struct FsCallbackJob {
     pub mailbox: Arc<DriverMailbox>,
 }
 
-/// Isolated worker pool (`FS_CALLBACK_WORKERS = 3`) for agent `fs/*` host callbacks.
+enum FsWorkerJob {
+    Fs(FsCallbackJob),
+    TerminalCreate(Box<crate::host_callbacks::TerminalCreateJob>),
+}
+
+/// Isolated worker pool (`FS_CALLBACK_WORKERS = 3`) for agent `fs/*` callbacks and async
+/// `terminal/create` validation + spawn (keeping blocking filesystem calls off `out-mux-<k>`).
 pub struct FsCallbackPool {
-    tx: Option<Sender<FsCallbackJob>>,
+    tx: Option<Sender<FsWorkerJob>>,
     handles: Vec<JoinHandle<()>>,
 }
 
@@ -381,7 +387,7 @@ impl FsCallbackPool {
     {
         let count = workers.clamp(2, 3);
         let exec = Arc::new(exec);
-        let (tx, rx) = bounded::<FsCallbackJob>(WORKER_QUEUE_CAP);
+        let (tx, rx) = bounded::<FsWorkerJob>(WORKER_QUEUE_CAP);
         let mut handles = Vec::with_capacity(count);
         for idx in 0..count {
             let rx_w = rx.clone();
@@ -389,11 +395,18 @@ impl FsCallbackPool {
             let h = thread::Builder::new()
                 .name(format!("fs-callbacks-{idx}"))
                 .spawn(move || {
-                    while let Ok(job) = rx_w.recv() {
-                        let res = exec_w(&job.req, &job.policy);
-                        let reply = HostReply::Fs { id: job.id, res };
-                        if let Err(e) = job.mailbox.push_host_reply(reply) {
-                            dwarn!("fs-callbacks", "drop fs reply {:?}: {e}", job.id);
+                    while let Ok(item) = rx_w.recv() {
+                        match item {
+                            FsWorkerJob::Fs(job) => {
+                                let res = exec_w(&job.req, &job.policy);
+                                let reply = HostReply::Fs { id: job.id, res };
+                                if let Err(e) = job.mailbox.push_host_reply(reply) {
+                                    dwarn!("fs-callbacks", "drop fs reply {:?}: {e}", job.id);
+                                }
+                            }
+                            FsWorkerJob::TerminalCreate(job) => {
+                                crate::host_callbacks::run_terminal_create_job(*job);
+                            }
                         }
                     }
                 })?;
@@ -405,14 +418,26 @@ impl FsCallbackPool {
         })
     }
 
-    /// Non-blocking submission from `out-mux-<k>`.
+    /// Non-blocking submission of an `fs/*` callback from `out-mux-<k>`.
     pub fn try_submit(&self, job: FsCallbackJob) -> Result<(), WorkerDispatchError> {
+        self.try_submit_item(FsWorkerJob::Fs(job))
+    }
+
+    /// Non-blocking submission of a `terminal/create` validation + spawn job from `out-mux-<k>`.
+    pub fn try_submit_terminal_create(
+        &self,
+        job: crate::host_callbacks::TerminalCreateJob,
+    ) -> Result<(), WorkerDispatchError> {
+        self.try_submit_item(FsWorkerJob::TerminalCreate(Box::new(job)))
+    }
+
+    fn try_submit_item(&self, item: FsWorkerJob) -> Result<(), WorkerDispatchError> {
         let Some(tx) = self.tx.as_ref() else {
             return Err(WorkerDispatchError::Closed {
                 pool: "fs-callbacks",
             });
         };
-        match tx.try_send(job) {
+        match tx.try_send(item) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => Err(WorkerDispatchError::Full {
                 pool: "fs-callbacks",

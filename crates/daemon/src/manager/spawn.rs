@@ -448,6 +448,8 @@ impl Manager {
                         model_name,
                         fs_workers: Some(Arc::clone(&self.fs_workers)),
                         fs_policy: Some(fs_policy),
+                        enable_terminal_callbacks: cfg.enable_terminal_callbacks,
+                        sandbox_policy: sandbox_policy.clone(),
                         wire_log_path: Some(self.reg.logs_dir.join(format!("{name}.wire.jsonl"))),
                     },
                 )

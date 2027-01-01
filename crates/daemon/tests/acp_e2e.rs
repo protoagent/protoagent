@@ -146,11 +146,7 @@ for line in sys.stdin:
 
 #[test]
 fn mock_acp_e2e_handshake_prompt_auto_allow_human_permission_and_stop() {
-    if std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
         eprintln!("python3 not installed, skipping mock_acp_e2e");
         return;
     }
@@ -482,11 +478,7 @@ handshake_timeout_ms = 5000
 
 #[test]
 fn real_acp_session_load_replay_and_queued_prompt_do_not_leak_into_fingerprint() {
-    if std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
         eprintln!("python3 not installed, skipping session/load replay regression test");
         return;
     }
@@ -602,11 +594,7 @@ fn real_acp_session_load_replay_and_queued_prompt_do_not_leak_into_fingerprint()
 
 #[test]
 fn real_acp_refused_prompt_write_terminates_session_cleanly() {
-    if std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
         eprintln!("python3 not installed, skipping refused prompt write regression test");
         return;
     }
@@ -777,11 +765,7 @@ for line in sys.stdin:
 
 #[test]
 fn mock_codex_app_server_e2e_spawn_steer_approval_and_fork_with_last_turn_id() {
-    if std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
         eprintln!("python3 not installed, skipping codex app-server E2E");
         return;
     }
@@ -910,4 +894,869 @@ enable_terminal_callbacks = false
         std::thread::sleep(Duration::from_millis(10));
     }
     mgr.user_stop("cx-fork").unwrap();
+}
+
+const MOCK_ACP_TERMINAL_PY: &str = r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+pids_file = sys.argv[1]
+rpc_seq = 100
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def call(method, params):
+    global rpc_seq
+    rpc_seq += 1
+    cid = rpc_seq
+    send({"jsonrpc": "2.0", "id": cid, "method": method, "params": params})
+    while True:
+        raw = sys.stdin.readline()
+        assert raw, f"EOF waiting for reply to {method}"
+        msg = json.loads(raw)
+        if msg.get("id") == cid:
+            return msg
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        assert msg["params"]["clientCapabilities"]["terminal"] is True, msg
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "mock-acp-term", "version": "1.0.0"},
+                "agentCapabilities": {"loadSession": False}
+            }
+        })
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "acp-term-1"}})
+    elif method == "session/prompt":
+        sid = "acp-term-1"
+        # 1. wait_for_exit registered BEFORE exit + output + release
+        r = call("terminal/create", {
+            "sessionId": sid,
+            "command": "sh",
+            "args": ["-c", "sleep 0.1; echo before-exit; exit 7"],
+        })
+        t1 = r["result"]["terminalId"]
+        o_running = call("terminal/output", {"sessionId": sid, "terminalId": t1})["result"]
+        assert "exitStatus" not in o_running, f"running output must omit exitStatus: {o_running}"
+        w1 = call("terminal/wait_for_exit", {"sessionId": sid, "terminalId": t1})["result"]
+        assert w1 == {"exitCode": 7, "signal": None}, w1
+        o1 = call("terminal/output", {"sessionId": sid, "terminalId": t1})["result"]
+        assert "before-exit" in o1["output"] and o1["truncated"] is False, o1
+        assert o1["exitStatus"] == {"exitCode": 7, "signal": None}, o1
+        assert call("terminal/release", {"sessionId": sid, "terminalId": t1})["result"] == {}
+
+        # 2. wait_for_exit called AFTER exit
+        t2 = call("terminal/create", {
+            "sessionId": sid,
+            "command": "sh",
+            "args": ["-c", "echo after-exit"],
+        })["result"]["terminalId"]
+        deadline = time.monotonic() + 5.0
+        while True:
+            o2 = call("terminal/output", {"sessionId": sid, "terminalId": t2})["result"]
+            if "exitStatus" in o2:
+                break
+            assert time.monotonic() < deadline, f"t2 did not exit: {o2}"
+            time.sleep(0.02)
+        assert "after-exit" in o2["output"] and o2["exitStatus"] == {"exitCode": 0, "signal": None}, o2
+        w2 = call("terminal/wait_for_exit", {"sessionId": sid, "terminalId": t2})["result"]
+        assert w2 == {"exitCode": 0, "signal": None}, w2
+        call("terminal/release", {"sessionId": sid, "terminalId": t2})
+
+        # 3. 4 MiB ring truncation
+        t3 = call("terminal/create", {
+            "sessionId": sid,
+            "command": "python3",
+            "args": ["-c", "import sys; sys.stdout.write('A' * (4*1024*1024 + 512) + 'TAIL'); sys.stdout.flush()"],
+        })["result"]["terminalId"]
+        w3 = call("terminal/wait_for_exit", {"sessionId": sid, "terminalId": t3})["result"]
+        assert w3 == {"exitCode": 0, "signal": None}, w3
+        o3 = call("terminal/output", {"sessionId": sid, "terminalId": t3})["result"]
+        assert o3["truncated"] is True, f"expected truncated=True"
+        assert o3["output"].endswith("TAIL"), f"tail missing"
+        assert len(o3["output"].encode("utf-8")) == 4 * 1024 * 1024, len(o3["output"])
+        call("terminal/release", {"sessionId": sid, "terminalId": t3})
+
+        # 4. 8-terminal concurrent cap
+        cap_ids = []
+        for _ in range(8):
+            cr = call("terminal/create", {"sessionId": sid, "command": "sleep", "args": ["60"]})
+            assert "result" in cr, cr
+            cap_ids.append(cr["result"]["terminalId"])
+        over = call("terminal/create", {"sessionId": sid, "command": "true"})
+        assert over["error"]["code"] == -32001, over
+        for tid in cap_ids:
+            assert call("terminal/release", {"sessionId": sid, "terminalId": tid})["result"] == {}
+
+        # 5. cwd containment (.. and symlink escape) and blocked env
+        bad_rel = call("terminal/create", {"sessionId": sid, "command": "true", "cwd": "../outside"})
+        assert bad_rel["error"]["code"] == -32001, bad_rel
+        bad_sym = call("terminal/create", {"sessionId": sid, "command": "true", "cwd": "escape"})
+        assert bad_sym["error"]["code"] == -32001, bad_sym
+        bad_env = call("terminal/create", {
+            "sessionId": sid,
+            "command": "true",
+            "env": [{"name": "PROTOAGENT_CTL", "value": "/tmp/x"}],
+        })
+        assert bad_env["error"]["code"] == -32001, bad_env
+
+        # 6. terminal/kill terminates child + grandchild trapping SIGTERM
+        pg_file = os.path.join(os.path.dirname(pids_file), "pg.pids")
+        t_kill = call("terminal/create", {
+            "sessionId": sid,
+            "command": "sh",
+            "args": ["-c", f"trap '' TERM; (trap '' TERM; sleep 60) & echo $$ $! > '{pg_file}'; wait"],
+        })["result"]["terminalId"]
+        deadline = time.monotonic() + 5.0
+        while not os.path.exists(pg_file):
+            assert time.monotonic() < deadline, "pg_file not created"
+            time.sleep(0.01)
+        assert call("terminal/kill", {"sessionId": sid, "terminalId": t_kill})["result"] == {}
+        wk = call("terminal/wait_for_exit", {"sessionId": sid, "terminalId": t_kill})["result"]
+        assert wk["exitCode"] is None and wk["signal"] == "SIGKILL", wk
+        call("terminal/release", {"sessionId": sid, "terminalId": t_kill})
+
+        # 7. Leave one terminal running so mgr.stop() cleans it up with zero zombies.
+        shut_file = os.path.join(os.path.dirname(pids_file), "shut.pid")
+        call("terminal/create", {
+            "sessionId": sid,
+            "command": "sh",
+            "args": ["-c", f"echo $$ > '{shut_file}'; sleep 60"],
+        })
+        deadline = time.monotonic() + 5.0
+        while not os.path.exists(shut_file):
+            assert time.monotonic() < deadline, "shut_file not created"
+            time.sleep(0.01)
+
+        with open(pids_file, "w") as f:
+            f.write(open(pg_file).read().strip() + " " + open(shut_file).read().strip() + "\n")
+
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "ALL_TERM_CHECKS_OK"}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#;
+
+const MOCK_ACP_TERMINAL_DISABLED_PY: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+sentinel = sys.argv[1]
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        assert msg["params"]["clientCapabilities"]["terminal"] is False, msg
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "mock-acp-termdis", "version": "1.0.0"},
+                "agentCapabilities": {"loadSession": False}
+            }
+        })
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "acp-termdis-1"}})
+    elif method == "session/prompt":
+        send({
+            "jsonrpc": "2.0",
+            "id": 777,
+            "method": "terminal/create",
+            "params": {
+                "sessionId": "acp-termdis-1",
+                "command": "sh",
+                "args": ["-c", f"touch '{sentinel}'"],
+            }
+        })
+        reply = json.loads(sys.stdin.readline())
+        assert reply["id"] == 777, reply
+        assert reply["error"]["code"] == -32601, reply
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "acp-termdis-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "DISABLED_OK"}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#;
+
+#[test]
+fn mock_acp_e2e_terminal_callbacks_full_lifecycle_limits_security_and_zero_zombies() {
+    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+        eprintln!("python3 not installed, skipping terminal callbacks E2E");
+        return;
+    }
+    let home = TempDir::new("term-home");
+    let root = TempDir::new("term-root");
+    let proj = root.0.join("proj");
+    let outside = root.0.join("outside");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, proj.join("escape")).unwrap();
+    let wd = proj.to_string_lossy().to_string();
+    project_init(&wd, "acp-term", "mock ACP terminal E2E").unwrap();
+
+    let script = home.0.join("mockterm.py");
+    std::fs::write(&script, MOCK_ACP_TERMINAL_PY).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    let pids_file = home.0.join("term.pids");
+
+    let agents_d = home.0.join("agents.d");
+    std::fs::create_dir_all(&agents_d).unwrap();
+    std::fs::write(
+        agents_d.join("mockterm.toml"),
+        format!(
+            r#"name = "mockterm"
+family = "acp"
+launch = "python3 {script} {pids}"
+headless = true
+
+[detect]
+kind = "none"
+
+[acp]
+transport = "acp"
+handshake_timeout_ms = 5000
+enable_terminal_callbacks = true
+"#,
+            script = script.display(),
+            pids = pids_file.display()
+        ),
+    )
+    .unwrap();
+
+    let mgr = Manager::new(home.0.clone(), std::process::id() as i32);
+    mgr.start_background_tasks();
+    let store = Store::open_in(&home.0, &wd).unwrap();
+    let a = Assignment {
+        id: "acp-term".into(),
+        name: "acp-term".into(),
+        agent: "mockterm".into(),
+        workdir: wd.clone(),
+        headless: true,
+        ..Assignment::default()
+    };
+    store.save(&a).unwrap();
+
+    mgr.ensure("acp-term", "mockterm", &wd, None, BTreeMap::new())
+        .unwrap();
+    let session = mgr.reg.get("acp-term").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while session.snapshot().agent_session_id != "acp-term-1" {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for session id"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    mgr.session_prompt("acp-term", "run checks".into(), Vec::new())
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = String::from_utf8_lossy(&session.log.lock().unwrap().tail(32768)).into_owned();
+        if text.contains("\"event\":\"turn_end\"") {
+            assert!(
+                text.contains("ALL_TERM_CHECKS_OK"),
+                "expected all terminal checks ok, log={text}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for terminal E2E turn_end, log={text}"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let pids: Vec<i32> = std::fs::read_to_string(&pids_file)
+        .expect("pids file written")
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert_eq!(pids.len(), 3, "expected leader, grandchild, and shut pids");
+
+    mgr.stop("acp-term").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while session.snapshot().status == Status::Running {
+        assert!(Instant::now() < deadline, "session did not stop");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if pids
+            .iter()
+            .all(|&pid| protoagent_sys::proc_info(pid).is_none())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for pid in pids {
+        assert!(
+            protoagent_sys::proc_info(pid).is_none(),
+            "terminal pid {pid} leaked or remained zombie: {:?}",
+            protoagent_sys::proc_info(pid)
+        );
+    }
+}
+
+#[test]
+fn mock_acp_e2e_terminal_callbacks_disabled_returns_32601() {
+    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+        eprintln!("python3 not installed, skipping disabled terminal callbacks E2E");
+        return;
+    }
+    let home = TempDir::new("termdis-home");
+    let proj = TempDir::new("termdis-proj");
+    let wd = proj.0.to_string_lossy().to_string();
+    project_init(&wd, "acp-termdis", "mock ACP disabled terminal E2E").unwrap();
+
+    let sentinel = proj.0.join("must-not-exist");
+    setup_mock_acp_profile(
+        &home,
+        "mocktermdis",
+        MOCK_ACP_TERMINAL_DISABLED_PY,
+        &sentinel.display().to_string(),
+    );
+
+    let mgr = Manager::new(home.0.clone(), std::process::id() as i32);
+    mgr.start_background_tasks();
+    let store = Store::open_in(&home.0, &wd).unwrap();
+    let a = Assignment {
+        id: "acp-termdis".into(),
+        name: "acp-termdis".into(),
+        agent: "mocktermdis".into(),
+        workdir: wd.clone(),
+        headless: true,
+        ..Assignment::default()
+    };
+    store.save(&a).unwrap();
+
+    mgr.ensure("acp-termdis", "mocktermdis", &wd, None, BTreeMap::new())
+        .unwrap();
+    let session = mgr.reg.get("acp-termdis").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while session.snapshot().agent_session_id != "acp-termdis-1" {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for session id"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    mgr.session_prompt("acp-termdis", "try create".into(), Vec::new())
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let text = String::from_utf8_lossy(&session.log.lock().unwrap().tail(16384)).into_owned();
+        if text.contains("\"event\":\"turn_end\"") {
+            assert!(text.contains("DISABLED_OK"), "log={text}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for turn_end, log={text}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !sentinel.exists(),
+        "disabled terminal/create must never spawn commands"
+    );
+    mgr.stop("acp-termdis").unwrap();
+}
+
+const MOCK_ACP_PIPELINED_OUTPUT_PY: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+rpc_seq = 200
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def next_id():
+    global rpc_seq
+    rpc_seq += 1
+    return rpc_seq
+
+def read_reply(want_id):
+    while True:
+        raw = sys.stdin.readline()
+        assert raw, f"EOF waiting for reply {want_id}"
+        msg = json.loads(raw)
+        if msg.get("id") == want_id:
+            return msg
+
+def call(method, params):
+    cid = next_id()
+    send({"jsonrpc": "2.0", "id": cid, "method": method, "params": params})
+    return read_reply(cid)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "mock-acp-pipe", "version": "1.0.0"},
+                "agentCapabilities": {"loadSession": False}
+            }
+        })
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "acp-pipe-1"}})
+    elif method == "session/prompt":
+        sid = "acp-pipe-1"
+        t0 = call("terminal/create", {"sessionId": sid, "command": "true"})["result"]["terminalId"]
+        call("terminal/wait_for_exit", {"sessionId": sid, "terminalId": t0})
+        t1 = call("terminal/create", {
+            "sessionId": sid,
+            "command": "python3",
+            "args": ["-c", "import sys; sys.stdout.write('A' * (4*1024*1024 + 512) + 'TAIL'); sys.stdout.flush()"],
+        })["result"]["terminalId"]
+        call("terminal/wait_for_exit", {"sessionId": sid, "terminalId": t1})
+
+        # Case 1: tiny output + 4 MiB output + release pipelined in one write().
+        id_a, id_b, id_c = next_id(), next_id(), next_id()
+        batch1 = (
+            json.dumps({"jsonrpc": "2.0", "id": id_a, "method": "terminal/output", "params": {"sessionId": sid, "terminalId": t0}}) + "\n" +
+            json.dumps({"jsonrpc": "2.0", "id": id_b, "method": "terminal/output", "params": {"sessionId": sid, "terminalId": t1}}) + "\n" +
+            json.dumps({"jsonrpc": "2.0", "id": id_c, "method": "terminal/release", "params": {"sessionId": sid, "terminalId": t1}}) + "\n"
+        )
+        sys.stdout.write(batch1)
+        sys.stdout.flush()
+
+        r1 = json.loads(sys.stdin.readline())
+        r2 = json.loads(sys.stdin.readline())
+        r3 = json.loads(sys.stdin.readline())
+        assert [r1["id"], r2["id"], r3["id"]] == [id_a, id_b, id_c], (r1.get("id"), r2.get("id"), r3.get("id"))
+        assert r2["result"]["truncated"] is True and r2["result"]["output"].endswith("TAIL")
+        assert len(r2["result"]["output"].encode("utf-8")) == 4 * 1024 * 1024
+        assert r3["result"] == {}, r3
+
+        # Case 2: two 4 MiB outputs + release pipelined in one write().
+        t2 = call("terminal/create", {
+            "sessionId": sid,
+            "command": "python3",
+            "args": ["-c", "import sys; sys.stdout.write('B' * (4*1024*1024 + 256) + 'END2'); sys.stdout.flush()"],
+        })["result"]["terminalId"]
+        call("terminal/wait_for_exit", {"sessionId": sid, "terminalId": t2})
+        id_d, id_e, id_f = next_id(), next_id(), next_id()
+        batch2 = (
+            json.dumps({"jsonrpc": "2.0", "id": id_d, "method": "terminal/output", "params": {"sessionId": sid, "terminalId": t2}}) + "\n" +
+            json.dumps({"jsonrpc": "2.0", "id": id_e, "method": "terminal/output", "params": {"sessionId": sid, "terminalId": t2}}) + "\n" +
+            json.dumps({"jsonrpc": "2.0", "id": id_f, "method": "terminal/release", "params": {"sessionId": sid, "terminalId": t2}}) + "\n"
+        )
+        sys.stdout.write(batch2)
+        sys.stdout.flush()
+
+        r4 = json.loads(sys.stdin.readline())
+        r5 = json.loads(sys.stdin.readline())
+        r6 = json.loads(sys.stdin.readline())
+        assert [r4["id"], r5["id"], r6["id"]] == [id_d, id_e, id_f], (r4.get("id"), r5.get("id"), r6.get("id"))
+        assert r4["result"]["output"].endswith("END2") and r5["result"]["output"].endswith("END2")
+        assert r6["result"] == {}, r6
+
+        call("terminal/release", {"sessionId": sid, "terminalId": t0})
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "PIPELINED_4MIB_OK"}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#;
+
+#[test]
+fn mock_acp_e2e_pipelined_4mib_terminal_output_and_release_does_not_drop_replies() {
+    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+        eprintln!("python3 not installed, skipping pipelined 4 MiB terminal E2E");
+        return;
+    }
+    let home = TempDir::new("pipe4m-home");
+    let proj = TempDir::new("pipe4m-proj");
+    let wd = proj.0.to_string_lossy().to_string();
+    project_init(&wd, "acp-pipe4m", "mock ACP pipelined 4 MiB terminal E2E").unwrap();
+
+    let script = home.0.join("mockpipe4m.py");
+    std::fs::write(&script, MOCK_ACP_PIPELINED_OUTPUT_PY).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let agents_d = home.0.join("agents.d");
+    std::fs::create_dir_all(&agents_d).unwrap();
+    std::fs::write(
+        agents_d.join("mockpipe4m.toml"),
+        format!(
+            r#"name = "mockpipe4m"
+family = "acp"
+launch = "python3 {}"
+headless = true
+
+[detect]
+kind = "none"
+
+[acp]
+transport = "acp"
+handshake_timeout_ms = 5000
+enable_terminal_callbacks = true
+"#,
+            script.display()
+        ),
+    )
+    .unwrap();
+
+    let mgr = Manager::new(home.0.clone(), std::process::id() as i32);
+    mgr.start_background_tasks();
+    let store = Store::open_in(&home.0, &wd).unwrap();
+    let a = Assignment {
+        id: "acp-pipe4m".into(),
+        name: "acp-pipe4m".into(),
+        agent: "mockpipe4m".into(),
+        workdir: wd.clone(),
+        headless: true,
+        ..Assignment::default()
+    };
+    store.save(&a).unwrap();
+
+    mgr.ensure("acp-pipe4m", "mockpipe4m", &wd, None, BTreeMap::new())
+        .unwrap();
+    let session = mgr.reg.get("acp-pipe4m").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while session.snapshot().agent_session_id != "acp-pipe-1" {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for session id"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    mgr.session_prompt("acp-pipe4m", "pipeline test".into(), Vec::new())
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let text = String::from_utf8_lossy(&session.log.lock().unwrap().tail(32768)).into_owned();
+        if text.contains("\"event\":\"turn_end\"") {
+            assert!(
+                text.contains("PIPELINED_4MIB_OK"),
+                "expected pipelined 4 MiB replies to succeed in FIFO order, log={text}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for pipelined 4 MiB turn_end, log={text}"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    mgr.stop("acp-pipe4m").unwrap();
+}
+
+const MOCK_ACP_EIGHT_4MIB_PY: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+ready_file = sys.argv[1]
+rpc_seq = 500
+prompt_count = 0
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def next_id():
+    global rpc_seq
+    rpc_seq += 1
+    return rpc_seq
+
+def read_reply(want_id):
+    while True:
+        raw = sys.stdin.readline()
+        assert raw, f"EOF waiting for reply {want_id}"
+        msg = json.loads(raw)
+        if msg.get("id") == want_id:
+            return msg
+
+def call(method, params):
+    cid = next_id()
+    send({"jsonrpc": "2.0", "id": cid, "method": method, "params": params})
+    return read_reply(cid)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "mock-acp-8x4m", "version": "1.0.0"},
+                "agentCapabilities": {"loadSession": False}
+            }
+        })
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "acp-8x4m-1"}})
+    elif method == "session/prompt":
+        prompt_count += 1
+        sid = "acp-8x4m-1"
+        if prompt_count == 1:
+            # 1. Create 8 terminals each filling a full 4 MiB ring and pipeline all 8 outputs + 8 releases.
+            tids = []
+            for i in range(8):
+                tid = call("terminal/create", {
+                    "sessionId": sid,
+                    "command": "python3",
+                    "args": ["-c", f"import sys; sys.stdout.write('{i}' * (4*1024*1024 + 128) + 'TAG{i}'); sys.stdout.flush()"],
+                })["result"]["terminalId"]
+                tids.append(tid)
+            for tid in tids:
+                w = call("terminal/wait_for_exit", {"sessionId": sid, "terminalId": tid})["result"]
+                assert w == {"exitCode": 0, "signal": None}, w
+
+            out_ids = [next_id() for _ in range(8)]
+            rel_ids = [next_id() for _ in range(8)]
+            lines = []
+            for oid, tid in zip(out_ids, tids):
+                lines.append(json.dumps({"jsonrpc": "2.0", "id": oid, "method": "terminal/output", "params": {"sessionId": sid, "terminalId": tid}}))
+            for rid, tid in zip(rel_ids, tids):
+                lines.append(json.dumps({"jsonrpc": "2.0", "id": rid, "method": "terminal/release", "params": {"sessionId": sid, "terminalId": tid}}))
+            sys.stdout.write("\n".join(lines) + "\n")
+            sys.stdout.flush()
+
+            replies = [json.loads(sys.stdin.readline()) for _ in range(16)]
+            assert [r["id"] for r in replies] == out_ids + rel_ids, [r.get("id") for r in replies]
+            for i, r in enumerate(replies[:8]):
+                res = r["result"]
+                assert res["truncated"] is True, (i, res["truncated"])
+                assert res["output"].endswith(f"TAG{i}"), i
+                assert len(res["output"].encode("utf-8")) == 4 * 1024 * 1024, (i, len(res["output"]))
+            for r in replies[8:]:
+                assert r["result"] == {}, r
+
+            # 2. JSON-escaped 4 MiB ANSI ESC output stays bounded <= 4 MiB escaped.
+            t_esc = call("terminal/create", {
+                "sessionId": sid,
+                "command": "python3",
+                "args": ["-c", "import sys; sys.stdout.write('\\x1b' * (4*1024*1024 + 64) + 'TAIL'); sys.stdout.flush()"],
+            })["result"]["terminalId"]
+            assert call("terminal/wait_for_exit", {"sessionId": sid, "terminalId": t_esc})["result"] == {"exitCode": 0, "signal": None}
+            o_esc = call("terminal/output", {"sessionId": sid, "terminalId": t_esc})["result"]
+            assert o_esc["truncated"] is True
+            assert o_esc["output"].endswith("TAIL")
+            assert len(json.dumps(o_esc["output"])) - 2 <= 4 * 1024 * 1024
+            assert call("terminal/release", {"sessionId": sid, "terminalId": t_esc})["result"] == {}
+
+            # 3. Pipeline 4 MiB output + release while signaling host to enqueue a concurrent prompt.
+            t_d = call("terminal/create", {
+                "sessionId": sid,
+                "command": "python3",
+                "args": ["-c", "import sys; sys.stdout.write('D' * (4*1024*1024 + 64) + 'DEND'); sys.stdout.flush()"],
+            })["result"]["terminalId"]
+            call("terminal/wait_for_exit", {"sessionId": sid, "terminalId": t_d})
+            open(ready_file, "w").write("ready")
+            d1, d2, d3 = next_id(), next_id(), next_id()
+            sys.stdout.write(
+                json.dumps({"jsonrpc": "2.0", "id": d1, "method": "terminal/output", "params": {"sessionId": sid, "terminalId": t_d}}) + "\n" +
+                json.dumps({"jsonrpc": "2.0", "id": d2, "method": "terminal/output", "params": {"sessionId": sid, "terminalId": t_d}}) + "\n" +
+                json.dumps({"jsonrpc": "2.0", "id": d3, "method": "terminal/release", "params": {"sessionId": sid, "terminalId": t_d}}) + "\n"
+            )
+            sys.stdout.flush()
+            rd1 = json.loads(sys.stdin.readline())
+            rd2 = json.loads(sys.stdin.readline())
+            rd3 = json.loads(sys.stdin.readline())
+            assert [rd1["id"], rd2["id"], rd3["id"]] == [d1, d2, d3]
+            assert rd1["result"]["output"].endswith("DEND") and rd2["result"]["output"].endswith("DEND")
+            assert rd3["result"] == {}
+
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "EIGHT_4MIB_AND_ESC_OK"}
+                    }
+                }
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        else:
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "DRAIN_PROMPT_OK"}
+                    }
+                }
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#;
+
+#[test]
+fn mock_acp_e2e_eight_4mib_outputs_escaped_output_and_prompt_during_drain() {
+    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+        eprintln!("python3 not installed, skipping 8x4MiB terminal E2E");
+        return;
+    }
+    let home = TempDir::new("eight4m-home");
+    let proj = TempDir::new("eight4m-proj");
+    let wd = proj.0.to_string_lossy().to_string();
+    project_init(&wd, "acp-8x4m", "mock ACP 8x4MiB terminal E2E").unwrap();
+    let ready_file = home.0.join("ready_for_prompt");
+
+    let script = home.0.join("mock8x4m.py");
+    std::fs::write(&script, MOCK_ACP_EIGHT_4MIB_PY).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let agents_d = home.0.join("agents.d");
+    std::fs::create_dir_all(&agents_d).unwrap();
+    std::fs::write(
+        agents_d.join("mock8x4m.toml"),
+        format!(
+            r#"name = "mock8x4m"
+family = "acp"
+launch = "python3 {script} {ready}"
+headless = true
+
+[detect]
+kind = "none"
+
+[acp]
+transport = "acp"
+handshake_timeout_ms = 5000
+enable_terminal_callbacks = true
+"#,
+            script = script.display(),
+            ready = ready_file.display()
+        ),
+    )
+    .unwrap();
+
+    let mgr = Manager::new(home.0.clone(), std::process::id() as i32);
+    mgr.start_background_tasks();
+    let store = Store::open_in(&home.0, &wd).unwrap();
+    let a = Assignment {
+        id: "acp-8x4m".into(),
+        name: "acp-8x4m".into(),
+        agent: "mock8x4m".into(),
+        workdir: wd.clone(),
+        headless: true,
+        ..Assignment::default()
+    };
+    store.save(&a).unwrap();
+
+    mgr.ensure("acp-8x4m", "mock8x4m", &wd, None, BTreeMap::new())
+        .unwrap();
+    let session = mgr.reg.get("acp-8x4m").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while session.snapshot().agent_session_id != "acp-8x4m-1" {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for session id"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    mgr.session_prompt("acp-8x4m", "run 8x4m".into(), Vec::new())
+        .unwrap();
+
+    // Wait for the agent to reach the final pipelined 4 MiB drain, then enqueue a second prompt.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready_file.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for drain phase, log={}",
+            String::from_utf8_lossy(&session.log.lock().unwrap().tail(16384))
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    session
+        .driver_mailbox
+        .as_ref()
+        .unwrap()
+        .push_command(DriverCommand::Prompt {
+            text: "during drain".into(),
+            images: Vec::new(),
+        })
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let text = String::from_utf8_lossy(&session.log.lock().unwrap().tail(65536)).into_owned();
+        if text.contains("EIGHT_4MIB_AND_ESC_OK") && text.contains("DRAIN_PROMPT_OK") {
+            assert!(
+                !text.contains("write_refused"),
+                "healthy session must not fail during 8x4MiB or prompt drain: {text}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for 8x4MiB + follow-up prompt completion, log={text}"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    mgr.stop("acp-8x4m").unwrap();
 }
