@@ -352,14 +352,22 @@ impl Manager {
 
         // queued before the reader starts: the first message comes before any output
         if use_driver {
-            if first_input.is_some() {
-                if let (Some(mb), Some(a)) = (&driver_mailbox, assignment.as_ref()) {
-                    if !a.prompt.is_empty() {
-                        let _ = mb.push_command(protoagent_core::driver::DriverCommand::Prompt {
-                            text: a.prompt.clone(),
-                            images: Vec::new(),
-                        });
-                    }
+            if let (Some(mb), Some(a)) = (&driver_mailbox, assignment.as_ref()) {
+                if let Some(model) = extract_flag(&a.args, "--model") {
+                    let _ = mb.push_command(protoagent_core::driver::DriverCommand::Control {
+                        control: protoagent_protocol::SessionControl::SetModel { model },
+                    });
+                }
+                if let Some(effort) = extract_flag(&a.args, "--effort") {
+                    let _ = mb.push_command(protoagent_core::driver::DriverCommand::Control {
+                        control: protoagent_protocol::SessionControl::SetEffort { effort },
+                    });
+                }
+                if first_input.is_some() && !a.prompt.is_empty() {
+                    let _ = mb.push_command(protoagent_core::driver::DriverCommand::Prompt {
+                        text: a.prompt.clone(),
+                        images: Vec::new(),
+                    });
                 }
             }
         } else if let Some(line) = &first_input {
@@ -666,25 +674,126 @@ fn build_command(
         }
     };
     let headless = assignment.filter(|a| a.headless);
-    for arg in headless
-        .map(|_| kind.headless_interactive_args())
-        .into_iter()
-        .flatten()
-    {
-        cmdline += " ";
-        cmdline += arg;
-    }
-    // launch settings from the assignment (model, effort, prompt) — before budget wrapping
-    if let Some(a) = assignment {
-        cmdline += &a.cmd_suffix_for(kind, fresh && headless.is_none());
-    }
-    let first_input = headless
-        .filter(|a| fresh && !a.prompt.trim().is_empty())
-        .map(|a| kind.headless_user_message(&a.prompt));
+    let acp_cfg = headless.and_then(|_| {
+        profile
+            .acp
+            .as_ref()
+            .filter(|c| c.transport != protoagent_protocol::agent::HeadlessTransport::StreamJson)
+    });
+    let (cmdline, first_input) = if let Some(acp) = acp_cfg {
+        // Return `Some(prompt)` so `spawn.rs` queues `DriverCommand::Prompt` on the ACP mailbox
+        // (stdin raw-write is skipped whenever `use_driver` is true).
+        let first = headless
+            .filter(|a| fresh && !a.prompt.trim().is_empty())
+            .map(|a| a.prompt.clone());
+        (build_acp_command(profile, acp, assignment), first)
+    } else {
+        for arg in headless
+            .map(|_| kind.headless_interactive_args())
+            .into_iter()
+            .flatten()
+        {
+            cmdline += " ";
+            cmdline += arg;
+        }
+        // launch settings from the assignment (model, effort, prompt) — before budget wrapping
+        if let Some(a) = assignment {
+            cmdline += &a.cmd_suffix_for(kind, fresh && headless.is_none());
+        }
+        let first = headless
+            .filter(|a| fresh && !a.prompt.trim().is_empty())
+            .map(|a| kind.headless_user_message(&a.prompt));
+        (cmdline, first)
+    };
     // profile budgets (4.5.2): systemd-run/prlimit wrapper
-    cmdline =
+    let cmdline =
         protoagent_core::budgets::wrap_command(&cmdline, &session_budgets(profile, assignment));
     Ok((session_id, cmdline, first_input))
+}
+
+/// Extracts the value of `--flag val` or `--flag=val` from `args`.
+fn extract_flag(args: &[String], flag: &str) -> Option<String> {
+    let prefix = format!("{flag}=");
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            return iter.next().filter(|v| !v.is_empty()).cloned();
+        }
+        if let Some(val) = arg.strip_prefix(&prefix) {
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Builds the headless command line for an ACP / canonical-RPC profile from `[acp]`.
+///
+/// Never forwards `--model`, `--effort`, or foreign `--dangerously-skip-permissions` flags to
+/// ACP CLIs (model/effort are applied via `DriverCommand::Control` after `initialize`, and
+/// bypass flags are mapped strictly through `acp.bypass_args`).
+fn build_acp_command(
+    profile: &Profile,
+    acp: &protoagent_core::acp::AcpProfileCfg,
+    assignment: Option<&Assignment>,
+) -> String {
+    let quote_if_needed = |s: &str| {
+        if s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '='))
+        {
+            s.to_string()
+        } else {
+            protoagent_core::budgets::shell_quote(s)
+        }
+    };
+    let mut parts: Vec<String> = Vec::with_capacity(1 + acp.args.len() + acp.bypass_args.len());
+    if let Some(bin) = acp.binary.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(quote_if_needed(bin));
+    } else if !profile.launch.trim().is_empty() {
+        parts.push(profile.launch.trim().to_string());
+    } else {
+        parts.push(quote_if_needed(&profile.name));
+    }
+    for arg in &acp.args {
+        parts.push(quote_if_needed(arg));
+    }
+    let is_bypass = assignment.is_some_and(|a| {
+        a.args.iter().any(|x| {
+            matches!(x.as_str(), "--dangerously-skip-permissions" | "--bypass")
+                || acp.bypass_args.contains(x)
+        })
+    });
+    let mode_args = if is_bypass {
+        &acp.bypass_args
+    } else {
+        &acp.non_bypass_args
+    };
+    for arg in mode_args {
+        parts.push(quote_if_needed(arg));
+    }
+    // Preserve non-conflicting profile-specific CLI flags like Kimi `--yolo` without widening to
+    // `--auto` and without passing `--model` / `--effort` / foreign bypass flags to ACP CLIs.
+    if let Some(a) = assignment {
+        let mut iter = a.args.iter();
+        while let Some(arg) = iter.next() {
+            if matches!(arg.as_str(), "--model" | "--effort") {
+                let _ = iter.next();
+                continue;
+            }
+            if arg.starts_with("--model=")
+                || arg.starts_with("--effort=")
+                || matches!(arg.as_str(), "--dangerously-skip-permissions" | "--bypass")
+                || mode_args.contains(arg)
+            {
+                continue;
+            }
+            if arg == "--yolo" {
+                parts.push(quote_if_needed(arg));
+            }
+        }
+    }
+    parts.join(" ")
 }
 
 /// The profile's budgets with the session's own memory limit, if it has one. The profile's
@@ -758,7 +867,8 @@ mod tests {
 
     #[test]
     fn agy_headless_start_uses_stream_json_event_format() {
-        let p = Profile::builtin("agy").expect("builtin agy profile");
+        let mut p = Profile::builtin("agy").expect("builtin agy profile");
+        p.acp = None;
         let a = Assignment {
             agent: "agy".into(),
             headless: true,
@@ -777,6 +887,77 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
         assert_eq!(v["event"], "user");
         assert_eq!(v["message"]["content"], "check");
+    }
+
+    #[test]
+    fn first_class_acp_profiles_build_acp_argv_without_stream_json() {
+        let cases = [
+            ("agy", "agy acp", vec![]),
+            (
+                "agy",
+                "agy acp",
+                vec![
+                    "--model".to_string(),
+                    "gemini-2.5-pro".to_string(),
+                    "--effort".to_string(),
+                    "high".to_string(),
+                    "--dangerously-skip-permissions".to_string(),
+                ],
+            ),
+            (
+                "opencode",
+                "opencode acp",
+                vec!["--dangerously-skip-permissions".to_string()],
+            ),
+            (
+                "gemini",
+                "gemini --acp",
+                vec!["--dangerously-skip-permissions".to_string()],
+            ),
+            ("kimi", "kimi acp", vec![]),
+            ("kimi", "kimi acp --yolo", vec!["--yolo".to_string()]),
+            ("kimi", "kimi acp --auto", vec!["--bypass".to_string()]),
+            (
+                "kimi",
+                "kimi acp --auto",
+                vec!["--dangerously-skip-permissions".to_string()],
+            ),
+            (
+                "cursor",
+                "cursor-agent acp",
+                vec!["--dangerously-skip-permissions".to_string()],
+            ),
+        ];
+        for (name, expected, args) in cases {
+            let p = Profile::builtin(name).expect("builtin ACP profile");
+            let a = Assignment {
+                agent: name.into(),
+                headless: true,
+                args,
+                prompt: "hello".into(),
+                ..Default::default()
+            };
+            let (_, cmd, first) = build_command(&p, "", None, Some(&a), |_| false).unwrap();
+            assert_eq!(cmd, wrapped(&p, expected), "profile {name}");
+            assert_eq!(
+                first.as_deref(),
+                Some("hello"),
+                "ACP spawn uses first_input to queue DriverCommand::Prompt"
+            );
+            let (_, _, resumed) = build_command(&p, "sid-1", None, Some(&a), |_| true).unwrap();
+            assert_eq!(resumed, None, "resumed ACP session skips initial prompt");
+        }
+
+        // acp.binary overrides profile.launch when set.
+        let mut custom = Profile::builtin("cursor").expect("cursor");
+        custom.acp.as_mut().expect("acp").binary = Some("/opt/custom/cursor-agent".into());
+        let a = Assignment {
+            agent: "cursor".into(),
+            headless: true,
+            ..Default::default()
+        };
+        let (_, cmd, _) = build_command(&custom, "", None, Some(&a), |_| false).unwrap();
+        assert_eq!(cmd, wrapped(&custom, "/opt/custom/cursor-agent acp"));
     }
 
     #[test]

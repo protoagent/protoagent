@@ -378,6 +378,35 @@ impl FeedBuf {
         }
     }
 
+    /// Marks the matching `Item::Elicitation` resolved so the attention inbox clears immediately.
+    pub fn mark_elicitation_resolved(&mut self, request_id: &str) {
+        if let Some(protoagent_core::feed::Item::Elicitation { resolved, .. }) =
+            self.stream.feed.items.iter_mut().rev().find(|it| {
+                matches!(it, protoagent_core::feed::Item::Elicitation { request_id: rid, .. } if rid == request_id)
+            })
+        {
+            *resolved = true;
+            self.items_rev = self.items_rev.wrapping_add(1);
+            self.visible_snapshot = None;
+        }
+    }
+
+    /// Marks the latest `Item::AuthRequired` resolved so the attention inbox clears immediately.
+    pub fn mark_auth_resolved(&mut self) {
+        if let Some(protoagent_core::feed::Item::AuthRequired { resolved, .. }) = self
+            .stream
+            .feed
+            .items
+            .iter_mut()
+            .rev()
+            .find(|it| matches!(it, protoagent_core::feed::Item::AuthRequired { .. }))
+        {
+            *resolved = true;
+            self.items_rev = self.items_rev.wrapping_add(1);
+            self.visible_snapshot = None;
+        }
+    }
+
     /// Output into the feed; a snapshot from the daemon replaces it and clears all derived caches.
     pub fn push(&mut self, data: &[u8]) {
         let _ = self.push_and_collect_images(data);
@@ -388,7 +417,9 @@ impl FeedBuf {
     pub fn push_and_collect_images(&mut self, data: &[u8]) -> Vec<String> {
         let prev_rev = self.stream.items_rev();
         let reset = self.stream.push(data);
-        let items_changed = reset || self.stream.items_rev() != prev_rev;
+        let (did_reset, mutated) = self.stream.take_invalidation();
+        let items_changed =
+            reset || did_reset || !mutated.is_empty() || self.stream.items_rev() != prev_rev;
         if reset {
             self.gen = self.gen.wrapping_add(1);
             self.items_rev = self.items_rev.wrapping_add(1);
@@ -404,6 +435,17 @@ impl FeedBuf {
         } else if items_changed {
             self.items_rev = self.items_rev.wrapping_add(1);
             self.visible_snapshot = None;
+            // Per-event invalidation handles `TurnReplace + replay` (even if new len >= old len)
+            // and `TextDelta + TurnEnd` arriving in a single chunk.
+            if did_reset {
+                self.md.clear();
+                self.diffs.clear();
+                self.scanned_items = self.scanned_items.min(self.stream.feed.items.len());
+            } else {
+                for idx in mutated {
+                    self.md.remove(&idx);
+                }
+            }
             let skip = self
                 .stream
                 .feed
@@ -1058,5 +1100,106 @@ mod scrollback_tests {
         assert!(!s.focused);
         assert!(!s.visible);
         assert_eq!(s.pending_pty, Some((120, 40)));
+    }
+
+    #[test]
+    fn acp_text_delta_and_turn_replace_invalidate_cached_markdown() {
+        use protoagent_protocol::events::{CanonicalEnvelope, CanonicalEvent};
+
+        let mut fb = FeedBuf::default();
+        let user = format!(
+            "{}\n",
+            serde_json::to_string(&CanonicalEnvelope::acp(
+                1,
+                None,
+                CanonicalEvent::User {
+                    text: "hi".into(),
+                    attachments: vec![],
+                },
+            ))
+            .expect("serialize user")
+        );
+        let d1 = format!(
+            "{}\n",
+            serde_json::to_string(&CanonicalEnvelope::acp(
+                2,
+                None,
+                CanonicalEvent::TextDelta {
+                    text: "Hel".into(),
+                    message_id: Some("m1".into()),
+                },
+            ))
+            .expect("serialize d1")
+        );
+        let d2 = format!(
+            "{}\n",
+            serde_json::to_string(&CanonicalEnvelope::acp(
+                3,
+                None,
+                CanonicalEvent::TextDelta {
+                    text: "lo".into(),
+                    message_id: Some("m1".into()),
+                },
+            ))
+            .expect("serialize d2")
+        );
+        let replace = format!(
+            "{}\n",
+            serde_json::to_string(&CanonicalEnvelope::acp(
+                4,
+                None,
+                CanonicalEvent::TurnReplace { turn_idx: 0 },
+            ))
+            .expect("serialize replace")
+        );
+
+        fb.push(user.as_bytes());
+        fb.push(d1.as_bytes());
+        fb.md.insert(1, Arc::new(CachedMd::parse("Hel")));
+        assert!(fb.md.contains_key(&1));
+
+        // TextDelta grows item 1 in place -> cached entry for item 1 must be invalidated.
+        fb.push(d2.as_bytes());
+        assert!(!fb.md.contains_key(&1));
+        fb.md.insert(1, Arc::new(CachedMd::parse("Hello")));
+
+        // TurnReplace shrinks items -> md cache cleared so reused indices stay fresh.
+        fb.push(replace.as_bytes());
+        assert!(fb.md.is_empty());
+
+        // Single chunk: TextDelta + TurnEnd must invalidate item 1's cached Markdown.
+        let end = format!(
+            "{}\n",
+            serde_json::to_string(&CanonicalEnvelope::acp(
+                5,
+                None,
+                CanonicalEvent::TurnEnd {
+                    stop_reason: "end_turn".into(),
+                    error: None,
+                    error_kind: None,
+                    usage: None,
+                },
+            ))
+            .expect("serialize end")
+        );
+        fb.push(user.as_bytes());
+        fb.push(d1.as_bytes());
+        fb.md.insert(1, Arc::new(CachedMd::parse("Hel")));
+        let burst = format!("{d2}{end}");
+        fb.push(burst.as_bytes());
+        assert!(
+            !fb.md.contains_key(&1),
+            "TextDelta + TurnEnd in one chunk must invalidate item 1"
+        );
+
+        // Single chunk: TurnReplace + longer replay must still clear stale cached Markdown.
+        fb.md.insert(0, Arc::new(CachedMd::parse("old0")));
+        fb.md.insert(1, Arc::new(CachedMd::parse("old1")));
+        let replace_and_replay = format!("{replace}{user}{d1}{d2}{end}");
+        fb.push(replace_and_replay.as_bytes());
+        assert!(
+            fb.md.is_empty(),
+            "TurnReplace + replay in one chunk must clear md cache even when len >= old len"
+        );
     }
 }

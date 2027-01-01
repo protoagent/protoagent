@@ -565,7 +565,11 @@ pub(super) fn panel<'a>(
                     (
                         "Feed".to_string(),
                         !app.runs.raw_view,
-                        Msg::Run(RunMsg::RawView(false)),
+                        Msg::Run(RunMsg::Takeover {
+                            project: p.key(),
+                            run: r.id.clone(),
+                            open_terminal: false,
+                        }),
                     ),
                     (
                         "Raw".to_string(),
@@ -575,12 +579,25 @@ pub(super) fn panel<'a>(
                 ]));
             }
             if let Some(s) = session {
+                let open_msg = if is_headless {
+                    Msg::Run(RunMsg::Takeover {
+                        project: p.key(),
+                        run: r.id.clone(),
+                        open_terminal: true,
+                    })
+                } else {
+                    terminal(p, s)
+                };
                 acts = acts.push(btn(
-                    "Open terminal",
+                    if is_headless {
+                        "Take over"
+                    } else {
+                        "Open terminal"
+                    },
                     Kind::Primary,
                     false,
                     enter,
-                    terminal(p, s),
+                    open_msg,
                 ));
             }
             // the join needs every member of a `parallel` group: it replays from the first
@@ -1583,6 +1600,7 @@ mod tests {
             cacheable: false,
             holdout_dir: None,
             node: None,
+            required_mcp_transports: Vec::new(),
         };
         let done = |tree: &str| StepRun {
             attempt: 0,

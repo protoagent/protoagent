@@ -361,6 +361,7 @@ fn resolve_refs_extracts_entities_flags_broken_and_used_by() {
             cacheable: false,
             holdout_dir: None,
             node: None,
+            required_mcp_transports: Vec::new(),
         }],
     };
 

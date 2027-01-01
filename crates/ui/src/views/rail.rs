@@ -9,56 +9,144 @@ use theme::{FG, FG_2, FG_3, HOVER, H_ROW_C, R_M, SANS_SEMI, SP1, SP2, SP3, SP4, 
 
 // ═══ rail: one tree, project → its sessions (docs/ui/mockup/b4.html) ═══
 
-/// Attention items across `cards` together with a per-project `(top_state, count)` summary.
+/// Attention items across `cards` together with a per-project `(top_state, count)` summary
+/// and optional `NeedReason` metadata for ACP / pipeline attention reasons (`O4`).
 pub(super) struct AttentionData {
     pub items: Vec<(NeedKey, SessionState)>,
     pub by_project: std::collections::HashMap<ProjectKey, (SessionState, usize)>,
+    #[allow(dead_code)]
+    pub reasons: std::collections::HashMap<NeedKey, protoagent_ui_lib::model::NeedReason>,
+}
+
+/// Scans the active tail of an open session's live feed for the current ACP attention reason.
+///
+/// Stops immediately at the end of a successful turn (`Item::TurnEnd { error: None, error_kind: None }`)
+/// or when subsequent turn progress (`Item::User`, `Item::Text`, `Item::Tool`) supersedes an older
+/// prompt/error so resolved elicitations, logins, and historical errors never stick in the inbox.
+fn session_feed_need_reason(
+    app: &App,
+    session: &SessionKey,
+) -> Option<protoagent_ui_lib::model::NeedReason> {
+    let term = app.ws.terms.get(session)?;
+    let shared = term.shared.lock().unwrap();
+    let feed = shared.feed.lock().unwrap();
+    feed_need_reason(&feed.feed().items)
+}
+
+/// Pure helper extracting any active ACP attention reason from the current turn (since the most
+/// recent `Item::User`).
+///
+/// Scanning to `Item::User` (rather than stopping at `Item::Text`/`Item::Tool` or a cancel-ack
+/// `TurnEnd { error: None, error_kind: None }`) keeps unanswered elicitations, auth prompts, and
+/// `LoopAborted`/`BudgetExceeded` aborts visible until the user responds with a new turn.
+fn feed_need_reason(
+    items: &[protoagent_core::feed::Item],
+) -> Option<protoagent_ui_lib::model::NeedReason> {
+    use protoagent_core::feed::{Item, PermissionState};
+    use protoagent_protocol::events::TurnErrorKind;
+    use protoagent_ui_lib::model::NeedReason;
+    for item in items.iter().rev() {
+        match item {
+            Item::Permission {
+                state: PermissionState::Pending,
+                ..
+            } => return Some(NeedReason::PermissionRequest),
+            Item::Elicitation {
+                resolved: false, ..
+            } => return Some(NeedReason::ElicitationRequest),
+            Item::AuthRequired {
+                resolved: false, ..
+            } => return Some(NeedReason::AuthRequired),
+            Item::TurnEnd {
+                error_kind: Some(TurnErrorKind::LoopAborted),
+                ..
+            } => return Some(NeedReason::LoopAborted),
+            Item::TurnEnd {
+                error_kind: Some(TurnErrorKind::BudgetExceeded),
+                ..
+            } => return Some(NeedReason::BudgetExceeded),
+            Item::Notice { text } if text.starts_with("Loop guard") => {
+                return Some(NeedReason::LoopAborted);
+            }
+            Item::User { .. } => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Computes SYSTEM.md §5 attention items and per-project badge summaries in a single pass.
 pub(super) fn compute_attention(app: &App, cards: &[&HomeCard]) -> AttentionData {
-    let mut need: Vec<(ProjectKey, NeedKey, SessionState, &str)> = Vec::new();
+    let mut need: Vec<(
+        ProjectKey,
+        NeedKey,
+        SessionState,
+        Option<protoagent_ui_lib::model::NeedReason>,
+        &str,
+    )> = Vec::new();
     // an unreachable node's last known question cannot be answered now (fleet decision 3)
     for (node, n) in app.nodes.iter().filter(|(id, _)| app.fl.fleet.live(id)) {
         for c in cards.iter().filter(|c| c.node == *node) {
+            let project = c.key();
             let all: Vec<(&str, SessionState, &str)> = c
                 .assignments
                 .iter()
                 .map(|a| {
                     let info = n.live.info_of(&a.id);
-                    (
-                        a.id.as_str(),
-                        data::session_state(info, n.live.review.contains(&a.id)),
-                        state_since(info),
-                    )
+                    let mut st = data::session_state(info, n.live.review.contains(&a.id));
+                    if !matches!(st, SessionState::Waiting | SessionState::Error) {
+                        let sk = project.session(&a.id);
+                        if let Some(reason) = session_feed_need_reason(app, &sk) {
+                            st = reason.state();
+                        }
+                    }
+                    (a.id.as_str(), st, state_since(info))
                 })
                 .collect();
-            let project = c.key();
             // shortcut: runs come with a loaded project (`ProjectState::runs`), so a gate of a
             // project never opened in this window is not counted; a fleet-wide runs list fixes it
             let runs = app.states.get(&project).map_or(&[][..], |p| &p.runs);
             for (item, st, since) in attention(&all, runs, &n.seen_ready) {
-                let k = match item {
-                    Need::Session(id) => NeedKey::Session(project.session(id)),
-                    Need::Run(id) => NeedKey::Run(project.clone(), id.to_string()),
+                let (k, reason) = match item {
+                    Need::Session(id) => {
+                        let sk = project.session(id);
+                        let r = session_feed_need_reason(app, &sk);
+                        (NeedKey::Session(sk), r)
+                    }
+                    Need::Run(id) => {
+                        let r = runs
+                            .iter()
+                            .find(|run| run.id == id)
+                            .and_then(protoagent_ui_lib::model::need_reason_for_run);
+                        (NeedKey::Run(project.clone(), id.to_string()), r)
+                    }
                 };
-                need.push((project.clone(), k, st, since));
+                need.push((project.clone(), k, st, reason, since));
             }
         }
     }
     // the projects' lists, each in `attention` order, merged by the same key (the sort is stable)
-    need.sort_by_key(|(_, _, st, since)| (*st, since.is_empty(), *since));
+    need.sort_by_key(|(_, _, st, _, since)| (*st, since.is_empty(), *since));
     let mut by_project: std::collections::HashMap<ProjectKey, (SessionState, usize)> =
         std::collections::HashMap::new();
+    let mut reasons: std::collections::HashMap<NeedKey, protoagent_ui_lib::model::NeedReason> =
+        std::collections::HashMap::new();
     let mut items = Vec::with_capacity(need.len());
-    for (project, k, st, _) in need {
+    for (project, k, st, reason, _) in need {
         by_project
             .entry(project)
             .and_modify(|(_, count)| *count += 1)
             .or_insert((st, 1));
+        if let Some(r) = reason {
+            reasons.insert(k.clone(), r);
+        }
         items.push((k, st));
     }
-    AttentionData { items, by_project }
+    AttentionData {
+        items,
+        by_project,
+        reasons,
+    }
 }
 
 /// SYSTEM.md §5 attention set of the sessions in `cards` and the runs of their loaded
@@ -1113,5 +1201,121 @@ mod tests {
                 if *id == "run-unloaded"
                     && steps.iter().map(|a| a.id.as_str()).collect::<Vec<_>>() == ["u1", "u2"]
         ));
+    }
+
+    #[test]
+    fn feed_need_reason_clears_after_turn_end_and_matches_error_kind() {
+        use protoagent_core::feed::Item;
+        use protoagent_protocol::events::TurnErrorKind;
+        use protoagent_ui_lib::model::NeedReason;
+
+        // Real LoopAborted TurnEnd without "loop" substring in `error`.
+        let aborted = [Item::TurnEnd {
+            cost_usd: 0.1,
+            error: Some("repeated identical failing calls".into()),
+            error_kind: Some(TurnErrorKind::LoopAborted),
+        }];
+        assert_eq!(feed_need_reason(&aborted), Some(NeedReason::LoopAborted));
+
+        let budget = [Item::TurnEnd {
+            cost_usd: 5.0,
+            error: Some("spend cap hit".into()),
+            error_kind: Some(TurnErrorKind::BudgetExceeded),
+        }];
+        assert_eq!(feed_need_reason(&budget), Some(NeedReason::BudgetExceeded));
+
+        // Answered elicitation / auth / old loop abort superseded by successful turn -> None.
+        let resolved = [
+            Item::Elicitation {
+                request_id: "e1".into(),
+                message: "Name?".into(),
+                schema: serde_json::Value::Null,
+                resolved: false,
+            },
+            Item::User {
+                text: "Alice".into(),
+                uuid: String::new(),
+                attachments: vec![],
+            },
+            Item::TurnEnd {
+                cost_usd: 0.2,
+                error: None,
+                error_kind: None,
+            },
+        ];
+        assert_eq!(feed_need_reason(&resolved), None);
+
+        // Explicitly resolved elicitation & auth clear immediately without a new Item::User.
+        let resolved_in_place = [
+            Item::Elicitation {
+                request_id: "e2".into(),
+                message: "Region?".into(),
+                schema: serde_json::Value::Null,
+                resolved: true,
+            },
+            Item::AuthRequired {
+                message: "Login".into(),
+                auth_methods: vec![],
+                terminal_cmd: None,
+                resolved: true,
+            },
+        ];
+        assert_eq!(feed_need_reason(&resolved_in_place), None);
+
+        // LoopAborted followed by a cancel-ack normal TurnEnd in the SAME turn stays visible.
+        let abort_then_cancel_ack = [
+            Item::TurnEnd {
+                cost_usd: 0.1,
+                error: Some("repeated failures".into()),
+                error_kind: Some(TurnErrorKind::LoopAborted),
+            },
+            Item::TurnEnd {
+                cost_usd: 0.1,
+                error: None,
+                error_kind: None,
+            },
+        ];
+        assert_eq!(
+            feed_need_reason(&abort_then_cancel_ack),
+            Some(NeedReason::LoopAborted)
+        );
+
+        // Once the user sends a new prompt, the prior turn's abort clears.
+        let old_abort_then_new_turn = [
+            Item::TurnEnd {
+                cost_usd: 0.1,
+                error: Some("repeated failures".into()),
+                error_kind: Some(TurnErrorKind::LoopAborted),
+            },
+            Item::User {
+                text: "try another approach".into(),
+                uuid: String::new(),
+                attachments: vec![],
+            },
+            Item::TurnEnd {
+                cost_usd: 0.2,
+                error: None,
+                error_kind: None,
+            },
+        ];
+        assert_eq!(feed_need_reason(&old_abort_then_new_turn), None);
+
+        // An unanswered elicitation stays active even if later text arrives in the same turn.
+        let elicitation_then_text = [
+            Item::Elicitation {
+                request_id: "e1".into(),
+                message: "Region?".into(),
+                schema: serde_json::Value::Null,
+                resolved: false,
+            },
+            Item::Text {
+                text: "waiting for your answer".into(),
+                scope_id: None,
+            },
+        ];
+        assert_eq!(
+            feed_need_reason(&elicitation_then_text),
+            Some(NeedReason::ElicitationRequest)
+        );
     }
 }

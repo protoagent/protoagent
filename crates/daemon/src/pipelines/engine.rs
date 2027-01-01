@@ -1217,6 +1217,10 @@ impl Engine {
             i.status == Status::Running && i.idle && i.waiting_since.is_empty()
         });
         match target {
+            Some(s) if s.headless && s.driver_mailbox.is_some() => self
+                .m
+                .session_prompt(assignment, text.to_string(), Vec::new())
+                .is_ok(),
             Some(s) if s.headless => {
                 let line = s.kind.headless_user_message(text);
                 self.m.session_write(assignment, line.as_bytes()).is_ok()

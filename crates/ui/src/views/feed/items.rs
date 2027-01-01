@@ -12,7 +12,7 @@ pub(super) fn item<'c, 'e>(rcx: CardRenderCtx<'c, 'e>, idx: usize, item: &Item) 
             uuid,
             attachments,
         } => user(ctx, text, uuid, attachments, agent_accent(rcx.agent_kind)),
-        Item::Text { text } => {
+        Item::Text { text, .. } => {
             if let Some(parsed) = rcx.cache.md.get(&idx) {
                 assistant_text(ctx, idx, parsed, text)
             } else {
@@ -20,7 +20,7 @@ pub(super) fn item<'c, 'e>(rcx: CardRenderCtx<'c, 'e>, idx: usize, item: &Item) 
                 assistant_text(ctx, idx, &parsed, text)
             }
         }
-        Item::Thinking { text } => thinking(ctx, idx, text),
+        Item::Thinking { text, .. } => thinking(ctx, idx, text),
         Item::Tool {
             id,
             name,
@@ -30,21 +30,77 @@ pub(super) fn item<'c, 'e>(rcx: CardRenderCtx<'c, 'e>, idx: usize, item: &Item) 
             is_error,
             patch,
             substeps,
+            output_blob,
             ..
-        } => tool(
-            rcx,
-            idx,
-            ToolCall {
-                id,
-                name,
-                kind: *kind,
-                input,
-                result: result.as_deref(),
-                is_error: *is_error,
-                patch,
-                substeps,
-            },
-        ),
+        } => {
+            let expanded = output_blob
+                .as_ref()
+                .and_then(|b| ctx.expanded_blob(&b.sha256));
+            let card = tool(
+                rcx,
+                idx,
+                ToolCall {
+                    id,
+                    name,
+                    kind: *kind,
+                    input,
+                    result: expanded.map(|e| e.text.as_str()).or(result.as_deref()),
+                    is_error: *is_error,
+                    patch,
+                    substeps,
+                },
+            );
+            if let Some(blob) = output_blob.as_ref() {
+                match expanded {
+                    None => column![
+                        card,
+                        row![btn(
+                            &format!(
+                                "Load full output ({})",
+                                protoagent_core::feed::format_byte_size(blob.bytes)
+                            ),
+                            Kind::Quiet,
+                            true,
+                            None,
+                            Msg::Term(TermMsg::FeedBlobGet {
+                                session: ctx.session().clone(),
+                                sha256: blob.sha256.clone(),
+                                offset: 0,
+                                limit: 1_048_576,
+                            }),
+                        )]
+                    ]
+                    .spacing(SP1)
+                    .into(),
+                    Some(e) if !e.eof => column![
+                        card,
+                        row![btn(
+                            &format!(
+                                "Load more output ({} / {})",
+                                protoagent_core::feed::format_byte_size(e.next_offset),
+                                protoagent_core::feed::format_byte_size(
+                                    e.total_bytes.max(blob.bytes)
+                                )
+                            ),
+                            Kind::Quiet,
+                            true,
+                            None,
+                            Msg::Term(TermMsg::FeedBlobGet {
+                                session: ctx.session().clone(),
+                                sha256: blob.sha256.clone(),
+                                offset: e.next_offset,
+                                limit: 1_048_576,
+                            }),
+                        )]
+                    ]
+                    .spacing(SP1)
+                    .into(),
+                    Some(_) => card,
+                }
+            } else {
+                card
+            }
+        }
         Item::Permission {
             request_id,
             tool_name,
@@ -56,7 +112,14 @@ pub(super) fn item<'c, 'e>(rcx: CardRenderCtx<'c, 'e>, idx: usize, item: &Item) 
             ..
         } => {
             if !options.is_empty() {
-                acp_cards::acp_permission_card(tool_name, &summary(input), options, *state)
+                acp_cards::acp_permission_card(
+                    ctx.session().clone(),
+                    request_id,
+                    tool_name,
+                    &summary(input),
+                    options,
+                    *state,
+                )
             } else {
                 permission(
                     rcx,
@@ -71,23 +134,72 @@ pub(super) fn item<'c, 'e>(rcx: CardRenderCtx<'c, 'e>, idx: usize, item: &Item) 
         }
         Item::Plan { entries } => acp_cards::plan_card(entries),
         Item::Elicitation {
-            message, schema, ..
-        } => acp_cards::elicitation_card(message, schema),
+            request_id,
+            message,
+            schema,
+            resolved,
+        } => {
+            if *resolved {
+                notice_line(&format!("Answered: {message}"))
+            } else {
+                acp_cards::elicitation_card(
+                    ctx.session().clone(),
+                    request_id,
+                    message,
+                    schema,
+                    |k| ctx.elicitation_draft(k),
+                )
+            }
+        }
         Item::AuthRequired {
             message,
             auth_methods,
             terminal_cmd,
-        } => acp_cards::auth_required_card(message, auth_methods, terminal_cmd.as_deref()),
-        Item::TurnEnd { cost_usd, error } => turn_end(*cost_usd, error.as_deref()),
+            ..
+        } => acp_cards::auth_required_card(
+            ctx.session().clone(),
+            message,
+            auth_methods,
+            terminal_cmd.as_deref(),
+        ),
+        Item::TurnEnd {
+            cost_usd,
+            error,
+            error_kind,
+        } => {
+            if matches!(
+                error_kind,
+                Some(protoagent_protocol::events::TurnErrorKind::LoopAborted)
+            ) {
+                acp_cards::loop_warning_card(
+                    ctx.session().clone(),
+                    error.as_deref().unwrap_or("Loop guard aborted turn"),
+                )
+            } else {
+                turn_end(*cost_usd, error.as_deref())
+            }
+        }
         Item::Notice { text } => {
             if text.starts_with("Context compacted") || text.starts_with("Compacted") {
                 acp_cards::compaction_divider(text)
             } else if text.starts_with("Loop guard") {
-                acp_cards::loop_warning_card(text)
+                acp_cards::loop_warning_card(ctx.session().clone(), text)
             } else {
                 notice_line(text)
             }
         }
+        Item::Ext {
+            namespace,
+            kind,
+            payload,
+            scope_id,
+        } => ext::render_ext_card(
+            ctx.session().clone(),
+            namespace,
+            kind,
+            payload,
+            scope_id.as_deref(),
+        ),
         Item::Unknown(raw) => t(raw.chars().take(200).collect::<String>(), fs(T_CAP), FG_3)
             .font(MONO)
             .wrapping(Wrapping::WordOrGlyph)

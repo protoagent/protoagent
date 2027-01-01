@@ -1,10 +1,134 @@
 //! Fast synchronous preflight checks for a pipeline before starting a run: verifies agent
-//! profiles, CLI binaries in `PATH`, and platform OS sandbox runtime availability.
+//! profiles, CLI binaries in `PATH`, minimum CLI versions, auth/env readiness, MCP transport
+//! compatibility, and platform OS sandbox runtime availability.
 
 use super::spec::{find_role, Pipeline, StepKind};
 use crate::agent::AgentKind;
 use crate::profiles::{resolve, Profile};
 use crate::roles::Role;
+
+/// First-class ACP profiles supported in Wave 2A (shown first in the Launch Modal).
+pub const FIRST_CLASS_ACP_PROFILES: [&str; 5] = ["agy", "opencode", "gemini", "kimi", "cursor"];
+
+/// Returns whether `name` is a first-class ACP profile.
+pub fn is_first_class_acp_profile(name: &str) -> bool {
+    FIRST_CLASS_ACP_PROFILES.contains(&name)
+}
+
+/// High-level readiness classification for an agent profile before spawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileReadiness {
+    Ready,
+    LoginNeeded(String),
+    OutdatedCli { found: String, min: String },
+    NotInstalled(String),
+}
+
+impl ProfileReadiness {
+    /// Human-readable status badge label matching the Launch Modal / Pipeline Studio UI.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Ready => "Ready",
+            Self::LoginNeeded(_) => "Login needed",
+            Self::OutdatedCli { .. } => "Outdated CLI",
+            Self::NotInstalled(_) => "Not installed",
+        }
+    }
+}
+
+/// Extracts leading numeric version components from CLI version output (e.g. `"2026.12.23-045d"`
+/// or `"cursor-agent 2026.01.28"` -> `[2026, 12, 23]`).
+pub fn parse_version_tuple(raw: &str) -> Option<Vec<u64>> {
+    for tok in raw.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ':')) {
+        let trimmed = tok.trim_start_matches('v');
+        if !trimmed.starts_with(|c: char| c.is_ascii_digit()) {
+            continue;
+        }
+        let mut parts = Vec::new();
+        for seg in trimmed.split(['.', '-', '+']) {
+            if seg.is_empty() {
+                break;
+            }
+            if seg.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(n) = seg.parse::<u64>() {
+                    parts.push(n);
+                }
+            } else {
+                break;
+            }
+        }
+        if !parts.is_empty() {
+            return Some(parts);
+        }
+    }
+    None
+}
+
+/// Returns `true` when `found` parses to a version tuple `>= min`.
+pub fn version_meets_min(found: &str, min: &str) -> bool {
+    let (Some(f), Some(m)) = (parse_version_tuple(found), parse_version_tuple(min)) else {
+        return false;
+    };
+    let len = f.len().max(m.len());
+    for i in 0..len {
+        let fv = f.get(i).copied().unwrap_or(0);
+        let mv = m.get(i).copied().unwrap_or(0);
+        match fv.cmp(&mv) {
+            std::cmp::Ordering::Greater => return true,
+            std::cmp::Ordering::Less => return false,
+            std::cmp::Ordering::Equal => {}
+        }
+    }
+    true
+}
+
+/// Evaluates binary presence, optional minimum CLI version, and auth/env readiness for `prof`.
+///
+/// Pure with respect to `bin_found`, `detected_version`, and `env_present` so callers can pass
+/// live probes or deterministic test doubles.
+pub fn check_profile_readiness(
+    prof: &Profile,
+    bin_found: bool,
+    detected_version: Option<&str>,
+    env_present: impl Fn(&str) -> bool,
+) -> ProfileReadiness {
+    let bin = prof
+        .acp
+        .as_ref()
+        .and_then(|a| a.binary.as_deref())
+        .filter(|b| !b.is_empty())
+        .or_else(|| prof.launch.split_whitespace().next())
+        .unwrap_or(prof.name.as_str());
+    if !bin.is_empty() && bin != "sh" && !bin_found {
+        return ProfileReadiness::NotInstalled(bin.to_string());
+    }
+    if let Some(min) = prof
+        .acp
+        .as_ref()
+        .and_then(|a| a.min_cli_version.as_deref())
+        .filter(|v| !v.is_empty())
+    {
+        if let Some(found) = detected_version {
+            if !version_meets_min(found, min) {
+                return ProfileReadiness::OutdatedCli {
+                    found: found.to_string(),
+                    min: min.to_string(),
+                };
+            }
+        }
+    }
+    if !prof.sandbox_env.is_empty() && !prof.sandbox_env.iter().any(|k| env_present(k)) {
+        let hint = prof
+            .acp
+            .as_ref()
+            .and_then(|a| a.auth_hint.as_deref())
+            .filter(|h| !h.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("set one of {}", prof.sandbox_env.join(", ")));
+        return ProfileReadiness::LoginNeeded(hint);
+    }
+    ProfileReadiness::Ready
+}
 
 /// Severity of a preflight diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,11 +145,75 @@ pub struct PreflightIssue {
     pub message: String,
 }
 
+/// Probes `bin --version` with a bounded `1500 ms` timeout (returning the first non-empty line).
+///
+/// Only called by [`check_pipeline`] when a profile declares `acp.min_cli_version` and `bin`
+/// exists in `PATH`.
+pub fn probe_cli_version(bin: &str) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new(bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut out = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut out);
+    }
+    if out.trim().is_empty() {
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.read_to_string(&mut out);
+        }
+    }
+    out.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(str::to_string)
+}
+
 /// Runs fast synchronous checks across all steps of `pipeline` without spawning agents.
 pub fn check_pipeline(
     pipeline: &Pipeline,
     roles: &[Role],
     profiles: &[Profile],
+) -> Vec<PreflightIssue> {
+    check_pipeline_with(
+        pipeline,
+        roles,
+        profiles,
+        |bin| protoagent_sys::find_in_path(bin).is_some(),
+        probe_cli_version,
+        |var| std::env::var_os(var).is_some_and(|v| !v.is_empty()),
+    )
+}
+
+/// Testable core of [`check_pipeline`] accepting injected binary, version, and env probes.
+pub fn check_pipeline_with(
+    pipeline: &Pipeline,
+    roles: &[Role],
+    profiles: &[Profile],
+    bin_found: impl Fn(&str) -> bool,
+    version_of: impl Fn(&str) -> Option<String>,
+    env_present: impl Fn(&str) -> bool,
 ) -> Vec<PreflightIssue> {
     let mut issues = Vec::new();
     let sandbox_ok = protoagent_sys::sandbox::sandbox_runtime_available();
@@ -64,15 +252,62 @@ pub fn check_pipeline(
                             message,
                         });
                     }
-                    if let Some(bin) = prof.launch.split_whitespace().next() {
-                        if !bin.is_empty()
-                            && bin != "sh"
-                            && protoagent_sys::find_in_path(bin).is_none()
-                        {
+                    if !step.required_mcp_transports.is_empty()
+                        && prof.acp.as_ref().is_some_and(|a| a.drops_mcp_servers)
+                    {
+                        issues.push(PreflightIssue {
+                            level: PreflightLevel::Error,
+                            step: step.id.clone(),
+                            message: format!(
+                                "profile `{agent}` drops mcpServers, cannot satisfy required_mcp_transports ({})",
+                                step.required_mcp_transports.join(", ")
+                            ),
+                        });
+                    }
+                    let bin = prof
+                        .acp
+                        .as_ref()
+                        .and_then(|a| a.binary.as_deref())
+                        .filter(|b| !b.is_empty())
+                        .or_else(|| prof.launch.split_whitespace().next())
+                        .unwrap_or("");
+                    let found = bin.is_empty() || bin == "sh" || bin_found(bin);
+                    let detected_ver = if found && !bin.is_empty() && bin != "sh" {
+                        prof.acp
+                            .as_ref()
+                            .and_then(|a| a.min_cli_version.as_deref())
+                            .and_then(|_| version_of(bin))
+                    } else {
+                        None
+                    };
+                    match check_profile_readiness(
+                        &prof,
+                        found,
+                        detected_ver.as_deref(),
+                        &env_present,
+                    ) {
+                        ProfileReadiness::Ready => {}
+                        ProfileReadiness::NotInstalled(missing) => {
                             issues.push(PreflightIssue {
                                 level: PreflightLevel::Warning,
                                 step: step.id.clone(),
-                                message: format!("client binary `{bin}` not found in PATH"),
+                                message: format!("client binary `{missing}` not found in PATH"),
+                            });
+                        }
+                        ProfileReadiness::OutdatedCli { found, min } => {
+                            issues.push(PreflightIssue {
+                                level: PreflightLevel::Error,
+                                step: step.id.clone(),
+                                message: format!(
+                                    "Outdated CLI `{bin}` ({found}); requires >= {min}"
+                                ),
+                            });
+                        }
+                        ProfileReadiness::LoginNeeded(hint) => {
+                            issues.push(PreflightIssue {
+                                level: PreflightLevel::Warning,
+                                step: step.id.clone(),
+                                message: format!("Login needed for `{agent}` ({hint})"),
                             });
                         }
                     }
@@ -229,5 +464,81 @@ agent = "definitely-missing-cli-xyz"
         );
         let w = warnings(max, "agent = \"claude-custom\"\nheadless = true");
         assert!(w.len() == 1 && w[0].contains("reports no cost"), "{w:?}");
+    }
+
+    #[test]
+    fn version_comparison_and_profile_readiness_cover_cursor_min_and_auth() {
+        assert!(version_meets_min("2026.12.23-045d656", "2026.12"));
+        assert!(version_meets_min("cursor-agent 2026.12.0", "2026.12"));
+        assert!(!version_meets_min("2026.01.28", "2026.12"));
+        assert!(!version_meets_min("unknown", "2026.12"));
+
+        let cursor = Profile::builtin("cursor").expect("cursor");
+        assert_eq!(
+            check_profile_readiness(&cursor, false, None, |_| true),
+            ProfileReadiness::NotInstalled("cursor-agent".into())
+        );
+        assert_eq!(
+            check_profile_readiness(&cursor, false, None, |_| true).label(),
+            "Not installed"
+        );
+        assert_eq!(
+            check_profile_readiness(&cursor, true, Some("2026.01.28"), |_| true),
+            ProfileReadiness::OutdatedCli {
+                found: "2026.01.28".into(),
+                min: "2026.12".into(),
+            }
+        );
+        assert_eq!(
+            check_profile_readiness(&cursor, true, Some("2026.12.23-045d656"), |_| false).label(),
+            "Login needed"
+        );
+        assert_eq!(
+            check_profile_readiness(&cursor, true, Some("2026.12.23-045d656"), |k| k
+                == "CURSOR_API_KEY"),
+            ProfileReadiness::Ready
+        );
+    }
+
+    #[test]
+    fn preflight_flags_outdated_cli_login_needed_and_drops_mcp_servers() {
+        let mut cursor = Profile::builtin("cursor").expect("cursor");
+        cursor.acp.as_mut().expect("cursor acp").min_cli_version = Some("2026.12".into());
+        let mut cline = Profile::builtin("gemini").expect("gemini");
+        cline.name = "cline".into();
+        cline.launch = "cline".into();
+        cline.acp.as_mut().expect("acp").drops_mcp_servers = true;
+        let profiles = vec![cursor, cline];
+
+        let toml = r#"
+name = "acp-pf"
+
+[[step]]
+id = "cur"
+agent = "cursor"
+
+[[step]]
+id = "cln"
+agent = "cline"
+required_mcp_transports = ["stdio"]
+"#;
+        let p = parse(toml, &[]).expect("parse");
+        let issues = check_pipeline_with(
+            &p,
+            &[],
+            &profiles,
+            |_| true,
+            |bin| (bin == "cursor-agent").then(|| "2026.01.28".into()),
+            |_| false,
+        );
+        assert!(issues.iter().any(|i| i.step == "cur"
+            && i.level == PreflightLevel::Error
+            && i.message.contains("Outdated CLI")));
+        assert!(issues.iter().any(|i| i.step == "cln"
+            && i.level == PreflightLevel::Error
+            && i.message.contains("drops mcpServers")));
+        assert!(issues.iter().any(|i| i.step == "cln"
+            && i.level == PreflightLevel::Warning
+            && i.message.contains("Login needed")));
     }
 }

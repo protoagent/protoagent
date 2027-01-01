@@ -156,7 +156,7 @@ fn a_real_headless_agy_answers() {
     assert!(
         feed.items
             .iter()
-            .any(|i| matches!(i, Item::Text { text } if text.to_lowercase().contains("pong"))),
+            .any(|i| matches!(i, Item::Text { text, .. } if text.to_lowercase().contains("pong"))),
         "no answer: {:?}",
         feed.items
     );

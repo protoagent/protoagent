@@ -6,6 +6,7 @@
 
 mod acp_cards;
 mod explore;
+mod ext;
 mod init;
 mod items;
 mod permission;
@@ -245,6 +246,8 @@ pub(crate) struct CardViewState {
     stopping_tasks: BTreeSet<String>,
     answered: BTreeSet<String>,
     picks: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    expanded_blobs: BTreeMap<String, crate::workspace::ExpandedBlob>,
+    elicitation_drafts: BTreeMap<String, String>,
     rewind: Option<(String, Option<Value>)>,
     /// Precomputed deterministic hash of all fields above.
     state_hash: u64,
@@ -268,6 +271,16 @@ impl CardViewState {
                 )
             })
             .collect();
+        let expanded_blobs: BTreeMap<String, crate::workspace::ExpandedBlob> = pane
+            .expanded_blobs
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let elicitation_drafts: BTreeMap<String, String> = pane
+            .elicitation_drafts
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         let rewind = pane.rewind.clone();
         let mut h = std::collections::hash_map::DefaultHasher::new();
         session.hash(&mut h);
@@ -277,6 +290,8 @@ impl CardViewState {
         stopping_tasks.hash(&mut h);
         answered.hash(&mut h);
         picks.hash(&mut h);
+        expanded_blobs.hash(&mut h);
+        elicitation_drafts.hash(&mut h);
         match &rewind {
             None => 0u8.hash(&mut h),
             Some((uuid, dry)) => {
@@ -299,6 +314,8 @@ impl CardViewState {
             stopping_tasks,
             answered,
             picks,
+            expanded_blobs,
+            elicitation_drafts,
             rewind,
             state_hash: h.finish(),
         }
@@ -327,6 +344,16 @@ impl CardViewState {
                     qs.len() == pqs.len() && qs.iter().all(|(q, v)| pqs.get(q) == Some(v))
                 })
             })
+            && self.expanded_blobs.len() == pane.expanded_blobs.len()
+            && self
+                .expanded_blobs
+                .iter()
+                .all(|(k, v)| pane.expanded_blobs.get(k) == Some(v))
+            && self.elicitation_drafts.len() == pane.elicitation_drafts.len()
+            && self
+                .elicitation_drafts
+                .iter()
+                .all(|(k, v)| pane.elicitation_drafts.get(k) == Some(v))
             && self.rewind == pane.rewind
     }
 
@@ -429,6 +456,24 @@ impl<'c> CardStateRef<'c> {
     pub(super) fn has_draft(&self) -> bool {
         match self {
             Self::Borrowed { has_draft, .. } | Self::Owned { has_draft, .. } => *has_draft,
+        }
+    }
+
+    pub(super) fn expanded_blob(&self, sha256: &str) -> Option<&'c crate::workspace::ExpandedBlob> {
+        match self {
+            Self::Borrowed { pane, .. } => pane.expanded_blobs.get(sha256),
+            Self::Owned { state, .. } => state.expanded_blobs.get(sha256),
+        }
+    }
+
+    pub(super) fn elicitation_draft(&self, key: &str) -> &'c str {
+        match self {
+            Self::Borrowed { pane, .. } => {
+                pane.elicitation_drafts.get(key).map_or("", String::as_str)
+            }
+            Self::Owned { state, .. } => {
+                state.elicitation_drafts.get(key).map_or("", String::as_str)
+            }
         }
     }
 }
@@ -810,7 +855,7 @@ fn build_feed_list<'a>(
     // outside `feed.lock()`, then store back only if the feed generation has not reset.
     let mut new_md: Vec<(usize, Arc<CachedMd>)> = Vec::with_capacity(md_misses.len());
     for idx in md_misses {
-        if let Some(Item::Text { text }) = visible.get(idx - skip) {
+        if let Some(Item::Text { text, .. }) = visible.get(idx - skip) {
             let parsed = Arc::new(CachedMd::parse_with(text, highlight::code_block_spans));
             cache.md.insert(idx, Arc::clone(&parsed));
             new_md.push((idx, parsed));
@@ -1083,33 +1128,61 @@ pub(crate) fn feed_pane<'a>(
     if let Some(el) = render_subagents(pane, caps.control_requests, &out.subagents) {
         body = body.push(el);
     }
-    let (has_acp_items, last_cost_usd) = {
+    let (has_acp_items, usage_tokens, usage_cache_pct, usage_cost_usd, usage_cost_est) = {
         let s = pane.shared.lock().unwrap();
         let f = s.feed.lock().unwrap();
-        let items = &f.feed().items;
-        let has_acp = items.iter().any(|it| {
-            matches!(
-                it,
-                Item::Plan { .. } | Item::Elicitation { .. } | Item::AuthRequired { .. }
-            ) || matches!(it, Item::Permission { options, .. } if !options.is_empty())
-        });
-        let cost = if has_acp {
-            items
+        let feed = f.feed();
+        let items = &feed.items;
+        let has_acp = feed.usage.is_some()
+            || feed.capabilities.is_some()
+            || items.iter().any(|it| {
+                matches!(
+                    it,
+                    Item::Plan { .. }
+                        | Item::Elicitation { .. }
+                        | Item::AuthRequired { .. }
+                        | Item::Ext { .. }
+                ) || matches!(it, Item::Permission { options, .. } if !options.is_empty())
+            });
+        let (tok, cache_pct, cost, est) = if let Some(u) = &feed.usage {
+            let total_tok = u
+                .context_used
+                .unwrap_or(u.uncached_input_tokens + u.cache_read_tokens + u.output_tokens);
+            let cache_pct = u.cache_hit_ratio().map(|r| (r * 100.0).round() as u8);
+            let cost = u.cost_usd.unwrap_or_else(|| {
+                items
+                    .iter()
+                    .rev()
+                    .find_map(|it| match it {
+                        Item::TurnEnd { cost_usd, .. } if *cost_usd > 0.0 => Some(*cost_usd),
+                        _ => None,
+                    })
+                    .unwrap_or(0.0)
+            });
+            (total_tok, cache_pct, cost, u.cost_estimated)
+        } else if has_acp {
+            let cost = items
                 .iter()
                 .rev()
                 .find_map(|it| match it {
                     Item::TurnEnd { cost_usd, .. } if *cost_usd > 0.0 => Some(*cost_usd),
                     _ => None,
                 })
-                .unwrap_or(0.0)
+                .unwrap_or(0.0);
+            (ctx_used, None, cost, false)
         } else {
-            0.0
+            (0, None, 0.0, false)
         };
-        (has_acp, cost)
+        (has_acp, tok, cache_pct, cost, est)
     };
     if has_acp_items {
-        let tok = (ctx_used > 0).then(|| format!("{} tok", tokens(ctx_used)));
-        if let Some(pill) = acp_cards::usage_pill(tok.as_deref(), None, last_cost_usd, false) {
+        let tok = (usage_tokens > 0).then(|| format!("{} tok", tokens(usage_tokens)));
+        if let Some(pill) = acp_cards::usage_pill(
+            tok.as_deref(),
+            usage_cache_pct,
+            usage_cost_usd,
+            usage_cost_est,
+        ) {
             body = body.push(
                 container(pill)
                     .width(Length::Fill)
@@ -1220,9 +1293,12 @@ fn build_settled_cards<'c, 'e>(
     #[cfg(test)]
     CARD_LIST_BUILDS.with(|c| c.set(c.get() + 1));
 
-    let mut rendered: Vec<El<'e>> = Vec::with_capacity(visible.len() + 1);
+    let mut rendered: Vec<(Option<&str>, El<'e>)> = Vec::with_capacity(visible.len() + 1);
     if skip > 0 {
-        rendered.push(t(format!("{skip} earlier items"), fs(T_META), FG_3).into());
+        rendered.push((
+            None,
+            t(format!("{skip} earlier items"), fs(T_META), FG_3).into(),
+        ));
     }
     let record_turn_file = |files: &mut Vec<(String, usize, usize)>, it: &Item| {
         if let Item::Tool {
@@ -1254,12 +1330,25 @@ fn build_settled_cards<'c, 'e>(
 
     // Focus View: fold consecutive runs of 2+ tool calls (with interleaved Thinking traces)
     // into a live timeline while running and a quiet 1-line summary once settled.
+    fn item_scope(it: &Item) -> Option<&str> {
+        match it {
+            Item::Ext { scope_id, .. }
+            | Item::Tool { scope_id, .. }
+            | Item::Text { scope_id, .. }
+            | Item::Thinking { scope_id, .. } => scope_id.as_deref(),
+            _ => None,
+        }
+    }
     let mut rel = 0usize;
     while rel < visible.len() {
         if is_activity_item(&visible[rel]) {
             let start = rel;
+            let group_scope = item_scope(&visible[start]);
             let mut tool_count = 0usize;
-            while rel < visible.len() && is_activity_item(&visible[rel]) {
+            while rel < visible.len()
+                && is_activity_item(&visible[rel])
+                && item_scope(&visible[rel]) == group_scope
+            {
                 if is_tool_item(&visible[rel]) {
                     tool_count += 1;
                 }
@@ -1269,12 +1358,16 @@ fn build_settled_cards<'c, 'e>(
                 for it in &visible[start..rel] {
                     record_turn_file(&mut turn_files, it);
                 }
-                rendered.push(activity_group(rcx, skip + start, &visible[start..rel]));
+                rendered.push((
+                    group_scope,
+                    activity_group(rcx, skip + start, &visible[start..rel]),
+                ));
                 continue;
             }
             rel = start;
         }
         let abs_idx = skip + rel;
+        let cur_scope = item_scope(&visible[rel]);
         let is_real_user =
             matches!(&visible[rel], Item::User { text, .. } if !is_interruption_notice(text));
         if is_real_user {
@@ -1283,7 +1376,7 @@ fn build_settled_cards<'c, 'e>(
             record_turn_file(&mut turn_files, &visible[rel]);
         }
         let el = match &visible[rel] {
-            Item::Text { text } => {
+            Item::Text { text, .. } => {
                 if let Some(parsed) = rcx.cache.md.get(&abs_idx) {
                     assistant_text(rcx.state, abs_idx, parsed, text)
                 } else {
@@ -1294,17 +1387,58 @@ fn build_settled_cards<'c, 'e>(
             Item::TurnEnd {
                 cost_usd,
                 error: None,
+                error_kind: None,
             } => turn_footer(*cost_usd, &turn_files),
             other => item(rcx, abs_idx, other),
         };
         if rel > 0 && is_real_user {
-            rendered.push(space::vertical().height(SP5).into());
+            rendered.push((None, space::vertical().height(SP5).into()));
         }
-        rendered.push(el);
+        rendered.push((cur_scope, el));
         rel += 1;
     }
 
-    Column::with_children(rendered)
+    // Group consecutive elements that were tagged with the same `scope_id` while building, so
+    // activity-group collapsing and user spacers stay strictly 1:1 with each element's scope.
+    if rendered.iter().any(|(s, _)| s.is_some()) {
+        let mut grouped: Vec<El<'e>> = Vec::new();
+        let mut pending_scope: Option<&str> = None;
+        let mut bucket: Vec<El<'e>> = Vec::new();
+        let flush = |grouped: &mut Vec<El<'e>>, scope: Option<&str>, items: &mut Vec<El<'e>>| {
+            if items.is_empty() {
+                return;
+            }
+            if let Some(sid) = scope {
+                let hdr = t(format!("subagent · {sid}"), fs(T_CAP), FG_3).font(MONO);
+                let mut col = Column::new().spacing(SP1).push(hdr);
+                for el in items.drain(..) {
+                    col = col.push(el);
+                }
+                grouped.push(
+                    container(col)
+                        .padding(Padding::ZERO.left(SP3))
+                        .style(|_| surface(CANVAS, LINE, R_S))
+                        .into(),
+                );
+            } else {
+                grouped.append(items);
+            }
+        };
+        for (scope, el) in rendered {
+            if scope != pending_scope && !bucket.is_empty() {
+                flush(&mut grouped, pending_scope, &mut bucket);
+            }
+            pending_scope = scope;
+            bucket.push(el);
+        }
+        flush(&mut grouped, pending_scope, &mut bucket);
+        return Column::with_children(grouped)
+            .spacing(SP2)
+            .width(Length::Fill)
+            .into();
+    }
+
+    Column::with_children(rendered.into_iter().map(|(_, el)| el))
         .spacing(SP2)
         .width(Length::Fill)
         .into()
@@ -1463,10 +1597,13 @@ mod tests {
             substeps: Vec::new(),
             subagent_status: None,
             subagent_task_id: None,
+            output_blob: None,
+            scope_id: None,
         };
         let items = [
             Item::Thinking {
                 text: "planning".into(),
+                scope_id: None,
             },
             mk("Read", ToolKind::Read, serde_json::json!({})),
             mk("read_file", ToolKind::Read, serde_json::json!({})),
@@ -1522,6 +1659,8 @@ mod tests {
             substeps: Vec::new(),
             subagent_status: None,
             subagent_task_id: None,
+            output_blob: None,
+            scope_id: None,
         };
         let running = [mk(Some("ok"), true), mk(Some("ok"), false), mk(None, false)];
         let rs = ActivityStats::from_slice(&running);
@@ -1560,6 +1699,8 @@ mod tests {
             substeps: Vec::new(),
             subagent_status: None,
             subagent_task_id: None,
+            output_blob: None,
+            scope_id: None,
         }];
         let es = ActivityStats::from_slice(&failed_edit);
         assert_eq!(es.edits, 1);
@@ -1581,6 +1722,8 @@ mod tests {
             substeps: Vec::new(),
             subagent_status: None,
             subagent_task_id: None,
+            output_blob: None,
+            scope_id: None,
         };
         let (ic, name, arg) = compact_step_target(&read_it, "/work/");
         assert!(ic.is_some());
@@ -1599,6 +1742,8 @@ mod tests {
             substeps: Vec::new(),
             subagent_status: None,
             subagent_task_id: None,
+            output_blob: None,
+            scope_id: None,
         };
         let (_, _, sibling_arg) = compact_step_target(&sibling_it, "/work");
         assert_eq!(sibling_arg, "/work-other/src/main.rs");
@@ -1615,6 +1760,8 @@ mod tests {
             substeps: Vec::new(),
             subagent_status: None,
             subagent_task_id: None,
+            output_blob: None,
+            scope_id: None,
         };
         let (_, _, root_arg) = compact_step_target(&root_it, "/work");
         assert_eq!(root_arg, "/work");
@@ -1631,6 +1778,8 @@ mod tests {
             substeps: Vec::new(),
             subagent_status: None,
             subagent_task_id: None,
+            output_blob: None,
+            scope_id: None,
         };
         let (_, _, truncated) = compact_step_target(&cmd_it, "/work");
         assert_eq!(truncated.chars().count(), 64);

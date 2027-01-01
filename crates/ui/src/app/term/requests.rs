@@ -3,6 +3,44 @@
 
 use super::*;
 
+/// Fetches a spilled blob chunk via `Request::BlobGet` on the node daemon.
+pub(in crate::app) fn blob_get(
+    session: SessionKey,
+    sha256: String,
+    offset: u64,
+    limit: u32,
+) -> Task<Msg> {
+    let d = Daemon::for_node(&session.node);
+    let id = session.id.clone();
+    let sha_req = sha256.clone();
+    perform(
+        move || d.with_conn(|c| c.blob_get(&id, &sha_req, offset, limit)),
+        move |r| {
+            Msg::Term(TermMsg::FeedBlobLoaded {
+                session,
+                sha256,
+                offset,
+                result: r.map_err(|e| format!("{e:#}")),
+            })
+        },
+    )
+}
+
+/// Uploads an image attachment via `Request::BlobPut` on the node daemon.
+pub(in crate::app) fn blob_put(session: SessionKey, mime: String, data_b64: String) -> Task<Msg> {
+    let d = Daemon::for_node(&session.node);
+    let id = session.id.clone();
+    perform(
+        move || d.with_conn(|c| c.blob_put(&id, &mime, &data_b64)),
+        move |r| {
+            Msg::Term(TermMsg::FeedBlobUploaded {
+                session,
+                result: r.map_err(|e| format!("{e:#}")),
+            })
+        },
+    )
+}
+
 /// A semantic control request to a headless session's agent; its reply comes back as `done`.
 pub(in crate::app) fn control(
     session: SessionKey,

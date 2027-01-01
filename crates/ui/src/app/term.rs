@@ -6,7 +6,7 @@ mod clipboard;
 mod feed_cards;
 mod feed_compose;
 mod feed_control;
-mod feed_strategy;
+pub(crate) mod feed_strategy;
 mod requests;
 pub use clipboard::PastedUpload;
 use clipboard::*;
@@ -136,6 +136,64 @@ pub enum TermMsg {
     FeedScrollTo(SessionKey, f32),
     /// copy the current feed text selection immediately on mouse release (copy-on-select)
     FeedCopySelection(SessionKey),
+    /// lazily fetch a spilled blob chunk via `Request::BlobGet`
+    FeedBlobGet {
+        session: SessionKey,
+        sha256: String,
+        offset: u64,
+        limit: u32,
+    },
+    /// reply to `FeedBlobGet`
+    FeedBlobLoaded {
+        session: SessionKey,
+        sha256: String,
+        offset: u64,
+        result: Result<serde_json::Value, String>,
+    },
+    /// upload an image attachment via `Request::BlobPut`
+    FeedBlobPut {
+        session: SessionKey,
+        mime: String,
+        data_b64: String,
+    },
+    /// reply to `FeedBlobPut`
+    FeedBlobUploaded {
+        session: SessionKey,
+        result: Result<protoagent_protocol::BlobRef, String>,
+    },
+    /// select a dynamic ACP permission option (`PermissionDecision::SelectOption`)
+    FeedPermissionSelect {
+        session: SessionKey,
+        request_id: String,
+        option_id: String,
+    },
+    /// update draft text for a pending ACP elicitation prompt
+    FeedElicitationDraft(SessionKey, String, String),
+    /// reply to an ACP elicitation request (`SessionControl::ElicitationReply`)
+    FeedElicitationReply {
+        session: SessionKey,
+        request_id: String,
+        action: String,
+        content: Option<serde_json::Value>,
+    },
+    /// authenticate with an ACP auth method (`SessionControl::Authenticate`)
+    FeedAuthenticate {
+        session: SessionKey,
+        method_id: String,
+    },
+    /// outbound vendor extension action (`SessionControl::ExtCommand`)
+    FeedExtCommand {
+        session: SessionKey,
+        namespace: String,
+        kind: String,
+        payload: String,
+    },
+    /// completion of a serialized ACP `SessionPrompt` (+ any preceding `BlobPut` uploads)
+    FeedPromptSent(SessionKey, Result<(), String>),
+    /// daemon reply to `SessionControl::ElicitationReply`
+    FeedElicitationReplied(SessionKey, String, Result<serde_json::Value, String>),
+    /// daemon reply to `SessionControl::Authenticate`
+    FeedAuthReplied(SessionKey, Result<serde_json::Value, String>),
 }
 
 impl TermMsg {
@@ -515,7 +573,19 @@ impl App {
             | TermMsg::FeedControlled(..)
             | TermMsg::FeedRewind(..)
             | TermMsg::FeedRewound(..)
-            | TermMsg::FeedRewindCancel(..)) => self.handle_feed_control(msg),
+            | TermMsg::FeedRewindCancel(..)
+            | TermMsg::FeedBlobGet { .. }
+            | TermMsg::FeedBlobLoaded { .. }
+            | TermMsg::FeedBlobPut { .. }
+            | TermMsg::FeedBlobUploaded { .. }
+            | TermMsg::FeedPermissionSelect { .. }
+            | TermMsg::FeedElicitationDraft(..)
+            | TermMsg::FeedElicitationReply { .. }
+            | TermMsg::FeedAuthenticate { .. }
+            | TermMsg::FeedExtCommand { .. }
+            | TermMsg::FeedPromptSent(..)
+            | TermMsg::FeedElicitationReplied(..)
+            | TermMsg::FeedAuthReplied(..)) => self.handle_feed_control(msg),
             msg @ (TermMsg::FeedEdit(..)
             | TermMsg::FeedEditAction(..)
             | TermMsg::FeedFold(..)
@@ -671,10 +741,27 @@ impl App {
         kind: protoagent_core::agent::AgentKind,
         a: &Assignment,
     ) -> crate::views::feed::ComposerDefaults {
+        let sk = self.project_of_assignment(&a.id).map(|p| p.session(&a.id));
+        if let Some(sk) = sk {
+            if let Some(term) = self.ws.terms.get(&sk) {
+                let s = term.shared.lock().unwrap();
+                let f = s.feed.lock().unwrap();
+                if f.feed().capabilities.is_some() {
+                    return feed_strategy::AcpFeedStrategy::composer_defaults_from_feed(f.feed());
+                }
+            }
+        }
         let catalogs = feed_strategy::ModelCatalogs {
             node: self.launch.node_catalogs(node),
         };
         feed_strategy::for_agent(kind).composer_defaults(kind, a, catalogs)
+    }
+
+    fn project_of_assignment(&self, assignment_id: &str) -> Option<ProjectKey> {
+        self.states
+            .iter()
+            .find(|(_, p)| p.assignments.iter().any(|a| a.id == assignment_id))
+            .map(|(k, _)| k.clone())
     }
 
     #[cfg(test)]

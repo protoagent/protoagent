@@ -1091,3 +1091,103 @@ fn acp_only_variants_refuse_legacy_null_fallback() {
     handle.join().expect("mock daemon");
     let _ = std::fs::remove_file(&sock);
 }
+
+#[test]
+fn session_prompt_or_fallback_sends_legacy_line_when_unsupported_or_old() {
+    use protoagent_protocol::{
+        cap, client::Connection, read_json, write_json, Hello, HelloAck, Response, ERR_UNSUPPORTED,
+        PROTO_VERSION,
+    };
+    use std::os::unix::net::UnixListener;
+
+    let legacy = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n";
+
+    // Case 1: daemon lacks `cap::ACP` (e.g. v0.8.30).
+    let sock1 = std::env::temp_dir().join(format!("pa-acp-fb-old-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&sock1);
+    let listener1 = UnixListener::bind(&sock1).expect("bind mock old");
+    let h1 = std::thread::spawn(move || {
+        let (mut stream, _) = listener1.accept().expect("accept");
+        let _hello: Hello = read_json(&mut stream).expect("hello");
+        write_json(
+            &mut stream,
+            &HelloAck {
+                proto: PROTO_VERSION,
+                server: "mock-v0.8.30".into(),
+                caps: Some(vec![]),
+            },
+        )
+        .expect("hello ack");
+        let req: serde_json::Value = read_json(&mut stream).expect("input req");
+        assert_eq!(req["action"], "input");
+        let raw: Vec<u8> = serde_json::from_value(req["data"].clone()).expect("byte array data");
+        assert_eq!(raw, legacy.as_bytes());
+        write_json(
+            &mut stream,
+            &Response {
+                id: req["id"].as_u64().unwrap_or(0),
+                ok: true,
+                error: None,
+                code: None,
+                data: None,
+            },
+        )
+        .expect("ok");
+    });
+    let mut c1 = Connection::connect_to(&sock1).expect("connect old");
+    c1.session_prompt_or_fallback("s1", "hi", vec![], Some(legacy))
+        .expect("fallback succeeds on old daemon");
+    h1.join().expect("mock old");
+    let _ = std::fs::remove_file(&sock1);
+
+    // Case 2: daemon advertises `cap::ACP` but returns `ERR_UNSUPPORTED` (e.g. v0.8.31).
+    let sock2 = std::env::temp_dir().join(format!("pa-acp-fb-unsup-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&sock2);
+    let listener2 = UnixListener::bind(&sock2).expect("bind mock unsup");
+    let h2 = std::thread::spawn(move || {
+        let (mut stream, _) = listener2.accept().expect("accept");
+        let _hello: Hello = read_json(&mut stream).expect("hello");
+        write_json(
+            &mut stream,
+            &HelloAck {
+                proto: PROTO_VERSION,
+                server: "mock-v0.8.31".into(),
+                caps: Some(vec![cap::ACP.into()]),
+            },
+        )
+        .expect("hello ack");
+        let sp: serde_json::Value = read_json(&mut stream).expect("session_prompt");
+        assert_eq!(sp["action"], "session_prompt");
+        write_json(
+            &mut stream,
+            &Response {
+                id: sp["id"].as_u64().unwrap_or(0),
+                ok: false,
+                error: Some("not implemented yet".into()),
+                code: Some(ERR_UNSUPPORTED.into()),
+                data: None,
+            },
+        )
+        .expect("unsupported");
+        let req: serde_json::Value = read_json(&mut stream).expect("fallback input");
+        assert_eq!(req["action"], "input");
+        let raw: Vec<u8> = serde_json::from_value(req["data"].clone()).expect("byte array data");
+        assert_eq!(raw, legacy.as_bytes());
+        write_json(
+            &mut stream,
+            &Response {
+                id: req["id"].as_u64().unwrap_or(0),
+                ok: true,
+                error: None,
+                code: None,
+                data: None,
+            },
+        )
+        .expect("ok");
+    });
+    let mut c2 = Connection::connect_to(&sock2).expect("connect unsup");
+    c2.session_prompt_or_fallback("s1", "hi", vec![], Some(legacy))
+        .expect("fallback succeeds on ERR_UNSUPPORTED daemon");
+    h2.join().expect("mock unsup");
+    let _ = std::fs::remove_file(&sock2);
+}

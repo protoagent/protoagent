@@ -1420,7 +1420,7 @@ mod tests {
             .items
             .iter()
             .filter_map(|it| match it {
-                protoagent_core::feed::Item::Text { text } => Some(text.clone()),
+                protoagent_core::feed::Item::Text { text, .. } => Some(text.clone()),
                 _ => None,
             })
             .collect();

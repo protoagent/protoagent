@@ -28,7 +28,7 @@ mod sessions;
 mod subscription;
 #[cfg(test)]
 pub(crate) use subscription::tick_interval;
-mod term;
+pub(crate) mod term;
 mod ui_state;
 mod view;
 mod window;

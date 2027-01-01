@@ -29,16 +29,17 @@ pub fn apply(feed: &mut Feed, line: &str) {
 }
 
 /// Zero-reparse hot-path consumer folding an in-memory [`CanonicalEvent`] into `feed`.
-pub fn apply_event(feed: &mut Feed, _scope_id: Option<&str>, event: &CanonicalEvent) {
+pub fn apply_event(feed: &mut Feed, scope_id: Option<&str>, event: &CanonicalEvent) {
     match event {
-        CanonicalEvent::Init { config_options, .. } => {
-            if let Some(model) = config_options
-                .iter()
-                .find(|o| o.category == "model")
-                .and_then(|o| o.current_value.as_deref())
-            {
-                feed.model = model.to_string();
-            }
+        CanonicalEvent::Init {
+            capabilities,
+            config_options,
+            ..
+        } => {
+            feed.capabilities = Some(capabilities.clone());
+            feed.config_options = config_options.clone();
+            apply_config_metadata(feed, config_options);
+            feed.bump_items_rev();
         }
         CanonicalEvent::AuthRequired {
             message,
@@ -49,6 +50,7 @@ pub fn apply_event(feed: &mut Feed, _scope_id: Option<&str>, event: &CanonicalEv
                 message: message.clone(),
                 auth_methods: auth_methods.clone(),
                 terminal_cmd: terminal_cmd.clone(),
+                resolved: false,
             });
         }
         CanonicalEvent::User { text, attachments } => {
@@ -67,18 +69,40 @@ pub fn apply_event(feed: &mut Feed, _scope_id: Option<&str>, event: &CanonicalEv
             });
         }
         CanonicalEvent::TextDelta { text, .. } => {
-            if let Some(Item::Text { text: existing }) = feed.items.last_mut() {
-                existing.push_str(text);
-            } else {
-                feed.push_item(Item::Text { text: text.clone() });
+            if let Some(Item::Text {
+                text: existing,
+                scope_id: existing_scope,
+            }) = feed.items.last_mut()
+            {
+                if existing_scope.as_deref() == scope_id {
+                    existing.push_str(text);
+                    let idx = feed.items.len() - 1;
+                    feed.mark_item_mutated(idx);
+                    return;
+                }
             }
+            feed.push_item(Item::Text {
+                text: text.clone(),
+                scope_id: scope_id.map(str::to_string),
+            });
         }
         CanonicalEvent::ThoughtDelta { text, .. } => {
-            if let Some(Item::Thinking { text: existing }) = feed.items.last_mut() {
-                existing.push_str(text);
-            } else {
-                feed.push_item(Item::Thinking { text: text.clone() });
+            if let Some(Item::Thinking {
+                text: existing,
+                scope_id: existing_scope,
+            }) = feed.items.last_mut()
+            {
+                if existing_scope.as_deref() == scope_id {
+                    existing.push_str(text);
+                    let idx = feed.items.len() - 1;
+                    feed.mark_item_mutated(idx);
+                    return;
+                }
             }
+            feed.push_item(Item::Thinking {
+                text: text.clone(),
+                scope_id: scope_id.map(str::to_string),
+            });
         }
         CanonicalEvent::ToolCall {
             id,
@@ -98,16 +122,20 @@ pub fn apply_event(feed: &mut Feed, _scope_id: Option<&str>, event: &CanonicalEv
                 substeps: Vec::new(),
                 subagent_status: None,
                 subagent_task_id: None,
+                output_blob: None,
+                scope_id: scope_id.map(str::to_string),
             });
         }
         CanonicalEvent::ToolUpdate {
             id,
             output,
+            output_blob,
             is_error,
             ..
         } => {
             if let Some(Item::Tool {
                 result,
+                output_blob: blob_slot,
                 is_error: err_flag,
                 ..
             }) = feed
@@ -119,7 +147,11 @@ pub fn apply_event(feed: &mut Feed, _scope_id: Option<&str>, event: &CanonicalEv
                 if let Some(out) = output {
                     *result = Some(out.clone());
                 }
+                if let Some(b) = output_blob {
+                    *blob_slot = Some(b.clone());
+                }
                 *err_flag = *is_error;
+                feed.bump_items_rev();
             }
         }
         CanonicalEvent::Plan { entries } => {
@@ -159,6 +191,7 @@ pub fn apply_event(feed: &mut Feed, _scope_id: Option<&str>, event: &CanonicalEv
                 } else {
                     PermissionState::Resolved
                 };
+                feed.bump_items_rev();
             }
         }
         CanonicalEvent::ElicitationRequest {
@@ -170,6 +203,7 @@ pub fn apply_event(feed: &mut Feed, _scope_id: Option<&str>, event: &CanonicalEv
                 request_id: request_id.clone(),
                 message: message.clone(),
                 schema: schema.clone(),
+                resolved: false,
             });
         }
         CanonicalEvent::Compaction {
@@ -190,13 +224,41 @@ pub fn apply_event(feed: &mut Feed, _scope_id: Option<&str>, event: &CanonicalEv
             };
             feed.push_item(Item::Notice { text });
         }
-        CanonicalEvent::Notice { message, .. } => {
+        CanonicalEvent::Notice { severity, message } => {
+            if severity == "internal" {
+                if let Some(rid) = message.strip_prefix("elicitation_resolved:") {
+                    if let Some(Item::Elicitation { resolved, .. }) = feed
+                        .items
+                        .iter_mut()
+                        .rev()
+                        .find(|it| matches!(it, Item::Elicitation { request_id, .. } if request_id == rid))
+                    {
+                        *resolved = true;
+                        feed.bump_items_rev();
+                    }
+                    return;
+                }
+                if message == "auth_resolved" {
+                    if let Some(Item::AuthRequired { resolved, .. }) = feed
+                        .items
+                        .iter_mut()
+                        .rev()
+                        .find(|it| matches!(it, Item::AuthRequired { .. }))
+                    {
+                        *resolved = true;
+                        feed.bump_items_rev();
+                    }
+                    return;
+                }
+            }
             feed.push_item(Item::Notice {
                 text: message.clone(),
             });
         }
         CanonicalEvent::FeedReset { .. } => {
             feed.items.clear();
+            feed.active_scopes.clear();
+            feed.mark_reset();
         }
         CanonicalEvent::TurnReplace { .. } => {
             // Drop the trailing interrupted turn including its initiating User item so replay
@@ -211,24 +273,100 @@ pub fn apply_event(feed: &mut Feed, _scope_id: Option<&str>, event: &CanonicalEv
                     break;
                 }
             }
+            feed.mark_reset();
         }
-        CanonicalEvent::TurnEnd { error, usage, .. } => {
+        CanonicalEvent::TurnEnd {
+            error,
+            error_kind,
+            usage,
+            ..
+        } => {
+            if let Some(u) = usage {
+                apply_usage(feed, u);
+            }
             let cost_usd = usage.as_ref().and_then(|u| u.cost_usd).unwrap_or(0.0);
             feed.push_item(Item::TurnEnd {
                 cost_usd,
                 error: error.clone(),
+                error_kind: error_kind.clone(),
             });
         }
         CanonicalEvent::Stderr { text } => {
             feed.push_item(Item::Notice { text: text.clone() });
         }
-        CanonicalEvent::SubagentScope { .. }
-        | CanonicalEvent::ConfigUpdate { .. }
-        | CanonicalEvent::CommandsUpdate { .. }
-        | CanonicalEvent::Usage(_)
-        | CanonicalEvent::Ext { .. }
-        | CanonicalEvent::Unknown => {}
+        CanonicalEvent::SubagentScope {
+            subagent_id, state, ..
+        } => {
+            if let Some(entry) = feed
+                .active_scopes
+                .iter_mut()
+                .find(|(id, _)| id == subagent_id)
+            {
+                entry.1 = state.clone();
+            } else {
+                feed.active_scopes
+                    .push((subagent_id.clone(), state.clone()));
+            }
+            feed.bump_items_rev();
+        }
+        CanonicalEvent::ConfigUpdate { config_options } => {
+            feed.config_options = config_options.clone();
+            apply_config_metadata(feed, config_options);
+            feed.bump_items_rev();
+        }
+        CanonicalEvent::CommandsUpdate { commands } => {
+            feed.acp_commands = commands.clone();
+            feed.slash_commands = commands.iter().map(|c| c.name.clone()).collect();
+            feed.bump_items_rev();
+        }
+        CanonicalEvent::Usage(u) => {
+            apply_usage(feed, u);
+            feed.bump_items_rev();
+        }
+        CanonicalEvent::Ext {
+            namespace,
+            kind,
+            payload,
+        } => {
+            feed.push_item(Item::Ext {
+                namespace: namespace.clone(),
+                kind: kind.clone(),
+                payload: payload.get().to_string(),
+                scope_id: scope_id.map(str::to_string),
+            });
+        }
+        CanonicalEvent::Unknown => {}
     }
+}
+
+fn apply_config_metadata(
+    feed: &mut Feed,
+    config_options: &[protoagent_protocol::events::NormalizedConfigOption],
+) {
+    if let Some(model) = config_options
+        .iter()
+        .find(|o| o.category == "model")
+        .and_then(|o| o.current_value.as_deref())
+    {
+        feed.model = model.to_string();
+    }
+    if let Some(mode) = config_options
+        .iter()
+        .find(|o| o.category == "mode")
+        .and_then(|o| o.current_value.as_deref())
+    {
+        feed.permission_mode = mode.to_string();
+    }
+}
+
+fn apply_usage(feed: &mut Feed, u: &protoagent_protocol::events::TokenUsage) {
+    if let Some(used) = u.context_used {
+        feed.context = used;
+    }
+    if let Some(win) = u.context_window {
+        feed.context_window = win;
+    }
+    feed.usage = Some(u.clone());
 }
 
 fn fmt_compact_tokens(n: u64) -> String {
@@ -380,7 +518,10 @@ mod tests {
         );
 
         assert!(matches!(&feed.items[0], Item::User { text, .. } if text == "run tests"));
-        assert!(matches!(&feed.items[1], Item::Text { text } if text == "Hello"));
+        assert!(matches!(
+            &feed.items[1],
+            Item::Text { text, .. } if text == "Hello"
+        ));
         assert!(matches!(
             &feed.items[2],
             Item::Tool { id, kind: ToolKind::Shell, result: Some(r), .. } if id == "t1" && r == "ok"
@@ -392,7 +533,11 @@ mod tests {
         ));
         assert!(matches!(
             &feed.items[4],
-            Item::TurnEnd { cost_usd, error: None } if (*cost_usd - 0.12).abs() < f64::EPSILON
+            Item::TurnEnd {
+                cost_usd,
+                error: None,
+                error_kind: None,
+            } if (*cost_usd - 0.12).abs() < f64::EPSILON
         ));
     }
 
@@ -413,7 +558,10 @@ mod tests {
 
         feed.apply_for(crate::agent::AgentKind::Claude, legacy_claude);
         feed.apply_for(crate::agent::AgentKind::Claude, &acp_line);
-        assert!(matches!(&feed.items[0], Item::Text { text } if text == "from claude"));
+        assert!(matches!(
+            &feed.items[0],
+            Item::Text { text, .. } if text == "from claude"
+        ));
         assert!(matches!(&feed.items[1], Item::Notice { text } if text == "from acp"));
 
         // Even Agy (stream-json) replays embedded canonical lines cleanly.
@@ -488,11 +636,11 @@ mod tests {
         assert!(feed
             .items
             .iter()
-            .any(|it| matches!(it, Item::Text { text } if text == "full")));
+            .any(|it| matches!(it, Item::Text { text, .. } if text == "full")));
         assert!(!feed
             .items
             .iter()
-            .any(|it| matches!(it, Item::Text { text } if text == "half")));
+            .any(|it| matches!(it, Item::Text { text, .. } if text == "half")));
     }
 
     #[test]
@@ -514,6 +662,74 @@ mod tests {
         assert!(matches!(
             &feed_sniff.items[..],
             [Item::Tool { id, name, .. }] if id == "tu1" && name == "Write"
+        ));
+    }
+
+    #[test]
+    fn scoped_text_and_thought_deltas_stay_separate() {
+        let mut feed = Feed::default();
+        feed.apply_event(
+            None,
+            &CanonicalEvent::TextDelta {
+                text: "ROOT A ".into(),
+                message_id: None,
+            },
+        );
+        feed.apply_event(
+            None,
+            &CanonicalEvent::TextDelta {
+                text: "ROOT B".into(),
+                message_id: None,
+            },
+        );
+        feed.apply_event(
+            Some("sub1"),
+            &CanonicalEvent::TextDelta {
+                text: "SUB".into(),
+                message_id: None,
+            },
+        );
+        feed.apply_event(
+            None,
+            &CanonicalEvent::TextDelta {
+                text: "ROOT C".into(),
+                message_id: None,
+            },
+        );
+        feed.apply_event(
+            Some("sub1"),
+            &CanonicalEvent::ThoughtDelta {
+                text: "THINK SUB".into(),
+                message_id: None,
+            },
+        );
+        feed.apply_event(
+            None,
+            &CanonicalEvent::ThoughtDelta {
+                text: "THINK ROOT".into(),
+                message_id: None,
+            },
+        );
+        assert_eq!(feed.items.len(), 5);
+        assert!(matches!(
+            &feed.items[0],
+            Item::Text { text, scope_id: None } if text == "ROOT A ROOT B"
+        ));
+        assert!(matches!(
+            &feed.items[1],
+            Item::Text { text, scope_id: Some(s) } if text == "SUB" && s == "sub1"
+        ));
+        assert!(matches!(
+            &feed.items[2],
+            Item::Text { text, scope_id: None } if text == "ROOT C"
+        ));
+        assert!(matches!(
+            &feed.items[3],
+            Item::Thinking { text, scope_id: Some(s) } if text == "THINK SUB" && s == "sub1"
+        ));
+        assert!(matches!(
+            &feed.items[4],
+            Item::Thinking { text, scope_id: None } if text == "THINK ROOT"
         ));
     }
 }

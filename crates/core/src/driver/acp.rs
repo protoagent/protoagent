@@ -10,7 +10,7 @@ use crate::driver::common::{
 };
 use crate::driver::{
     DriverAction, DriverCommand, HostReply, SessionDriver, SpillId, StartContext, TurnSignal,
-    MAX_PENDING_PROMPTS,
+    MAX_INFLIGHT_RPC, MAX_PENDING_PROMPTS,
 };
 use protoagent_protocol::events::{
     AuthMethod, CanonicalEvent, PermissionOption, PlanEntry, SessionCapabilities, SlashCommandInfo,
@@ -115,8 +115,11 @@ pub struct AcpDriver {
     ctx: StartContext,
     now_ms: u64,
     pending_prompts: VecDeque<(String, Vec<BlobRef>)>,
+    pending_controls: VecDeque<SessionControl>,
+    last_config_options: Vec<protoagent_protocol::events::NormalizedConfigOption>,
     pending_permissions: HashMap<String, PendingPermission>,
     pending_elicitations: HashMap<String, Value>,
+    auth_blocked_handshake: Option<PendingRpc>,
     reconciler: LoadReconciler,
     blob_policy: BlobSpillPolicy,
     load_turns: Vec<ReplayedTurn>,
@@ -139,8 +142,11 @@ impl AcpDriver {
             ctx: StartContext::default(),
             now_ms: 0,
             pending_prompts: VecDeque::new(),
+            pending_controls: VecDeque::new(),
+            last_config_options: Vec::new(),
             pending_permissions: HashMap::new(),
             pending_elicitations: HashMap::new(),
+            auth_blocked_handshake: None,
             reconciler: LoadReconciler::new(Default::default(), 0),
             blob_policy: BlobSpillPolicy::default(),
             load_turns: Vec::new(),
@@ -293,6 +299,12 @@ impl AcpDriver {
                 }) || (code == -32000
                     && err.get("data").and_then(|d| d.get("authMethods")).is_some());
             if auth_match {
+                if matches!(
+                    pending,
+                    PendingRpc::SessionNew | PendingRpc::SessionResume | PendingRpc::SessionLoad
+                ) {
+                    self.auth_blocked_handshake = Some(pending.clone());
+                }
                 let auth_methods = err.get("data").map(parse_auth_methods).unwrap_or_default();
                 if matches!(pending, PendingRpc::SessionLoad) {
                     if let Some(s) = self.state.session_mut() {
@@ -339,6 +351,7 @@ impl AcpDriver {
                 if let Some(s) = self.state.session_mut() {
                     s.active_prompt_id = None;
                 }
+                self.cancel_pending_requests(out);
                 out.push(DriverAction::EmitFeed {
                     scope_id: None,
                     event: CanonicalEvent::TurnEnd {
@@ -395,10 +408,31 @@ impl AcpDriver {
                         usage,
                     },
                 });
+                self.cancel_pending_requests(out);
                 out.push(DriverAction::Turn(TurnSignal::Ended { stop_reason }));
                 self.flush_pending_prompt(out);
             }
-            PendingRpc::Control { .. } => {}
+            PendingRpc::Control { label } => {
+                if label == "authenticate" {
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::Notice {
+                            severity: "internal".into(),
+                            message: "auth_resolved".into(),
+                        },
+                    });
+                    let no_session = self
+                        .state
+                        .session_ref()
+                        .and_then(|s| s.session_id.as_deref())
+                        .is_none_or(str::is_empty);
+                    if let Some(handshake) = self.auth_blocked_handshake.take() {
+                        if no_session {
+                            self.send_session_open(handshake, out);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -432,56 +466,106 @@ impl AcpDriver {
             AcpProtocolState::V1(base)
         };
 
-        let cwd = self.ctx.cwd.to_string_lossy().to_string();
-        if let Some(resume_id) = self.ctx.resume_id.clone() {
-            let can_resume = capabilities.can_resume;
-            if can_resume {
-                let params = json!({
-                    "sessionId": resume_id,
-                    "cwd": cwd,
-                    "mcpServers": [],
-                });
-                self.send_rpc(
-                    "session/resume",
-                    params,
-                    PendingRpc::SessionResume,
-                    self.cfg.handshake_timeout_ms,
-                    true,
-                    out,
-                );
+        let pending = if let Some(_resume_id) = self.ctx.resume_id.as_ref() {
+            if capabilities.can_resume {
+                PendingRpc::SessionResume
             } else {
-                if let Some(s) = self.state.session_mut() {
-                    s.load_in_progress = true;
-                    s.replayed_fps.clear();
+                PendingRpc::SessionLoad
+            }
+        } else {
+            PendingRpc::SessionNew
+        };
+        self.send_session_open(pending, out);
+    }
+
+    fn send_session_open(&mut self, pending: PendingRpc, out: &mut Vec<DriverAction>) {
+        let cwd = self.ctx.cwd.to_string_lossy().to_string();
+        match pending {
+            PendingRpc::SessionResume => {
+                if let Some(resume_id) = self.ctx.resume_id.clone() {
+                    let params = json!({
+                        "sessionId": resume_id,
+                        "cwd": cwd,
+                        "mcpServers": [],
+                    });
+                    self.send_rpc(
+                        "session/resume",
+                        params,
+                        PendingRpc::SessionResume,
+                        self.cfg.handshake_timeout_ms,
+                        true,
+                        out,
+                    );
                 }
-                self.load_turns.clear();
+            }
+            PendingRpc::SessionLoad => {
+                if let Some(resume_id) = self.ctx.resume_id.clone() {
+                    if let Some(s) = self.state.session_mut() {
+                        s.load_in_progress = true;
+                        s.replayed_fps.clear();
+                    }
+                    self.load_turns.clear();
+                    let params = json!({
+                        "sessionId": resume_id,
+                        "cwd": cwd,
+                        "mcpServers": [],
+                    });
+                    self.send_rpc(
+                        "session/load",
+                        params,
+                        PendingRpc::SessionLoad,
+                        self.cfg.handshake_timeout_ms,
+                        true,
+                        out,
+                    );
+                }
+            }
+            _ => {
                 let params = json!({
-                    "sessionId": resume_id,
                     "cwd": cwd,
                     "mcpServers": [],
                 });
                 self.send_rpc(
-                    "session/load",
+                    "session/new",
                     params,
-                    PendingRpc::SessionLoad,
+                    PendingRpc::SessionNew,
                     self.cfg.handshake_timeout_ms,
                     true,
                     out,
                 );
             }
-        } else {
-            let params = json!({
-                "cwd": cwd,
-                "mcpServers": [],
+        }
+    }
+
+    /// Cancels and clears any pending elicitations and permission prompts when a turn ends or is
+    /// cancelled so the agent never waits forever and the inbox clears immediately.
+    fn cancel_pending_requests(&mut self, out: &mut Vec<DriverAction>) {
+        let elicitations: Vec<(String, Value)> = self.pending_elicitations.drain().collect();
+        for (request_id, rpc_id) in elicitations {
+            Self::send_reply(rpc_id, json!({ "action": "cancel" }), out);
+            out.push(DriverAction::EmitFeed {
+                scope_id: None,
+                event: CanonicalEvent::Notice {
+                    severity: "internal".into(),
+                    message: format!("elicitation_resolved:{request_id}"),
+                },
             });
-            self.send_rpc(
-                "session/new",
-                params,
-                PendingRpc::SessionNew,
-                self.cfg.handshake_timeout_ms,
-                true,
+        }
+        let permissions: Vec<(String, PendingPermission)> =
+            self.pending_permissions.drain().collect();
+        for (request_id, pending) in permissions {
+            Self::send_reply(
+                pending.rpc_id,
+                json!({ "outcome": { "outcome": "cancelled" } }),
                 out,
             );
+            out.push(DriverAction::EmitFeed {
+                scope_id: None,
+                event: CanonicalEvent::PermissionResolved {
+                    request_id,
+                    outcome: "cancelled".into(),
+                },
+            });
         }
     }
 
@@ -494,6 +578,7 @@ impl AcpDriver {
             .or_else(|| self.ctx.resume_id.clone())
             .unwrap_or_default();
         let config_options = normalize_config_options(&result);
+        self.last_config_options = config_options.clone();
 
         let (agent_name, agent_version, capabilities, auth_methods, boundary_ev, replay_events) =
             if let Some(s) = self.state.session_mut() {
@@ -576,7 +661,178 @@ impl AcpDriver {
         for (scope_id, event) in replay_events {
             out.push(DriverAction::EmitFeed { scope_id, event });
         }
+        let sid_ready = self
+            .state
+            .session_ref()
+            .and_then(|s| s.session_id.clone())
+            .unwrap_or_default();
+        if !sid_ready.is_empty() {
+            while let Some(ctrl) = self.pending_controls.pop_front() {
+                self.dispatch_control(&sid_ready, ctrl, out);
+            }
+        }
         self.flush_pending_prompt(out);
+    }
+
+    fn dispatch_control(
+        &mut self,
+        session_id: &str,
+        control: SessionControl,
+        out: &mut Vec<DriverAction>,
+    ) {
+        match control {
+            SessionControl::Interrupt => {
+                Self::send_notification("session/cancel", json!({ "sessionId": session_id }), out);
+                self.cancel_pending_requests(out);
+            }
+            SessionControl::SetConfigOption { config_id, value } => {
+                self.send_rpc(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session_id,
+                        "configId": config_id,
+                        "value": value,
+                    }),
+                    PendingRpc::Control {
+                        label: "set_config_option",
+                    },
+                    self.cfg.handshake_timeout_ms,
+                    true,
+                    out,
+                );
+            }
+            SessionControl::SetModel { model } => {
+                if let Some(opt) = self
+                    .last_config_options
+                    .iter()
+                    .find(|o| o.category == "model")
+                {
+                    self.send_rpc(
+                        "session/set_config_option",
+                        json!({
+                            "sessionId": session_id,
+                            "configId": opt.id,
+                            "value": model,
+                        }),
+                        PendingRpc::Control {
+                            label: "set_config_option",
+                        },
+                        self.cfg.handshake_timeout_ms,
+                        true,
+                        out,
+                    );
+                } else {
+                    self.send_rpc(
+                        "session/set_model",
+                        json!({ "sessionId": session_id, "modelId": model }),
+                        PendingRpc::Control { label: "set_model" },
+                        self.cfg.handshake_timeout_ms,
+                        true,
+                        out,
+                    );
+                }
+            }
+            SessionControl::SetEffort { effort } => {
+                if let Some(opt) = self
+                    .last_config_options
+                    .iter()
+                    .find(|o| o.category == "thought_level" || o.category == "effort")
+                {
+                    self.send_rpc(
+                        "session/set_config_option",
+                        json!({
+                            "sessionId": session_id,
+                            "configId": opt.id,
+                            "value": effort,
+                        }),
+                        PendingRpc::Control {
+                            label: "set_config_option",
+                        },
+                        self.cfg.handshake_timeout_ms,
+                        true,
+                        out,
+                    );
+                } else {
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::Notice {
+                            severity: "info".into(),
+                            message: format!("effort \"{effort}\" is not supported by this agent"),
+                        },
+                    });
+                }
+            }
+            SessionControl::SetPermissionMode { mode } => {
+                self.send_rpc(
+                    "session/set_mode",
+                    json!({ "sessionId": session_id, "modeId": mode }),
+                    PendingRpc::Control { label: "set_mode" },
+                    self.cfg.handshake_timeout_ms,
+                    true,
+                    out,
+                );
+            }
+            SessionControl::Steer { text } => {
+                if let Some(method) = self.cfg.steering_method.clone() {
+                    Self::send_notification(
+                        &method,
+                        json!({ "sessionId": session_id, "text": text }),
+                        out,
+                    );
+                }
+            }
+            SessionControl::Authenticate { method_id } => {
+                self.send_rpc(
+                    "authenticate",
+                    json!({ "methodId": method_id }),
+                    PendingRpc::Control {
+                        label: "authenticate",
+                    },
+                    self.cfg.handshake_timeout_ms,
+                    true,
+                    out,
+                );
+            }
+            SessionControl::ElicitationReply {
+                request_id,
+                action,
+                content,
+            } => {
+                if let Some(rpc_id) = self.pending_elicitations.remove(&request_id) {
+                    let mut res = json!({ "action": action });
+                    if let Some(c) = content {
+                        res["content"] = c;
+                    }
+                    Self::send_reply(rpc_id, res, out);
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::Notice {
+                            severity: "internal".into(),
+                            message: format!("elicitation_resolved:{request_id}"),
+                        },
+                    });
+                }
+            }
+            SessionControl::ExtCommand {
+                namespace,
+                kind,
+                payload,
+            } => {
+                let parsed: Value = serde_json::from_str(payload.get()).unwrap_or(Value::Null);
+                let method = format!("_{namespace}/{kind}");
+                self.send_rpc(
+                    &method,
+                    json!({ "sessionId": session_id, "payload": parsed }),
+                    PendingRpc::Control {
+                        label: "ext_command",
+                    },
+                    self.cfg.handshake_timeout_ms,
+                    true,
+                    out,
+                );
+            }
+            _ => {}
+        }
     }
 
     fn handle_notification(&mut self, msg: Value, out: &mut Vec<DriverAction>) {
@@ -1280,6 +1536,7 @@ impl SessionDriver for AcpDriver {
                         out,
                     );
                 }
+                self.cancel_pending_requests(out);
             }
             DriverCommand::Control { control } => {
                 let session_id = self
@@ -1287,86 +1544,19 @@ impl SessionDriver for AcpDriver {
                     .session_ref()
                     .and_then(|s| s.session_id.clone())
                     .unwrap_or_default();
-                match control {
-                    SessionControl::Interrupt => {
-                        Self::send_notification(
-                            "session/cancel",
-                            json!({ "sessionId": session_id }),
-                            out,
-                        );
+                if session_id.is_empty()
+                    && !matches!(
+                        control,
+                        SessionControl::Authenticate { .. }
+                            | SessionControl::ElicitationReply { .. }
+                    )
+                {
+                    if self.pending_controls.len() < MAX_INFLIGHT_RPC {
+                        self.pending_controls.push_back(control);
                     }
-                    SessionControl::SetConfigOption { config_id, value } => {
-                        self.send_rpc(
-                            "session/set_config_option",
-                            json!({
-                                "sessionId": session_id,
-                                "configId": config_id,
-                                "value": value,
-                            }),
-                            PendingRpc::Control {
-                                label: "set_config_option",
-                            },
-                            self.cfg.handshake_timeout_ms,
-                            true,
-                            out,
-                        );
-                    }
-                    SessionControl::SetModel { model } => {
-                        self.send_rpc(
-                            "session/set_model",
-                            json!({ "sessionId": session_id, "modelId": model }),
-                            PendingRpc::Control { label: "set_model" },
-                            self.cfg.handshake_timeout_ms,
-                            true,
-                            out,
-                        );
-                    }
-                    SessionControl::SetPermissionMode { mode } => {
-                        self.send_rpc(
-                            "session/set_mode",
-                            json!({ "sessionId": session_id, "modeId": mode }),
-                            PendingRpc::Control { label: "set_mode" },
-                            self.cfg.handshake_timeout_ms,
-                            true,
-                            out,
-                        );
-                    }
-                    SessionControl::Steer { text } => {
-                        if let Some(method) = self.cfg.steering_method.clone() {
-                            Self::send_notification(
-                                &method,
-                                json!({ "sessionId": session_id, "text": text }),
-                                out,
-                            );
-                        }
-                    }
-                    SessionControl::Authenticate { method_id } => {
-                        self.send_rpc(
-                            "authenticate",
-                            json!({ "methodId": method_id }),
-                            PendingRpc::Control {
-                                label: "authenticate",
-                            },
-                            self.cfg.handshake_timeout_ms,
-                            true,
-                            out,
-                        );
-                    }
-                    SessionControl::ElicitationReply {
-                        request_id,
-                        action,
-                        content,
-                    } => {
-                        if let Some(rpc_id) = self.pending_elicitations.remove(&request_id) {
-                            let mut res = json!({ "action": action });
-                            if let Some(c) = content {
-                                res["content"] = c;
-                            }
-                            Self::send_reply(rpc_id, res, out);
-                        }
-                    }
-                    _ => {}
+                    return;
                 }
+                self.dispatch_control(&session_id, control, out);
             }
         }
     }
@@ -1801,11 +1991,11 @@ mod tests {
         assert!(
             feed.items
                 .iter()
-                .any(|it| matches!(it, Item::Text { text } if text == "ans1"))
+                .any(|it| matches!(it, Item::Text { text, .. } if text == "ans1"))
                 && feed
                     .items
                     .iter()
-                    .any(|it| matches!(it, Item::Text { text } if text == "ans2")),
+                    .any(|it| matches!(it, Item::Text { text, .. } if text == "ans2")),
             "FeedReset must precede replayed items so history survives: {:?}",
             feed.items
         );
@@ -2064,5 +2254,433 @@ mod tests {
                 "expected warning notice for supports_images={supports_images}"
             );
         }
+    }
+
+    #[test]
+    fn startup_controls_defer_until_session_ready_and_ext_command_emits_rpc() {
+        let mut drv = AcpDriver::new(AcpProfileCfg::default());
+        let mut out = Vec::new();
+        drv.on_start(&StartContext::default(), &mut out);
+        out.clear();
+
+        // Queue SetModel, SetEffort, ExtCommand, and Prompt BEFORE session/new returns.
+        drv.on_command(
+            DriverCommand::Control {
+                control: SessionControl::SetModel { model: "m2".into() },
+            },
+            &mut out,
+        );
+        drv.on_command(
+            DriverCommand::Control {
+                control: SessionControl::SetEffort {
+                    effort: "high".into(),
+                },
+            },
+            &mut out,
+        );
+        drv.on_command(
+            DriverCommand::Control {
+                control: SessionControl::ExtCommand {
+                    namespace: "qwen".into(),
+                    kind: "a2ui".into(),
+                    payload: serde_json::value::RawValue::from_string(r#"{"ok":true}"#.into())
+                        .expect("raw"),
+                },
+            },
+            &mut out,
+        );
+        drv.on_command(
+            DriverCommand::Prompt {
+                text: "hello".into(),
+                images: vec![],
+            },
+            &mut out,
+        );
+        assert!(
+            out.is_empty(),
+            "controls must wait for session_id before writing to stdin"
+        );
+
+        // Complete initialize (id=1).
+        let init_reply = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": { "name": "stub" },
+                "agentCapabilities": {}
+            }
+        });
+        drv.on_stdout(format!("{init_reply}\n").as_bytes(), &mut out);
+        let after_init: Vec<Value> = out
+            .drain(..)
+            .filter_map(|a| match a {
+                DriverAction::WriteStdin { bytes, .. } => serde_json::from_slice(&bytes).ok(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(after_init.len(), 1);
+        assert_eq!(after_init[0]["method"], "session/new");
+        let new_id = after_init[0]["id"].as_u64().expect("session/new id");
+
+        // Complete session/new with real sessionId and effort configOption.
+        let new_reply = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": new_id,
+            "result": {
+                "sessionId": "real-sid-42",
+                "configOptions": [{
+                    "id": "thought_opt",
+                    "category": "thought_level",
+                    "currentValue": "low",
+                    "options": [{ "value": "low", "name": "Low" }, { "value": "high", "name": "High" }]
+                }]
+            }
+        });
+        drv.on_stdout(format!("{new_reply}\n").as_bytes(), &mut out);
+        let methods: Vec<(String, String)> = out
+            .iter()
+            .filter_map(|a| match a {
+                DriverAction::WriteStdin { bytes, .. } => {
+                    let v: Value = serde_json::from_slice(bytes).ok()?;
+                    Some((
+                        v["method"].as_str()?.to_string(),
+                        v["params"]["sessionId"].as_str()?.to_string(),
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            methods,
+            vec![
+                ("session/set_model".into(), "real-sid-42".into()),
+                ("session/set_config_option".into(), "real-sid-42".into()),
+                ("_qwen/a2ui".into(), "real-sid-42".into()),
+                ("session/prompt".into(), "real-sid-42".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn auth_resolved_only_emitted_on_successful_authenticate_reply() {
+        let mut drv = AcpDriver::new(AcpProfileCfg::default());
+        let mut out = Vec::new();
+        drv.on_start(
+            &StartContext {
+                cwd: std::path::PathBuf::from("/tmp"),
+                ..Default::default()
+            },
+            &mut out,
+        );
+        let init_reply = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "protocolVersion": 1, "agentInfo": { "name": "test" } }
+        });
+        out.clear();
+        drv.on_stdout(format!("{init_reply}\n").as_bytes(), &mut out);
+
+        // Sending authenticate must NOT emit auth_resolved yet.
+        out.clear();
+        drv.on_command(
+            DriverCommand::Control {
+                control: SessionControl::Authenticate {
+                    method_id: "oauth".into(),
+                },
+            },
+            &mut out,
+        );
+        let has_auth_resolved = |actions: &[DriverAction]| {
+            actions.iter().any(|a| {
+                matches!(
+                    a,
+                    DriverAction::EmitFeed {
+                        event: CanonicalEvent::Notice { severity, message },
+                        ..
+                    } if severity == "internal" && message == "auth_resolved"
+                )
+            })
+        };
+        assert!(!has_auth_resolved(&out));
+        let req_id: u64 = out
+            .iter()
+            .find_map(|a| match a {
+                DriverAction::WriteStdin { bytes, .. } => {
+                    let v: Value = serde_json::from_slice(bytes).ok()?;
+                    (v["method"] == "authenticate").then(|| v["id"].as_u64())?
+                }
+                _ => None,
+            })
+            .expect("authenticate RPC sent");
+
+        // Error reply must NOT emit auth_resolved.
+        out.clear();
+        let err_reply = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": { "code": -32000, "message": "denied" }
+        });
+        drv.on_stdout(format!("{err_reply}\n").as_bytes(), &mut out);
+        assert!(!has_auth_resolved(&out));
+
+        // Second authenticate with Ok reply MUST emit auth_resolved.
+        out.clear();
+        drv.on_command(
+            DriverCommand::Control {
+                control: SessionControl::Authenticate {
+                    method_id: "oauth".into(),
+                },
+            },
+            &mut out,
+        );
+        let req_id2: u64 = out
+            .iter()
+            .find_map(|a| match a {
+                DriverAction::WriteStdin { bytes, .. } => {
+                    let v: Value = serde_json::from_slice(bytes).ok()?;
+                    (v["method"] == "authenticate").then(|| v["id"].as_u64())?
+                }
+                _ => None,
+            })
+            .expect("second authenticate RPC sent");
+        out.clear();
+        let ok_reply = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": req_id2,
+            "result": {}
+        });
+        drv.on_stdout(format!("{ok_reply}\n").as_bytes(), &mut out);
+        assert!(has_auth_resolved(&out));
+    }
+
+    #[test]
+    fn authenticate_retries_blocked_session_new_and_flushes_queued_prompt() {
+        let mut drv = AcpDriver::new(AcpProfileCfg::default());
+        let mut out = Vec::new();
+        drv.on_start(
+            &StartContext {
+                cwd: std::path::PathBuf::from("/tmp"),
+                ..Default::default()
+            },
+            &mut out,
+        );
+        let init_reply = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "protocolVersion": 1, "agentInfo": { "name": "test" } }
+        });
+        out.clear();
+        drv.on_stdout(format!("{init_reply}\n").as_bytes(), &mut out);
+        let new_id: u64 = out
+            .iter()
+            .find_map(|a| match a {
+                DriverAction::WriteStdin { bytes, .. } => {
+                    let v: Value = serde_json::from_slice(bytes).ok()?;
+                    (v["method"] == "session/new").then(|| v["id"].as_u64())?
+                }
+                _ => None,
+            })
+            .expect("session/new sent");
+
+        // session/new fails with auth error (-32000 + authMethods).
+        out.clear();
+        let auth_err = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": new_id,
+            "error": {
+                "code": -32000,
+                "message": "login required",
+                "data": { "authMethods": [{ "id": "oauth", "name": "OAuth" }] }
+            }
+        });
+        drv.on_stdout(format!("{auth_err}\n").as_bytes(), &mut out);
+
+        // Queue a prompt while waiting for login.
+        out.clear();
+        drv.on_command(
+            DriverCommand::Prompt {
+                text: "hello after login".into(),
+                images: vec![],
+            },
+            &mut out,
+        );
+
+        // User runs authenticate -> Ok -> driver must emit auth_resolved AND resend session/new.
+        out.clear();
+        drv.on_command(
+            DriverCommand::Control {
+                control: SessionControl::Authenticate {
+                    method_id: "oauth".into(),
+                },
+            },
+            &mut out,
+        );
+        let auth_req_id: u64 = out
+            .iter()
+            .find_map(|a| match a {
+                DriverAction::WriteStdin { bytes, .. } => {
+                    let v: Value = serde_json::from_slice(bytes).ok()?;
+                    (v["method"] == "authenticate").then(|| v["id"].as_u64())?
+                }
+                _ => None,
+            })
+            .expect("authenticate sent");
+        out.clear();
+        drv.on_stdout(
+            format!(
+                "{}\n",
+                serde_json::json!({ "jsonrpc": "2.0", "id": auth_req_id, "result": {} })
+            )
+            .as_bytes(),
+            &mut out,
+        );
+        let retry_new_id: u64 = out
+            .iter()
+            .find_map(|a| match a {
+                DriverAction::WriteStdin { bytes, .. } => {
+                    let v: Value = serde_json::from_slice(bytes).ok()?;
+                    (v["method"] == "session/new").then(|| v["id"].as_u64())?
+                }
+                _ => None,
+            })
+            .expect("session/new retried after authenticate");
+
+        // Completing retried session/new flushes the queued prompt.
+        out.clear();
+        drv.on_stdout(
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": retry_new_id,
+                    "result": { "sessionId": "sid-after-auth" }
+                })
+            )
+            .as_bytes(),
+            &mut out,
+        );
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::WriteStdin { bytes, .. }
+                if serde_json::from_slice::<Value>(bytes)
+                    .ok()
+                    .is_some_and(|v| v["method"] == "session/prompt" && v["params"]["sessionId"] == "sid-after-auth")
+        )));
+    }
+
+    #[test]
+    fn cancel_and_turn_end_resolve_pending_elicitation_and_permission() {
+        let mut drv = AcpDriver::new(AcpProfileCfg::default());
+        let mut out = Vec::new();
+        drv.on_start(
+            &StartContext {
+                cwd: std::path::PathBuf::from("/tmp"),
+                ..Default::default()
+            },
+            &mut out,
+        );
+        let init_reply = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "protocolVersion": 1, "agentInfo": { "name": "test" } }
+        });
+        out.clear();
+        drv.on_stdout(format!("{init_reply}\n").as_bytes(), &mut out);
+        let new_id: u64 = out
+            .iter()
+            .find_map(|a| match a {
+                DriverAction::WriteStdin { bytes, .. } => {
+                    let v: Value = serde_json::from_slice(bytes).ok()?;
+                    (v["method"] == "session/new").then(|| v["id"].as_u64())?
+                }
+                _ => None,
+            })
+            .expect("session/new sent");
+        out.clear();
+        drv.on_stdout(
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": new_id,
+                    "result": { "sessionId": "sid-1" }
+                })
+            )
+            .as_bytes(),
+            &mut out,
+        );
+
+        // Agent sends elicitation/create and session/request_permission.
+        out.clear();
+        drv.on_stdout(
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 100,
+                    "method": "elicitation/create",
+                    "params": { "message": "pick", "requestedSchema": { "type": "object" } }
+                }),
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 101,
+                    "method": "session/request_permission",
+                    "params": {
+                        "toolCall": { "toolCallId": "tc1", "title": "Bash", "kind": "execute", "rawInput": {} },
+                        "options": [{ "optionId": "0", "name": "Allow", "kind": "allow_once" }]
+                    }
+                })
+            )
+            .as_bytes(),
+            &mut out,
+        );
+        assert_eq!(drv.pending_elicitations.len(), 1);
+        assert_eq!(drv.pending_permissions.len(), 1);
+        let el_rid = drv
+            .pending_elicitations
+            .keys()
+            .next()
+            .cloned()
+            .expect("el id");
+        let perm_rid = drv
+            .pending_permissions
+            .keys()
+            .next()
+            .cloned()
+            .expect("perm id");
+
+        out.clear();
+        drv.on_command(DriverCommand::Cancel, &mut out);
+        assert!(drv.pending_elicitations.is_empty());
+        assert!(drv.pending_permissions.is_empty());
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::WriteStdin { bytes, .. }
+                if serde_json::from_slice::<Value>(bytes)
+                    .ok()
+                    .is_some_and(|v| v["id"] == 100 && v["result"]["action"] == "cancel")
+        )));
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::WriteStdin { bytes, .. }
+                if serde_json::from_slice::<Value>(bytes)
+                    .ok()
+                    .is_some_and(|v| v["id"] == 101 && v["result"]["outcome"]["outcome"] == "cancelled")
+        )));
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::Notice { severity, message },
+                ..
+            } if severity == "internal" && message == &format!("elicitation_resolved:{el_rid}")
+        )));
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::PermissionResolved { request_id, outcome },
+                ..
+            } if request_id == &perm_rid && outcome == "cancelled"
+        )));
     }
 }

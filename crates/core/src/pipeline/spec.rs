@@ -99,6 +99,10 @@ pub struct Step {
     /// fleet node that runs this agent or run step (`docs/components/fleet.md`); None: this machine
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
+    /// MCP transports required by this step (e.g. `["stdio"]`, `["http"]`); preflight fails fast
+    /// when the chosen agent profile silently drops `mcpServers`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_mcp_transports: Vec<String>,
 }
 
 impl Pipeline {
