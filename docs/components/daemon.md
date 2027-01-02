@@ -308,7 +308,12 @@ own input lines (`AgentCaps::echoes_input` = false, currently `agy`) gets echo f
 `Session::queue_echo` buffers the line, and `record_output` inserts it only at a line boundary,
 before the next agent output (including the initial assignment message). Control requests
 (`Request::Control`) require `AgentCaps::control_requests` (Claude). Permissions: for Claude with
-`--permission-prompt-tool stdio`, a `can_use_tool` prompt puts `request_id` into `Session::asks` and
+`--permission-prompt-tool stdio`, sessions launched in bypass mode (including
+`--permission-mode bypassPermissions`) or unattended pipeline steps evaluate non-interactive
+`can_use_tool` prompts through `PermissionPolicy::evaluate`: `AutoAllow` / `AutoDeny` verdicts
+reply directly via `control_response` (never auto-answering `AskUserQuestion` or `ExitPlanMode`,
+and falling back to `Session::asks` if the child stdin write fails or no live child is attached).
+Otherwise (or on `AskHuman`), `can_use_tool` puts `request_id` into `Session::asks` and
 emits `Event::Prompt` in `turn.rs` (session waits); `Request::AnswerPermission` writes the CLI reply
 (`allow`/`deny`, object verbatim) to stdin as a single `control_response` and clears the wait — at
 most once; the daemon rejects a cancelled (`control_cancel_request`) or already-answered prompt.

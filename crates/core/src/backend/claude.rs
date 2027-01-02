@@ -494,7 +494,11 @@ impl HeadlessProtocol for ClaudeHeadless {
                     feed::Control::Ask {
                         request_id,
                         tool_name,
-                    } => Some(HeadlessEvent::Ask(request_id, tool_name)),
+                    } => Some(HeadlessEvent::Ask {
+                        request_id,
+                        tool_name,
+                        input: v["request"]["input"].clone(),
+                    }),
                     feed::Control::Cancel { request_id } => Some(HeadlessEvent::Cancel(request_id)),
                     feed::Control::Reply { request_id, result } => {
                         Some(HeadlessEvent::Reply(request_id, result))

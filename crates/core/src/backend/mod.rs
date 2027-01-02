@@ -37,8 +37,12 @@ pub enum HeadlessEvent {
     Init(String),
     TurnStart,
     TurnEnd(String),
-    /// `can_use_tool`: the request id and the tool's name.
-    Ask(String, String),
+    /// `can_use_tool`: the request id, the tool's name, and the proposed tool input.
+    Ask {
+        request_id: String,
+        tool_name: String,
+        input: serde_json::Value,
+    },
     /// `control_cancel_request`: the CLI withdrew that question.
     Cancel(String),
     /// `control_response`: the reply to our control request of that id.
