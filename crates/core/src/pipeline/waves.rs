@@ -66,11 +66,30 @@ pub struct QueuedPack {
 pub enum WaveStatus {
     Skipped,
     Pending,
-    Running { run_id: String },
-    Paused { run_id: String },
-    Done { run_id: String },
-    Failed { run_id: String },
-    Aborted { run_id: String },
+    Running {
+        run_id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        waiting: bool,
+    },
+    Paused {
+        run_id: String,
+    },
+    Done {
+        run_id: String,
+    },
+    Failed {
+        run_id: String,
+    },
+    Aborted {
+        run_id: String,
+    },
+}
+
+fn run_is_waiting(run: &Run) -> bool {
+    run.steps.iter().any(|s| {
+        matches!(s.state, super::StepState::Gate { .. })
+            || (matches!(s.state, super::StepState::Running { .. }) && !s.waiting_since.is_empty())
+    })
 }
 
 /// Returns true for non-empty slugs containing only `[A-Za-z0-9._-]`, excluding `.` and `..`.
@@ -352,10 +371,10 @@ pub fn load_queue(workdir: &Path, rel_dir: &str) -> (Vec<QueuedPack>, Vec<String
 
 /// Computes the status of each wave in `pack` from existing project runs.
 pub fn wave_statuses(pack: &QueuedPack, runs: &[Run]) -> Vec<(u32, WaveStatus)> {
-    fn pick_latest<'a>(slot: &mut Option<(&'a str, &'a str)>, run: &'a Run) {
+    fn pick_latest<'a>(slot: &mut Option<((&'a str, &'a str), &'a Run)>, run: &'a Run) {
         let key = (run.created_at.as_str(), run.id.as_str());
-        if slot.is_none_or(|prev| key > prev) {
-            *slot = Some(key);
+        if slot.is_none_or(|(prev, _)| key > prev) {
+            *slot = Some((key, run));
         }
     }
 
@@ -383,23 +402,24 @@ pub fn wave_statuses(pack: &QueuedPack, runs: &[Run]) -> Vec<(u32, WaveStatus)> 
                     RunState::Aborted => pick_latest(&mut aborted, r),
                 }
             }
-            let status = if let Some((_, run_id)) = done {
+            let status = if let Some(((_, run_id), _)) = done {
                 WaveStatus::Done {
                     run_id: run_id.to_owned(),
                 }
-            } else if let Some((_, run_id)) = running {
+            } else if let Some(((_, run_id), run)) = running {
                 WaveStatus::Running {
                     run_id: run_id.to_owned(),
+                    waiting: run_is_waiting(run),
                 }
-            } else if let Some((_, run_id)) = paused {
+            } else if let Some(((_, run_id), _)) = paused {
                 WaveStatus::Paused {
                     run_id: run_id.to_owned(),
                 }
-            } else if let Some((_, run_id)) = failed {
+            } else if let Some(((_, run_id), _)) = failed {
                 WaveStatus::Failed {
                     run_id: run_id.to_owned(),
                 }
-            } else if let Some((_, run_id)) = aborted {
+            } else if let Some(((_, run_id), _)) = aborted {
                 WaveStatus::Aborted {
                     run_id: run_id.to_owned(),
                 }
@@ -713,5 +733,99 @@ mod tests {
         assert!(err.to_string().contains("exceeds maximum size"), "{err}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave_status_marks_running_waves_waiting_on_permission_or_gate() {
+        use crate::pipeline::{StepRun, StepState};
+
+        let pack = QueuedPack {
+            slug: "core-phase1".into(),
+            dir: PathBuf::from("/tmp/pack"),
+            entry: entry(1, 0),
+            waves: vec![
+                (1, PathBuf::from("/tmp/pack/wave-1.md")),
+                (2, PathBuf::from("/tmp/pack/wave-2.md")),
+            ],
+        };
+        let step = |state: StepState, waiting_since: &str| StepRun {
+            state,
+            waiting_since: waiting_since.into(),
+            ..StepRun::default()
+        };
+
+        let mut waiting_perm = make_run("r1", &ticket_for("core-phase1", 1), RunState::Running);
+        waiting_perm.steps = vec![step(
+            StepState::Running {
+                assignment: "a1".into(),
+                since: "2027-01-02T07:53:46Z".into(),
+            },
+            "2027-01-02T07:54:20Z",
+        )];
+        let statuses = wave_statuses(&pack, &[waiting_perm.clone()]);
+        assert_eq!(
+            statuses[0],
+            (
+                1,
+                WaveStatus::Running {
+                    run_id: "r1".into(),
+                    waiting: true,
+                }
+            )
+        );
+        let j = serde_json::to_value(&statuses[0].1).expect("serialize WaveStatus");
+        assert_eq!(j["state"], "running");
+        assert_eq!(j["waiting"], true);
+        assert_eq!(next_ready_wave(&pack, &[waiting_perm]), None);
+
+        let mut waiting_gate = make_run("r1", &ticket_for("core-phase1", 1), RunState::Running);
+        waiting_gate.steps = vec![step(
+            StepState::Gate {
+                since: "2027-01-02T08:00:00Z".into(),
+            },
+            "",
+        )];
+        assert_eq!(
+            wave_statuses(&pack, &[waiting_gate])[0],
+            (
+                1,
+                WaveStatus::Running {
+                    run_id: "r1".into(),
+                    waiting: true,
+                }
+            )
+        );
+
+        let mut active = make_run("r1", &ticket_for("core-phase1", 1), RunState::Running);
+        active.steps = vec![
+            step(
+                StepState::Running {
+                    assignment: "a1".into(),
+                    since: "2027-01-02T08:00:00Z".into(),
+                },
+                "",
+            ),
+            step(
+                StepState::Done {
+                    assignment: Some("a0".into()),
+                    ended_at: "2027-01-02T07:59:00Z".into(),
+                },
+                "2027-01-02T07:58:00Z",
+            ),
+        ];
+        let active_st = wave_statuses(&pack, &[active]);
+        assert_eq!(
+            active_st[0],
+            (
+                1,
+                WaveStatus::Running {
+                    run_id: "r1".into(),
+                    waiting: false,
+                }
+            )
+        );
+        let j = serde_json::to_value(&active_st[0].1).expect("serialize WaveStatus");
+        assert_eq!(j["state"], "running");
+        assert!(j.get("waiting").is_none(), "omitted when false: {j}");
     }
 }
