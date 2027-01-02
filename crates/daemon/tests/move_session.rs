@@ -19,14 +19,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    // via `output()`: the Managers' reapers run in this process and would steal the child
-    let out = protoagent_sys::output(
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args),
-    )
-    .unwrap();
+    // via `OwnCommand`: the Managers' reapers run in this process and would steal the child
+    let out = protoagent_sys::OwnCommand::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
     assert!(out.status.success(), "git {args:?}: {out:?}");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }

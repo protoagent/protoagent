@@ -75,6 +75,19 @@ pub struct SandboxedCommand {
     pub env: Vec<(String, String)>,
 }
 
+impl SandboxedCommand {
+    /// Builds a `std::process::Command` from this sandboxed invocation with `current_dir`,
+    /// `env_clear()`, and the sanitized environment applied.
+    pub fn to_command(&self, current_dir: impl AsRef<Path>) -> std::process::Command {
+        let mut cmd = std::process::Command::new(&self.program);
+        cmd.args(&self.args)
+            .current_dir(current_dir)
+            .env_clear()
+            .envs(self.env.iter().map(|(k, v)| (k, v)));
+        cmd
+    }
+}
+
 /// Filters `host_env` through [`ENV_ALLOWLIST`] and applies session-provided `extra_env` overrides.
 pub fn sanitize_env(
     host_env: &[(String, String)],
@@ -869,5 +882,33 @@ mod tests {
             boxed.args
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sandboxed_command_to_command_sets_dir_args_and_clean_env() {
+        let dir = std::env::temp_dir().join(format!("pa-sb-tocmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::env::set_var("PA_SB_LEAK_TEST", "should-not-leak");
+        let boxed = SandboxedCommand {
+            program: "sh".into(),
+            args: vec![
+                "-c".into(),
+                "printf '%s|%s|%s' \"$PWD\" \"$PA_SB_ALLOWED\" \"${PA_SB_LEAK_TEST:-}\"".into(),
+            ],
+            env: vec![("PA_SB_ALLOWED".into(), "yes".into())],
+        };
+        let mut cmd = boxed.to_command(&dir);
+        let out = crate::output(&mut cmd).expect("run sandboxed command");
+        let expected_dir = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut parts = stdout.split('|');
+        let got_dir = std::path::PathBuf::from(parts.next().expect("pwd"));
+        let got_dir = std::fs::canonicalize(&got_dir).unwrap_or(got_dir);
+        assert_eq!(got_dir, expected_dir);
+        assert_eq!(parts.next(), Some("yes"));
+        assert_eq!(parts.next(), Some(""));
     }
 }

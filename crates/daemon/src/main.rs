@@ -5,7 +5,11 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--version") {
-        println!("protoagentd {}", protoagent_protocol::VERSION);
+        // Intentional CLI --version output on stdout.
+        #[allow(clippy::print_stdout)]
+        {
+            println!("protoagentd {}", protoagent_protocol::VERSION);
+        }
         return;
     }
     if let Err(e) = protoagent_daemon::run_daemon() {

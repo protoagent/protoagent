@@ -615,7 +615,7 @@ mod tests {
                 agent_name: "test".into(),
                 agent_version: None,
                 session_id: "s1".into(),
-                capabilities: caps.clone(),
+                capabilities: caps,
                 config_options: opts.clone(),
                 auth_methods: vec![],
             },

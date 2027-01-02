@@ -109,9 +109,9 @@ pub(super) fn artifacts<'a>(
         col = pr_section(app, col, "Closed", &list, &session);
     }
     let node = &p.key().node;
-    let project = p.key().path.clone();
+    let project = &p.key().path;
     for x in others.iter().filter(|x| show(&x.kind)) {
-        col = col.push(art_row(app, node, x, &project));
+        col = col.push(art_row(app, node, x, project));
     }
     // the PR block already names the problem when there is nothing else to show
     let gh = app.gh(node);

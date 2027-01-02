@@ -50,6 +50,8 @@ pub fn spawn_daemon(home: &Path) -> Child {
         .append(true)
         .open(home.join("daemon.err"))
         .unwrap();
+    // Spawns an isolated `protoagentd` daemon process under test (not a child of an in-process reaper).
+    #[allow(clippy::disallowed_methods)]
     Command::new(env!("CARGO_BIN_EXE_protoagentd"))
         .env("PROTOAGENT_HOME", home)
         .env_remove("PROTOAGENT_RESUME_ON_START")

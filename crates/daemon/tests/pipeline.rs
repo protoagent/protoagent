@@ -559,16 +559,15 @@ fn pipeline_worktree() {
         &["commit", "-q", "--allow-empty", "-m", "i"],
     ];
     for args in git_args {
-        // via `output()`: the Manager's reaper runs in this process and would steal the child
-        let ok = protoagent_sys::output(
-            std::process::Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
-                .arg(&s.proj)
-                .args(args),
-        )
-        .unwrap()
-        .status
-        .success();
+        // via `OwnCommand`: the Manager's reaper runs in this process and would steal the child
+        let ok = protoagent_sys::OwnCommand::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+            .arg(&s.proj)
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success();
         assert!(ok, "git {args:?}");
     }
     let _d = start(&s);
@@ -729,21 +728,20 @@ run = "sh .protoagent/steps/check.sh"
 
 fn init_git_repo(dir: &std::path::Path) -> String {
     let run_git = |args: &[&str]| -> String {
-        let out = protoagent_sys::output(
-            std::process::Command::new("git")
-                .args([
-                    "-c",
-                    "user.name=t",
-                    "-c",
-                    "user.email=t@t",
-                    "-c",
-                    "commit.gpgsign=false",
-                    "-C",
-                ])
-                .arg(dir)
-                .args(args),
-        )
-        .unwrap();
+        let out = protoagent_sys::OwnCommand::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "-C",
+            ])
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
         assert!(out.status.success(), "git {args:?}: {out:?}");
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     };
@@ -1413,7 +1411,7 @@ gate = "Approve?"
 #[cfg(target_os = "linux")]
 fn skipped_in_a_sandboxed_step(test: &str) -> bool {
     let nested = std::env::var_os("PROTOAGENT_CTL").is_some()
-        && std::process::Command::new("bwrap")
+        && protoagent_sys::OwnCommand::new("bwrap")
             .args(["--ro-bind", "/", "/", "true"])
             .output()
             .is_ok_and(|o| !o.status.success());
@@ -1460,6 +1458,8 @@ run = "set -e; test -f \"$PROTOAGENT_HOME/gh-token\"; cat \"$PROTOAGENT_HOME/gh-
 
     // Start daemon with GH_TOKEN in its env so we prove the sandbox strips it.
     let bin = env!("CARGO_BIN_EXE_protoagentd");
+    // Spawns an isolated `protoagentd` daemon process under test with a custom environment.
+    #[allow(clippy::disallowed_methods)]
     let mut cmd = std::process::Command::new(bin);
     cmd.env("PROTOAGENT_HOME", &s.home)
         .env("GH_TOKEN", "ghp_host_env_secret")
@@ -1585,6 +1585,8 @@ fn holdout_survives_tampering_with_run_json_and_the_assignment() {
     std::fs::write(bin.join("bwrap"), bwrap).unwrap();
     std::fs::set_permissions(bin.join("bwrap"), std::fs::Permissions::from_mode(0o755)).unwrap();
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    // Spawns an isolated `protoagentd` daemon process under test with a custom PATH.
+    #[allow(clippy::disallowed_methods)]
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_protoagentd"));
     cmd.env("PROTOAGENT_HOME", &s.home)
         .env("PATH", path)

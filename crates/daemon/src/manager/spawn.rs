@@ -1340,7 +1340,7 @@ mod tests {
 
         let fork_a = Assignment {
             fork_at: "turn-5".into(),
-            ..a.clone()
+            ..a
         };
         let (fork_sid, fork_cmd, fork_first) =
             build_command(&p, "", Some("thr-src"), Some(&fork_a), |_| true).unwrap();
@@ -1432,7 +1432,7 @@ mod tests {
         // a fork at a message keeps the conversation up to it
         let at = Assignment {
             fork_at: "u-1".into(),
-            ..a.clone()
+            ..a
         };
         let (_, forked, _) = build_command(&p, "", Some("src"), Some(&at), |_| true).unwrap();
         assert_eq!(

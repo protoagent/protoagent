@@ -965,11 +965,9 @@ fn pane_head_with_bg<'a>(app: &'a App, key: &'a SessionKey, base_bg: iced::Color
                 };
                 cap = cap.push(node_el);
             }
-            let main = iced::widget::column![
-                fit(v.name.clone(), theme::T_HEAD, FG, theme::SANS_SEMI),
-                cap,
-            ]
-            .spacing(1.0);
+            let main =
+                iced::widget::column![fit(v.name, theme::T_HEAD, FG, theme::SANS_SEMI), cap,]
+                    .spacing(1.0);
             let mut r = row![mark, container(main).width(Length::Fill)]
                 .spacing(SP3)
                 .align_y(Alignment::Center);
@@ -1322,17 +1320,14 @@ mod tests {
         // when unfocused.
         app.runs.open_runs.insert(pk.clone(), run_id.clone());
         app.set_project_tab(pk.clone(), ProjectTab::Pipelines);
-        assert_eq!(
-            app.open_run_for(&proj_key),
-            Some((pk.clone(), run_id.clone()))
-        );
+        assert_eq!(app.open_run_for(&proj_key), Some((pk.clone(), run_id)));
         assert_eq!(
             tab_label_from_view(&app, &proj_key, None, false).0,
             "feat(acp): wave 0b — AI control plane"
         );
 
         // Switching away from Pipelines restores the project tab name and key.
-        app.set_project_tab(pk.clone(), ProjectTab::Sessions);
+        app.set_project_tab(pk, ProjectTab::Sessions);
         assert_eq!(app.open_run_for(&proj_key), None);
         assert_eq!(
             tab_label_from_view(&app, &proj_key, None, false).0,
@@ -1409,7 +1404,7 @@ mod tests {
             },
         );
         st_b.runs.push(run_b);
-        app.set_project_tab(pk.clone(), ProjectTab::Roles);
+        app.set_project_tab(pk, ProjectTab::Roles);
         app.set_project_tab(pk_b.clone(), ProjectTab::Pipelines);
         app.runs.open_runs.insert(pk_b.clone(), run_b_id.clone());
         assert_eq!(app.name_of(&proj_key), "Roles · protoagent");

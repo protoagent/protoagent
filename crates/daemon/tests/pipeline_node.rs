@@ -15,7 +15,7 @@ const T: Duration = Duration::from_secs(40);
 const NOT_CONNECTED: &str = "node `gpu` tunnel is not connected";
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("git")
+    let out = protoagent_sys::OwnCommand::new("git")
         .args(["-c", "user.name=t", "-c", "user.email=t@t"])
         .args(["-c", "commit.gpgsign=false", "-C"])
         .arg(dir)

@@ -4,8 +4,7 @@
 mod common;
 
 use protoagent_daemon::manager::Manager;
-use protoagent_sys::output;
-use std::process::Command;
+use protoagent_sys::OwnCommand;
 use std::sync::Arc;
 
 #[test]
@@ -18,7 +17,7 @@ fn output_children_are_not_stolen_by_reaper() {
         .map(|_| {
             std::thread::spawn(|| {
                 for _ in 0..50 {
-                    let out = output(&mut Command::new("true")).expect("spawn true");
+                    let out = OwnCommand::new("true").output().expect("spawn true");
                     assert!(out.status.success(), "{out:?}");
                 }
             })
@@ -37,7 +36,14 @@ fn core_git_children_are_not_stolen_by_reaper() {
     let _ = std::fs::remove_dir_all(&home);
     let repo = home.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
-    let git = |a: &[&str]| output(Command::new("git").arg("-C").arg(&repo).args(a)).unwrap();
+    let git = |a: &[&str]| {
+        OwnCommand::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(a)
+            .output()
+            .unwrap()
+    };
     git(&["init", "-q"]);
     git(&["remote", "add", "origin", "https://github.com/o/r.git"]);
     let manager = Manager::new(home.clone(), std::process::id() as i32);
@@ -71,7 +77,12 @@ fn fs_git_children_are_not_stolen_by_reaper() {
     let sock = home.join("daemon.sock");
     std::fs::create_dir_all(&repo).unwrap();
     let git = |a: &[&str]| {
-        let out = output(Command::new("git").arg("-C").arg(&repo).args(a)).expect("spawn git");
+        let out = OwnCommand::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(a)
+            .output()
+            .expect("spawn git");
         assert!(out.status.success(), "git {a:?}: {out:?}");
     };
     let a_path = repo.join("a.txt");

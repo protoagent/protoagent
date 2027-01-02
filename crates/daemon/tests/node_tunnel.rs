@@ -150,7 +150,7 @@ fn add_states_and_tunnel_reconnect() {
     let node_daemon = || spawn_daemon(&node_home);
     let mut cleanup = Cleanup {
         node: node_daemon(),
-        dir: dir.clone(),
+        dir,
     };
     let node_sock = node_home.join("daemon.sock");
     wait_for("node daemon", Duration::from_secs(10), || {

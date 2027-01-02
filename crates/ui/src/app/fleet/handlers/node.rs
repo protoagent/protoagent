@@ -185,7 +185,7 @@ impl App {
                 d.with_conn(|c| protoagent_core::client::daemon::node_config(c, refresh))
                     .map_err(|e| format!("{e:#}"))
             },
-            move |res| Msg::Fleet(FleetMsg::NodeConfigLoaded(id.clone(), res)),
+            move |res| Msg::Fleet(FleetMsg::NodeConfigLoaded(id, res)),
         )
     }
 

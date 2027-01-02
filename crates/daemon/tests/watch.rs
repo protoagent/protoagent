@@ -132,7 +132,7 @@ fn watch_pushes_project_generation() {
 fn watch_heartbeat_on_an_idle_daemon() {
     let home = common::temp_home("pa-watch-beat");
     let sock = home.join("daemon.sock");
-    let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
+    let manager = Arc::new(Manager::new(home, std::process::id() as i32));
     manager.start_background_tasks();
     common::listen(&manager, &sock);
     let mut watch = Connection::connect_to(&sock).unwrap().watch().unwrap();

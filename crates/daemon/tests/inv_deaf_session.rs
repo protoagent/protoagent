@@ -234,7 +234,7 @@ fn a_nonstop_sender_does_not_slow_the_others() {
         let cut_off = sender.is_finished();
         let _ = hang.shutdown(std::net::Shutdown::Both);
         let sent = sender.join().unwrap();
-        println!("{answers} answers, worst {worst:?}, {sent} bytes from the sender");
+        eprintln!("{answers} answers, worst {worst:?}, {sent} bytes from the sender");
         assert!(!cut_off, "cut off after {sent} bytes");
         assert!(
             answers > 40,

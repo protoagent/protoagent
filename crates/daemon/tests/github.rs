@@ -11,7 +11,6 @@ use protoagent_daemon::manager::Manager;
 use protoagent_protocol::client::Connection;
 use protoagent_protocol::GithubHead;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 const DETAIL: &str = r#"{"data":{"repository":{
@@ -84,8 +83,12 @@ fn fake_github() -> (String, Log) {
 }
 
 fn git(dir: &std::path::Path, args: &[&str]) {
-    // via `output()`: the Manager's reaper runs in this process and would steal the child
-    let ok = protoagent_sys::output(Command::new("git").arg("-C").arg(dir).args(args))
+    // via `OwnCommand`: the Manager's reaper runs in this process and would steal the child
+    let ok = protoagent_sys::OwnCommand::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
         .expect("git runs")
         .status
         .success();

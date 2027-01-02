@@ -135,7 +135,7 @@ fn new_session_fleet() {
             }
         }
     }
-    for n in [NodeId::local(), place.clone(), alf.clone()] {
+    for n in [NodeId::local(), place.clone(), alf] {
         if !n.is_local() {
             let pk = ProjectKey {
                 node: n.clone(),

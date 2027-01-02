@@ -15,7 +15,7 @@ fn damaged_sessions_file_is_kept_aside() {
     assert!(manager.load_persisted().is_empty());
     manager.persist();
 
-    let mut bad = sessions.clone().into_os_string();
+    let mut bad = sessions.into_os_string();
     bad.push(".bad");
     assert_eq!(
         std::fs::read(bad).unwrap(),

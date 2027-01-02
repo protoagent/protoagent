@@ -280,10 +280,7 @@ mod tests {
                 draft: true,
                 ..ok.clone()
             },
-            PrDetail {
-                method: None,
-                ..ok.clone()
-            },
+            PrDetail { method: None, ..ok },
         ] {
             assert!(bad.merge_blocker().is_some(), "{bad:?}");
         }

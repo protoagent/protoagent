@@ -22,7 +22,7 @@ impl App {
                 let (key, res) = match res {
                     Ok(LoadedFile::Remapped { path, file }) => {
                         let new_key = FileTabKey {
-                            node: key.node.clone(),
+                            node: key.node,
                             path: path.clone(),
                         };
                         if let Some(existing) = self.files.editor.find_tab(&new_key) {

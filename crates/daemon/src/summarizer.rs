@@ -187,7 +187,7 @@ mod tests {
         let keep_job = Job {
             workdir: dir.clone(),
             id: "keep".into(),
-            transcript: live.clone(),
+            transcript: live,
             kind: protoagent_core::agent::AgentKind::Claude,
         };
         failed.insert(stale_job.clone(), (stamp, old));
