@@ -10,16 +10,10 @@ headless = true
 args = ["--dangerously-skip-permissions"]
 sandbox = true
 timeout = "90m"
-prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md.
-Read the task in {task}.{?feedback} Fix every reported issue in {feedback}; fix root-cause invariants rather than layering boolean flags or band-aids on top of a broken loop or state machine.{/feedback}
-Implement the smallest complete change with tests and updated docs, but do not commit or push.
-Before handoff, check timeout/error state-cleanup paths (e.g. pending flags, queued work, partial-turn recovery), every state latch (`auth_blocked`, `*_in_flight`, `Failed`, pending maps) for both activation and recovery/reset paths (no one-way deadlocks, no silent drops on RPC saturation, no stale cross-turn correlation), multi-in-flight barrier/FIFO ordering (including overflow-triggering items and `Turn` barriers), dead-code wiring (verify production callers pass live state, not `None`/empty), and off-shard diagnostic flushes.
-Verify outbound and inbound wire shapes against real schemas, dossiers, and fixtures (never invent permissive mock shapes); test burst ordering, error recovery, and transport-error paths with real components/drivers (not only mocks), and verify each new regression test fails without its fix.
-For security, policy, approval, or parser code: default to strict allowlists (reject or AskHuman on anything not explicitly allowlisted), validate request `cwd`/`workdir`/`workingDirectory` against workspace bounds, fail closed on escalation fields, surface every command/argv and escalation field (`grantRoot`, `networkApprovalContext`, `additionalPermissions`, `writeStdin`, `url`, `serverName`, scope) in human-visible titles/messages, redact string values, `{name|key, value}` pairs, and sensitive user answers in wire logs, and probe edge-case bypasses before handoff.
-Before running `protoagent handoff`, perform a brief adversarial self-audit of `git diff {base}` checking the exact criteria above and run `./scripts/arch-check.sh`, `cargo fmt --all --check`, and `cargo clippy --workspace --all-targets -- -D warnings`.
-Summarize what changed, what was verified, and any closed contract.json criteria in {run_dir}/handoff-implement.md.
-Write each check that could not run here (a skipped test, another OS) on its own line in {run_dir}/unverified-implement.txt, again on every round; no file when everything ran.
-Write the pull request text in {run_dir}/pr.md, in English: line 1 is a conventional commit title (`feat(ui): ...`; keep the task's own if it has one), then a blank line and the description: what changed, behaviour to know about, changes outside the task, what was and was not verified. It describes the final state: rewrite it on every round, with no round history and no notes about the run."""
+prompt = """Work as /rust-engineer. Read CLAUDE.md, docs/ARCHITECTURE.md, and the Implement section of .protoagent/prompts/feature-wave.md before editing.
+Use `{base}` as `<base_sha>`.
+Read the task in {task}.{?feedback} Apply and reconcile every reported Fix Blueprint in {feedback} (and the corresponding `handoff-audit-*.md` files) in one pass, fixing root-cause invariants rather than layering band-aids.{/feedback}
+Do not commit or push. Write {run_dir}/handoff-implement.md, {run_dir}/unverified-implement.txt (only if anything could not run), and {run_dir}/pr.md, then run `protoagent handoff`."""
 model = "gemini-pro-orchestrator-neon"
 
 [[step]]
@@ -44,12 +38,8 @@ requires = ["gate"]
 timeout = "30m"
 on_fail = "implement"
 max_attempts = 5
-prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md.
-Review `git diff {base}` against {task} and {handoff} in two passes:
-Pass 1 (spec & scope): task/contract solved, no scope creep, affected docs updated, no dead code.
-Pass 2 (invariants & lessons): lock order, turn.rs single owner, protocol wire tests / is_unknown_request / serde(default), non-lock unwrap(), unsafe soundness (not just comment presence), timeout/error state cleanup, stream-order barriers around buffers/coalescers (including multi-in-flight out-of-order completion and `Turn` barriers), overflow-triggering item loss, cross-layer state synchronization on I/O or transport errors (no orphaned state when one layer resets), string-value and `{name|key, value}` secret redaction, dead-code GC/policy wiring (verify production callers pass live state, not `None`/empty), off-shard diagnostic flushes (zero blocking fs I/O on hot shards), regression tests (verify they actually reproduce the bug), real component/driver integration paths (not just mock tests), UI tokens/snapshots.
-Run targeted tests and edge-case probes rather than only reading the diff. The worktree may be mounted read-only; if `cargo test` fails with read-only filesystem on `target/`, run tests with `CARGO_TARGET_DIR=/tmp/pa-audit-target` or probe in a scratch copy under `/tmp` — never skip probing.
-Never downgrade data loss, event reordering, secret leakage, blocking I/O on hot paths, security policy bypasses, or unimplemented spec/doc requirements to a non-blocking note — every such issue MUST be a `--verdict reject --finding`.
+prompt = """Work as /rust-engineer. Read CLAUDE.md, docs/ARCHITECTURE.md, and the Audit section of .protoagent/prompts/feature-wave.md before reviewing.
+Review `git diff {base}` against {task} and {handoff} in two passes, run targeted tests and edge-case probes, and include an actionable Fix Blueprint for every blocking finding.
 Do not modify repository files; write concise notes only to {run_dir}/handoff-audit-claude.md, then finish with `protoagent handoff --verdict ok` or `protoagent handoff --verdict reject --finding "..."`."""
 model = "opus"
 
@@ -66,12 +56,8 @@ requires = ["gate"]
 timeout = "30m"
 on_fail = "implement"
 max_attempts = 5
-prompt = """Work as /rust-engineer and follow CLAUDE.md and docs/ARCHITECTURE.md.
-Review `git diff {base}` against {task} and {handoff} in two passes:
-Pass 1 (spec & scope): task/contract solved, no scope creep, affected docs updated, no dead code.
-Pass 2 (invariants & lessons): lock order, turn.rs single owner, protocol wire tests / is_unknown_request / serde(default), non-lock unwrap(), unsafe soundness (not just comment presence), timeout/error state cleanup, stream-order barriers around buffers/coalescers (including multi-in-flight out-of-order completion and `Turn` barriers), overflow-triggering item loss, cross-layer state synchronization on I/O or transport errors (no orphaned state when one layer resets), string-value and `{name|key, value}` secret redaction, dead-code GC/policy wiring (verify production callers pass live state, not `None`/empty), off-shard diagnostic flushes (zero blocking fs I/O on hot shards), regression tests (verify they actually reproduce the bug), real component/driver integration paths (not just mock tests), UI tokens/snapshots.
-Run targeted tests and at least one behavioral probe in a scratch copy or stub CLI test for new protocol/runtime/UI paths — not only build or diff checks — and record the probe command and outcome in `handoff-audit-agy.md`. The worktree may be mounted read-only; if `cargo test` fails with read-only filesystem on `target/`, run tests with `CARGO_TARGET_DIR=/tmp/pa-audit-target` or probe in a scratch copy under `/tmp` — never skip probing.
-Never downgrade data loss, event reordering, secret leakage, blocking I/O on hot paths, security policy bypasses, or unimplemented spec/doc requirements to a non-blocking note — every such issue MUST be a `--verdict reject --finding`.
+prompt = """Work as /rust-engineer. Read CLAUDE.md, docs/ARCHITECTURE.md, and the Audit section of .protoagent/prompts/feature-wave.md before reviewing.
+Review `git diff {base}` against {task} and {handoff} in two passes, run targeted tests and at least one behavioral probe for new protocol/runtime/UI paths, record the probe command and outcome in {run_dir}/handoff-audit-agy.md, and include an actionable Fix Blueprint for every blocking finding.
 Do not modify repository files; write concise notes only to {run_dir}/handoff-audit-agy.md, then finish with `protoagent handoff --verdict ok` or `protoagent handoff --verdict reject --finding "..."`."""
 model = "gemini-pro-orchestrator-neon"
 
