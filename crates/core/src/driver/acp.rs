@@ -92,6 +92,7 @@ enum PendingRpc {
     SessionPrompt,
     Compact,
     SetModel,
+    Steer { text: String },
     Control { label: &'static str },
 }
 
@@ -311,7 +312,13 @@ impl AcpDriver {
                 self.cfg.auth_matchers.iter().any(|m| {
                     m.matches(code, &message) || data_str.is_some_and(|d| m.matches(code, d))
                 }) || (code == -32000
-                    && err.get("data").and_then(|d| d.get("authMethods")).is_some());
+                    && (err.get("data").and_then(|d| d.get("authMethods")).is_some()
+                        || matches!(
+                            pending,
+                            PendingRpc::SessionNew
+                                | PendingRpc::SessionResume
+                                | PendingRpc::SessionLoad
+                        )));
             if auth_match {
                 if matches!(
                     pending,
@@ -319,7 +326,18 @@ impl AcpDriver {
                 ) {
                     self.auth_blocked_handshake = Some(pending.clone());
                 }
-                let auth_methods = err.get("data").map(parse_auth_methods).unwrap_or_default();
+                let mut auth_methods = err.get("data").map(parse_auth_methods).unwrap_or_default();
+                if auth_methods.is_empty() {
+                    auth_methods = self
+                        .state
+                        .session_ref()
+                        .map(|s| s.auth_methods.clone())
+                        .unwrap_or_default();
+                }
+                let auth_message = match data_str.map(str::trim).filter(|d| !d.is_empty()) {
+                    Some(d) if !message.contains(d) => format!("{message}: {d}"),
+                    _ => message.clone(),
+                };
                 match pending {
                     PendingRpc::SessionLoad => {
                         if let Some(s) = self.state.session_mut() {
@@ -339,7 +357,7 @@ impl AcpDriver {
                 out.push(DriverAction::EmitFeed {
                     scope_id: None,
                     event: CanonicalEvent::AuthRequired {
-                        message: message.clone(),
+                        message: auth_message,
                         auth_methods,
                         terminal_cmd: self.cfg.auth_hint.clone(),
                     },
@@ -380,14 +398,24 @@ impl AcpDriver {
                 let kind =
                     crate::driver::guard::classify_turn_error(Some(code), &message, Some("error"));
                 if kind == TurnErrorKind::Auth {
+                    let mut auth_methods =
+                        err.get("data").map(parse_auth_methods).unwrap_or_default();
+                    if auth_methods.is_empty() {
+                        auth_methods = self
+                            .state
+                            .session_ref()
+                            .map(|s| s.auth_methods.clone())
+                            .unwrap_or_default();
+                    }
+                    let auth_message = match data_str.map(str::trim).filter(|d| !d.is_empty()) {
+                        Some(d) if !message.contains(d) => format!("{message}: {d}"),
+                        _ => message.clone(),
+                    };
                     out.push(DriverAction::EmitFeed {
                         scope_id: None,
                         event: CanonicalEvent::AuthRequired {
-                            message: message.clone(),
-                            auth_methods: err
-                                .get("data")
-                                .map(parse_auth_methods)
-                                .unwrap_or_default(),
+                            message: auth_message,
+                            auth_methods,
                             terminal_cmd: self.cfg.auth_hint.clone(),
                         },
                     });
@@ -438,6 +466,14 @@ impl AcpDriver {
                     },
                 });
                 self.flush_pending_prompt(out);
+            } else if matches!(pending, PendingRpc::Steer { .. }) {
+                out.push(DriverAction::EmitFeed {
+                    scope_id: None,
+                    event: CanonicalEvent::Notice {
+                        severity: "warning".into(),
+                        message: format!("ACP steering failed ({code}): {message}"),
+                    },
+                });
             } else {
                 let ctx_label = match &pending {
                     PendingRpc::Control { label } => format!(" ({label})"),
@@ -512,6 +548,49 @@ impl AcpDriver {
             PendingRpc::SetModel => {
                 self.model_barriers_in_flight = self.model_barriers_in_flight.saturating_sub(1);
                 self.flush_pending_prompt(out);
+            }
+            PendingRpc::Steer { text } => {
+                let outcome = result.get("outcome").and_then(Value::as_str);
+                if matches!(outcome, Some("promptRequired" | "prompt_required")) {
+                    if self.mcp_blocked {
+                        out.push(DriverAction::EmitFeed {
+                            scope_id: None,
+                            event: CanonicalEvent::Notice {
+                                severity: "warning".into(),
+                                message: "ACP steering requires a prompt, but session is blocked due to unsupported MCP transports".into(),
+                            },
+                        });
+                    } else if self.pending_prompts.len() < MAX_PENDING_PROMPTS {
+                        self.pending_prompts.push_back((text, Vec::new()));
+                        out.push(DriverAction::EmitFeed {
+                            scope_id: None,
+                            event: CanonicalEvent::Notice {
+                                severity: "info".into(),
+                                message: "no active turn for steering; queued as next prompt"
+                                    .into(),
+                            },
+                        });
+                        self.flush_pending_prompt(out);
+                    } else {
+                        out.push(DriverAction::EmitFeed {
+                            scope_id: None,
+                            event: CanonicalEvent::Notice {
+                                severity: "warning".into(),
+                                message: "ACP steering requires a prompt, but pending prompt queue is full".into(),
+                            },
+                        });
+                    }
+                } else if let Some(other) =
+                    outcome.filter(|o| !matches!(*o, "injected" | "accepted" | "ok" | "queued"))
+                {
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::Notice {
+                            severity: "warning".into(),
+                            message: format!("ACP steering returned outcome \"{other}\""),
+                        },
+                    });
+                }
             }
             PendingRpc::Control { label } => {
                 if label == "authenticate" {
@@ -887,11 +966,15 @@ impl AcpDriver {
                 }
             }
             SessionControl::SetEffort { effort } => {
-                if let Some(opt) = self
-                    .last_config_options
-                    .iter()
-                    .find(|o| o.category == "thought_level" || o.category == "effort")
-                {
+                if let Some(opt) = self.last_config_options.iter().find(|o| {
+                    matches!(
+                        o.category.as_str(),
+                        "thought_level" | "effort" | "reasoning_effort" | "thinking"
+                    ) || matches!(
+                        o.id.as_str(),
+                        "thought_level" | "effort" | "reasoning_effort" | "thinking"
+                    )
+                }) {
                     self.send_rpc(
                         "session/set_config_option",
                         json!({
@@ -927,12 +1010,47 @@ impl AcpDriver {
                 );
             }
             SessionControl::Steer { text } => {
-                if let Some(method) = self.cfg.steering_method.clone() {
-                    Self::send_notification(
-                        &method,
-                        json!({ "sessionId": session_id, "text": text }),
-                        out,
-                    );
+                let can_steer = self
+                    .state
+                    .session_ref()
+                    .is_some_and(|s| s.capabilities.can_steer);
+                let method = self
+                    .cfg
+                    .steering_method
+                    .clone()
+                    .or_else(|| can_steer.then(|| "_session/steering".into()));
+                if let Some(method) = method {
+                    let params = json!({
+                        "sessionId": session_id,
+                        "prompt": [{ "type": "text", "text": text }],
+                    });
+                    if self
+                        .send_rpc(
+                            &method,
+                            params,
+                            PendingRpc::Steer { text },
+                            self.cfg.handshake_timeout_ms,
+                            true,
+                            out,
+                        )
+                        .is_none()
+                    {
+                        out.push(DriverAction::EmitFeed {
+                            scope_id: None,
+                            event: CanonicalEvent::Notice {
+                                severity: "warning".into(),
+                                message: "failed to send steering: RPC table is full".into(),
+                            },
+                        });
+                    }
+                } else {
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::Notice {
+                            severity: "info".into(),
+                            message: "steering is not supported by this agent".into(),
+                        },
+                    });
                 }
             }
             SessionControl::Compact => {
@@ -1320,9 +1438,76 @@ impl AcpDriver {
             }
             "config_option_update" => {
                 let config_options = normalize_config_options(update);
+                self.last_config_options = config_options.clone();
                 self.push_feed_event(
                     scope_id,
                     CanonicalEvent::ConfigUpdate { config_options },
+                    out,
+                );
+            }
+            "current_mode_update" => {
+                let mode = update
+                    .get("currentModeId")
+                    .or_else(|| update.get("current_mode_id"))
+                    .or_else(|| update.get("modeId"))
+                    .or_else(|| update.get("mode_id"))
+                    .and_then(Value::as_str);
+                if let Some(mode) = mode.filter(|m| !m.is_empty()) {
+                    if let Some(opt) = self
+                        .last_config_options
+                        .iter_mut()
+                        .find(|o| o.category == "mode" || o.id == "mode")
+                    {
+                        opt.current_value = Some(mode.to_string());
+                    } else {
+                        self.last_config_options.push(
+                            protoagent_protocol::events::NormalizedConfigOption {
+                                id: "mode".into(),
+                                category: "mode".into(),
+                                label: "Mode".into(),
+                                current_value: Some(mode.to_string()),
+                                choices: Vec::new(),
+                            },
+                        );
+                    }
+                    let config_options = self.last_config_options.clone();
+                    self.push_feed_event(
+                        scope_id,
+                        CanonicalEvent::ConfigUpdate { config_options },
+                        out,
+                    );
+                }
+            }
+            "notice" => {
+                let severity = update
+                    .get("severity")
+                    .and_then(Value::as_str)
+                    .unwrap_or("info")
+                    .to_string();
+                let message = update
+                    .get("message")
+                    .or_else(|| update.get("title"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if !message.is_empty() {
+                    self.push_feed_event(
+                        scope_id,
+                        CanonicalEvent::Notice { severity, message },
+                        out,
+                    );
+                }
+            }
+            "a2ui" => {
+                let raw = RawValue::from_string(update.to_string())
+                    .unwrap_or_else(|_| RawValue::from_string("null".into()).expect("static json"));
+                self.push_feed_event(
+                    scope_id,
+                    CanonicalEvent::Ext {
+                        namespace: "qwen".into(),
+                        kind: "a2ui".into(),
+                        payload: raw,
+                    },
                     out,
                 );
             }
@@ -1613,6 +1798,7 @@ impl SessionDriver for AcpDriver {
     fn on_start(&mut self, ctx: &StartContext, out: &mut Vec<DriverAction>) {
         self.ctx = ctx.clone();
         self.now_ms = ctx.now_ms;
+        self.auth_blocked_handshake = None;
         self.compact_in_flight = false;
         self.model_barriers_in_flight = 0;
         self.mcp_blocked = false;
@@ -1744,6 +1930,18 @@ impl SessionDriver for AcpDriver {
                         },
                     });
                     self.flush_pending_prompt(out);
+                }
+                PendingRpc::Steer { .. } => {
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::Notice {
+                            severity: "warning".into(),
+                            message: format!(
+                                "ACP steering timed out after {} ms",
+                                self.cfg.handshake_timeout_ms
+                            ),
+                        },
+                    });
                 }
                 PendingRpc::Initialize | PendingRpc::Control { .. } => {}
             }
@@ -1920,6 +2118,7 @@ impl SessionDriver for AcpDriver {
 
     fn on_shutdown(&mut self, out: &mut Vec<DriverAction>) {
         self.pending_host_calls.clear();
+        self.auth_blocked_handshake = None;
         self.compact_in_flight = false;
         self.model_barriers_in_flight = 0;
         if let Some(session_id) = self.state.session_ref().and_then(|s| s.session_id.clone()) {
@@ -1951,6 +2150,13 @@ fn parse_auth_methods(val: &Value) -> Vec<AuthMethod> {
                             .get("_meta")
                             .and_then(|meta| meta.get("type"))
                             .and_then(Value::as_str)
+                            .or_else(|| {
+                                m.get("_meta")
+                                    .and_then(|meta| meta.get("terminal-auth"))
+                                    .is_some()
+                                    .then_some("terminal")
+                            })
+                            .or_else(|| m.get("type").and_then(Value::as_str))
                             .map(str::to_string),
                     })
                 })
@@ -3924,5 +4130,277 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn steering_injected_succeeds_without_warning() {
+        let caps = json!({"_meta": {"steering": {"supported": true}}});
+        let (mut drv, out) = init_acp_driver(caps, AcpProfileCfg::default(), start_ctx());
+        finish_session_new(&mut drv, &out);
+
+        let mut out = Vec::new();
+        drv.on_command(
+            DriverCommand::Control {
+                control: SessionControl::Steer {
+                    text: "stay focused".into(),
+                },
+            },
+            &mut out,
+        );
+        let steer_id = last_rpc_id(&out, "_session/steering").expect("steering rpc");
+        out.clear();
+        let reply = json!({"jsonrpc": "2.0", "id": steer_id, "result": {"outcome": "injected"}});
+        drv.on_stdout(format!("{reply}\n").as_bytes(), &mut out);
+        assert!(last_rpc_id(&out, "session/prompt").is_none());
+        assert!(!out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::Notice { severity, .. },
+                ..
+            } if severity == "warning" || severity == "error"
+        )));
+    }
+
+    #[test]
+    fn steering_prompt_required_queues_and_flushes_prompt() {
+        let caps = json!({"_meta": {"steering": {"supported": true}}});
+        // Case A: idle (no running turn) -> immediately sends session/prompt.
+        let (mut drv, out) = init_acp_driver(caps.clone(), AcpProfileCfg::default(), start_ctx());
+        finish_session_new(&mut drv, &out);
+        let mut out = Vec::new();
+        drv.on_command(
+            DriverCommand::Control {
+                control: SessionControl::Steer {
+                    text: "STEER_IDLE".into(),
+                },
+            },
+            &mut out,
+        );
+        let steer_id = last_rpc_id(&out, "_session/steering").expect("steering rpc");
+        out.clear();
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": steer_id,
+            "result": {"outcome": "promptRequired", "reason": "noRunningTurn"}
+        });
+        drv.on_stdout(format!("{reply}\n").as_bytes(), &mut out);
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::Notice { severity, message },
+                ..
+            } if severity == "info" && message.contains("queued as next prompt")
+        )));
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::WriteStdin { bytes, .. }
+                if serde_json::from_slice::<Value>(bytes).is_ok_and(|v| {
+                    v["method"] == "session/prompt"
+                        && v["params"]["prompt"][0]["text"] == "STEER_IDLE"
+                })
+        )));
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::User { text, .. },
+                ..
+            } if text == "STEER_IDLE"
+        )));
+        assert!(out
+            .iter()
+            .any(|a| matches!(a, DriverAction::Turn(TurnSignal::Started))));
+
+        // Case B: active turn finishing -> queues without overlap, flushes on TurnEnd.
+        let (mut drv, out) = init_acp_driver(caps.clone(), AcpProfileCfg::default(), start_ctx());
+        finish_session_new(&mut drv, &out);
+        let mut out = Vec::new();
+        drv.on_command(
+            DriverCommand::Prompt {
+                text: "turn-1".into(),
+                images: vec![],
+            },
+            &mut out,
+        );
+        let prompt_id = last_rpc_id(&out, "session/prompt").expect("active prompt");
+        out.clear();
+        drv.on_command(
+            DriverCommand::Control {
+                control: SessionControl::Steer {
+                    text: "STEER_AFTER_TURN".into(),
+                },
+            },
+            &mut out,
+        );
+        let steer_id = last_rpc_id(&out, "_session/steering").expect("steering rpc");
+        out.clear();
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": steer_id,
+            "result": {"outcome": "promptRequired", "reason": "noRunningTurn"}
+        });
+        drv.on_stdout(format!("{reply}\n").as_bytes(), &mut out);
+        assert!(last_rpc_id(&out, "session/prompt").is_none());
+
+        out.clear();
+        let done = json!({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}});
+        drv.on_stdout(format!("{done}\n").as_bytes(), &mut out);
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::WriteStdin { bytes, .. }
+                if serde_json::from_slice::<Value>(bytes).is_ok_and(|v| {
+                    v["method"] == "session/prompt"
+                        && v["params"]["prompt"][0]["text"] == "STEER_AFTER_TURN"
+                })
+        )));
+
+        // Case C: pending_prompts full -> emits warning instead of silent drop.
+        let (mut drv, out) = init_acp_driver(caps, AcpProfileCfg::default(), start_ctx());
+        finish_session_new(&mut drv, &out);
+        let mut out = Vec::new();
+        drv.on_command(
+            DriverCommand::Prompt {
+                text: "active".into(),
+                images: vec![],
+            },
+            &mut out,
+        );
+        for i in 0..MAX_PENDING_PROMPTS {
+            out.clear();
+            drv.on_command(
+                DriverCommand::Prompt {
+                    text: format!("q-{i}"),
+                    images: vec![],
+                },
+                &mut out,
+            );
+        }
+        out.clear();
+        drv.on_command(
+            DriverCommand::Control {
+                control: SessionControl::Steer {
+                    text: "STEER_FULL".into(),
+                },
+            },
+            &mut out,
+        );
+        let steer_id = last_rpc_id(&out, "_session/steering").expect("steering rpc");
+        out.clear();
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": steer_id,
+            "result": {"outcome": "promptRequired"}
+        });
+        drv.on_stdout(format!("{reply}\n").as_bytes(), &mut out);
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::Notice { severity, message },
+                ..
+            } if severity == "warning" && message.contains("queue is full")
+        )));
+    }
+
+    #[test]
+    fn steering_timeout_error_and_unsupported_emit_notices() {
+        let caps = json!({"_meta": {"steering": {"supported": true}}});
+        // Timeout warning.
+        let (mut drv, out) = init_acp_driver(caps.clone(), AcpProfileCfg::default(), start_ctx());
+        finish_session_new(&mut drv, &out);
+        let mut out = Vec::new();
+        drv.on_command(
+            DriverCommand::Control {
+                control: SessionControl::Steer {
+                    text: "timeout-me".into(),
+                },
+            },
+            &mut out,
+        );
+        assert!(last_rpc_id(&out, "_session/steering").is_some());
+        out.clear();
+        drv.on_tick(1000 + drv.cfg.handshake_timeout_ms + 1, &mut out);
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::Notice { severity, message },
+                ..
+            } if severity == "warning" && message.contains("ACP steering timed out")
+        )));
+
+        // RPC error warning.
+        let (mut drv, out) = init_acp_driver(caps.clone(), AcpProfileCfg::default(), start_ctx());
+        finish_session_new(&mut drv, &out);
+        let mut out = Vec::new();
+        drv.on_command(
+            DriverCommand::Control {
+                control: SessionControl::Steer {
+                    text: "err-me".into(),
+                },
+            },
+            &mut out,
+        );
+        let steer_id = last_rpc_id(&out, "_session/steering").expect("steering rpc");
+        out.clear();
+        let err = json!({
+            "jsonrpc": "2.0",
+            "id": steer_id,
+            "error": {"code": -32602, "message": "invalid steer"}
+        });
+        drv.on_stdout(format!("{err}\n").as_bytes(), &mut out);
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::Notice { severity, message },
+                ..
+            } if severity == "warning" && message.contains("ACP steering failed (-32602)")
+        )));
+
+        // Unsupported steering emits info notice.
+        let (mut drv, out) = init_acp_driver(json!({}), AcpProfileCfg::default(), start_ctx());
+        finish_session_new(&mut drv, &out);
+        let mut out = Vec::new();
+        drv.on_command(
+            DriverCommand::Control {
+                control: SessionControl::Steer {
+                    text: "no-steer".into(),
+                },
+            },
+            &mut out,
+        );
+        assert!(last_rpc_id(&out, "_session/steering").is_none());
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::Notice { severity, message },
+                ..
+            } if severity == "info" && message.contains("steering is not supported")
+        )));
+
+        // Unexpected outcome emits warning notice.
+        let (mut drv, out) = init_acp_driver(caps, AcpProfileCfg::default(), start_ctx());
+        finish_session_new(&mut drv, &out);
+        let mut out = Vec::new();
+        drv.on_command(
+            DriverCommand::Control {
+                control: SessionControl::Steer {
+                    text: "weird-outcome".into(),
+                },
+            },
+            &mut out,
+        );
+        let steer_id = last_rpc_id(&out, "_session/steering").expect("steering rpc");
+        out.clear();
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": steer_id,
+            "result": {"outcome": "dropped"}
+        });
+        drv.on_stdout(format!("{reply}\n").as_bytes(), &mut out);
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::Notice { severity, message },
+                ..
+            } if severity == "warning" && message.contains("dropped")
+        )));
     }
 }

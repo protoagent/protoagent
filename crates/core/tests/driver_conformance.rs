@@ -838,3 +838,387 @@ fn codex_app_server_driver_full_conformance() {
             if serde_json::from_slice::<Value>(bytes).is_ok_and(|v| v["id"] == 51 && v["result"]["answers"] == json!({}))
     )));
 }
+
+#[test]
+fn generic_acp_profiles_and_fixtures_conform() {
+    use protoagent_core::profiles::Profile;
+
+    let run_fixture = |name: &str| {
+        let prof = Profile::builtin(name).expect("builtin profile");
+        let cfg = prof.acp.expect("acp cfg");
+        let fx = load_fixture(name);
+        let mut drv = AcpDriver::new(cfg);
+        let mut out = Vec::new();
+        drv.on_start(
+            &StartContext {
+                cwd: PathBuf::from("/tmp/repo"),
+                now_ms: 0,
+                ..StartContext::default()
+            },
+            &mut out,
+        );
+        (drv, fx)
+    };
+
+    // 1. Cline: absent sessionCapabilities/mcpCapabilities, -32000 emits AuthRequired with
+    // init auth_methods, and Authenticate retries session/new.
+    {
+        let (mut drv, fx) = run_fixture("cline");
+        let mut out = Vec::new();
+        feed_json_line(&mut drv, &fx["init_response"], &mut out);
+        out.clear();
+        feed_json_line(&mut drv, &fx["session_new_response"], &mut out);
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::AuthRequired {
+                    auth_methods,
+                    terminal_cmd,
+                    ..
+                },
+                ..
+            } if auth_methods.len() == 3
+                && auth_methods[0].id == "cline"
+                && terminal_cmd.as_deref() == Some("cline auth")
+        )));
+        out.clear();
+        drv.on_command(
+            DriverCommand::Control {
+                control: SessionControl::Authenticate {
+                    method_id: "cline".into(),
+                },
+            },
+            &mut out,
+        );
+        let auth_id = out
+            .iter()
+            .find_map(|a| match a {
+                DriverAction::WriteStdin { bytes, .. } => {
+                    let v: Value = serde_json::from_slice(bytes).ok()?;
+                    (v["method"] == "authenticate").then(|| v["id"].as_u64())?
+                }
+                _ => None,
+            })
+            .expect("authenticate RPC");
+        out.clear();
+        feed_json_line(
+            &mut drv,
+            &json!({ "jsonrpc": "2.0", "id": auth_id, "result": {} }),
+            &mut out,
+        );
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::WriteStdin { bytes, .. }
+                if serde_json::from_slice::<Value>(bytes)
+                    .is_ok_and(|v| v["method"] == "session/new")
+        )));
+    }
+
+    // 2. Vibe: 15s handshake timeout tolerates 14s cold start, full session caps, `thinking` effort.
+    {
+        let (mut drv, fx) = run_fixture("vibe");
+        let mut out = Vec::new();
+        drv.on_tick(14_000, &mut out);
+        assert!(out.is_empty(), "vibe must not time out at 14s");
+        feed_json_line(&mut drv, &fx["init_response"], &mut out);
+        out.clear();
+        feed_json_line(&mut drv, &fx["session_new_response"], &mut out);
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::AuthRequired {
+                    auth_methods,
+                    terminal_cmd,
+                    ..
+                },
+                ..
+            } if auth_methods.iter().any(|m| m.id == "browser-auth")
+                && terminal_cmd.as_deref() == Some("vibe")
+        )));
+        // After ready, caps expose fork/resume/list and `thinking` config option maps SetEffort.
+        out.clear();
+        feed_json_line(
+            &mut drv,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": { "sessionId": "v1", "configOptions": [] }
+            }),
+            &mut out,
+        );
+        // Re-run with fresh session/new returning `thinking`.
+        let (mut drv2, fx2) = run_fixture("vibe");
+        let mut out2 = Vec::new();
+        feed_json_line(&mut drv2, &fx2["init_response"], &mut out2);
+        out2.clear();
+        feed_json_line(
+            &mut drv2,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {
+                    "sessionId": "v-ok",
+                    "configOptions": [{ "id": "thinking", "category": "thinking", "currentValue": "low", "options": [] }]
+                }
+            }),
+            &mut out2,
+        );
+        assert!(out2.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::Init { capabilities, .. },
+                ..
+            } if capabilities.can_fork
+                && capabilities.can_resume
+                && capabilities.can_list
+                && capabilities.mcp_http
+                && !capabilities.mcp_sse
+        )));
+        out2.clear();
+        drv2.on_command(
+            DriverCommand::Control {
+                control: SessionControl::SetEffort {
+                    effort: "high".into(),
+                },
+            },
+            &mut out2,
+        );
+        assert!(out2.iter().any(|a| matches!(
+            a,
+            DriverAction::WriteStdin { bytes, .. }
+                if serde_json::from_slice::<Value>(bytes).is_ok_and(|v| {
+                    v["method"] == "session/set_config_option"
+                        && v["params"]["configId"] == "thinking"
+                        && v["params"]["value"] == "high"
+                })
+        )));
+    }
+
+    // 3. Goose: -32603 with GOOSE_PROVIDER in `data` surfaces AuthRequired + goose configure hint.
+    {
+        let (mut drv, fx) = run_fixture("goose");
+        let mut out = Vec::new();
+        feed_json_line(&mut drv, &fx["init_response"], &mut out);
+        out.clear();
+        feed_json_line(&mut drv, &fx["session_new_response"], &mut out);
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::AuthRequired {
+                    message,
+                    auth_methods,
+                    terminal_cmd,
+                },
+                ..
+            } if message.contains("GOOSE_PROVIDER")
+                && auth_methods.iter().any(|m| m.id == "goose-provider")
+                && terminal_cmd.as_deref() == Some("goose configure")
+        )));
+    }
+
+    // 4. Copilot: URI mode labels normalized, notifications replayed, `_meta.steering` enables
+    // `_session/steering` RPC with `{sessionId, prompt: [{type:"text", text}]}`.
+    {
+        let (mut drv, fx) = run_fixture("copilot");
+        let mut out = Vec::new();
+        feed_json_line(&mut drv, &fx["init_response"], &mut out);
+        out.clear();
+        feed_json_line(&mut drv, &fx["session_new_response"], &mut out);
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::Init {
+                    capabilities,
+                    config_options,
+                    ..
+                },
+                ..
+            } if capabilities.can_steer
+                && config_options.iter().any(|o| {
+                    o.id == "mode"
+                        && o.choices.iter().any(|c| {
+                            c.label == "Agent"
+                                && c.value == "https://agentclientprotocol.com/protocol/session-modes#agent"
+                        })
+                })
+        )));
+        for note in fx["session_new_notifications"].as_array().expect("notes") {
+            out.clear();
+            feed_json_line(&mut drv, note, &mut out);
+            assert!(
+                !out.is_empty(),
+                "copilot notification produced no event: {note}"
+            );
+        }
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::ConfigUpdate { .. },
+                ..
+            }
+        )));
+        out.clear();
+        drv.on_command(
+            DriverCommand::Control {
+                control: SessionControl::Steer {
+                    text: "stop early".into(),
+                },
+            },
+            &mut out,
+        );
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::WriteStdin { bytes, .. }
+                if serde_json::from_slice::<Value>(bytes).is_ok_and(|v| {
+                    v["id"].is_u64()
+                        && v["method"] == "_session/steering"
+                        && v["params"]["prompt"] == json!([{ "type": "text", "text": "stop early" }])
+                })
+        )));
+    }
+
+    // 5. Auggie: sparse promptCapabilities (`image: true`, no `audio`), `notice`, numeric optionIds.
+    {
+        let (mut drv, fx) = run_fixture("auggie");
+        let mut out = Vec::new();
+        feed_json_line(&mut drv, &fx["init_response"], &mut out);
+        out.clear();
+        feed_json_line(&mut drv, &fx["session_new_response"], &mut out);
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::AuthRequired {
+                    auth_methods,
+                    terminal_cmd,
+                    ..
+                },
+                ..
+            } if auth_methods.iter().any(|m| m.id == "auggie-browser-login")
+                && terminal_cmd.as_deref() == Some("auggie auth login")
+        )));
+        out.clear();
+        feed_json_line(
+            &mut drv,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": { "sessionUpdate": "notice", "severity": "warning", "title": "Heads up" }
+                }
+            }),
+            &mut out,
+        );
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::Notice { severity, message },
+                ..
+            } if severity == "warning" && message == "Heads up"
+        )));
+        let opts = vec![
+            PermissionOption {
+                option_id: "0".into(),
+                name: "Allow once".into(),
+                kind: "allow_once".into(),
+                scope: PermissionScope::Once,
+            },
+            PermissionOption {
+                option_id: "1".into(),
+                name: "Reject once".into(),
+                kind: "reject_once".into(),
+                scope: PermissionScope::Once,
+            },
+        ];
+        assert_eq!(
+            select_permission_option(&opts, true).map(|o| o.option_id.as_str()),
+            Some("0")
+        );
+    }
+
+    // 6. Qwen: terminal authMethod on -32000, `reasoning_effort` SetEffort, `a2ui` Ext event.
+    {
+        let (mut drv, fx) = run_fixture("qwen");
+        let mut out = Vec::new();
+        feed_json_line(&mut drv, &fx["init_response"], &mut out);
+        out.clear();
+        feed_json_line(&mut drv, &fx["session_new_response"], &mut out);
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::AuthRequired {
+                    auth_methods,
+                    terminal_cmd,
+                    ..
+                },
+                ..
+            } if auth_methods.iter().any(|m| m.id == "openai" && m.kind.as_deref() == Some("terminal"))
+                && terminal_cmd.as_deref() == Some("qwen --auth-type=openai")
+        )));
+        out.clear();
+        feed_json_line(
+            &mut drv,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": [{ "id": "reasoning_effort", "category": "reasoning_effort", "currentValue": "low", "options": [] }]
+                    }
+                }
+            }),
+            &mut out,
+        );
+        feed_json_line(
+            &mut drv,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": { "sessionUpdate": "a2ui", "component": "card" }
+                }
+            }),
+            &mut out,
+        );
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::Ext { namespace, kind, .. },
+                ..
+            } if namespace == "qwen" && kind == "a2ui"
+        )));
+        let (mut drv2, fx2) = run_fixture("qwen");
+        let mut out2 = Vec::new();
+        feed_json_line(&mut drv2, &fx2["init_response"], &mut out2);
+        feed_json_line(
+            &mut drv2,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {
+                    "sessionId": "q-ok",
+                    "configOptions": [{ "id": "reasoning_effort", "category": "reasoning_effort", "currentValue": "low", "options": [] }]
+                }
+            }),
+            &mut out2,
+        );
+        out2.clear();
+        drv2.on_command(
+            DriverCommand::Control {
+                control: SessionControl::SetEffort {
+                    effort: "max".into(),
+                },
+            },
+            &mut out2,
+        );
+        assert!(out2.iter().any(|a| matches!(
+            a,
+            DriverAction::WriteStdin { bytes, .. }
+                if serde_json::from_slice::<Value>(bytes).is_ok_and(|v| {
+                    v["method"] == "session/set_config_option"
+                        && v["params"]["configId"] == "reasoning_effort"
+                        && v["params"]["value"] == "max"
+                })
+        )));
+    }
+}

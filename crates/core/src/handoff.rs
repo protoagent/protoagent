@@ -20,6 +20,9 @@ pub struct HandoffOpts {
     pub constraints: Vec<String>,
     pub git_status_short: Option<String>,
     pub git_diff_stat: Option<String>,
+    /// When true, truncate `deliverable` and `last_failure` from the front so the newest tail
+    /// survives under `max_bytes` (used by cross-node move handoffs).
+    pub keep_deliverable_tail: bool,
 }
 
 impl Default for HandoffOpts {
@@ -30,6 +33,7 @@ impl Default for HandoffOpts {
             constraints: Vec::new(),
             git_status_short: None,
             git_diff_stat: None,
+            keep_deliverable_tail: false,
         }
     }
 }
@@ -54,14 +58,47 @@ pub struct PortableHandoff {
     pub truncated: bool,
 }
 
+/// Escapes leading Markdown level-2 headings (`## ` / `##`) — and already-escaped `\` prefixes
+/// before them — so embedded section headers inside user text or deliverables cannot spoof
+/// top-level [`PortableHandoff`] sections during round-trip parsing.
+pub fn escape_handoff_body_line(line: &str) -> std::borrow::Cow<'_, str> {
+    let indent_len = line.len() - line.trim_start().len();
+    let rest = &line[indent_len..];
+    let after_slashes = rest.trim_start_matches('\\');
+    if after_slashes.starts_with("## ") || after_slashes.trim_end_matches('\r') == "##" {
+        std::borrow::Cow::Owned(format!("{}\\{}", &line[..indent_len], rest))
+    } else {
+        std::borrow::Cow::Borrowed(line)
+    }
+}
+
+/// Inverse of [`escape_handoff_body_line`].
+pub fn unescape_handoff_body_line(line: &str) -> std::borrow::Cow<'_, str> {
+    let indent_len = line.len() - line.trim_start().len();
+    let rest = &line[indent_len..];
+    if let Some(after_first) = rest.strip_prefix('\\') {
+        let after_slashes = after_first.trim_start_matches('\\');
+        if after_slashes.starts_with("## ") || after_slashes.trim_end_matches('\r') == "##" {
+            return std::borrow::Cow::Owned(format!("{}{}", &line[..indent_len], after_first));
+        }
+    }
+    std::borrow::Cow::Borrowed(line)
+}
+
+fn push_escaped_section_body(out: &mut String, text: &str) {
+    for line in text.split('\n') {
+        out.push_str(&escape_handoff_body_line(line));
+        out.push('\n');
+    }
+}
+
 impl PortableHandoff {
     /// Renders this handoff as compact Markdown sections.
     pub fn render(&self) -> String {
         let mut out = String::new();
         if !self.goal.is_empty() {
             out.push_str("## Goal\n");
-            out.push_str(&self.goal);
-            out.push('\n');
+            push_escaped_section_body(&mut out, &self.goal);
         }
         if !self.constraints.is_empty() {
             if !out.is_empty() {
@@ -69,9 +106,16 @@ impl PortableHandoff {
             }
             out.push_str("## Constraints\n");
             for c in &self.constraints {
-                out.push_str("- ");
-                out.push_str(c);
-                out.push('\n');
+                let mut lines = c.split('\n');
+                if let Some(first) = lines.next() {
+                    out.push_str("- ");
+                    out.push_str(first);
+                    out.push('\n');
+                }
+                for extra in lines {
+                    out.push_str(&escape_handoff_body_line(extra));
+                    out.push('\n');
+                }
             }
         }
         if !self.deliverable.is_empty() {
@@ -79,8 +123,7 @@ impl PortableHandoff {
                 out.push('\n');
             }
             out.push_str("## Deliverable\n");
-            out.push_str(&self.deliverable);
-            out.push('\n');
+            push_escaped_section_body(&mut out, &self.deliverable);
         }
         if !self.modified_files.is_empty()
             || self.git_status_short.is_some()
@@ -99,14 +142,12 @@ impl PortableHandoff {
             }
             if let Some(status) = &self.git_status_short {
                 if !status.is_empty() {
-                    out.push_str(status);
-                    out.push('\n');
+                    push_escaped_section_body(&mut out, status);
                 }
             }
             if let Some(stat) = &self.git_diff_stat {
                 if !stat.is_empty() {
-                    out.push_str(stat);
-                    out.push('\n');
+                    push_escaped_section_body(&mut out, stat);
                 }
             }
         }
@@ -116,8 +157,7 @@ impl PortableHandoff {
                     out.push('\n');
                 }
                 out.push_str("## Last Failure\n");
-                out.push_str(failure);
-                out.push('\n');
+                push_escaped_section_body(&mut out, failure);
             }
         }
         if !self.blob_refs.is_empty() {
@@ -285,7 +325,7 @@ pub fn build_handoff(events: &[CanonicalEnvelope], opts: &HandoffOpts) -> Portab
         truncated: false,
     };
 
-    enforce_max_bytes(&mut h, opts.max_bytes);
+    enforce_max_bytes(&mut h, opts.max_bytes, opts.keep_deliverable_tail);
     h
 }
 
@@ -300,26 +340,86 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+fn truncate_tail_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+/// Returns the exact byte length emitted by [`PortableHandoff::render`] for a section body.
+pub fn rendered_section_body_len(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    text.split('\n')
+        .map(|line| escape_handoff_body_line(line).len() + 1)
+        .sum()
+}
+
+/// Returns the largest UTF-8 prefix (`keep_tail == false`) or suffix (`keep_tail == true`) of
+/// `s` whose escaped section-body length ([`rendered_section_body_len`]) is at most
+/// `max_rendered_bytes`.
+pub fn fit_rendered_body(s: &str, max_rendered_bytes: usize, keep_tail: bool) -> &str {
+    if rendered_section_body_len(s) <= max_rendered_bytes {
+        return s;
+    }
+    if max_rendered_bytes == 0 {
+        return "";
+    }
+    let mut lo = 0usize;
+    let mut hi = s.len();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let cand = if keep_tail {
+            truncate_tail_utf8(s, mid)
+        } else {
+            truncate_utf8(s, mid)
+        };
+        if rendered_section_body_len(cand) <= max_rendered_bytes {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if keep_tail {
+        truncate_tail_utf8(s, lo)
+    } else {
+        truncate_utf8(s, lo)
+    }
+}
+
 fn shrink_string_field(
     h: &mut PortableHandoff,
     field: fn(&mut PortableHandoff) -> &mut String,
     max_bytes: usize,
+    keep_tail: bool,
 ) {
-    let over = h.render().len().saturating_sub(max_bytes);
-    if over == 0 {
+    let cur_total = h.render().len();
+    if cur_total <= max_bytes {
         return;
     }
     let s = field(h);
     if s.is_empty() {
         return;
     }
-    let keep = s.len().saturating_sub(over);
-    let trimmed = truncate_utf8(s, keep).to_string();
-    *s = trimmed;
+    let cur_body = rendered_section_body_len(s);
+    let fixed_overhead = cur_total.saturating_sub(cur_body);
+    let max_body = max_bytes.saturating_sub(fixed_overhead);
+    *s = fit_rendered_body(s, max_body, keep_tail).to_string();
     h.truncated = true;
 }
 
-fn enforce_max_bytes(h: &mut PortableHandoff, max_bytes: usize) {
+/// Applies priority truncation (5 -> 4 -> 3 -> 2 -> 1) so `h.render().len() <= max_bytes`.
+pub fn enforce_handoff_budget(h: &mut PortableHandoff, max_bytes: usize, keep_tail: bool) {
+    enforce_max_bytes(h, max_bytes, keep_tail);
+}
+
+fn enforce_max_bytes(h: &mut PortableHandoff, max_bytes: usize, keep_tail: bool) {
     if h.render().len() <= max_bytes {
         return;
     }
@@ -335,13 +435,16 @@ fn enforce_max_bytes(h: &mut PortableHandoff, max_bytes: usize) {
 
     // Priority 4: truncate or drop last failure snippet.
     if h.last_failure.is_some() {
-        let over = h.render().len().saturating_sub(max_bytes);
+        let cur_total = h.render().len();
         if let Some(ref mut failure) = h.last_failure {
-            if over >= failure.len() {
+            let cur_body = rendered_section_body_len(failure);
+            let fixed_overhead = cur_total.saturating_sub(cur_body);
+            let max_body = max_bytes.saturating_sub(fixed_overhead);
+            let fitted = fit_rendered_body(failure, max_body, keep_tail).to_string();
+            if fitted.is_empty() {
                 h.last_failure = None;
             } else {
-                let keep = failure.len().saturating_sub(over);
-                *failure = truncate_utf8(failure, keep).to_string();
+                *failure = fitted;
             }
             h.truncated = true;
         }
@@ -355,19 +458,22 @@ fn enforce_max_bytes(h: &mut PortableHandoff, max_bytes: usize) {
 
     // Priority 3: trim git_diff_stat, git_status_short, and modified_files.
     if h.git_diff_stat.is_some() {
-        let over = h.render().len().saturating_sub(max_bytes);
+        let cur_total = h.render().len();
         if let Some(ref mut stat) = h.git_diff_stat {
-            if over >= stat.len() {
+            let cur_body = rendered_section_body_len(stat);
+            let fixed_overhead = cur_total.saturating_sub(cur_body);
+            let max_body = max_bytes.saturating_sub(fixed_overhead);
+            let fitted = fit_rendered_body(stat, max_body, false).to_string();
+            if fitted.is_empty() {
                 h.git_diff_stat = None;
             } else {
-                let keep = stat.len().saturating_sub(over);
-                *stat = truncate_utf8(stat, keep).to_string();
+                *stat = fitted;
             }
             h.truncated = true;
         }
-    }
-    if h.render().len() > max_bytes && h.git_diff_stat.is_some() {
-        h.git_diff_stat = None;
+        if h.render().len() > max_bytes {
+            h.git_diff_stat = None;
+        }
     }
     if h.render().len() > max_bytes && h.git_status_short.is_some() {
         h.git_status_short = None;
@@ -382,17 +488,21 @@ fn enforce_max_bytes(h: &mut PortableHandoff, max_bytes: usize) {
     }
 
     // Priority 2: truncate deliverable.
-    shrink_string_field(h, |x| &mut x.deliverable, max_bytes);
+    shrink_string_field(h, |x| &mut x.deliverable, max_bytes, keep_tail);
     if h.render().len() <= max_bytes {
         return;
     }
 
-    // Priority 1: drop constraints from back, then truncate goal.
+    // Priority 1: drop constraints (oldest first in tail mode), then truncate goal.
     while h.render().len() > max_bytes && !h.constraints.is_empty() {
-        h.constraints.pop();
+        if keep_tail {
+            h.constraints.remove(0);
+        } else {
+            h.constraints.pop();
+        }
         h.truncated = true;
     }
-    shrink_string_field(h, |x| &mut x.goal, max_bytes);
+    shrink_string_field(h, |x| &mut x.goal, max_bytes, false);
     if h.render().len() > max_bytes {
         h.deliverable.clear();
         h.goal.clear();
@@ -448,6 +558,7 @@ mod tests {
             git_status_short: Some("M src/codegen.rs".into()),
             git_diff_stat: Some("2 files changed".into()),
             max_bytes: DEFAULT_HANDOFF_MAX_BYTES,
+            keep_deliverable_tail: false,
         };
         let handoff = build_handoff(&events, &opts);
         let rendered = handoff.render();
@@ -584,5 +695,149 @@ mod tests {
         assert!(rendered.len() <= 16, "rendered={} bytes", rendered.len());
         assert!(!rendered.contains("HIDDEN_REASONING"));
         assert!(h.truncated);
+    }
+
+    #[test]
+    fn keep_deliverable_tail_preserves_newest_output_and_utf8_boundaries() {
+        let events = vec![
+            env(CanonicalEvent::TextDelta {
+                text: format!("HEAD_DELIVERABLE_{}_TAIL_DELIVERABLE", "é😀".repeat(60)),
+                message_id: Some("m1".into()),
+            }),
+            env(CanonicalEvent::ToolUpdate {
+                id: "t1".into(),
+                status: Some("failed".into()),
+                output: Some(format!("HEAD_ERR_{}_TAIL_ERR", "ж".repeat(80))),
+                output_blob: None,
+                is_error: true,
+                patch: None,
+                patch_blob: None,
+            }),
+        ];
+
+        // Default keeps head for existing pipeline callers.
+        let head_h = build_handoff(
+            &events,
+            &HandoffOpts {
+                goal: "G".into(),
+                max_bytes: 180,
+                ..HandoffOpts::default()
+            },
+        );
+        assert!(head_h.truncated);
+        assert!(head_h.render().len() <= 180);
+        assert!(head_h.deliverable.contains("HEAD_DELIVERABLE"));
+        assert!(!head_h.deliverable.contains("TAIL_DELIVERABLE"));
+
+        // Tail mode keeps newest deliverable and failure tails across UTF-8 boundaries.
+        let tail_h = build_handoff(
+            &events,
+            &HandoffOpts {
+                goal: "G".into(),
+                max_bytes: 180,
+                keep_deliverable_tail: true,
+                ..HandoffOpts::default()
+            },
+        );
+        assert!(tail_h.truncated);
+        assert!(tail_h.render().len() <= 180);
+        assert!(tail_h.deliverable.contains("TAIL_DELIVERABLE"));
+        assert!(!tail_h.deliverable.contains("HEAD_DELIVERABLE"));
+
+        // Also check Priority 4 failure tail truncation when deliverable fits without trimming.
+        let fail_events = vec![
+            env(CanonicalEvent::TextDelta {
+                text: "Short ok".into(),
+                message_id: Some("m2".into()),
+            }),
+            env(CanonicalEvent::ToolUpdate {
+                id: "t2".into(),
+                status: Some("failed".into()),
+                output: Some(format!("OLD_ERR_{}_NEW_ERR", "é".repeat(120))),
+                output_blob: None,
+                is_error: true,
+                patch: None,
+                patch_blob: None,
+            }),
+        ];
+        let fail_h = build_handoff(
+            &fail_events,
+            &HandoffOpts {
+                goal: "G".into(),
+                max_bytes: 160,
+                keep_deliverable_tail: true,
+                ..HandoffOpts::default()
+            },
+        );
+        assert!(fail_h.truncated);
+        assert!(fail_h.render().len() <= 160);
+        let failure = fail_h.last_failure.expect("tail failure kept");
+        assert!(failure.contains("NEW_ERR"), "got: {failure}");
+        assert!(!failure.contains("OLD_ERR"), "got: {failure}");
+    }
+
+    #[test]
+    fn escapes_and_unescapes_h2_headings_bijectively_within_budget() {
+        for sample in ["## Changes", "  ## Goal", "\\## Changes", "### Subheading"] {
+            let escaped = escape_handoff_body_line(sample);
+            assert_eq!(unescape_handoff_body_line(&escaped), sample);
+        }
+        let h = PortableHandoff {
+            goal: "Fix\n## Changes\nONLY_EDIT".into(),
+            deliverable: "Intro\n## Goal\nFAKE\n  ## Constraints\n- nope".into(),
+            ..PortableHandoff::default()
+        };
+        let rendered = h.render();
+        assert!(rendered.contains("\n\\## Changes\n"), "{rendered}");
+        assert!(rendered.contains("\n\\## Goal\n"), "{rendered}");
+        assert!(rendered.contains("\n  \\## Constraints\n"), "{rendered}");
+
+        // Tail truncation exposing a leading `## ` heading (adding 1 escape byte) must still
+        // fit strictly within max_bytes.
+        let mut tight = PortableHandoff {
+            goal: "G".into(),
+            deliverable: "prefix\n## Tail heading body".into(),
+            ..PortableHandoff::default()
+        };
+        let target = "## Deliverable\n\\## Tail heading body\n".len() + "## Goal\nG\n\n".len() - 1;
+        enforce_handoff_budget(&mut tight, target, true);
+        assert!(tight.truncated);
+        assert!(
+            tight.render().len() <= target,
+            "len={} > target={target}\n{}",
+            tight.render().len(),
+            tight.render()
+        );
+    }
+
+    #[test]
+    fn fit_rendered_body_preserves_dense_h2_headings_without_erasing_field() {
+        let dense = "## H\n".repeat(2200);
+        let mut h_goal = PortableHandoff {
+            goal: dense.clone(),
+            ..PortableHandoff::default()
+        };
+        enforce_handoff_budget(&mut h_goal, 2048, false);
+        assert!(h_goal.truncated);
+        assert!(h_goal.render().len() <= 2048);
+        assert!(
+            h_goal.goal.len() >= 1500,
+            "expected maximal goal prefix, got {} bytes",
+            h_goal.goal.len()
+        );
+
+        let mut h_deliv = PortableHandoff {
+            goal: "G".into(),
+            deliverable: dense,
+            ..PortableHandoff::default()
+        };
+        enforce_handoff_budget(&mut h_deliv, 2048, true);
+        assert!(h_deliv.truncated);
+        assert!(h_deliv.render().len() <= 2048);
+        assert!(
+            h_deliv.deliverable.len() >= 1500,
+            "expected maximal deliverable suffix, got {} bytes",
+            h_deliv.deliverable.len()
+        );
     }
 }

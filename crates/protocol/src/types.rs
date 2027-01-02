@@ -433,6 +433,9 @@ pub struct MovePlan {
     /// size of the transcripts, bytes (the branch bundle is not known before it is packed)
     #[serde(default)]
     pub bytes: u64,
+    /// True when moving via bounded `PortableHandoff` fallback instead of a native conversation store.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub handoff_fallback: bool,
 }
 
 /// The answer to [`Request::MoveExport`]: what the target needs besides the files.
