@@ -651,6 +651,14 @@ fn pipelines(
             feedback,
         } => wrap_ok(manager.run_replay(&workdir, &run, step, &feedback)),
         Request::RunDelete { workdir, run } => wrap_ok(manager.run_delete(&workdir, &run)),
+        Request::IntakeStatus { workdir } => answer(manager.intake_status(&workdir)),
+        Request::IntakeAction { workdir, action } => {
+            let r = manager.intake_action(&workdir, action);
+            if r.is_ok() {
+                manager.reg.projects_changed();
+            }
+            wrap_ok(r)
+        }
         Request::StepStart { package } => {
             let token = package.token.clone();
             let r = manager.step_start(package);

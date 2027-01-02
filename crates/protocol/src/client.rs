@@ -1152,6 +1152,47 @@ impl Connection {
         })
     }
 
+    /// Queries daemon-owned autonomous intake health and enriched wave-queue status for `workdir`.
+    /// Returns `Ok(None)` when an older daemon lacks [`crate::cap::INTAKE_STATUS`] or replies with
+    /// an unknown-request error.
+    pub fn intake_status(&mut self, workdir: &str) -> Result<Option<crate::IntakeStatus>> {
+        if self.lacks(crate::cap::INTAKE_STATUS) {
+            return Ok(None);
+        }
+        match self.call_as(&Request::IntakeStatus {
+            workdir: workdir.into(),
+        }) {
+            Ok(status) => Ok(Some(status)),
+            Err(e) if super::is_unknown_request(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Executes a safe intake or wave-pack control action on `workdir`.
+    /// Returns an `ERR_UNSUPPORTED` error when an older daemon lacks
+    /// [`crate::cap::INTAKE_STATUS`] or replies with an unknown-request error.
+    pub fn intake_action(&mut self, workdir: &str, action: crate::IntakeActionKind) -> Result<()> {
+        const NO_INTAKE: &str =
+            "this daemon does not support intake controls; update it with `protoagent daemon --restart`";
+        let unsupported = || {
+            anyhow::Error::new(super::DaemonError {
+                code: Some(super::ERR_UNSUPPORTED.into()),
+                message: NO_INTAKE.into(),
+            })
+        };
+        if self.lacks(crate::cap::INTAKE_STATUS) {
+            return Err(unsupported());
+        }
+        match self.call_ok(&Request::IntakeAction {
+            workdir: workdir.into(),
+            action,
+        }) {
+            Ok(()) => Ok(()),
+            Err(e) if super::is_unknown_request(&e) => Err(unsupported()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The step session `name` is done (or `blocked`).
     pub fn handoff(&mut self, name: &str, blocked: Option<String>) -> Result<()> {
         self.handoff_with_verdict(name, blocked, None)
@@ -2166,5 +2207,101 @@ mod tests {
         }
 
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn intake_client_handles_missing_cap_unknown_request_and_ok() {
+        use crate::{IntakeActionKind, IntakeState, IntakeStatus};
+
+        // Case 1: older daemon advertising caps without `intake_status` sends no request.
+        let (stream, _daemon) = UnixStream::pair().unwrap();
+        let mut conn = test_conn(stream);
+        conn.caps = Some(vec![crate::cap::PIPELINES.into()]);
+        assert_eq!(conn.intake_status("/proj").unwrap(), None);
+        let err = conn
+            .intake_action("/proj", IntakeActionKind::PauseIntake)
+            .unwrap_err();
+        assert!(crate::is_unsupported(&err), "{err:#}");
+
+        // Case 2: older daemon with `caps: None` replies with unknown variant.
+        let (a, b) = UnixStream::pair().unwrap();
+        let srv = std::thread::spawn(move || {
+            let mut r = BufReader::new(b.try_clone().unwrap());
+            let mut w = b;
+            let mut seen = Vec::new();
+            while let Ok(req) = read_json::<_, serde_json::Value>(&mut r) {
+                let action = req["action"].as_str().unwrap().to_string();
+                seen.push(action.clone());
+                let resp = serde_json::json!({
+                    "id": req["id"],
+                    "ok": false,
+                    "error": format!("unknown variant `{action}`")
+                });
+                write_json(&mut w, &resp).unwrap();
+            }
+            seen
+        });
+        let mut conn = test_conn(a);
+        assert_eq!(conn.intake_status("/proj").unwrap(), None);
+        let err = conn
+            .intake_action("/proj", IntakeActionKind::ResumeIntake)
+            .unwrap_err();
+        assert!(crate::is_unsupported(&err), "{err:#}");
+        drop(conn);
+        assert_eq!(srv.join().unwrap(), ["intake_status", "intake_action"]);
+
+        // Case 3: modern daemon returns populated IntakeStatus and ok for IntakeAction.
+        let (a, b) = UnixStream::pair().unwrap();
+        let srv = std::thread::spawn(move || {
+            let mut r = BufReader::new(b.try_clone().unwrap());
+            let mut w = b;
+            let req1: serde_json::Value = read_json(&mut r).unwrap();
+            assert_eq!(req1["action"], "intake_status");
+            assert_eq!(req1["workdir"], "/proj");
+            let status = IntakeStatus {
+                state: IntakeState::Active,
+                has_triggers_file: true,
+                active_runs: 1,
+                max_concurrent_runs: 2,
+                ..Default::default()
+            };
+            write_json(
+                &mut w,
+                &super::super::Response {
+                    id: req1["id"].as_u64().unwrap(),
+                    ok: true,
+                    data: Some(serde_json::to_value(&status).unwrap()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let req2: serde_json::Value = read_json(&mut r).unwrap();
+            assert_eq!(req2["action"], "intake_action");
+            assert_eq!(req2["intake_action"]["kind"], "pause_pack");
+            assert_eq!(req2["intake_action"]["slug"], "epic-a");
+            write_json(
+                &mut w,
+                &super::super::Response {
+                    id: req2["id"].as_u64().unwrap(),
+                    ok: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        });
+        let mut conn = test_conn(a);
+        conn.caps = Some(vec![crate::cap::INTAKE_STATUS.into()]);
+        let got = conn.intake_status("/proj").unwrap().expect("some status");
+        assert_eq!(got.state, IntakeState::Active);
+        assert!(got.has_triggers_file);
+        assert_eq!((got.active_runs, got.max_concurrent_runs), (1, 2));
+        conn.intake_action(
+            "/proj",
+            IntakeActionKind::PausePack {
+                slug: "epic-a".into(),
+            },
+        )
+        .unwrap();
+        srv.join().unwrap();
     }
 }

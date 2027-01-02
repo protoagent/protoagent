@@ -121,6 +121,8 @@ pub mod cap {
     pub const STEP_START: &str = "step_start";
     /// `Request::SessionPrompt`, `Request::BlobPut`, and `Request::BlobGet` for ACP/RPC drivers.
     pub const ACP: &str = "acp";
+    /// `Request::IntakeStatus` and `Request::IntakeAction`; without it clients fall back cleanly.
+    pub const INTAKE_STATUS: &str = "intake_status";
 
     /// Everything this build's daemon reports.
     pub const ALL: &[&str] = &[
@@ -153,6 +155,7 @@ pub mod cap {
         RUN_LINK,
         STEP_START,
         ACP,
+        INTAKE_STATUS,
     ];
 }
 

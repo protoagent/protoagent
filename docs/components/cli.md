@@ -32,6 +32,7 @@ protoagent hook [payload]                        # internal agent hook forwarder
 protoagent hooks list [--json]                   # list supported PTY HookAdapters, exit policies, paths, and skipped agents (no daemon)
 protoagent hooks config <agent> [--cmd <cmd>]    # print a fail-safe native hook config snippet for <agent> (no daemon)
 protoagent pipelines                             # project pipelines with parse errors (JSON)
+protoagent pipelines trust <name>                # validate, print summary, and confirm a pipeline locally (human-only)
 protoagent triggers check                        # .protoagent/triggers.toml: spec, pipeline names, trust status
 protoagent triggers trust                        # same checks, then confirms the file: the daemon starts runs from it
 protoagent queue [--dir <rel>] add <slug> [--priority N] [--from W] [--label L]... [--paused]
@@ -54,7 +55,7 @@ protoagent node info <id>                        # same checks for a known node
 protoagent node-info                             # JSON {socket, proto, version}; invoked by `node add` over ssh
 ```
 
-Common flags: `--node <id>` (not on `init`, `notify`, `hook`, `hooks`, `handoff`, `move`, `triggers`, `queue`, `node`, `node-info`, `daemon`, `update`; also refused inside a step session when `PROTOAGENT_CTL` is set) and `--workdir <dir>`.
+Common flags: `--node <id>` (not on `init`, `notify`, `hook`, `hooks`, `handoff`, `move`, `pipelines trust`, `triggers`, `queue`, `node`, `node-info`, `daemon`, `update`; also refused inside a step session when `PROTOAGENT_CTL` is set) and `--workdir <dir>`.
 With `--node`, the CLI keeps its own `ssh` process running for the duration of the command and terminates it on exit.
 
 `new` rejects pipeline-only agent profiles (non-`pickable`). With `--role <id|name>`, it copies the project role's
@@ -74,21 +75,35 @@ to run headless-capable steps in a PTY terminal). `run link <key> <value>` requi
 pipeline step session.
 Pipelines, runs, and steps — see `pipeline.md`.
 
+`init` preserves an existing `.protoagent/project.json`'s `name` and `description` for omitted flags
+and fails without overwriting if the file is damaged.
+
+`pipelines trust <name>` validates `.protoagent/pipelines/<name>.toml` locally without spawning
+the daemon, prints its command/script/holdout/profile/role summary, and writes the trust record via
+`core::pipeline::trust::trust`. Like `triggers trust`, it refuses `--node` and exits 1 inside a
+protoagent session (`PROTOAGENT_SESSION` or `PROTOAGENT_CTL` is set).
+
 `triggers check` reads the local project without a daemon. A missing file, a spec error, or a
 pipeline name with no file in `.protoagent/pipelines/` exits 1; a good file prints
 `trusted: yes|no` and exits 0 either way. Whether the named pipelines parse is `pipelines`' job.
 `triggers trust` makes the same checks, prints the file and confirms that text; an edit needs a new
 confirmation. It exits 1 inside a protoagent session (`PROTOAGENT_SESSION` or `PROTOAGENT_CTL` is set).
-It does not trust the pipelines the file names: start each once with `run <pipeline> --trust`.
+It does not trust the pipelines the file names: confirm each with `pipelines trust <name>` (or
+`run <pipeline> --trust`).
 The format is in `core.md`, "Triggers".
 
 `queue` manages `.protoagent/changes/<slug>/queue.json` (or `--dir <relative-path>`) for
-`local_waves` triggers without starting the daemon. Mutating subcommands (`add`, `pause`,
-`resume`, `rm`) are refused inside pipeline step sessions (`PROTOAGENT_CTL` is set). `add`
-validates the pack and preserves `enqueued_at` on repeat updates; `ls` performs a best-effort run
-lookup if a daemon is already running (showing `waiting`, and `"waiting": true` under `--json`, when
-a running wave has a step waiting on a human gate or permission prompt); `pause`/`resume` toggle the
-entry without losing state;
+`local_waves` triggers without starting the daemon. When `--workdir` is omitted inside a linked git
+worktree, `queue` auto-resolves the main repository root via
+`git rev-parse --path-format=absolute --git-common-dir --git-dir` (explicit `--workdir` overrides
+this). Mutating subcommands (`add`, `pause`, `resume`, `rm`) are refused inside pipeline step
+sessions (`PROTOAGENT_CTL` is set). `add` validates the pack and preserves `enqueued_at` on repeat
+updates; `ls` performs a best-effort run lookup if a daemon is already running (showing `waiting`,
+and `"waiting": true` under `--json`, when a running wave has a step waiting on a human gate or
+permission prompt); both `add` and `ls` run read-only `triggers::preflight` checks and print
+actionable blockers, copy-paste fix commands, and low-disk warnings to `stderr` (keeping
+`ls --json` stdout strictly JSON, and printing `cd '<root>'` before fixes when the shell cwd differs
+from the resolved project root); `pause`/`resume` toggle the entry without losing state;
 `rm` removes only `queue.json` and leaves `spec.md` and `wave-*.md` intact.
 
 Exit codes: 0 ok, 1 operation error (`error: …` on stderr), 2 usage (clap).

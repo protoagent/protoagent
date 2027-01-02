@@ -11,6 +11,239 @@ use std::time::Duration;
 
 /// Shortest `interval` of a trigger.
 pub const MIN_INTERVAL: Duration = Duration::from_secs(30);
+/// Free-disk threshold below which [`preflight`] emits a `low_disk` warning (2 GiB).
+pub const LOW_DISK_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Read-only preflight result shared by `protoagent queue` and the daemon's `IntakeStatus`.
+#[derive(Debug, Clone, Default)]
+pub struct PreflightReport {
+    pub has_triggers_file: bool,
+    pub triggers_config: Option<TriggersConfig>,
+    pub triggers_trusted: bool,
+    pub paused: bool,
+    pub halted: bool,
+    pub in_recent: bool,
+    pub findings: Vec<protoagent_protocol::IntakeFinding>,
+}
+
+impl PreflightReport {
+    /// Returns `true` when any finding is a blocker.
+    pub fn has_blockers(&self) -> bool {
+        self.findings
+            .iter()
+            .any(|f| f.level == protoagent_protocol::IntakeFindingLevel::Blocker)
+    }
+}
+
+fn finding(
+    code: &str,
+    level: protoagent_protocol::IntakeFindingLevel,
+    message: impl Into<String>,
+    fix_cmd: Option<impl Into<String>>,
+) -> protoagent_protocol::IntakeFinding {
+    protoagent_protocol::IntakeFinding {
+        code: code.into(),
+        level,
+        message: message.into(),
+        fix_cmd: fix_cmd.map(Into::into),
+    }
+}
+
+/// Shared blocker finding when wave packs exist (or are queried) without a `local_waves` trigger.
+pub fn no_local_waves_finding() -> protoagent_protocol::IntakeFinding {
+    finding(
+        "no_local_waves_trigger",
+        protoagent_protocol::IntakeFindingLevel::Blocker,
+        ".protoagent/triggers.toml has no local_waves trigger",
+        Some("Add a [[trigger]] with source = \"local_waves\" to .protoagent/triggers.toml then run: protoagent triggers trust"),
+    )
+}
+
+/// Runs read-only intake preflight checks without spawning the daemon or mutating files.
+pub fn preflight(home: &Path, workdir: &Path, require_local_waves: bool) -> PreflightReport {
+    preflight_with_disk(home, workdir, require_local_waves, None)
+}
+
+/// Same as [`preflight`] with an injectable free-space reading (in bytes) for deterministic tests.
+pub fn preflight_with_disk(
+    home: &Path,
+    workdir: &Path,
+    require_local_waves: bool,
+    free_disk_bytes: Option<u64>,
+) -> PreflightReport {
+    use protoagent_protocol::IntakeFindingLevel::{Blocker, Warning};
+    use std::collections::BTreeSet;
+
+    let wd = std::fs::canonicalize(workdir)
+        .or_else(|_| std::path::absolute(workdir))
+        .unwrap_or_else(|_| workdir.to_path_buf());
+    let mut report = PreflightReport::default();
+
+    let triggers_path = file(&wd);
+    report.has_triggers_file = triggers_path.exists();
+    if !report.has_triggers_file {
+        report.findings.push(finding(
+            "triggers_missing",
+            Blocker,
+            ".protoagent/triggers.toml is missing",
+            Some("Add .protoagent/triggers.toml with a [[trigger]] (source = \"local_waves\") then run: protoagent triggers trust"),
+        ));
+    } else {
+        match super::trust::snapshot_triggers(&wd) {
+            Err(e) => {
+                report.findings.push(finding(
+                    "triggers_invalid",
+                    Blocker,
+                    format!("cannot read .protoagent/triggers.toml: {e:#}"),
+                    Some("protoagent triggers check"),
+                ));
+            }
+            Ok(snap) => match parse(&snap.toml) {
+                Err(e) => {
+                    report.findings.push(finding(
+                        "triggers_invalid",
+                        Blocker,
+                        format!(".protoagent/triggers.toml is invalid: {e}"),
+                        Some("protoagent triggers check"),
+                    ));
+                }
+                Ok(cfg) => {
+                    report.triggers_trusted = super::trust::triggers_trusted(home, &snap);
+                    if !report.triggers_trusted {
+                        report.findings.push(finding(
+                            "triggers_untrusted",
+                            Blocker,
+                            ".protoagent/triggers.toml is not trusted",
+                            Some("protoagent triggers trust"),
+                        ));
+                    }
+                    let has_local_waves = cfg
+                        .triggers
+                        .iter()
+                        .any(|t| t.source == TriggerKind::LocalWaves);
+                    if require_local_waves && !has_local_waves {
+                        report.findings.push(no_local_waves_finding());
+                    }
+                    let pipelines: BTreeSet<&str> = cfg
+                        .triggers
+                        .iter()
+                        .filter(|t| !require_local_waves || t.source == TriggerKind::LocalWaves)
+                        .flat_map(TriggerSpec::pipelines)
+                        .collect();
+                    if !pipelines.is_empty() {
+                        let wd_str = wd.to_string_lossy();
+                        let roles = crate::roles::load_readonly(&wd_str);
+                        let (profiles, _) = crate::profiles::load_all(home, Some(&wd));
+                        for name in pipelines {
+                            if name.is_empty()
+                                || name.contains(['/', '\\'])
+                                || name == "."
+                                || name == ".."
+                            {
+                                report.findings.push(finding(
+                                    "pipeline_invalid",
+                                    Blocker,
+                                    format!("pipeline name `{name}` is invalid"),
+                                    Some("protoagent triggers check"),
+                                ));
+                                continue;
+                            }
+                            match super::trust::snapshot(&wd, name) {
+                                Err(_) => {
+                                    report.findings.push(finding(
+                                        "pipeline_missing",
+                                        Blocker,
+                                        format!(
+                                            "pipeline `{name}` not found (.protoagent/pipelines/{name}.toml)"
+                                        ),
+                                        Some("protoagent pipelines"),
+                                    ));
+                                }
+                                Ok(psnap) => {
+                                    match super::spec::parse_with_profiles(
+                                        &psnap.toml,
+                                        &roles,
+                                        &profiles,
+                                    ) {
+                                        Err(e) => {
+                                            report.findings.push(finding(
+                                                "pipeline_invalid",
+                                                Blocker,
+                                                format!("pipeline `{name}` is invalid: {e}"),
+                                                Some("protoagent pipelines"),
+                                            ));
+                                        }
+                                        Ok(_) if !super::trust::trusted(home, &psnap) => {
+                                            report.findings.push(finding(
+                                                "pipeline_untrusted",
+                                                Blocker,
+                                                format!("pipeline `{name}` is not trusted"),
+                                                Some(format!("protoagent pipelines trust {name}")),
+                                            ));
+                                        }
+                                        Ok(_) => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    report.triggers_config = Some(cfg);
+                }
+            },
+        }
+    }
+
+    report.paused = wd.join(".protoagent/PAUSE").exists();
+    if report.paused {
+        report.findings.push(finding(
+            "paused",
+            Blocker,
+            "project intake is paused (.protoagent/PAUSE exists)",
+            Some("rm .protoagent/PAUSE"),
+        ));
+    }
+
+    report.halted = crate::paths::halted_file(home).exists();
+    if report.halted {
+        report.findings.push(finding(
+            "halted",
+            Blocker,
+            "all daemon work is halted",
+            Some("protoagent halt off"),
+        ));
+    }
+
+    report.in_recent = crate::store::recent_load(home)
+        .projects
+        .iter()
+        .any(|p| std::fs::canonicalize(&p.path).ok().as_deref() == Some(wd.as_path()));
+    if !report.in_recent {
+        report.findings.push(finding(
+            "not_in_recent",
+            Blocker,
+            "project is not in recent.json (trigger-loop only polls recent projects)",
+            Some("protoagent init"),
+        ));
+    }
+
+    let free = free_disk_bytes.or_else(|| {
+        let (used, total) = protoagent_sys::disk_usage(&wd);
+        (total > 0).then_some(total.saturating_sub(used))
+    });
+    if let Some(bytes) = free.filter(|&b| b < LOW_DISK_THRESHOLD_BYTES) {
+        report.findings.push(finding(
+            "low_disk",
+            Warning,
+            format!(
+                "low free disk space ({} free on project volume; worktrees may fail)",
+                protoagent_protocol::format_size(bytes)
+            ),
+            Option::<String>::None,
+        ));
+    }
+
+    report
+}
 
 /// `<workdir>/.protoagent/triggers.toml`.
 pub fn file(workdir: &Path) -> PathBuf {
@@ -514,5 +747,102 @@ pipeline = "audit"
                 .contains("only valid for `local_waves`"),
             "{wrong_source}"
         );
+    }
+
+    #[test]
+    fn preflight_reports_all_blockers_warnings_and_clean_state() {
+        use protoagent_protocol::IntakeFindingLevel;
+        let root = std::env::temp_dir().join(format!("pa-preflight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (home, wd) = (root.join("home"), root.join("proj"));
+        std::fs::create_dir_all(wd.join(".protoagent/pipelines")).expect("mkdir");
+        std::fs::create_dir_all(&home).expect("mkdir");
+        let wd = std::fs::canonicalize(&wd).expect("canonical");
+
+        let codes = |r: &PreflightReport| -> Vec<String> {
+            r.findings.iter().map(|f| f.code.clone()).collect()
+        };
+
+        // Missing triggers.toml + not in recent.json + low disk warning.
+        let r = preflight_with_disk(&home, &wd, true, Some(512 * 1024 * 1024));
+        assert!(r.has_blockers());
+        assert!(!r.has_triggers_file);
+        assert!(!r.in_recent);
+        assert_eq!(codes(&r), ["triggers_missing", "not_in_recent", "low_disk"]);
+        assert_eq!(r.findings[2].level, IntakeFindingLevel::Warning);
+
+        // Non-local_waves triggers.toml + untrusted + missing pipeline.
+        std::fs::write(file(&wd), ISSUES).expect("write");
+        let r = preflight_with_disk(&home, &wd, true, Some(10 * LOW_DISK_THRESHOLD_BYTES));
+        let c = codes(&r);
+        assert!(c.contains(&"triggers_untrusted".into()), "{c:?}");
+        assert!(c.contains(&"no_local_waves_trigger".into()), "{c:?}");
+        assert!(c.contains(&"not_in_recent".into()), "{c:?}");
+        assert!(!c.contains(&"low_disk".into()), "{c:?}");
+
+        // Valid local_waves trigger, untrusted pipeline, PAUSE, and halted.
+        let lw = "[[trigger]]\nid = \"waves\"\nsource = \"local_waves\"\ninterval = \"30s\"\npipeline = \"p\"\n";
+        std::fs::write(file(&wd), lw).expect("write");
+        let p_toml = "name = \"p\"\nworktree = true\n[[step]]\nid = \"s\"\nrun = \"true\"\n";
+        std::fs::write(wd.join(".protoagent/pipelines/p.toml"), p_toml).expect("write");
+        std::fs::write(wd.join(".protoagent/PAUSE"), "").expect("pause");
+        std::fs::write(crate::paths::halted_file(&home), "").expect("halt");
+        let tsnap = super::super::trust::snapshot_triggers(&wd).expect("tsnap");
+        super::super::trust::trust_triggers(&home, &tsnap).expect("trust triggers");
+        let r = preflight_with_disk(&home, &wd, true, Some(10 * LOW_DISK_THRESHOLD_BYTES));
+        let c = codes(&r);
+        assert!(c.contains(&"pipeline_untrusted".into()), "{c:?}");
+        assert!(c.contains(&"paused".into()), "{c:?}");
+        assert!(c.contains(&"halted".into()), "{c:?}");
+        assert!(c.contains(&"not_in_recent".into()), "{c:?}");
+        let p_finding = r
+            .findings
+            .iter()
+            .find(|f| f.code == "pipeline_untrusted")
+            .expect("pipeline_untrusted");
+        assert_eq!(
+            p_finding.fix_cmd.as_deref(),
+            Some("protoagent pipelines trust p")
+        );
+
+        // Clear all blockers -> clean report.
+        let psnap = super::super::trust::snapshot(&wd, "p").expect("psnap");
+        super::super::trust::trust(&home, &psnap).expect("trust pipeline");
+        std::fs::remove_file(wd.join(".protoagent/PAUSE")).expect("unpause");
+        std::fs::remove_file(crate::paths::halted_file(&home)).expect("unhalt");
+        crate::store::recent_add(&home, &wd.to_string_lossy(), &Default::default())
+            .expect("recent");
+        let r = preflight_with_disk(&home, &wd, true, Some(10 * LOW_DISK_THRESHOLD_BYTES));
+        assert!(!r.has_blockers(), "{:?}", r.findings);
+        assert!(r.findings.is_empty(), "{:?}", r.findings);
+        assert!(r.triggers_trusted && r.in_recent && !r.paused && !r.halted);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preflight_does_not_rename_damaged_roles_json() {
+        let root = std::env::temp_dir().join(format!("pa-preflight-roles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (home, wd) = (root.join("home"), root.join("proj"));
+        std::fs::create_dir_all(wd.join(".protoagent/pipelines")).expect("mkdir");
+        std::fs::create_dir_all(&home).expect("mkdir");
+        let wd = std::fs::canonicalize(&wd).expect("canonical");
+
+        let lw = "[[trigger]]\nid = \"waves\"\nsource = \"local_waves\"\ninterval = \"30s\"\npipeline = \"p\"\n";
+        std::fs::write(file(&wd), lw).expect("write triggers");
+        std::fs::write(
+            wd.join(".protoagent/pipelines/p.toml"),
+            "name = \"p\"\nworktree = true\n[[step]]\nid = \"s\"\nrun = \"true\"\n",
+        )
+        .expect("write pipeline");
+        let roles_path = wd.join(".protoagent/roles.json");
+        std::fs::write(&roles_path, b"[{").expect("write damaged roles");
+
+        let _ = preflight_with_disk(&home, &wd, true, Some(10 * LOW_DISK_THRESHOLD_BYTES));
+        assert_eq!(std::fs::read(&roles_path).expect("roles intact"), b"[{");
+        assert!(!wd.join(".protoagent/roles.json.bad").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

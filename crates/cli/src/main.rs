@@ -113,8 +113,11 @@ enum Cmd {
         #[arg(value_parser = ["on", "off"])]
         to: Option<String>,
     },
-    /// pipelines of the project, with parse errors
-    Pipelines,
+    /// pipelines of the project, with parse errors; `pipelines trust <name>` confirms a pipeline
+    Pipelines {
+        #[command(subcommand)]
+        cmd: Option<PipelinesCmd>,
+    },
     /// the project's `.protoagent/triggers.toml`
     Triggers {
         #[command(subcommand)]
@@ -222,6 +225,15 @@ enum HooksCmd {
         /// Optional hook command override (defaults to fail-safe `protoagent hook`)
         #[arg(long)]
         cmd: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PipelinesCmd {
+    /// validate and confirm a pipeline locally (human-only; refused inside a protoagent session)
+    Trust {
+        /// pipeline name (`.protoagent/pipelines/<name>.toml`)
+        name: String,
     },
 }
 
@@ -581,7 +593,150 @@ fn wave_status_tag(st: &protoagent_core::pipeline::waves::WaveStatus) -> &'stati
     }
 }
 
-fn queue_cmd(wd: &Path, dir: Option<&str>, cmd: &QueueCmd) -> Result<()> {
+/// `protoagent pipelines trust <name>`: validates and confirms a pipeline locally outside
+/// agent sessions (human-only; never spawns the daemon).
+fn pipelines_trust_cmd(home: &Path, wd: &Path, name: &str) -> Result<()> {
+    use protoagent_core::pipeline::{self, trust, StepKind};
+    let in_session = std::env::var_os("PROTOAGENT_SESSION").is_some_and(|s| !s.is_empty())
+        || protoagent_protocol::client::ctl_sock_path().is_some();
+    if in_session {
+        bail!("pipelines trust is for the human: run it outside a protoagent session");
+    }
+    if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
+        bail!("invalid pipeline name `{name}`");
+    }
+    let snap = trust::snapshot(wd, name)?;
+    let roles = protoagent_core::roles::load_readonly(&wd.to_string_lossy());
+    let wd_buf = wd.to_path_buf();
+    let (profiles, _) = protoagent_core::profiles::load_all(home, Some(&wd_buf));
+    let spec = pipeline::parse_with_profiles(&snap.toml, &roles, &profiles)?;
+    println!("pipeline \"{name}\" ({}):", snap.path.display());
+    for step in &spec.steps {
+        if let StepKind::Run { run } = &step.kind {
+            let node = step
+                .node
+                .as_ref()
+                .map(|n| format!(" (on node {n})"))
+                .unwrap_or_default();
+            println!("  {}{}: {run}", step.id, node);
+        }
+    }
+    for (path, text) in &snap.scripts {
+        let state = if text.is_some() { "" } else { " (missing)" };
+        println!("  script {path}{state}");
+    }
+    for (dir, resolved) in &snap.holdouts {
+        let target = resolved
+            .as_ref()
+            .map_or_else(|| format!("{dir} (missing)"), |p| p.display().to_string());
+        println!("  holdout {dir} -> {target}");
+    }
+    for (path, text) in &snap.profiles {
+        let state = if text.is_some() { "" } else { " (missing)" };
+        println!("  profile {path}{state}");
+    }
+    for (key, role) in &snap.roles {
+        match role {
+            Some(r) => {
+                let args = if r.args.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", r.args.join(" "))
+                };
+                println!("  role {key}: {}{args}", r.agent);
+            }
+            None => println!("  role {key} (missing)"),
+        }
+    }
+    trust::trust(home, &snap)?;
+    let trusted = trust::trusted(home, &snap);
+    println!("{}: ok, {} step(s)", snap.path.display(), spec.steps.len());
+    println!("trusted: {}", if trusted { "yes" } else { "no" });
+    Ok(())
+}
+
+/// If `dir` sits inside a linked git worktree, returns the canonical main repository root.
+fn git_linked_worktree_common_root(dir: &Path) -> Option<std::path::PathBuf> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--git-dir",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let common = std::fs::canonicalize(lines.next()?).ok()?;
+    let git_dir = std::fs::canonicalize(lines.next()?).ok()?;
+    if common == git_dir {
+        return None;
+    }
+    if common.file_name().is_none_or(|n| n != ".git") {
+        return None;
+    }
+    let root = common.parent()?;
+    root.is_dir()
+        .then(|| std::fs::canonicalize(root).ok())
+        .flatten()
+}
+
+/// Resolves the project root for `protoagent queue`: honors explicit `--workdir`, otherwise
+/// auto-resolves the git common root when run inside a linked worktree.
+fn resolve_queue_workdir(given_wd: Option<&str>, fallback_wd: &str) -> Result<std::path::PathBuf> {
+    if let Some(dir) = given_wd {
+        return Ok(std::path::PathBuf::from(abs_path(dir)?));
+    }
+    let cur = std::path::PathBuf::from(abs_path(fallback_wd)?);
+    Ok(git_linked_worktree_common_root(&cur).unwrap_or(cur))
+}
+
+/// Prints read-only preflight blockers and warnings to stderr so stdout (including `--json`)
+/// stays clean and parseable.
+fn print_queue_preflight(home: &Path, wd: &Path) {
+    use protoagent_protocol::IntakeFindingLevel;
+    let report = protoagent_core::pipeline::triggers::preflight(home, wd, true);
+    let blockers: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.level == IntakeFindingLevel::Blocker)
+        .collect();
+    let warnings: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.level == IntakeFindingLevel::Warning)
+        .collect();
+    if !blockers.is_empty() {
+        eprintln!(
+            "preflight: intake is blocked ({} blocker(s)):",
+            blockers.len()
+        );
+        let here = std::env::current_dir().and_then(std::fs::canonicalize).ok();
+        let root = std::fs::canonicalize(wd).unwrap_or_else(|_| wd.to_path_buf());
+        if here.as_deref() != Some(root.as_path()) {
+            let quoted = root.to_string_lossy().replace('\'', r"'\''");
+            eprintln!("  run the fixes from the project root: cd '{quoted}'");
+        }
+        for f in blockers {
+            eprintln!("  - {}", f.message);
+            if let Some(fix) = &f.fix_cmd {
+                eprintln!("    fix: {fix}");
+            }
+        }
+    }
+    for f in warnings {
+        eprintln!("preflight warning: {}", f.message);
+    }
+}
+
+fn queue_cmd(home: &Path, wd: &Path, dir: Option<&str>, cmd: &QueueCmd) -> Result<()> {
     use anyhow::Context;
     use protoagent_core::pipeline::{waves, Run};
     let rel_dir = dir.unwrap_or(waves::DEFAULT_DIR);
@@ -659,6 +814,7 @@ fn queue_cmd(wd: &Path, dir: Option<&str>, cmd: &QueueCmd) -> Result<()> {
                 "{action} {slug} ({} wave(s), from={from_wave}, priority={priority}, state={state})",
                 found.len()
             );
+            print_queue_preflight(home, wd);
             Ok(())
         }
         QueueCmd::Ls { json } => {
@@ -699,6 +855,7 @@ fn queue_cmd(wd: &Path, dir: Option<&str>, cmd: &QueueCmd) -> Result<()> {
                     })
                     .collect();
                 print_json(&serde_json::Value::Array(items))?;
+                print_queue_preflight(home, wd);
                 return Ok(());
             }
             println!(
@@ -725,6 +882,7 @@ fn queue_cmd(wd: &Path, dir: Option<&str>, cmd: &QueueCmd) -> Result<()> {
                     summary.join(" ")
                 );
             }
+            print_queue_preflight(home, wd);
             Ok(())
         }
         QueueCmd::Pause { slug } | QueueCmd::Resume { slug } => {
@@ -1286,7 +1444,7 @@ impl Cmd {
             | Cmd::Prompt { .. }
             | Cmd::Signal { .. }
             | Cmd::Halt { .. }
-            | Cmd::Pipelines
+            | Cmd::Pipelines { cmd: None }
             | Cmd::Run { .. }
             | Cmd::Runs { .. } => true,
             Cmd::Init { .. }
@@ -1295,6 +1453,9 @@ impl Cmd {
             | Cmd::Hooks { .. }
             | Cmd::Handoff { .. }
             | Cmd::Move { .. }
+            | Cmd::Pipelines {
+                cmd: Some(PipelinesCmd::Trust { .. }),
+            }
             | Cmd::Triggers { .. }
             | Cmd::Queue { .. }
             | Cmd::Node { .. }
@@ -1367,9 +1528,17 @@ fn run(cli: Cli) -> Result<()> {
             findings,
             findings_file,
         } => handoff(blocked, verdict, findings, findings_file),
-        Cmd::Pipelines => print_json(&connect()?.pipelines(&wd).map_err(pipeline_err)?),
+        Cmd::Pipelines { cmd: None } => {
+            print_json(&connect()?.pipelines(&wd).map_err(pipeline_err)?)
+        }
+        Cmd::Pipelines {
+            cmd: Some(PipelinesCmd::Trust { name }),
+        } => pipelines_trust_cmd(&home, Path::new(&abs_path(&wd)?), &name),
         Cmd::Triggers { cmd } => triggers_cmd(&home, Path::new(&abs_path(&wd)?), &cmd),
-        Cmd::Queue { dir, cmd } => queue_cmd(Path::new(&abs_path(&wd)?), dir.as_deref(), &cmd),
+        Cmd::Queue { dir, cmd } => {
+            let queue_wd = resolve_queue_workdir(given_wd.as_deref(), &wd)?;
+            queue_cmd(&home, &queue_wd, dir.as_deref(), &cmd)
+        }
         Cmd::Runs { stats } => {
             let v = connect()?.runs(&wd).map_err(pipeline_err)?;
             if stats {
@@ -1405,12 +1574,23 @@ fn run(cli: Cli) -> Result<()> {
 
 /// `init` always works on the current folder: `--workdir` is not for it.
 fn init(home: &Path, name: Option<String>, description: Option<String>) -> Result<()> {
+    use anyhow::Context;
     let wd = cwd();
-    let info = project_init(
-        &wd,
-        name.as_deref().unwrap_or(""),
-        description.as_deref().unwrap_or(""),
-    )?;
+    let old = if protoagent_core::store::project_exists(&wd) {
+        Some(
+            protoagent_core::store::project_load(&wd)
+                .with_context(|| format!("read existing .protoagent/project.json in {wd}"))?,
+        )
+    } else {
+        None
+    };
+    let name = name
+        .or_else(|| old.as_ref().map(|i| i.name.clone()))
+        .unwrap_or_default();
+    let description = description
+        .or_else(|| old.map(|i| i.description))
+        .unwrap_or_default();
+    let info = project_init(&wd, &name, &description)?;
     println!("initialized protoagent project \"{}\" in {wd}", info.name);
     protoagent_core::store::recent_add(home, &abs_path(&wd)?, &info)?;
     Ok(())
@@ -2013,6 +2193,7 @@ mod tests {
             &["hooks", "list"],
             &["hooks", "config", "gemini"],
             &["handoff"],
+            &["pipelines", "trust", "p"],
             &["triggers", "check"],
             &["triggers", "trust"],
             &["queue", "ls"],

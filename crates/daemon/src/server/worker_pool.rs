@@ -91,6 +91,8 @@ pub(crate) fn is_fast_request(req: &Request) -> bool {
         | Request::RunAction { .. }
         | Request::RunReplay { .. }
         | Request::RunDelete { .. }
+        | Request::IntakeStatus { .. }
+        | Request::IntakeAction { .. }
         | Request::MovePlan { .. }
         | Request::MoveExport { .. }
         | Request::MoveRead { .. }
@@ -422,6 +424,13 @@ mod tests {
             profile: "claude".into(),
             workdir: "/tmp".into(),
             env: Default::default(),
+        }));
+        assert!(!is_fast_request(&Request::IntakeStatus {
+            workdir: "/tmp".into(),
+        }));
+        assert!(!is_fast_request(&Request::IntakeAction {
+            workdir: "/tmp".into(),
+            action: protoagent_protocol::IntakeActionKind::PauseIntake,
         }));
     }
 

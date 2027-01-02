@@ -360,7 +360,8 @@ mod frame_tests {
                     "run_replay",
                     "run_link",
                     "step_start",
-                    "acp"
+                    "acp",
+                    "intake_status"
                 ]
             })
         );
@@ -408,9 +409,174 @@ mod frame_tests {
                     expected_mtime_ms: None,
                 }),
             ),
+            (
+                cap::INTAKE_STATUS,
+                serde_json::to_value(Request::IntakeStatus {
+                    workdir: "/w".into(),
+                }),
+            ),
         ] {
             assert_eq!(req.unwrap()["action"], c);
         }
+    }
+
+    #[test]
+    fn intake_requests_and_status_wire_shape() {
+        assert!(cap::ALL.contains(&cap::INTAKE_STATUS));
+
+        let status_req = Request::IntakeStatus {
+            workdir: "/repo".into(),
+        };
+        let status_json = serde_json::to_value(&status_req).unwrap();
+        assert_eq!(
+            status_json,
+            serde_json::json!({"action": "intake_status", "workdir": "/repo"})
+        );
+        let parsed =
+            WireRequest::from_slice(br#"{"id":11,"action":"intake_status","workdir":"/repo"}"#)
+                .unwrap();
+        assert_eq!(parsed.id, 11);
+        assert!(matches!(
+            parsed.action,
+            Request::IntakeStatus { workdir } if workdir == "/repo"
+        ));
+
+        for (action, expected_inner) in [
+            (
+                IntakeActionKind::PauseIntake,
+                serde_json::json!({"kind": "pause_intake"}),
+            ),
+            (
+                IntakeActionKind::ResumeIntake,
+                serde_json::json!({"kind": "resume_intake"}),
+            ),
+            (
+                IntakeActionKind::PausePack {
+                    slug: "alpha".into(),
+                },
+                serde_json::json!({"kind": "pause_pack", "slug": "alpha"}),
+            ),
+            (
+                IntakeActionKind::ResumePack {
+                    slug: "alpha".into(),
+                },
+                serde_json::json!({"kind": "resume_pack", "slug": "alpha"}),
+            ),
+            (
+                IntakeActionKind::RemovePack {
+                    slug: "alpha".into(),
+                },
+                serde_json::json!({"kind": "remove_pack", "slug": "alpha"}),
+            ),
+        ] {
+            let req = Request::IntakeAction {
+                workdir: "/repo".into(),
+                action: action.clone(),
+            };
+            let v = serde_json::to_value(&req).unwrap();
+            assert_eq!(
+                v,
+                serde_json::json!({
+                    "action": "intake_action",
+                    "workdir": "/repo",
+                    "intake_action": expected_inner,
+                })
+            );
+            let mut wire = v;
+            wire["id"] = serde_json::json!(12);
+            let bytes = serde_json::to_vec(&wire).unwrap();
+            let decoded = WireRequest::from_slice(&bytes).unwrap();
+            assert_eq!(decoded.id, 12);
+            assert!(matches!(
+                decoded.action,
+                Request::IntakeAction { workdir, action: got }
+                if workdir == "/repo" && got == action
+            ));
+        }
+
+        // Frozen-v1 backcompat: empty object and unknown state deserialize cleanly.
+        let empty: IntakeStatus = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.state, IntakeState::Unconfigured);
+        assert!(!empty.has_triggers_file);
+        assert!(empty.packs.is_empty());
+        let future_state: IntakeStatus =
+            serde_json::from_str(r#"{"state":"future_mode"}"#).unwrap();
+        assert_eq!(future_state.state, IntakeState::Unconfigured);
+        assert_eq!(
+            serde_json::from_str::<IntakeFindingLevel>(r#""info""#).unwrap(),
+            IntakeFindingLevel::Warning
+        );
+
+        let populated = IntakeStatus {
+            state: IntakeState::Breaker,
+            has_triggers_file: true,
+            breaker_tripped: true,
+            consecutive_failures: 3,
+            max_consecutive_failures: 3,
+            active_runs: 1,
+            max_concurrent_runs: 2,
+            daily_spent_micro_usd: 4_200_000,
+            daily_max_micro_usd: Some(25_000_000),
+            last_note: Some("stopped".into()),
+            last_tick_at: Some(1_700_000_000),
+            triggers: vec![IntakeTriggerSummary {
+                id: "waves".into(),
+                source: "local_waves".into(),
+                interval_secs: Some(30),
+                pipeline: "feature-wave-draft".into(),
+                last_polled_at: Some(1_699_999_990),
+                last_note: Some("blocked".into()),
+            }],
+            findings: vec![IntakeFinding {
+                code: "breaker_tripped".into(),
+                level: IntakeFindingLevel::Blocker,
+                message: "breaker tripped".into(),
+                fix_cmd: Some("protoagent runs".into()),
+            }],
+            packs: vec![IntakePack {
+                slug: "epic-a".into(),
+                priority: -1,
+                enqueued_at: 100,
+                paused: false,
+                from_wave: 1,
+                labels: vec!["ui".into()],
+                pipeline: Some("feature-wave-draft".into()),
+                state: "running".into(),
+                waves: vec![IntakeWave {
+                    wave: 1,
+                    title: "feat: wave one".into(),
+                    state: "running".into(),
+                    run_id: Some("r1".into()),
+                    waiting: true,
+                    duration_secs: Some(120),
+                    cost_usd: 1.25,
+                    pr_url: Some("https://github.com/o/r/pull/42".into()),
+                    pr_label: Some("#42".into()),
+                    current_step: Some("audit".into()),
+                    current_step_secs: Some(30),
+                    error_note: None,
+                    updated_at_secs: Some(1_700_000_000),
+                    steps: vec![IntakeWaveStep {
+                        id: "audit".into(),
+                        state: "running".into(),
+                        waiting: true,
+                        duration_secs: Some(30),
+                    }],
+                    has_summary: true,
+                    has_retro: false,
+                }],
+                done_waves: 0,
+                total_waves: 1,
+                total_duration_secs: 120,
+                total_cost_usd: 1.25,
+                pr_count: 1,
+                updated_at_secs: Some(1_700_000_000),
+            }],
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&populated).unwrap();
+        let decoded: IntakeStatus = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, populated);
     }
 
     #[test]

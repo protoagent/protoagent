@@ -170,6 +170,10 @@ pub struct Manager {
     pub linear: Mutex<protoagent_core::linear::Poller>,
     /// queue of the pipeline engine thread (`pipelines.rs`)
     pub(crate) engine: crate::pipelines::Queue,
+    /// live autonomous intake telemetry written by `trigger-loop` and read by `IntakeStatus`
+    pub(crate) intake_telemetry: crate::triggers::IntakeTelemetry,
+    /// leaf mutex serializing `IntakeAction` writes to `.protoagent/PAUSE` and `queue.json`
+    pub(crate) intake_lock: Mutex<()>,
     /// per-session `ctl.sock` listeners (`server/ctl.rs`)
     pub(crate) ctl: crate::server::CtlHub,
     /// per-session content-addressed blob store (`blobs.rs`)
@@ -238,6 +242,8 @@ impl Manager {
             github: Mutex::default(),
             linear: Mutex::default(),
             engine: Default::default(),
+            intake_telemetry: Default::default(),
+            intake_lock: Mutex::default(),
             ctl: Default::default(),
             blobs,
             fs_workers,

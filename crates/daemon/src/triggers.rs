@@ -11,16 +11,21 @@ use crate::pipelines::{over, project_runs};
 use anyhow::Context;
 use protoagent_core::activity::pricing::PricingTable;
 use protoagent_core::pipeline::cron::Schedule;
-use protoagent_core::pipeline::triggers::{self, ClaimMode, TriggerKind, TriggerLimits};
-use protoagent_core::pipeline::triggers::{TriggerSpec, TriggersConfig};
+use protoagent_core::pipeline::triggers::{
+    self, ClaimMode, TriggerKind, TriggerLimits, TriggerSpec, TriggersConfig,
+};
 use protoagent_core::pipeline::{metrics, trust, waves, Run, RunState, StepState};
 use protoagent_core::time::{secs, unix_now};
 use protoagent_core::{github, linear};
-use std::collections::{HashMap, HashSet};
+use protoagent_protocol::{
+    IntakeActionKind, IntakeFinding, IntakeFindingLevel, IntakeState, IntakeStatus,
+    IntakeTriggerSummary,
+};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How often the loop looks for due triggers.
@@ -355,6 +360,64 @@ pub(crate) fn spawn(m: Arc<Manager>) {
         .expect("spawn trigger-loop thread");
 }
 
+/// Point-in-time `trigger-loop` telemetry captured per canonical project path.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProjectIntakeTelemetry {
+    pub last_tick_at: Option<u64>,
+    pub project_note: Option<String>,
+    pub trigger_polled_at: HashMap<String, u64>,
+    pub trigger_notes: HashMap<String, String>,
+}
+
+/// Leaf mutex storing live `trigger-loop` telemetry without nesting against any other lock.
+#[derive(Default)]
+pub(crate) struct IntakeTelemetry {
+    inner: Mutex<HashMap<PathBuf, ProjectIntakeTelemetry>>,
+}
+
+impl IntakeTelemetry {
+    fn retain_projects(&self, projects: &[PathBuf]) {
+        let mut map = self.inner.lock().unwrap();
+        map.retain(|wd, _| projects.contains(wd));
+    }
+
+    fn record_tick(&self, projects: &[PathBuf], now: u64) {
+        let mut map = self.inner.lock().unwrap();
+        for wd in projects {
+            map.entry(wd.clone()).or_default().last_tick_at = Some(now);
+        }
+    }
+
+    fn record_note(&self, wd: &Path, id: &str, note: Option<&str>) {
+        let mut map = self.inner.lock().unwrap();
+        let entry = map.entry(wd.to_path_buf()).or_default();
+        if id.is_empty() {
+            entry.project_note = note.map(str::to_owned);
+        } else if let Some(text) = note {
+            entry.trigger_notes.insert(id.to_owned(), text.to_owned());
+        } else {
+            entry.trigger_notes.remove(id);
+        }
+    }
+
+    fn record_trigger_poll(&self, wd: &Path, id: &str, now: u64) {
+        let mut map = self.inner.lock().unwrap();
+        map.entry(wd.to_path_buf())
+            .or_default()
+            .trigger_polled_at
+            .insert(id.to_owned(), now);
+    }
+
+    pub(crate) fn snapshot(&self, wd: &Path) -> ProjectIntakeTelemetry {
+        self.inner
+            .lock()
+            .unwrap()
+            .get(wd)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
 /// What the loop remembers of one trigger between polls.
 struct TriggerState {
     polled_at: Option<u64>,
@@ -405,6 +468,8 @@ impl<'a> Intake<'a> {
         }
         self.states.retain(|(wd, _), _| projects.contains(wd));
         self.notes.retain(|(wd, _), _| projects.contains(wd));
+        self.m.intake_telemetry.retain_projects(&projects);
+        self.m.intake_telemetry.record_tick(&projects, now);
         for wd in &projects {
             if !self.paused(wd) {
                 self.project(wd, now);
@@ -421,6 +486,7 @@ impl<'a> Intake<'a> {
 
     fn project(&mut self, wd: &Path, now: u64) {
         if !triggers::file(wd).exists() {
+            self.note(wd, "", None);
             return;
         }
         let cfg = self.trusted_config(wd);
@@ -440,6 +506,9 @@ impl<'a> Intake<'a> {
             // `t > now`: the clock was set back
             if (st.polled_at).is_none_or(|t| now >= t + interval || t > now) {
                 st.polled_at = Some(now);
+                self.m
+                    .intake_telemetry
+                    .record_trigger_poll(wd, &spec.id, now);
                 let note = self.trigger(wd, &cfg.limits, spec, &mut st, now).err();
                 self.note(wd, &spec.id, note.map(|e| format!("{e:#}")));
             }
@@ -555,7 +624,7 @@ impl<'a> Intake<'a> {
             }
         }
         if let Some(max) = limits.daily_max_micro_usd {
-            let spent = self.spent_today(runs, now);
+            let spent = spent_today(&self.m.reg.home, runs, now);
             anyhow::ensure!(
                 spent < max,
                 "daily_max_usd reached: ${:.2} of ${:.2} spent today (UTC)",
@@ -566,30 +635,9 @@ impl<'a> Intake<'a> {
         Ok(())
     }
 
-    /// Micro-USD spent by the runs that did anything on the UTC day of `now`. `run.json` has no
-    /// cost per day, so a run that began earlier counts in full: too much rather than too little.
-    fn spent_today(&self, runs: &[Run], now: u64) -> u64 {
-        let midnight = now as i64 / DAY * DAY;
-        let (table, _) = PricingTable::load(&self.m.reg.home);
-        let today: Vec<Run> = (runs.iter())
-            .filter(|r| r.state == RunState::Running || last_activity(r) >= midnight)
-            .cloned()
-            .map(|mut r| {
-                // a step that reports tokens but no cost is priced by its model, if it names one
-                for (step, st) in r.pipeline.steps.iter().zip(&mut r.steps) {
-                    if let (Some(model), true) = (&step.model, st.spend.cost_usd == 0.0) {
-                        let (input, output) = (st.spend.input, st.spend.output);
-                        st.spend.cost_usd = table.estimate_usd(model, input, 0, output);
-                    }
-                }
-                r
-            })
-            .collect();
-        metrics::aggregate(&today).total_micro_usd
-    }
-
-    /// Logs why a project or trigger starts nothing, once per change.
+    /// Logs why a project or trigger starts nothing, once per change, and updates live telemetry.
     fn note(&mut self, wd: &Path, id: &str, note: Option<String>) {
+        self.m.intake_telemetry.record_note(wd, id, note.as_deref());
         let key = (wd.to_path_buf(), id.to_string());
         let Some(note) = note else {
             self.notes.remove(&key);
@@ -602,11 +650,462 @@ impl<'a> Intake<'a> {
     }
 }
 
-/// The pipeline of the item's first label that has a route, else the trigger's own.
-fn route<'s>(spec: &'s TriggerSpec, item: &WorkItem) -> &'s str {
-    (item.labels.iter())
+/// Micro-USD spent by the runs that did anything on the UTC day of `now`. `run.json` has no
+/// cost per day, so a run that began earlier counts in full: too much rather than too little.
+fn spent_today(home: &Path, runs: &[Run], now: u64) -> u64 {
+    let midnight = now as i64 / DAY * DAY;
+    let (table, _) = PricingTable::load(home);
+    let today: Vec<Run> = (runs.iter())
+        .filter(|r| r.state == RunState::Running || last_activity(r) >= midnight)
+        .cloned()
+        .map(|mut r| {
+            // a step that reports tokens but no cost is priced by its model, if it names one
+            for (step, st) in r.pipeline.steps.iter().zip(&mut r.steps) {
+                if let (Some(model), true) = (&step.model, st.spend.cost_usd == 0.0) {
+                    let (input, output) = (st.spend.input, st.spend.output);
+                    st.spend.cost_usd = table.estimate_usd(model, input, 0, output);
+                }
+            }
+            r
+        })
+        .collect();
+    metrics::aggregate(&today).total_micro_usd
+}
+
+fn route_labels<'s>(spec: &'s TriggerSpec, labels: &[String]) -> &'s str {
+    (labels.iter())
         .find_map(|l| spec.route_by_label.get(l))
         .unwrap_or(&spec.pipeline)
+}
+
+/// The pipeline of the item's first label that has a route, else the trigger's own.
+fn route<'s>(spec: &'s TriggerSpec, item: &WorkItem) -> &'s str {
+    route_labels(spec, &item.labels)
+}
+
+fn trigger_kind_str(kind: TriggerKind) -> &'static str {
+    match kind {
+        TriggerKind::GithubIssues => "github_issues",
+        TriggerKind::GithubPrs => "github_prs",
+        TriggerKind::LinearIssues => "linear_issues",
+        TriggerKind::Cron => "cron",
+        TriggerKind::LocalWaves => "local_waves",
+    }
+}
+
+fn local_waves_dirs(cfg: Option<&TriggersConfig>) -> Vec<String> {
+    let mut dirs = Vec::new();
+    let mut seen = BTreeSet::new();
+    if let Some(cfg) = cfg {
+        for spec in &cfg.triggers {
+            if spec.source == TriggerKind::LocalWaves {
+                let rel = spec.dir.as_deref().unwrap_or(waves::DEFAULT_DIR);
+                if seen.insert(rel.to_owned()) {
+                    dirs.push(rel.to_owned());
+                }
+            }
+        }
+    }
+    if dirs.is_empty() {
+        dirs.push(waves::DEFAULT_DIR.to_owned());
+    }
+    dirs
+}
+
+fn ensure_dot_protoagent_contained(wd: &Path, create: bool) -> anyhow::Result<PathBuf> {
+    let dot_pa = wd.join(".protoagent");
+    if let Ok(md) = std::fs::symlink_metadata(&dot_pa) {
+        anyhow::ensure!(
+            !md.file_type().is_symlink(),
+            ".protoagent must not be a symlink: {}",
+            dot_pa.display()
+        );
+        anyhow::ensure!(
+            md.file_type().is_dir(),
+            ".protoagent is not a directory: {}",
+            dot_pa.display()
+        );
+    } else if create {
+        std::fs::create_dir_all(&dot_pa)
+            .with_context(|| format!("cannot create {}", dot_pa.display()))?;
+    }
+    if dot_pa.exists() {
+        let canon = std::fs::canonicalize(&dot_pa)
+            .with_context(|| format!("cannot resolve {}", dot_pa.display()))?;
+        anyhow::ensure!(
+            canon.starts_with(wd),
+            ".protoagent escapes project root: {}",
+            dot_pa.display()
+        );
+        return Ok(canon);
+    }
+    Ok(dot_pa)
+}
+
+impl Manager {
+    /// Returns live daemon-owned autonomous intake health and enriched wave-pack status without
+    /// modifying the project directory.
+    pub fn intake_status(&self, workdir: &str) -> anyhow::Result<IntakeStatus> {
+        let wd = std::fs::canonicalize(workdir)
+            .with_context(|| format!("cannot resolve project directory {workdir}"))?;
+        anyhow::ensure!(
+            wd.is_dir(),
+            "project directory is not a directory: {}",
+            wd.display()
+        );
+
+        let preflight = triggers::preflight(&self.reg.home, &wd, false);
+        let runs = project_runs(&wd);
+        let now = unix_now();
+        let now_i64 = now as i64;
+        let limits = preflight
+            .triggers_config
+            .as_ref()
+            .map(|c| c.limits.clone())
+            .unwrap_or_default();
+
+        let consecutive_failures = consecutive_failures(&runs) as u32;
+        let active_runs = runs.iter().filter(|r| !over(r)).count() as u32;
+        let daily_spent_micro_usd = spent_today(&self.reg.home, &runs, now);
+        let daily_max_micro_usd = limits.daily_max_micro_usd;
+        let breaker_tripped = preflight.triggers_config.is_some()
+            && consecutive_failures >= limits.max_consecutive_failures;
+        let daily_budget_reached =
+            daily_max_micro_usd.is_some_and(|max| daily_spent_micro_usd >= max);
+
+        let mut wave_warnings = Vec::new();
+        let mut packs = Vec::new();
+        let mut seen_bases = HashSet::new();
+        let first_wave_trigger = preflight.triggers_config.as_ref().and_then(|c| {
+            c.triggers
+                .iter()
+                .find(|t| t.source == TriggerKind::LocalWaves)
+        });
+        for rel_dir in local_waves_dirs(preflight.triggers_config.as_ref()) {
+            let base_canon = match waves::resolve_waves_dir(&wd, &rel_dir) {
+                Ok(Some(p)) => p,
+                Ok(None) => continue,
+                Err(e) => {
+                    wave_warnings.push(IntakeFinding {
+                        code: "queue_warning".into(),
+                        level: IntakeFindingLevel::Warning,
+                        message: format!("{e:#}"),
+                        fix_cmd: None,
+                    });
+                    continue;
+                }
+            };
+            if !seen_bases.insert(base_canon.clone()) {
+                continue;
+            }
+            let (loaded, warnings) = waves::load_queue(&wd, &rel_dir);
+            for w in warnings {
+                wave_warnings.push(IntakeFinding {
+                    code: "queue_warning".into(),
+                    level: IntakeFindingLevel::Warning,
+                    message: w,
+                    fix_cmd: None,
+                });
+            }
+            let trigger_for_dir = preflight.triggers_config.as_ref().and_then(|c| {
+                c.triggers.iter().find(|t| {
+                    t.source == TriggerKind::LocalWaves
+                        && t.dir.as_deref().unwrap_or(waves::DEFAULT_DIR) == rel_dir
+                })
+            });
+            let trigger_for_dir = trigger_for_dir.or(first_wave_trigger);
+            for pack in &loaded {
+                let default_pipeline = trigger_for_dir.map(|t| route_labels(t, &pack.entry.labels));
+                packs.push(waves::project_pack(
+                    pack,
+                    &runs,
+                    now_i64,
+                    default_pipeline,
+                    |_, path| {
+                        waves::read_bounded_string(path, &base_canon, waves::MAX_TASK_BYTES)
+                            .map(|body| waves::first_line_title(&body))
+                            .unwrap_or_default()
+                    },
+                    |run_id| waves::run_report_presence(&wd, run_id),
+                ));
+            }
+        }
+        packs.sort_by(|a, b| {
+            (a.priority, a.enqueued_at, a.slug.as_str()).cmp(&(
+                b.priority,
+                b.enqueued_at,
+                b.slug.as_str(),
+            ))
+        });
+
+        let missing_local_waves = !packs.is_empty()
+            && preflight.triggers_config.as_ref().is_some_and(|c| {
+                !c.triggers
+                    .iter()
+                    .any(|t| t.source == TriggerKind::LocalWaves)
+            });
+        let has_preflight_blockers = preflight.has_blockers() || missing_local_waves;
+        let state = if !preflight.has_triggers_file && packs.is_empty() {
+            IntakeState::Unconfigured
+        } else if preflight.paused || preflight.halted {
+            IntakeState::Paused
+        } else if has_preflight_blockers || daily_budget_reached {
+            IntakeState::Blocked
+        } else if breaker_tripped {
+            IntakeState::Breaker
+        } else {
+            IntakeState::Active
+        };
+
+        let findings = if state == IntakeState::Unconfigured {
+            Vec::new()
+        } else {
+            let mut f = preflight.findings;
+            if missing_local_waves {
+                f.push(triggers::no_local_waves_finding());
+            }
+            f.extend(wave_warnings);
+            if breaker_tripped {
+                f.push(IntakeFinding {
+                    code: "breaker_tripped".into(),
+                    level: IntakeFindingLevel::Blocker,
+                    message: format!(
+                        "stopped after {consecutive_failures} failed runs in a row; replay or delete them to go on"
+                    ),
+                    fix_cmd: Some("protoagent runs".into()),
+                });
+            }
+            if daily_budget_reached {
+                if let Some(max) = daily_max_micro_usd {
+                    f.push(IntakeFinding {
+                        code: "daily_budget_reached".into(),
+                        level: IntakeFindingLevel::Blocker,
+                        message: format!(
+                            "daily_max_usd reached: ${:.2} of ${:.2} spent today (UTC)",
+                            daily_spent_micro_usd as f64 / 1e6,
+                            max as f64 / 1e6
+                        ),
+                        fix_cmd: None,
+                    });
+                }
+            }
+            f
+        };
+
+        let telem = self.intake_telemetry.snapshot(&wd);
+        let triggers_summary: Vec<IntakeTriggerSummary> = preflight
+            .triggers_config
+            .as_ref()
+            .map(|cfg| {
+                cfg.triggers
+                    .iter()
+                    .map(|t| IntakeTriggerSummary {
+                        id: t.id.clone(),
+                        source: trigger_kind_str(t.source).into(),
+                        interval_secs: t.interval.map(|d| d.as_secs()),
+                        pipeline: t.pipeline.clone(),
+                        last_polled_at: telem.trigger_polled_at.get(&t.id).copied(),
+                        last_note: telem.trigger_notes.get(&t.id).cloned(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let last_note = telem
+            .project_note
+            .clone()
+            .or_else(|| triggers_summary.iter().find_map(|t| t.last_note.clone()));
+
+        Ok(IntakeStatus {
+            state,
+            has_triggers_file: preflight.has_triggers_file,
+            paused: preflight.paused,
+            halted: preflight.halted,
+            breaker_tripped,
+            consecutive_failures,
+            max_consecutive_failures: limits.max_consecutive_failures,
+            active_runs,
+            max_concurrent_runs: limits.max_concurrent_runs as u32,
+            daily_spent_micro_usd,
+            daily_max_micro_usd,
+            daily_budget_reached,
+            last_note,
+            last_tick_at: telem.last_tick_at,
+            triggers: triggers_summary,
+            findings,
+            packs,
+        })
+    }
+
+    /// Executes a safe intake or wave-pack control action under `Manager::intake_lock`.
+    /// Never modifies trigger or pipeline trust records.
+    pub fn intake_action(&self, workdir: &str, action: IntakeActionKind) -> anyhow::Result<()> {
+        let wd = std::fs::canonicalize(workdir)
+            .with_context(|| format!("cannot resolve project directory {workdir}"))?;
+        anyhow::ensure!(
+            wd.is_dir(),
+            "project directory is not a directory: {}",
+            wd.display()
+        );
+        let _guard = self.intake_lock.lock().unwrap();
+
+        match action {
+            IntakeActionKind::PauseIntake => {
+                let dot_pa = ensure_dot_protoagent_contained(&wd, true)?;
+                let pause_path = dot_pa.join("PAUSE");
+                if let Ok(md) = std::fs::symlink_metadata(&pause_path) {
+                    anyhow::ensure!(
+                        md.file_type().is_file(),
+                        "refusing to write non-regular PAUSE file: {}",
+                        pause_path.display()
+                    );
+                }
+                protoagent_core::paths::atomic_write(&pause_path, b"")
+            }
+            IntakeActionKind::ResumeIntake => {
+                let dot_pa = ensure_dot_protoagent_contained(&wd, false)?;
+                let pause_path = dot_pa.join("PAUSE");
+                match std::fs::symlink_metadata(&pause_path) {
+                    Ok(md) => {
+                        anyhow::ensure!(
+                            !md.file_type().is_dir(),
+                            "refusing to remove directory {}",
+                            pause_path.display()
+                        );
+                        anyhow::ensure!(
+                            md.file_type().is_file(),
+                            "refusing to remove non-regular PAUSE file: {}",
+                            pause_path.display()
+                        );
+                        std::fs::remove_file(&pause_path)
+                            .with_context(|| format!("cannot remove {}", pause_path.display()))
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => {
+                        Err(e).with_context(|| format!("cannot stat {}", pause_path.display()))
+                    }
+                }
+            }
+            IntakeActionKind::PausePack { ref slug }
+            | IntakeActionKind::ResumePack { ref slug }
+            | IntakeActionKind::RemovePack { ref slug } => {
+                anyhow::ensure!(
+                    waves::valid_slug(slug),
+                    "invalid pack slug `{slug}` (expected [A-Za-z0-9._-]+, not `.` or `..`)"
+                );
+                let cfg = triggers::load(&wd).ok().flatten();
+                let rel_dirs = local_waves_dirs(cfg.as_ref());
+                let mut seen_bases = HashSet::new();
+                let mut candidates = Vec::new();
+                let mut saw_draft = false;
+                let mut first_err: Option<anyhow::Error> = None;
+                for rel_dir in rel_dirs {
+                    let base_canon = match waves::resolve_waves_dir(&wd, &rel_dir) {
+                        Ok(Some(p)) => p,
+                        Ok(None) => continue,
+                        Err(e) => {
+                            first_err.get_or_insert(e);
+                            continue;
+                        }
+                    };
+                    if !seen_bases.insert(base_canon.clone()) {
+                        continue;
+                    }
+                    let pack_dir = base_canon.join(slug);
+                    let pack_md = match std::fs::symlink_metadata(&pack_dir) {
+                        Ok(md) => md,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            first_err.get_or_insert_with(|| {
+                                anyhow::anyhow!("cannot stat {}: {e}", pack_dir.display())
+                            });
+                            continue;
+                        }
+                    };
+                    anyhow::ensure!(
+                        !pack_md.file_type().is_symlink(),
+                        "refusing to modify symlinked pack directory: {}",
+                        pack_dir.display()
+                    );
+                    if !pack_md.file_type().is_dir() {
+                        continue;
+                    }
+                    let pack_canon = match std::fs::canonicalize(&pack_dir) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            first_err.get_or_insert_with(|| {
+                                anyhow::anyhow!("cannot resolve {}: {e}", pack_dir.display())
+                            });
+                            continue;
+                        }
+                    };
+                    if !pack_canon.starts_with(&base_canon) {
+                        first_err.get_or_insert_with(|| {
+                            anyhow::anyhow!(
+                                "pack `{slug}` escapes waves directory {}",
+                                base_canon.display()
+                            )
+                        });
+                        continue;
+                    }
+                    let queue_path = pack_canon.join(waves::QUEUE_FILE);
+                    match std::fs::symlink_metadata(&queue_path) {
+                        Ok(q_md) => {
+                            candidates.push((rel_dir, base_canon, pack_canon, queue_path, q_md));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            saw_draft = true;
+                        }
+                        Err(e) => {
+                            first_err.get_or_insert_with(|| {
+                                anyhow::anyhow!("cannot stat {}: {e}", queue_path.display())
+                            });
+                        }
+                    }
+                }
+                if candidates.len() > 1 {
+                    let dirs = candidates
+                        .iter()
+                        .map(|(rel, ..)| rel.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    anyhow::bail!(
+                        "pack `{slug}` is queued in multiple waves directories ({dirs}); disambiguate first"
+                    );
+                }
+                let Some((_, base_canon, pack_canon, queue_path, q_md)) = candidates.pop() else {
+                    if let Some(err) = first_err {
+                        return Err(err);
+                    }
+                    if saw_draft {
+                        anyhow::bail!("pack `{slug}` is not queued");
+                    }
+                    anyhow::bail!("pack `{slug}` not found");
+                };
+                anyhow::ensure!(
+                    q_md.file_type().is_file(),
+                    "refusing to modify non-regular queue file: {}",
+                    queue_path.display()
+                );
+                match action {
+                    IntakeActionKind::PausePack { .. } => {
+                        let mut entry = waves::read_queue_entry(&pack_canon, &base_canon)?;
+                        entry.paused = true;
+                        waves::write_queue_entry(&pack_canon, &entry)
+                    }
+                    IntakeActionKind::ResumePack { .. } => {
+                        let mut entry = waves::read_queue_entry(&pack_canon, &base_canon)?;
+                        entry.paused = false;
+                        waves::write_queue_entry(&pack_canon, &entry)
+                    }
+                    IntakeActionKind::RemovePack { .. } => std::fs::remove_file(&queue_path)
+                        .with_context(|| format!("cannot remove {}", queue_path.display())),
+                    IntakeActionKind::PauseIntake | IntakeActionKind::ResumeIntake => {
+                        unreachable!("handled above")
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A run of this trigger's pipelines, in any state, already has the item as its ticket.

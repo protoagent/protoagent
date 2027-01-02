@@ -66,6 +66,14 @@ pub fn load(workdir: &str) -> Vec<Role> {
     crate::paths::read_json_or_set_aside(&file(workdir)).unwrap_or_default()
 }
 
+/// Roles of the project without mutating disk; a missing or damaged file reads as empty.
+pub fn load_readonly(workdir: &str) -> Vec<Role> {
+    std::fs::read(file(workdir))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
 fn edit<T>(workdir: &str, f: impl FnOnce(&mut Vec<Role>) -> T) -> Result<T> {
     let _guard = WRITE.lock().unwrap();
     let mut list = load(workdir);
@@ -227,8 +235,11 @@ mod tests {
             (id.as_str(), true, false)
         );
 
-        // a damaged file is kept aside, not overwritten
+        // a damaged file is left untouched by load_readonly and kept aside by load
         std::fs::write(file(wd), b"[{\"id\"").unwrap();
+        assert!(load_readonly(wd).is_empty());
+        assert_eq!(std::fs::read(file(wd)).unwrap(), b"[{\"id\"");
+        assert!(!dir.join(".protoagent/roles.json.bad").exists());
         assert!(load(wd).is_empty());
         assert_eq!(
             std::fs::read(dir.join(".protoagent/roles.json.bad")).unwrap(),

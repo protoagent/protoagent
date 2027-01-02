@@ -369,8 +369,78 @@ pub fn load_queue(workdir: &Path, rel_dir: &str) -> (Vec<QueuedPack>, Vec<String
     (packs, warnings)
 }
 
-/// Computes the status of each wave in `pack` from existing project runs.
-pub fn wave_statuses(pack: &QueuedPack, runs: &[Run]) -> Vec<(u32, WaveStatus)> {
+/// Derived presence of generated report files inside a run directory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunReportPresence {
+    pub has_summary: bool,
+    pub has_retro: bool,
+}
+
+/// Checks whether non-empty regular files `summary.md` and `retro.md` exist in
+/// `<workdir>/.protoagent/runs/<run_id>/` without following symlinks.
+pub fn run_report_presence(workdir: &Path, run_id: &str) -> RunReportPresence {
+    if run_id.is_empty()
+        || !run_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return RunReportPresence::default();
+    }
+    let dot_pa = workdir.join(".protoagent");
+    let runs_dir = dot_pa.join("runs");
+    let dir = runs_dir.join(run_id);
+    let is_real_dir =
+        |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|md| md.file_type().is_dir());
+    if !is_real_dir(&dot_pa) || !is_real_dir(&runs_dir) || !is_real_dir(&dir) {
+        return RunReportPresence::default();
+    }
+    let has_regular = |name: &str| {
+        std::fs::symlink_metadata(dir.join(name))
+            .is_ok_and(|md| md.file_type().is_file() && md.len() > 0)
+    };
+    RunReportPresence {
+        has_summary: has_regular("summary.md"),
+        has_retro: has_regular("retro.md"),
+    }
+}
+
+/// Formats a PR link stored in `Run::links["pr"]` into a compact badge label such as `#1001`.
+pub fn pr_label(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    if base.is_empty() {
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(trimmed.to_owned());
+            }
+        }
+        return None;
+    }
+    for marker in ["/pull/", "/pulls/"] {
+        if let Some((_, tail)) = base.rsplit_once(marker) {
+            let digits = tail.split('/').next().unwrap_or("");
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(format!("#{digits}"));
+            }
+        }
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Selects the canonical run and [`WaveStatus`] for `wave` of `slug` using the same precedence
+/// (`Done > Running > Paused > Failed > Aborted`) and latest `(created_at, id)` tie-break.
+pub fn select_wave_run<'a>(
+    slug: &str,
+    wave: u32,
+    runs: &'a [Run],
+) -> Option<(WaveStatus, &'a Run)> {
     fn pick_latest<'a>(slot: &mut Option<((&'a str, &'a str), &'a Run)>, run: &'a Run) {
         let key = (run.created_at.as_str(), run.id.as_str());
         if slot.is_none_or(|(prev, _)| key > prev) {
@@ -378,57 +448,393 @@ pub fn wave_statuses(pack: &QueuedPack, runs: &[Run]) -> Vec<(u32, WaveStatus)> 
         }
     }
 
+    let ticket = ticket_for(slug, wave);
+    let mut done = None;
+    let mut running = None;
+    let mut paused = None;
+    let mut failed = None;
+    let mut aborted = None;
+    for r in runs {
+        if r.ticket != ticket {
+            continue;
+        }
+        match r.state {
+            RunState::Done => pick_latest(&mut done, r),
+            RunState::Running => pick_latest(&mut running, r),
+            RunState::Paused => pick_latest(&mut paused, r),
+            RunState::Failed => pick_latest(&mut failed, r),
+            RunState::Aborted => pick_latest(&mut aborted, r),
+        }
+    }
+    if let Some(((_, run_id), run)) = done {
+        Some((
+            WaveStatus::Done {
+                run_id: run_id.to_owned(),
+            },
+            run,
+        ))
+    } else if let Some(((_, run_id), run)) = running {
+        Some((
+            WaveStatus::Running {
+                run_id: run_id.to_owned(),
+                waiting: run_is_waiting(run),
+            },
+            run,
+        ))
+    } else if let Some(((_, run_id), run)) = paused {
+        Some((
+            WaveStatus::Paused {
+                run_id: run_id.to_owned(),
+            },
+            run,
+        ))
+    } else if let Some(((_, run_id), run)) = failed {
+        Some((
+            WaveStatus::Failed {
+                run_id: run_id.to_owned(),
+            },
+            run,
+        ))
+    } else {
+        aborted.map(|((_, run_id), run)| {
+            (
+                WaveStatus::Aborted {
+                    run_id: run_id.to_owned(),
+                },
+                run,
+            )
+        })
+    }
+}
+
+/// Computes the status of each wave in `pack` from existing project runs.
+pub fn wave_statuses(pack: &QueuedPack, runs: &[Run]) -> Vec<(u32, WaveStatus)> {
     pack.waves
         .iter()
         .map(|(n, _)| {
             if *n < pack.entry.from_wave {
                 return (*n, WaveStatus::Skipped);
             }
-            let ticket = ticket_for(&pack.slug, *n);
-            let mut done = None;
-            let mut running = None;
-            let mut paused = None;
-            let mut failed = None;
-            let mut aborted = None;
-            for r in runs {
-                if r.ticket != ticket {
-                    continue;
-                }
-                match r.state {
-                    RunState::Done => pick_latest(&mut done, r),
-                    RunState::Running => pick_latest(&mut running, r),
-                    RunState::Paused => pick_latest(&mut paused, r),
-                    RunState::Failed => pick_latest(&mut failed, r),
-                    RunState::Aborted => pick_latest(&mut aborted, r),
-                }
-            }
-            let status = if let Some(((_, run_id), _)) = done {
-                WaveStatus::Done {
-                    run_id: run_id.to_owned(),
-                }
-            } else if let Some(((_, run_id), run)) = running {
-                WaveStatus::Running {
-                    run_id: run_id.to_owned(),
-                    waiting: run_is_waiting(run),
-                }
-            } else if let Some(((_, run_id), _)) = paused {
-                WaveStatus::Paused {
-                    run_id: run_id.to_owned(),
-                }
-            } else if let Some(((_, run_id), _)) = failed {
-                WaveStatus::Failed {
-                    run_id: run_id.to_owned(),
-                }
-            } else if let Some(((_, run_id), _)) = aborted {
-                WaveStatus::Aborted {
-                    run_id: run_id.to_owned(),
-                }
-            } else {
-                WaveStatus::Pending
-            };
+            let status =
+                select_wave_run(&pack.slug, *n, runs).map_or(WaveStatus::Pending, |(st, _)| st);
             (*n, status)
         })
         .collect()
+}
+
+fn run_duration_secs(run: &Run, now_secs: i64) -> Option<u64> {
+    let created = crate::time::secs(&run.created_at)?;
+    let live = matches!(run.state, RunState::Running | RunState::Paused);
+    let end = if live {
+        now_secs
+    } else {
+        crate::time::secs(&run.now)
+            .or_else(|| run.history.last().and_then(|h| crate::time::secs(&h.at)))
+            .or_else(|| {
+                run.steps
+                    .iter()
+                    .filter_map(|s| match &s.state {
+                        super::StepState::Done { ended_at, .. } => crate::time::secs(ended_at),
+                        _ => None,
+                    })
+                    .max()
+            })
+            .unwrap_or(now_secs)
+    };
+    let holding = crate::time::secs(&run.held_since).map_or(0, |h| (end - h).max(0));
+    let used = (end - created - run.held_secs - holding).max(0);
+    Some(used as u64)
+}
+
+fn step_duration_secs(run: &Run, idx: usize, now_secs: i64) -> Option<u64> {
+    let spec = run.pipeline.steps.get(idx)?;
+    let sr = run.steps.get(idx)?;
+    match &sr.state {
+        super::StepState::Running { since, .. } | super::StepState::Gate { since } => {
+            let start = crate::time::secs(since)?;
+            Some((now_secs - start).max(0) as u64)
+        }
+        super::StepState::Done { ended_at, .. } => {
+            let end = crate::time::secs(ended_at)?;
+            let started = run
+                .history
+                .iter()
+                .rev()
+                .find(|h| h.step == spec.id && h.event == "started")
+                .and_then(|h| crate::time::secs(&h.at));
+            let before = run.steps[..idx].iter().rev().find_map(|s| match &s.state {
+                super::StepState::Done { ended_at, .. } => crate::time::secs(ended_at),
+                _ => None,
+            });
+            let start = started
+                .or(before)
+                .or_else(|| crate::time::secs(&run.created_at))?;
+            Some((end - start).max(0) as u64)
+        }
+        _ => None,
+    }
+}
+
+fn run_error_note(run: &Run) -> Option<String> {
+    if !matches!(
+        run.state,
+        RunState::Failed | RunState::Paused | RunState::Aborted
+    ) {
+        return None;
+    }
+    for (spec, sr) in run.pipeline.steps.iter().zip(&run.steps) {
+        if let super::StepState::Failed { reason, .. } = &sr.state {
+            let trimmed = reason.trim();
+            return Some(if trimmed.is_empty() {
+                format!("{} failed", spec.id)
+            } else {
+                format!("{}: {trimmed}", spec.id)
+            });
+        }
+    }
+    run.history.iter().rev().find_map(|h| {
+        if matches!(
+            h.event.as_str(),
+            "failed" | "paused" | "rejected" | "aborted"
+        ) {
+            let d = h.detail.trim();
+            (!d.is_empty()).then(|| d.to_owned())
+        } else {
+            None
+        }
+    })
+}
+
+fn run_updated_at_secs(run: &Run) -> Option<i64> {
+    run.history
+        .last()
+        .and_then(|h| crate::time::secs(&h.at))
+        .or_else(|| crate::time::secs(&run.now))
+        .or_else(|| crate::time::secs(&run.created_at))
+}
+
+/// Builds an enriched [`protoagent_protocol::IntakePack`] projection without doing I/O directly
+/// (callers inject `title_for` and `reports_for` so unit tests stay pure).
+pub fn project_pack(
+    pack: &QueuedPack,
+    runs: &[Run],
+    now_secs: i64,
+    default_pipeline: Option<&str>,
+    mut title_for: impl FnMut(u32, &Path) -> String,
+    mut reports_for: impl FnMut(&str) -> RunReportPresence,
+) -> protoagent_protocol::IntakePack {
+    use protoagent_protocol::{IntakePack, IntakeWave, IntakeWaveStep};
+
+    let mut waves = Vec::with_capacity(pack.waves.len());
+    let mut active_pipeline: Option<String> = None;
+    let mut latest_pipeline: Option<(i64, String)> = None;
+    let mut done_waves: u32 = 0;
+    let mut total_waves: u32 = 0;
+    let mut total_duration_secs: u64 = 0;
+    let mut total_cost_usd: f64 = 0.0;
+    let mut pr_count: u32 = 0;
+    let mut updated_at_secs: Option<i64> = None;
+    let mut any_running = false;
+    let mut any_failed = false;
+    let mut any_paused = false;
+
+    for (wave_num, path) in &pack.waves {
+        let title = title_for(*wave_num, path);
+        if *wave_num < pack.entry.from_wave {
+            waves.push(IntakeWave {
+                wave: *wave_num,
+                title,
+                state: "skipped".into(),
+                ..Default::default()
+            });
+            continue;
+        }
+        total_waves += 1;
+        let Some((status, run)) = select_wave_run(&pack.slug, *wave_num, runs) else {
+            waves.push(IntakeWave {
+                wave: *wave_num,
+                title,
+                state: "pending".into(),
+                ..Default::default()
+            });
+            continue;
+        };
+        let (state_str, waiting) = match status {
+            WaveStatus::Done { .. } => {
+                done_waves += 1;
+                ("done", false)
+            }
+            WaveStatus::Running { waiting: true, .. } => {
+                any_running = true;
+                if active_pipeline.is_none() {
+                    active_pipeline = Some(run.pipeline.name.clone());
+                }
+                ("waiting", true)
+            }
+            WaveStatus::Running { waiting: false, .. } => {
+                any_running = true;
+                if active_pipeline.is_none() {
+                    active_pipeline = Some(run.pipeline.name.clone());
+                }
+                ("running", false)
+            }
+            WaveStatus::Paused { .. } => {
+                any_paused = true;
+                if active_pipeline.is_none() {
+                    active_pipeline = Some(run.pipeline.name.clone());
+                }
+                ("paused", false)
+            }
+            WaveStatus::Failed { .. } => {
+                any_failed = true;
+                ("failed", false)
+            }
+            WaveStatus::Aborted { .. } => {
+                any_failed = true;
+                ("aborted", false)
+            }
+            WaveStatus::Skipped => ("skipped", false),
+            WaveStatus::Pending => ("pending", false),
+        };
+        let duration_secs = run_duration_secs(run, now_secs);
+        if let Some(d) = duration_secs {
+            total_duration_secs = total_duration_secs.saturating_add(d);
+        }
+        let cost_usd = run.total_usd();
+        total_cost_usd += cost_usd;
+        let pr_url = run
+            .links
+            .get("pr")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if pr_url.is_some() {
+            pr_count += 1;
+        }
+        let pr_label = pr_url.as_deref().and_then(pr_label);
+        let wave_updated = run_updated_at_secs(run);
+        if let Some(ts) = wave_updated {
+            updated_at_secs = Some(updated_at_secs.map_or(ts, |cur| cur.max(ts)));
+            if latest_pipeline.as_ref().is_none_or(|(prev, _)| ts >= *prev) {
+                latest_pipeline = Some((ts, run.pipeline.name.clone()));
+            }
+        } else if latest_pipeline.is_none() {
+            latest_pipeline = Some((0, run.pipeline.name.clone()));
+        }
+
+        let steps: Vec<IntakeWaveStep> = run
+            .pipeline
+            .steps
+            .iter()
+            .zip(&run.steps)
+            .enumerate()
+            .map(|(i, (spec, sr))| {
+                let (st_label, st_wait) = match &sr.state {
+                    super::StepState::Pending => ("pending", false),
+                    super::StepState::Starting { .. } => ("starting", false),
+                    super::StepState::Running { .. } => ("running", !sr.waiting_since.is_empty()),
+                    super::StepState::Gate { .. } => ("gate", true),
+                    super::StepState::Done { .. } if sr.skipped => ("skipped", false),
+                    super::StepState::Done { .. } => ("done", false),
+                    super::StepState::Failed { .. } => ("failed", false),
+                };
+                IntakeWaveStep {
+                    id: spec.id.clone(),
+                    state: st_label.into(),
+                    waiting: st_wait,
+                    duration_secs: step_duration_secs(run, i, now_secs),
+                }
+            })
+            .collect();
+
+        let (current_step, current_step_secs) = if matches!(
+            run.state,
+            RunState::Running | RunState::Paused | RunState::Failed
+        ) {
+            let is_active = |s: &super::StepRun| {
+                matches!(
+                    s.state,
+                    super::StepState::Running { .. }
+                        | super::StepState::Gate { .. }
+                        | super::StepState::Starting { .. }
+                )
+            };
+            let chosen = run
+                .steps
+                .get(run.cursor)
+                .is_some_and(is_active)
+                .then_some(run.cursor)
+                .or_else(|| run.steps.iter().position(is_active))
+                .or_else(|| {
+                    run.steps
+                        .iter()
+                        .position(|s| matches!(s.state, super::StepState::Failed { .. }))
+                })
+                .or_else(|| (run.cursor < run.pipeline.steps.len()).then_some(run.cursor));
+            match chosen {
+                Some(i) => (
+                    run.pipeline.steps.get(i).map(|s| s.id.clone()),
+                    step_duration_secs(run, i, now_secs),
+                ),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
+        let reports = reports_for(&run.id);
+        waves.push(IntakeWave {
+            wave: *wave_num,
+            title,
+            state: state_str.into(),
+            run_id: Some(run.id.clone()),
+            waiting,
+            duration_secs,
+            cost_usd,
+            pr_url,
+            pr_label,
+            current_step,
+            current_step_secs,
+            error_note: run_error_note(run),
+            updated_at_secs: wave_updated,
+            steps,
+            has_summary: reports.has_summary,
+            has_retro: reports.has_retro,
+        });
+    }
+
+    let state = if any_running {
+        "running"
+    } else if any_failed {
+        "failed"
+    } else if any_paused {
+        "paused"
+    } else if total_waves > 0 && done_waves == total_waves {
+        "completed"
+    } else {
+        "queued"
+    };
+    let pipeline = active_pipeline
+        .or_else(|| latest_pipeline.map(|(_, name)| name))
+        .or_else(|| default_pipeline.map(str::to_owned));
+
+    IntakePack {
+        slug: pack.slug.clone(),
+        priority: pack.entry.priority,
+        enqueued_at: pack.entry.enqueued_at,
+        paused: pack.entry.paused,
+        from_wave: pack.entry.from_wave,
+        labels: pack.entry.labels.clone(),
+        pipeline,
+        state: state.into(),
+        waves,
+        done_waves,
+        total_waves,
+        total_duration_secs,
+        total_cost_usd,
+        pr_count,
+        updated_at_secs,
+    }
 }
 
 /// Returns the next wave ready to start for `pack`, or `None` if paused, complete, or blocked
@@ -827,5 +1233,279 @@ mod tests {
         let j = serde_json::to_value(&active_st[0].1).expect("serialize WaveStatus");
         assert_eq!(j["state"], "running");
         assert!(j.get("waiting").is_none(), "omitted when false: {j}");
+    }
+
+    #[test]
+    fn pr_label_extracts_number_or_preserves_non_pr_strings() {
+        assert_eq!(
+            pr_label("https://github.com/org/repo/pull/1001"),
+            Some("#1001".into())
+        );
+        assert_eq!(
+            pr_label("https://github.com/org/repo/pull/42/files?diff=split#top"),
+            Some("#42".into())
+        );
+        assert_eq!(pr_label("#77"), Some("#77".into()));
+        assert_eq!(pr_label("   "), None);
+        assert_eq!(
+            pr_label("https://example.com/custom"),
+            Some("https://example.com/custom".into())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_report_presence_ignores_empty_files_symlinks_and_bad_ids() {
+        use std::os::unix::fs::symlink;
+        let root = temp_dir("reports");
+        let run_dir = root.join(".protoagent/runs/r-1");
+        std::fs::create_dir_all(&run_dir).expect("mkdir");
+        let secret = root.join("secret.md");
+        std::fs::write(&secret, "secret").expect("write");
+
+        std::fs::write(run_dir.join("summary.md"), "# Summary\n").expect("write");
+        symlink(&secret, run_dir.join("retro.md")).expect("symlink");
+        assert_eq!(
+            run_report_presence(&root, "r-1"),
+            RunReportPresence {
+                has_summary: true,
+                has_retro: false,
+            }
+        );
+
+        std::fs::remove_file(run_dir.join("retro.md")).expect("rm");
+        std::fs::write(run_dir.join("retro.md"), "").expect("empty");
+        assert!(!run_report_presence(&root, "r-1").has_retro);
+
+        std::fs::write(run_dir.join("retro.md"), "# Retro\n").expect("write");
+        assert_eq!(
+            run_report_presence(&root, "r-1"),
+            RunReportPresence {
+                has_summary: true,
+                has_retro: true,
+            }
+        );
+        assert_eq!(
+            run_report_presence(&root, "../evil"),
+            RunReportPresence::default()
+        );
+
+        // Symlinked run directory and symlinked `.protoagent/runs` directory are rejected.
+        let ext_dir = root.join("ext-run");
+        std::fs::create_dir_all(&ext_dir).expect("mkdir ext-run");
+        std::fs::write(ext_dir.join("summary.md"), "# External\n").expect("write ext summary");
+        symlink(&ext_dir, root.join(".protoagent/runs/r-sym")).expect("symlink run dir");
+        assert_eq!(
+            run_report_presence(&root, "r-sym"),
+            RunReportPresence::default()
+        );
+
+        let sym_root = root.join("sym-root");
+        std::fs::create_dir_all(sym_root.join(".protoagent")).expect("mkdir sym-root");
+        symlink(
+            root.join(".protoagent/runs"),
+            sym_root.join(".protoagent/runs"),
+        )
+        .expect("symlink runs dir");
+        assert_eq!(
+            run_report_presence(&sym_root, "r-1"),
+            RunReportPresence::default()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn project_pack_computes_enriched_waves_totals_and_states() {
+        use crate::pipeline::{HistoryItem, Step, StepRun, StepSpend, StepState};
+
+        let now = crate::time::secs("2027-01-02T10:15:00Z").expect("now");
+        let pack = QueuedPack {
+            slug: "epic-x".into(),
+            dir: PathBuf::from("/tmp/epic-x"),
+            entry: QueueEntry {
+                from_wave: 2,
+                ..entry(10, -2)
+            },
+            waves: vec![
+                (1, PathBuf::from("/tmp/epic-x/wave-1.md")),
+                (2, PathBuf::from("/tmp/epic-x/wave-2.md")),
+                (3, PathBuf::from("/tmp/epic-x/wave-3.md")),
+                (4, PathBuf::from("/tmp/epic-x/wave-4.md")),
+            ],
+        };
+        let step_spec = |id: &str| -> Step {
+            super::super::spec::parse(
+                &format!("name = \"t\"\n[[step]]\nid = \"{id}\"\nrun = \"true\"\n"),
+                &[],
+            )
+            .expect("parse step")
+            .steps
+            .remove(0)
+        };
+
+        let mut r2 = make_run("r2", &ticket_for("epic-x", 2), RunState::Done);
+        r2.pipeline.steps = vec![step_spec("impl"), step_spec("gate")];
+        r2.created_at = "2027-01-02T10:00:00Z".into();
+        r2.now = "2027-01-02T10:05:00Z".into();
+        r2.links
+            .insert("pr".into(), "https://github.com/o/r/pull/101".into());
+        r2.steps = vec![
+            StepRun {
+                state: StepState::Done {
+                    assignment: Some("a1".into()),
+                    ended_at: "2027-01-02T10:04:00Z".into(),
+                },
+                spend: StepSpend {
+                    cost_usd: 1.25,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            StepRun {
+                state: StepState::Done {
+                    assignment: None,
+                    ended_at: "2027-01-02T10:05:00Z".into(),
+                },
+                ..Default::default()
+            },
+        ];
+
+        let mut r3 = make_run("r3", &ticket_for("epic-x", 3), RunState::Running);
+        r3.pipeline.steps = vec![step_spec("impl"), step_spec("audit")];
+        r3.cursor = 1;
+        r3.created_at = "2027-01-02T10:05:00Z".into();
+        r3.steps = vec![
+            StepRun {
+                state: StepState::Done {
+                    assignment: Some("a2".into()),
+                    ended_at: "2027-01-02T10:11:00Z".into(),
+                },
+                spend: StepSpend {
+                    cost_usd: 0.75,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            StepRun {
+                state: StepState::Running {
+                    assignment: "a3".into(),
+                    since: "2027-01-02T10:11:00Z".into(),
+                },
+                waiting_since: "2027-01-02T10:14:00Z".into(),
+                spend: StepSpend {
+                    cost_usd: 0.50,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+        r3.history.push(HistoryItem {
+            at: "2027-01-02T10:14:00Z".into(),
+            step: "audit".into(),
+            attempt: 0,
+            event: "waiting".into(),
+            detail: String::new(),
+            spent: StepSpend::default(),
+        });
+
+        let proj = project_pack(
+            &pack,
+            &[r2, r3],
+            now,
+            Some("fallback"),
+            |n, _| format!("title {n}"),
+            |id| RunReportPresence {
+                has_summary: id == "r2",
+                has_retro: false,
+            },
+        );
+        assert_eq!(proj.state, "running");
+        assert_eq!(proj.pipeline.as_deref(), Some("feature-wave-draft"));
+        assert_eq!((proj.done_waves, proj.total_waves), (1, 3));
+        assert_eq!(proj.total_duration_secs, 300 + 600);
+        assert!((proj.total_cost_usd - 2.50).abs() < 1e-6);
+        assert_eq!(proj.pr_count, 1);
+        assert_eq!(proj.waves[0].state, "skipped");
+        assert_eq!(proj.waves[1].pr_label.as_deref(), Some("#101"));
+        assert!(proj.waves[1].has_summary && !proj.waves[1].has_retro);
+        assert_eq!(proj.waves[1].duration_secs, Some(300));
+        assert_eq!(proj.waves[2].state, "waiting");
+        assert!(proj.waves[2].waiting);
+        assert_eq!(proj.waves[2].current_step.as_deref(), Some("audit"));
+        assert_eq!(proj.waves[2].current_step_secs, Some(240));
+        assert_eq!(proj.waves[2].steps.len(), 2);
+        assert_eq!(proj.waves[3].state, "pending");
+
+        // Failed wave carries error note and sets pack state to "failed".
+        let mut r_fail = make_run("r4", &ticket_for("epic-x", 2), RunState::Failed);
+        r_fail.pipeline.steps = vec![step_spec("gate")];
+        r_fail.created_at = "2027-01-02T10:00:00Z".into();
+        r_fail.now = "2027-01-02T10:02:00Z".into();
+        r_fail.steps = vec![StepRun {
+            state: StepState::Failed {
+                assignment: None,
+                reason: "exit 1".into(),
+            },
+            ..Default::default()
+        }];
+        let failed_pack = QueuedPack {
+            entry: entry(10, 0),
+            waves: vec![(2, PathBuf::from("/tmp/epic-x/wave-2.md"))],
+            ..pack.clone()
+        };
+        let pf = project_pack(
+            &failed_pack,
+            &[r_fail],
+            now,
+            Some("fallback"),
+            |n, _| format!("t{n}"),
+            |_| RunReportPresence::default(),
+        );
+        assert_eq!(pf.state, "failed");
+        assert_eq!(pf.waves[0].error_note.as_deref(), Some("gate: exit 1"));
+
+        // Paused queued pack with only pending waves stays state = "queued", paused = true.
+        let queued_paused = QueuedPack {
+            entry: QueueEntry {
+                paused: true,
+                ..entry(10, 0)
+            },
+            waves: vec![(1, PathBuf::from("/tmp/epic-x/wave-1.md"))],
+            ..pack
+        };
+        let pq = project_pack(
+            &queued_paused,
+            &[],
+            now,
+            Some("fallback"),
+            |n, _| format!("t{n}"),
+            |_| RunReportPresence::default(),
+        );
+        assert_eq!(pq.state, "queued");
+        assert!(pq.paused);
+        assert_eq!(pq.pipeline.as_deref(), Some("fallback"));
+
+        // A Done run with a failed parallel member must not leak error_note.
+        let mut r_done_with_failed_step = make_run("r5", &ticket_for("epic-x", 2), RunState::Done);
+        r_done_with_failed_step.pipeline.steps = vec![step_spec("audit-a")];
+        r_done_with_failed_step.created_at = "2027-01-02T10:00:00Z".into();
+        r_done_with_failed_step.now = "2027-01-02T10:03:00Z".into();
+        r_done_with_failed_step.steps = vec![StepRun {
+            state: StepState::Failed {
+                assignment: None,
+                reason: "exit 1".into(),
+            },
+            ..Default::default()
+        }];
+        let pd = project_pack(
+            &failed_pack,
+            &[r_done_with_failed_step],
+            now,
+            Some("fallback"),
+            |n, _| format!("t{n}"),
+            |_| RunReportPresence::default(),
+        );
+        assert_eq!(pd.state, "completed");
+        assert_eq!(pd.waves[0].error_note, None);
     }
 }

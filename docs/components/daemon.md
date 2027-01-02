@@ -509,9 +509,27 @@ Item text comes from whoever can open an issue or PR and reaches the agent as it
 public repository set `label` to one only maintainers can add; draft PRs are listed too, so a
 Refinery needs it as well.
 
-No request trusts or changes triggers. `protoagent triggers trust` writes the record itself and
-refuses to run in a protoagent session; a step's `ctl.sock` accepts only `ClientRole::Step`
-requests, and a sandboxed step cannot reach `~/.protoagent/trusted/`.
+No request trusts or changes triggers. `protoagent triggers trust` and
+`protoagent pipelines trust <name>` write trust records themselves and refuse to run in a protoagent
+session; a step's `ctl.sock` accepts only `ClientRole::Step` requests, and a sandboxed step cannot
+reach `~/.protoagent/trusted/`.
+
+Control requests `IntakeStatus` and `IntakeAction` are dispatched on `rpc-io` (`server/dispatch.rs`,
+`worker_pool.rs`) and denied on `ClientRole::Step` (`ctl.sock`) with `ERR_DENIED`:
+- `Manager::intake_status` is strictly read-only: it combines `triggers::preflight` (using
+  `roles::load_readonly`), live `IntakeTelemetry` written by `trigger-loop` (`last_tick_at`,
+  per-trigger `last_polled_at` and `last_note`), breaker (only when `triggers.toml` parses) and UTC
+  daily-spend calculations (sharing `spent_today` with `trigger-loop`), and enriched wave packs via
+  `waves::resolve_waves_dir` + `waves::project_pack` + `waves::run_report_presence`, sorted by
+  `(priority, enqueued_at, slug)`. When queued wave packs exist with a valid `triggers.toml` lacking
+  any `local_waves` trigger, it reports `Blocked` with `triggers::no_local_waves_finding()`.
+- `Manager::intake_action` serializes mutations under the leaf mutex `Manager::intake_lock` and
+  supports only `PauseIntake`/`ResumeIntake` (`.protoagent/PAUSE`) and
+  `PausePack`/`ResumePack`/`RemovePack` (`queue.json`, rejecting invalid slugs, symlinked pack
+  directories, and non-regular or escaping paths/symlinks), scanning all deduplicated `local_waves`
+  directories so unqueued drafts or per-dir resolution errors do not shadow queued packs in other
+  directories, and refusing ambiguous matches across multiple directories; bumps
+  `Registry::projects_changed()` on success.
 
 ## Health API
 

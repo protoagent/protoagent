@@ -4,7 +4,7 @@ use crate::types::{
     default_diff_context, AssignmentPatch, AttachMode, GithubHead, HandoffVerdict, LinearItem,
     MovePackage, NewAssignment, NotifyKind, RunVerb, StepPackage,
 };
-use crate::{BlobRef, PermissionDecision, SessionControl};
+use crate::{BlobRef, IntakeActionKind, PermissionDecision, SessionControl};
 use serde::{Deserialize, Serialize};
 
 /// A control request. On the wire it is a JSON object tagged by `action` (snake_case variant
@@ -726,6 +726,40 @@ pub enum Request {
     RunDelete {
         workdir: String,
         run: String,
+    },
+    /// Daemon-owned autonomous intake health and enriched wave-queue status for `workdir`.
+    /// Requires [`cap::INTAKE_STATUS`](crate::cap::INTAKE_STATUS); older daemons reject it.
+    ///
+    /// ```
+    /// # use protoagent_protocol::Request;
+    /// let v = serde_json::to_value(Request::IntakeStatus { workdir: "/p".into() }).unwrap();
+    /// assert_eq!(v, serde_json::json!({"action": "intake_status", "workdir": "/p"}));
+    /// ```
+    IntakeStatus {
+        workdir: String,
+    },
+    /// Safe intake or wave-pack control action (pause/resume intake or pause/resume/remove pack).
+    /// Never grants trigger or pipeline trust, and is denied on step `ctl.sock` sockets.
+    ///
+    /// ```
+    /// # use protoagent_protocol::{IntakeActionKind, Request};
+    /// let v = serde_json::to_value(Request::IntakeAction {
+    ///     workdir: "/p".into(),
+    ///     action: IntakeActionKind::PausePack { slug: "epic-a".into() },
+    /// }).unwrap();
+    /// assert_eq!(
+    ///     v,
+    ///     serde_json::json!({
+    ///         "action": "intake_action",
+    ///         "workdir": "/p",
+    ///         "intake_action": {"kind": "pause_pack", "slug": "epic-a"}
+    ///     })
+    /// );
+    /// ```
+    IntakeAction {
+        workdir: String,
+        #[serde(rename = "intake_action")]
+        action: IntakeActionKind,
     },
     /// `protoagent handoff` from the step session `name`: the step is done, `blocked` with
     /// a reason, or carrying a structured `verdict`. The daemon only queues it and answers once

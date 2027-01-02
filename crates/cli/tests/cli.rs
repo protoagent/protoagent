@@ -267,6 +267,61 @@ fn init_creates_the_project() {
 }
 
 #[test]
+fn init_preserves_existing_metadata_and_fails_on_damaged_project_json() {
+    let t = Cleanup::new("init-preserve");
+    let proj = t.proj();
+    let read_info = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(proj.join(".protoagent/project.json")).unwrap())
+            .unwrap()
+    };
+
+    assert!(t
+        .run(&proj, &["init", "--name", "Nice", "--description", "Desc"])
+        .status
+        .success());
+    let info = read_info();
+    assert_eq!(
+        (info["name"].as_str(), info["description"].as_str()),
+        (Some("Nice"), Some("Desc"))
+    );
+
+    // Bare init keeps both name and description.
+    assert!(t.run(&proj, &["init"]).status.success());
+    let info = read_info();
+    assert_eq!(
+        (info["name"].as_str(), info["description"].as_str()),
+        (Some("Nice"), Some("Desc"))
+    );
+
+    // Updating only --name preserves description; updating only --description preserves name.
+    assert!(t.run(&proj, &["init", "--name", "New"]).status.success());
+    let info = read_info();
+    assert_eq!(
+        (info["name"].as_str(), info["description"].as_str()),
+        (Some("New"), Some("Desc"))
+    );
+
+    assert!(t
+        .run(&proj, &["init", "--description", "Updated"])
+        .status
+        .success());
+    let info = read_info();
+    assert_eq!(
+        (info["name"].as_str(), info["description"].as_str()),
+        (Some("New"), Some("Updated"))
+    );
+
+    // Damaged project.json fails without overwriting it.
+    std::fs::write(proj.join(".protoagent/project.json"), "{broken").unwrap();
+    let out = t.run(&proj, &["init"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        std::fs::read_to_string(proj.join(".protoagent/project.json")).unwrap(),
+        "{broken"
+    );
+}
+
+#[test]
 fn new_ls_rm_round_trip() {
     let mut t = Cleanup::new("new");
     t.init_project();
@@ -581,6 +636,248 @@ fn queue_add_ls_pause_resume_rm_without_daemon() {
     assert!(t.run(&proj, &["queue", "rm", "alpha"]).status.success());
     assert!(!alpha.join("queue.json").exists());
     assert!(alpha.join("wave-1.md").exists());
+    assert!(!t.home().join("daemon.sock").exists());
+}
+
+#[test]
+fn pipelines_trust_validates_prints_summary_trusts_and_refuses_in_session() {
+    use protoagent_core::pipeline::trust;
+    let t = Cleanup::new("pipelines-trust");
+    let proj = t.proj();
+    std::fs::create_dir_all(proj.join(".protoagent/pipelines")).unwrap();
+    std::fs::create_dir_all(proj.join(".protoagent/steps")).unwrap();
+    std::fs::write(proj.join(".protoagent/steps/check.sh"), "echo ok\n").unwrap();
+
+    // Reject --node on pipelines trust.
+    let out = t.run(&proj, &["--node", "x", "pipelines", "trust", "p"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        text(&out.stderr),
+        "error: this command does not take --node\n"
+    );
+
+    // Invalid pipeline TOML fails without writing a trust record.
+    std::fs::write(proj.join(".protoagent/pipelines/bad.toml"), "not = [valid").unwrap();
+    let out = t.run(&proj, &["pipelines", "trust", "bad"]);
+    assert_eq!(out.status.code(), Some(1));
+    let bad_snap = trust::snapshot(&proj.canonicalize().unwrap(), "bad").unwrap();
+    assert!(!trust::trusted(&t.home(), &bad_snap));
+
+    // Valid pipeline with a step script.
+    let valid_toml = "name = \"p\"\nworktree = true\n[[step]]\nid = \"chk\"\nrun = \"sh .protoagent/steps/check.sh\"\n";
+    std::fs::write(proj.join(".protoagent/pipelines/p.toml"), valid_toml).unwrap();
+    let snap = trust::snapshot(&proj.canonicalize().unwrap(), "p").unwrap();
+    assert!(!trust::trusted(&t.home(), &snap));
+
+    // Refuse inside agent sessions (`PROTOAGENT_SESSION` and `PROTOAGENT_CTL`).
+    for var in ["PROTOAGENT_SESSION", "PROTOAGENT_CTL"] {
+        let out = hermetic(env!("CARGO_BIN_EXE_protoagent"))
+            .args(["pipelines", "trust", "p"])
+            .current_dir(&proj)
+            .env("PROTOAGENT_HOME", t.home())
+            .env("HOME", &t.root)
+            .env(var, "marker")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{var}");
+        assert!(text(&out.stderr).contains("for the human"), "{var}");
+        assert!(!trust::trusted(&t.home(), &snap), "{var}");
+    }
+
+    // Human invocation prints snapshot summary, trusts, and never spawns daemon.
+    let out = t.run(&proj, &["pipelines", "trust", "p"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains("sh .protoagent/steps/check.sh"), "{stdout}");
+    assert!(
+        stdout.contains("script .protoagent/steps/check.sh"),
+        "{stdout}"
+    );
+    assert!(stdout.ends_with("trusted: yes\n"), "{stdout}");
+    assert!(trust::trusted(&t.home(), &snap));
+    assert!(!t.home().join("daemon.sock").exists());
+}
+
+#[test]
+fn queue_resolves_git_common_root_from_linked_worktree() {
+    let t = Cleanup::new("queue-wt");
+    let proj = t.proj().canonicalize().unwrap();
+    let wt = t.root.join("linked-wt");
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            text(&out.stderr)
+        );
+    };
+    git(&proj, &["init", "-q", "-b", "main"]);
+    git(&proj, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    git(
+        &proj,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/wt",
+            wt.to_str().unwrap(),
+        ],
+    );
+
+    let main_pack = proj.join(".protoagent/changes/epic-main");
+    std::fs::create_dir_all(&main_pack).unwrap();
+    std::fs::write(main_pack.join("wave-1.md"), "feat: from main\n").unwrap();
+
+    // Without --workdir from inside linked worktree -> operates on main repo root and prints cd hint.
+    let quoted_proj = proj.to_string_lossy().replace('\'', r"'\''");
+    let expected_cd = format!("run the fixes from the project root: cd '{quoted_proj}'");
+    let out = t.run(&wt, &["queue", "add", "epic-main"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains(&expected_cd),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(main_pack.join("queue.json").is_file());
+    assert!(!wt.join(".protoagent/changes").exists());
+
+    // From main repo root, no cd hint is printed.
+    let out = t.run(&proj, &["queue", "ls"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        !text(&out.stderr).contains("run the fixes from the project root"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    // Explicit --workdir pointing at main repo from linked worktree also prints cd hint.
+    let out = t.run(
+        &wt,
+        &["--workdir", proj.to_str().unwrap(), "queue", "ls", "--json"],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains(&expected_cd),
+        "{}",
+        text(&out.stderr)
+    );
+    let items: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(items.as_array().map(Vec::len), Some(1));
+    assert_eq!(items[0]["slug"], "epic-main");
+
+    // Running the fix commands from the hinted project root clears all blockers seen from wt.
+    std::fs::create_dir_all(proj.join(".protoagent/pipelines")).unwrap();
+    std::fs::write(
+        proj.join(".protoagent/pipelines/p.toml"),
+        "name = \"p\"\nworktree = true\n[[step]]\nid = \"s\"\nrun = \"true\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join(".protoagent/triggers.toml"),
+        "[[trigger]]\nid = \"w\"\nsource = \"local_waves\"\ninterval = \"30s\"\npipeline = \"p\"\n",
+    )
+    .unwrap();
+    assert!(t.run(&proj, &["init"]).status.success());
+    assert!(t.run(&proj, &["triggers", "trust"]).status.success());
+    assert!(t.run(&proj, &["pipelines", "trust", "p"]).status.success());
+    let out = t.run(&wt, &["queue", "ls"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        !text(&out.stderr).contains("preflight: intake is blocked"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    // Explicit --workdir overrides auto-resolution and uses the linked worktree.
+    let wt_pack = wt.join(".protoagent/changes/epic-wt");
+    std::fs::create_dir_all(&wt_pack).unwrap();
+    std::fs::write(wt_pack.join("wave-1.md"), "feat: from wt\n").unwrap();
+    let out = t.run(
+        &wt,
+        &["--workdir", wt.to_str().unwrap(), "queue", "add", "epic-wt"],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(wt_pack.join("queue.json").is_file());
+    assert!(!proj.join(".protoagent/changes/epic-wt/queue.json").exists());
+    assert!(!t.home().join("daemon.sock").exists());
+}
+
+#[test]
+fn queue_add_and_ls_print_preflight_blockers_without_daemon() {
+    let t = Cleanup::new("queue-preflight");
+    let proj = t.proj();
+    let pack = proj.join(".protoagent/changes/epic");
+    std::fs::create_dir_all(&pack).unwrap();
+    std::fs::write(pack.join("wave-1.md"), "feat: one\n").unwrap();
+
+    // Missing triggers.toml and not in recent.json.
+    let out = t.run(&proj, &["queue", "add", "epic"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert!(err.contains("triggers.toml is missing"), "{err}");
+    assert!(err.contains("protoagent init"), "{err}");
+
+    // Untrusted triggers.toml, untrusted pipeline, PAUSE, halted, not in recent.json.
+    std::fs::create_dir_all(proj.join(".protoagent/pipelines")).unwrap();
+    std::fs::write(
+        proj.join(".protoagent/pipelines/p.toml"),
+        "name = \"p\"\nworktree = true\n[[step]]\nid = \"s\"\nrun = \"true\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join(".protoagent/triggers.toml"),
+        "[[trigger]]\nid = \"waves\"\nsource = \"local_waves\"\ninterval = \"30s\"\npipeline = \"p\"\n",
+    )
+    .unwrap();
+    std::fs::write(proj.join(".protoagent/PAUSE"), "").unwrap();
+    std::fs::create_dir_all(t.home()).unwrap();
+    std::fs::write(t.home().join("halted"), "").unwrap();
+
+    let out = t.run(&proj, &["queue", "ls", "--json"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    // Stdout remains valid JSON even when preflight blockers print to stderr.
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON stdout");
+    assert_eq!(parsed[0]["slug"], "epic");
+    let err = text(&out.stderr);
+    for needle in [
+        "protoagent triggers trust",
+        "protoagent pipelines trust p",
+        "rm .protoagent/PAUSE",
+        "protoagent halt off",
+        "protoagent init",
+    ] {
+        assert!(err.contains(needle), "missing `{needle}` in stderr:\n{err}");
+    }
+
+    // Clear every blocker and confirm stderr has no preflight blockers.
+    assert!(t.run(&proj, &["init"]).status.success());
+    assert!(t.run(&proj, &["triggers", "trust"]).status.success());
+    assert!(t.run(&proj, &["pipelines", "trust", "p"]).status.success());
+    std::fs::remove_file(proj.join(".protoagent/PAUSE")).unwrap();
+    std::fs::remove_file(t.home().join("halted")).unwrap();
+
+    let out = t.run(&proj, &["queue", "ls", "--json"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        !text(&out.stderr).contains("preflight: intake is blocked"),
+        "{}",
+        text(&out.stderr)
+    );
     assert!(!t.home().join("daemon.sock").exists());
 }
 

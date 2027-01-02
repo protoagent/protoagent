@@ -282,9 +282,9 @@ fn tokens_without_a_cost_are_priced_by_the_step_model() {
         i.tick(NOW);
         let mut runs = s.runs();
         runs[0].steps[0].spend.output = 1_000_000;
-        assert_eq!(i.spent_today(&runs, NOW), 0);
+        assert_eq!(spent_today(&s.m.reg.home, &runs, NOW), 0);
         runs[0].pipeline.steps[0].model = Some("gpt-5-codex".into());
-        assert_eq!(i.spent_today(&runs, NOW), 10_000_000);
+        assert_eq!(spent_today(&s.m.reg.home, &runs, NOW), 10_000_000);
     });
 }
 
@@ -654,5 +654,60 @@ fn local_waves_rejects_waves_dir_symlink_outside_workdir() {
     assert!(
         s.runs().is_empty(),
         "waves dir symlink outside workdir must not start a run"
+    );
+}
+
+#[test]
+fn intake_telemetry_populates_last_note_and_last_polled_at() {
+    let s = setup(
+        "telemetry",
+        "max_concurrent_runs = 1\nmax_consecutive_failures = 1",
+        "",
+        1,
+    );
+    s.intake(|i| {
+        i.tick(NOW);
+        s.finish(RunState::Failed, NOW, 0.0);
+        i.tick(NOW + STEP);
+    });
+    let st =
+        s.m.intake_status(&s.wd.to_string_lossy())
+            .expect("intake_status");
+    assert_eq!(st.state, IntakeState::Breaker);
+    assert!(st.breaker_tripped);
+    assert_eq!(st.last_tick_at, Some(NOW + STEP));
+    assert_eq!(st.triggers.len(), 1);
+    assert_eq!(st.triggers[0].last_polled_at, Some(NOW + STEP));
+    assert!(
+        st.last_note
+            .as_deref()
+            .is_some_and(|n| n.contains("failed runs in a row")),
+        "{:?}",
+        st.last_note
+    );
+    assert!(
+        st.triggers[0]
+            .last_note
+            .as_deref()
+            .is_some_and(|n| n.contains("failed runs in a row")),
+        "{:?}",
+        st.triggers[0].last_note
+    );
+
+    // Untrusted triggers.toml populates project-level note too.
+    let file = triggers::file(&s.wd);
+    let orig = std::fs::read_to_string(&file).expect("read");
+    std::fs::write(&file, format!("{orig}# tampered\n")).expect("write");
+    s.intake(|i| i.tick(NOW + 2 * STEP));
+    let st2 =
+        s.m.intake_status(&s.wd.to_string_lossy())
+            .expect("intake_status");
+    assert_eq!(st2.state, IntakeState::Blocked);
+    assert!(
+        st2.last_note
+            .as_deref()
+            .is_some_and(|n| n.contains("not trusted")),
+        "{:?}",
+        st2.last_note
     );
 }

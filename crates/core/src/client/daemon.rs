@@ -438,6 +438,24 @@ pub fn budget_set(
     Ok(())
 }
 
+/// Queries daemon-owned autonomous intake health and enriched wave-queue status for `workdir`.
+/// Returns `Ok(None)` when the daemon predates `cap::INTAKE_STATUS`.
+pub fn intake_status(
+    conn: &mut Connection,
+    workdir: &str,
+) -> Result<Option<protoagent_protocol::IntakeStatus>> {
+    conn.intake_status(workdir)
+}
+
+/// Executes a safe intake or wave-pack control action on `workdir`.
+pub fn intake_action(
+    conn: &mut Connection,
+    workdir: &str,
+    action: protoagent_protocol::IntakeActionKind,
+) -> Result<()> {
+    conn.intake_action(workdir, action)
+}
+
 #[cfg(test)]
 mod tests {
     /// Removes a test's temp dir when the test ends, failed assertions included.

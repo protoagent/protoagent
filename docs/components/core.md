@@ -270,6 +270,12 @@ claim = "branch"                # none (default) | branch
   the text byte for byte with the copy in `~/.protoagent/trusted/`. Code that acts on triggers
   parses the text of the trusted snapshot rather than reading the file again. The pipelines a
   trigger names are not in this snapshot: each has its own trust record.
+- Preflight (`pipeline/triggers.rs`): `preflight` / `preflight_with_disk` run read-only checks
+  shared by `protoagent queue` and the daemon's `IntakeStatus` (`triggers.toml` presence/parse/trust,
+  optional `local_waves` presence via shared `no_local_waves_finding()`, target pipeline
+  existence/parse/trust using non-mutating `roles::load_readonly`, `.protoagent/PAUSE`, global
+  `halted`, `recent.json` membership, and a `low_disk` warning below `LOW_DISK_THRESHOLD_BYTES` =
+  2 GiB) and return `PreflightReport` with actionable `IntakeFinding` entries and exact fix commands.
 - Queues: `github::list_open_issues` / `list_open_prs` (github.md §4),
   `linear::list_issues_by_state` (the oldest issues, up to 100, with the key from
   `linear::project_key`), and local wave packs (`pipeline/waves.rs`): each pack lives under
@@ -277,7 +283,11 @@ claim = "branch"                # none (default) | branch
   (`{v, enqueued_at, priority, paused, from_wave, labels}`). Reads are canonicalized inside `<dir>`
   and size-bounded (`64 KiB` for `queue.json`, `1 MiB` for `wave-<N>.md`). Packs are ordered by
   `(priority, enqueued_at, slug)` and each wave maps to ticket `wave:<slug>/wave-<N>`; a wave starts
-  only after every earlier wave (`>= from_wave`) has a `done` run.
+  only after every earlier wave (`>= from_wave`) has a `done` run. Pure projection helpers
+  `select_wave_run`, `pr_label`, `run_report_presence` (verifying `.protoagent`, `runs`, `<run_id>`,
+  and leaf `summary.md`/`retro.md` are non-symlink regular dirs/files), and `project_pack` produce
+  enriched `IntakePack` views (per-wave duration, cost, PR link/label, current step, error note on
+  failed/paused/aborted runs only, steps, report flags, and pack totals).
 
 ## Resources and budgets (`stats.rs`, `budgets.rs`)
 

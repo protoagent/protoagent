@@ -30,6 +30,7 @@ pub mod catalog;
 pub mod client;
 pub mod control;
 pub mod events;
+pub mod intake;
 mod requests;
 mod types;
 mod wire;
@@ -37,6 +38,10 @@ mod wire;
 pub use agent::{AgentCaps, AgentKind, HeadlessTransport, PermissionFlags, PromptArg};
 pub use catalog::{AgentCatalog, CatalogModel};
 pub use control::{PermissionDecision, PermissionScope, SessionControl};
+pub use intake::{
+    IntakeActionKind, IntakeFinding, IntakeFindingLevel, IntakePack, IntakeState, IntakeStatus,
+    IntakeTriggerSummary, IntakeWave, IntakeWaveStep,
+};
 pub use requests::Request;
 pub use types::{
     cap, exit_signal_name, format_exit_reason, format_mode, format_size, is_conflict, is_denied,
