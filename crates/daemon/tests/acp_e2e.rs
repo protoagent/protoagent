@@ -1760,3 +1760,1252 @@ enable_terminal_callbacks = true
     }
     mgr.stop("acp-8x4m").unwrap();
 }
+
+const MOCK_MUX_ACP_PY: &str = r#"#!/usr/bin/env python3
+import json, os, sys, threading
+
+out_lock = threading.Lock()
+next_sid = 0
+sid_lock = threading.Lock()
+
+def send(obj):
+    data = (json.dumps(obj) + "\n").encode("utf-8")
+    with out_lock:
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+
+def send_noise(text):
+    with out_lock:
+        sys.stdout.buffer.write((text + "\n").encode("utf-8"))
+        sys.stdout.buffer.flush()
+
+def handle_prompt(mid, sid, prompt_text):
+    if "HANG" in prompt_text:
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"hanging pid={os.getpid()} sid={sid}"}
+                }
+            }
+        })
+        return
+    if "DELAY" in prompt_text:
+        threading.Event().wait(0.08)
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": sid,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": f"ppid={os.getppid()} pid={os.getpid()} sid={sid} auth={os.environ.get('MUX_AUTH_CTX', '')} echo={prompt_text}"
+                }
+            }
+        }
+    })
+    send({
+        "jsonrpc": "2.0",
+        "id": mid,
+        "result": {"stopReason": "end_turn"}
+    })
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send_noise("malformed-noise-before-init")
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "mock-mux-acp", "version": "1.0.0"},
+                "agentCapabilities": {"loadSession": True}
+            }
+        })
+    elif method == "session/new":
+        with sid_lock:
+            next_sid += 1
+            sid = f"mux-sess-{next_sid}"
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {"sessionId": sid}
+        })
+    elif method == "session/prompt":
+        sid = params.get("sessionId", "")
+        blocks = params.get("prompt") or []
+        text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        t = threading.Thread(target=handle_prompt, args=(mid, sid, text), daemon=True)
+        t.start()
+"#;
+
+fn write_mux_profile(
+    agents_d: &std::path::Path,
+    name: &str,
+    script: &std::path::Path,
+    multiplex: bool,
+    extra_writable: &[&str],
+) {
+    let writable_toml = if extra_writable.is_empty() {
+        String::new()
+    } else {
+        let items = extra_writable
+            .iter()
+            .map(|p| format!("\"{p}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("sandbox_writable = [{items}]\n")
+    };
+    let toml = format!(
+        r#"name = "{name}"
+family = "acp"
+launch = "python3 {script}"
+headless = true
+{writable_toml}
+[detect]
+kind = "none"
+
+[acp]
+transport = "acp"
+handshake_timeout_ms = 5000
+multiplex = {multiplex}
+"#,
+        script = script.display()
+    );
+    std::fs::write(agents_d.join(format!("{name}.toml")), toml).unwrap();
+}
+
+fn wait_for_agent_sid(mgr: &Manager, name: &str, timeout: Duration) -> String {
+    let session = mgr.reg.get(name).unwrap();
+    let deadline = Instant::now() + timeout;
+    loop {
+        let sid = session.snapshot().agent_session_id;
+        if !sid.is_empty() {
+            return sid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {name} agent_session_id, log={}",
+            String::from_utf8_lossy(&session.log.lock().unwrap().tail(8192))
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_for_log_substr(mgr: &Manager, name: &str, needle: &str, timeout: Duration) -> String {
+    let session = mgr.reg.get(name).unwrap();
+    let deadline = Instant::now() + timeout;
+    loop {
+        let text = String::from_utf8_lossy(&session.log.lock().unwrap().tail(32768)).into_owned();
+        if text.contains(needle) {
+            return text;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {needle:?} in {name} log, got={text}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn multiplexed_acp_e2e_shared_pid_id_collision_detach_and_idle_ttl() {
+    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+        eprintln!("python3 not installed, skipping multiplexed_acp_e2e");
+        return;
+    }
+    let home = TempDir::new("mux-e2e-home");
+    let proj = TempDir::new("mux-e2e-proj");
+    let wd = proj.0.to_string_lossy().to_string();
+    project_init(&wd, "mux-e2e", "multiplexed ACP E2E").unwrap();
+
+    let script = home.0.join("mock_mux_acp.py");
+    std::fs::write(&script, MOCK_MUX_ACP_PY).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let agents_d = home.0.join("agents.d");
+    std::fs::create_dir_all(&agents_d).unwrap();
+    write_mux_profile(&agents_d, "mockmux", &script, true, &[]);
+
+    let mgr = Manager::new(home.0.clone(), std::process::id() as i32);
+    mgr.start_background_tasks();
+    mgr.set_shared_server_idle_ttl(Duration::from_millis(350));
+    let store = Store::open_in(&home.0, &wd).unwrap();
+    for id in ["mux1", "mux2", "mux3"] {
+        store
+            .save(&Assignment {
+                id: id.into(),
+                name: id.into(),
+                agent: "mockmux".into(),
+                workdir: wd.clone(),
+                headless: true,
+                ..Assignment::default()
+            })
+            .unwrap();
+    }
+
+    let info1 = mgr
+        .ensure("mux1", "mockmux", &wd, None, BTreeMap::new())
+        .unwrap();
+    let info2 = mgr
+        .ensure("mux2", "mockmux", &wd, None, BTreeMap::new())
+        .unwrap();
+    assert_eq!(info1.pid, info2.pid, "compatible sessions must share 1 PID");
+    assert_eq!(mgr.shared_server_count(), 1);
+    let shared_pid = info1.pid;
+
+    let sid1 = wait_for_agent_sid(&mgr, "mux1", Duration::from_secs(5));
+    let sid2 = wait_for_agent_sid(&mgr, "mux2", Duration::from_secs(5));
+    assert_ne!(sid1, sid2);
+
+    // Concurrent prompts with colliding local JSON-RPC IDs (`id: 3` on both AcpDrivers).
+    mgr.session_prompt("mux1", "DELAY alpha".into(), Vec::new())
+        .unwrap();
+    mgr.session_prompt("mux2", "beta".into(), Vec::new())
+        .unwrap();
+    let log1 = wait_for_log_substr(&mgr, "mux1", "echo=DELAY alpha", Duration::from_secs(5));
+    let log2 = wait_for_log_substr(&mgr, "mux2", "echo=beta", Duration::from_secs(5));
+    // Extract the inner Python PID because `wrap_command` / `sh -c` adds wrapper ancestors.
+    let inner_pid = log1
+        .split(" pid=")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .expect("log1 must include inner python pid");
+    assert!(
+        log1.contains(&format!("sid={sid1}")),
+        "unexpected log1: {log1}"
+    );
+    assert!(!log1.contains("echo=beta"), "cross-session leak into mux1");
+    assert!(
+        log2.contains(&format!(" pid={inner_pid} ")) && log2.contains(&format!("sid={sid2}")),
+        "mux1 and mux2 must share inner python pid={inner_pid}; log2={log2}"
+    );
+    assert!(
+        !log2.contains("echo=DELAY alpha"),
+        "cross-session leak into mux2"
+    );
+
+    // Detaching mux1 must NOT kill mux2 or start idle TTL shutdown.
+    mgr.stop("mux1").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(mgr.shared_server_count(), 1);
+    assert_eq!(
+        mgr.reg.get("mux2").unwrap().snapshot().status,
+        Status::Running
+    );
+    mgr.session_prompt("mux2", "after-detach".into(), Vec::new())
+        .unwrap();
+    let log2_after = wait_for_log_substr(&mgr, "mux2", "echo=after-detach", Duration::from_secs(5));
+    assert!(
+        log2_after.contains(&format!(" pid={inner_pid} "))
+            && log2_after.contains(&format!("sid={sid2}")),
+        "mux2 must stay on inner python pid={inner_pid}; log2_after={log2_after}"
+    );
+
+    // Detaching last session triggers IDLE_SERVER_TTL shutdown and clean reap (zero zombies).
+    mgr.stop("mux2").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mgr.shared_server_count() > 0 || mgr.reg.try_exit(shared_pid).is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "idle shared server did not shut down and reap cleanly"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(protoagent_sys::proc_info(shared_pid).is_none_or(|p| !p.zombie));
+    assert_eq!(mgr.reg.health(std::process::id() as i32).zombies, 0);
+
+    // Next session spawns a fresh OS PID after idle reap.
+    let info3 = mgr
+        .ensure("mux3", "mockmux", &wd, None, BTreeMap::new())
+        .unwrap();
+    assert_ne!(info3.pid, shared_pid);
+    mgr.stop("mux3").unwrap();
+}
+
+#[test]
+fn multiplexed_acp_e2e_mismatched_isolation_spawns_separate_pids() {
+    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+        eprintln!("python3 not installed, skipping multiplexed_acp_e2e_mismatched_isolation");
+        return;
+    }
+    let home = TempDir::new("mux-iso-home");
+    let proj = TempDir::new("mux-iso-proj");
+    let wd = proj.0.to_string_lossy().to_string();
+    project_init(&wd, "mux-iso", "multiplexed isolation E2E").unwrap();
+
+    let script = home.0.join("mock_mux_acp.py");
+    std::fs::write(&script, MOCK_MUX_ACP_PY).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let agents_d = home.0.join("agents.d");
+    std::fs::create_dir_all(&agents_d).unwrap();
+    write_mux_profile(&agents_d, "mockmux", &script, true, &[]);
+    write_mux_profile(&agents_d, "mockmux_sb", &script, true, &[".alt-sandbox"]);
+    write_mux_profile(&agents_d, "mockded", &script, false, &[]);
+
+    let mgr = Manager::new(home.0.clone(), std::process::id() as i32);
+    mgr.start_background_tasks();
+    let store = Store::open_in(&home.0, &wd).unwrap();
+    for (id, agent) in [
+        ("iso-a", "mockmux"),
+        ("iso-a2", "mockmux"),
+        ("iso-env", "mockmux"),
+        ("iso-sb", "mockmux_sb"),
+        ("iso-ded1", "mockded"),
+        ("iso-ded2", "mockded"),
+    ] {
+        store
+            .save(&Assignment {
+                id: id.into(),
+                name: id.into(),
+                agent: agent.into(),
+                workdir: wd.clone(),
+                headless: true,
+                ..Assignment::default()
+            })
+            .unwrap();
+    }
+
+    let p_a = mgr
+        .ensure("iso-a", "mockmux", &wd, None, BTreeMap::new())
+        .unwrap()
+        .pid;
+    let p_a2 = mgr
+        .ensure("iso-a2", "mockmux", &wd, None, BTreeMap::new())
+        .unwrap()
+        .pid;
+    assert_eq!(p_a, p_a2);
+
+    let mut alt_env = BTreeMap::new();
+    alt_env.insert("MUX_AUTH_CTX".into(), "tenant-b".into());
+    let p_env = mgr
+        .ensure("iso-env", "mockmux", &wd, None, alt_env)
+        .unwrap()
+        .pid;
+    assert_ne!(p_a, p_env, "mismatched env/auth must spawn separate PID");
+
+    let p_sb = mgr
+        .ensure("iso-sb", "mockmux_sb", &wd, None, BTreeMap::new())
+        .unwrap()
+        .pid;
+    assert_ne!(
+        p_a, p_sb,
+        "mismatched sandbox_writable must spawn separate PID"
+    );
+    assert_ne!(p_env, p_sb);
+
+    // Non-multiplexed profile (default DedicatedPipe) must always spawn separate PIDs.
+    let p_d1 = mgr
+        .ensure("iso-ded1", "mockded", &wd, None, BTreeMap::new())
+        .unwrap()
+        .pid;
+    let p_d2 = mgr
+        .ensure("iso-ded2", "mockded", &wd, None, BTreeMap::new())
+        .unwrap()
+        .pid;
+    assert_ne!(p_d1, p_d2, "DedicatedPipe sessions must never share a PID");
+
+    // Stop all cleanly and confirm zero zombies.
+    for id in [
+        "iso-a", "iso-a2", "iso-env", "iso-sb", "iso-ded1", "iso-ded2",
+    ] {
+        mgr.stop(id).unwrap();
+    }
+    assert_eq!(mgr.reg.health(std::process::id() as i32).zombies, 0);
+}
+
+#[test]
+fn multiplexed_acp_e2e_shared_crash_fanout_zero_zombies() {
+    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+        eprintln!("python3 not installed, skipping multiplexed_acp_e2e_shared_crash_fanout");
+        return;
+    }
+    let home = TempDir::new("mux-crash-home");
+    let proj = TempDir::new("mux-crash-proj");
+    let wd = proj.0.to_string_lossy().to_string();
+    project_init(&wd, "mux-crash", "multiplexed crash fanout E2E").unwrap();
+
+    let script = home.0.join("mock_mux_acp.py");
+    std::fs::write(&script, MOCK_MUX_ACP_PY).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let agents_d = home.0.join("agents.d");
+    std::fs::create_dir_all(&agents_d).unwrap();
+    write_mux_profile(&agents_d, "mockmux", &script, true, &[]);
+
+    let mgr = Manager::new(home.0.clone(), std::process::id() as i32);
+    mgr.start_background_tasks();
+    let store = Store::open_in(&home.0, &wd).unwrap();
+    for id in ["crash1", "crash2"] {
+        store
+            .save(&Assignment {
+                id: id.into(),
+                name: id.into(),
+                agent: "mockmux".into(),
+                workdir: wd.clone(),
+                headless: true,
+                ..Assignment::default()
+            })
+            .unwrap();
+    }
+
+    let info1 = mgr
+        .ensure("crash1", "mockmux", &wd, None, BTreeMap::new())
+        .unwrap();
+    let info2 = mgr
+        .ensure("crash2", "mockmux", &wd, None, BTreeMap::new())
+        .unwrap();
+    let crashed_pid = info1.pid;
+    assert_eq!(crashed_pid, info2.pid);
+
+    let _ = wait_for_agent_sid(&mgr, "crash1", Duration::from_secs(5));
+    let _ = wait_for_agent_sid(&mgr, "crash2", Duration::from_secs(5));
+
+    // Put both sessions into an active in-progress turn.
+    mgr.session_prompt("crash1", "HANG 1".into(), Vec::new())
+        .unwrap();
+    mgr.session_prompt("crash2", "HANG 2".into(), Vec::new())
+        .unwrap();
+    let _ = wait_for_log_substr(&mgr, "crash1", "hanging pid=", Duration::from_secs(5));
+    let _ = wait_for_log_substr(&mgr, "crash2", "hanging pid=", Duration::from_secs(5));
+
+    // Kill the shared server OS process directly.
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(crashed_pid),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+
+    // Both attached sessions must receive Failed(-9) with clean turn/recovery cleanup.
+    for id in ["crash1", "crash2"] {
+        let s = mgr.reg.get(id).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = s.snapshot();
+            if snap.status == Status::Failed {
+                assert_eq!(snap.exit_code, -9, "{id} should report SIGKILL exit code");
+                assert!(
+                    !s.turn_recovery.lock().unwrap().in_progress_turn,
+                    "{id} must clear in_progress_turn on crash disconnect"
+                );
+                let text = String::from_utf8_lossy(&s.log.lock().unwrap().tail(16384)).into_owned();
+                assert!(
+                    text.contains("exited with code -9"),
+                    "{id} log missing crash notice: {text}"
+                );
+                assert!(
+                    text.contains("\"stop_reason\":\"disconnected\""),
+                    "{id} log missing disconnected TurnEnd: {text}"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{id} did not fail on shared server crash, status={:?}",
+                snap.status
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    assert_eq!(mgr.shared_server_count(), 0);
+    assert!(protoagent_sys::proc_info(crashed_pid).is_none_or(|p| !p.zombie));
+    assert_eq!(mgr.reg.health(std::process::id() as i32).zombies, 0);
+
+    // Recovery: ensuring crash1 spawns a healthy replacement shared server PID.
+    let recovered = mgr
+        .ensure("crash1", "mockmux", &wd, None, BTreeMap::new())
+        .unwrap();
+    assert_ne!(recovered.pid, crashed_pid);
+    let _ = wait_for_agent_sid(&mgr, "crash1", Duration::from_secs(5));
+    mgr.stop("crash1").unwrap();
+}
+
+const MOCK_MUX_CODEX_PY: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+
+init_seen = False
+initialized_seen = False
+next_tid = 1
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        if init_seen:
+            send({"id": mid, "error": {"code": -32600, "message": "Already initialized"}})
+            continue
+        init_seen = True
+        send({"id": mid, "result": {"userAgent": "codex/0.180.0"}})
+    elif method == "initialized":
+        if initialized_seen:
+            send({"method": "error", "params": {"message": "duplicate initialized"}})
+            continue
+        initialized_seen = True
+    elif method == "thread/start":
+        tid = f"thr-{next_tid}"
+        next_tid += 1
+        send({"id": mid, "result": {"thread": {"id": tid}, "model": "o3"}})
+    elif method == "turn/start":
+        tid = params["threadId"]
+        turn_id = f"turn-{tid}"
+        prompt_text = params["input"][0]["text"]
+        send({"id": mid, "result": {"turn": {"id": turn_id}}})
+        send({"method": "turn/started", "params": {"threadId": tid, "turn": {"id": turn_id}}})
+        if prompt_text == "SUBAGENT":
+            send({
+                "method": "item/started",
+                "params": {
+                    "threadId": tid,
+                    "turnId": turn_id,
+                    "item": {
+                        "id": f"collab-{tid}",
+                        "type": "collabAgentToolCall",
+                        "receiverThreadIds": [f"{tid}-sub-1"],
+                    },
+                },
+            })
+            send({
+                "method": "item/agentMessage/delta",
+                "params": {
+                    "threadId": f"{tid}-sub-1",
+                    "itemId": f"submsg-{tid}",
+                    "delta": "CODEX_SUBAGENT_TEXT",
+                },
+            })
+            send({
+                "method": "item/agentMessage/delta",
+                "params": {
+                    "threadId": f"unlinked-{tid}",
+                    "itemId": f"unlinkedmsg-{tid}",
+                    "delta": "UNLINKED_FOREIGN_SUB",
+                },
+            })
+        send({
+            "method": "item/agentMessage/delta",
+            "params": {
+                "threadId": tid,
+                "itemId": f"msg-{tid}",
+                "delta": f"pid={os.getpid()} tid={tid} echo={prompt_text}",
+            },
+        })
+        send({
+            "method": "turn/completed",
+            "params": {"threadId": tid, "turn": {"id": turn_id, "status": "completed"}},
+        })
+"#;
+
+#[test]
+fn multiplexed_codex_e2e_handshake_once_and_warm_reattach() {
+    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+        eprintln!("python3 not installed, skipping multiplexed_codex_e2e");
+        return;
+    }
+    let home = TempDir::new("mux-cdx-home");
+    let proj = TempDir::new("mux-cdx-proj");
+    let wd = proj.0.to_string_lossy().to_string();
+    project_init(&wd, "mux-cdx", "multiplexed Codex E2E").unwrap();
+
+    let script = home.0.join("mock_mux_codex.py");
+    std::fs::write(&script, MOCK_MUX_CODEX_PY).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let agents_d = home.0.join("agents.d");
+    std::fs::create_dir_all(&agents_d).unwrap();
+    let toml = format!(
+        r#"name = "mockcodexmux"
+family = "codex"
+launch = "python3 {script}"
+headless = true
+
+[detect]
+kind = "none"
+
+[acp]
+transport = "codex-app-server"
+handshake_timeout_ms = 5000
+multiplex = true
+"#,
+        script = script.display()
+    );
+    std::fs::write(agents_d.join("mockcodexmux.toml"), toml).unwrap();
+
+    let mgr = Manager::new(home.0.clone(), std::process::id() as i32);
+    mgr.start_background_tasks();
+    let store = Store::open_in(&home.0, &wd).unwrap();
+    for id in ["cdx1", "cdx2", "cdx3"] {
+        store
+            .save(&Assignment {
+                id: id.into(),
+                name: id.into(),
+                agent: "mockcodexmux".into(),
+                workdir: wd.clone(),
+                headless: true,
+                ..Assignment::default()
+            })
+            .unwrap();
+    }
+
+    let i1 = mgr
+        .ensure("cdx1", "mockcodexmux", &wd, None, BTreeMap::new())
+        .unwrap();
+    let i2 = mgr
+        .ensure("cdx2", "mockcodexmux", &wd, None, BTreeMap::new())
+        .unwrap();
+    assert_eq!(i1.pid, i2.pid);
+
+    let tid1 = wait_for_agent_sid(&mgr, "cdx1", Duration::from_secs(5));
+    let tid2 = wait_for_agent_sid(&mgr, "cdx2", Duration::from_secs(5));
+    assert_ne!(tid1, tid2);
+
+    mgr.session_prompt("cdx1", "SUBAGENT".into(), Vec::new())
+        .unwrap();
+    mgr.session_prompt("cdx2", "two".into(), Vec::new())
+        .unwrap();
+    let log1 = wait_for_log_substr(&mgr, "cdx1", "echo=SUBAGENT", Duration::from_secs(5));
+    let log2 = wait_for_log_substr(&mgr, "cdx2", "echo=two", Duration::from_secs(5));
+    assert!(!log1.contains("Already initialized"));
+    assert!(!log2.contains("Already initialized"));
+    assert!(log1.contains(&format!("tid={tid1}")));
+    assert!(log2.contains(&format!("tid={tid2}")));
+    assert!(
+        log1.contains("CODEX_SUBAGENT_TEXT"),
+        "linked Codex subagent notification missing on concurrent multiplex: {log1}"
+    );
+    assert!(
+        !log1.contains("UNLINKED_FOREIGN_SUB"),
+        "unlinked child thread leaked to cdx1: {log1}"
+    );
+    assert!(
+        !log2.contains("CODEX_SUBAGENT_TEXT"),
+        "cdx1 subagent notification leaked to cdx2: {log2}"
+    );
+    assert!(
+        !log2.contains("UNLINKED_FOREIGN_SUB"),
+        "unlinked child thread leaked to cdx2: {log2}"
+    );
+
+    // Detach both and warm-reattach cdx3 before IDLE_SERVER_TTL.
+    mgr.stop("cdx1").unwrap();
+    mgr.stop("cdx2").unwrap();
+    let i3 = mgr
+        .ensure("cdx3", "mockcodexmux", &wd, None, BTreeMap::new())
+        .unwrap();
+    assert_eq!(
+        i3.pid, i1.pid,
+        "warm re-attach must reuse shared server PID"
+    );
+    let tid3 = wait_for_agent_sid(&mgr, "cdx3", Duration::from_secs(5));
+    assert_ne!(tid3, tid1);
+    assert_ne!(tid3, tid2);
+    mgr.session_prompt("cdx3", "SUBAGENT".into(), Vec::new())
+        .unwrap();
+    let log3 = wait_for_log_substr(&mgr, "cdx3", "echo=SUBAGENT", Duration::from_secs(5));
+    assert!(!log3.contains("Already initialized"));
+    assert!(!log3.contains("duplicate initialized"));
+    assert!(
+        log3.contains("CODEX_SUBAGENT_TEXT"),
+        "linked Codex subagent notification missing on warm-reattached multiplex: {log3}"
+    );
+    assert!(
+        !log3.contains("UNLINKED_FOREIGN_SUB"),
+        "unlinked child thread must stay blocked after >1 peer ever attached: {log3}"
+    );
+    mgr.halt(true).unwrap();
+    let leftovers: Vec<_> = std::fs::read_dir(&mgr.reg.logs_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("mux-server-") && n.ends_with(".stderr"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "mux-server stderr files leaked after halt: {leftovers:?}"
+    );
+}
+
+const MOCK_MUX_AUDIT_PY: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+
+next_sid = 1
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        sys.stderr.write("ERR_AUTH_PROBE_123\n")
+        sys.stderr.flush()
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "audit-mux", "version": "1.0.0"},
+                "agentCapabilities": {"loadSession": True}
+            }
+        })
+    elif method == "session/new":
+        sid = f"audit-s{next_sid}"
+        next_sid += 1
+        # Emit an early session/update BEFORE the session/new response binds sid.
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"EARLY_OF_{sid} "}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        text = params["prompt"][0]["text"]
+        if text == "BURST5000":
+            chunks = []
+            for _ in range(5000):
+                chunks.append(json.dumps({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "."}
+                        }
+                    }
+                }))
+            chunks.append(json.dumps({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "END5000"}
+                    }
+                }
+            }))
+            sys.stdout.write("\n".join(chunks) + "\n")
+            sys.stdout.flush()
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        elif text == "OVERSIZED":
+            sys.stdout.write("Z" * (8 * 1024 * 1024 + 32) + "\n")
+            sys.stdout.flush()
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "AFTER_OVERSIZED"}
+                    }
+                }
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        elif text == "FOREIGN_UPDATE":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "foreign-other-sid",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "SHOULD_NOT_LEAK_FOREIGN"}
+                    }
+                }
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        elif text == "EXIT_BURST":
+            pad = "E" * 1800
+            lines = []
+            for i in range(115):
+                lines.append(json.dumps({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": f"{i}:{pad}"}
+                        }
+                    }
+                }))
+            lines.append(json.dumps({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "FINAL_EXIT_MARKER"}
+                    }
+                }
+            }))
+            lines.append(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}))
+            sys.stdout.write("\n".join(lines) + "\n")
+            sys.stdout.flush()
+            os._exit(0)
+"#;
+
+#[test]
+fn multiplexed_acp_e2e_burst_early_notify_oversized_stderr_and_exit_drain() {
+    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+        eprintln!("python3 not installed, skipping multiplexed_acp_e2e_audit");
+        return;
+    }
+    let home = TempDir::new("mux-audit-home");
+    let proj = TempDir::new("mux-audit-proj");
+    let wd = proj.0.to_string_lossy().to_string();
+    project_init(&wd, "mux-audit", "multiplexed audit E2E").unwrap();
+
+    let script = home.0.join("mock_mux_audit.py");
+    std::fs::write(&script, MOCK_MUX_AUDIT_PY).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let agents_d = home.0.join("agents.d");
+    std::fs::create_dir_all(&agents_d).unwrap();
+    write_mux_profile(&agents_d, "auditmux", &script, true, &[]);
+
+    let mgr = Manager::new(home.0.clone(), std::process::id() as i32);
+    mgr.start_background_tasks();
+    let store = Store::open_in(&home.0, &wd).unwrap();
+    for id in ["aud1", "aud2"] {
+        store
+            .save(&Assignment {
+                id: id.into(),
+                name: id.into(),
+                agent: "auditmux".into(),
+                workdir: wd.clone(),
+                headless: true,
+                ..Assignment::default()
+            })
+            .unwrap();
+    }
+
+    mgr.ensure("aud1", "auditmux", &wd, None, BTreeMap::new())
+        .unwrap();
+    mgr.ensure("aud2", "auditmux", &wd, None, BTreeMap::new())
+        .unwrap();
+    let sid1 = wait_for_agent_sid(&mgr, "aud1", Duration::from_secs(5));
+    let sid2 = wait_for_agent_sid(&mgr, "aud2", Duration::from_secs(5));
+
+    // Early session/update before session/new reply must land in each owning peer.
+    let _ = wait_for_log_substr(
+        &mgr,
+        "aud1",
+        &format!("EARLY_OF_{sid1}"),
+        Duration::from_secs(5),
+    );
+    let _ = wait_for_log_substr(
+        &mgr,
+        "aud2",
+        &format!("EARLY_OF_{sid2}"),
+        Duration::from_secs(5),
+    );
+
+    // Stderr must be persisted to <name>.stderr and surfaced in session log.
+    let _ = wait_for_log_substr(&mgr, "aud1", "ERR_AUTH_PROBE_123", Duration::from_secs(5));
+    let aud1_stderr = std::fs::read_to_string(mgr.reg.logs_dir.join("aud1.stderr")).unwrap();
+    assert!(aud1_stderr.contains("ERR_AUTH_PROBE_123"));
+
+    // 5000-frame fast burst must deliver all 5000 updates without disconnecting.
+    mgr.session_prompt("aud1", "BURST5000".into(), Vec::new())
+        .unwrap();
+    let burst_log = wait_for_log_substr(&mgr, "aud1", "END5000", Duration::from_secs(10));
+    let dot_count: usize = burst_log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v.get("event").and_then(serde_json::Value::as_str) == Some("text_delta"))
+        .filter_map(|v| {
+            v.get("data")
+                .and_then(|d| d.get("text"))
+                .and_then(serde_json::Value::as_str)
+                .map(|s| s.matches('.').count())
+        })
+        .sum();
+    assert_eq!(dot_count, 5000, "all 5000 burst dots must be delivered");
+    assert_eq!(
+        mgr.reg.get("aud1").unwrap().snapshot().status,
+        Status::Running
+    );
+
+    // >8 MiB line must surface LineTooLong Notice and leave session running.
+    mgr.session_prompt("aud1", "OVERSIZED".into(), Vec::new())
+        .unwrap();
+    let _ = wait_for_log_substr(&mgr, "aud1", "8388608", Duration::from_secs(10));
+    let _ = wait_for_log_substr(&mgr, "aud1", "AFTER_OVERSIZED", Duration::from_secs(5));
+
+    // Detach aud2 so aud1 is sole surviving peer, then send a foreign sessionId update.
+    mgr.stop("aud2").unwrap();
+    mgr.session_prompt("aud1", "FOREIGN_UPDATE".into(), Vec::new())
+        .unwrap();
+    let foreign_log = wait_for_log_substr(&mgr, "aud1", "\"end_turn\"", Duration::from_secs(5));
+    assert!(
+        !foreign_log.contains("SHOULD_NOT_LEAK_FOREIGN"),
+        "foreign sessionId leaked to sole surviving peer"
+    );
+
+    // >200 KiB stdout burst right before os._exit(0) must drain fully including FINAL_EXIT_MARKER.
+    mgr.session_prompt("aud1", "EXIT_BURST".into(), Vec::new())
+        .unwrap();
+    let s1 = mgr.reg.get("aud1").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let snap = s1.snapshot();
+        if snap.status == Status::Stopped {
+            assert_eq!(snap.exit_code, 0);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "aud1 did not observe exit, status={:?}",
+            snap.status
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let final_log = String::from_utf8_lossy(&s1.log.lock().unwrap().tail(512 * 1024)).into_owned();
+    assert!(
+        final_log.contains("FINAL_EXIT_MARKER"),
+        "stdout burst truncated on shared server exit"
+    );
+    assert!(
+        final_log.contains("\"stop_reason\":\"end_turn\""),
+        "final TurnEnd lost on shared server exit"
+    );
+}
+
+#[test]
+fn multiplexed_acp_e2e_halt_and_idle_kill_grandchildren() {
+    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+        eprintln!("python3 not installed, skipping multiplexed_acp_e2e_grandchildren");
+        return;
+    }
+    let home = TempDir::new("mux-gc-home");
+    let proj = TempDir::new("mux-gc-proj");
+    let wd = proj.0.to_string_lossy().to_string();
+    project_init(&wd, "mux-gc", "multiplexed grandchild E2E").unwrap();
+
+    let pid_file = home.0.join("gc.pid");
+    let script = home.0.join("mock_mux_gc.py");
+    let code = r#"#!/usr/bin/env python3
+import json, subprocess, sys
+pid_file = sys.argv[1]
+gc = subprocess.Popen(
+    [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+with open(pid_file, "w") as f:
+    f.write(str(gc.pid))
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0", "id": mid,
+            "result": {"protocolVersion": 1, "agentInfo": {"name": "gc", "version": "1.0.0"}, "agentCapabilities": {}}
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "gc-s1"}}) + "\n")
+        sys.stdout.flush()
+"#;
+    std::fs::write(&script, code).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let agents_d = home.0.join("agents.d");
+    std::fs::create_dir_all(&agents_d).unwrap();
+    let toml = format!(
+        r#"name = "gcmux"
+family = "acp"
+launch = "python3 {script} {pid_file}"
+headless = true
+
+[detect]
+kind = "none"
+
+[acp]
+transport = "acp"
+handshake_timeout_ms = 5000
+multiplex = true
+"#,
+        script = script.display(),
+        pid_file = pid_file.display()
+    );
+    std::fs::write(agents_d.join("gcmux.toml"), toml).unwrap();
+
+    let mgr = Manager::new(home.0.clone(), std::process::id() as i32);
+    mgr.start_background_tasks();
+    let store = Store::open_in(&home.0, &wd).unwrap();
+    for id in ["gc1", "gc2"] {
+        store
+            .save(&Assignment {
+                id: id.into(),
+                name: id.into(),
+                agent: "gcmux".into(),
+                workdir: wd.clone(),
+                headless: true,
+                ..Assignment::default()
+            })
+            .unwrap();
+    }
+
+    let wait_gc_dead = |gpid: i32, label: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if !protoagent_sys::proc_info(gpid).is_some_and(|p| !p.zombie) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{label}: grandchild {gpid} survived shutdown"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    mgr.ensure("gc1", "gcmux", &wd, None, BTreeMap::new())
+        .unwrap();
+    let _ = wait_for_agent_sid(&mgr, "gc1", Duration::from_secs(5));
+    let gpid1: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(protoagent_sys::proc_info(gpid1).is_some_and(|p| !p.zombie));
+    mgr.halt(true).unwrap();
+    wait_gc_dead(gpid1, "halt(true)");
+
+    mgr.halt(false).unwrap();
+    mgr.set_shared_server_idle_ttl(Duration::from_millis(150));
+    mgr.ensure("gc2", "gcmux", &wd, None, BTreeMap::new())
+        .unwrap();
+    let _ = wait_for_agent_sid(&mgr, "gc2", Duration::from_secs(5));
+    let gpid2: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(protoagent_sys::proc_info(gpid2).is_some_and(|p| !p.zombie));
+    mgr.stop("gc2").unwrap();
+    wait_gc_dead(gpid2, "idle TTL");
+    assert_eq!(mgr.reg.health(std::process::id() as i32).zombies, 0);
+}
+
+#[test]
+fn multiplexed_acp_e2e_hanging_init_recovers_and_subagents_preserve_root_route() {
+    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+        eprintln!("python3 not installed, skipping multiplexed_acp_e2e_hanging_init");
+        return;
+    }
+    let home = TempDir::new("mux-r3-home");
+    let proj = TempDir::new("mux-r3-proj");
+    let wd = proj.0.to_string_lossy().to_string();
+    project_init(&wd, "mux-r3", "multiplexed round3 E2E").unwrap();
+
+    let count_file = home.0.join("count.txt");
+    let script = home.0.join("mock_r3.py");
+    let code = r#"#!/usr/bin/env python3
+import json, os, sys, time
+count_file = sys.argv[1]
+n = int(open(count_file).read().strip()) if os.path.exists(count_file) else 0
+n += 1
+open(count_file, "w").write(str(n))
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        sys.stderr.write(f"RUN_{n}_STDERR\n")
+        sys.stderr.flush()
+        if n == 1:
+            time.sleep(60)
+        send({
+            "jsonrpc": "2.0", "id": mid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "r3", "version": "1.0.0"},
+                "agentCapabilities": {}
+            }
+        })
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "r3-root"}})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "parentSessionId": sid,
+                "sessionId": "r3-sub-a",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "SUB_FIRST"}}
+            }
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "r3-sub-a",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "SUB_FOLLOWUP"}}
+            }
+        })
+        for i in range(70):
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {"childSessionId": f"child-{i}", "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "."}}
+                }
+            })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ROOT_SURVIVED_70"}}
+            }
+        })
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#;
+    std::fs::write(&script, code).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let agents_d = home.0.join("agents.d");
+    std::fs::create_dir_all(&agents_d).unwrap();
+    let toml = format!(
+        r#"name = "r3mux"
+family = "acp"
+launch = "python3 {script} {count_file}"
+headless = true
+
+[detect]
+kind = "none"
+
+[acp]
+transport = "acp"
+handshake_timeout_ms = 2500
+multiplex = true
+"#,
+        script = script.display(),
+        count_file = count_file.display()
+    );
+    std::fs::write(agents_d.join("r3mux.toml"), toml).unwrap();
+
+    let mgr = Manager::new(home.0.clone(), std::process::id() as i32);
+    mgr.start_background_tasks();
+    let store = Store::open_in(&home.0, &wd).unwrap();
+    for id in ["r3-1", "r3-2"] {
+        store
+            .save(&Assignment {
+                id: id.into(),
+                name: id.into(),
+                agent: "r3mux".into(),
+                workdir: wd.clone(),
+                headless: true,
+                ..Assignment::default()
+            })
+            .unwrap();
+    }
+
+    // Run 1 hangs inside initialize; wait until it actually enters initialize before stopping
+    // so stop exercises InFlight retirement and Run 2 spawns a fresh PID (n == 2) and recovers.
+    let i1 = mgr
+        .ensure("r3-1", "r3mux", &wd, None, BTreeMap::new())
+        .unwrap();
+    let _ = wait_for_log_substr(&mgr, "r3-1", "RUN_1_STDERR", Duration::from_secs(5));
+    mgr.stop("r3-1").unwrap();
+
+    let i2 = mgr
+        .ensure("r3-2", "r3mux", &wd, None, BTreeMap::new())
+        .unwrap();
+    assert_ne!(
+        i2.pid, i1.pid,
+        "second session must spawn fresh PID after detached hanging initialize"
+    );
+    let _ = wait_for_agent_sid(&mgr, "r3-2", Duration::from_secs(5));
+    mgr.session_prompt("r3-2", "go".into(), Vec::new()).unwrap();
+    let log = wait_for_log_substr(&mgr, "r3-2", "ROOT_SURVIVED_70", Duration::from_secs(5));
+    assert!(
+        log.contains("SUB_FIRST"),
+        "missing companion subagent start"
+    );
+    assert!(
+        log.contains("SUB_FOLLOWUP"),
+        "missing companion subagent follow-up"
+    );
+
+    mgr.halt(true).unwrap();
+    mgr.delete("r3-1").unwrap();
+    mgr.delete("r3-2").unwrap();
+    let leftovers: Vec<_> = std::fs::read_dir(&mgr.reg.logs_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("mux-server-") && n.ends_with(".stderr"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "mux-server stderr files leaked after halt + delete: {leftovers:?}"
+    );
+}

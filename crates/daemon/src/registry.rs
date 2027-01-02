@@ -119,6 +119,9 @@ pub struct Session {
     /// into each snapshot (lock order: turn, then info)
     pub turn: Ranked<Turn, { lock_order::TURN }>,
     pub child: Ranked<Option<Arc<PtyChild>>, { lock_order::CHILD }>,
+    /// Shared-server peer handle for sessions running over `SessionChannel::MultiplexedPeer`
+    /// (`None` for PTY and `DedicatedPipe` sessions). Never locked while `child` is held.
+    pub peer_control: Ranked<Option<Arc<crate::channel::SharedPeerControl>>, { lock_order::CHILD }>,
     pub finalizing: AtomicBool,
     pub user_stopped: AtomicBool,
     pub out_bytes: AtomicU64,
@@ -379,6 +382,7 @@ impl Session {
             last_size: AtomicU32::new((80u32 << 16) | 24),
             feed_idle_since: AtomicU64::new(0),
             child: Ranked::new(child),
+            peer_control: Ranked::new(None),
             finalizing: AtomicBool::default(),
             user_stopped: AtomicBool::default(),
             out_bytes: AtomicU64::default(),
@@ -564,6 +568,16 @@ impl Session {
         self.last_turn_outcome.lock().unwrap().clone()
     }
 
+    /// OS PID of this session's dedicated child or shared multiplexed server, if running.
+    /// Acquires `child` and `peer_control` sequentially so two `CHILD` ranks are never nested.
+    pub fn live_pid(&self) -> Option<i32> {
+        let dedicated = self.child.lock().unwrap().as_ref().map(|c| c.pid);
+        if dedicated.is_some() {
+            return dedicated;
+        }
+        self.peer_control.lock().unwrap().as_ref().map(|p| p.pid())
+    }
+
     pub fn set_status(&self, s: Status, exit_code: i32) {
         {
             let mut turn = self.turn.lock().unwrap();
@@ -582,13 +596,7 @@ impl Session {
             if s == Status::Running {
                 info.started_at = protoagent_protocol::now_rfc3339();
                 info.finished_at = String::new();
-                info.pid = self
-                    .child
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|c| c.pid)
-                    .unwrap_or(0);
+                info.pid = self.live_pid().unwrap_or(0);
             } else {
                 info.finished_at = protoagent_protocol::now_rfc3339();
                 info.pid = 0;
@@ -659,9 +667,13 @@ impl Session {
             self.screen_pending.store(true, Ordering::Release);
         }
         let child = self.child.lock().unwrap().take();
+        let peer_control = self.peer_control.lock().unwrap().take();
         before_done(status);
         if let Some(c) = child {
             c.set_done(); // stop() waits for exactly this
+        }
+        if let Some(p) = peer_control {
+            p.set_done();
         }
     }
 
@@ -1195,10 +1207,15 @@ impl Registry {
         // every `reg.get` waits on this lock
         let (sessions, pids): (usize, Vec<i32>) = {
             let sessions = self.sessions.read().unwrap();
-            let pids = sessions
-                .values()
-                .filter_map(|s| s.child.lock().unwrap().as_ref().map(|c| c.pid))
-                .collect();
+            let mut seen = std::collections::HashSet::new();
+            let mut pids = Vec::new();
+            for s in sessions.values() {
+                if let Some(pid) = s.live_pid() {
+                    if seen.insert(pid) {
+                        pids.push(pid);
+                    }
+                }
+            }
             (sessions.len(), pids)
         };
         let zombies = pids

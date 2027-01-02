@@ -214,7 +214,7 @@ impl HeadlessStreamScanner {
 }
 
 struct OutEntry {
-    file: std::fs::File,
+    file: Option<std::fs::File>,
     session: Arc<Session>,
     reg: Registry,
     assign_lock: AssignLocks,
@@ -394,7 +394,13 @@ fn read_entry(entry: &mut OutEntry, scratch: &mut [u8]) -> ReadOutcome {
     let mut budget = OUT_READ_BUDGET;
     while budget > 0 {
         let len = scratch.len().min(budget);
-        match entry.file.read(&mut scratch[..len]) {
+        let read_res = {
+            let Some(file) = entry.file.as_mut() else {
+                return ReadOutcome::WouldBlock;
+            };
+            file.read(&mut scratch[..len])
+        };
+        match read_res {
             Ok(0) => return ReadOutcome::Eof,
             Ok(n) => {
                 handle_chunk(entry, &scratch[..n]);
@@ -451,15 +457,30 @@ fn submit_exit_wire_flush(
     }
 }
 
-fn finish_entry(mut entry: OutEntry, pending_exits: &mut Vec<PendingExit>) {
+fn finish_entry(
+    mut entry: OutEntry,
+    peer_exit_code: Option<i32>,
+    pending_exits: &mut Vec<PendingExit>,
+) {
     let mut wire_ring = None;
     if let Some(driver) = entry.driver.as_mut() {
-        driver.on_eof(&entry.session, &entry.reg, &entry.assign_lock);
+        if peer_exit_code.is_none() {
+            driver.on_eof(&entry.session, &entry.reg, &entry.assign_lock);
+        }
         wire_ring = driver.take_wire_ring();
     }
     let _ = entry.extractor.flush();
     // Release the PTY master / stdout pipe fd immediately before awaiting the exit code.
     drop(entry.file);
+    if let Some(code) = peer_exit_code {
+        if code != 0 {
+            if let Some((path, ring, workers)) = wire_ring {
+                submit_exit_wire_flush(path, ring, workers);
+            }
+        }
+        finalize_session(&entry.session, &entry.reg, entry.pid, code);
+        return;
+    }
     match entry.reg.try_exit(entry.pid) {
         Some(code) => {
             if code != 0 {
@@ -578,9 +599,11 @@ impl OutMuxShard {
     fn register(&self, entry: OutEntry) {
         if let Some(driver) = entry.driver.as_ref() {
             let tx = Arc::clone(&self.wake_tx);
-            driver.mailbox().set_wake(Arc::new(move || {
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 Self::wake_writer(&tx);
-            }));
+            });
+            driver.mailbox().set_wake(Arc::clone(&wake));
+            driver.set_channel_wake(wake);
         }
         self.inbox.lock().unwrap().register.push(entry);
         self.wake();
@@ -629,7 +652,7 @@ impl OutMuxShard {
         let mut polled_indices: Vec<usize> = Vec::new();
         let mut ready: Vec<(usize, bool, bool, bool)> = Vec::new();
         let mut nval_indices: Vec<usize> = Vec::new();
-        let mut eof_indices: Vec<usize> = Vec::new();
+        let mut eof_indices: Vec<(usize, Option<i32>)> = Vec::new();
         let mut term_polled: Vec<(usize, u64)> = Vec::new();
         let mut term_ready: Vec<(usize, u64)> = Vec::new();
         let mut new_entries: Vec<OutEntry> = Vec::new();
@@ -656,16 +679,23 @@ impl OutMuxShard {
                     .as_ref()
                     .is_some_and(crate::driver_runtime::DriverRuntime::has_pending_stdin_writes)
             });
+            let any_peer_pending = entries.iter().any(|e| {
+                e.driver
+                    .as_ref()
+                    .is_some_and(crate::driver_runtime::DriverRuntime::has_pending_peer_inbound)
+            });
             {
                 let mut fds = Vec::with_capacity(1 + entries.len());
                 fds.push(PollFd::new(wake_rx.as_fd(), PollFlags::POLLIN));
                 for (idx, entry) in entries.iter().enumerate() {
-                    if entry.nval {
-                        nval_indices.push(idx);
-                        continue;
+                    if let Some(file) = entry.file.as_ref() {
+                        if entry.nval {
+                            nval_indices.push(idx);
+                            continue;
+                        }
+                        fds.push(PollFd::new(file.as_fd(), PollFlags::POLLIN));
+                        polled_indices.push(idx);
                     }
-                    fds.push(PollFd::new(entry.file.as_fd(), PollFlags::POLLIN));
-                    polled_indices.push(idx);
                 }
                 let session_fd_count = 1 + polled_indices.len();
                 for (idx, entry) in entries.iter().enumerate() {
@@ -676,7 +706,9 @@ impl OutMuxShard {
                         }
                     }
                 }
-                let timeout = if !nval_indices.is_empty() || any_control_writes {
+                let timeout = if any_peer_pending {
+                    PollTimeout::ZERO
+                } else if !nval_indices.is_empty() || any_control_writes {
                     PollTimeout::from(NVAL_RETRY_MS)
                 } else if !pending_exits.is_empty() || any_term_timers {
                     PollTimeout::from(EXIT_POLL_MS)
@@ -753,13 +785,29 @@ impl OutMuxShard {
                     entries[idx].nval = true;
                 }
                 match read_entry(&mut entries[idx], &mut scratch) {
-                    ReadOutcome::Eof => eof_indices.push(idx),
+                    ReadOutcome::Eof => eof_indices.push((idx, None)),
                     ReadOutcome::WouldBlock => {
                         if is_hangup && !is_pollin {
                             entries[idx].nval = true;
                         }
                     }
                     ReadOutcome::BudgetExhausted => {}
+                }
+            }
+
+            // Drain multiplexed peer inbound frames up to OUT_READ_BUDGET.
+            for (idx, entry) in entries.iter_mut().enumerate() {
+                if entry.file.is_none() {
+                    if let Some(driver) = entry.driver.as_mut() {
+                        if let Some(code) = driver.drain_peer_inbound(
+                            &entry.session,
+                            &entry.reg,
+                            &entry.assign_lock,
+                            OUT_READ_BUDGET,
+                        ) {
+                            eof_indices.push((idx, Some(code)));
+                        }
+                    }
                 }
             }
 
@@ -780,17 +828,17 @@ impl OutMuxShard {
                         read_entry(&mut entries[idx], &mut scratch),
                         ReadOutcome::Eof
                     ) {
-                        eof_indices.push(idx);
+                        eof_indices.push((idx, None));
                     }
                 }
             }
 
             if !eof_indices.is_empty() {
-                eof_indices.sort_unstable();
-                eof_indices.dedup();
-                for idx in eof_indices.drain(..).rev() {
+                eof_indices.sort_unstable_by_key(|(idx, _)| *idx);
+                eof_indices.dedup_by_key(|(idx, _)| *idx);
+                for (idx, peer_code) in eof_indices.drain(..).rev() {
                     let entry = entries.swap_remove(idx);
-                    finish_entry(entry, &mut pending_exits);
+                    finish_entry(entry, peer_code, &mut pending_exits);
                 }
                 #[cfg(test)]
                 active.store(entries.len(), Ordering::Release);
@@ -826,15 +874,35 @@ impl OutMuxShard {
                     #[cfg(test)]
                     active.store(entries.len(), Ordering::Release);
                 }
-                // Re-drain mailbox immediately on wake so commands/shutdown/replies never wait
-                // for stdout activity.
-                for entry in &mut entries {
+                // Re-drain mailbox and multiplexed peer inbound immediately on wake so
+                // commands/shutdown/replies never wait for dedicated stdout activity.
+                for (idx, entry) in entries.iter_mut().enumerate() {
                     if let Some(driver) = entry.driver.as_mut() {
                         driver.flush_pending_stdin_writes(&entry.session, &entry.reg);
                         driver.poll_terminals(&entry.session, &entry.reg, &entry.assign_lock);
                         driver.drain_high_priority(&entry.session, &entry.reg, &entry.assign_lock);
+                        if entry.file.is_none() {
+                            if let Some(code) = driver.drain_peer_inbound(
+                                &entry.session,
+                                &entry.reg,
+                                &entry.assign_lock,
+                                OUT_READ_BUDGET,
+                            ) {
+                                eof_indices.push((idx, Some(code)));
+                            }
+                        }
                         driver.drain_commands(&entry.session, &entry.reg, &entry.assign_lock);
                     }
+                }
+                if !eof_indices.is_empty() {
+                    eof_indices.sort_unstable_by_key(|(idx, _)| *idx);
+                    eof_indices.dedup_by_key(|(idx, _)| *idx);
+                    for (idx, peer_code) in eof_indices.drain(..).rev() {
+                        let entry = entries.swap_remove(idx);
+                        finish_entry(entry, peer_code, &mut pending_exits);
+                    }
+                    #[cfg(test)]
+                    active.store(entries.len(), Ordering::Release);
                 }
             }
 
@@ -846,7 +914,8 @@ impl OutMuxShard {
 
         // Best-effort flush if poll returned an unrecoverable error.
         for entry in entries {
-            finish_entry(entry, &mut pending_exits);
+            let peer_code = entry.file.is_none().then_some(-1);
+            finish_entry(entry, peer_code, &mut pending_exits);
         }
         drain_pending_exits(&mut pending_exits, Instant::now());
         #[cfg(test)]
@@ -976,13 +1045,41 @@ impl Manager {
         // Run before shard registration so history I/O and regex scans never block other sessions.
         scan_history(&mut extractor, &session.log);
         global_out_mux().register(OutEntry {
-            file,
+            file: Some(file),
             session,
             reg,
             assign_lock,
             extractor,
             headless_scan,
             driver,
+            pid,
+            since_flush: Instant::now(),
+            nval: false,
+        })?;
+        Ok(())
+    }
+
+    /// Registers a multiplexed peer session on `"out-mux-<k>"` (no dedicated stdout fd).
+    pub(super) fn spawn_reader_for_multiplex(
+        &self,
+        session: &Arc<Session>,
+        pid: i32,
+        driver: crate::driver_runtime::DriverRuntime,
+    ) -> anyhow::Result<()> {
+        let session = Arc::clone(session);
+        let reg = self.reg.clone();
+        let assign_lock = self.assign_lock.clone();
+        let extractor =
+            protoagent_core::extract::Extractor::disabled(session.extracted_path.clone());
+        let headless_scan = HeadlessStreamScanner::new(session.kind, true);
+        global_out_mux().register(OutEntry {
+            file: None,
+            session,
+            reg,
+            assign_lock,
+            extractor,
+            headless_scan,
+            driver: Some(driver),
             pid,
             since_flush: Instant::now(),
             nval: false,
@@ -1021,7 +1118,7 @@ mod tests {
         let session = Arc::new(Session::new(name, "p", "true", info, None, home));
         reg.register_pid(pid, Arc::clone(&session));
         let entry = OutEntry {
-            file,
+            file: Some(file),
             session: Arc::clone(&session),
             reg: reg.clone(),
             assign_lock: AssignLocks::default(),

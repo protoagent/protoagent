@@ -41,6 +41,20 @@ const CATALOG_FAIL_COOLDOWN: Duration = Duration::from_secs(60);
 /// How long `Manager::control` waits for the CLI's reply.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
+enum RunningHandle {
+    Dedicated(Arc<PtyChild>),
+    Multiplexed(Arc<crate::channel::SharedPeerControl>),
+}
+
+impl RunningHandle {
+    fn input_queued_bytes(&self) -> usize {
+        match self {
+            Self::Dedicated(c) => c.input_queued_bytes(),
+            Self::Multiplexed(p) => p.input_queued_bytes(),
+        }
+    }
+}
+
 type ProjectAssignLock = Arc<Mutex<std::collections::HashSet<String>>>;
 
 /// Per-project lock map guarding assignment files and in-flight worktree name reservations,
@@ -157,6 +171,8 @@ pub struct Manager {
     pub blobs: Arc<crate::blobs::BlobStore>,
     /// isolated `"blob-io"` thread and `"fs-callbacks"` worker pool (`fs_workers.rs`)
     pub fs_workers: Arc<crate::fs_workers::FsWorkers>,
+    /// pool of shared ACP/RPC servers keyed by `MultiplexKey` (`channel.rs`)
+    pub shared_servers: Arc<crate::channel::SharedServerPool>,
     /// the serialized `SessionsUpdate` of a `changes` generation, shared by all watch clients
     watch_cache: Mutex<Option<(u64, Arc<[u8]>)>>,
     /// generation-cached snapshot for `Request::WatchDelta` clients
@@ -178,6 +194,8 @@ pub struct Manager {
 
 impl Drop for Manager {
     fn drop(&mut self) {
+        // Stop and reap shared multiplexed servers while the reaper registration is still live.
+        self.shared_servers.shutdown_and_join();
         let id = self.reaper_id.swap(0, Ordering::Relaxed);
         if id != 0 {
             watchdog::deregister_reaper(id);
@@ -204,6 +222,7 @@ impl Manager {
             crate::fs_workers::FsWorkers::spawn(Arc::clone(&blobs), active_sessions_fn)
                 .expect("spawn blob-io and fs-callbacks worker threads"),
         );
+        let shared_servers = Arc::new(crate::channel::SharedServerPool::new(reg.clone()));
         Self {
             shutdown: Arc::clone(&reg.shutdown),
             reg,
@@ -217,6 +236,7 @@ impl Manager {
             ctl: Default::default(),
             blobs,
             fs_workers,
+            shared_servers,
             watch_cache: Mutex::default(),
             watch_snapshot_cache: Mutex::default(),
             summarizer: Default::default(),
@@ -681,7 +701,17 @@ impl Manager {
         Ok(info)
     }
 
-    /// The session and its live process, or an error if it is not running.
+    /// Updates the idle shutdown TTL for shared multiplexed ACP/RPC servers.
+    pub fn set_shared_server_idle_ttl(&self, ttl: Duration) {
+        self.shared_servers.set_idle_ttl(ttl);
+    }
+
+    /// Number of currently live or warm-idle shared multiplexed server processes.
+    pub fn shared_server_count(&self) -> usize {
+        self.shared_servers.server_count()
+    }
+
+    /// The session and its live dedicated child process, or an error if not running on a pipe/PTY.
     fn running_child(&self, name: &str) -> anyhow::Result<(Arc<Session>, Arc<PtyChild>)> {
         let s = self.reg.get(name)?;
         let child = s.child.lock().unwrap().clone();
@@ -689,25 +719,51 @@ impl Manager {
         Ok((s, child))
     }
 
+    /// The session and its live transport handle (dedicated child or multiplexed peer).
+    fn running_handle(&self, name: &str) -> anyhow::Result<(Arc<Session>, RunningHandle)> {
+        let s = self.reg.get(name)?;
+        let child = s.child.lock().unwrap().clone();
+        if let Some(c) = child {
+            return Ok((s, RunningHandle::Dedicated(c)));
+        }
+        let peer = s.peer_control.lock().unwrap().clone();
+        if let Some(p) = peer {
+            return Ok((s, RunningHandle::Multiplexed(p)));
+        }
+        anyhow::bail!("session \"{name}\" is not running")
+    }
+
     pub fn stop(&self, name: &str) -> anyhow::Result<()> {
-        let (s, child) = self.running_child(name)?;
+        let (s, handle) = self.running_handle(name)?;
         s.user_stopped
             .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(mb) = &s.driver_mailbox {
             mb.request_shutdown();
         }
         self.ctl.close(name);
-        // a headless agent exits on end of input after flushing its transcript; SIGTERM only
-        // if it does not
-        if child.close_input() && child.wait_done(Duration::from_secs(5)) {
-            return Ok(());
+        match handle {
+            RunningHandle::Multiplexed(peer) => {
+                // Never close stdin or signal the shared server when stopping one logical session.
+                if !peer.wait_done(Duration::from_secs(5)) {
+                    peer.detach();
+                    peer.wait_done(Duration::from_secs(1));
+                }
+                Ok(())
+            }
+            RunningHandle::Dedicated(child) => {
+                // a headless agent exits on end of input after flushing its transcript; SIGTERM only
+                // if it does not
+                if child.close_input() && child.wait_done(Duration::from_secs(5)) {
+                    return Ok(());
+                }
+                child.terminate();
+                if !child.wait_done(Duration::from_secs(5)) {
+                    child.kill();
+                    child.wait_done(Duration::from_secs(3));
+                }
+                Ok(())
+            }
         }
-        child.terminate();
-        if !child.wait_done(Duration::from_secs(5)) {
-            child.kill();
-            child.wait_done(Duration::from_secs(3));
-        }
-        Ok(())
     }
 
     /// An error while all work is halted (`halt`).
@@ -730,6 +786,7 @@ impl Manager {
             .cloned()
             .collect();
         let mut children: Vec<Arc<PtyChild>> = Vec::new();
+        let mut peers: Vec<Arc<crate::channel::SharedPeerControl>> = Vec::new();
         for s in sessions {
             if s.status() != Status::Running {
                 continue;
@@ -739,11 +796,28 @@ impl Manager {
             if let Some(mb) = &s.driver_mailbox {
                 mb.request_shutdown();
             }
-            if let Some(child) = s.child.lock().unwrap().clone() {
-                children.push(child);
+            let child = s.child.lock().unwrap().clone();
+            if let Some(c) = child {
+                children.push(c);
+            } else if let Some(p) = s.peer_control.lock().unwrap().clone() {
+                peers.push(p);
             }
         }
+        if !peers.is_empty() {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            for p in &peers {
+                if !p.wait_done(deadline.saturating_duration_since(std::time::Instant::now())) {
+                    p.detach();
+                    p.wait_done(Duration::from_secs(1));
+                }
+            }
+        }
+        let stop_shared = self.reg.shutdown.load(Ordering::SeqCst)
+            || protoagent_core::paths::halted_file(&self.reg.home).exists();
         if children.is_empty() {
+            if stop_shared {
+                self.shared_servers.stop_all_servers();
+            }
             return;
         }
 
@@ -763,34 +837,35 @@ impl Manager {
 
         // Phase 2: single /proc pass + SIGTERM for everything still alive.
         children.retain(|c| !c.is_done());
-        if children.is_empty() {
-            return;
-        }
-        let pids: Vec<i32> = children.iter().map(|c| c.pid).collect();
-        let members = protoagent_sys::session_members_map(&pids);
-        for child in &children {
-            let m = members.get(&child.pid).map_or(&[][..], Vec::as_slice);
-            child.terminate_with_members(m);
-        }
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        for child in &children {
-            child.wait_done(deadline.saturating_duration_since(std::time::Instant::now()));
-        }
+        if !children.is_empty() {
+            let pids: Vec<i32> = children.iter().map(|c| c.pid).collect();
+            let members = protoagent_sys::session_members_map(&pids);
+            for child in &children {
+                let m = members.get(&child.pid).map_or(&[][..], Vec::as_slice);
+                child.terminate_with_members(m);
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            for child in &children {
+                child.wait_done(deadline.saturating_duration_since(std::time::Instant::now()));
+            }
 
-        // Phase 3: single /proc pass + SIGKILL for survivors.
-        children.retain(|c| !c.is_done());
-        if children.is_empty() {
-            return;
+            // Phase 3: single /proc pass + SIGKILL for survivors.
+            children.retain(|c| !c.is_done());
+            if !children.is_empty() {
+                let pids: Vec<i32> = children.iter().map(|c| c.pid).collect();
+                let members = protoagent_sys::session_members_map(&pids);
+                for child in &children {
+                    let m = members.get(&child.pid).map_or(&[][..], Vec::as_slice);
+                    child.kill_with_members(m);
+                }
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                for child in &children {
+                    child.wait_done(deadline.saturating_duration_since(std::time::Instant::now()));
+                }
+            }
         }
-        let pids: Vec<i32> = children.iter().map(|c| c.pid).collect();
-        let members = protoagent_sys::session_members_map(&pids);
-        for child in &children {
-            let m = members.get(&child.pid).map_or(&[][..], Vec::as_slice);
-            child.kill_with_members(m);
-        }
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        for child in &children {
-            child.wait_done(deadline.saturating_duration_since(std::time::Instant::now()));
+        if stop_shared {
+            self.shared_servers.stop_all_servers();
         }
     }
 
@@ -820,7 +895,7 @@ impl Manager {
     /// gone, is marked stopped so it no longer shows as an error.
     pub fn user_stop(&self, name: &str) -> anyhow::Result<()> {
         let s = self.reg.get(name)?;
-        if s.status() == Status::Failed && s.child.lock().unwrap().is_none() {
+        if s.status() == Status::Failed && s.live_pid().is_none() {
             let code = s.snapshot().exit_code;
             s.set_status(Status::Stopped, code);
             self.persist();
@@ -939,7 +1014,7 @@ impl Manager {
     }
 
     pub fn session_write(&self, name: &str, data: &[u8]) -> anyhow::Result<()> {
-        let (s, child) = self.running_child(name)?;
+        let (s, handle) = self.running_handle(name)?;
         if s.headless && s.driver_mailbox.is_some() {
             let raw = std::str::from_utf8(data).unwrap_or_default().trim();
             let text = if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
@@ -980,6 +1055,9 @@ impl Manager {
             }
             return self.session_prompt(name, text, Vec::new());
         }
+        let RunningHandle::Dedicated(child) = handle else {
+            anyhow::bail!("session \"{name}\" is multiplexed without a driver mailbox");
+        };
         let room = child.reserve_input(data.len())?;
         let turn_changed = s.user_input(data);
         room.send(data)?;
@@ -997,7 +1075,7 @@ impl Manager {
         text: String,
         images: Vec<protoagent_protocol::BlobRef>,
     ) -> anyhow::Result<()> {
-        let (s, child) = self.running_child(name)?;
+        let (s, handle) = self.running_handle(name)?;
         anyhow::ensure!(s.headless, "session \"{name}\" is not headless");
         if let Some(mb) = &s.driver_mailbox {
             let escaped_text_len = serde_json::to_string(&text)
@@ -1006,7 +1084,7 @@ impl Manager {
             let est_bytes = escaped_text_len
                 .saturating_add(512)
                 .saturating_add(images.len().saturating_mul(256));
-            let queued = child.input_queued_bytes();
+            let queued = handle.input_queued_bytes();
             if queued.saturating_add(est_bytes) > crate::channel::STDIN_USER_SOFT_LIMIT {
                 return Err(anyhow::Error::new(std::io::Error::new(
                     std::io::ErrorKind::WouldBlock,
@@ -1016,6 +1094,9 @@ impl Manager {
             mb.push_command(protoagent_core::driver::DriverCommand::Prompt { text, images })
                 .map_err(anyhow::Error::new)
         } else if images.is_empty() {
+            let RunningHandle::Dedicated(child) = handle else {
+                anyhow::bail!("session \"{name}\" is multiplexed without a driver mailbox");
+            };
             let line = s.kind.headless_user_message(&text);
             let bytes = line.as_bytes();
             let room = child.reserve_input(bytes.len())?;
@@ -1039,7 +1120,7 @@ impl Manager {
         request_id: &str,
         decision: protoagent_protocol::PermissionDecision,
     ) -> anyhow::Result<()> {
-        let (s, child) = self.running_child(name)?;
+        let (s, handle) = self.running_handle(name)?;
         anyhow::ensure!(s.headless, "session \"{name}\" is not headless");
         if let Some(mb) = &s.driver_mailbox {
             mb.push_command(protoagent_core::driver::DriverCommand::Permission {
@@ -1052,6 +1133,9 @@ impl Manager {
             }
             return Ok(());
         }
+        let RunningHandle::Dedicated(child) = handle else {
+            anyhow::bail!("session \"{name}\" is multiplexed without a driver mailbox");
+        };
         let response = protoagent_core::backend::backend(s.kind)
             .headless()
             .and_then(|hp| hp.encode_permission(&decision))
@@ -1066,13 +1150,16 @@ impl Manager {
         name: &str,
         control: protoagent_protocol::SessionControl,
     ) -> anyhow::Result<serde_json::Value> {
-        let (s, child) = self.running_child(name)?;
+        let (s, handle) = self.running_handle(name)?;
         anyhow::ensure!(s.headless, "session \"{name}\" is not headless");
         if let Some(mb) = &s.driver_mailbox {
             mb.push_command(protoagent_core::driver::DriverCommand::Control { control })
                 .map_err(anyhow::Error::new)?;
             return Ok(serde_json::json!({"queued": true}));
         }
+        let RunningHandle::Dedicated(child) = handle else {
+            anyhow::bail!("session \"{name}\" is multiplexed without a driver mailbox");
+        };
         anyhow::ensure!(
             s.kind.caps().control_requests,
             "agent of \"{name}\" takes no control requests"
@@ -1243,7 +1330,7 @@ impl Manager {
     }
 
     pub fn session_resize(&self, name: &str, cols: u16, rows: u16) -> anyhow::Result<()> {
-        self.running_child(name)?.0.resize(cols, rows)
+        self.running_handle(name)?.0.resize(cols, rows)
     }
 
     pub fn artifacts(&self, name: &str) -> anyhow::Result<serde_json::Value> {
@@ -1253,7 +1340,7 @@ impl Manager {
     }
 
     pub fn signal(&self, name: &str, sig: i32) -> anyhow::Result<()> {
-        let (s, child) = self.running_child(name)?;
+        let (s, handle) = self.running_handle(name)?;
         if s.status() == Status::Running {
             if sig == libc::SIGINT {
                 if let Some(mb) = &s.driver_mailbox {
@@ -1262,10 +1349,23 @@ impl Manager {
                     return Ok(());
                 }
             }
-            let _ = nix::sys::signal::killpg(
-                nix::unistd::Pid::from_raw(child.pid),
-                nix::sys::signal::Signal::try_from(sig).unwrap_or(nix::sys::signal::SIGTERM),
-            );
+            match handle {
+                RunningHandle::Dedicated(child) => {
+                    let _ = nix::sys::signal::killpg(
+                        nix::unistd::Pid::from_raw(child.pid),
+                        nix::sys::signal::Signal::try_from(sig)
+                            .unwrap_or(nix::sys::signal::SIGTERM),
+                    );
+                }
+                RunningHandle::Multiplexed(peer) => {
+                    // Never signal the shared server PID when targeting a single logical session.
+                    if let Some(mb) = &s.driver_mailbox {
+                        mb.request_shutdown();
+                    } else {
+                        peer.detach();
+                    }
+                }
+            }
         }
         Ok(())
     }

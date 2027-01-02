@@ -207,6 +207,7 @@ impl Manager {
     pub(super) fn spawn_watchdog(&self) {
         let reg = self.reg.clone();
         let slow_reg = self.reg.clone();
+        let shared_servers = Arc::clone(&self.shared_servers);
         let (disk_tx, disk_rx) = std::sync::mpsc::sync_channel::<DiskBatch>(1);
         std::thread::Builder::new()
             .name("watchdog-disk".into())
@@ -289,20 +290,35 @@ impl Manager {
                                 continue;
                             }
                             any_running = true;
-                            // release child before info: set_status acquires them in the reverse order
+                            // release child before peer_control and info: set_status acquires them in reverse order
                             let child_opt = s.child.lock().unwrap().clone();
-                            let Some(pid) = child_opt.as_ref().map(|c| c.pid) else {
+                            let peer_opt = if child_opt.is_none() {
+                                s.peer_control.lock().unwrap().clone()
+                            } else {
+                                None
+                            };
+                            let Some(pid) = child_opt
+                                .as_ref()
+                                .map(|c| c.pid)
+                                .or_else(|| peer_opt.as_ref().map(|p| p.pid()))
+                            else {
                                 continue;
                             };
                             if let Some(mb) = &s.driver_mailbox {
                                 mb.request_tick(crate::driver_runtime::now_unix_ms());
-                                if let Some(child) = child_opt.as_ref() {
-                                    if child.input_stalled_since().is_some_and(|since| {
-                                        now.saturating_duration_since(since)
-                                            >= Duration::from_millis(
-                                                crate::channel::STDIN_STALL_TIMEOUT_MS,
-                                            )
-                                    }) {
+                                let stalled_since = child_opt
+                                    .as_ref()
+                                    .and_then(|c| c.input_stalled_since())
+                                    .or_else(|| {
+                                        peer_opt.as_ref().and_then(|p| p.input_stalled_since())
+                                    });
+                                if stalled_since.is_some_and(|since| {
+                                    now.saturating_duration_since(since)
+                                        >= Duration::from_millis(
+                                            crate::channel::STDIN_STALL_TIMEOUT_MS,
+                                        )
+                                }) {
+                                    if let Some(child) = child_opt.as_ref() {
                                         let msg = format!(
                                             "stdin stalled past {} ms, terminating wedged agent",
                                             crate::channel::STDIN_STALL_TIMEOUT_MS
@@ -313,10 +329,11 @@ impl Manager {
                                             proto: "acp".into(),
                                             ts_ms: crate::driver_runtime::now_unix_ms(),
                                             scope_id: None,
-                                            event: protoagent_protocol::events::CanonicalEvent::Notice {
-                                                severity: "error".into(),
-                                                message: msg,
-                                            },
+                                            event:
+                                                protoagent_protocol::events::CanonicalEvent::Notice {
+                                                    severity: "error".into(),
+                                                    message: msg,
+                                                },
                                         };
                                         if let Ok(mut line) = serde_json::to_vec(&env) {
                                             line.push(b'\n');
@@ -331,6 +348,14 @@ impl Manager {
                                             Arc::clone(child),
                                             Duration::from_secs(1),
                                         );
+                                    } else if let Some(peer) = peer_opt.as_ref() {
+                                        dwarn!(
+                                            "daemon",
+                                            "{}: shared server stdin stalled past {} ms, terminating wedged server",
+                                            s.name,
+                                            crate::channel::STDIN_STALL_TIMEOUT_MS
+                                        );
+                                        peer.fail_stalled_server();
                                     }
                                 }
                             }
@@ -352,9 +377,7 @@ impl Manager {
                                             let sids = sessions
                                                 .iter()
                                                 .filter(|s| s.status() == Status::Running)
-                                                .filter_map(|s| {
-                                                    s.child.lock().unwrap().as_ref().map(|c| c.pid)
-                                                })
+                                                .filter_map(|s| s.live_pid())
                                                 .collect();
                                             protoagent_core::stats::usage_by_session(&sids)
                                         })
@@ -403,6 +426,7 @@ impl Manager {
                             }
                         }
                     }
+                    live_pids.extend(shared_servers.live_pids());
                     reg.prune_exits(EXITS_MAX_LEN, EXITS_KEEP_AGE, &live_pids);
                     // Flush buffered log writes outside `sessions` and `info` locks.
                     for s in flush_jobs {

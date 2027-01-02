@@ -14,7 +14,7 @@
 //! [`TurnRecoveryState`] dirty for coalesced off-shard persistence on `registry-persist`
 //! (zero `atomic_write`/`fsync` on `out-mux-<k>`).
 
-use crate::channel::SessionChannel;
+use crate::channel::{PeerSidebandEvent, SessionChannel};
 use crate::fs_workers::{BlobSpillJob, FsCallbackJob, FsPathPolicy, FsWorkers, WireFlushJob};
 use crate::lock_order::{self, Ranked};
 use crate::manager::AssignLocks;
@@ -763,6 +763,8 @@ impl Drop for DriverRuntime {
         drop(self.terminals.take());
         let dropped = self.mailbox.close_and_drain_terminal_creates();
         drop(dropped);
+        // Detach any multiplexed peer without affecting sibling sessions.
+        self.channel.detach();
     }
 }
 
@@ -929,11 +931,221 @@ impl DriverRuntime {
         &self.mailbox
     }
 
+    /// Installs the shard wake callback on a multiplexed peer channel (no-op for dedicated pipes).
+    pub(crate) fn set_channel_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.channel.set_wake(wake);
+    }
+
+    /// Returns `true` when a multiplexed peer has buffered inbound frames or a disconnect event.
+    pub(crate) fn has_pending_peer_inbound(&self) -> bool {
+        self.channel.has_pending_inbound()
+    }
+
+    fn emit_sideband_events(
+        &mut self,
+        events: Vec<PeerSidebandEvent>,
+        session: &Arc<Session>,
+        reg: &Registry,
+    ) {
+        if events.is_empty() {
+            return;
+        }
+        let ts_ms = now_unix_ms();
+        let mut buf = Vec::new();
+        let mut canonical = Vec::with_capacity(events.len());
+        for ev in events {
+            let ce = match ev {
+                PeerSidebandEvent::Notice { severity, message } => {
+                    CanonicalEvent::Notice { severity, message }
+                }
+                // `<name>.stderr` persistence runs strictly off-shard on `"stderr-mux"`.
+                PeerSidebandEvent::Stderr { text } => CanonicalEvent::Stderr { text },
+            };
+            let env = CanonicalEnvelope {
+                v: 1,
+                proto: "acp".into(),
+                ts_ms,
+                scope_id: None,
+                event: ce.clone(),
+            };
+            if serde_json::to_writer(&mut buf, &env).is_ok() {
+                buf.push(b'\n');
+            }
+            canonical.push(ce);
+        }
+        {
+            let mut log = session.log.lock().unwrap();
+            log.append(&buf);
+            log.flush();
+            let mut feed = session.feed.lock().unwrap();
+            if let Some(stream) = feed.as_mut() {
+                for ce in &canonical {
+                    protoagent_core::feed::acp::apply_event(&mut stream.feed, None, ce);
+                }
+                if stream.feed.items.len() > 2 * FEED_ITEMS {
+                    stream.feed.keep_last(FEED_ITEMS);
+                }
+            }
+            drop(feed);
+            session.hub.broadcast_output(&buf);
+            session.at_line_start.store(true, Ordering::Relaxed);
+        }
+        reg.notify();
+    }
+
+    /// Drains buffered sideband events and inbound bytes from a multiplexed peer up to
+    /// `budget_bytes`. Returns `Some(exit_code)` once the peer is disconnected and drained.
+    pub(crate) fn drain_peer_inbound(
+        &mut self,
+        session: &Arc<Session>,
+        reg: &Registry,
+        assign_lock: &AssignLocks,
+        budget_bytes: usize,
+    ) -> Option<i32> {
+        let mut sideband = Vec::new();
+        self.channel.drain_sideband(&mut sideband, 64);
+        if !sideband.is_empty() {
+            self.emit_sideband_events(sideband, session, reg);
+        }
+        let mut buf = Vec::new();
+        let status = self.channel.drain_inbound(&mut buf, budget_bytes);
+        if !buf.is_empty() {
+            session
+                .out_bytes
+                .fetch_add(buf.len() as u64, Ordering::Relaxed);
+            self.on_stdout(&buf, session, reg, assign_lock);
+        }
+        match status {
+            crate::channel::PeerDrainStatus::Active { .. } => None,
+            crate::channel::PeerDrainStatus::Disconnected { exit_code, reason } => {
+                // Flush any remaining sideband stderr/notices queued right before disconnect.
+                let mut trailing = Vec::new();
+                self.channel.drain_sideband(&mut trailing, 128);
+                if !trailing.is_empty() {
+                    self.emit_sideband_events(trailing, session, reg);
+                }
+                self.on_peer_disconnect(reason, session, reg, assign_lock);
+                Some(exit_code)
+            }
+        }
+    }
+
+    fn on_peer_disconnect(
+        &mut self,
+        reason: Option<String>,
+        session: &Arc<Session>,
+        reg: &Registry,
+        assign_lock: &AssignLocks,
+    ) {
+        if !self.in_flight_spills.is_empty() {
+            self.fail_all_in_flight_spills(
+                "session disconnected before blob persisted",
+                session,
+                reg,
+                assign_lock,
+            );
+        }
+        let _ = self.shutdown_terminals(reg);
+        let dropped = self.mailbox.close_and_drain_terminal_creates();
+        drop(dropped);
+        self.pending_stdin_writes.clear();
+        self.pending_stdin_write_bytes = 0;
+        self.pending_close_stdin = false;
+        self.control_drain_active = false;
+        let crashed = reason.is_some();
+        if let Some(msg) = reason {
+            let ts_ms = now_unix_ms();
+            let notice = CanonicalEnvelope {
+                v: 1,
+                proto: "acp".into(),
+                ts_ms,
+                scope_id: None,
+                event: CanonicalEvent::Notice {
+                    severity: "error".into(),
+                    message: msg.clone(),
+                },
+            };
+            let turn_end = CanonicalEnvelope {
+                v: 1,
+                proto: "acp".into(),
+                ts_ms,
+                scope_id: None,
+                event: CanonicalEvent::TurnEnd {
+                    stop_reason: "disconnected".into(),
+                    error: Some(msg.clone()),
+                    error_kind: Some(TurnErrorKind::ProtocolFatal),
+                    usage: None,
+                },
+            };
+            let emit_turn_end = self.recovery.in_progress_turn;
+            let mut buf = Vec::new();
+            let _ = serde_json::to_writer(&mut buf, &notice);
+            buf.push(b'\n');
+            if emit_turn_end {
+                let _ = serde_json::to_writer(&mut buf, &turn_end);
+                buf.push(b'\n');
+            }
+            {
+                let mut log = session.log.lock().unwrap();
+                log.append(&buf);
+                log.flush();
+                let mut feed = session.feed.lock().unwrap();
+                if let Some(stream) = feed.as_mut() {
+                    protoagent_core::feed::acp::apply_event(&mut stream.feed, None, &notice.event);
+                    if emit_turn_end {
+                        protoagent_core::feed::acp::apply_event(
+                            &mut stream.feed,
+                            None,
+                            &turn_end.event,
+                        );
+                    }
+                    if stream.feed.items.len() > 2 * FEED_ITEMS {
+                        stream.feed.keep_last(FEED_ITEMS);
+                    }
+                }
+                drop(feed);
+                session.hub.broadcast_output(&buf);
+                session.at_line_start.store(true, Ordering::Relaxed);
+            }
+            if emit_turn_end {
+                let _ = session.on_turn(Event::TurnEnd("disconnected".into()));
+                {
+                    let mut outcome = session.last_turn_outcome.lock().unwrap();
+                    outcome.seq = outcome.seq.saturating_add(1);
+                    outcome.stop_reason = "disconnected".into();
+                    outcome.error = Some(msg);
+                    outcome.error_kind = Some(TurnErrorKind::ProtocolFatal);
+                }
+                self.recovery.in_progress_turn = false;
+                *session.turn_recovery.lock().unwrap() = self.recovery.clone();
+                reg.persist();
+            }
+            reg.notify();
+        }
+        self.channel.detach();
+        if !self.shutdown_done {
+            self.shutdown_done = true;
+            self.driver.on_shutdown(&mut self.actions_buf);
+            if crashed {
+                // Discard outbound writes on an already-dead shared server so we avoid spurious
+                // broken-pipe errors or `fail_refused_write` notices after disconnect.
+                self.actions_buf.retain(|a| {
+                    !matches!(
+                        a,
+                        DriverAction::WriteStdin { .. } | DriverAction::CloseStdin
+                    )
+                });
+            }
+            self.process_actions(session, reg, assign_lock);
+        }
+    }
+
     pub fn is_shutdown_done(&self) -> bool {
         self.shutdown_done
     }
 
     fn note_control_write_sent(&mut self, len: usize) {
+        self.channel.note_control_write_sent(len);
         let queued = self.channel.queued_bytes();
         if queued > crate::channel::STDIN_USER_SOFT_LIMIT
             || (len > crate::channel::STDIN_USER_SOFT_LIMIT && queued > 0)
@@ -942,17 +1154,22 @@ impl DriverRuntime {
         }
     }
 
+    fn is_control_draining(&self) -> bool {
+        self.control_drain_active || self.channel.is_control_draining()
+    }
+
     fn refresh_control_drain(&mut self) {
         if self.control_drain_active && self.channel.queued_bytes() == 0 {
             self.control_drain_active = false;
         }
+        let _ = self.channel.is_control_draining();
     }
 
     /// Returns `true` when stdin writes are queued awaiting backpressure retry or a large
-    /// control reply is actively draining in `InputQueue`.
+    /// control reply is actively draining in `InputQueue` (including from a multiplexed sibling).
     pub(crate) fn has_pending_stdin_writes(&self) -> bool {
         !self.pending_stdin_writes.is_empty()
-            || (self.control_drain_active && self.channel.queued_bytes() > 0)
+            || (self.is_control_draining() && self.channel.queued_bytes() > 0)
     }
 
     /// Retries queued control/RPC (and deferred non-control) stdin writes in strict FIFO order
@@ -1174,6 +1391,8 @@ impl DriverRuntime {
             }
             self.driver.on_shutdown(&mut self.actions_buf);
             self.process_actions(session, reg, assign_lock);
+            // Always detach multiplexed peers after shutdown (no-op for dedicated pipes).
+            self.channel.detach();
         }
 
         // 2a. Isolated blob spill replies (never starved by fs-callbacks).
@@ -1292,7 +1511,7 @@ impl DriverRuntime {
         assign_lock: &AssignLocks,
     ) {
         self.refresh_control_drain();
-        if self.shutdown_done || !self.pending_stdin_writes.is_empty() || self.control_drain_active
+        if self.shutdown_done || !self.pending_stdin_writes.is_empty() || self.is_control_draining()
         {
             return;
         }
@@ -1390,6 +1609,7 @@ impl DriverRuntime {
             self.driver.on_shutdown(&mut self.actions_buf);
             self.process_actions(session, reg, assign_lock);
         }
+        self.channel.detach();
     }
 
     fn push_pending_spill_event(
@@ -2324,7 +2544,8 @@ impl DriverRuntime {
                     Ok(()) => {}
                     Err(e)
                         if e.kind() == std::io::ErrorKind::WouldBlock
-                            && self.control_drain_active =>
+                            && (self.is_control_draining()
+                                || self.channel.is_shared_backpressure(bytes.len())) =>
                     {
                         if bytes.len() > MAX_PENDING_CONTROL_WRITE_BYTES {
                             refused_write_err = Some((
@@ -5271,6 +5492,129 @@ for line in sys.stdin:
                 "follow-up {followup_stop} must not overwrite terminal error_kind"
             );
         }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn multiplexed_sibling_control_drain_defers_healthy_peer_without_protocol_fatal() {
+        struct NoopDriver;
+        impl SessionDriver for NoopDriver {
+            fn on_start(&mut self, _ctx: &StartContext, _out: &mut Vec<DriverAction>) {}
+            fn on_stdout(&mut self, _chunk: &[u8], _out: &mut Vec<DriverAction>) {}
+            fn on_tick(&mut self, _now_ms: u64, _out: &mut Vec<DriverAction>) {}
+            fn on_command(&mut self, _cmd: DriverCommand, _out: &mut Vec<DriverAction>) {}
+            fn on_host_reply(&mut self, _reply: HostReply, _out: &mut Vec<DriverAction>) {}
+            fn on_shutdown(&mut self, _out: &mut Vec<DriverAction>) {}
+        }
+
+        let home = temp_home("mux-ctrl-drain");
+        let out_file = home.join("mux_ctrl.log");
+        let cmd = format!(
+            "python3 -c \"import sys, time; time.sleep(0.2); out=open('{}','wb'); [out.write((str(len(line))+':'+line[:20].decode()+'\\n').encode()) for line in sys.stdin.buffer]; out.close()\"",
+            out_file.display()
+        );
+        let mgr = crate::manager::Manager::new(home.clone(), std::process::id() as i32);
+        mgr.start_background_tasks();
+        let pool = crate::channel::SharedServerPool::new(mgr.reg.clone());
+        let key = crate::channel::MultiplexKey {
+            profile: "mock".into(),
+            transport: protoagent_protocol::agent::HeadlessTransport::Acp,
+            command: cmd.clone(),
+            cwd: home.clone(),
+            read_only_workdir: false,
+            sandbox_policy_hash: crate::channel::hash_sandbox_policy(None, &[], &[], &[], &[]),
+            env_hash: crate::channel::hash_env(&Default::default()),
+        };
+        let (h1, _c1) = pool
+            .acquire(
+                key.clone(),
+                &cmd,
+                home.to_str().unwrap(),
+                &Default::default(),
+                None,
+            )
+            .unwrap();
+        let (h2, _c2) = pool
+            .acquire(key, &cmd, home.to_str().unwrap(), &Default::default(), None)
+            .unwrap();
+        let assign_lock = AssignLocks::default();
+        let make_rt = |name: &str, handle: crate::channel::SharedServerHandle| {
+            let mb = Arc::new(DriverMailbox::new());
+            let sess = Arc::new(Session {
+                headless: true,
+                driver_mailbox: Some(Arc::clone(&mb)),
+                ..Session::new(name, "acp", "python3", SessionInfo::default(), None, &home)
+            });
+            let rt = DriverRuntime::new(DriverRuntimeInit {
+                driver: Box::new(NoopDriver),
+                channel: SessionChannel::MultiplexedPeer(handle),
+                mailbox: Arc::clone(&mb),
+                start_ctx: StartContext::default(),
+                policy_ctx: PolicyContext::default(),
+                pricing: PricingCatalog::default(),
+                max_usd: None,
+                model_name: String::new(),
+                fs_workers: None,
+                fs_policy: None,
+                enable_terminal_callbacks: false,
+                sandbox_policy: None,
+                wire_log_path: None,
+            });
+            (sess, rt)
+        };
+        let (sess1, mut rt1) = make_rt("mux-cd-1", h1);
+        let (sess2, mut rt2) = make_rt("mux-cd-2", h2);
+
+        // Peer 1 sends a >2 MiB control reply, filling the shared InputQueue past the soft limit.
+        let big_ctrl = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"big_ctrl\",\"params\":{{\"pad\":\"{}\"}}}}\n",
+            "A".repeat(crate::channel::STDIN_USER_SOFT_LIMIT + (256 << 10))
+        );
+        rt1.actions_buf.push(DriverAction::WriteStdin {
+            bytes: big_ctrl.into_bytes(),
+            is_control_reply: true,
+        });
+        rt1.process_actions(&sess1, &mgr.reg, &assign_lock);
+        assert!(rt1.channel.is_control_draining());
+        assert!(rt2.channel.is_control_draining());
+        assert!(rt2.is_control_draining());
+
+        // Peer 2 sends a non-control prompt: must defer cleanly, NEVER terminate with ProtocolFatal.
+        let p2_frame = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/prompt\",\"params\":{\"text\":\"ok\"}}\n";
+        rt2.actions_buf.push(DriverAction::WriteStdin {
+            bytes: p2_frame.to_vec(),
+            is_control_reply: false,
+        });
+        rt2.process_actions(&sess2, &mgr.reg, &assign_lock);
+        assert_eq!(
+            rt2.pending_stdin_writes.len(),
+            1,
+            "peer 2 must defer non-control write during peer 1 control drain"
+        );
+        let log2_mid = String::from_utf8_lossy(&sess2.log.lock().unwrap().tail(16384)).into_owned();
+        assert!(
+            !log2_mid.contains("write_refused"),
+            "healthy sibling peer 2 must not hit write_refused: {log2_mid}"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while rt1.has_pending_stdin_writes() || rt2.has_pending_stdin_writes() {
+            rt1.flush_pending_stdin_writes(&sess1, &mgr.reg);
+            rt2.flush_pending_stdin_writes(&sess2, &mgr.reg);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "shared control drain did not complete"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!rt2.is_control_draining());
+        let log2_end = String::from_utf8_lossy(&sess2.log.lock().unwrap().tail(16384)).into_owned();
+        assert!(
+            !log2_end.contains("write_refused"),
+            "peer 2 must stay healthy after drain: {log2_end}"
+        );
+        pool.shutdown_and_join();
+        drop(mgr);
         let _ = std::fs::remove_dir_all(&home);
     }
 }

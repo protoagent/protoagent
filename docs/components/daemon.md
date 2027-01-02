@@ -53,7 +53,8 @@ in create/ensure/fork is under `Manager::spawn_lock`.
 
 | Thread | Responsibility | Budget |
 |---|---|---|
-| `out-mux-<k>` (lazily-started pool, `clamp(cores, 2, 4)`) | multiplexes non-blocking PTY/pipe reads across sessions round-robin via `nix::poll::poll` + wake pipe (`reader.rs`) → log + screen + hub (under log lock) → extractor; non-blocking EOF exit wait (`PendingExit`) | 8KB read buffer, 64KB per-turn budget per session; one `Arc<[u8]>` per read, shared across subscribers |
+| `out-mux-<k>` (lazily-started pool, `clamp(cores, 2, 4)`) | multiplexes non-blocking PTY/pipe reads across sessions round-robin via `nix::poll::poll` + wake pipe (`reader.rs`) → log + screen + hub (under log lock) → extractor; also drains `MultiplexedPeer` inbound frames; non-blocking EOF exit wait (`PendingExit`) | 8KB read buffer, 64KB per-turn budget per session; one `Arc<[u8]>` per read, shared across subscribers |
+| `mux-peer` (single, from first `multiplex = true` ACP session) | multiplexes shared ACP/RPC server OS processes keyed by `MultiplexKey` (`channel.rs`): strict LF `LineSplitter`, `"s{seq}:{id}"` JSON-RPC ID remapping, single-handshake `initialize` caching/coalescing with timeout/detach retirement & serialized `initialized`, permanent root routes + 1024-entry child LRU (warning Notice on eviction) + companion/Codex child routing, bounded unbound notification buffering, fail-closed request/notification isolation, sideband `Notice`/`Stderr` delivery, `DrainingExit` post-exit drain, `ExitsState` crash fanout, and `IDLE_SERVER_TTL` (60 s) process-group shutdown | 8KB read buffer, 64KB per-turn budget per server; 8 MiB high / 6 MiB low progress-gated backpressure (pauses with 2+ peers while a slow peer is actively draining; 1 s multi-peer / 30 s sole-peer stall eviction), 16 MiB hard per-peer cap; 128/256 KiB sideband; 256/1 MiB/30 s unbound notifications; 128 in-flight remapped IDs & server requests per peer |
 | `input-mux` (single, from first input) | multiplexes queued input writes across all sessions' non-blocking PTYs / stdin pipes via `nix::poll::poll` (`input.rs`); one agent that does not read its input never stalls others | queue `MAX_QUEUED_INPUT` (4 MB) per session; `reserve_up_to` keeps upper 2 MB for control/RPC replies (`STDIN_USER_SOFT_LIMIT`); tracks `stalled_since` |
 | `discover-<name>` (per session without id) | discover agent session id → sessions.json + assignment file | while running (500ms/2s/5s backoff) |
 | `reaper` (single) | blocking `waitpid(-1)`; ECHILD → sleep 500ms | exit code → `exits`; leader exited → SIGTERM to group, after 1s SIGKILL; ZOMBIES=0 |
@@ -120,6 +121,69 @@ preserving Codex's existing PTY + `notify` fallback when `headless = false`. The
   upper `2 MiB` of `MAX_QUEUED_INPUT = 4 MiB` for control/RPC replies (preserving the empty-queue
   bypass for single large frames). `MuxEntry::stalled_since` tracks `WouldBlock` duration; the
   watchdog triggers `DriverMailbox::request_shutdown()` past `STDIN_STALL_TIMEOUT_MS = 30_000`.
+- **Shared `SessionChannel::MultiplexedPeer(SharedServerHandle)` (`channel.rs`):** Opt-in per
+  profile via `[acp] multiplex = true` (default `false` keeps `DedicatedPipe`).
+  `SharedServerPool` shares one sandboxed pipe child (spawned via `PtyChild::spawn_pipes_with_sandbox`,
+  never `spawn_own`) only across sessions with an identical `MultiplexKey` (`profile`,
+  `transport`, `command`, `cwd`, `read_only_workdir`, domain-separated SHA-256
+  `sandbox_policy_hash` including configured `sandbox_writable`/`sandbox_env`/`ro_mounts`/`deny_paths`,
+  and domain-separated SHA-256 `env_hash` excluding per-session `PROTOAGENT_SESSION`). Any
+  mismatch spawns a separate OS process. Outbound JSON-RPC request IDs are remapped to
+  `"s{seq}:{local_id}"` (split on the first `:` so spoofed IDs like `"s2:1"` become
+  `"s1:s2:1"`) while restoring exact original numeric/string `Value` IDs on reply. The
+  connection-scoped `initialize` handshake runs once per shared server (`InitCacheState`,
+  default `DEFAULT_INIT_HANDSHAKE_TIMEOUT = 10 s` or profile `handshake_timeout_ms`): concurrent
+  callers coalesce, warm re-attaches replay the cached `result`, duplicate
+  `initialized`/`notifications/initialized` notifications are suppressed while `initialized_gate`
+  and the authoritative `InitializedSendState::Sending` barrier in both pre-check and commit of
+  `write_stdin` prevent concurrent `thread/start` batches from overtaking `initialized`, send
+  failures notify orphaned `InFlight` waiters with `-32000`, error responses reset to
+  `NotStarted`, and timeout or last-waiter detach retires the uninitialized server so retries spawn
+  a fresh PID.
+  Server-to-client requests fail closed with `-32000` when unroutable or over cap (`128`);
+  cross-session replies, duplicate reply IDs within one batch, and outbound notifications naming
+  unowned or foreign `sessionId`/`threadId` values are rejected atomically with `PermissionDenied`.
+  Each peer keeps permanent root session/thread routes (cap `16`, never evicted by child churn)
+  separate from its `1024`-entry child/subagent LRU (refreshed on each routed frame, emitting a
+  warning `CanonicalEvent::Notice` on eviction); companion child `sessionId`/`threadId` fields
+  alongside `parentSessionId`/`parentThreadId` and Codex `collabAgentToolCall` links
+  (`params.item.receiverThreadIds`, `params.item.agentThreadId`, `params.item.agentsStates` keys)
+  bind as child routes (transitively flushing queued unbound child frames in strict arrival-order
+  FIFO and marking them detached when their parent peer detaches). The Codex bare child `threadId`
+  sole-peer fallback
+  applies only when no other peer has ever attached to that server (`total_peers_attached == 1`)
+  and no detached open RPC is in flight.
+  Malformed frames are ignored without crashing siblings; oversized lines (`> 8 MiB`) propagate
+  as sideband `CanonicalEvent::Notice` warnings. Shared server stderr and per-session
+  `logs/<name>.stderr` (both lazily opened with `truncate(true)` and capped at `16 MiB` across
+  restarts) are written strictly off-shard on `"stderr-mux"`; `logs/mux-server-<id>.stderr` is
+  removed on server retirement, while `CanonicalEvent::Stderr` fans out to attached peers and
+  recent stderr is appended to crash disconnect notices (zero blocking fs I/O on `out-mux-<k>`).
+  Explicit-ID notifications arriving before `session/new` or `thread/start` reply are buffered in
+  a bounded unbound queue (`256` frames / `1 MiB` / `30 s` TTL) and flushed in FIFO order before
+  the binding response — never leaked to a sole surviving ACP sibling. On peer detach, ambiguous
+  unbound frames received before any remaining peer's earliest in-flight open RPC (or all unbound
+  frames when none is open) are purged. Detached peers' late RPC responses clear
+  `detached_open_wire_ids`, record their result IDs in `detached_session_ids`, and purge any
+  buffered unbound frames. Per-peer inbound queues are raw `VecDeque<u8>` buffers with no
+  frame-count cap: `8 MiB` high-water / `6 MiB` low-water backpressure pauses shared stdout
+  `POLLIN` when sole-attached or while a multi-peer consumer is actively draining (with a `50 ms`
+  initial drain grace when first crossing `8 MiB`), so large bursts complete cleanly even with
+  siblings attached; a multi-peer consumer making zero drain progress for `1 s` (vs `30 s`
+  sole-peer) or crossing `16 MiB` is detached alone while preserving all already-accepted frames
+  before `Disconnected` so healthy siblings are never starved.
+  Shared `control_drain_active` and sibling backpressure flags on `SharedServer` cause healthy
+  siblings to defer non-control writes in FIFO order during large control drains rather than
+  terminating with `ProtocolFatal`. On leader exit, `DrainingExit` drains buffered stdout in
+  bounded turns before `finish_server_exit` (`5 s` cap enforced unconditionally to prevent
+  busy-spin / `50 ms` `WouldBlock` grace). Detaching one session preserves siblings and
+  auto-replies `-32000` to its unanswered server requests; when zero sessions remain, the server
+  stays warm until `IDLE_SERVER_TTL = 60s` and then shuts down cleanly, terminating and
+  force-killing surviving process-group / session grandchildren on both idle shutdown and
+  `stop_all_servers()` (even when the leader exited cleanly on `close_input()`). Shared-process
+  crashes and stdin stall terminations fan out via the unified `reaper` / `ExitsState` to every
+  attached session (ending in-progress turns cleanly with `TurnErrorKind::ProtocolFatal` and
+  flushing `WireRing` off-shard on non-zero exit).
 - **Crash-consistent `BlobStore` (`blobs.rs`):** Stores content-addressed blobs under
   `<logs_dir>/<session>.blobs/<sha256>` via unique temp file + `sync_data` + atomic `rename`.
   Enforces strict session-name and lowercase-hex SHA-256 allowlists, `MAX_BLOB_PUT_RAW_BYTES = 2 MiB`,
