@@ -61,10 +61,8 @@ its lessons wait for a human merge but already apply.
 
 ## Lessons
 
-- Listing: `gh pr list` with `files`/`comments`/`commits` for 50 PRs exceeds the GraphQL
-  node limit. List `number,title,headRefName,createdAt`, then `gh pr view <n>` for the rest.
-- A PR waiting for a human (`.claude/skills/`, `.protoagent/hooks/`) that got new commits after
-  your comment: check it still touches those paths and skip it without a new comment.
+- Listing: `gh pr list` with `files`/`comments`/`commits` hits GraphQL node limits; list `number,title,headRefName,createdAt`, then `gh pr view <n>`.
+- Human-only PR (`.claude/skills/`, `.protoagent/hooks/`, `scripts/arch-check.sh`) with new commits: if it still touches those paths, skip without a new comment.
 - A PR that trims what a reply or snapshot carries (a cap, a filter): grep every reader of that
   field and check readers that filter it by a sub-key (per pipeline, per node) or count it.
 - A PR that moves work out of a lock (a reservation, two holds): grep every other holder of
@@ -98,4 +96,5 @@ its lessons wait for a human merge but already apply.
   means no retest.
 - A PR that shows a state derived from a transcript: check its fixture against a real one. #943 took a
   `tool_result` as the end of a subagent; a background `Agent` gets one at launch.
-- New `protoagent_sys::IS_MACOS` UI layout branches need `&& !cfg!(test)` (matching `main.rs:16`) so they do not alter snapshot tests on macOS; compare `macos-latest` snapshot failures against `origin/main` before blaming the PR (#978).
+- New `IS_MACOS` UI branches need `&& !cfg!(test)` (`main.rs:16`); compare `macos-latest` snapshot failures vs `origin/main` (#978).
+- Rebased PRs: diff against `origin/main` for conflict-resolution leftovers (#1008 re-added `registered_pid = Some(shared_pid)` in #1004's `mux_handle` branch, passing tests).
