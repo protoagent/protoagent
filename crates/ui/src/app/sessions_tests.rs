@@ -101,6 +101,7 @@ fn move_dialog_takes_the_plan_and_the_failure() {
         branch: String::new(),
         dirty: false,
         bytes: 0,
+        ..Default::default()
     };
     let _ = app.handle_sessions(SessionMsg::MovePlanned(
         session.clone(),

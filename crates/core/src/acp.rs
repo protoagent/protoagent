@@ -302,7 +302,9 @@ pub fn normalize_capabilities(init_result: &Value) -> SessionCapabilities {
         caps_obj["elicitation"].is_object() || get_bool(caps_obj, "elicitation", "elicitation");
 
     SessionCapabilities {
-        can_steer: get_bool(caps_obj, "steering", "steering"),
+        can_steer: get_bool(caps_obj, "steering", "steering")
+            || init_result["_meta"]["steering"]["supported"].as_bool() == Some(true)
+            || caps_obj["_meta"]["steering"]["supported"].as_bool() == Some(true),
         can_fork,
         can_resume,
         can_list,

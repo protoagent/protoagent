@@ -1191,3 +1191,34 @@ fn session_prompt_or_fallback_sends_legacy_line_when_unsupported_or_old() {
     h2.join().expect("mock unsup");
     let _ = std::fs::remove_file(&sock2);
 }
+
+#[test]
+fn move_plan_handoff_fallback_wire_compat() {
+    use protoagent_protocol::MovePlan;
+
+    let native = MovePlan {
+        agent_session_id: "sid-1".into(),
+        remote: "git@example.com:o/r.git".into(),
+        branch: "pa/fix".into(),
+        dirty: false,
+        bytes: 42,
+        handoff_fallback: false,
+    };
+    let native_json = serde_json::to_value(&native).expect("serialize native MovePlan");
+    assert!(
+        native_json.get("handoff_fallback").is_none(),
+        "handoff_fallback=false must be omitted for wire compatibility"
+    );
+    let legacy: MovePlan =
+        serde_json::from_value(native_json).expect("deserialize legacy MovePlan");
+    assert!(!legacy.handoff_fallback);
+
+    let fallback = MovePlan {
+        handoff_fallback: true,
+        ..native
+    };
+    let fb_json = serde_json::to_value(&fallback).expect("serialize fallback MovePlan");
+    assert_eq!(fb_json["handoff_fallback"], serde_json::json!(true));
+    let decoded: MovePlan = serde_json::from_value(fb_json).expect("deserialize fallback MovePlan");
+    assert!(decoded.handoff_fallback);
+}

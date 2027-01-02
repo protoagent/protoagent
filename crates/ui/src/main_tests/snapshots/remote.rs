@@ -76,6 +76,7 @@ fn move_dialog() {
         branch: "pa/pr-review-loop".into(),
         dirty: true,
         bytes: 0,
+        ..Default::default()
     };
     let dest = Some("/home/mike/projects/cancore/meta".to_string());
     let _ = app.update(Msg::Session(SessionMsg::MovePlanned(

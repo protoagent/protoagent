@@ -205,18 +205,31 @@ across NAT.
 
 ### Session Move
 
-A Claude or `agy` (`AgentCaps::movable`) session moves from a node to this machine:
+A Claude or `agy` (`AgentCaps::movable`) session moves natively from a node to this machine, while
+sessions whose source or target lacks a native conversation store (ACP profiles, `codex`, `opencode`,
+or missing native files) fall back to a bounded `PortableHandoff` (`handoff.md` + referenced
+`blobs/`):
 `protoagent move <name> --from <node>`, or in the UI via
 "Move to…" in the session `⋯` menu (when at least one more node exists): a dialog picks the target node and project on it (dialog and progress — SPEC 4.10). Daemons do not talk to each other; the client ferries the bytes
 (`core::client::moves::move_session`, `move_*` requests in `protocol.md`).
 
-1. `move_plan` on source: worktree branch, `origin`, whether checkout is dirty, conversation size.
+1. `move_plan` on source: worktree branch, `origin`, whether checkout is dirty, conversation (or
+   handoff + referenced blobs) size, and `handoff_fallback` when moving without a native store.
    The local project is matched by the same `origin` among recents (`project_for_remote`; GitHub by
    `owner/repo`, otherwise by URL), or `--dest` if not found.
 2. `move_export`: session is stopped; dirty worktree → `git add -A` and commit
    `WIP: moved to <to>` (`--no-verify`, unsigned); branch → `git bundle` on top of `origin`;
-   for Claude — transcript and subagents folder, for `agy` — snapshot of `conversations/<id>.db` via
-   `VACUUM INTO`, `brain/<id>/` directory, and metadata row from `conversation_summaries.db`.
+   for native stores: Claude transcript and subagents folder, or `agy` snapshot of
+   `conversations/<id>.db` via `VACUUM INTO`, `brain/<id>/`, and metadata row from
+   `conversation_summaries.db`. For fallback moves: bounded `handoff.md` (`16 KiB`, raw
+   `ThoughtDelta` / `Item::Thinking` / `thinking` stripped, monotonic section unwrapping with
+   bijective `## ` escaping across repeated moves, prior deliverable (kept ahead of newer output
+   while it fits, dropped first on overflow), failure, and blob carry-over, dynamic budget applied
+   by rendered size only on overflow, deliverable/failure/PTY tails
+   preserved, strict `a.headless` separation between fail-closed structured JSONL and direct
+   ANSI-stripped PTY tails, git status/stat captured before the WIP commit) and SHA-256-verified
+   referenced files under `blobs/` (up to `8 MiB`, matching `MAX_LINE_BYTES`, with unexportable
+   refs omitted from `handoff.md`).
 3. Package files in 2 MB chunks, deflate-compressed (fast level) and base64-encoded:
    `move_read_packed` on source → `move_write_packed` on target; if both support it, the compressed chunk
    is forwarded as-is. A daemon without `move_read_packed` capability falls back to legacy 512 KB `move_read`/`move_write`.
@@ -226,16 +239,20 @@ A Claude or `agy` (`AgentCaps::movable`) session moves from a node to this machi
    and import (fetch origin, branch, worktree, conversation, start) steps.
 4. `move_import` on target: missing commits via `git fetch origin` (non-interactive, no password prompt),
    branch created from bundle under the same name (git rejects if it already exists here with different commits or
-   is checked out), new worktree at `<repo>-wt/<slug>`, conversation unpacked into the agent's store
-   (for Claude — directory of the new cwd, for `agy` — `conversations/<id>.db`, `brain/<id>/`, and upsert into
-   `conversation_summaries.db` with updated `workspace_uris`),
-   assignment created with a new id (name, `agent_session_id`, args, role, title preserved), started via resume.
+   is checked out), new worktree at `<repo>-wt/<slug>`. For native packages on a matching native
+   target, the conversation is unpacked into the agent's store and resumed with its existing
+   `agent_session_id`. For `handoff_fallback` packages (or native packages landing on a target
+   without a matching native `MoveBundle`), `handoff.md` and `blobs/` are validated (no symlinks,
+   size bounds up to `8 MiB`, SHA-256 verification), imported blobs trigger `BlobStore::gc` with
+   the target session pinned, native `convo/` fallback reads the line-aligned tail of the single
+   main `agy`/Claude transcript (excluding `subagents/` and sidechain records), `agent_session_id`
+   is cleared, and a fresh target session is started seeded with the handoff prompt.
 5. Source assignment gets `moved_to: <this machine's name>`; it stays stopped with
    its worktree. Start on the source node clears the marker. The UI hides such assignments from lists under
    History ("moved to <name>"), like closed ones; Open there resumes it.
 
-Limitations: profiles with `AgentCaps::movable` (Claude and `agy`); a session without a worktree
-moves only the conversation, leaving code and uncommitted edits on the node; pipeline steps do not
+Limitations: `shell`, `sh`, and unpromptable generic profiles without `[acp]` cannot move; a session without a worktree
+moves only the conversation or handoff, leaving code and uncommitted edits on the node; pipeline steps do not
 move (they can run on a node, next section); moving back to a node where the branch is still checked out in the old worktree is rejected by git.
 Failure after step 2: the source session is stopped but unmarked; Start resumes it.
 

@@ -80,7 +80,25 @@ to `<workdir>/.env.proto`, keys validated as `[A-Z_][A-Z0-9_]*`, values never lo
 `SessionPrompt` is routed to `Manager::session_prompt` (enqueuing onto the session's
 `DriverMailbox`, returning `ERR_BUSY` when full). `BlobPut` and `BlobGet` are dispatched onto the
 `"rpc-io"` worker pool (`is_fast_request == false`) via `Manager::blob_put` / `Manager::blob_get`,
-backed by `BlobStore` (`blobs.rs`).
+backed by `BlobStore` (`blobs.rs`). Cross-node `MoveSession` (`moves.rs`) preserves native
+`MoveBundle` export/import for `claude` and `agy` when their native store exists, and falls back to
+a bounded `PortableHandoff` (`handoff.md`, `16 KiB` export / `64 KiB` import cap, raw
+`ThoughtDelta` / `Item::Thinking` / `thinking` stripped) plus SHA-256-verified referenced session
+`blobs/` (up to `8 MiB`, matching `MAX_LINE_BYTES`) when the source or target lacks a native store.
+Fallback moves unwrap previously seeded handoff prompts monotonically (`Goal` -> `Constraints` ->
+`Deliverable` -> `Changes` -> `Last Failure` -> `Blobs`) with bijective `## ` body-line escaping
+so embedded Markdown headings never corrupt sections, carry prior deliverable (ahead of newer
+output while it fits, dropped first on overflow), failure, and blob sections at lower priority,
+apply goal/follow-up budgets (by rendered size including escape bytes) only when the full
+handoff exceeds `16 KiB` (setting `truncated = true`), keep deliverable/failure/PTY tails, branch
+strictly on `a.headless` (structured JSONL fail-closed for headless logs and `convo/` transcripts;
+direct ANSI-stripped tail text for non-headless PTY sessions including JSON snippets and
+interactive ACP profiles), omit missing blob refs before rendering `handoff.md`, run
+`BlobStore::gc` on import (pinning the target session), and read `agy`/Claude native main
+transcripts line-aligned from the tail while excluding subagent and sidechain records. Fallback
+imports clear `agent_session_id` and seed a fresh target session prompt.
+`MovePlan::handoff_fallback` uses `#[serde(default, skip_serializing_if)]` so native move wire
+payloads stay unchanged.
 
 ## ACP/RPC Driver Runtime (Wave 1A & 1B)
 

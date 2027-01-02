@@ -735,4 +735,77 @@ required_mcp_transports = ["http"]
             && i.message.contains("stdio-only")
             && i.message.contains("http")));
     }
+
+    #[test]
+    fn generic_acp_profiles_preflight_mcp_and_auth_hints() {
+        let profiles: Vec<Profile> = ["cline", "vibe", "goose", "copilot", "auggie", "qwen"]
+            .into_iter()
+            .map(|n| Profile::builtin(n).expect("builtin generic ACP profile"))
+            .collect();
+        let p = super::super::spec::parse_with_profiles(
+            r#"
+name = "generic-acp-pf"
+[[step]]
+id = "cline-mcp"
+agent = "cline"
+required_mcp_transports = ["stdio"]
+
+[[step]]
+id = "vibe-sse"
+agent = "vibe"
+required_mcp_transports = ["stdio", "sse"]
+
+[[step]]
+id = "goose-sse"
+agent = "goose"
+required_mcp_transports = ["http", "sse"]
+
+[[step]]
+id = "copilot-all"
+agent = "copilot"
+required_mcp_transports = ["stdio", "http", "sse"]
+
+[[step]]
+id = "auggie-all"
+agent = "auggie"
+required_mcp_transports = ["stdio", "http", "sse"]
+
+[[step]]
+id = "qwen-all"
+agent = "qwen"
+required_mcp_transports = ["stdio", "http", "sse"]
+"#,
+            &[],
+            &profiles,
+        )
+        .expect("parse");
+
+        let issues = check_pipeline_with(&p, &[], &profiles, |_| true, |_| None, |_| false);
+        assert!(issues.iter().any(|i| i.step == "cline-mcp"
+            && i.level == PreflightLevel::Error
+            && i.message.contains("drops mcpServers")));
+        assert!(issues.iter().any(|i| i.step == "vibe-sse"
+            && i.level == PreflightLevel::Error
+            && i.message.contains("sse")));
+        assert!(issues.iter().any(|i| i.step == "goose-sse"
+            && i.level == PreflightLevel::Error
+            && i.message.contains("sse")));
+        assert!(!issues.iter().any(|i| matches!(
+            i.step.as_str(),
+            "copilot-all" | "auggie-all" | "qwen-all"
+        ) && i.level == PreflightLevel::Error));
+        for (step, hint) in [
+            ("vibe-sse", "vibe"),
+            ("goose-sse", "goose configure"),
+            ("qwen-all", "qwen --auth-type=openai"),
+        ] {
+            assert!(
+                issues.iter().any(|i| i.step == step
+                    && i.level == PreflightLevel::Warning
+                    && i.message.contains("Login needed")
+                    && i.message.contains(hint)),
+                "missing Login needed ({hint}) for {step}: {issues:?}"
+            );
+        }
+    }
 }

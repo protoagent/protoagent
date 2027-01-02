@@ -208,6 +208,136 @@ enable_fs_callbacks = false
 enable_terminal_callbacks = false
 "#;
 
+/// Cline CLI (native ACP). Upstream `--hooks-dir` / `CLINE_HOOKS_DIR` is unread in 3.0.77, so PTY
+/// hooks stay disabled; `mcpServers` is silently dropped in `session/new`, and one-shot CLI
+/// defaults to yolo unless `--auto-approve false` is passed.
+pub const CLINE_TOML: &str = r#"
+name = "cline"
+description = "Cline CLI (ACP)"
+family = "acp"
+launch = "cline"
+sandbox_writable = [".cline"]
+
+[detect]
+kind = "none"
+
+[acp]
+args = ["--acp"]
+non_bypass_args = ["--auto-approve", "false"]
+auth_hint = "cline auth"
+drops_mcp_servers = true
+enable_fs_callbacks = false
+enable_terminal_callbacks = false
+"#;
+
+/// Mistral Vibe CLI (native ACP via dedicated `vibe-acp` binary, ~4.2s cold start).
+pub const VIBE_TOML: &str = r#"
+name = "vibe"
+description = "Mistral Vibe CLI (ACP)"
+family = "acp"
+launch = "vibe-acp"
+sandbox_writable = [".vibe"]
+sandbox_env = ["MISTRAL_API_KEY"]
+
+[detect]
+kind = "none"
+
+[acp]
+args = []
+handshake_timeout_ms = 15000
+auth_hint = "vibe"
+supported_mcp_transports = ["stdio", "http"]
+enable_fs_callbacks = false
+enable_terminal_callbacks = false
+"#;
+
+/// Block Goose CLI (native ACP via standalone `goose-acp` binary, ~1ms startup).
+pub const GOOSE_TOML: &str = r#"
+name = "goose"
+description = "Block Goose CLI (ACP)"
+family = "acp"
+launch = "goose-acp"
+sandbox_writable = [".config/goose"]
+sandbox_env = ["GOOSE_PROVIDER", "GOOSE_MODEL"]
+
+[detect]
+kind = "none"
+
+[acp]
+args = []
+auth_hint = "goose configure"
+supported_mcp_transports = ["stdio", "http"]
+enable_fs_callbacks = false
+enable_terminal_callbacks = false
+
+[[acp.auth_matchers]]
+code = -32603
+contains = "GOOSE_PROVIDER"
+"#;
+
+/// GitHub Copilot CLI (native ACP).
+pub const COPILOT_TOML: &str = r#"
+name = "copilot"
+description = "GitHub Copilot CLI (ACP)"
+family = "acp"
+launch = "copilot"
+sandbox_writable = [".copilot"]
+
+[detect]
+kind = "none"
+
+[acp]
+args = ["--acp"]
+steering_method = "_session/steering"
+auth_hint = "copilot login"
+supported_mcp_transports = ["stdio", "http", "sse"]
+enable_fs_callbacks = false
+enable_terminal_callbacks = false
+
+[acp.client_meta."github.com/copilot"]
+events = ["assistant.turn_start", "assistant.idle", "session.idle"]
+"#;
+
+/// Auggie CLI (native ACP).
+pub const AUGGIE_TOML: &str = r#"
+name = "auggie"
+description = "Auggie CLI (ACP)"
+family = "acp"
+launch = "auggie"
+sandbox_writable = [".augment"]
+
+[detect]
+kind = "none"
+
+[acp]
+args = ["--acp"]
+auth_hint = "auggie auth login"
+supported_mcp_transports = ["stdio", "http", "sse"]
+enable_fs_callbacks = false
+enable_terminal_callbacks = false
+"#;
+
+/// Qwen Code CLI (native ACP via `--acp` flag, not subcommand).
+pub const QWEN_TOML: &str = r#"
+name = "qwen"
+description = "Qwen Code CLI (ACP)"
+family = "acp"
+launch = "qwen"
+sandbox_writable = [".qwen"]
+sandbox_env = ["OPENAI_API_KEY", "DASHSCOPE_API_KEY"]
+
+[detect]
+kind = "none"
+
+[acp]
+args = ["--acp"]
+auth_hint = "qwen --auth-type=openai"
+supported_mcp_transports = ["stdio", "http", "sse"]
+client_meta = { "qwen.structuredQuestions" = true }
+enable_fs_callbacks = false
+enable_terminal_callbacks = false
+"#;
+
 /// OpenAI Codex CLI. Conversations are stored as rollout JSONL files under
 /// `~/.codex/sessions/YYYY/MM/DD/rollout-<timestamp>-<id>.jsonl`.
 pub const CODEX_TOML: &str = r#"
@@ -254,8 +384,9 @@ kind = "none"
 "#;
 
 /// Profiles that exist without any `agents.d` file.
-pub const BUILTIN: [&str; 9] = [
-    "claude", "agy", "codex", "opencode", "gemini", "kimi", "cursor", "shell", "sh",
+pub const BUILTIN: [&str; 15] = [
+    "claude", "agy", "codex", "opencode", "gemini", "kimi", "cursor", "cline", "vibe", "goose",
+    "copilot", "auggie", "qwen", "shell", "sh",
 ];
 
 /// Whether a user may pick this profile for a session or a role: `sh` only runs pipeline steps.
@@ -288,6 +419,12 @@ impl Profile {
             "gemini" => GEMINI_TOML,
             "kimi" => KIMI_TOML,
             "cursor" => CURSOR_TOML,
+            "cline" => CLINE_TOML,
+            "vibe" => VIBE_TOML,
+            "goose" => GOOSE_TOML,
+            "copilot" => COPILOT_TOML,
+            "auggie" => AUGGIE_TOML,
+            "qwen" => QWEN_TOML,
             "shell" => SHELL_TOML,
             "sh" => SH_TOML,
             _ => return None,
@@ -751,5 +888,139 @@ kind = "none"
         assert!(!acp.enable_terminal_callbacks);
         assert!(codex.launch.contains("{codex_hooks}"));
         assert!(codex.resume.contains("codex resume {session_id}"));
+    }
+
+    #[test]
+    fn generic_acp_profiles_match_dossiers_and_defaults() {
+        let generic = ["cline", "vibe", "goose", "copilot", "auggie", "qwen"];
+        assert_eq!(BUILTIN.len(), 15);
+        for name in generic {
+            assert!(BUILTIN.contains(&name), "{name} missing from BUILTIN");
+            let prof = Profile::builtin(name).expect("builtin generic ACP profile");
+            prof.validate().expect("profile validates");
+            assert_eq!(
+                prof.family,
+                Some(crate::agent::AgentKind::Acp),
+                "{name}: family must be Acp"
+            );
+            assert!(pickable(&prof), "{name}: must be pickable");
+            let acp = prof.acp.as_ref().expect("acp config present");
+            assert_eq!(
+                acp.transport,
+                protoagent_protocol::agent::HeadlessTransport::Acp,
+                "{name}: transport must be Acp"
+            );
+            assert!(
+                !acp.enable_fs_callbacks,
+                "{name}: enable_fs_callbacks must fail closed"
+            );
+            assert!(
+                !acp.enable_terminal_callbacks,
+                "{name}: enable_terminal_callbacks must fail closed"
+            );
+            assert!(acp.auth_hint.is_some(), "{name}: auth_hint should be set");
+        }
+
+        let cline = Profile::builtin("cline").expect("cline");
+        assert_eq!(cline.launch, "cline");
+        assert!(!cline.launch.contains("--hooks-dir"));
+        assert!(!cline.launch.contains("{hooks}"));
+        assert!(!cline.launch.contains("CLINE_HOOKS_DIR"));
+        assert_eq!(cline.sandbox_writable, vec![".cline"]);
+        assert!(cline.sandbox_env.is_empty());
+        let cline_acp = cline.acp.as_ref().expect("cline acp");
+        assert_eq!(cline_acp.args, vec!["--acp"]);
+        assert_eq!(cline_acp.non_bypass_args, vec!["--auto-approve", "false"]);
+        assert!(cline_acp.drops_mcp_servers);
+        assert_eq!(cline_acp.auth_hint.as_deref(), Some("cline auth"));
+
+        let vibe = Profile::builtin("vibe").expect("vibe");
+        assert_eq!(vibe.launch, "vibe-acp");
+        assert_eq!(vibe.sandbox_writable, vec![".vibe"]);
+        assert_eq!(vibe.sandbox_env, vec!["MISTRAL_API_KEY"]);
+        let vibe_acp = vibe.acp.as_ref().expect("vibe acp");
+        assert!(vibe_acp.args.is_empty());
+        assert_eq!(vibe_acp.handshake_timeout_ms, 15_000);
+        assert_eq!(
+            vibe_acp.supported_mcp_transports.as_deref(),
+            Some(&["stdio".to_string(), "http".to_string()][..])
+        );
+
+        let goose = Profile::builtin("goose").expect("goose");
+        assert_eq!(goose.launch, "goose-acp");
+        assert_eq!(goose.sandbox_writable, vec![".config/goose"]);
+        assert_eq!(goose.sandbox_env, vec!["GOOSE_PROVIDER", "GOOSE_MODEL"]);
+        let goose_acp = goose.acp.as_ref().expect("goose acp");
+        assert!(goose_acp.args.is_empty());
+        assert_eq!(goose_acp.auth_hint.as_deref(), Some("goose configure"));
+        assert_eq!(goose_acp.auth_matchers.len(), 1);
+        assert_eq!(goose_acp.auth_matchers[0].code, -32603);
+        assert_eq!(
+            goose_acp.auth_matchers[0].contains.as_deref(),
+            Some("GOOSE_PROVIDER")
+        );
+        assert_eq!(
+            goose_acp.supported_mcp_transports.as_deref(),
+            Some(&["stdio".to_string(), "http".to_string()][..])
+        );
+
+        let copilot = Profile::builtin("copilot").expect("copilot");
+        assert_eq!(copilot.launch, "copilot");
+        assert_eq!(copilot.sandbox_writable, vec![".copilot"]);
+        assert!(copilot.sandbox_env.is_empty());
+        let copilot_acp = copilot.acp.as_ref().expect("copilot acp");
+        assert_eq!(copilot_acp.args, vec!["--acp"]);
+        assert_eq!(
+            copilot_acp.steering_method.as_deref(),
+            Some("_session/steering")
+        );
+        assert_eq!(
+            copilot_acp.supported_mcp_transports.as_deref(),
+            Some(&["stdio".to_string(), "http".to_string(), "sse".to_string()][..])
+        );
+        let cp_meta = copilot_acp
+            .client_meta
+            .as_ref()
+            .expect("copilot client_meta");
+        assert!(cp_meta["github.com/copilot"]
+            .get("approveReadOnlyShellCommands")
+            .is_none());
+        assert_eq!(
+            cp_meta["github.com/copilot"]["events"],
+            serde_json::json!(["assistant.turn_start", "assistant.idle", "session.idle"])
+        );
+
+        let auggie = Profile::builtin("auggie").expect("auggie");
+        assert_eq!(auggie.launch, "auggie");
+        assert_eq!(auggie.sandbox_writable, vec![".augment"]);
+        assert!(auggie.sandbox_env.is_empty());
+        let auggie_acp = auggie.acp.as_ref().expect("auggie acp");
+        assert_eq!(auggie_acp.args, vec!["--acp"]);
+        assert_eq!(
+            auggie_acp.supported_mcp_transports.as_deref(),
+            Some(&["stdio".to_string(), "http".to_string(), "sse".to_string()][..])
+        );
+
+        let qwen = Profile::builtin("qwen").expect("qwen");
+        assert_eq!(qwen.launch, "qwen");
+        assert_eq!(qwen.sandbox_writable, vec![".qwen"]);
+        assert_eq!(
+            qwen.sandbox_env,
+            vec!["OPENAI_API_KEY", "DASHSCOPE_API_KEY"]
+        );
+        let qwen_acp = qwen.acp.as_ref().expect("qwen acp");
+        assert_eq!(qwen_acp.args, vec!["--acp"]);
+        assert_eq!(
+            qwen_acp
+                .client_meta
+                .as_ref()
+                .and_then(|m| m.get("qwen.structuredQuestions"))
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            qwen_acp.supported_mcp_transports.as_deref(),
+            Some(&["stdio".to_string(), "http".to_string(), "sse".to_string()][..])
+        );
     }
 }

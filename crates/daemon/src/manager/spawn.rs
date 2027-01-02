@@ -857,7 +857,7 @@ fn build_acp_command(
             {
                 continue;
             }
-            if arg == "--yolo" {
+            if arg == "--yolo" && acp.bypass_args.iter().any(|b| b == "--auto") {
                 parts.push(quote_if_needed(arg));
             }
         }
@@ -1027,6 +1027,45 @@ mod tests {
         };
         let (_, cmd, _) = build_command(&custom, "", None, Some(&a), |_| false).unwrap();
         assert_eq!(cmd, wrapped(&custom, "/opt/custom/cursor-agent acp"));
+    }
+
+    #[test]
+    fn generic_acp_profiles_build_acp_argv_without_foreign_flags() {
+        let foreign = vec![
+            "--model".to_string(),
+            "some-model".to_string(),
+            "--effort".to_string(),
+            "high".to_string(),
+            "--yolo".to_string(),
+        ];
+        let cases = [
+            ("cline", "cline --acp --auto-approve false", foreign.clone()),
+            (
+                "cline",
+                "cline --acp",
+                vec!["--dangerously-skip-permissions".to_string()],
+            ),
+            ("vibe", "vibe-acp", foreign.clone()),
+            ("goose", "goose-acp", foreign.clone()),
+            ("copilot", "copilot --acp", foreign.clone()),
+            ("auggie", "auggie --acp", foreign.clone()),
+            ("qwen", "qwen --acp", foreign),
+            // Kimi keeps its documented `--yolo` distinction alongside `--auto`.
+            ("kimi", "kimi acp --yolo", vec!["--yolo".to_string()]),
+        ];
+        for (name, expected, args) in cases {
+            let p = Profile::builtin(name).expect("builtin ACP profile");
+            let a = Assignment {
+                agent: name.into(),
+                headless: true,
+                args,
+                prompt: "hello".into(),
+                ..Default::default()
+            };
+            let (_, cmd, first) = build_command(&p, "", None, Some(&a), |_| false).unwrap();
+            assert_eq!(cmd, wrapped(&p, expected), "profile {name}");
+            assert_eq!(first.as_deref(), Some("hello"));
+        }
     }
 
     #[test]

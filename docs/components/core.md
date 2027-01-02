@@ -51,7 +51,7 @@ read `Store` and mutate via `core::client::daemon`.
 ## Agent profiles (TOML, layers)
 
 ```
-builtin (in binary: claude, agy, codex, opencode, shell, sh)
+builtin (in binary: claude, agy, codex, opencode, gemini, kimi, cursor, cline, vibe, goose, copilot, auggie, qwen, shell, sh)
   ← ~/.protoagent/agents.d/*.toml
   ← <dir>/.protoagent/agents.d/*.toml
 ```
@@ -81,6 +81,15 @@ detect `agy` via `conversation_summaries.db`). `codex` — OpenAI Codex CLI (`la
 after flags and `--`; effort is passed as `-c model_reasoning_effort=<v>`). `shell` — user's login shell (`exec "${SHELL:-/bin/sh}" -l`, detect `none`, restart
 opens a new shell). `sh` — only pipeline command steps (`sh -c`), cannot be picked for a session or
 role (`profiles::pickable`).
+
+Generic/Community ACP built-in profiles (`family = "acp"`, `detect.kind = "none"`,
+`enable_fs_callbacks = false`, `enable_terminal_callbacks = false` by default): `cline`
+(`cline --acp`, `non_bypass_args = ["--auto-approve", "false"]`, `drops_mcp_servers = true`,
+PTY hooks intentionally omitted because `CLINE_HOOKS_DIR` is unread in `3.0.77`), `vibe`
+(`vibe-acp`, `handshake_timeout_ms = 15000`, `stdio`/`http` MCP), `goose` (`goose-acp`,
+`-32603` + `GOOSE_PROVIDER` auth matcher, `stdio`/`http` MCP), `copilot` (`copilot --acp`,
+`_session/steering`, `github.com/copilot` event opt-in), `auggie` (`auggie --acp`), and `qwen`
+(`qwen --acp` flag, `qwen.structuredQuestions` client meta).
 
 Merge semantics: the home layer replaces a profile with the same name completely (or adds a
 new one). The project layer (untrusted repository) cannot override commands of a known

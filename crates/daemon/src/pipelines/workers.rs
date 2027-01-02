@@ -534,6 +534,7 @@ fn build_handoff_opts(run_dir: &Path, exec_dir: &Path, max_bytes: usize) -> Hand
         constraints: Vec::new(),
         git_status_short: git_status_short.filter(|s| !s.is_empty()),
         git_diff_stat: git_diff_stat.filter(|s| !s.is_empty()),
+        keep_deliverable_tail: false,
     }
 }
 
