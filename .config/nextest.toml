@@ -1,0 +1,26 @@
+# Workspace configuration for cargo-nextest.
+
+[[profile.default.overrides]]
+# `inv_runaway_cpu` spawns `available_parallelism()` infinite busy-loops and asserts CPU share
+# (>25%) and echo RTT (<2s); run it alone so concurrent tests neither starve it nor miss latency
+# budgets.
+filter = 'package(=protoagent-daemon) & binary(=inv_runaway_cpu)'
+threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
+# Bare `cargo nextest run --workspace` (without `PROTOAGENT_TEST_SKIP_DAEMON_BUILD=1`) may invoke
+# `cargo build -p protoagent-daemon` inside `crates/cli/tests/cli.rs::daemon_bin()`; run `cli`
+# exclusively by default so it cannot unlink/relink `target/debug/protoagentd` concurrently with
+# `protoagent-daemon` tests.
+filter = 'package(=protoagent-cli) & binary(=cli)'
+threads-required = "num-test-threads"
+
+[profile.ci]
+# Do not mask flaky tests with automatic retries.
+retries = 0
+
+[[profile.ci.overrides]]
+# `.github/workflows/ci.yml` and `scripts/ci.sh` set `PROTOAGENT_TEST_SKIP_DAEMON_BUILD=1` after
+# building the workspace, so `cli` tests never rebuild `protoagentd` and can run in parallel.
+filter = 'package(=protoagent-cli) & binary(=cli)'
+threads-required = 1

@@ -245,7 +245,12 @@ kind = "none"
         .unwrap()
         .write(b"before\n")
         .unwrap();
-    std::thread::sleep(Duration::from_millis(300));
+    let keep = manager.reg.get("keep").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !String::from_utf8_lossy(&keep.log.lock().unwrap().tail(4096)).contains("got:before") {
+        assert!(Instant::now() < deadline, "no reply before shutdown");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     // stopped by the user → do not resume on next start
     manager.stop("user-stopped").unwrap();
     std::thread::sleep(Duration::from_millis(100));
@@ -325,8 +330,14 @@ kind = "none"
     manager2
         .fork("f1", "forky", &wd, "orig-123", BTreeMap::new())
         .unwrap();
-    std::thread::sleep(Duration::from_millis(300));
     let s = manager2.reg.get("f1").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline
+        && !String::from_utf8_lossy(&s.log.lock().unwrap().tail(4096))
+            .contains("forked-from-orig-123")
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(
         String::from_utf8_lossy(&s.log.lock().unwrap().tail(4096)).contains("forked-from-orig-123"),
         "fork template with source conversation id"

@@ -2,3 +2,30 @@
 # note on every build; it goes away once iced moves to a newer wgpu.
 [future-incompat-report]
 frequency = "never"
+
+# Optional build-speed configuration (commented out intentionally).
+# Cargo config cannot conditionally test whether `mold` or `sccache` is installed, so enabling
+# them here would break fresh Linux hosts that lack those binaries. Put the snippets you use in
+# `~/.cargo/config.toml` so they apply across all git worktrees without dirtying the repo.
+# macOS keeps Apple's default linker (`ld_prime`). See `docs/WORKFLOW.md` for full setup details.
+#
+# Linux fast linker (`mold`):
+#   One-shot env var:
+#     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+#
+# [target.x86_64-unknown-linux-gnu]
+# # linker = "clang" # Needed on older distros with GCC < 12.1 (which does not recognize -fuse-ld=mold)
+# rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+#
+# [target.aarch64-unknown-linux-gnu]
+# # linker = "clang" # Needed on older distros with GCC < 12.1
+# rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+#
+# Shared compiler cache across parallel worktrees (`sccache`):
+#   Disable incremental compilation so sccache can cache compiler outputs (use `[build] incremental = false`,
+#   `[profile.dev] incremental = false`, or `CARGO_INCREMENTAL=0` — note `[env] CARGO_INCREMENTAL` only
+#   applies to child processes, not Cargo itself).
+#
+# [build]
+# rustc-wrapper = "sccache"
+# incremental = false
