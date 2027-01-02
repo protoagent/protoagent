@@ -31,6 +31,89 @@ fn pane_head_tagged() {
     );
 }
 
+/// Exited terminal pane headers (Variant C): stopped with SIGINT, stopped cleanly, failed with
+/// SIGKILL, and failed with exit code 1 stacked at 680px width.
+#[test]
+fn pane_head_exited() {
+    let mut app = live(Screen::Terminal);
+    let (p, _) = busiest(&app);
+    let finished_at = "2026-11-11T10:34:58+00:00";
+    let cases = [
+        (
+            "exited-sigint",
+            "Fix auth middleware",
+            protoagent_protocol::Status::Stopped,
+            "stopped",
+            -2,
+        ),
+        (
+            "exited-clean",
+            "Review PR #412",
+            protoagent_protocol::Status::Stopped,
+            "stopped",
+            0,
+        ),
+        (
+            "exited-sigkill",
+            "Build workspace",
+            protoagent_protocol::Status::Failed,
+            "failed",
+            -9,
+        ),
+        (
+            "exited-code1",
+            "Run integration suite",
+            protoagent_protocol::Status::Failed,
+            "failed",
+            1,
+        ),
+    ];
+    let mut keys = Vec::with_capacity(cases.len());
+    for (id, name, status, conn_status, code) in cases {
+        let key = p.session(id);
+        if let Some(st) = app.states.get_mut(&p) {
+            st.assignments.push(protoagent_core::store::Assignment {
+                id: id.into(),
+                name: name.into(),
+                agent: "claude".into(),
+                ..Default::default()
+            });
+        }
+        if let Some(node) = app.nodes.get_mut(&NodeId::local()) {
+            let ds = std::sync::Arc::make_mut(&mut node.live.daemon_status);
+            ds.retain(|i| i.name != id);
+            ds.push(protoagent_protocol::SessionInfo {
+                name: id.into(),
+                assignment_id: Some(id.into()),
+                status,
+                exit_code: code,
+                finished_at: finished_at.into(),
+                ..Default::default()
+            });
+        }
+        let mut t = workspace::TermScreen::new(p.clone(), key.clone());
+        t.conn = termworker::Conn::Exited {
+            status: conn_status.into(),
+            code,
+        };
+        app.ws.terms.insert(key.clone(), t);
+        keys.push(key);
+    }
+    if let Some(node) = app.nodes.get(&NodeId::local()) {
+        let ds = node.live.daemon_status.clone();
+        if let Some(st) = app.states.get_mut(&p) {
+            st.daemon_status = ds;
+        }
+    }
+    let rows = iced::widget::column(keys.iter().map(|k| views::terminal::pane_head(&app, k)))
+        .spacing(theme::SP2);
+    let content = iced::widget::container(rows)
+        .width(iced::Length::Fill)
+        .height(iced::Length::Fill)
+        .style(|_| protoagent_ui_lib::components::surface(theme::DEPTH, theme::DEPTH, 0.0));
+    check_el("pane-head-exited", (680.0, 216.0), content.into());
+}
+
 fn rich_feed_screen() -> workspace::TermScreen {
     let mut t = workspace::TermScreen::new(ProjectKey::local("/p"), SessionKey::local("s1"));
     let edit = r###"{"type":"system","subtype":"init","model":"claude-sonnet-5-5","permissionMode":"default","slash_commands":["compact","clear","review","plan","cost","help"],"skills":["design","rust-engineer"]}

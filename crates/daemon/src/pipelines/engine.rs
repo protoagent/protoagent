@@ -299,8 +299,11 @@ impl Engine {
                 for (i, a) in running {
                     // a step on another node has no session here: its node brings it back
                     let info = self.m.reg.get(&a).map(|s| s.snapshot());
-                    // `load_persisted` marks sessions that were running Stopped with -1
-                    if info.is_ok_and(|i| i.status == Status::Stopped && i.exit_code == -1) {
+                    // `load_persisted` marks sessions that were running Stopped with EXIT_UNKNOWN
+                    if info.is_ok_and(|i| {
+                        i.status == Status::Stopped
+                            && i.exit_code == protoagent_protocol::EXIT_UNKNOWN
+                    }) {
                         if let Err(e) = self.m.assignment_open(&wd, &a) {
                             dwarn!("engine", "reopen {a}: {e:#}");
                         }

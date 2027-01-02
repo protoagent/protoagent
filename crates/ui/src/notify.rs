@@ -18,6 +18,17 @@ pub struct Note {
     pub what: String,
 }
 
+/// Formats a `Status::Failed` notification detail using a POSIX-universal signal name when known.
+fn format_failed_note(exit_code: i32) -> String {
+    if let Some(sig) = protoagent_protocol::exit_signal_name(exit_code) {
+        format!("failed ({sig})")
+    } else if exit_code < protoagent_protocol::EXIT_UNKNOWN {
+        format!("failed (signal {})", exit_code.unsigned_abs())
+    } else {
+        format!("failed (exit {exit_code})")
+    }
+}
+
 /// Diffs the session list against what was seen. Sessions seen for the first time (UI start,
 /// daemon reconnect) only set the baseline, so existing state never notifies.
 pub fn transitions(seen: &mut HashMap<String, Seen>, sessions: &[SessionInfo]) -> Vec<Note> {
@@ -43,9 +54,9 @@ pub fn transitions(seen: &mut HashMap<String, Seen>, sessions: &[SessionInfo]) -
         if prev.status != s.status {
             match s.status {
                 Status::Stopped if s.exit_code == 0 => notes.push(note("finished".into())),
-                // the daemon marks a nonzero exit Stopped only when the user stopped it
+                // the daemon marks a nonzero exit Stopped on user stop or interactive PTY SIGINT
                 Status::Stopped => {}
-                Status::Failed => notes.push(note(format!("failed (exit {})", s.exit_code))),
+                Status::Failed => notes.push(note(format_failed_note(s.exit_code))),
                 Status::Running | Status::Restarting => {}
             }
             prev.status = s.status;
@@ -121,9 +132,42 @@ mod tests {
         ];
         assert_eq!(
             names(&transitions(&mut seen, &done)),
-            ["ok: finished", "oom: failed (exit 137)"]
+            ["ok: finished", "oom: failed (SIGKILL)"]
         );
         assert!(transitions(&mut seen, &done).is_empty());
+    }
+
+    #[test]
+    fn signal_failures_format_names_and_sigint_stopped_is_silent() {
+        let mut seen = HashMap::new();
+        transitions(
+            &mut seen,
+            &[
+                info("kill", Status::Running, 0),
+                info("unk", Status::Running, 0),
+                info("sentinel", Status::Running, 0),
+                info("code", Status::Running, 0),
+                info("ctrlc-neg", Status::Running, 0),
+                info("ctrlc-pos", Status::Running, 0),
+            ],
+        );
+        let done = [
+            info("kill", Status::Failed, -9),
+            info("unk", Status::Failed, -42),
+            info("sentinel", Status::Failed, -1),
+            info("code", Status::Failed, 1),
+            info("ctrlc-neg", Status::Stopped, -2),
+            info("ctrlc-pos", Status::Stopped, 130),
+        ];
+        assert_eq!(
+            names(&transitions(&mut seen, &done)),
+            [
+                "kill: failed (SIGKILL)",
+                "unk: failed (signal 42)",
+                "sentinel: failed (exit -1)",
+                "code: failed (exit 1)",
+            ]
+        );
     }
 
     #[test]

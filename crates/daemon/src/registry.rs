@@ -658,7 +658,8 @@ impl Session {
             return;
         }
         let user_stopped = self.user_stopped.load(Ordering::SeqCst);
-        let status = if user_stopped || exit_code == 0 {
+        let interactive_sigint = !self.headless && protoagent_protocol::is_sigint_exit(exit_code);
+        let status = if user_stopped || exit_code == 0 || interactive_sigint {
             Status::Stopped
         } else {
             Status::Failed
@@ -2061,5 +2062,78 @@ mod tests {
         reg.unwatch_exit(30);
         reg.record_exit(30, 0);
         assert_eq!(hits.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn finalize_with_treats_interactive_pty_sigint_as_stopped_and_preserves_exit_code() {
+        let dir = std::env::temp_dir().join(format!("pa-fin-sigint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_session = |name: &str, headless: bool, user_stopped: bool| {
+            let info = SessionInfo {
+                name: name.into(),
+                workdir: dir.display().to_string(),
+                status: Status::Running,
+                ..Default::default()
+            };
+            let s = Session {
+                headless,
+                ..Session::new(name, "shell", "sh", info, None, &dir)
+            };
+            s.user_stopped.store(user_stopped, Ordering::SeqCst);
+            s
+        };
+
+        // Interactive PTY: SIGINT (-2, 130) resolves to Stopped while keeping raw exit_code.
+        for code in [-2, 130] {
+            let s = make_session(&format!("pty-sigint-{code}"), false, false);
+            let mut seen_status = None;
+            s.finalize_with(code, |st| seen_status = Some(st));
+            assert_eq!(seen_status, Some(Status::Stopped), "pty code {code}");
+            let snap = s.snapshot();
+            assert_eq!(snap.status, Status::Stopped, "pty code {code}");
+            assert_eq!(snap.exit_code, code, "raw exit_code preserved");
+        }
+
+        // Interactive PTY: other signals and non-zero exits stay Failed with raw exit_code.
+        for code in [-9, 137, -15, 143, -11, 1] {
+            let s = make_session(&format!("pty-fail-{code}"), false, false);
+            let mut seen_status = None;
+            s.finalize_with(code, |st| seen_status = Some(st));
+            assert_eq!(seen_status, Some(Status::Failed), "pty fail code {code}");
+            let snap = s.snapshot();
+            assert_eq!(snap.status, Status::Failed, "pty fail code {code}");
+            assert_eq!(snap.exit_code, code, "raw exit_code preserved");
+        }
+
+        // Headless: SIGINT without user_stopped stays Failed; with user_stopped becomes Stopped.
+        for code in [-2, 130] {
+            let s = make_session(&format!("hl-fail-{code}"), true, false);
+            let mut seen_status = None;
+            s.finalize_with(code, |st| seen_status = Some(st));
+            assert_eq!(seen_status, Some(Status::Failed), "headless code {code}");
+            let snap = s.snapshot();
+            assert_eq!(snap.status, Status::Failed, "headless code {code}");
+            assert_eq!(snap.exit_code, code, "raw exit_code preserved");
+
+            let s_user = make_session(&format!("hl-stop-{code}"), true, true);
+            let mut seen_user = None;
+            s_user.finalize_with(code, |st| seen_user = Some(st));
+            assert_eq!(
+                seen_user,
+                Some(Status::Stopped),
+                "headless user_stopped code {code}"
+            );
+            let snap_user = s_user.snapshot();
+            assert_eq!(
+                snap_user.status,
+                Status::Stopped,
+                "headless user_stopped code {code}"
+            );
+            assert_eq!(snap_user.exit_code, code, "raw exit_code preserved");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

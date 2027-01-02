@@ -318,6 +318,39 @@ mod tests {
                 false,
                 Stopped,
             ),
+            // interactive PTY SIGINT (-2 / 130) arrives as Stopped: not an error
+            (
+                Some(SessionInfo {
+                    exit_code: -2,
+                    ..info(Status::Stopped, "")
+                }),
+                false,
+                Stopped,
+            ),
+            (
+                Some(SessionInfo {
+                    exit_code: 130,
+                    ..info(Status::Stopped, "")
+                }),
+                false,
+                Stopped,
+            ),
+            (
+                Some(SessionInfo {
+                    exit_code: -2,
+                    ..info(Status::Stopped, "")
+                }),
+                true,
+                Stopped,
+            ),
+            (
+                Some(SessionInfo {
+                    exit_code: 130,
+                    ..info(Status::Stopped, "")
+                }),
+                true,
+                Stopped,
+            ),
             (Some(info(Status::Failed, "")), false, Error),
             (Some(info(Status::Failed, w)), true, Error),
             (None, false, Stopped),
@@ -401,6 +434,24 @@ mod tests {
             ids(&s, &BTreeMap::new()),
             ["w-old", "w-new", "w-unknown", "err", "ready"]
         );
+        // Stopped sessions from interactive PTY SIGINT (-2 / 130) never enter needs_me.
+        let sigint_neg = SessionInfo {
+            name: "ctrlc-neg".into(),
+            status: Status::Stopped,
+            exit_code: -2,
+            ..Default::default()
+        };
+        let sigint_pos = SessionInfo {
+            name: "ctrlc-pos".into(),
+            status: Status::Stopped,
+            exit_code: 130,
+            ..Default::default()
+        };
+        let sigint_states = [
+            ("ctrlc-neg", session_state(Some(&sigint_neg), false), "t1"),
+            ("ctrlc-pos", session_state(Some(&sigint_pos), true), "t2"),
+        ];
+        assert!(ids(&sigint_states, &BTreeMap::new()).is_empty());
     }
 
     #[test]

@@ -45,8 +45,9 @@ Synchronized output (DEC 2026): BSU…ESU applied atomically; without ESU — di
    geometry when `TailEnd` arrives unfocused or non-owning)
 3. next — live stream. Disconnect → reconnect after 1.5s with cursor (catch-up tail); `Gap`
    (fell behind / log rotated) → `TermShared` is recreated, snapshot arrives
-4. agent exited → header "press any key to resume": key → ensure → resume;
-   session deleted → pane closes automatically
+4. agent exited → `stopped` shows quiet `Resume` button (`"Resume session (or press any key)"`
+   tooltip) and typing any key resumes (`ensure` → resume); `failed` shows `Read-only` + primary
+   `Restart`; session deleted → pane closes automatically
 
 ## Input
 

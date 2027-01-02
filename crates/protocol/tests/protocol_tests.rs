@@ -1276,3 +1276,95 @@ fn health_runtime_metrics_wire_shape_and_backcompat() {
     let roundtrip: Health = serde_json::from_value(val).expect("deserialize full health");
     assert_eq!(roundtrip.runtime, Some(metrics));
 }
+
+#[test]
+fn is_sigint_exit_matches_negative_and_posix_codes() {
+    use protoagent_protocol::is_sigint_exit;
+
+    assert!(is_sigint_exit(-2));
+    assert!(is_sigint_exit(130));
+    for code in [0, 1, 2, -1, -9, -15, 129, 137, 143, i32::MIN, i32::MAX] {
+        assert!(!is_sigint_exit(code), "unexpected SIGINT match for {code}");
+    }
+}
+
+#[test]
+fn exit_signal_name_maps_universal_posix_signals_only() {
+    use protoagent_protocol::{exit_signal_name, EXIT_UNKNOWN};
+
+    let universal = [
+        (1, "SIGHUP"),
+        (2, "SIGINT"),
+        (3, "SIGQUIT"),
+        (4, "SIGILL"),
+        (6, "SIGABRT"),
+        (8, "SIGFPE"),
+        (9, "SIGKILL"),
+        (11, "SIGSEGV"),
+        (13, "SIGPIPE"),
+        (14, "SIGALRM"),
+        (15, "SIGTERM"),
+    ];
+    for (sig, name) in universal {
+        if sig >= 2 {
+            assert_eq!(exit_signal_name(-sig), Some(name), "neg -{sig}");
+        }
+        assert_eq!(
+            exit_signal_name(128 + sig),
+            Some(name),
+            "posix {}",
+            128 + sig
+        );
+    }
+    assert_eq!(exit_signal_name(-1), None, "sentinel -1 is not SIGHUP");
+    assert_eq!(exit_signal_name(EXIT_UNKNOWN), None);
+    for unknown in [
+        -1,
+        -5,
+        -7,
+        -10,
+        -12,
+        -16,
+        -99,
+        i32::MIN,
+        133,
+        135,
+        138,
+        140,
+        0,
+        1,
+        127,
+        128,
+        144,
+        255,
+        i32::MAX,
+    ] {
+        assert_eq!(exit_signal_name(unknown), None, "code {unknown}");
+    }
+}
+
+#[test]
+fn format_exit_reason_handles_signals_unknown_negative_and_numeric_codes() {
+    use protoagent_protocol::format_exit_reason;
+
+    assert_eq!(format_exit_reason(-1), "-1");
+    assert_eq!(format_exit_reason(129), "SIGHUP");
+    assert_eq!(format_exit_reason(-2), "SIGINT");
+    assert_eq!(format_exit_reason(130), "SIGINT");
+    assert_eq!(format_exit_reason(-9), "SIGKILL");
+    assert_eq!(format_exit_reason(137), "SIGKILL");
+    assert_eq!(format_exit_reason(-11), "SIGSEGV");
+    assert_eq!(format_exit_reason(139), "SIGSEGV");
+    assert_eq!(format_exit_reason(-15), "SIGTERM");
+    assert_eq!(format_exit_reason(143), "SIGTERM");
+    assert_eq!(format_exit_reason(-5), "signal 5");
+    assert_eq!(format_exit_reason(-42), "signal 42");
+    assert_eq!(format_exit_reason(i32::MIN), "signal 2147483648");
+    assert_eq!(format_exit_reason(0), "0");
+    assert_eq!(format_exit_reason(1), "1");
+    assert_eq!(format_exit_reason(101), "101");
+    assert_eq!(format_exit_reason(128), "128");
+    assert_eq!(format_exit_reason(133), "133");
+    assert_eq!(format_exit_reason(144), "144");
+    assert_eq!(format_exit_reason(255), "255");
+}
