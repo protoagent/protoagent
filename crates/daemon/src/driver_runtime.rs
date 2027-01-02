@@ -1671,6 +1671,10 @@ impl DriverRuntime {
             self.pending_close_stdin = false;
             self.control_drain_active = false;
             self.driver.on_shutdown(&mut self.actions_buf);
+            // Stdout is already at EOF, so writing `session/cancel` to stdin would hit EPIPE.
+            // Retain `CloseStdin` and any non-stdin cleanup actions emitted by `on_shutdown`.
+            self.actions_buf
+                .retain(|a| !matches!(a, DriverAction::WriteStdin { .. }));
             self.process_actions(session, reg, assign_lock);
         }
         self.channel.detach();
@@ -2601,11 +2605,19 @@ impl DriverRuntime {
                         });
                     }
                     Err(e) => {
-                        dwarn!(
-                            "daemon",
-                            "{}: driver stdin write failed (control=true): {e}",
-                            session.name
-                        );
+                        if self.shutdown_done && e.kind() == std::io::ErrorKind::BrokenPipe {
+                            ddebug!(
+                                "daemon",
+                                "{}: driver stdin write failed during shutdown (control=true): {e}",
+                                session.name
+                            );
+                        } else {
+                            dwarn!(
+                                "daemon",
+                                "{}: driver stdin write failed (control=true): {e}",
+                                session.name
+                            );
+                        }
                     }
                 }
             } else {
@@ -6130,6 +6142,102 @@ for line in sys.stdin:
         assert_eq!(st.turn_fingerprints.len(), 1);
 
         session.child.lock().unwrap().as_ref().unwrap().kill();
+        drop(rt);
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn on_eof_drops_shutdown_stdin_writes_and_closes_stdin() {
+        struct ShutdownEmitDriver;
+        impl SessionDriver for ShutdownEmitDriver {
+            fn on_start(&mut self, _ctx: &StartContext, _out: &mut Vec<DriverAction>) {}
+            fn on_stdout(&mut self, _chunk: &[u8], _out: &mut Vec<DriverAction>) {}
+            fn on_tick(&mut self, _now_ms: u64, _out: &mut Vec<DriverAction>) {}
+            fn on_command(&mut self, _cmd: DriverCommand, _out: &mut Vec<DriverAction>) {}
+            fn on_host_reply(&mut self, _reply: HostReply, _out: &mut Vec<DriverAction>) {}
+            fn on_shutdown(&mut self, out: &mut Vec<DriverAction>) {
+                out.push(DriverAction::WriteStdin {
+                    bytes: b"{\"method\":\"session/cancel\",\"sentinel\":\"eof-cancel\"}\n"
+                        .to_vec(),
+                    is_control_reply: true,
+                });
+                out.push(DriverAction::EmitFeed {
+                    scope_id: None,
+                    event: CanonicalEvent::TextDelta {
+                        message_id: Some("m-eof".into()),
+                        text: "eof-cleanup".into(),
+                    },
+                });
+                out.push(DriverAction::CloseStdin);
+            }
+        }
+
+        let home = temp_home("eof-drop-stdin");
+        let reg = Registry::new(home.clone());
+        let child = PtyChild::spawn_pipes(
+            "sleep 10",
+            "/tmp",
+            &std::collections::BTreeMap::new(),
+            |_| {},
+        )
+        .unwrap();
+        let info = SessionInfo {
+            name: "s-eof".into(),
+            workdir: home.display().to_string(),
+            status: crate::registry::Status::Running,
+            pid: child.pid,
+            ..Default::default()
+        };
+        let session = Arc::new(Session {
+            headless: true,
+            ..Session::new(
+                "s-eof",
+                "acp",
+                "sleep 10",
+                info,
+                Some(Arc::clone(&child)),
+                &home,
+            )
+        });
+        let mailbox = Arc::new(DriverMailbox::new());
+        let mut rt = DriverRuntime::new(DriverRuntimeInit {
+            driver: Box::new(ShutdownEmitDriver),
+            channel: crate::channel::SessionChannel::DedicatedPipe(Arc::clone(&child)),
+            mailbox,
+            start_ctx: StartContext::default(),
+            policy_ctx: PolicyContext::default(),
+            pricing: PricingCatalog::default(),
+            max_usd: None,
+            model_name: "test".into(),
+            fs_workers: None,
+            fs_policy: None,
+            enable_terminal_callbacks: false,
+            sandbox_policy: None,
+            wire_log_path: None,
+        });
+        let assign_lock = AssignLocks::default();
+
+        rt.on_eof(&session, &reg, &assign_lock);
+        assert!(rt.is_shutdown_done());
+        let wire_joined: String = rt
+            .wire_ring
+            .frames()
+            .iter()
+            .map(|f| String::from_utf8_lossy(&f.payload).into_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !wire_joined.contains("eof-cancel"),
+            "on_eof must drop shutdown WriteStdin instead of writing to dead pipe: {wire_joined}"
+        );
+        let log_txt = String::from_utf8_lossy(&session.log.lock().unwrap().tail(4096)).into_owned();
+        assert!(
+            log_txt.contains("eof-cleanup"),
+            "non-stdin cleanup action emitted by on_shutdown must still run: {log_txt}"
+        );
+
+        child.kill();
         drop(rt);
         drop(reg);
         let _ = std::fs::remove_dir_all(&home);

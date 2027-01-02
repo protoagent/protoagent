@@ -427,7 +427,20 @@ fn confirmed_pipeline(home: &Path, job: &CreateStepJob) -> anyhow::Result<Pipeli
 const OUTPUT_TAIL_RAW_BYTES: usize = 256 * 1024;
 const FEEDBACK_TAIL_MAX_LINES: usize = 200;
 const FEEDBACK_TAIL_MAX_BYTES: usize = 16 * 1024;
-const STREAM_JSON_TYPES: &[&str] = &["stream_event", "assistant", "user", "system", "result"];
+const STREAM_JSON_TYPES: &[&str] = &[
+    "stream_event",
+    "assistant",
+    "user",
+    "system",
+    "result",
+    "tool_progress",
+    "tool_use_summary",
+    "control_request",
+    "control_response",
+    "control_cancel_request",
+    "rate_limit_event",
+    "auth_status",
+];
 
 fn drop_leading_partial_line(raw: &[u8]) -> &[u8] {
     if raw.len() == OUTPUT_TAIL_RAW_BYTES {
@@ -712,6 +725,25 @@ mod tests {
             "{\"error\":\"boom\"}\n",
         );
         assert_eq!(sanitize_feedback_tail(raw), "{\"error\":\"boom\"}");
+    }
+
+    #[test]
+    fn sanitize_feedback_tail_strips_tool_progress_and_control_events() {
+        let raw = concat!(
+            "{\"type\":\"tool_progress\",\"tool_use_id\":\"toolu_01\",\"tool_name\":\"Bash\",\"elapsed_time_seconds\":30,\"heartbeat\":true}\n",
+            "{\"type\":\"tool_use_summary\",\"summary\":\"ran tests\"}\n",
+            "{\"type\":\"control_request\",\"request_id\":\"r1\",\"request\":{}}\n",
+            "{\"type\":\"control_response\",\"response\":{}}\n",
+            "{\"type\":\"control_cancel_request\",\"request_id\":\"r1\"}\n",
+            "{\"type\":\"rate_limit_event\",\"info\":{}}\n",
+            "{\"type\":\"auth_status\",\"status\":\"ok\"}\n",
+            "error[E0308]: mismatched types\n",
+            "{\"error\":\"boom\"}\n",
+        );
+        assert_eq!(
+            sanitize_feedback_tail(raw),
+            "error[E0308]: mismatched types\n{\"error\":\"boom\"}"
+        );
     }
 
     #[test]
