@@ -1,13 +1,13 @@
 ---
 name: rust-engineer
-description: Writes, reviews, and debugs idiomatic Rust code for protoagent (Rust 2021, MSRV 1.89) with memory safety, zero-cost abstractions, and strict adherence to repo boundaries (sync core, std::thread + mio daemon, tokio strictly in crates/ui). Use when implementing, reviewing, or debugging Rust code, ownership/lifetimes, trait-based APIs, error handling, unsafe soundness, or performance in protoagent.
+description: Writes, reviews, and debugs idiomatic Rust code for protoagent (Rust 2021, MSRV 1.89) with memory safety, zero-cost abstractions, and strict adherence to repo boundaries (sync core, tokio strictly in crates/ui and the crates/daemon server/ network edge, dedicated std::thread pools for daemon core/reaper/RPC workers). Use when implementing, reviewing, or debugging Rust code, ownership/lifetimes, trait-based APIs, error handling, unsafe soundness, or performance in protoagent.
 license: MIT
 metadata:
   author: https://github.com/Jeffallan
   company: https://synergetic.solutions
   version: "1.1.0"
   domain: language
-  triggers: Rust, Cargo, ownership, borrowing, lifetimes, zero-cost abstractions, memory safety, systems programming, mio, unsafe
+  triggers: Rust, Cargo, ownership, borrowing, lifetimes, zero-cost abstractions, memory safety, systems programming, tokio, unsafe
   role: specialist
   scope: implementation
   output-format: code
@@ -26,9 +26,12 @@ Where generic Rust advice differs from these rules, `docs/ARCHITECTURE.md` and `
 
 - **Crate boundaries (`ARCH-01`):** `sys <- protocol <- core <- {daemon, cli, ui}`. Clients never
   depend on `daemon`. Enforced by `./scripts/arch-check.sh`.
-- **Concurrency (`ARCH-02`):** `core` is synchronous (no `tokio`); `daemon` uses `std::thread` +
-  a non-blocking `mio` event loop (`tokio::process` conflicts with the `waitpid(-1)` subreaper);
-  `tokio` stays strictly in `crates/ui`.
+- **Concurrency (`ARCH-02`):** `sys`/`protocol`/`core`/`cli` are synchronous (zero `tokio`);
+  `tokio` is allowed in `crates/ui` and narrowly at the `crates/daemon` network/transport edge
+  (`server/`, excluding `process`, `signal`, `fs`, and `full`). `tokio::process` conflicts with
+  the `waitpid(-1)` subreaper and `tokio::signal` with `signal-hook`; blocking disk/git/SQLite/PTY
+  work stays on dedicated `std::thread` pools and `worker_pool.rs`. Workspace Clippy sets
+  `await_holding_lock = "deny"` and `await_holding_invalid_type = "deny"`.
 - **OS isolation (`ARCH-03`):** `#[cfg(target_os)]` belongs in `crates/sys` (except ratcheted UI
   exceptions listed in `scripts/arch-check.sh` and `docs/components/macos.md`).
 - **UI daemon boundary:** UI opens daemon connections only through `crates/ui/src/daemon.rs`
@@ -71,7 +74,7 @@ Load detailed guidance based on context:
 | Ownership | `references/ownership.md` | Lifetimes, borrowing, smart pointers, `Pin`, `Cow` |
 | Traits | `references/traits.md` | Trait design, generics, associated types, `&'static dyn`, derive |
 | Error Handling | `references/error-handling.md` | `Result`, `Option`, `?`, `thiserror`, `anyhow` |
-| Async | `references/async.md` | **`crates/ui` only (`ARCH-02`)** — async/await, `tokio`, streams; never in `core`/`daemon`/`cli`/`protocol`/`sys` |
+| Async | `references/async.md` | **`crates/ui` and `crates/daemon` `server/` network edge only (`ARCH-02`)** — async/await, `tokio`, streams; never in `sys`/`protocol`/`core`/`cli` |
 | Testing | `references/testing.md` | Unit/integration tests, daemon invariants, UI snapshots, regression tests |
 
 ## Key Patterns with Examples
@@ -147,7 +150,8 @@ fn read_config(path: &std::path::Path) -> anyhow::Result<String> {
 ```rust
 use std::sync::{Arc, Mutex};
 
-// core / daemon: synchronous std::thread (+ mio event loop for daemon client sockets).
+// core / daemon worker threads: synchronous std::thread (`tokio` is restricted to `crates/ui`
+// and the `crates/daemon` `server/` network edge, with no locks held across `.await`).
 // lock().unwrap() stays: a poisoned mutex is a bug and the daemon is crash-only.
 fn bump_counter(counter: &Arc<Mutex<u64>>) {
     let shared = Arc::clone(counter);
@@ -194,7 +198,7 @@ env -u CLAUDE_CODE_SESSION_ID ./scripts/ci.sh
 - Write unit, integration, and regression tests (verify UI PNG snapshots and `wgpu` `--nocapture` when UI changes)
 
 ### MUST NOT DO
-- Introduce `tokio` outside `crates/ui` (`ARCH-02`)
+- Introduce `tokio` in `sys`/`protocol`/`core`/`cli`, or enable `process`/`signal`/`fs`/`full` in `crates/daemon` (`ARCH-02`)
 - Add `#[cfg(target_os)]` outside `crates/sys` (`ARCH-03`)
 - Open daemon connections in UI outside `crates/ui/src/daemon.rs`
 - Use non-lock `unwrap()` in non-test code (`lock().unwrap()` stays for crash-only mutexes; use `?`, defaults, or `expect("why it cannot fail")` elsewhere)
@@ -215,6 +219,6 @@ When implementing Rust features, provide:
 
 ## Knowledge Reference
 
-Rust 2021 (MSRV 1.89), Cargo, ownership/borrowing, lifetimes, traits, generics, `std::thread` + `mio` (daemon), `tokio` (`crates/ui` only), `Result`/`Option`, `thiserror`/`anyhow`, `serde`, `clippy`, `rustfmt`, `cargo test`, `unsafe` soundness
+Rust 2021 (MSRV 1.89), Cargo, ownership/borrowing, lifetimes, traits, generics, `std::thread` (core / daemon workers / reaper), `tokio` (`crates/ui` and `crates/daemon` `server/` network edge), `Result`/`Option`, `thiserror`/`anyhow`, `serde`, `clippy`, `rustfmt`, `cargo test`, `unsafe` soundness
 
 Adapted from [@jeffallan](https://github.com/jeffallan)'s `rust-engineer` skill for `protoagent`.

@@ -1,11 +1,14 @@
-# Async Programming in Rust (`crates/ui` Only)
+# Async Programming in Rust (`crates/ui` & `crates/daemon` `server/` Edge)
 
-> **Scope (`ARCH-02`):** In `protoagent`, `tokio` is **strictly limited to `crates/ui`**.
-> - `crates/core` is synchronous (no `tokio`).
-> - `crates/daemon` uses `std::thread` and a non-blocking `mio` event loop (`tokio::process`
->   conflicts with the `waitpid(-1)` subreaper loop).
-> - Never introduce `tokio` directly or transitively into `sys`, `protocol`, `core`, `daemon`,
->   or `cli`. `./scripts/arch-check.sh` enforces this rule.
+> **Scope (`ARCH-02`):** In `protoagent`, `tokio` is permitted only in `crates/ui` and narrowly at
+> the `crates/daemon` network/transport edge (`server/`, excluding `process`, `signal`, `fs`, and
+> `full`).
+> - `crates/sys`, `crates/protocol`, `crates/core`, and `crates/cli` are synchronous (zero `tokio`).
+> - `crates/daemon` keeps blocking disk/git/SQLite/PTY work, `reaper` (`waitpid(-1)`), and
+>   `signal-hook` off Tokio workers (`worker_pool.rs` and dedicated `std::thread` pools).
+> - Never hold `std::sync` or `lock_order::Ranked` guards (nor `ScreenGuard`) across `.await`
+>   (`await_holding_lock = "deny"`, `await_holding_invalid_type = "deny"`).
+> - `./scripts/arch-check.sh` and Clippy enforce these rules.
 
 ## Basic Async/Await (`crates/ui`)
 
@@ -262,7 +265,7 @@ async fn run_with_timeout<T>(
 
 ## Best Practices
 
-- Keep `tokio` strictly in `crates/ui` (`ARCH-02`); use `std::thread` + `mio` in `crates/daemon`
+- Keep `tokio` in `crates/ui` and the `crates/daemon` `server/` network edge only (without `process`/`signal`/`fs`/`full` in `daemon`, per `ARCH-02`); never introduce `tokio` in `sys`/`protocol`/`core`/`cli`
 - Use `tokio::task::spawn_blocking` (or a dedicated worker thread) for CPU-bound or blocking work;
   never block Tokio worker threads or the iced UI thread
 - Use `std::sync::Mutex` (with `.lock().unwrap()`) when the lock is not held across `.await`; use
