@@ -567,6 +567,20 @@ fn triggers_cmd(home: &Path, wd: &Path, cmd: &TriggersCmd) -> Result<()> {
 }
 
 /// `protoagent queue add|ls|pause|resume|rm`: manages local wave packs for `local_waves` triggers.
+fn wave_status_tag(st: &protoagent_core::pipeline::waves::WaveStatus) -> &'static str {
+    use protoagent_core::pipeline::waves::WaveStatus;
+    match st {
+        WaveStatus::Skipped => "skip",
+        WaveStatus::Pending => "pending",
+        WaveStatus::Running { waiting: true, .. } => "waiting",
+        WaveStatus::Running { waiting: false, .. } => "running",
+        WaveStatus::Paused { .. } => "paused",
+        WaveStatus::Done { .. } => "done",
+        WaveStatus::Failed { .. } => "failed",
+        WaveStatus::Aborted { .. } => "aborted",
+    }
+}
+
 fn queue_cmd(wd: &Path, dir: Option<&str>, cmd: &QueueCmd) -> Result<()> {
     use anyhow::Context;
     use protoagent_core::pipeline::{waves, Run};
@@ -700,18 +714,7 @@ fn queue_cmd(wd: &Path, dir: Option<&str>, cmd: &QueueCmd) -> Result<()> {
                 };
                 let summary: Vec<String> = waves::wave_statuses(p, &runs)
                     .into_iter()
-                    .map(|(n, st)| {
-                        let tag = match st {
-                            waves::WaveStatus::Skipped => "skip",
-                            waves::WaveStatus::Pending => "pending",
-                            waves::WaveStatus::Running { .. } => "running",
-                            waves::WaveStatus::Paused { .. } => "paused",
-                            waves::WaveStatus::Done { .. } => "done",
-                            waves::WaveStatus::Failed { .. } => "failed",
-                            waves::WaveStatus::Aborted { .. } => "aborted",
-                        };
-                        format!("{n}:{tag}")
-                    })
+                    .map(|(n, st)| format!("{n}:{}", wave_status_tag(&st)))
                     .collect();
                 println!(
                     "{:<24} {:>5} {:<8} {:<16} {}",
@@ -2036,5 +2039,50 @@ mod tests {
         assert!(doctor(&home, Some("s1"), true).is_ok());
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn wave_status_tag_formats_waiting_and_all_states() {
+        use protoagent_core::pipeline::waves::WaveStatus;
+        assert_eq!(wave_status_tag(&WaveStatus::Skipped), "skip");
+        assert_eq!(wave_status_tag(&WaveStatus::Pending), "pending");
+        assert_eq!(
+            wave_status_tag(&WaveStatus::Running {
+                run_id: "r1".into(),
+                waiting: true,
+            }),
+            "waiting"
+        );
+        assert_eq!(
+            wave_status_tag(&WaveStatus::Running {
+                run_id: "r1".into(),
+                waiting: false,
+            }),
+            "running"
+        );
+        assert_eq!(
+            wave_status_tag(&WaveStatus::Paused {
+                run_id: "r1".into(),
+            }),
+            "paused"
+        );
+        assert_eq!(
+            wave_status_tag(&WaveStatus::Done {
+                run_id: "r1".into(),
+            }),
+            "done"
+        );
+        assert_eq!(
+            wave_status_tag(&WaveStatus::Failed {
+                run_id: "r1".into(),
+            }),
+            "failed"
+        );
+        assert_eq!(
+            wave_status_tag(&WaveStatus::Aborted {
+                run_id: "r1".into(),
+            }),
+            "aborted"
+        );
     }
 }

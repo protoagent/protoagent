@@ -86,7 +86,9 @@ The format is in `core.md`, "Triggers".
 `local_waves` triggers without starting the daemon. Mutating subcommands (`add`, `pause`,
 `resume`, `rm`) are refused inside pipeline step sessions (`PROTOAGENT_CTL` is set). `add`
 validates the pack and preserves `enqueued_at` on repeat updates; `ls` performs a best-effort run
-lookup if a daemon is already running; `pause`/`resume` toggle the entry without losing state;
+lookup if a daemon is already running (showing `waiting`, and `"waiting": true` under `--json`, when
+a running wave has a step waiting on a human gate or permission prompt); `pause`/`resume` toggle the
+entry without losing state;
 `rm` removes only `queue.json` and leaves `spec.md` and `wave-*.md` intact.
 
 Exit codes: 0 ok, 1 operation error (`error: …` on stderr), 2 usage (clap).
