@@ -1222,3 +1222,57 @@ fn move_plan_handoff_fallback_wire_compat() {
     let decoded: MovePlan = serde_json::from_value(fb_json).expect("deserialize fallback MovePlan");
     assert!(decoded.handoff_fallback);
 }
+
+#[test]
+fn health_runtime_metrics_wire_shape_and_backcompat() {
+    use protoagent_protocol::{Health, RuntimeMetrics};
+
+    // Legacy Health JSON without `runtime` deserializes to None.
+    let old: Health = serde_json::from_str(
+        r#"{"pid":42,"budget_mode":"none","sessions":3,"zombies":0,"daemon_rss_kb":1024}"#,
+    )
+    .expect("legacy health");
+    assert_eq!(old.runtime, None);
+    let old_val = serde_json::to_value(&old).expect("serialize legacy health");
+    assert!(
+        old_val.get("runtime").is_none(),
+        "runtime: None must be omitted on the wire: {old_val}"
+    );
+
+    // Partial `runtime` object defaults missing fields to zero.
+    let partial: Health = serde_json::from_str(
+        r#"{"pid":42,"budget_mode":"none","sessions":3,"zombies":0,"daemon_rss_kb":1024,"runtime":{}}"#,
+    )
+    .expect("partial runtime");
+    assert_eq!(partial.runtime, Some(RuntimeMetrics::default()));
+
+    // Full RuntimeMetrics encodes all 7 fields and round-trips cleanly.
+    let metrics = RuntimeMetrics {
+        num_workers: 4,
+        num_alive_tasks: 12,
+        global_queue_depth: 2,
+        rpc_fast_queue_depth: 1,
+        rpc_fast_in_flight: 3,
+        rpc_io_queue_depth: 5,
+        rpc_io_in_flight: 6,
+    };
+    let full = Health {
+        runtime: Some(metrics.clone()),
+        ..old
+    };
+    let val = serde_json::to_value(&full).expect("serialize full health");
+    assert_eq!(
+        val["runtime"],
+        serde_json::json!({
+            "num_workers": 4,
+            "num_alive_tasks": 12,
+            "global_queue_depth": 2,
+            "rpc_fast_queue_depth": 1,
+            "rpc_fast_in_flight": 3,
+            "rpc_io_queue_depth": 5,
+            "rpc_io_in_flight": 6
+        })
+    );
+    let roundtrip: Health = serde_json::from_value(val).expect("deserialize full health");
+    assert_eq!(roundtrip.runtime, Some(metrics));
+}

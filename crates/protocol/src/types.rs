@@ -367,6 +367,32 @@ fn is_zero(v: &u64) -> bool {
     *v == 0
 }
 
+/// Stable Tokio network-edge runtime and RPC worker-pool metrics reported on [`Health::runtime`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeMetrics {
+    /// Number of Tokio network-edge worker threads (`Handle::metrics().num_workers()`).
+    #[serde(default)]
+    pub num_workers: usize,
+    /// Current number of alive tasks in the Tokio runtime (`Handle::metrics().num_alive_tasks()`).
+    #[serde(default)]
+    pub num_alive_tasks: usize,
+    /// Tasks pending in Tokio's global injection queue (`Handle::metrics().global_queue_depth()`).
+    #[serde(default)]
+    pub global_queue_depth: usize,
+    /// Jobs currently queued in the `rpc-fast` worker pool.
+    #[serde(default)]
+    pub rpc_fast_queue_depth: usize,
+    /// Jobs currently executing on `rpc-fast` worker threads.
+    #[serde(default)]
+    pub rpc_fast_in_flight: usize,
+    /// Jobs currently queued in the `rpc-io` worker pool.
+    #[serde(default)]
+    pub rpc_io_queue_depth: usize,
+    /// Jobs currently executing on `rpc-io` worker threads.
+    #[serde(default)]
+    pub rpc_io_in_flight: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Health {
     pub pid: i32,
@@ -377,6 +403,10 @@ pub struct Health {
     /// all work is halted (`Request::Halt`); false from a daemon that predates it
     #[serde(default)]
     pub halted: bool,
+    /// Stable Tokio network-edge runtime and RPC worker-pool metrics; `None` from older daemons
+    /// or direct `Registry::health()` calls outside a running server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<RuntimeMetrics>,
 }
 
 /// Subdirectories of one folder on a node (`Request::ListDirs`).

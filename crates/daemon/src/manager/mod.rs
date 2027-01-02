@@ -86,9 +86,14 @@ fn check_external_session(session_id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+static NEXT_WATCH_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Cached snapshot for `Request::WatchDelta` streams, shared across all delta watchers
 /// for a given `Registry::generation()`.
 pub struct WatchSnapshot {
+    /// Monotonic identity unique to each constructed snapshot (distinct even if two callers
+    /// observe the same `gen` while `watch_snapshot_cache` advances).
+    pub id: u64,
     pub gen: u64,
     pub sessions: Arc<Vec<SessionInfo>>,
     pub projects_gen: u64,
@@ -503,12 +508,12 @@ impl Manager {
     }
 
     /// The serialized `SessionsUpdate` as of generation `gen` (read before calling): built once
-    /// per generation however many clients watch. A later change bumps the generation, so a
-    /// list newer than its key is harmless.
+    /// per generation however many clients watch. Never overwrites a newer cached generation
+    /// with an older `gen`.
     pub fn watch_update(&self, gen: u64) -> Arc<[u8]> {
         let mut cache = self.watch_cache.lock().unwrap();
         if let Some((g, bytes)) = &*cache {
-            if *g == gen {
+            if *g >= gen {
                 return Arc::clone(bytes);
             }
         }
@@ -517,11 +522,14 @@ impl Manager {
             projects_gen: Some(self.reg.projects_gen()),
         };
         let bytes: Arc<[u8]> = serde_json::to_vec(&update).unwrap_or_default().into();
-        *cache = Some((gen, Arc::clone(&bytes)));
+        if cache.as_ref().is_none_or(|(g, _)| gen > *g) {
+            *cache = Some((gen, Arc::clone(&bytes)));
+        }
         bytes
     }
 
     /// Generation-cached snapshot and revision counters for `Request::WatchDelta` clients.
+    /// Never overwrites a newer cached generation with an older `gen`.
     pub fn watch_snapshot(&self, gen: u64) -> Arc<WatchSnapshot> {
         #[derive(serde::Serialize)]
         struct SnapshotRef<'a> {
@@ -537,7 +545,7 @@ impl Manager {
 
         let mut cache = self.watch_snapshot_cache.lock().unwrap();
         if let Some(snap) = &*cache {
-            if snap.gen == gen {
+            if snap.gen >= gen {
                 return Arc::clone(snap);
             }
         }
@@ -558,6 +566,7 @@ impl Manager {
         };
         let snapshot_bytes: Arc<[u8]> = serde_json::to_vec(&frame).unwrap_or_default().into();
         let snap = Arc::new(WatchSnapshot {
+            id: NEXT_WATCH_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed),
             gen,
             sessions,
             projects_gen,
@@ -567,7 +576,9 @@ impl Manager {
             linear_rev,
             snapshot_bytes,
         });
-        *cache = Some(Arc::clone(&snap));
+        if cache.as_ref().is_none_or(|c| gen > c.gen) {
+            *cache = Some(Arc::clone(&snap));
+        }
         snap
     }
 
@@ -1451,6 +1462,33 @@ mod tests {
         assert!(!Arc::ptr_eq(&a, &b));
         assert!(b.github_rev > a.github_rev);
         assert_eq!(b.linear_rev, a.linear_rev);
+        assert_ne!(a.id, b.id);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn watch_snapshot_does_not_overwrite_cache_backwards_and_assigns_unique_ids() {
+        let home = std::env::temp_dir().join(format!("pa-watch-mono-{}", std::process::id()));
+        let m = Manager::new(home.clone(), std::process::id() as i32);
+        let g0 = m.reg.generation();
+        m.reg.github_changed();
+        let g1 = m.reg.generation();
+        assert!(g1 > g0);
+
+        let newer = m.watch_snapshot(g1);
+        let older = m.watch_snapshot(g0);
+        assert!(Arc::ptr_eq(&newer, &older));
+        assert_eq!(older.gen, g1);
+
+        let u_newer = m.watch_update(g1);
+        let u_older = m.watch_update(g0);
+        assert!(Arc::ptr_eq(&u_newer, &u_older));
+
+        m.reg.linear_changed();
+        let g2 = m.reg.generation();
+        let newest = m.watch_snapshot(g2);
+        assert!(newest.id > newer.id);
+        assert_eq!(newest.gen, g2);
         let _ = std::fs::remove_dir_all(&home);
     }
 

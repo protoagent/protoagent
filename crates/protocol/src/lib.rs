@@ -45,11 +45,12 @@ pub use types::{
     FindFilesResult, GitFileDiffResult, GitFileStatus, GitLineChange, GitLineKind,
     GitRepoStatusResult, GithubHead, HandoffDeliverable, HandoffVerdict, Health, Hello, HelloAck,
     LinearItem, Machine, MoveFile, MovePackage, MovePlan, NewAssignment, NotifyKind,
-    ReplaceFilesResult, Response, RunVerb, ScreenLine, SearchFilesResult, Segment, SessionInfo,
-    SessionsUpdate, Status, StepPackage, StepPhase, StepReport, StorageEntry, StorageKind,
-    TermColor, WatchDeltaFrame, WatchRevisions, BLOB_PREVIEW_BYTES, ERR_BUSY, ERR_CONFLICT,
-    ERR_DENIED, ERR_NOT_FOUND, ERR_TOO_LARGE, ERR_UNSUPPORTED, ERR_UNTRUSTED, FIND_FILES_LIMIT,
-    GIT_DIFF_MAX_LINES, LIST_FILES_LIMIT, MAX_WRITE_FILE, READ_CHUNK, SEARCH_FILES_LIMIT,
+    ReplaceFilesResult, Response, RunVerb, RuntimeMetrics, ScreenLine, SearchFilesResult, Segment,
+    SessionInfo, SessionsUpdate, Status, StepPackage, StepPhase, StepReport, StorageEntry,
+    StorageKind, TermColor, WatchDeltaFrame, WatchRevisions, BLOB_PREVIEW_BYTES, ERR_BUSY,
+    ERR_CONFLICT, ERR_DENIED, ERR_NOT_FOUND, ERR_TOO_LARGE, ERR_UNSUPPORTED, ERR_UNTRUSTED,
+    FIND_FILES_LIMIT, GIT_DIFF_MAX_LINES, LIST_FILES_LIMIT, MAX_WRITE_FILE, READ_CHUNK,
+    SEARCH_FILES_LIMIT,
 };
 pub use wire::{
     foreign_session_vars, is_foreign_session_var, now_rfc3339, pack_chunk, read_frame,

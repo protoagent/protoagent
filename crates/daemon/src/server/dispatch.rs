@@ -12,7 +12,12 @@ use std::ops::ControlFlow;
 use std::sync::atomic::AtomicBool;
 
 /// One domain's handler: `Break` with the answer to a request it owns, `Continue` with any other.
-type Handler = fn(&Arc<Manager>, Request, &AtomicBool) -> ControlFlow<ServerResponse, Request>;
+type Handler = fn(
+    &Arc<Manager>,
+    Request,
+    &AtomicBool,
+    Option<&super::worker_pool::WorkerPoolMetrics>,
+) -> ControlFlow<ServerResponse, Request>;
 
 const HANDLERS: [Handler; 7] = [
     sessions,
@@ -114,7 +119,7 @@ pub(super) fn check_role(
 #[cfg(test)]
 pub(crate) fn dispatch(manager: &Arc<Manager>, req: Request) -> ServerResponse {
     let cancel = AtomicBool::new(false);
-    dispatch_cancellable_with_role(manager, req, &cancel, &ClientRole::Human)
+    dispatch_cancellable_with_role(manager, req, &cancel, &ClientRole::Human, None)
 }
 
 pub(super) fn dispatch_cancellable_with_role(
@@ -122,13 +127,14 @@ pub(super) fn dispatch_cancellable_with_role(
     req: Request,
     cancel: &AtomicBool,
     role: &ClientRole,
+    runtime_metrics: Option<&super::worker_pool::WorkerPoolMetrics>,
 ) -> ServerResponse {
     let mut req = match check_role(manager, req, role) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
     for handler in HANDLERS {
-        match handler(manager, req, cancel) {
+        match handler(manager, req, cancel, runtime_metrics) {
             ControlFlow::Break(resp) => return resp,
             ControlFlow::Continue(other) => req = other,
         }
@@ -141,10 +147,15 @@ fn sessions(
     manager: &Arc<Manager>,
     req: Request,
     _cancel: &AtomicBool,
+    runtime_metrics: Option<&super::worker_pool::WorkerPoolMetrics>,
 ) -> ControlFlow<ServerResponse, Request> {
     let resp = match req {
         Request::List => json_ok(manager.list()),
-        Request::Health => json_ok(manager.reg.health(manager.daemon_pid)),
+        Request::Health => {
+            let mut health = manager.reg.health(manager.daemon_pid);
+            health.runtime = runtime_metrics.map(super::worker_pool::WorkerPoolMetrics::snapshot);
+            json_ok(health)
+        }
         Request::Create {
             name,
             profile,
@@ -252,6 +263,7 @@ fn fs(
     manager: &Arc<Manager>,
     req: Request,
     cancel: &AtomicBool,
+    _runtime_metrics: Option<&super::worker_pool::WorkerPoolMetrics>,
 ) -> ControlFlow<ServerResponse, Request> {
     let resp = match req {
         Request::ReadFile { path, offset, len } => answer(read_chunk(&path, offset, len)),
@@ -325,6 +337,7 @@ fn assignments(
     manager: &Arc<Manager>,
     req: Request,
     _cancel: &AtomicBool,
+    _runtime_metrics: Option<&super::worker_pool::WorkerPoolMetrics>,
 ) -> ControlFlow<ServerResponse, Request> {
     let resp = match req {
         Request::AssignmentNew {
@@ -366,6 +379,7 @@ fn projects(
     manager: &Arc<Manager>,
     req: Request,
     _cancel: &AtomicBool,
+    _runtime_metrics: Option<&super::worker_pool::WorkerPoolMetrics>,
 ) -> ControlFlow<ServerResponse, Request> {
     let resp = match req {
         Request::Projects => json_ok(protoagent_core::project::summaries(&manager.reg.home)),
@@ -510,6 +524,7 @@ fn integrations(
     manager: &Arc<Manager>,
     req: Request,
     _cancel: &AtomicBool,
+    _runtime_metrics: Option<&super::worker_pool::WorkerPoolMetrics>,
 ) -> ControlFlow<ServerResponse, Request> {
     let resp = match req {
         Request::Github {
@@ -610,6 +625,7 @@ fn pipelines(
     manager: &Arc<Manager>,
     req: Request,
     _cancel: &AtomicBool,
+    _runtime_metrics: Option<&super::worker_pool::WorkerPoolMetrics>,
 ) -> ControlFlow<ServerResponse, Request> {
     let resp = match req {
         Request::Pipelines { workdir } => answer(manager.pipelines(&workdir)),
@@ -658,6 +674,7 @@ fn moves(
     manager: &Arc<Manager>,
     req: Request,
     _cancel: &AtomicBool,
+    _runtime_metrics: Option<&super::worker_pool::WorkerPoolMetrics>,
 ) -> ControlFlow<ServerResponse, Request> {
     let resp = match req {
         Request::MovePlan { workdir, key } => answer(manager.move_plan(&workdir, &key)),

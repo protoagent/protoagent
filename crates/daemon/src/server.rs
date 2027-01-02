@@ -486,7 +486,6 @@ mod tests {
     struct TestServer {
         dir: std::path::PathBuf,
         sock: std::path::PathBuf,
-        manager: Arc<Manager>,
         stop: Arc<AtomicBool>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
@@ -518,7 +517,6 @@ mod tests {
             Self {
                 dir,
                 sock,
-                manager,
                 stop,
                 handle: Some(handle),
             }
@@ -528,8 +526,6 @@ mod tests {
     impl Drop for TestServer {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Release);
-            // Wake watch-notifier immediately instead of waiting for its 250ms poll timeout.
-            self.manager.reg.notify();
             if let Some(handle) = self.handle.take() {
                 let _ = handle.join();
             }
@@ -1085,5 +1081,181 @@ mod tests {
         assert_eq!(slice.data_b64, "aGVsbG8=");
         assert!(slice.eof);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pipelined_control_requests_reply_in_fifo_order() {
+        let (dir, manager) = temp_manager();
+        let srv = TestServer::start(dir, manager, HANDSHAKE_TIMEOUT, WRITE_TIMEOUT, 4);
+        let mut client = connect_client(&srv.sock);
+        client_handshake(&mut client);
+
+        let mut batch = Vec::new();
+        for id in 1..=5u64 {
+            let req = serde_json::json!({"action": "health", "id": id});
+            write_frame(&mut batch, req.to_string().as_bytes(), false).expect("encode req");
+        }
+        std::io::Write::write_all(&mut client, &batch).expect("send pipelined batch");
+
+        for expected_id in 1..=5u64 {
+            let resp: Response = read_json(&mut client).expect("read pipelined resp");
+            assert_eq!(resp.id, expected_id);
+            assert!(resp.ok);
+        }
+    }
+
+    #[test]
+    fn incompatible_hello_receives_ack_before_eof() {
+        let (dir, manager) = temp_manager();
+        let srv = TestServer::start(dir, manager, HANDSHAKE_TIMEOUT, WRITE_TIMEOUT, 4);
+        let mut client = connect_client(&srv.sock);
+        write_json(
+            &mut client,
+            &Hello {
+                proto: PROTO_VERSION + 1,
+                client: "future-client".into(),
+                auth: None,
+            },
+        )
+        .expect("send incompatible hello");
+        let ack: HelloAck = read_json(&mut client).expect("read incompatible ack");
+        assert!(ack.server.contains("incompatible"), "ack={ack:?}");
+        let mut eof = [0u8; 1];
+        assert_eq!(client.read(&mut eof).expect("read eof"), 0);
+    }
+
+    #[test]
+    fn ctl_sock_dynamic_register_enforce_and_unregister() {
+        let (dir, manager) = temp_manager();
+        let ctl_mgr = Arc::clone(&manager);
+        let srv = TestServer::start(dir.clone(), manager, HANDSHAKE_TIMEOUT, WRITE_TIMEOUT, 8);
+        let ctl_path = ctl_mgr.ctl.open(&dir, "step-a").expect("open ctl");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut client = loop {
+            match UnixStream::connect(&ctl_path) {
+                Ok(s) => break s,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => panic!("ctl listener never registered: {e}"),
+            }
+        };
+        let timeout = Some(std::time::Duration::from_secs(5));
+        client.set_read_timeout(timeout).unwrap();
+        client.set_write_timeout(timeout).unwrap();
+        client_handshake(&mut client);
+
+        // Privileged Watch request on step ctl.sock must return ERR_DENIED.
+        let watch_req = serde_json::json!({"action": "watch", "id": 1});
+        write_frame(&mut client, watch_req.to_string().as_bytes(), false).expect("send watch");
+        let resp: Response = read_json(&mut client).expect("read watch denied");
+        assert_eq!(resp.id, 1);
+        assert!(!resp.ok);
+        assert_eq!(resp.code.as_deref(), Some(protoagent_protocol::ERR_DENIED));
+
+        // Foreign Handoff on step ctl.sock must return ERR_DENIED.
+        let handoff_req = serde_json::json!({"action": "handoff", "name": "other", "id": 2});
+        write_frame(&mut client, handoff_req.to_string().as_bytes(), false).expect("send handoff");
+        let resp: Response = read_json(&mut client).expect("read handoff denied");
+        assert_eq!(resp.id, 2);
+        assert!(!resp.ok);
+        assert_eq!(resp.code.as_deref(), Some(protoagent_protocol::ERR_DENIED));
+        drop(client);
+
+        // Closing ctl socket unregisters listener and removes socket file.
+        ctl_mgr.ctl.close("step-a");
+        assert!(!ctl_path.exists());
+        assert!(probe_health(&srv.sock));
+    }
+
+    #[test]
+    fn ctl_sock_rapid_close_and_reopen_never_unlinks_new_socket() {
+        let (dir, manager) = temp_manager();
+        let ctl_mgr = Arc::clone(&manager);
+        let _srv = TestServer::start(dir.clone(), manager, HANDSHAKE_TIMEOUT, WRITE_TIMEOUT, 8);
+
+        let mut last_path = ctl_mgr.ctl.open(&dir, "step-r").expect("initial open");
+        for i in 0..100 {
+            ctl_mgr.ctl.close("step-r");
+            last_path = ctl_mgr.ctl.open(&dir, "step-r").expect("reopen");
+            assert!(
+                last_path.exists(),
+                "reopened ctl.sock was unlinked on iteration {i}"
+            );
+        }
+
+        // Wait briefly for any late Unregister tasks to run, then verify socket is still intact.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(last_path.exists(), "ctl.sock disappeared after reopen");
+        let mut client = connect_client(&last_path);
+        client_handshake(&mut client);
+        let watch_req = serde_json::json!({"action": "watch", "id": 1});
+        write_frame(&mut client, watch_req.to_string().as_bytes(), false).expect("send watch");
+        let resp: Response = read_json(&mut client).expect("read denied");
+        assert!(!resp.ok);
+        assert_eq!(resp.code.as_deref(), Some(protoagent_protocol::ERR_DENIED));
+        drop(client);
+        ctl_mgr.ctl.close("step-r");
+        assert!(!last_path.exists());
+    }
+
+    #[test]
+    fn stalled_attach_during_large_tail_evicts_immediately_on_lag_limit() {
+        let (dir, manager) = temp_manager();
+        let session = register_running_session(&manager, &dir, "bigtail");
+        // 500 KiB missed tail exceeds typical Unix socket sendbuf + normal lane buffer (4 * 32 KiB)
+        // while staying within TAIL_MAX (512 KiB) so Replay::Missed streams raw tail chunks.
+        let tail_data = vec![b't'; 500 * 1024];
+        session.log.lock().unwrap().append(&tail_data);
+
+        // Use a long write_timeout (10s) so only LAG_LIMIT eviction can drop the client quickly.
+        let srv = TestServer::start(
+            dir,
+            manager,
+            HANDSHAKE_TIMEOUT,
+            std::time::Duration::from_secs(10),
+            1,
+        );
+        let mut client_end = connect_client(&srv.sock);
+        client_handshake(&mut client_end);
+        let req = serde_json::json!({
+            "action": "attach",
+            "name": "bigtail",
+            "after_off": 1,
+            "id": 1,
+        });
+        write_frame(&mut client_end, req.to_string().as_bytes(), false).expect("send attach");
+
+        // Do NOT read from client_end so preamble stalls on socket sendbuf + normal lane.
+        let sub_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while session.hub.subscribers() == 0 {
+            assert!(
+                std::time::Instant::now() < sub_deadline,
+                "attach never subscribed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let t0 = std::time::Instant::now();
+        let chunk = vec![b'f'; 64 << 10];
+        let deadline = t0 + std::time::Duration::from_secs(2);
+        while session.hub.subscribers() > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stalled attach during preamble was not evicted by LAG_LIMIT"
+            );
+            session.hub.broadcast_output(&chunk);
+        }
+        while !probe_health(&srv.sock) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stalled attach during preamble did not release conn slot promptly (elapsed {:?})",
+                t0.elapsed()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drop(client_end);
     }
 }
