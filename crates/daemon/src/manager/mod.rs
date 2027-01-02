@@ -979,7 +979,8 @@ impl Manager {
     /// Requests live redacted [`WireRing`](crate::driver_runtime::WireRing) flush to
     /// `{name}.wire.jsonl` for one session (or all running sessions when `name` is `None`),
     /// waiting briefly on `rpc-io` for the off-shard `"blob-io"` write to finish so
-    /// `protoagent doctor` sees up-to-date dumps immediately.
+    /// `protoagent doctor` sees up-to-date dumps immediately. Non-running sessions already flushed
+    /// on exit and are skipped without waiting for a dead mailbox timeout.
     pub fn flush_wire_rings(&self, name: Option<&str>) -> anyhow::Result<()> {
         let targets: Vec<Arc<Session>> = if let Some(target) = name {
             let s = self.reg.get(target)?;
@@ -995,6 +996,9 @@ impl Manager {
         };
         let mut rxs = Vec::new();
         for s in targets {
+            if s.info.lock().unwrap().status != Status::Running {
+                continue;
+            }
             if let Some(mb) = &s.driver_mailbox {
                 let (tx, rx) = crossbeam_channel::bounded(1);
                 mb.request_wire_flush_ack(tx);
@@ -1916,6 +1920,78 @@ mod tests {
         );
 
         child.kill();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn flush_wire_rings_skips_non_running_sessions_and_acks_running() {
+        let home = std::env::temp_dir().join(format!("pa-flush-wire-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let m = Manager::new(home.clone(), std::process::id() as i32);
+
+        let stopped_mb = Arc::new(crate::driver_runtime::DriverMailbox::new());
+        let stopped_info = SessionInfo {
+            id: "i-stopped".into(),
+            name: "stopped".into(),
+            workdir: home.to_string_lossy().into_owned(),
+            profile: Some("acp".into()),
+            status: Status::Stopped,
+            ..Default::default()
+        };
+        let stopped = Arc::new(Session {
+            headless: true,
+            driver_mailbox: Some(Arc::clone(&stopped_mb)),
+            ..Session::new("stopped", "acp", "true", stopped_info, None, &home)
+        });
+
+        let running_mb = Arc::new(crate::driver_runtime::DriverMailbox::new());
+        let acked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let running_mb_wake = Arc::clone(&running_mb);
+        let acked_wake = Arc::clone(&acked);
+        running_mb.set_wake(Arc::new(move || {
+            for tx in running_mb_wake.take_wire_flush_acks() {
+                acked_wake.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let _ = tx.send(Ok(()));
+            }
+        }));
+        let running_info = SessionInfo {
+            id: "i-running".into(),
+            name: "running".into(),
+            workdir: home.to_string_lossy().into_owned(),
+            profile: Some("acp".into()),
+            status: Status::Running,
+            ..Default::default()
+        };
+        let running = Arc::new(Session {
+            headless: true,
+            driver_mailbox: Some(Arc::clone(&running_mb)),
+            ..Session::new("running", "acp", "true", running_info, None, &home)
+        });
+
+        {
+            let mut sessions = m.reg.sessions.write().unwrap();
+            sessions.insert("stopped".into(), stopped);
+            sessions.insert("running".into(), running);
+        }
+
+        let t0 = Instant::now();
+        m.flush_wire_rings(Some("stopped")).unwrap();
+        m.flush_wire_rings(None).unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "flush_wire_rings waited on stopped session: {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            !stopped_mb
+                .flush_wire
+                .load(std::sync::atomic::Ordering::Acquire),
+            "stopped session mailbox must not be touched"
+        );
+        assert_eq!(acked.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(m.flush_wire_rings(Some("missing")).is_err());
+
         let _ = std::fs::remove_dir_all(&home);
     }
 }

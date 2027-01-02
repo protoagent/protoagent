@@ -618,6 +618,13 @@ impl DriverMailbox {
         self.wake();
     }
 
+    #[cfg(test)]
+    pub(crate) fn take_wire_flush_acks(
+        &self,
+    ) -> Vec<crossbeam_channel::Sender<std::io::Result<()>>> {
+        std::mem::take(&mut *self.flush_wire_acks.lock().unwrap())
+    }
+
     /// Schedules a timer tick at `now_ms` (coalesced atomic, never blocked by full `commands`).
     pub fn request_tick(&self, now_ms: u64) {
         self.pending_tick_ms.store(now_ms.max(1), Ordering::Release);
