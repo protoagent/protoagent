@@ -29,7 +29,7 @@ depend on `daemon`.
 **core** (`crates/core/src/`)
 - `store.rs` — assignment files, index, recents; `project.rs` — project snapshot for clients
 - `agent.rs` — CLI agent families (`AgentKind`) and their domain capabilities (`AgentCaps`)
-- `backend/` — static `&'static dyn AgentBackend` facade and sub-traits (`CliAdapter`, `ConversationStore`, `MoveBundle`, `TranscriptAdapter`, `HeadlessProtocol`, `HookAdapter`) per agent family (`claude`, `agy`, `codex`, `opencode`, `acp`, `generic`)
+- `backend/` — static `&'static dyn AgentBackend` facade and sub-traits (`CliAdapter`, `ConversationStore`, `MoveBundle`, `TranscriptAdapter`, `HeadlessProtocol`, `HookAdapter`) per agent family (`claude`, `agy`, `codex`, `opencode`, `acp`, `generic`) plus per-agent PTY hook adapters, strict allowlists, config renderers, and redaction (`hooks`)
 - `acp.rs` — minimal pre-spawn ACP profile config (`AcpProfileCfg`), unconditional defensive normalizers, and turn-level `LoadReconciler`
 - `driver/` — Sans-I/O headless session driver trait (`SessionDriver`), `DriverError`, shared primitives (`common.rs`: `LineSplitter`, `RpcCorrelationTable`, `DeltaCoalescer`, `TurnFingerprinter`, `BlobSpillPolicy`), `AcpDriver` (`acp.rs`), `CodexAppServerDriver` (`codex_rpc.rs`), `PiRpcDriver` (`pi_rpc.rs`), and TDD-safe `LoopDetector` / `TurnErrorKind` classifier (`guard.rs`)
 - `pricing.rs` — model pricing catalog (`PricingCatalog`, `PricingRate`), inclusive-input subtraction, and scope-aware `UsageAggregator` for canonical `TokenUsage`

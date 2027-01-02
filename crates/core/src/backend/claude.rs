@@ -49,7 +49,7 @@ impl AgentBackend for ClaudeBackend {
     }
 
     fn hooks(&self) -> Option<&'static dyn HookAdapter> {
-        Some(&ClaudeHooks)
+        Some(&super::hooks::CLAUDE_HOOKS)
     }
 }
 
@@ -558,18 +558,6 @@ impl HeadlessProtocol for ClaudeHeadless {
     ) -> Option<serde_json::Value> {
         let v = control.to_legacy_claude();
         (!v.is_null()).then_some(v)
-    }
-}
-
-struct ClaudeHooks;
-
-impl HookAdapter for ClaudeHooks {
-    fn placeholder(&self) -> &'static str {
-        "{hooks}"
-    }
-
-    fn expand(&self) -> String {
-        crate::profiles::claude_hooks()
     }
 }
 

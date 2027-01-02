@@ -48,7 +48,7 @@ impl AgentBackend for CodexBackend {
     }
 
     fn hooks(&self) -> Option<&'static dyn HookAdapter> {
-        Some(&CodexHooks)
+        Some(&super::hooks::CODEX_HOOKS)
     }
 }
 
@@ -359,18 +359,6 @@ impl HeadlessProtocol for CodexHeadless {
 
     fn user_message_with_images(&self, text: &str, images: &[(String, String)]) -> String {
         AgentKind::Codex.headless_user_message_with_images(text, images)
-    }
-}
-
-struct CodexHooks;
-
-impl HookAdapter for CodexHooks {
-    fn placeholder(&self) -> &'static str {
-        "{codex_hooks}"
-    }
-
-    fn expand(&self) -> String {
-        crate::profiles::codex_hooks()
     }
 }
 

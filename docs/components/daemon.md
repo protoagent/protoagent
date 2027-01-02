@@ -397,9 +397,22 @@ owner of state is `Turn` (`turn.rs`): signals arrive as events (`Session::on_tur
 are populated by the `Turn::project` projection in every `snapshot()`. Pending prompts are keyed by
 the requester: the main agent's prompt is closed by its turn end (`Stop`); a subagent's prompt
 (`agent_id`) by its `SubagentStop`, `PermissionDenied`, or user reply; a teammate
-(`worker_permission_prompt`) and background agent (`agent_needs_input`) only by a reply. Claude
-hooks invoke `protoagent hook`: the CLI forwards the hook JSON verbatim (`Request::Hook`), and the
-`hooks.rs` adapter interprets it; for a daemon without `Hook`, the CLI sends the legacy `Notify`.
+(`worker_permission_prompt`) and background agent (`agent_needs_input`) only by a reply. Agent
+hooks invoke `protoagent hook` (bounded to 1 MiB, lossy UTF-8, always exits `0` even on missing
+socket or oversized/malformed input): the CLI forwards the hook JSON verbatim (`Request::Hook`), and
+`Manager::hook` routes it through `hooks.rs` with the session's live `profile_name` hint across
+`claude`, `codex` (14-event TOML hooks alongside legacy `notify`), `gemini`, `qwen`, `kimi`,
+`cursor`, and `vibe` (`cline` is intentionally skipped because upstream Cline `3.0.77` ignores
+`CLINE_HOOKS_DIR`). Parsing enforces strict per-agent event and `session_id` allowlists, strict profile-hint isolation
+(a known profile never accepts foreign hook formats, and `cline` short-circuits to no-op),
+subagent lifecycle isolation (child submit emits no signal; child stop/failure/interrupt emits
+`AgentDone` without idling the main turn), unknown/extra field tolerance, secret redaction before
+storing turn messages or logging (`redact_for_log`; `TurnEnd` keeps only a redacted closing question
+line or `""`, and `Prompt` keeps only the redacted first line so unused reply text never enters
+`Turn`, `[turn]` logs, or legacy `Notify`), and logs `follow_session_id` errors without
+dropping the turn event; run `protoagent hooks config <agent>` to generate a fail-safe config
+snippet for agents without CLI hook injection. For a daemon without `Hook`, the CLI delegates
+`hook_fallback` to the same redacted core parser and sends legacy `Notify`.
 The event log consists of `[turn]` lines in the daemon log.
 The daemon puts `PROTOAGENT_SESSION=<name>` into the session's environment: `notify` and
 `handoff` use it to find their session. Session screen without attach — the `screen` request

@@ -29,6 +29,8 @@ protoagent signal <name|id> [sig=15]             # signal to the session process
 protoagent halt [on|off]                         # stop all sessions and disallow launching / clear; without arg — state
 protoagent notify [--kind wait|stop|clear] [message]   # from agent hook: session is waiting for user / not (reads stdin JSON when piped)
 protoagent hook [payload]                        # internal agent hook forwarder (Claude stdin JSON or Codex notify arg); always exits 0
+protoagent hooks list [--json]                   # list supported PTY HookAdapters, exit policies, paths, and skipped agents (no daemon)
+protoagent hooks config <agent> [--cmd <cmd>]    # print a fail-safe native hook config snippet for <agent> (no daemon)
 protoagent pipelines                             # project pipelines with parse errors (JSON)
 protoagent triggers check                        # .protoagent/triggers.toml: spec, pipeline names, trust status
 protoagent triggers trust                        # same checks, then confirms the file: the daemon starts runs from it
@@ -52,7 +54,7 @@ protoagent node info <id>                        # same checks for a known node
 protoagent node-info                             # JSON {socket, proto, version}; invoked by `node add` over ssh
 ```
 
-Common flags: `--node <id>` (not on `init`, `notify`, `hook`, `handoff`, `move`, `triggers`, `queue`, `node`, `node-info`, `daemon`, `update`; also refused inside a step session when `PROTOAGENT_CTL` is set) and `--workdir <dir>`.
+Common flags: `--node <id>` (not on `init`, `notify`, `hook`, `hooks`, `handoff`, `move`, `triggers`, `queue`, `node`, `node-info`, `daemon`, `update`; also refused inside a step session when `PROTOAGENT_CTL` is set) and `--workdir <dir>`.
 With `--node`, the CLI keeps its own `ssh` process running for the duration of the command and terminates it on exit.
 
 `new` rejects pipeline-only agent profiles (non-`pickable`). With `--role <id|name>`, it copies the project role's

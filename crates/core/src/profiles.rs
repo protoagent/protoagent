@@ -544,7 +544,7 @@ fn fill(template: &str, session_id: &str) -> String {
     for b in crate::backend::all_backends() {
         if let Some(h) = b.hooks() {
             let placeholder = h.placeholder();
-            if out.contains(placeholder) {
+            if !placeholder.is_empty() && out.contains(placeholder) {
                 out = out.replace(placeholder, &h.expand());
             }
         }

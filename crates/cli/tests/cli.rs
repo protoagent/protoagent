@@ -892,3 +892,157 @@ fn log_streams_live_output_after_tail_end_until_status() {
     assert!(collected.contains("before-tail"), "{collected:?}");
     assert!(collected.contains("after-tail"), "{collected:?}");
 }
+
+#[test]
+fn hook_command_is_fail_safe_and_routes_stdin_and_legacy_notify() {
+    use std::io::Write;
+
+    let mut t = Cleanup::new("hook-failsafe");
+    t.init_project();
+
+    // 1. Missing PROTOAGENT_SESSION exits 0 cleanly without needing a daemon.
+    let out = hermetic(env!("CARGO_BIN_EXE_protoagent"))
+        .arg("hook")
+        .env("PROTOAGENT_HOME", t.home())
+        .env("HOME", &t.root)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "missing session: {:?}", out.status);
+
+    // 2. Unreachable daemon socket with PROTOAGENT_SESSION set still exits 0.
+    let mut child = hermetic(env!("CARGO_BIN_EXE_protoagent"))
+        .arg("hook")
+        .env("PROTOAGENT_HOME", t.home())
+        .env("HOME", &t.root)
+        .env("PROTOAGENT_SESSION", "absent")
+        .env("PROTOAGENT_CTL", t.root.join("missing.sock"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"hook_event_name":"AfterAgent","prompt_response":"Done."}"#)
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "dead socket: {:?}", out.status);
+
+    // 3. Real daemon: oversized (> 1 MiB) and invalid UTF-8 stdin exit 0 cleanly.
+    t.start_daemon();
+    let out = t.run(&t.proj(), &["new", "-a", "fake", "-n", "hk", "--no-attach"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let launch_stdout = text(&out.stdout);
+    let sess_id = launch_stdout
+        .split('(')
+        .nth(1)
+        .and_then(|s| s.split(')').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| panic!("missing session id in {launch_stdout:?}"));
+
+    for payload in [vec![b'a'; 1024 * 1024 + 16], vec![0xff, 0xfe, b'{', b'}']] {
+        let mut child = hermetic(env!("CARGO_BIN_EXE_protoagent"))
+            .arg("hook")
+            .env("PROTOAGENT_HOME", t.home())
+            .env("HOME", &t.root)
+            .env("PROTOAGENT_SESSION", sess_id)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(&payload);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "edge payload: {:?}", out.status);
+    }
+
+    // 4. Real daemon: piped Gemini AfterAgent stdin and Codex legacy notify arg both update state.
+    let mut child = hermetic(env!("CARGO_BIN_EXE_protoagent"))
+        .arg("hook")
+        .env("PROTOAGENT_HOME", t.home())
+        .env("HOME", &t.root)
+        .env("PROTOAGENT_SESSION", sess_id)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"{"hook_event_name":"AfterAgent","session_id":"gem-cli-1","prompt_response":"Done."}"#,
+        )
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "gemini hook: {:?}", out.status);
+
+    let id_out = t.run(&t.proj(), &["id", "hk"]);
+    assert!(id_out.status.success(), "{}", text(&id_out.stderr));
+    assert_eq!(text(&id_out.stdout).trim(), "gem-cli-1");
+
+    let out = hermetic(env!("CARGO_BIN_EXE_protoagent"))
+        .args([
+            "hook",
+            r#"{"type":"agent-turn-complete","thread-id":"codex-cli-2","last-assistant-message":"Finished."}"#,
+        ])
+        .env("PROTOAGENT_HOME", t.home())
+        .env("HOME", &t.root)
+        .env("PROTOAGENT_SESSION", sess_id)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "codex notify: {:?}", out.status);
+
+    let id_out = t.run(&t.proj(), &["id", "hk"]);
+    assert!(id_out.status.success(), "{}", text(&id_out.stderr));
+    assert_eq!(text(&id_out.stdout).trim(), "codex-cli-2");
+}
+
+#[test]
+fn hooks_list_and_config_subcommands() {
+    let t = Cleanup::new("hooks-cli");
+
+    let out = t.run(&t.proj(), &["hooks", "list"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let table = text(&out.stdout);
+    for agent in [
+        "claude", "codex", "gemini", "qwen", "kimi", "cursor", "vibe",
+    ] {
+        assert!(table.contains(agent), "missing {agent} in {table}");
+    }
+    assert!(table.contains("cline"), "expected skipped cline note");
+
+    let out = t.run(&t.proj(), &["hooks", "list", "--json"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let json: serde_json::Value = serde_json::from_str(&text(&out.stdout)).expect("valid JSON");
+    assert_eq!(json["adapters"].as_array().map(Vec::len), Some(7));
+    assert_eq!(json["skipped"][0]["agent"], "cline");
+
+    let gem = t.run(&t.proj(), &["hooks", "config", "gemini"]);
+    assert!(gem.status.success(), "{}", text(&gem.stderr));
+    let gem_json: serde_json::Value = serde_json::from_str(&text(&gem.stdout)).expect("json");
+    assert!(gem_json["hooks"].get("BeforeAgent").is_some());
+    assert!(gem_json["hooks"].get("AfterModel").is_none());
+
+    let kimi = t.run(&t.proj(), &["hooks", "config", "kimi"]);
+    assert!(kimi.status.success(), "{}", text(&kimi.stderr));
+    assert!(text(&kimi.stdout).contains("[[hooks]]"));
+
+    let codex = t.run(&t.proj(), &["hooks", "config", "codex"]);
+    assert!(codex.status.success(), "{}", text(&codex.stderr));
+    assert!(text(&codex.stdout).contains("onFailure = \"continue\""));
+
+    let cline = t.run(&t.proj(), &["hooks", "config", "cline"]);
+    assert!(!cline.status.success(), "cline config must fail");
+    assert!(
+        text(&cline.stderr).contains("CLINE_HOOKS_DIR"),
+        "{}",
+        text(&cline.stderr)
+    );
+}

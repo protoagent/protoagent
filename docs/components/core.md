@@ -82,6 +82,28 @@ after flags and `--`; effort is passed as `-c model_reasoning_effort=<v>`). `she
 opens a new shell). `sh` — only pipeline command steps (`sh -c`), cannot be picked for a session or
 role (`profiles::pickable`).
 
+### PTY `HookAdapter` Matrix (`backend/hooks.rs`)
+
+`HookAdapter` centralizes per-agent hook event allowlists, fail-safe config rendering (`|| true`),
+exit-code policies, session-id allowlist validation, and secret redaction for hook logs and turn
+messages (`redact_hook_text`, `redact_hook_json`). `TurnEnd` keeps only a redacted closing question
+line (or `""` when absent) and `Prompt` keeps only the redacted first line so unused reply text
+never enters `Turn`, `[turn]` logs, or legacy `Notify`. Run `protoagent hooks list [--json]` to inspect
+all adapters and `protoagent hooks config <agent> [--cmd <command>]` to print a ready-to-merge
+config snippet (no daemon required). `all_hook_adapters()` / `hook_adapter_for()` register 7
+adapters:
+
+| Agent | Format & Paths | Events | Exit Policy | Subagent ID | Notes |
+|---|---|---:|---|:---:|---|
+| `claude` | JSON (`.claude/settings.json`, `~/.claude/settings.json`) | 16 | `Exit2Blocks` | yes (`agent_id`) | CLI injects `{hooks}` via `--settings`; `Notification` filters non-allowlisted types when present; `claude_session_id` stays scoped to `UserPromptSubmit`/`Stop` |
+| `codex` | TOML (`HooksToml` sources; no hardcoded path) | 14 | `OnFailurePolicy` | yes | 14-event TOML engine (`preModelRequest`…`interrupt`) alongside legacy `{codex_hooks}` `notify` |
+| `gemini` | JSON (`.gemini/settings.json`, `~/.gemini/settings.json`) | 11 | `NonZeroExceptOneDenies` | no | Plain-text exit ≠ `0`/`1` (incl. `127`) denies; handles missing `agent_id`; config uses ms timeouts and omits `AfterModel` |
+| `qwen` | JSON (`.qwen/settings.json`, `~/.qwen/settings.json`) | 23 | `Exit2Blocks` | yes (`agent_id`) | Claude-compatible payloads with `agent_id` isolation; `Notification` allowlists "answer me" types in matcher and parser; config sets `onFailure: "continue"` |
+| `kimi` | TOML (`~/.kimi-code/config.toml` `[[hooks]]`) | 20 | `Exit2Blocks` | no (`agent_name`) | Maps `PermissionResult` deny/reject/cancel and `agent_name` subagent correlation |
+| `cursor` | JSON (`.cursor/hooks.json`, `~/.cursor/hooks.json`) | 21 | `Exit2Blocks` | yes (`subagent_id`) | Config sets `failClosed: false`; accepts `conversation_id` / `session_id` on root only |
+| `vibe` | TOML (`.vibe/hooks.toml`, `~/.vibe/hooks.toml`) | 9 | `StrictBoolFailClosed` | no (`parent_session_id`) | Config sets `strict = false`; `post_agent` is the sole turn-end owner (ignores `notification` `turn_completed`/`turn_failed`) |
+| `cline` | *(skipped)* | — | — | — | Intentionally omitted: `--hooks-dir` / `CLINE_HOOKS_DIR` is unread in upstream Cline `3.0.77` |
+
 Generic/Community ACP built-in profiles (`family = "acp"`, `detect.kind = "none"`,
 `enable_fs_callbacks = false`, `enable_terminal_callbacks = false` by default): `cline`
 (`cline --acp`, `non_bypass_args = ["--auto-approve", "false"]`, `drops_mcp_servers = true`,
