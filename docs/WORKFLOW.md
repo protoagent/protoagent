@@ -89,17 +89,19 @@ Architectural invariants from [`ARCHITECTURE.md`](ARCHITECTURE.md) are enforced 
 - **`ARCH-03`** — `target_os` restricted to `crates/sys` (Cargo `target` expressions + Rust `src/`, `build.rs`, `examples/`), with a per-file count ratchet for documented UI exceptions.
 - **`ARCH-04`** — every `docs/**/*.md` registered by exact relative path in [`INDEX.md`](INDEX.md).
 - **`ARCH-05`** — no temporary change packs tracked under `.protoagent/changes` or `docs/changes`.
+- **`ARCH-06`** — per-file line-count ratchet for non-test Rust source files (`crates/*/src/**/*.rs`, `crates/*/build.rs`, `crates/*/examples/**/*.rs`, excluding `tests/`, `main_tests/`, `tests.rs`, `*_tests.rs`): new files are capped at `<= 1000` lines, and existing oversized files are frozen at exact ceilings in `FILE_SIZE_MAX_LINES` so they can only shrink.
 
 ### Level 2 — Compiler & Clippy (AST / MIR)
-- **`[workspace.lints.clippy]`** in root `Cargo.toml` (inherited by all 6 crates): `undocumented_unsafe_blocks = "deny"`, `missing_safety_doc = "deny"`, `await_holding_lock = "deny"`, and `await_holding_invalid_type = "deny"`.
-- **`crates/daemon/clippy.toml`**: `await-holding-invalid-types` blocks holding `protoagent_daemon::lock_order::{RankedGuard, RankedReadGuard, RankedWriteGuard}` and `protoagent_daemon::registry::ScreenGuard` across `.await` (`await_holding_lock` alone matches only `std::sync` guards, and `await_holding_invalid_type` does not recurse into wrapper struct fields, so new guard wrappers must be listed here).
+- **`[workspace.lints.clippy]`** in root `Cargo.toml` (inherited by all 6 crates): `undocumented_unsafe_blocks = "deny"`, `missing_safety_doc = "deny"`, `await_holding_lock = "deny"`, `await_holding_invalid_type = "deny"`, `dbg_macro = "deny"`, `todo = "deny"`, `print_stdout = "deny"`, plus `large_futures = "warn"`, `redundant_clone = "warn"`, and `inefficient_to_string = "warn"` (denied in CI via `-D warnings`). Targeted `#[allow(clippy::print_stdout)]` is limited to intentional user output in `crates/cli` and `examples/`; library crates and `protoagent mcp` stay stdout-clean.
+- **`crates/daemon/clippy.toml`**: `await-holding-invalid-types` blocks holding `protoagent_daemon::lock_order::{RankedGuard, RankedReadGuard, RankedWriteGuard}` and `protoagent_daemon::registry::ScreenGuard` across `.await` (`await_holding_lock` alone matches only `std::sync` guards, and `await_holding_invalid_type` does not recurse into wrapper struct fields, so new guard wrappers must be listed here); `disallowed-methods` forbids raw `std::process::Command::{new, output, status}` so short-lived children use `protoagent_sys::OwnCommand` (`spawn_own` / `output`) and session/terminal children use `protoagent_sys::sandbox::SandboxedCommand::to_command`.
 - **`crates/ui/clippy.toml`**: `disallowed-methods` blocks direct `Connection::connect*`, `connect_or_spawn`, `protoagent_core::client::daemon::connect_fresh`, and `UnixStream::connect` outside `crates/ui/src/daemon.rs` (immune to import aliases).
 - **Invariant tests:** `crates/daemon/tests/inv_*.rs`, `theme::tests::tokens_stay_in_their_owners`, debug `lock_order.rs`.
+- **Scheduled dependency hygiene (`.github/workflows/deps-audit.yml`):** runs weekly (Monday 06:00 UTC) and on manual `workflow_dispatch` with two independent jobs — `cargo machete --with-metadata` (unused dependencies) and `cargo deny check` (RustSec advisories, licenses, bans, sources via `deny.toml`). Kept off `pull_request` CI so new RustSec advisories do not break unrelated PRs without code changes.
 
 ### Common Commands
 
 ```sh
-./scripts/arch-check.sh                                                # 5 arch checks (~0.7 s)
+./scripts/arch-check.sh                                                # 6 arch checks (~0.7 s)
 cargo fmt --all --check                                                # formatting
 cargo clippy --workspace --all-targets -- -D warnings                  # lints + unsafe + UI daemon guard
 cargo clippy -p protoagent-core --no-default-features --all-targets -- -D warnings  # no-sqlite check
@@ -110,7 +112,8 @@ env -u CLAUDE_CODE_SESSION_ID cargo test --workspace --doc             # doctest
 ./scripts/ci.sh                                                        # full local CI (auto-uses nextest if installed, falls back to cargo test)
 ./scripts/ci-linux.sh                                                  # Linux CI in Docker (from macOS)
 scripts/ui-shots.sh --out /tmp/a                                       # screen captures (--compare /tmp/a)
-cargo deny check                                                       # licenses & advisories (manual, network)
+cargo machete --with-metadata                                          # unused deps (also weekly in deps-audit.yml)
+cargo deny check                                                       # licenses & advisories (network; weekly in deps-audit.yml)
 ```
 
 ### Build & Test Speedups (Optional Local Tools)

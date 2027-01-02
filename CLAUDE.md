@@ -5,7 +5,7 @@
 Start with `docs/INDEX.md` (map of crates, modules and docs) and `docs/ARCHITECTURE.md`
 (mandatory development rules). Read further docs only as the task needs them.
 
-- `./scripts/arch-check.sh` and workspace Clippy lints (`[workspace.lints.clippy]`, `crates/{daemon,ui}/clippy.toml`) mechanically enforce core `docs/ARCHITECTURE.md` rules (run by `./scripts/ci.sh`).
+- `./scripts/arch-check.sh` enforces `ARCH-01`..`ARCH-06`, including the `ARCH-06` file-size ratchet (`<= 1000` lines for new non-test `.rs` files; existing oversized files frozen at exact ceilings in `FILE_SIZE_MAX_LINES`). Workspace Clippy lints (`[workspace.lints.clippy]`) and `crates/{daemon,ui}/clippy.toml` enforce `unsafe` docs, lock-across-`.await`, `dbg_macro`/`todo`/`print_stdout`, UI daemon connections, and the `protoagent-daemon` ban on raw `std::process::Command::{new, output, status}` (use `protoagent_sys::OwnCommand` / `spawn_own` / `output` or `SandboxedCommand::to_command`). All run in `./scripts/ci.sh`.
 - For multi-PR or cross-crate epics, use `/epic-spec`; active packs stay local in gitignored `.protoagent/changes/<slug>/` and are folded into `docs/` on close-out.
 - When writing or reviewing Rust code, work as `/rust-engineer` (`.claude/skills/rust-engineer/SKILL.md`); where project rules differ (`tokio` allowed only in `crates/ui` and at the `crates/daemon` network edge without `process`/`signal`/`fs`/`full`, `await_holding_lock = "deny"`, `await_holding_invalid_type = "deny"`, `lock().unwrap()` stays), `docs/ARCHITECTURE.md` and this file win.
 

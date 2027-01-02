@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Lightweight architectural invariant checks for protoagent.
 # Runs without compiling Rust (~0.2s via `cargo metadata`).
-# Note: `unsafe` documentation (`undocumented_unsafe_blocks`, `missing_safety_doc`) and UI
-# daemon-connection boundaries (`crates/ui/clippy.toml` `disallowed-methods`) are enforced
-# directly by Clippy at compile/type level.
+# Note: `unsafe` documentation (`undocumented_unsafe_blocks`, `missing_safety_doc`),
+# `await_holding_lock` / `await_holding_invalid_type`, `dbg_macro` / `todo` / `print_stdout`,
+# UI daemon-connection boundaries (`crates/ui/clippy.toml` `disallowed-methods`), and the
+# daemon `Command::{new,output,status}` ban (`crates/daemon/clippy.toml` `disallowed-methods`
+# and `await-holding-invalid-types`) are enforced directly by Clippy at compile/type level.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -596,10 +598,110 @@ try:
 except FileNotFoundError:
     pass
 
+# ARCH-06: Per-file line-count ratchet for non-test Rust source files.
+# New files are capped at <= 1000 lines; existing oversized files are frozen at their
+# current ceilings and may only shrink (mirrors TARGET_OS_MAX_COUNT in ARCH-03).
+MAX_RS_FILE_LINES = 1000
+FILE_SIZE_MAX_LINES = {
+    "crates/cli/src/main.rs": 2172,
+    "crates/core/src/activity/agy.rs": 1073,
+    "crates/core/src/activity/mod.rs": 1441,
+    "crates/core/src/backend/hooks.rs": 3349,
+    "crates/core/src/detect/agy.rs": 1987,
+    "crates/core/src/driver/acp.rs": 4564,
+    "crates/core/src/driver/codex_rpc.rs": 5745,
+    "crates/core/src/driver/pi_rpc.rs": 4552,
+    "crates/core/src/extract/transcript.rs": 1393,
+    "crates/core/src/feed.rs": 2567,
+    "crates/core/src/pipeline/next.rs": 1928,
+    "crates/core/src/pipeline/spec.rs": 1334,
+    "crates/core/src/policy.rs": 2121,
+    "crates/core/src/profiles.rs": 1074,
+    "crates/core/src/project.rs": 2182,
+    "crates/core/src/project_config/scan.rs": 1717,
+    "crates/daemon/src/channel.rs": 7351,
+    "crates/daemon/src/driver_runtime.rs": 6257,
+    "crates/daemon/src/fs.rs": 1983,
+    "crates/daemon/src/fs_workers.rs": 1093,
+    "crates/daemon/src/host_callbacks.rs": 2764,
+    "crates/daemon/src/input.rs": 1123,
+    "crates/daemon/src/manager/mod.rs": 2111,
+    "crates/daemon/src/manager/reader.rs": 2016,
+    "crates/daemon/src/manager/spawn.rs": 1552,
+    "crates/daemon/src/moves.rs": 3111,
+    "crates/daemon/src/pipelines/engine.rs": 2787,
+    "crates/daemon/src/registry.rs": 2139,
+    "crates/daemon/src/server.rs": 1257,
+    "crates/daemon/src/server/event_loop.rs": 2101,
+    "crates/protocol/src/client.rs": 2170,
+    "crates/protocol/src/events.rs": 1505,
+    "crates/protocol/src/types.rs": 1205,
+    "crates/protocol/src/wire.rs": 1041,
+    "crates/ui/examples/b4/screens.rs": 1723,
+    "crates/ui/src/app/files/editor.rs": 1193,
+    "crates/ui/src/app/panes.rs": 1223,
+    "crates/ui/src/app/runs.rs": 2909,
+    "crates/ui/src/app/term.rs": 1894,
+    "crates/ui/src/components/diff.rs": 1251,
+    "crates/ui/src/components/primitives.rs": 1285,
+    "crates/ui/src/main.rs": 1421,
+    "crates/ui/src/termw/shared.rs": 1189,
+    "crates/ui/src/views/feed/composer.rs": 1482,
+    "crates/ui/src/views/feed/mod.rs": 2469,
+    "crates/ui/src/views/feed/selectable.rs": 1126,
+    "crates/ui/src/views/rail.rs": 1321,
+    "crates/ui/src/views/run.rs": 1762,
+    "crates/ui/src/views/terminal.rs": 1415,
+    "crates/ui/src/w.rs": 1263,
+}
+
+
+def is_test_rs_file(norm):
+    parts = norm.split("/")
+    return (
+        "tests" in parts
+        or "main_tests" in parts
+        or parts[-1] == "tests.rs"
+        or norm.endswith("_tests.rs")
+    )
+
+
+size_rs_files = set()
+for pat in ("crates/*/src/**/*.rs", "crates/*/build.rs", "crates/*/examples/**/*.rs"):
+    for path in glob.glob(pat, recursive=True):
+        norm = path.replace(os.sep, "/")
+        if is_test_rs_file(norm):
+            continue
+        size_rs_files.add(norm)
+
+for path in sorted(size_rs_files):
+    with open(path, encoding="utf-8", newline="\n") as f:
+        line_count = sum(1 for _ in f)
+    cap = FILE_SIZE_MAX_LINES.get(path, MAX_RS_FILE_LINES)
+    if line_count > cap:
+        if path in FILE_SIZE_MAX_LINES:
+            add_error(
+                "ARCH-06",
+                f"Ratcheted oversized file grew past its ceiling ({line_count} > {cap})",
+                path,
+                "ARCHITECTURE.md §5.7 — existing files over 1000 lines are frozen at their ratcheted line count and may only shrink.",
+                "Extract new or existing logic into a submodule (or move unit tests into a sibling tests.rs / *_tests.rs file) so this file stays at or below its ceiling.",
+                "docs/ARCHITECTURE.md",
+            )
+        else:
+            add_error(
+                "ARCH-06",
+                f"Rust source file exceeds {MAX_RS_FILE_LINES}-line limit ({line_count} > {MAX_RS_FILE_LINES})",
+                path,
+                "ARCHITECTURE.md §5.7 — non-test Rust source files are capped at 1000 lines to prevent god-file growth.",
+                "Split cohesive logic into focused submodules (or move unit tests into a sibling tests.rs / *_tests.rs file).",
+                "docs/ARCHITECTURE.md",
+            )
+
 if errors:
     print("\n\n".join(errors), file=sys.stderr)
     print(f"\narch-check: FAILED ({len(errors)} violation(s))", file=sys.stderr)
     sys.exit(1)
 
-print("arch-check: OK (5 checks passed)")
+print("arch-check: OK (6 checks passed)")
 PY
