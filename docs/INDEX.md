@@ -115,4 +115,4 @@ cargo deny check                     # licenses, advisories, duplicate versions,
 `cargo deny check` is not part of CI: advisory checks pull the RustSec database from the network, and a new advisory
 breaks the build without code changes. Run manually (`cargo install cargo-deny --locked`).
 
-GitHub Actions (`.github/workflows/ci.yml`) runs `fmt`, `arch-check`, `clippy --all-targets`, `cargo test --workspace`, as well as clippy `protoagent-core --no-default-features` and `cargo test -p protoagent-cli` (build without `sqlite`) on Linux and macOS.
+GitHub Actions (`.github/workflows/ci.yml`) runs `fmt`, `arch-check`, `clippy --all-targets`, `cargo nextest run --workspace` + `cargo test --workspace --doc`, as well as clippy `protoagent-core --no-default-features` and `cargo nextest run -p protoagent-cli` (build without `sqlite`) on Linux (with `mold` when `cc -fuse-ld=mold` succeeds) and macOS (`CARGO_INCREMENTAL=0` on both).

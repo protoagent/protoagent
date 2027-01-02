@@ -11,6 +11,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Disable incremental compilation in CI to avoid bloated dep-graph caches and improve cache reuse.
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   check:
@@ -21,17 +23,29 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: System libraries for iced (wayland, xkbcommon)
+      - name: System libraries for iced (wayland, xkbcommon) and optional mold linker
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev
+          sudo apt-get install -y mold || true
+          tmp="$(mktemp)"
+          trap 'rm -f "$tmp"' EXIT
+          if command -v mold >/dev/null 2>&1 && printf 'int main(void) { return 0; }\n' | cc -fuse-ld=mold -x c - -o "$tmp"; then
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          fi
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: ./scripts/arch-check.sh
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: PROTOAGENT_TEST_SKIP_DAEMON_BUILD=1 cargo nextest run --profile ci --workspace
+      # cargo-nextest does not execute doctests; run them explicitly.
+      - run: cargo test --workspace --doc
       # core without `sqlite`, as the CLI builds it (the workspace build unifies the feature back on)
       - run: cargo clippy -p protoagent-core --no-default-features --all-targets -- -D warnings
-      - run: cargo test -p protoagent-cli
+      - run: PROTOAGENT_TEST_SKIP_DAEMON_BUILD=1 cargo nextest run --profile ci -p protoagent-cli

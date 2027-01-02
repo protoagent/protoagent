@@ -18,46 +18,119 @@ use std::time::{Duration, Instant};
 
 const FAKE_AGENT: &str = "name = \"fake\"\nlaunch = \"sleep 1000\"\nresume = \"sleep 1000\"\n\n[detect]\nkind = \"none\"\n";
 
+/// Build `protoagentd` next to `cli` via `cargo build -p protoagent-daemon --bin protoagentd`.
+fn build_daemon_bin(cli: &Path) {
+    let mut cargo = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    cargo.args([
+        "build",
+        "-q",
+        "-p",
+        "protoagent-daemon",
+        "--bin",
+        "protoagentd",
+    ]);
+    // cargo sets these for the test process; build scripts that watch them (ring:
+    // CARGO_PKG_NAME) would make this build and the next outer one rebuild every time
+    for (k, _) in std::env::vars_os() {
+        let k = k.to_string_lossy();
+        let set_by_cargo_test = [
+            "CARGO_PKG_",
+            "CARGO_MANIFEST_",
+            "CARGO_CRATE_",
+            "CARGO_BIN_",
+        ]
+        .iter()
+        .any(|p| k.starts_with(p))
+            || k == "CARGO_PRIMARY_PACKAGE"
+            || k == "CARGO_TARGET_TMPDIR";
+        if set_by_cargo_test {
+            cargo.env_remove(&*k);
+        }
+    }
+    let profile_dir = cli.parent().expect("binary has a parent dir");
+    if profile_dir.file_name().is_some_and(|n| n == "release") {
+        cargo.arg("--release");
+    }
+    let st = cargo.status().expect("run cargo build");
+    assert!(st.success(), "cargo build protoagentd failed");
+}
+
+/// Resolve `protoagentd` next to `cli`, honoring `PROTOAGENT_TEST_SKIP_DAEMON_BUILD` and
+/// deduplicating concurrent builds across `cargo-nextest` test processes using `File::lock()`.
+fn resolve_daemon_bin(
+    cli: &Path,
+    skip_build: bool,
+    nextest_run_id: Option<&std::ffi::OsStr>,
+    stamp_dir: &Path,
+    build: impl FnOnce(),
+) -> PathBuf {
+    use std::io::Write;
+
+    let bin = cli.with_file_name("protoagentd");
+    if skip_build {
+        assert!(
+            bin.is_file(),
+            "PROTOAGENT_TEST_SKIP_DAEMON_BUILD is set, but {} does not exist",
+            bin.display()
+        );
+        return bin;
+    }
+
+    if let Some(run_id) = nextest_run_id.filter(|v| !v.is_empty()) {
+        let safe_id: String = run_id
+            .to_string_lossy()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let stamp_path = stamp_dir.join(format!("pa-cli-daemon-built-{safe_id}"));
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&stamp_path)
+            .expect("open daemon build stamp");
+        f.lock().expect("lock daemon build stamp");
+        if f.metadata().map(|m| m.len() > 0).unwrap_or(false) && bin.is_file() {
+            return bin;
+        }
+        build();
+        assert!(
+            bin.is_file(),
+            "daemon build finished, but {} does not exist",
+            bin.display()
+        );
+        f.write_all(b"ok").expect("write daemon build stamp");
+        f.flush().expect("flush daemon build stamp");
+        return bin;
+    }
+
+    build();
+    bin
+}
+
 /// `protoagentd` next to the CLI binary, built (or brought up to date) once per test run, so
 /// a stale daemon binary is never tested.
 fn daemon_bin() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
         let cli = Path::new(env!("CARGO_BIN_EXE_protoagent"));
-        let mut cargo = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
-        cargo.args([
-            "build",
-            "-q",
-            "-p",
-            "protoagent-daemon",
-            "--bin",
-            "protoagentd",
-        ]);
-        // cargo sets these for the test process; build scripts that watch them (ring:
-        // CARGO_PKG_NAME) would make this build and the next outer one rebuild every time
-        for (k, _) in std::env::vars_os() {
-            let k = k.to_string_lossy();
-            let set_by_cargo_test = [
-                "CARGO_PKG_",
-                "CARGO_MANIFEST_",
-                "CARGO_CRATE_",
-                "CARGO_BIN_",
-            ]
-            .iter()
-            .any(|p| k.starts_with(p))
-                || k == "CARGO_PRIMARY_PACKAGE"
-                || k == "CARGO_TARGET_TMPDIR";
-            if set_by_cargo_test {
-                cargo.env_remove(&*k);
-            }
-        }
-        let profile_dir = cli.parent().expect("binary has a parent dir");
-        if profile_dir.file_name().is_some_and(|n| n == "release") {
-            cargo.arg("--release");
-        }
-        let st = cargo.status().expect("run cargo build");
-        assert!(st.success(), "cargo build protoagentd failed");
-        cli.with_file_name("protoagentd")
+        let skip_build = std::env::var_os("PROTOAGENT_TEST_SKIP_DAEMON_BUILD")
+            .is_some_and(|v| !v.is_empty() && v != "0");
+        let run_id = std::env::var_os("NEXTEST_RUN_ID");
+        resolve_daemon_bin(
+            cli,
+            skip_build,
+            run_id.as_deref(),
+            &std::env::temp_dir(),
+            || build_daemon_bin(cli),
+        )
     })
 }
 
@@ -1045,4 +1118,62 @@ fn hooks_list_and_config_subcommands() {
         "{}",
         text(&cline.stderr)
     );
+}
+
+#[test]
+fn resolve_daemon_bin_skips_when_requested_and_dedups_nextest_run() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let dir = std::env::temp_dir().join(format!("pa-cli-daemon-bin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cli = dir.join("protoagent");
+    let daemon = dir.join("protoagentd");
+
+    // skip_build = true returns protoagentd without invoking the builder.
+    std::fs::write(&daemon, b"bin").unwrap();
+    let builds = AtomicUsize::new(0);
+    let got = resolve_daemon_bin(
+        &cli,
+        true,
+        Some(std::ffi::OsStr::new("ignored-run")),
+        &dir,
+        || {
+            builds.fetch_add(1, Ordering::SeqCst);
+        },
+    );
+    assert_eq!(got, daemon);
+    assert_eq!(builds.load(Ordering::SeqCst), 0);
+
+    // Two concurrent callers sharing a NEXTEST_RUN_ID build exactly once under File::lock().
+    std::fs::remove_file(&daemon).unwrap();
+    let builds = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let cli = cli.clone();
+        let dir = dir.clone();
+        let daemon = daemon.clone();
+        let builds = Arc::clone(&builds);
+        handles.push(std::thread::spawn(move || {
+            resolve_daemon_bin(
+                &cli,
+                false,
+                Some(std::ffi::OsStr::new("run-dedup/test")),
+                &dir,
+                || {
+                    builds.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(50));
+                    std::fs::write(&daemon, b"built").unwrap();
+                },
+            )
+        }));
+    }
+    for h in handles {
+        assert_eq!(h.join().unwrap(), daemon);
+    }
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    assert!(dir.join("pa-cli-daemon-built-run-dedup_test").is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

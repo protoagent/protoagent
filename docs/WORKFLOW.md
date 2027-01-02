@@ -105,11 +105,78 @@ cargo clippy --workspace --all-targets -- -D warnings                  # lints +
 cargo clippy -p protoagent-core --no-default-features --all-targets -- -D warnings  # no-sqlite check
 cargo test -p protoagent-cli                                           # cli tests (no-sqlite build)
 env -u CLAUDE_CODE_SESSION_ID cargo test --workspace                   # quick test run
-./scripts/ci.sh                                                        # full local CI (incl. heavy inv_*)
+env -u CLAUDE_CODE_SESSION_ID cargo nextest run --workspace            # faster test run (add --doc via cargo test)
+env -u CLAUDE_CODE_SESSION_ID cargo test --workspace --doc             # doctests (not run by cargo-nextest)
+./scripts/ci.sh                                                        # full local CI (auto-uses nextest if installed, falls back to cargo test)
 ./scripts/ci-linux.sh                                                  # Linux CI in Docker (from macOS)
 scripts/ui-shots.sh --out /tmp/a                                       # screen captures (--compare /tmp/a)
 cargo deny check                                                       # licenses & advisories (manual, network)
 ```
+
+### Build & Test Speedups (Optional Local Tools)
+
+None of these tools are required to build or test `protoagent`; hosts lacking them keep working
+with default `cargo test` and the system linker.
+
+- **`cargo-nextest` (parallel per-process test runner):**
+  - Install locally with `cargo install cargo-nextest --locked` (or a prebuilt binary from its
+    releases). GitHub Actions installs it via `taiki-e/install-action@nextest`.
+  - Run locally with `env -u CLAUDE_CODE_SESSION_ID cargo nextest run --workspace`, followed by
+    `env -u CLAUDE_CODE_SESSION_ID cargo test --workspace --doc` because `cargo-nextest` does not
+    execute Rust doctests (`crates/protocol`, `crates/core`, and `crates/ui` carry doctests;
+    `crates/cli` has no `[lib]` target, so do not run `--doc` on it).
+  - [`.config/nextest.toml`](../.config/nextest.toml) runs `inv_runaway_cpu` exclusively (so its
+    `available_parallelism()` busy loops neither starve nor get starved by concurrent tests) and
+    serializes `cli` in the `default` profile when `PROTOAGENT_TEST_SKIP_DAEMON_BUILD` is unset
+    (preventing concurrent `daemon_bin()` rebuilds of `target/debug/protoagentd`). Under
+    `--profile ci` (`retries = 0`), `.github/workflows/ci.yml` and `./scripts/ci.sh` set
+    `PROTOAGENT_TEST_SKIP_DAEMON_BUILD=1` after building the workspace so `cli` tests run in
+    parallel without rebuilding `protoagentd`.
+  - `./scripts/ci.sh` detects `cargo nextest --version` automatically and runs
+    `cargo nextest run --profile ci` for the workspace and `protoagent-cli` plus
+    `cargo test --workspace --doc`, falling back cleanly to `cargo test` when `cargo-nextest` is
+    absent.
+  - Heavy invariants (`inv_flood`, `inv_many_sessions`, `inv_slow_client`) intentionally stay on
+    `cargo test -- --ignored` so each binary runs sequentially without competing for CPU or RSS.
+
+- **`mold` (fast linker, Linux only):**
+  - Tracked [`.cargo/config.toml`](../.cargo/config.toml) keeps `mold` commented out because Cargo
+    config cannot conditionally check whether a binary exists; uncommenting it would break fresh
+    Linux hosts lacking `mold`. macOS keeps Apple's default linker (`ld_prime`).
+  - In GitHub Actions (`ubuntu-latest`), `.github/workflows/ci.yml` installs `mold` on a
+    best-effort basis (`sudo apt-get install -y mold || true`), verifies
+    `cc -fuse-ld=mold` succeeds on a temporary file, and exports
+    `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS` /
+    `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS` via `$GITHUB_ENV`.
+  - Locally on Linux, configure `~/.cargo/config.toml` rather than the repo file so every worktree
+    and `./scripts/ci.sh` share one consistent `RUSTFLAGS` target cache without invalidating
+    compiled dependencies:
+    ```toml
+    [target.x86_64-unknown-linux-gnu]
+    # linker = "clang" # Only needed on older distros with GCC < 12.1
+    rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+
+    [target.aarch64-unknown-linux-gnu]
+    # linker = "clang" # Only needed on older distros with GCC < 12.1
+    rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+    ```
+
+- **`sccache` (shared compilation cache across parallel worktrees and CI):**
+  - Install `sccache` (e.g. distro package, Homebrew, or `cargo install sccache --locked`) and add
+    the following to `~/.cargo/config.toml` (or export `RUSTC_WRAPPER=sccache` and
+    `CARGO_INCREMENTAL=0`):
+    ```toml
+    [build]
+    rustc-wrapper = "sccache"
+    incremental = false
+    ```
+  - Disabling incremental compilation (`incremental = false`, `[profile.dev] incremental = false`, or
+    `CARGO_INCREMENTAL=0`) is required because `sccache` cannot cache Rust's incremental session
+    directories; `.github/workflows/ci.yml` sets `CARGO_INCREMENTAL: "0"` to avoid bloated
+    dependency-graph caches alongside `Swatinem/rust-cache@v2`. Do not put `CARGO_INCREMENTAL`
+    under `[env]` in Cargo config — `[env]` only applies to child processes, not Cargo itself.
+  - Tune cache size with `SCCACHE_CACHE_SIZE` (e.g. `20G`) and inspect hit rates with
+    `sccache --show-stats`.
 
 ## 5. Documentation Hierarchy & Everyday Rules
 
