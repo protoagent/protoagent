@@ -683,10 +683,10 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("secret.txt"), &escape_link).unwrap();
 
         let policy = FsPathPolicy {
-            cwd: cwd.clone(),
+            cwd,
             additional_directories: vec![extra.clone()],
             read_only_workdir: false,
-            denylist: vec![denied.clone(), root.join("future_aws")],
+            denylist: vec![denied, root.join("future_aws")],
         };
 
         assert!(policy.resolve_and_check("ok.txt", false).is_ok());
@@ -711,7 +711,7 @@ mod tests {
             .is_err());
         // Non-existent denied directory blocked too.
         let policy_with_aws = FsPathPolicy {
-            additional_directories: vec![extra.clone(), root.clone()],
+            additional_directories: vec![extra, root.clone()],
             ..policy.clone()
         };
         assert!(policy_with_aws
@@ -745,7 +745,7 @@ mod tests {
         let workers = FsWorkers::spawn(Arc::clone(&blobs), no_active()).unwrap();
         let mb = Arc::new(DriverMailbox::new());
         let policy = FsPathPolicy {
-            cwd: cwd.clone(),
+            cwd,
             additional_directories: vec![],
             read_only_workdir: false,
             denylist: vec![],
@@ -781,7 +781,7 @@ mod tests {
                     line: Some(2),
                     limit: Some(2),
                 },
-                policy: policy.clone(),
+                policy,
                 mailbox: Arc::clone(&mb),
             })
             .unwrap();
@@ -802,7 +802,7 @@ mod tests {
                 spill_id: SpillId(99),
                 mime: "text/plain".into(),
                 preview: "zzz".into(),
-                bytes: payload.clone(),
+                bytes: payload,
                 mailbox: Arc::clone(&mb),
             })
             .unwrap();
@@ -864,7 +864,7 @@ mod tests {
         let blobs = Arc::new(BlobStore::new(logs));
         let workers = FsWorkers::spawn(blobs, no_active()).unwrap();
         let policy = FsPathPolicy {
-            cwd: cwd.clone(),
+            cwd,
             additional_directories: vec![],
             read_only_workdir: false,
             denylist: vec![],

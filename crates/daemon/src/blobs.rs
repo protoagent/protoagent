@@ -622,7 +622,7 @@ mod tests {
 
         let get_req = Request::BlobGet {
             session: "rpc-s1".into(),
-            sha256: blob.sha256.clone(),
+            sha256: blob.sha256,
             offset: 0,
             limit: 64,
         };

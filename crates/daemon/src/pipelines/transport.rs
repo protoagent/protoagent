@@ -168,7 +168,7 @@ impl StepTransport for LocalTransport {
                         spec.args = filtered;
                     }
                     let mut step_for_intent = step_cfg.clone();
-                    step_for_intent.model = active_model.clone().or_else(|| {
+                    step_for_intent.model = active_model.or_else(|| {
                         active_agent
                             .is_none()
                             .then(|| step_cfg.model.clone())

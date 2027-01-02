@@ -69,7 +69,7 @@ fn restore_sets_feed_view_before_first_render() {
                     toggled: Vec::new(),
                 }),
                 b: Box::new(persist::SavedNode::Pane {
-                    path: p_path.clone(),
+                    path: p_path,
                     id: "hl-1".into(),
                     node: String::new(),
                     toggled: Vec::new(),
@@ -1487,7 +1487,7 @@ fn tab_colors_are_scoped_per_node_and_color_saved_does_not_flicker() {
     app.nodes.insert(remote.clone(), app::NodeView::default());
     let local_s = SessionKey::local("s1");
     let remote_s = SessionKey {
-        node: remote.clone(),
+        node: remote,
         id: "s1".into(),
     };
 

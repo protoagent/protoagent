@@ -18,7 +18,7 @@ use protoagent_core::time::{secs, unix_now};
 use protoagent_core::{github, linear};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -249,7 +249,7 @@ impl ClaimStrategy for GitBranchClaim {
     fn claim(&self, workdir: &Path, item: &WorkItem) -> anyhow::Result<bool> {
         let base = remote_base(workdir)?;
         let dst = format!("refs/heads/{}", item.branch_hint);
-        let mut cmd = Command::new("git");
+        let mut cmd = protoagent_sys::OwnCommand::new("git");
         cmd.arg("-C")
             .arg(workdir)
             // the claim pushes no new commit: the project's pre-push hook has nothing to check
@@ -292,10 +292,12 @@ fn remote_base(workdir: &Path) -> anyhow::Result<String> {
 
 /// (stdout, stderr) of `cmd`, whatever its exit status; an error if it runs longer than `limit`,
 /// after which neither it nor its children run.
-fn output_within(cmd: &mut Command, limit: Duration) -> std::io::Result<(String, String)> {
+fn output_within(
+    cmd: &mut protoagent_sys::OwnCommand,
+    limit: Duration,
+) -> std::io::Result<(String, String)> {
     use nix::sys::signal::{killpg, Signal};
     use std::io::Read;
-    use std::os::unix::process::CommandExt;
     fn drain(pipe: Option<impl Read + std::os::fd::AsRawFd>) -> String {
         let mut buf = Vec::new();
         if let Some(mut p) = pipe {
@@ -311,7 +313,7 @@ fn output_within(cmd: &mut Command, limit: Duration) -> std::io::Result<(String,
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    protoagent_sys::spawn_own(cmd, |mut child| {
+    cmd.spawn_own(|mut child| {
         let deadline = Instant::now() + limit;
         while child.try_wait()?.is_none() {
             if Instant::now() >= deadline {

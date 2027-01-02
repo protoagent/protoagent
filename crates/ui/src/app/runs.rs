@@ -1288,7 +1288,7 @@ impl App {
                     self.runs.over_tab = OverTab::Summary;
                     let path = format!("{dir}/summary.md");
                     let pkey = project.clone();
-                    let run_id = run.clone();
+                    let run_id = run;
                     let is_local = project.node.is_local();
                     perform(
                         move || {
@@ -1328,7 +1328,7 @@ impl App {
                     self.runs.retro_generating.insert(run.clone(), None);
                     let path = project.path.clone();
                     let pkey = project.clone();
-                    let run_id = run.clone();
+                    let run_id = run;
                     let agent = retro_agent(&r, &self.launch.agent);
                     let headless = AgentKind::from_name(&agent) == AgentKind::Claude;
                     let is_local = project.node.is_local();

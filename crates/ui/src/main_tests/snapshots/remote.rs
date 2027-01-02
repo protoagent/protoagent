@@ -48,7 +48,7 @@ fn remote_session() {
     for t in app.ws.terms.values_mut() {
         t.conn = termworker::Conn::Connected;
     }
-    app.selected = Some((p.clone(), s));
+    app.selected = Some((p, s));
     app.insp.tab = InspectorTab::Resources;
     check("remote-session", &app);
     // Artifacts: node icon sits in the inspector header corner instead of a "Runs on" card
@@ -67,7 +67,7 @@ fn move_dialog() {
     app.selected = Some((p.clone(), s.clone()));
     app.screen = Screen::Project(p.clone());
     let _ = app.update(Msg::Modal(ModalMsg::Move {
-        project: p.clone(),
+        project: p,
         session: s.clone(),
     }));
     let plan = protoagent_protocol::MovePlan {

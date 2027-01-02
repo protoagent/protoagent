@@ -42,7 +42,7 @@ fn color_survives_restarts() {
 
     manager.stop("nap").expect("stop");
     manager.reg.persist_now();
-    let reloaded = Manager::new(home.clone(), std::process::id() as i32);
+    let reloaded = Manager::new(home, std::process::id() as i32);
     reloaded.load_persisted();
     assert_eq!(reloaded.reg.get("nap").unwrap().snapshot().color, Some(4));
 

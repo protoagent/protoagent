@@ -6,7 +6,7 @@
 use base64::Engine as _;
 use protoagent_core::github::{cap_patch, PrFileDiff, PrImageDiff};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Maximum raw image bytes read per side (base/head) so base64 stays well below `MAX_FRAME = 4 MiB`.
 const MAX_IMAGE_BYTES: usize = 1_200_000;
@@ -46,7 +46,7 @@ pub fn local_pr_file_diff(
     }
     let range = format!("{base_oid}^{{commit}}..{head_oid}^{{commit}}");
     let ctx_arg = format!("-U{}", context.min(100_000));
-    let mut cmd = Command::new("git");
+    let mut cmd = protoagent_sys::OwnCommand::new("git");
     cmd.arg("-C")
         .arg(dir)
         .args(["diff", "--no-color", &ctx_arg]);
@@ -58,7 +58,7 @@ pub fn local_pr_file_diff(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let out = protoagent_sys::spawn_own(&mut cmd, |c| c.wait_with_output()).ok()?;
+    let out = cmd.spawn_own(|c| c.wait_with_output()).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -77,7 +77,7 @@ fn git_show_blob_b64(workdir: &Path, oid: &str, path: &str) -> Option<String> {
         return None;
     }
     let spec = format!("{oid}:{path}");
-    let mut cmd = Command::new("git");
+    let mut cmd = protoagent_sys::OwnCommand::new("git");
     cmd.arg("-C")
         .arg(workdir)
         .args(["show", &spec])
@@ -85,7 +85,7 @@ fn git_show_blob_b64(workdir: &Path, oid: &str, path: &str) -> Option<String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let out = protoagent_sys::spawn_own(&mut cmd, |c| c.wait_with_output()).ok()?;
+    let out = cmd.spawn_own(|c| c.wait_with_output()).ok()?;
     if !out.status.success() || out.stdout.is_empty() || out.stdout.len() > MAX_IMAGE_BYTES {
         return None;
     }
@@ -140,17 +140,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         let run = |args: &[&str]| {
-            let st = protoagent_sys::output(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(&dir)
-                    .args(args)
-                    .env("GIT_AUTHOR_NAME", "t")
-                    .env("GIT_AUTHOR_EMAIL", "t@t")
-                    .env("GIT_COMMITTER_NAME", "t")
-                    .env("GIT_COMMITTER_EMAIL", "t@t"),
-            )
-            .expect("git");
+            let st = protoagent_sys::OwnCommand::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .expect("git");
             assert!(st.status.success(), "{args:?}: {:?}", st.stderr);
             String::from_utf8_lossy(&st.stdout).trim().to_string()
         };

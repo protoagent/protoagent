@@ -47,7 +47,7 @@ impl App {
                         let req = protoagent_protocol::SessionControl::FileSuggestions {
                             query: String::new(),
                         };
-                        let p = project_path.clone();
+                        let p = project_path;
                         tasks.push(control(session.clone(), req, move |s, r| {
                             TermMsg::FeedRemoteFilesLoaded(s, p, r)
                         }));
@@ -123,7 +123,7 @@ impl App {
                         let req = protoagent_protocol::SessionControl::FileSuggestions {
                             query: String::new(),
                         };
-                        let p = project_path.clone();
+                        let p = project_path;
                         tasks.push(control(session.clone(), req, move |s, r| {
                             TermMsg::FeedRemoteFilesLoaded(s, p, r)
                         }));

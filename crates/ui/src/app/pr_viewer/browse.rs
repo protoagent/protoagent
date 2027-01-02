@@ -38,7 +38,7 @@ impl App {
                     None => {
                         self.pr_viewer.open.insert(
                             key.clone(),
-                            PrTabState::new(key.clone(), url.clone(), session, workdir),
+                            PrTabState::new(key.clone(), url, session, workdir),
                         );
                         true
                     }

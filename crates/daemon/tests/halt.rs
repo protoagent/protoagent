@@ -44,7 +44,7 @@ fn halt_stops_all_and_blocks_starts() {
         .create("c", "nap", &workdir, None, BTreeMap::new())
         .is_err());
     // the flag is on disk: a restarted daemon is still halted
-    let again = Manager::new(home.clone(), std::process::id() as i32);
+    let again = Manager::new(home, std::process::id() as i32);
     assert!(again.reg.health(0).halted);
 
     manager.halt(false).expect("halt off");

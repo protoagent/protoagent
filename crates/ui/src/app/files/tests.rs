@@ -197,7 +197,7 @@ fn editor_syncs_rename_delete_external_conflict_and_dirty_workspace_close() {
     // External stat change on a dirty tab surfaces the conflict banner immediately
     let key = app.files.editor.tabs[0].key.clone();
     let _ = app.handle_files(FilesMsg::Editor(EditorMsg::ExternalChecked {
-        key: key.clone(),
+        key,
         stat: ExternalStat::Entry(protoagent_protocol::FileEntry {
             name: "notes.txt".into(),
             path: "/proj/notes.txt".into(),
@@ -346,7 +346,7 @@ fn git_diff_markers_conflict_diff_and_readonly_daemon_guard() {
 
     // 2. ConflictDiffLoaded computes disk-vs-buffer diff overlay with word emphasis
     let _ = app.handle_files(FilesMsg::Editor(EditorMsg::ConflictDiffLoaded {
-        key: key.clone(),
+        key,
         disk: Ok("fn a() {}\nfn disk_version() {}\n".into()),
     }));
     let overlay = app.files.editor.tabs[0]
@@ -1563,7 +1563,7 @@ fn worktree_fallbacks_for_scopes_to_node_and_orders_deterministically() {
         short_pk.clone(),
         ProjectState {
             node: remote.clone(),
-            path: short_pk.path.clone(),
+            path: short_pk.path,
             ..Default::default()
         },
     );
@@ -1571,7 +1571,7 @@ fn worktree_fallbacks_for_scopes_to_node_and_orders_deterministically() {
         long_pk.clone(),
         ProjectState {
             node: remote.clone(),
-            path: long_pk.path.clone(),
+            path: long_pk.path,
             ..Default::default()
         },
     );

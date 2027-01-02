@@ -103,17 +103,6 @@ fn detect_file_glob_new_file() {
         "nope"
     ));
 
-    let dbg = std::path::PathBuf::from(profile.detect.dir.replace(
-        "{dir_dash}",
-        &protoagent_core::paths::claude_encode_path(&proj.to_string_lossy()),
-    ));
-    println!("[dbg] claude_dir = {}", dbg.display());
-    println!("[dbg] exists = {}", dbg.is_dir());
-    if let Ok(list) = std::fs::read_dir(&dbg) {
-        for e in list.flatten() {
-            println!("[dbg] file: {}", e.path().display());
-        }
-    }
     let id = protoagent_core::detect::discover(
         &profile,
         &proj.to_string_lossy(),
@@ -165,7 +154,7 @@ fn assignment_crud_and_index() {
     assert_eq!(got.id, "deadbeef");
 
     // an update rewrites the file in place
-    let mut a2 = a.clone();
+    let mut a2 = a;
     a2.status = AssignmentStatus::Running;
     store.save(&a2).unwrap();
     assert_eq!(store.get("t1").unwrap().status, AssignmentStatus::Running);

@@ -6,7 +6,7 @@ fn files_browser_split() {
     let mut app = live(Screen::Home);
     let (p, s) = busiest(&app);
     let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
-        project: p.clone(),
+        project: p,
         session: s.clone(),
     }));
     for t in app.ws.terms.values_mut() {
@@ -281,10 +281,7 @@ fn files_open_skill_viewer() {
     app.layout.inspector_open = false;
 
     let path = "/work/protoagent/.claude/skills/rust-engineer/SKILL.md".to_string();
-    let _ = app.handle(Msg::Config(ConfigMsg::OpenFile(
-        NodeId::local(),
-        path.clone(),
-    )));
+    let _ = app.handle(Msg::Config(ConfigMsg::OpenFile(NodeId::local(), path)));
     assert!(!app.files.editor.sidebar_open);
     assert_eq!(
         app.files

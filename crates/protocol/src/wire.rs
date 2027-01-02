@@ -730,7 +730,7 @@ mod frame_tests {
         let listing = FileListing {
             path: "/tmp".into(),
             parent: Some("/".into()),
-            entries: vec![entry.clone()],
+            entries: vec![entry],
             total: 1,
             truncated: false,
         };

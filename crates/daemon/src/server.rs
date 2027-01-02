@@ -75,7 +75,7 @@ pub fn run() -> anyhow::Result<()> {
     ddebug!("daemon", "RLIMIT_NOFILE soft limit: {nofile}");
     // orphaned agent processes are re-parented to the daemon, so the reaper collects them
     protoagent_sys::become_subreaper()?;
-    let manager = Arc::new(Manager::new(home.clone(), daemon_pid));
+    let manager = Arc::new(Manager::new(home, daemon_pid));
     // migrate logs from the old naming (.log.0 → .log)
     if let Ok(entries) = std::fs::read_dir(&manager.reg.logs_dir) {
         for e in entries.flatten() {
@@ -110,7 +110,6 @@ pub fn run() -> anyhow::Result<()> {
     let _ = protoagent_protocol::client::write_daemon_pid(daemon_pid);
     {
         let manager = Arc::clone(&manager);
-        let sock = sock.clone();
         std::thread::spawn(move || {
             let mut signals = signal_hook::iterator::Signals::new([
                 signal_hook::consts::SIGTERM,

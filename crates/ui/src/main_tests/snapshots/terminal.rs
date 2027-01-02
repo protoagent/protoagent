@@ -996,7 +996,7 @@ fn terminal_preview() {
         .collect();
     let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
         project: p.clone(),
-        session: s.clone(),
+        session: s,
     }));
     for k in [&others[0], &others[1]] {
         let _ = app.handle(Msg::Session(SessionMsg::Preview {
@@ -1083,7 +1083,7 @@ fn group_window() {
         .expect("a second session");
     let _ = app.handle(Msg::Session(SessionMsg::OpenTerminal {
         project: p.clone(),
-        session: s.clone(),
+        session: s,
     }));
     let _ = app.handle(Msg::Session(SessionMsg::OpenBeside {
         project: p,

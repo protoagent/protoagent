@@ -1146,7 +1146,7 @@ mod tests {
         let mut st = ProjectState {
             node: NodeId::local(),
             path: "/proj".into(),
-            assignments: vec![a.clone()],
+            assignments: vec![a],
             ..Default::default()
         };
         st.set_sessions(&std::sync::Arc::new(vec![
@@ -1225,7 +1225,7 @@ mod tests {
         );
         app.ws
             .terms
-            .insert(pty_sk.clone(), TermScreen::new(pk.clone(), pty_sk.clone()));
+            .insert(pty_sk.clone(), TermScreen::new(pk, pty_sk.clone()));
 
         assert!(!app.should_ping_pong_tail_end(&headless_sk));
         assert!(app.should_ping_pong_tail_end(&pty_sk));

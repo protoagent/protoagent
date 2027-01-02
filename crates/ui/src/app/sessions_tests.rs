@@ -13,10 +13,7 @@ fn new_session_goes_after_the_current_one() {
         ids(&["a", "b", "c", "n"])
     );
     // the current one is in another project: the end
-    assert_eq!(
-        place_after(abc.clone(), "n", Some("x")),
-        ids(&["a", "b", "c", "n"])
-    );
+    assert_eq!(place_after(abc, "n", Some("x")), ids(&["a", "b", "c", "n"]));
     // a refreshed card already lists the new one: no duplicate
     assert_eq!(
         place_after(ids(&["a", "n", "b"]), "n", Some("b")),

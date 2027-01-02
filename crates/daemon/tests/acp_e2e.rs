@@ -146,7 +146,11 @@ for line in sys.stdin:
 
 #[test]
 fn mock_acp_e2e_handshake_prompt_auto_allow_human_permission_and_stop() {
-    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+    if protoagent_sys::OwnCommand::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         eprintln!("python3 not installed, skipping mock_acp_e2e");
         return;
     }
@@ -478,7 +482,11 @@ handshake_timeout_ms = 5000
 
 #[test]
 fn real_acp_session_load_replay_and_queued_prompt_do_not_leak_into_fingerprint() {
-    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+    if protoagent_sys::OwnCommand::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         eprintln!("python3 not installed, skipping session/load replay regression test");
         return;
     }
@@ -594,7 +602,11 @@ fn real_acp_session_load_replay_and_queued_prompt_do_not_leak_into_fingerprint()
 
 #[test]
 fn real_acp_refused_prompt_write_terminates_session_cleanly() {
-    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+    if protoagent_sys::OwnCommand::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         eprintln!("python3 not installed, skipping refused prompt write regression test");
         return;
     }
@@ -765,7 +777,11 @@ for line in sys.stdin:
 
 #[test]
 fn mock_codex_app_server_e2e_spawn_steer_approval_and_fork_with_last_turn_id() {
-    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+    if protoagent_sys::OwnCommand::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         eprintln!("python3 not installed, skipping codex app-server E2E");
         return;
     }
@@ -1115,7 +1131,11 @@ for line in sys.stdin:
 
 #[test]
 fn mock_acp_e2e_terminal_callbacks_full_lifecycle_limits_security_and_zero_zombies() {
-    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+    if protoagent_sys::OwnCommand::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         eprintln!("python3 not installed, skipping terminal callbacks E2E");
         return;
     }
@@ -1240,7 +1260,11 @@ enable_terminal_callbacks = true
 
 #[test]
 fn mock_acp_e2e_terminal_callbacks_disabled_returns_32601() {
-    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+    if protoagent_sys::OwnCommand::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         eprintln!("python3 not installed, skipping disabled terminal callbacks E2E");
         return;
     }
@@ -1420,7 +1444,11 @@ for line in sys.stdin:
 
 #[test]
 fn mock_acp_e2e_pipelined_4mib_terminal_output_and_release_does_not_drop_replies() {
-    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+    if protoagent_sys::OwnCommand::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         eprintln!("python3 not installed, skipping pipelined 4 MiB terminal E2E");
         return;
     }
@@ -1654,7 +1682,11 @@ for line in sys.stdin:
 
 #[test]
 fn mock_acp_e2e_eight_4mib_outputs_escaped_output_and_prompt_during_drain() {
-    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+    if protoagent_sys::OwnCommand::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         eprintln!("python3 not installed, skipping 8x4MiB terminal E2E");
         return;
     }
@@ -1922,7 +1954,11 @@ fn wait_for_log_substr(mgr: &Manager, name: &str, needle: &str, timeout: Duratio
 
 #[test]
 fn multiplexed_acp_e2e_shared_pid_id_collision_detach_and_idle_ttl() {
-    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+    if protoagent_sys::OwnCommand::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         eprintln!("python3 not installed, skipping multiplexed_acp_e2e");
         return;
     }
@@ -2040,7 +2076,11 @@ fn multiplexed_acp_e2e_shared_pid_id_collision_detach_and_idle_ttl() {
 
 #[test]
 fn multiplexed_acp_e2e_mismatched_isolation_spawns_separate_pids() {
-    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+    if protoagent_sys::OwnCommand::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         eprintln!("python3 not installed, skipping multiplexed_acp_e2e_mismatched_isolation");
         return;
     }
@@ -2134,7 +2174,11 @@ fn multiplexed_acp_e2e_mismatched_isolation_spawns_separate_pids() {
 
 #[test]
 fn multiplexed_acp_e2e_shared_crash_fanout_zero_zombies() {
-    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+    if protoagent_sys::OwnCommand::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         eprintln!("python3 not installed, skipping multiplexed_acp_e2e_shared_crash_fanout");
         return;
     }
@@ -2325,7 +2369,11 @@ for line in sys.stdin:
 
 #[test]
 fn multiplexed_codex_e2e_handshake_once_and_warm_reattach() {
-    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+    if protoagent_sys::OwnCommand::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         eprintln!("python3 not installed, skipping multiplexed_codex_e2e");
         return;
     }
@@ -2592,7 +2640,11 @@ for line in sys.stdin:
 
 #[test]
 fn multiplexed_acp_e2e_burst_early_notify_oversized_stderr_and_exit_drain() {
-    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+    if protoagent_sys::OwnCommand::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         eprintln!("python3 not installed, skipping multiplexed_acp_e2e_audit");
         return;
     }
@@ -2721,7 +2773,11 @@ fn multiplexed_acp_e2e_burst_early_notify_oversized_stderr_and_exit_drain() {
 
 #[test]
 fn multiplexed_acp_e2e_halt_and_idle_kill_grandchildren() {
-    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+    if protoagent_sys::OwnCommand::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         eprintln!("python3 not installed, skipping multiplexed_acp_e2e_grandchildren");
         return;
     }
@@ -2846,7 +2902,11 @@ multiplex = true
 
 #[test]
 fn multiplexed_acp_e2e_hanging_init_recovers_and_subagents_preserve_root_route() {
-    if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+    if protoagent_sys::OwnCommand::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         eprintln!("python3 not installed, skipping multiplexed_acp_e2e_hanging_init");
         return;
     }

@@ -8,14 +8,13 @@ use protoagent_daemon::manager::Manager;
 use protoagent_protocol::NewAssignment;
 
 fn git(dir: &std::path::Path, args: &[&str]) {
-    // via `output()`: the Manager's reaper runs in this process and would steal the child
-    let out = protoagent_sys::output(
-        std::process::Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
-            .arg(dir)
-            .args(args),
-    )
-    .unwrap();
+    // via `OwnCommand`: the Manager's reaper runs in this process and would steal the child
+    let out = protoagent_sys::OwnCommand::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
     assert!(out.status.success(), "git {args:?}: {out:?}");
 }
 
@@ -130,7 +129,7 @@ fn run_step_assignments() {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     manager.stop(&a2.id).unwrap();
     manager.stop(&p.id).unwrap();
-    let manager2 = Manager::new(home.clone(), std::process::id() as i32);
+    let manager2 = Manager::new(home, std::process::id() as i32);
     let names = manager2.load_persisted();
     assert!(names.contains(&a2.id) && names.contains(&p.id), "{names:?}");
     manager2.resume_on_start(&names);

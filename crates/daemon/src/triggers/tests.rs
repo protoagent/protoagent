@@ -393,7 +393,7 @@ fn a_branch_is_claimed_by_one_push() {
 #[test]
 fn a_stuck_command_is_killed_with_its_children() {
     let root = temp("stuck");
-    let mut cmd = Command::new("sh");
+    let mut cmd = protoagent_sys::OwnCommand::new("sh");
     cmd.args(["-c", "touch started; (sleep 1; touch survived) & wait"])
         .current_dir(&root);
     let e = output_within(&mut cmd, Duration::from_millis(300)).expect_err("times out");
