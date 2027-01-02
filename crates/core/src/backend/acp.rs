@@ -39,6 +39,17 @@ impl CliAdapter for AcpCli {
     fn model_args(&self, model: &str) -> Vec<String> {
         vec!["--model".into(), model.to_string()]
     }
+
+    fn validate_session_id(&self, session_id: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !session_id.starts_with('-')
+                && !session_id
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace()),
+            "invalid ACP session id: {session_id:?}"
+        );
+        Ok(())
+    }
 }
 
 struct AcpHeadless;
