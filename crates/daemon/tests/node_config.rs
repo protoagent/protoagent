@@ -12,7 +12,7 @@ use std::sync::Arc;
 fn node_config_returns_clients_and_user_configs_over_socket() {
     let home = common::temp_home("pa-node-cfg-e2e");
     let sock = home.join("daemon.sock");
-    let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
+    let manager = Arc::new(Manager::new(home, std::process::id() as i32));
     common::listen(&manager, &sock);
 
     let mut conn = Connection::connect_to(&sock).unwrap();

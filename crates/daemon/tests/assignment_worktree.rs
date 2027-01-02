@@ -12,14 +12,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    // via `output()`: the Manager's reaper runs in this process and would steal the child
-    let out = protoagent_sys::output(
-        std::process::Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
-            .arg(dir)
-            .args(args),
-    )
-    .unwrap();
+    // via `OwnCommand`: the Manager's reaper runs in this process and would steal the child
+    let out = protoagent_sys::OwnCommand::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
     assert!(out.status.success(), "git {args:?}: {out:?}");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }

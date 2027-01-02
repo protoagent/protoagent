@@ -670,7 +670,7 @@ mod tests {
 
         let _ = app.handle_config(ConfigMsg::Created {
             project: p,
-            path: path.clone(),
+            path,
             res: Ok(()),
         });
         assert!(!app.files.editor.sidebar_open);

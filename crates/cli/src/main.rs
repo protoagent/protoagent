@@ -435,6 +435,7 @@ fn notify_request(
 
 const HANDOFF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+#[allow(clippy::print_stdout)]
 fn handoff(
     blocked: Option<String>,
     verdict: Option<String>,
@@ -531,6 +532,7 @@ fn replay_cmd(conn: &mut Connection, wd: &str, args: &[String]) -> Result<()> {
 
 /// `protoagent triggers check | trust`: the text that is parsed is the one whose trust is
 /// reported or confirmed. `wd` is canonical, as it keys the trust record.
+#[allow(clippy::print_stdout)]
 fn triggers_cmd(home: &Path, wd: &Path, cmd: &TriggersCmd) -> Result<()> {
     use protoagent_core::pipeline::{self, triggers, trust};
     let confirm = matches!(cmd, TriggersCmd::Trust);
@@ -581,6 +583,7 @@ fn wave_status_tag(st: &protoagent_core::pipeline::waves::WaveStatus) -> &'stati
     }
 }
 
+#[allow(clippy::print_stdout)]
 fn queue_cmd(wd: &Path, dir: Option<&str>, cmd: &QueueCmd) -> Result<()> {
     use anyhow::Context;
     use protoagent_core::pipeline::{waves, Run};
@@ -829,11 +832,13 @@ fn run_cmd(
 }
 
 // shortcut: pipeline answers print as JSON; a table once the engine (T6) serves real runs
+#[allow(clippy::print_stdout)]
 fn print_json(v: &serde_json::Value) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(v)?);
     Ok(())
 }
 
+#[allow(clippy::print_stdout)]
 fn hooks_cmd(cmd: HooksCmd) -> Result<()> {
     use protoagent_core::backend::hooks::is_cline_profile;
     use protoagent_core::backend::{all_hook_adapters, hook_adapter_for};
@@ -1103,6 +1108,7 @@ fn find_assignment(
 }
 
 /// `move`: the source is node `from` (its tunnel), the target the local daemon.
+#[allow(clippy::print_stdout)]
 fn move_cmd(
     home: &Path,
     workdir: Option<String>,
@@ -1172,6 +1178,7 @@ fn move_cmd(
     Ok(())
 }
 
+#[allow(clippy::print_stdout)]
 fn print_step(
     step: protoagent_core::client::nodes::Step,
     r: Result<String, &protoagent_core::client::nodes::NodeState>,
@@ -1187,6 +1194,7 @@ fn print_step(
     }
 }
 
+#[allow(clippy::print_stdout)]
 fn node_cmd(home: &Path, cmd: NodeCmd) -> Result<()> {
     use protoagent_core::client::nodes;
     match cmd {
@@ -1242,6 +1250,7 @@ fn node_cmd(home: &Path, cmd: NodeCmd) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::print_stdout)]
 fn update_cmd(check: bool, version: Option<String>) -> Result<()> {
     use protoagent_core::update::{self, UpdateOutcome};
     let current = protoagent_protocol::VERSION;
@@ -1404,6 +1413,7 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 /// `init` always works on the current folder: `--workdir` is not for it.
+#[allow(clippy::print_stdout)]
 fn init(home: &Path, name: Option<String>, description: Option<String>) -> Result<()> {
     let wd = cwd();
     let info = project_init(
@@ -1417,7 +1427,7 @@ fn init(home: &Path, name: Option<String>, description: Option<String>) -> Resul
 }
 
 /// Connects only after the local checks, so a missing `init` fails without a daemon.
-#[allow(clippy::too_many_arguments)] // one per `new` flag
+#[allow(clippy::too_many_arguments, clippy::print_stdout)] // one per `new` flag
 fn new(
     home: &Path,
     agent: String,
@@ -1525,6 +1535,7 @@ fn attach(conn: &mut Connection, wd: &str, name: &str) -> Result<()> {
 }
 
 /// `ls --all`: the recents as the daemon reads them, in the old `recent.json` shape.
+#[allow(clippy::print_stdout)]
 fn ls_projects(conn: &mut Connection, json: bool) -> Result<()> {
     let rec: Vec<protoagent_core::store::RecentEntry> =
         protoagent_core::client::daemon::projects(conn)?
@@ -1550,6 +1561,7 @@ fn ls_projects(conn: &mut Connection, json: bool) -> Result<()> {
 }
 
 /// `ls`: the assignments of the project at `wd`.
+#[allow(clippy::print_stdout)]
 fn ls(conn: &mut Connection, wd: &str, json: bool) -> Result<()> {
     let assignments = protoagent_core::client::daemon::assignments(conn, wd)?;
     let infos = conn.list()?;
@@ -1584,6 +1596,7 @@ fn short_sid(sid: &str) -> String {
     }
 }
 
+#[allow(clippy::print_stdout)]
 fn rm(conn: &mut Connection, wd: &str, name: &str) -> Result<()> {
     let a = protoagent_core::client::daemon::delete_assignment(conn, wd, name)?;
     println!("deleted {}", a.name);
@@ -1596,6 +1609,7 @@ fn rm(conn: &mut Connection, wd: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::print_stdout)]
 fn set_id(conn: &mut Connection, wd: &str, name: &str, session_id: String) -> Result<()> {
     let patch = protoagent_protocol::AssignmentPatch {
         agent_session_id: Some(session_id),
@@ -1606,6 +1620,7 @@ fn set_id(conn: &mut Connection, wd: &str, name: &str, session_id: String) -> Re
     Ok(())
 }
 
+#[allow(clippy::print_stdout)]
 fn id(conn: &mut Connection, wd: &str, name: &str) -> Result<()> {
     println!("{}", find_assignment(conn, wd, name)?.agent_session_id);
     Ok(())
@@ -1638,6 +1653,7 @@ fn log(mut conn: Connection, wd: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::print_stdout)]
 fn signal(conn: &mut Connection, wd: &str, name: &str, sig: i32) -> Result<()> {
     let a = find_assignment(conn, wd, name)?;
     conn.signal(&a.id, sig)?;
@@ -1645,6 +1661,7 @@ fn signal(conn: &mut Connection, wd: &str, name: &str, sig: i32) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::print_stdout)]
 fn node_info() -> Result<()> {
     let info = protoagent_core::client::nodes::NodeInfo::here()?;
     println!("{}", serde_json::to_string(&info)?);
@@ -1652,6 +1669,7 @@ fn node_info() -> Result<()> {
 }
 
 /// `halt [on|off]`: switches when asked, then prints the daemon's state.
+#[allow(clippy::print_stdout)]
 fn halt(c: &mut Connection, to: Option<&str>) -> Result<()> {
     if let Some(to) = to {
         c.call_halt(to == "on")?;
@@ -1668,6 +1686,7 @@ fn halt(c: &mut Connection, to: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::print_stdout)]
 fn daemon(restart: bool) -> Result<()> {
     if restart {
         protoagent_protocol::client::restart_daemon()?;
@@ -1680,6 +1699,7 @@ fn daemon(restart: bool) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::print_stdout)]
 fn run_attach(assignment_id: &str) -> Result<()> {
     use crossterm::event::{Event as CtEvent, KeyCode, KeyEventKind, KeyModifiers};
 
@@ -1754,6 +1774,7 @@ enum AttachInput {
     Resize(u16, u16),
 }
 
+#[allow(clippy::print_stdout)]
 fn attach_loop(
     assignment_id: &str,
     mut stream: protoagent_protocol::client::AttachStream,
@@ -1810,6 +1831,7 @@ fn attach_loop(
 }
 
 /// Reconnect from the same cursor; returns None if Ctrl-] was pressed while waiting.
+#[allow(clippy::print_stdout)]
 fn reattach(
     assignment_id: &str,
     cursor: u64,
@@ -1835,6 +1857,7 @@ fn reattach(
     }
 }
 
+#[allow(clippy::print_stdout)]
 fn doctor(home: &Path, session: Option<&str>, json: bool) -> Result<()> {
     let logs = protoagent_core::paths::logs_dir(home);
     let sock = protoagent_core::paths::daemon_sock(home);

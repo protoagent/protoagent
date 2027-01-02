@@ -742,7 +742,7 @@ impl McpGithubCall {
         }
         if has_pr {
             let number = num_field(&["pull_number", "pullNumber", "number"]);
-            if let (Some(owner), Some(repo), Some(number)) = (owner.clone(), repo.clone(), number) {
+            if let (Some(owner), Some(repo), Some(number)) = (owner, repo, number) {
                 return Some(Self {
                     kind: McpGithubKind::Item {
                         kind: GhKind::Pr,

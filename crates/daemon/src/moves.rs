@@ -20,7 +20,6 @@ use protoagent_protocol::{now_rfc3339, MoveFile, MovePackage, MovePlan};
 use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// The branch as a git bundle; absent when the branch has nothing beyond `origin`.
@@ -1855,14 +1854,13 @@ pub(crate) fn import_branch(
     if !have() && !pkg.plan.remote.is_empty() {
         // errors are left to the next step, which names what is missing
         let ssh = std::env::var("GIT_SSH_COMMAND").unwrap_or("ssh -o BatchMode=yes".into());
-        let _ = protoagent_sys::output(
-            Command::new("git")
-                .arg("-C")
-                .arg(workdir)
-                .args(["fetch", "-q", "origin"])
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("GIT_SSH_COMMAND", ssh),
-        );
+        let _ = protoagent_sys::OwnCommand::new("git")
+            .arg("-C")
+            .arg(workdir)
+            .args(["fetch", "-q", "origin"])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_SSH_COMMAND", ssh)
+            .output();
         laps.lap("fetch origin");
     }
     if bundle.exists() {
@@ -2044,7 +2042,7 @@ mod tests {
         assert!(m.resolve_move_strategy(&step_a, &cline).is_err());
 
         // Empty session with no log fails cleanly even when prompt is set.
-        let mut empty_a = base_a.clone();
+        let mut empty_a = base_a;
         empty_a.prompt = "ignored without log".into();
         assert!(m
             .build_session_handoff(&empty_a, &cline, None, None)

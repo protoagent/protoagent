@@ -218,7 +218,7 @@ pub(crate) fn composer<'a>(
         !pane.history.is_empty() && (pane.draft.is_empty() || pane.history_idx.is_some());
 
     let k_bind = key.clone();
-    let accept_ghost = ghost_suggestion.clone();
+    let accept_ghost = ghost_suggestion;
     let editor = editor_widget(&pane.draft_editor)
         .id(feed_composer_id(key))
         .placeholder(placeholder_text)

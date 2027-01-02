@@ -239,18 +239,16 @@ impl PtyChild {
             let extra: Vec<(String, String)> =
                 env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
             let wrapped = protoagent_sys::sandbox::wrap_shell_command(policy, cmd_line, &extra)?;
-            let mut c = std::process::Command::new(&wrapped.program);
-            c.args(&wrapped.args)
-                .current_dir(workdir)
-                .stdin(std::process::Stdio::piped())
+            let mut c = wrapped.to_command(workdir);
+            c.stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .env_clear();
-            for (k, v) in &wrapped.env {
-                c.env(k, v);
-            }
+                .stderr(std::process::Stdio::piped());
             c
         } else {
+            // Long-lived unsandboxed headless session child: spawned with `setsid()` and reaped by
+            // the daemon's unified reaper thread (must not use `spawn_own`; sandboxed sessions use
+            // `SandboxedCommand::to_command`).
+            #[allow(clippy::disallowed_methods)]
             let mut c = std::process::Command::new("sh");
             c.arg("-c")
                 .arg(cmd_line)

@@ -3876,7 +3876,7 @@ mod tests {
             max_usd: None,
             model_name: String::new(),
             fs_workers: Some(Arc::clone(&workers)),
-            fs_policy: Some(FsPathPolicy::new(cwd.clone(), vec![], false)),
+            fs_policy: Some(FsPathPolicy::new(cwd, vec![], false)),
             enable_terminal_callbacks: false,
             sandbox_policy: None,
             wire_log_path: Some(home.join("s1.wire.jsonl")),
@@ -4179,7 +4179,11 @@ mod tests {
 
     #[test]
     fn codex_app_server_driver_runtime_dedicated_pipe_handshake_turn_approval_and_usage() {
-        if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+        if protoagent_sys::OwnCommand::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
             eprintln!("python3 not installed, skipping codex driver_runtime pipe test");
             return;
         }
@@ -4303,7 +4307,7 @@ for line in sys.stdin:
             },
             policy_ctx: PolicyContext {
                 cwd: cwd.clone(),
-                allowed_paths: vec![cwd.clone()],
+                allowed_paths: vec![cwd],
                 unattended: false,
                 max_auto_scope: protoagent_protocol::PermissionScope::Once,
                 bypass: false,
@@ -4804,7 +4808,11 @@ for line in sys.stdin:
 
         // 2. Delayed reader: initial tiny reply + 4 MiB+ reply + trailing release reply all arrive
         // in strict FIFO order after retrying backpressure.
-        if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_ok() {
+        if protoagent_sys::OwnCommand::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
             let cmd = format!(
                 "python3 -c \"import sys, time; time.sleep(0.15); out=open('{}','wb'); [out.write((str(len(line))+':'+line[:12].decode()+':'+line[-6:].decode()).encode()) for line in sys.stdin.buffer]; out.close()\"",
                 out_file.display()
@@ -5005,7 +5013,7 @@ for line in sys.stdin:
             max_usd: None,
             model_name: String::new(),
             fs_workers: Some(workers),
-            fs_policy: Some(FsPathPolicy::new(cwd.clone(), vec![], false)),
+            fs_policy: Some(FsPathPolicy::new(cwd, vec![], false)),
             enable_terminal_callbacks: true,
             sandbox_policy: None,
             wire_log_path: None,
@@ -5273,7 +5281,11 @@ for line in sys.stdin:
 
     #[test]
     fn driver_runtime_defers_commands_and_queues_non_control_writes_during_control_drain() {
-        if protoagent_sys::output(std::process::Command::new("python3").arg("--version")).is_err() {
+        if protoagent_sys::OwnCommand::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
             eprintln!("python3 not installed, skipping non-control write deferral test");
             return;
         }

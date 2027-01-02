@@ -709,7 +709,7 @@ mod tests {
         let mut a = Assignment {
             id: "deadbeef".into(),
             name: "first".into(),
-            workdir: wd.clone(),
+            workdir: wd,
             created_at: "2026-12-01T00:00:00Z".into(),
             ..Default::default()
         };

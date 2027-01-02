@@ -941,7 +941,7 @@ impl Step {
         let g = self.group();
         if g.len() > 1 {
             let mut any_pending_or_active = false;
-            for idx in g.clone() {
+            for idx in g {
                 match self.r.steps[idx].state.clone() {
                     StepState::Pending => {
                         any_pending_or_active = true;

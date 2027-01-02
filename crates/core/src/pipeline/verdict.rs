@@ -610,7 +610,7 @@ mod tests {
             },
             Finding::parse_plain("src/only_codex.rs:20 unused var"),
         ];
-        let merged = cluster_findings(&[(s1.clone(), &f1), (s2.clone(), &f2)]);
+        let merged = cluster_findings(&[(s1, &f1), (s2, &f2)]);
         assert_eq!(merged.len(), 3);
         assert!(merged[0].consensus);
         assert_eq!(merged[0].canonical.severity, Severity::Critical);

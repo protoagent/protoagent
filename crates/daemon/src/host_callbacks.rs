@@ -23,7 +23,7 @@ use std::io::{self, ErrorKind, Read};
 use std::os::fd::BorrowedFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -394,12 +394,8 @@ pub(crate) fn run_terminal_create_job(job: TerminalCreateJob) {
         }
     };
 
-    let mut cmd = Command::new(&boxed.program);
-    cmd.args(&boxed.args)
-        .current_dir(&validated.cwd)
-        .env_clear()
-        .envs(boxed.env)
-        .stdin(Stdio::null())
+    let mut cmd = boxed.to_command(&validated.cwd);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::from(write_pipe))
         .stderr(Stdio::from(stderr_pipe));
     // SAFETY: `setpgid(0, 0)` is async-signal-safe and runs between `fork` and `exec` without
@@ -1457,7 +1453,9 @@ mod tests {
     /// Inside a sandboxed pipeline step (the CI gate) bwrap cannot make a second namespace.
     fn skipped_in_a_sandboxed_step(test: &str) -> bool {
         let nested = std::env::var_os("PROTOAGENT_CTL").is_some()
-            && protoagent_sys::output(Command::new("bwrap").args(["--ro-bind", "/", "/", "true"]))
+            && protoagent_sys::OwnCommand::new("bwrap")
+                .args(["--ro-bind", "/", "/", "true"])
+                .output()
                 .is_ok_and(|o| !o.status.success());
         if nested {
             eprintln!("{test}: skipped, no nested bwrap in a sandboxed step");
@@ -1858,14 +1856,8 @@ mod tests {
                 &[],
             )
             .expect("live sandbox");
-            let out = protoagent_sys::output(
-                Command::new(&live_boxed.program)
-                    .args(&live_boxed.args)
-                    .current_dir(&cwd)
-                    .env_clear()
-                    .envs(live_boxed.env),
-            )
-            .expect("run sandbox");
+            let mut cmd = live_boxed.to_command(&cwd);
+            let out = protoagent_sys::output(&mut cmd).expect("run sandbox");
             assert!(
                 out.status.success(),
                 "sandbox failed to enter or allowed ro write: status={:?}, stderr={}",

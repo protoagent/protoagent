@@ -566,7 +566,7 @@ fn frame_lock_bench() {
         adapter.request_device(&wgpu::DeviceDescriptor::default()),
     )
     .expect("device");
-    println!("adapter: {}", adapter.get_info().name);
+    eprintln!("adapter: {}", adapter.get_info().name);
     let mut pipeline = Pipeline::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
 
     fn screen(cols: usize, rows: usize, kind: &str) -> Vec<u8> {
@@ -598,7 +598,7 @@ fn frame_lock_bench() {
         v.sort_by(f64::total_cmp);
         let n = v.len().max(1);
         let at = |q: usize| v.get(n * q / 100).copied().unwrap_or(0.0);
-        println!(
+        eprintln!(
             "  {name:<12} p50 {:>7.3} p99 {:>7.3} ms (n={})",
             at(50),
             at(99),
@@ -666,13 +666,13 @@ fn frame_lock_bench() {
             line("prepare", &mut prep);
         };
 
-        println!("{kind} {cols}x{rows}, no parser, unpaced");
+        eprintln!("{kind} {cols}x{rows}, no parser, unpaced");
         frame_loop(2, false, true);
 
         // relock: the unyielding loop that starved the UI; feed_chunks: the worker's real
         // pacing on a log replay; gap: 200 us stands for the socket read between batches
         for mode in ["relock", "feed_chunks", "gap"] {
-            println!("{kind} {cols}x{rows}, parser {mode}, 8 ms pace");
+            eprintln!("{kind} {cols}x{rows}, parser {mode}, 8 ms pace");
             let stop = Arc::new(AtomicBool::new(false));
             let worker = {
                 let (shared, stop, stream) =
@@ -704,7 +704,7 @@ fn frame_lock_bench() {
             stop.store(true, Relaxed);
             let (mbs, mut waits) = worker.join().expect("worker");
             line("worker wait", &mut waits);
-            println!("  feed {mbs:.1} MB/s");
+            eprintln!("  feed {mbs:.1} MB/s");
         }
     }
 }
@@ -731,7 +731,7 @@ fn alt_screen_damage_bench() {
         adapter.request_device(&wgpu::DeviceDescriptor::default()),
     )
     .expect("device");
-    println!("adapter: {}", adapter.get_info().name);
+    eprintln!("adapter: {}", adapter.get_info().name);
     let mut pipeline = Pipeline::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
 
     let (cols, rows) = (286usize, 63usize);
@@ -842,13 +842,13 @@ fn alt_screen_damage_bench() {
             v.sort_by(f64::total_cmp);
             v.get(v.len() * q / 100).copied().unwrap_or(0.0)
         };
-        println!(
+        eprintln!(
             "{mode} {cols}x{rows}: {frames} frames, full damage {full}, partial lines p50 {} p99 {} max {}",
             pct(&mut damaged, 50),
             pct(&mut damaged, 99),
             damaged.last().copied().unwrap_or(0.0),
         );
-        println!(
+        eprintln!(
             "  draw p50 {:.3} p99 {:.3} ms, prepare p50 {:.3} p99 {:.3} ms",
             pct(&mut draw, 50),
             pct(&mut draw, 99),

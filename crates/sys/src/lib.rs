@@ -220,6 +220,109 @@ pub fn output_timeout(
     })
 }
 
+/// Builder wrapper around [`std::process::Command`] that only exposes subreaper-safe execution
+/// methods registered in `OWN` (`output`, `output_timeout`, `spawn_own`).
+#[derive(Debug)]
+pub struct OwnCommand(std::process::Command);
+
+impl OwnCommand {
+    /// Creates a new subreaper-safe command for `program`.
+    pub fn new(program: impl AsRef<std::ffi::OsStr>) -> Self {
+        Self(std::process::Command::new(program))
+    }
+
+    pub fn arg(&mut self, arg: impl AsRef<std::ffi::OsStr>) -> &mut Self {
+        self.0.arg(arg);
+        self
+    }
+
+    pub fn args<I, S>(&mut self, args: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        self.0.args(args);
+        self
+    }
+
+    pub fn current_dir(&mut self, dir: impl AsRef<std::path::Path>) -> &mut Self {
+        self.0.current_dir(dir);
+        self
+    }
+
+    pub fn env(
+        &mut self,
+        key: impl AsRef<std::ffi::OsStr>,
+        val: impl AsRef<std::ffi::OsStr>,
+    ) -> &mut Self {
+        self.0.env(key, val);
+        self
+    }
+
+    pub fn envs<I, K, V>(&mut self, vars: I) -> &mut Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<std::ffi::OsStr>,
+        V: AsRef<std::ffi::OsStr>,
+    {
+        self.0.envs(vars);
+        self
+    }
+
+    pub fn env_remove(&mut self, key: impl AsRef<std::ffi::OsStr>) -> &mut Self {
+        self.0.env_remove(key);
+        self
+    }
+
+    pub fn env_clear(&mut self) -> &mut Self {
+        self.0.env_clear();
+        self
+    }
+
+    pub fn stdin(&mut self, cfg: impl Into<std::process::Stdio>) -> &mut Self {
+        self.0.stdin(cfg);
+        self
+    }
+
+    pub fn stdout(&mut self, cfg: impl Into<std::process::Stdio>) -> &mut Self {
+        self.0.stdout(cfg);
+        self
+    }
+
+    pub fn stderr(&mut self, cfg: impl Into<std::process::Stdio>) -> &mut Self {
+        self.0.stderr(cfg);
+        self
+    }
+
+    /// Places the child in process group `pgroup` (`0` makes it leader of its own group).
+    pub fn process_group(&mut self, pgroup: i32) -> &mut Self {
+        use std::os::unix::process::CommandExt;
+        self.0.process_group(pgroup);
+        self
+    }
+
+    /// Runs the command through [`output`] (stdin closed, stdout/stderr piped, registered in `OWN`).
+    pub fn output(&mut self) -> std::io::Result<std::process::Output> {
+        output(&mut self.0)
+    }
+
+    /// Runs the command through [`output_timeout`] (stdin closed, capped capture, registered in `OWN`).
+    pub fn output_timeout(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<Option<std::process::Output>> {
+        output_timeout(&mut self.0, timeout)
+    }
+
+    /// Spawns the command through [`spawn_own`] so a process-wide reaper leaves it to `wait`.
+    pub fn spawn_own<T>(
+        &mut self,
+        wait: impl FnOnce(std::process::Child) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        spawn_own(&mut self.0, wait)
+    }
+}
+
 /// For a reaper: if `pid` belongs to a `spawn_own` caller, waits until that caller has
 /// reaped it and returns true; false means the reaper may reap it itself.
 pub fn wait_if_own(pid: i32) -> bool {
@@ -700,6 +803,43 @@ mod tests {
         let timed_out =
             super::output_timeout(&mut slow, std::time::Duration::from_millis(80)).unwrap();
         assert!(timed_out.is_none(), "slow command should time out");
+    }
+
+    #[test]
+    fn own_command_runs_through_own_helpers() {
+        let (dir, _rm) = temp_dir("own-cmd");
+        let out = super::OwnCommand::new("sh")
+            .args(["-c", "printf '%s:%s' \"$PWD\" \"$PA_OWN_TEST\""])
+            .current_dir(&dir)
+            .env("PA_OWN_TEST", "ok")
+            .process_group(0)
+            .output()
+            .expect("own output");
+        assert!(out.status.success());
+        let expected_dir = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        let got = String::from_utf8_lossy(&out.stdout);
+        let (got_dir, got_val) = got.split_once(':').expect("dir:val");
+        let got_dir = std::fs::canonicalize(got_dir).unwrap_or_else(|_| got_dir.into());
+        assert_eq!(got_dir, expected_dir);
+        assert_eq!(got_val, "ok");
+
+        let timed = super::OwnCommand::new("sh")
+            .arg("-c")
+            .arg("echo timed-ok")
+            .output_timeout(std::time::Duration::from_secs(2))
+            .expect("own output_timeout")
+            .expect("completes");
+        assert!(timed.status.success());
+        assert_eq!(String::from_utf8_lossy(&timed.stdout).trim(), "timed-ok");
+
+        let spawned = super::OwnCommand::new("sh")
+            .args(["-c", "exit 0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn_own(|mut child| child.wait())
+            .expect("own spawn_own");
+        assert!(spawned.success());
     }
 
     #[test]

@@ -1207,7 +1207,7 @@ mod tests {
         app.ws.open(&lp, &b, None);
         let (pane, _) = app.ws.locate(&a).expect("pane");
 
-        let _ = app.handle(Msg::Drag(DragMsg::SessPress(c.clone())));
+        let _ = app.handle(Msg::Drag(DragMsg::SessPress(c)));
         let layout_gen = app.tab_drag.layout_gen;
         let _ = app.handle(Msg::Pane(PaneMsg::StripDrag {
             pane,

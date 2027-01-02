@@ -224,7 +224,7 @@ mod tests {
         assert_ne!(k, key(&r, &snap(Some("true"))), "script");
         // what the run cannot identify is not cached
         assert_eq!(CacheKey::new(&r, 0, &snap(None)), None, "missing script");
-        let mut other = r.clone();
+        let mut other = r;
         other.tree.clear();
         assert_eq!(CacheKey::new(&other, 0, &s), None, "no tree");
         let gate = run(r#"{"id": "ok", "gate": "Ship?"}"#);
@@ -268,7 +268,7 @@ mod tests {
 
         let r = run(r#"{"id": "a", "role": "reviewer"}"#);
         let k = key(&r, &s);
-        let mut other = r.clone();
+        let mut other = r;
         other.roles[0].star = true;
         assert_eq!(k, key(&other, &s), "a UI-only role field");
         other.roles[0].prompt = "review harder".into();

@@ -1,14 +1,14 @@
 //! File-system helpers behind the file browser and project-picker requests.
 
-/// Runs `git -C <dir> <args...>` via `protoagent_sys::output` so the daemon's subreaper
+/// Runs `git -C <dir> <args...>` via `protoagent_sys::OwnCommand` so the daemon's subreaper
 /// thread never steals the child PID (`ECHILD`) and git never blocks on a prompt.
 fn git_output(dir: &std::path::Path, args: &[&str]) -> std::io::Result<std::process::Output> {
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C")
+    protoagent_sys::OwnCommand::new("git")
+        .arg("-C")
         .arg(dir)
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0");
-    protoagent_sys::output(&mut cmd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
 }
 
 /// Same as [`git_output`], appending a path/filename argument (`&OsStr`) after `args`.
@@ -17,13 +17,13 @@ fn git_output_file(
     args: &[&str],
     file: &std::ffi::OsStr,
 ) -> std::io::Result<std::process::Output> {
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C")
+    protoagent_sys::OwnCommand::new("git")
+        .arg("-C")
         .arg(dir)
         .args(args)
         .arg(file)
-        .env("GIT_TERMINAL_PROMPT", "0");
-    protoagent_sys::output(&mut cmd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
 }
 
 /// `ReadFile`: a chunk of the file at the absolute `path`. The socket is the user's own, and a

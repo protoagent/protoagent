@@ -227,7 +227,7 @@ impl App {
                     form.path_input.trim().to_string()
                 };
                 if node.is_local() {
-                    let node_for_msg = node.clone();
+                    let node_for_msg = node;
                     return Task::perform(
                         tokio::task::spawn_blocking(move || create_local_dir(&parent, &name)),
                         move |r| match r {
@@ -246,7 +246,7 @@ impl App {
                 }
                 let full = format!("{}/{}", parent.trim_end_matches('/'), name);
                 let d = Daemon::for_node(&node);
-                let node_for_msg = node.clone();
+                let node_for_msg = node;
                 return Task::perform(
                     tokio::task::spawn_blocking(move || {
                         d.with_conn(|c| c.create_dir(&full))

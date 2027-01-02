@@ -7,3 +7,9 @@ await-holding-invalid-types = [
     { path = "protoagent_daemon::lock_order::RankedWriteGuard", reason = "ARCHITECTURE.md §1.5: lock_order::RankedRwLock write guards must never be held across .await" },
     { path = "protoagent_daemon::registry::ScreenGuard", reason = "ARCHITECTURE.md §1.5: ScreenGuard wraps lock_order::RankedGuard and must never be held across .await" },
 ]
+
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "ARCHITECTURE.md §3.3: forbid raw Command::new in protoagent-daemon; use protoagent_sys::OwnCommand (spawn_own/output) for short-lived children or protoagent_sys::sandbox::SandboxedCommand::to_command for session/terminal children" },
+    { path = "std::process::Command::output", reason = "ARCHITECTURE.md §3.3: raw Command::output races the daemon subreaper (ECHILD); use protoagent_sys::OwnCommand::output or protoagent_sys::output" },
+    { path = "std::process::Command::status", reason = "ARCHITECTURE.md §3.3: raw Command::status races the daemon subreaper (ECHILD); use protoagent_sys::OwnCommand::output or protoagent_sys::spawn_own" },
+]

@@ -487,7 +487,7 @@ mod tests {
         std::fs::write(&seg2, &data2).unwrap();
 
         let segs = vec![
-            (seg1.clone(), data1.len() as u64),
+            (seg1, data1.len() as u64),
             (seg2.clone(), data2.len() as u64),
         ];
         let mut collected = Vec::new();

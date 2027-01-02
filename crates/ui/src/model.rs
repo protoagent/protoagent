@@ -336,7 +336,7 @@ mod tests {
             (
                 Some(SessionInfo {
                     waiting_since: w.into(),
-                    ..idle.clone()
+                    ..idle
                 }),
                 true,
                 Waiting,

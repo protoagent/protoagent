@@ -7,7 +7,6 @@ use protoagent_core::store::{new_id, Assignment, AssignmentStatus, Store};
 use protoagent_protocol::{now_rfc3339, AssignmentPatch, NewAssignment, Status};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 impl Manager {
     pub fn assignment_new(
@@ -277,7 +276,11 @@ impl Manager {
 }
 
 pub(crate) fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let out = protoagent_sys::output(Command::new("git").arg("-C").arg(dir).args(args))?;
+    let out = protoagent_sys::OwnCommand::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()?;
     anyhow::ensure!(
         out.status.success(),
         "git {}: {}",

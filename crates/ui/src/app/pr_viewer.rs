@@ -748,7 +748,7 @@ mod tests {
         );
 
         let tab = SessionKey::pr(&key);
-        let _ = app.handle_panes(PaneMsg::Close(Some(tab.clone())));
+        let _ = app.handle_panes(PaneMsg::Close(Some(tab)));
         assert!(!app.pr_viewer.open.contains_key(&key));
     }
 
