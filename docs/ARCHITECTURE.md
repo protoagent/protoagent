@@ -16,9 +16,18 @@ Map of code and docs — [`INDEX.md`](INDEX.md).
    in a documented way, never silently.
 4. **`core` is a synchronous library without tokio**: runs in the daemon, CLI, and UI, and is tested synchronously.
    Pure logic is separated from IO (e.g., `pipeline/next.rs`: no IO and no clock).
-5. **No async runtime in the daemon** — only `std::thread` and a non-blocking `mio` event loop
-   for client sockets (Issue #775, Option 1 chosen over `tokio::net`). `tokio::process` conflicts
-   with the `waitpid(-1)` reaper loop. `tokio` stays strictly in the UI.
+5. **Narrow `tokio` network-edge rule in the daemon.** `tokio` is permitted only in `crates/ui` and
+   narrowly at the `crates/daemon` network/transport edge (`server/`) with features excluding `process`,
+   `signal`, `fs`, and `full` (enforced per-package by `ARCH-02` in `scripts/arch-check.sh`).
+   `crates/{sys,protocol,core,cli}` remain strictly zero-`tokio`. `tokio::process` conflicts with the
+   dedicated `waitpid(-1)` subreaper thread, `tokio::signal` conflicts with the dedicated `signal-hook`
+   thread, and blocking disk/git/SQLite/PTY work stays on dedicated `std::thread` pools and
+   `worker_pool.rs` (not Tokio workers). `[workspace.lints.clippy]` sets `await_holding_lock = "deny"`
+   and `await_holding_invalid_type = "deny"`, paired with `crates/daemon/clippy.toml`
+   (`await-holding-invalid-types` for
+   `protoagent_daemon::lock_order::{RankedGuard, RankedReadGuard, RankedWriteGuard}` and
+   `protoagent_daemon::registry::ScreenGuard`), so neither `std::sync` nor
+   `lock_order::Ranked`/`RankedRwLock` guards (nor `ScreenGuard`) can be held across `.await`.
 6. **UI talks to the daemon only via `crates/ui/src/daemon.rs`** (`Daemon::for_node`); to the daemon
    client — via `core::client`.
 7. **Zero HTML** in the product. HTML is only for mockups in `docs/ui/mockup/`.

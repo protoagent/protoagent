@@ -7,6 +7,7 @@ use crate::fs::{
     git_repo_status, git_revert_file, list_dirs, list_files, read_chunk, rename_fs_path,
     replace_in_files, search_files_cancellable, stat_file, write_fs_file,
 };
+use protoagent_protocol::Request;
 use std::ops::ControlFlow;
 use std::sync::atomic::AtomicBool;
 
@@ -110,6 +111,7 @@ pub(super) fn check_role(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn dispatch(manager: &Arc<Manager>, req: Request) -> ServerResponse {
     let cancel = AtomicBool::new(false);
     dispatch_cancellable_with_role(manager, req, &cancel, &ClientRole::Human)

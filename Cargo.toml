@@ -47,3 +47,5 @@ strip = "debuginfo"
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
 missing_safety_doc = "deny"
+await_holding_lock = "deny"
+await_holding_invalid_type = "deny"

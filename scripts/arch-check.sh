@@ -12,7 +12,7 @@ if ! command -v cargo >/dev/null 2>&1 && [ -x "$HOME/.cargo/bin/cargo" ]; then
 fi
 
 python3 - <<'PY'
-from collections import deque
+from collections import defaultdict, deque
 import glob
 import json
 import os
@@ -284,37 +284,172 @@ if meta is not None:
                     "docs/ARCHITECTURE.md",
                 )
 
-    # ARCH-02: No tokio outside protoagent-ui (direct AND transitive)
+    # ARCH-02: Zero tokio in sys/protocol/core/cli; protoagent-daemon allows tokio only
+    # without process/signal/fs/full (per-package feature resolution); protoagent-ui unrestricted.
+    DAEMON_FORBIDDEN_TOKIO_FEATURES = {"process", "signal", "fs", "full"}
     resolve_nodes = meta.get("resolve", {}).get("nodes", [])
+    nodes_by_id = {node["id"]: node for node in resolve_nodes}
     adj = {node["id"]: node.get("dependencies", []) for node in resolve_nodes}
     id_to_name = {pid: p["name"] for pid, p in packages.items()}
-    for pkg in sorted(ws_pkgs, key=lambda p: p["name"]):
-        name = pkg["name"]
-        if name == "protoagent-ui":
-            continue
-        manifest_rel = os.path.relpath(pkg["manifest_path"]).replace(os.sep, "/")
-        start = pkg["id"]
-        q = deque([(start, [name])])
-        visited = {start}
-        found_chain = None
+
+    def find_tokio_chain(start_id, start_name):
+        q = deque([(start_id, [start_name])])
+        visited = {start_id}
         while q:
             cur, chain = q.popleft()
             for dep_id in adj.get(cur, []):
                 dep_name = id_to_name.get(dep_id, dep_id)
                 if dep_name == "tokio":
-                    found_chain = chain + [dep_name]
-                    break
+                    return chain + [dep_name]
                 if dep_id not in visited:
                     visited.add(dep_id)
                     q.append((dep_id, chain + [dep_name]))
-            if found_chain:
-                break
+        return None
+
+    def resolve_pkg_features(root_id):
+        """Compute resolved features reachable strictly from root_id (no workspace unification)."""
+        active_pkgs = {root_id}
+        active_feats = defaultdict(set)
+        active_opt_deps = defaultdict(set)
+        weak_dep_feats = defaultdict(set)
+
+        root_node_feats = set(nodes_by_id.get(root_id, {}).get("features", []))
+        root_declared_feats = set(packages[root_id].get("features", {}).keys())
+        active_feats[root_id].update(root_node_feats | root_declared_feats)
+
+        changed = True
+        while changed:
+            changed = False
+            for pid in list(active_pkgs):
+                pkg = packages[pid]
+                node = nodes_by_id.get(pid, {})
+                by_rust_name = defaultdict(set)
+                by_pkg_name = defaultdict(set)
+                for d in node.get("deps", []):
+                    dpid = d["pkg"]
+                    dpkg_name = packages[dpid]["name"]
+                    for dk in d.get("dep_kinds") or [{"kind": None}]:
+                        kind = dk.get("kind")
+                        if pid != root_id and kind == "dev":
+                            continue
+                        by_rust_name[(d["name"], kind)].add(dpid)
+                        by_pkg_name[(dpkg_name, kind)].add(dpid)
+
+                pkg_feats = pkg.get("features", {})
+                for feat in list(active_feats[pid]):
+                    for spec in pkg_feats.get(feat, []):
+                        if spec.startswith("dep:"):
+                            dk = spec[4:]
+                            if dk not in active_opt_deps[pid]:
+                                active_opt_deps[pid].add(dk)
+                                changed = True
+                        elif "/" in spec:
+                            lhs, rhs = spec.split("/", 1)
+                            weak = lhs.endswith("?")
+                            dk = lhs[:-1] if weak else lhs
+                            if not weak:
+                                if dk not in active_opt_deps[pid]:
+                                    active_opt_deps[pid].add(dk)
+                                    changed = True
+                                if dk in pkg_feats and dk not in active_feats[pid]:
+                                    active_feats[pid].add(dk)
+                                    changed = True
+                            if rhs not in weak_dep_feats[(pid, dk)]:
+                                weak_dep_feats[(pid, dk)].add(rhs)
+                                changed = True
+                        else:
+                            if spec in pkg_feats and spec not in active_feats[pid]:
+                                active_feats[pid].add(spec)
+                                changed = True
+                            if spec not in active_opt_deps[pid]:
+                                active_opt_deps[pid].add(spec)
+                                changed = True
+
+                for dep in pkg.get("dependencies", []):
+                    kind = dep.get("kind")
+                    if pid != root_id and kind == "dev":
+                        continue
+                    dep_key = dep.get("rename") or dep["name"]
+                    if (
+                        dep.get("optional", False)
+                        and dep_key not in active_opt_deps[pid]
+                        and dep_key not in active_feats[pid]
+                    ):
+                        continue
+                    if dep.get("rename"):
+                        dpids = by_rust_name.get((dep_key.replace("-", "_"), kind), set())
+                    else:
+                        dpids = by_rust_name.get(
+                            (dep_key.replace("-", "_"), kind), set()
+                        ) or by_pkg_name.get((dep["name"], kind), set())
+                    for dpid in dpids:
+                        if dpid not in active_pkgs:
+                            active_pkgs.add(dpid)
+                            changed = True
+                        dpkg = packages[dpid]
+                        if dep.get("uses_default_features", True) and "default" in dpkg.get(
+                            "features", {}
+                        ):
+                            if "default" not in active_feats[dpid]:
+                                active_feats[dpid].add("default")
+                                changed = True
+                        for f in dep.get("features", []):
+                            if f not in active_feats[dpid]:
+                                active_feats[dpid].add(f)
+                                changed = True
+                        for f in weak_dep_feats.get((pid, dep_key), set()):
+                            if f not in active_feats[dpid]:
+                                active_feats[dpid].add(f)
+                                changed = True
+
+        return active_pkgs, active_feats
+
+    for pkg in sorted(ws_pkgs, key=lambda p: p["name"]):
+        name = pkg["name"]
+        if name == "protoagent-ui":
+            continue
+        manifest_rel = os.path.relpath(pkg["manifest_path"]).replace(os.sep, "/")
+        if name == "protoagent-daemon":
+            bad_direct = set()
+            tokio_dep_keys = set()
+            for dep in pkg.get("dependencies", []):
+                if dep["name"] == "tokio":
+                    tokio_dep_keys.add(dep.get("rename") or dep["name"])
+                    bad_direct.update(
+                        set(dep.get("features", [])) & DAEMON_FORBIDDEN_TOKIO_FEATURES
+                    )
+            for specs in pkg.get("features", {}).values():
+                for spec in specs:
+                    if "/" in spec:
+                        lhs, rhs = spec.split("/", 1)
+                        lhs = lhs.rstrip("?")
+                        if lhs in tokio_dep_keys and rhs in DAEMON_FORBIDDEN_TOKIO_FEATURES:
+                            bad_direct.add(rhs)
+            active_pkgs, active_feats = resolve_pkg_features(pkg["id"])
+            bad_resolved = set()
+            for tid in active_pkgs:
+                if packages[tid]["name"] == "tokio":
+                    bad_resolved.update(active_feats[tid] & DAEMON_FORBIDDEN_TOKIO_FEATURES)
+            bad = sorted(bad_direct | bad_resolved)
+            if bad:
+                chain = find_tokio_chain(pkg["id"], name) or [name, "tokio"]
+                add_error(
+                    "ARCH-02",
+                    f"Forbidden tokio feature(s) in '{name}': {', '.join(bad)} ({' -> '.join(chain)})",
+                    manifest_rel,
+                    "ARCHITECTURE.md §1.5 — protoagent-daemon may use tokio only at the network edge without process/signal/fs/full (process/signal conflict with the waitpid(-1) subreaper and signal-hook thread; fs stays off Tokio workers).",
+                    f"Remove forbidden tokio features ({', '.join(bad)}) from {manifest_rel} or its dependencies; use only network-edge features (e.g. rt-multi-thread, net, io-util, time, sync).",
+                    "docs/ARCHITECTURE.md",
+                )
+            continue
+
+        found_chain = find_tokio_chain(pkg["id"], name)
         if found_chain:
             add_error(
                 "ARCH-02",
                 f"tokio is reachable from '{name}': {' -> '.join(found_chain)}",
                 manifest_rel,
-                "ARCHITECTURE.md §1.4–1.5 — core is synchronous; daemon uses std::thread + mio; tokio stays strictly in crates/ui.",
+                "ARCHITECTURE.md §1.4–1.5 — sys/protocol/core/cli are synchronous (zero tokio); tokio is allowed only in crates/ui and narrowly at the crates/daemon network edge.",
                 f"Remove or feature-gate the dependency introducing tokio in {manifest_rel}.",
                 "docs/ARCHITECTURE.md",
             )

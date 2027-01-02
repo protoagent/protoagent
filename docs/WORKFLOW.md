@@ -12,7 +12,7 @@ for mandatory rules, and [`../CLAUDE.md`](../CLAUDE.md) for engineering lessons.
 | Cross-crate feature, new subsystem, wire-protocol change, multi-PR epic | **Track B** — `/epic-spec` (`Clarify -> spec.md + contract.json -> Analyze -> Waves -> Close-out`) | Yes | `PR Merger` (per wave) or human |
 | UI improvement, visual defect, new screen | **Track C** — `Designer` role / `/design` + snapshot baselines | Only for multi-PR UI epics | `PR Merger` (after PNG check) or human |
 | Product strategy, UX audit, feature evaluation, backlog prioritization | `Product` role / `/product` (hands off to `/design`, `/epic-spec`, or Track A) | Feeds into `/epic-spec` when needed | Human (product docs / `.claude/skills/`) |
-| PR verification and merging | **Track D** — `PR Merger` role (`/pr-merger`) | No | Human only for `.claude/skills/`, `.protoagent/hooks/`, `scripts/arch-check.sh`, `crates/ui/clippy.toml`, `skill/*-lessons` |
+| PR verification and merging | **Track D** — `PR Merger` role (`/pr-merger`) | No | Human only for `.claude/skills/`, `.protoagent/hooks/`, `scripts/arch-check.sh`, `crates/{daemon,ui}/clippy.toml`, `skill/*-lessons` |
 
 ## 2. Track Details
 
@@ -54,7 +54,7 @@ Lifecycle:
 ### Track D — PR Review & Merging
 
 - The `PR Merger` role runs `/loop 15m /pr-merger` (`.claude/skills/pr-merger/SKILL.md`): merges each open PR onto a fresh `origin/main` in a worktree, runs local `arch-check` + `fmt` + `clippy` (incl. `core --no-default-features`) + `cargo test` + `cargo test -p protoagent-cli`, performs a **two-pass review** (Pass 1: spec/scope & docs; Pass 2: `protoagent` invariants, `unsafe` soundness & lessons), and either merges or comments with concrete `file:line` findings.
-- **Human merge required** for PRs touching `.claude/skills/`, `.protoagent/hooks/`, `scripts/arch-check.sh`, `crates/ui/clippy.toml`, or `skill/*-lessons` (roles must not approve their own instructions or weaken guardrails).
+- **Human merge required** for PRs touching `.claude/skills/`, `.protoagent/hooks/`, `scripts/arch-check.sh`, `crates/{daemon,ui}/clippy.toml`, or `skill/*-lessons` (roles must not approve their own instructions or weaken guardrails).
 
 ## 3. Tools & Roles Inventory
 
@@ -72,7 +72,7 @@ Lifecycle:
 - **`/pr-merger`** — single pass of the local PR verifier and merger (two-pass review).
 - **`/doc-gardener`** — periodic doc-drift audit verifying `docs/INDEX.md` and `docs/components/*.md` against the codebase and opening one small sync PR when needed.
 - **`/release`** — prepare, verify, merge, tag, and publish a release end-to-end: collect `CHANGELOG.md` since the last tag, bump version (patch by default or as specified), open and merge the release PR, tag the exact merge commit, monitor `release.yml`, publish GitHub Release notes, and verify/update the website. Pass `--draft` to pause for manual review before merging and tagging.
-- **`/rust-engineer`** — default role for writing and reviewing Rust code across `issue-loop`, `pr-merger`, `design`, `epic-spec`, and `CLAUDE.md`. Where generic guidance differs from project rules (no `tokio` outside `crates/ui`, `lock().unwrap()` stays), `ARCHITECTURE.md` and `CLAUDE.md` win.
+- **`/rust-engineer`** — default role for writing and reviewing Rust code across `issue-loop`, `pr-merger`, `design`, `epic-spec`, and `CLAUDE.md`. Where generic guidance differs from project rules (`tokio` only in `crates/ui` and narrowly at the `crates/daemon` network edge without `process`/`signal`/`fs`/`full`, `await_holding_lock = "deny"`, `await_holding_invalid_type = "deny"`, `lock().unwrap()` stays), `ARCHITECTURE.md` and `CLAUDE.md` win.
 - **`/design`** — snapshot-driven UI design iteration.
 - **`/product`** — product success & end-to-end UX expert (audits on UI snapshots/CLI/docs, competitive benchmarking, feature triage, and handoffs to `/design`, `/epic-spec`, and `/rust-engineer`).
 
@@ -85,13 +85,14 @@ Architectural invariants from [`ARCHITECTURE.md`](ARCHITECTURE.md) are enforced 
 
 ### Level 1 — Fast Gate (`./scripts/arch-check.sh`, ~0.7 s, no Rust build)
 - **`ARCH-01`** — crate dependency direction (`sys <- protocol <- core <- {daemon, cli, ui}`) via `cargo metadata --locked`.
-- **`ARCH-02`** — no direct **or transitive** `tokio` outside `protoagent-ui` (prints the exact dependency path).
+- **`ARCH-02`** — zero direct or transitive `tokio` in `sys`/`protocol`/`core`/`cli`; `protoagent-daemon` allows `tokio` only without `process`/`signal`/`fs`/`full` features (per-package check); `protoagent-ui` unrestricted.
 - **`ARCH-03`** — `target_os` restricted to `crates/sys` (Cargo `target` expressions + Rust `src/`, `build.rs`, `examples/`), with a per-file count ratchet for documented UI exceptions.
 - **`ARCH-04`** — every `docs/**/*.md` registered by exact relative path in [`INDEX.md`](INDEX.md).
 - **`ARCH-05`** — no temporary change packs tracked under `.protoagent/changes` or `docs/changes`.
 
 ### Level 2 — Compiler & Clippy (AST / MIR)
-- **`[workspace.lints.clippy]`** in root `Cargo.toml` (inherited by all 6 crates): `undocumented_unsafe_blocks = "deny"` and `missing_safety_doc = "deny"`.
+- **`[workspace.lints.clippy]`** in root `Cargo.toml` (inherited by all 6 crates): `undocumented_unsafe_blocks = "deny"`, `missing_safety_doc = "deny"`, `await_holding_lock = "deny"`, and `await_holding_invalid_type = "deny"`.
+- **`crates/daemon/clippy.toml`**: `await-holding-invalid-types` blocks holding `protoagent_daemon::lock_order::{RankedGuard, RankedReadGuard, RankedWriteGuard}` and `protoagent_daemon::registry::ScreenGuard` across `.await` (`await_holding_lock` alone matches only `std::sync` guards, and `await_holding_invalid_type` does not recurse into wrapper struct fields, so new guard wrappers must be listed here).
 - **`crates/ui/clippy.toml`**: `disallowed-methods` blocks direct `Connection::connect*`, `connect_or_spawn`, `protoagent_core::client::daemon::connect_fresh`, and `UnixStream::connect` outside `crates/ui/src/daemon.rs` (immune to import aliases).
 - **Invariant tests:** `crates/daemon/tests/inv_*.rs`, `theme::tests::tokens_stay_in_their_owners`, debug `lock_order.rs`.
 

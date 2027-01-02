@@ -1,0 +1,9 @@
+# `clippy::await_holding_invalid_type` matches only listed top-level types (it does not recurse
+# into wrapper struct fields). Any new wrapper around `Ranked*Guard` or `std::sync` lock guards
+# must be added here.
+await-holding-invalid-types = [
+    { path = "protoagent_daemon::lock_order::RankedGuard", reason = "ARCHITECTURE.md §1.5: lock_order::Ranked guards must never be held across .await" },
+    { path = "protoagent_daemon::lock_order::RankedReadGuard", reason = "ARCHITECTURE.md §1.5: lock_order::RankedRwLock read guards must never be held across .await" },
+    { path = "protoagent_daemon::lock_order::RankedWriteGuard", reason = "ARCHITECTURE.md §1.5: lock_order::RankedRwLock write guards must never be held across .await" },
+    { path = "protoagent_daemon::registry::ScreenGuard", reason = "ARCHITECTURE.md §1.5: ScreenGuard wraps lock_order::RankedGuard and must never be held across .await" },
+]
