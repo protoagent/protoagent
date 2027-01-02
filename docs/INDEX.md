@@ -109,10 +109,13 @@ cargo test --workspace               # quick run (heavy invariants #[ignore])
 ./scripts/ci-linux.sh                # same steps on Linux in Docker (from macOS)
 scripts/ui-shots.sh --out /tmp/a     # screen screenshots; --compare /tmp/a — pixel diff
 ./scripts/install.sh                 # release build and install
+cargo machete --with-metadata        # unused dependencies (deps-audit.yml weekly)
 cargo deny check                     # licenses, advisories, duplicate versions, sources (deny.toml; needs network)
 ```
 
-`cargo deny check` is not part of CI: advisory checks pull the RustSec database from the network, and a new advisory
-breaks the build without code changes. Run manually (`cargo install cargo-deny --locked`).
+`cargo machete --with-metadata` and `cargo deny check` are not part of pull-request CI: advisory checks pull the RustSec
+database from the network, and a new advisory would break unrelated PRs without code changes. Both run weekly (Monday
+06:00 UTC) and on manual dispatch via `.github/workflows/deps-audit.yml`, or manually (`cargo install cargo-machete --locked`,
+`cargo install cargo-deny --locked`).
 
 GitHub Actions (`.github/workflows/ci.yml`) runs `fmt`, `arch-check`, `clippy --all-targets`, `cargo nextest run --workspace` + `cargo test --workspace --doc`, as well as clippy `protoagent-core --no-default-features` and `cargo nextest run -p protoagent-cli` (build without `sqlite`) on Linux (with `mold` when `cc -fuse-ld=mold` succeeds) and macOS (`CARGO_INCREMENTAL=0` on both).

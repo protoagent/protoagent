@@ -39,7 +39,6 @@ swash = "0.2"
 alacritty_terminal = "0.26"
 serde_json = { workspace = true }
 serde = { workspace = true }
-libc = { workspace = true }
 regex = { workspace = true }
 raw-window-handle = "0.6"
 arboard = "3"

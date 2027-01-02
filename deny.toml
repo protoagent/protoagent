@@ -8,6 +8,13 @@ ignore = [
     # ttf-parser is unmaintained. iced pulls it in (fontdb, cosmic-text) and the ui crate uses it
     # only as a dev-dependency in the `ui_glyphs_are_embedded` test. Drop this once iced moves off it.
     { id = "RUSTSEC-2026-0192", reason = "transitive via iced; ui uses it only in a test" },
+    # yaml-rust is unmaintained with no safe upgrade. syntect also pulls it in transitively; ui uses
+    # it directly in validate.rs for YAML syntax validation. Drop once both move off it (e.g. yaml-rust2).
+    { id = "RUSTSEC-2024-0320", reason = "unmaintained, no safe upgrade; used for local YAML validation in validate.rs and transitively via syntect" },
+    # zbus service-side object-tree deadlock. Pulled transitively by iced -> iced_winit -> mundy
+    # (which pins zbus ^5.0.0); verified in mundy 0.2.3 that it uses only zbus client APIs
+    # (Connection/Proxy/SignalStream) and never exposes a D-Bus service. Drop once iced/mundy allow a fixed zbus.
+    { id = "RUSTSEC-2026-0752", reason = "transitive via iced/mundy; affects D-Bus services only and mundy uses client APIs only" },
 ]
 
 [licenses]
