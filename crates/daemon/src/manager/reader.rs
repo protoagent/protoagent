@@ -1,7 +1,7 @@
 //! Sharded PTY/pipe reader pool (`"out-mux-<k>"`): multiplexes session output across a bounded
 //! lazily-started set of `nix::poll::poll` shard threads with non-blocking wake pipes.
 //! Handles log append, screen/feed updates and hub broadcast under `session.log`.
-//! Lock-order sensitive: `server.rs::attach_stream` relies on append + broadcast sharing that lock.
+//! Lock-order sensitive: `server::prepare_attach` relies on append + broadcast sharing that lock.
 
 use super::*;
 use protoagent_core::backend::{backend, HeadlessEvent, HeadlessProtocol};

@@ -363,7 +363,7 @@ move). The file survives daemon restarts. `off` — the file is deleted. Clients
 - Profile budgets — command wrapper (`core::budgets::wrap_command`):
   `systemd-run --user --scope` (memory+pids delegated) → `prlimit --nproc`
   → unlimited. Mode is reported in health: `budget_mode: cgroup|prlimit|none`.
-- Lagging subscriber: queue > `LAG_LIMIT` (4MB) → evicted with a lag flag so `stream_live` stops
+- Lagging subscriber: queue > `LAG_LIMIT` (4MB) → evicted with a lag flag so `drain_attach_hub` stops
   immediately without draining stale queued frames, socket closed; client reconnects with cursor
   (Gap + tail). Producer never waits.
 - Session that does not read its input (`input.rs`, `inv_deaf_session.rs`): callers reserve room and
@@ -379,8 +379,8 @@ move). The file survives daemon restarts. `off` — the file is deleted. Clients
 - One client gets at most `ATTACH_READ_PASS` bytes and `ATTACH_FRAMES_PASS` frames of its attach
   input processed per turn of the event loop, then the others have theirs.
 - Post-handshake socket writes (control replies, `Watch` updates, `Attach` tail/live frames) are
-  bounded by `WRITE_TIMEOUT` (10 s) so a stalled client cannot pin connection threads or `ConnSlot`s
-  forever; idle readers keep read timeouts disabled.
+  bounded by `WRITE_TIMEOUT` (10 s) so a stalled client cannot pin connections forever; idle
+  readers keep read timeouts disabled.
 - Planned: OOM status via `memory.events`, `cpu.weight`, runaway detection.
 
 ## Persistence

@@ -1,20 +1,16 @@
+//! Daemon Unix-socket server entry point, shared response/attach helpers, and machine stats.
+//! Socket I/O runs in [`event_loop`], request routing in [`dispatch`], and per-session step
+//! control listeners in [`ctl`].
+
 use crate::hub::HubEvent;
 use crate::manager::Manager;
 use crate::registry::Status;
 use protoagent_core::github;
-use protoagent_protocol::{
-    read_frame_into, read_json, write_frame, write_json, AttachEvent, AttachMode, Hello, HelloAck,
-    Request, WireRequest, PROTO_VERSION,
-};
 use serde::Serialize;
 use serde_json::value::RawValue;
-use std::io::BufReader;
-use std::os::unix::net::UnixListener;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-
-const REUSABLE_BUF_CAP: usize = 64 * 1024;
 
 /// Control response serialized directly from pre-encoded JSON `RawValue` data without building
 /// an intermediate `serde_json::Value` DOM on the daemon.
@@ -31,18 +27,12 @@ pub(crate) struct ServerResponse {
     pub(crate) data: Option<Box<RawValue>>,
 }
 
-fn shrink_buf(buf: &mut Vec<u8>) {
-    buf.clear();
-    if buf.capacity() > REUSABLE_BUF_CAP {
-        buf.shrink_to(0);
-    }
-}
-
 mod ctl;
 mod dispatch;
 mod event_loop;
 pub(crate) mod worker_pool;
 pub use ctl::{ClientRole, CtlHub, PermissionDenied};
+#[cfg(test)]
 pub(crate) use dispatch::dispatch;
 pub use event_loop::serve_listener;
 pub use event_loop::serve_listener_with_timeouts;
@@ -143,199 +133,13 @@ pub fn run() -> anyhow::Result<()> {
     serve_listener(manager, listener)
 }
 
-/// Upper bound on concurrent daemon client connections to prevent thread exhaustion.
+/// Upper bound on concurrent daemon client connections to prevent FD exhaustion.
 const MAX_CONNS: usize = 512;
 /// Maximum time a freshly accepted client may take to finish the `Hello` handshake.
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-/// Maximum time any post-handshake socket write may block (control replies, Watch updates,
-/// Attach tail/live frames) before the daemon drops the stalled client.
+/// Maximum time any post-handshake socket write may remain stalled (control replies, Watch updates,
+/// Attach tail/live frames) before the daemon drops the client.
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-#[cfg(test)]
-struct ConnSlot {
-    counter: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-#[cfg(test)]
-impl ConnSlot {
-    fn try_acquire(counter: &Arc<std::sync::atomic::AtomicUsize>, max: usize) -> Option<Self> {
-        let mut cur = counter.load(Ordering::Relaxed);
-        loop {
-            if cur >= max {
-                return None;
-            }
-            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed) {
-                Ok(_) => {
-                    return Some(Self {
-                        counter: Arc::clone(counter),
-                    })
-                }
-                Err(next) => cur = next,
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-impl Drop for ConnSlot {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-pub fn serve(manager: Arc<Manager>, stream: UnixStream) {
-    serve_with_timeouts(manager, stream, HANDSHAKE_TIMEOUT, WRITE_TIMEOUT);
-}
-
-fn serve_with_timeouts(
-    manager: Arc<Manager>,
-    stream: UnixStream,
-    handshake_timeout: std::time::Duration,
-    write_timeout: std::time::Duration,
-) {
-    let mut w = match stream.try_clone() {
-        Ok(w) => w,
-        Err(e) => {
-            dwarn!("daemon", "clone client stream: {e}");
-            return;
-        }
-    };
-    let mut r = BufReader::new(stream);
-
-    // Bound the pre-handshake read/write so a silent client cannot pin a conn thread forever.
-    let _ = r.get_ref().set_read_timeout(Some(handshake_timeout));
-    let _ = w.set_write_timeout(Some(handshake_timeout));
-
-    // handshake
-    let hello: Hello = match read_json(&mut r) {
-        Ok(h) => h,
-        Err(_) => return,
-    };
-    if hello.proto != PROTO_VERSION {
-        dwarn!(
-            "daemon",
-            "rejecting client {} (proto {} != {PROTO_VERSION})",
-            hello.client,
-            hello.proto
-        );
-        let _ = write_json(
-            &mut w,
-            &HelloAck {
-                proto: PROTO_VERSION,
-                server: format!("incompatible (want {PROTO_VERSION})"),
-                caps: None,
-            },
-        );
-        return;
-    }
-    ddebug!("daemon", "client connected: {}", hello.client);
-    if write_json(
-        &mut w,
-        &HelloAck {
-            proto: PROTO_VERSION,
-            server: format!("protoagentd/{}", protoagent_protocol::VERSION),
-            caps: Some(
-                protoagent_protocol::cap::ALL
-                    .iter()
-                    .map(|c| c.to_string())
-                    .collect(),
-            ),
-        },
-    )
-    .is_err()
-    {
-        return;
-    }
-
-    // Clear handshake read timeout (idle control/Watch/Attach readers may stay silent),
-    // but keep writes bounded so a stalled client cannot pin threads and ConnSlots forever.
-    let _ = r.get_ref().set_read_timeout(None);
-    let _ = w.set_write_timeout(Some(write_timeout));
-
-    let mut recv_buf = Vec::new();
-    let mut send_buf = Vec::new();
-
-    // requests
-    loop {
-        let binary = match read_frame_into(&mut r, &mut recv_buf) {
-            Ok(b) => b,
-            Err(_) => return, // client disconnected
-        };
-        if binary {
-            return; // binary frames only from attach clients on an attach connection
-        }
-        let wire = WireRequest::from_slice(&recv_buf);
-        shrink_buf(&mut recv_buf);
-        let wire = match wire {
-            Ok(x) => x,
-            Err(e) => {
-                if write_response(&mut w, &err(0, &e.to_string()), &mut send_buf).is_err() {
-                    return;
-                }
-                continue;
-            }
-        };
-        let req_id = wire.id;
-        let req = wire.action;
-
-        if let Request::Attach {
-            name,
-            after_off,
-            feed,
-            mode,
-        } = &req
-        {
-            let mut resp = match manager.reg.get(name) {
-                Ok(_) => ServerResponse {
-                    ok: true,
-                    ..Default::default()
-                },
-                Err(e) => error_response(&e),
-            };
-            resp.id = req_id;
-            let ok = resp.ok;
-            if write_response(&mut w, &resp, &mut send_buf).is_err() {
-                return;
-            }
-            if !ok {
-                continue;
-            }
-            // attach connection becomes dedicated; move `BufReader` directly so no buffered bytes drop
-            attach_stream(&manager, r, &mut w, name, *after_off, *feed, *mode);
-            return;
-        }
-
-        if let Request::Watch = req {
-            let resp = ServerResponse {
-                ok: true,
-                id: req_id,
-                ..Default::default()
-            };
-            if write_response(&mut w, &resp, &mut send_buf).is_ok() {
-                watch_stream(&manager, &mut w);
-            }
-            return;
-        }
-
-        if let Request::WatchDelta = req {
-            let resp = ServerResponse {
-                ok: true,
-                id: req_id,
-                ..Default::default()
-            };
-            if write_response(&mut w, &resp, &mut send_buf).is_ok() {
-                watch_delta_stream(&manager, &mut w);
-            }
-            return;
-        }
-
-        let mut resp = dispatch(&manager, req);
-        resp.id = req_id;
-        if write_response(&mut w, &resp, &mut send_buf).is_err() {
-            return;
-        }
-    }
-}
 
 /// Runs `f` with this daemon's GitHub client; a token problem becomes the error text.
 fn with_github<T>(
@@ -433,50 +237,6 @@ fn err(id: u64, msg: &str) -> ServerResponse {
     }
 }
 
-/// Writes a control [`ServerResponse`] frame directly into `send_buf` (avoiding an intermediate
-/// `serde_json::Value` DOM). If the serialized response exceeds `MAX_FRAME` (before any bytes
-/// touch the stream), replies with a small structured `ERR_TOO_LARGE` error carrying the same
-/// `id` and keeps the connection open (`Ok(())`).
-fn write_response<W: std::io::Write>(
-    w: &mut W,
-    resp: &ServerResponse,
-    send_buf: &mut Vec<u8>,
-) -> Result<(), ()> {
-    send_buf.clear();
-    let res = serde_json::to_writer(&mut *send_buf, resp)
-        .map_err(protoagent_protocol::FrameError::from)
-        .and_then(|()| write_frame(w, send_buf, false));
-    shrink_buf(send_buf);
-    match res {
-        Ok(()) => Ok(()),
-        Err(protoagent_protocol::FrameError::TooLarge(len)) => {
-            dwarn!(
-                "daemon",
-                "response {} exceeded MAX_FRAME ({len} > {} bytes)",
-                resp.id,
-                protoagent_protocol::MAX_FRAME
-            );
-            let fallback = ServerResponse {
-                id: resp.id,
-                ok: false,
-                code: Some(protoagent_protocol::ERR_TOO_LARGE.to_string()),
-                error: Some(format!(
-                    "response exceeded maximum frame size ({len} > {} bytes)",
-                    protoagent_protocol::MAX_FRAME
-                )),
-                ..Default::default()
-            };
-            write_json(w, &fallback).map_err(|_| ())
-        }
-        Err(protoagent_protocol::FrameError::Json(e)) => {
-            dwarn!("daemon", "serialize response {}: {e}", resp.id);
-            let fallback = err(resp.id, &format!("failed to serialize response: {e}"));
-            write_json(w, &fallback).map_err(|_| ())
-        }
-        Err(_) => Err(()),
-    }
-}
-
 fn json_ok(data: impl serde::Serialize) -> ServerResponse {
     match serde_json::value::to_raw_value(&data) {
         Ok(raw) => ServerResponse {
@@ -488,81 +248,6 @@ fn json_ok(data: impl serde::Serialize) -> ServerResponse {
     }
 }
 
-/// Watch connection: the session list now and after every change. Unchanged lists are not
-/// resent (stats tick every second), except as a heartbeat 5 s after the last write — the
-/// failed write is how a client that went away ends this thread.
-fn watch_stream(manager: &Arc<Manager>, w: &mut UnixStream) {
-    const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(5);
-    let mut seen = manager.reg.generation();
-    let mut last: Option<Arc<[u8]>> = None;
-    let mut written = std::time::Instant::now();
-    loop {
-        let bytes = manager.watch_update(seen);
-        // by time since the write: the watchdog notifies every second, so a wait never times out
-        if last.as_ref() != Some(&bytes) || written.elapsed() >= HEARTBEAT {
-            if write_frame(w, &bytes, false).is_err() {
-                return;
-            }
-            last = Some(bytes);
-            written = std::time::Instant::now();
-        }
-        seen = manager.reg.wait_change(seen, HEARTBEAT);
-    }
-}
-
-/// Delta watch connection: initial `Snapshot`, then `Delta` frames with `changed`/`removed`
-/// sessions and revision counters, or a tiny `Ping` keepalive after 5 s of idle time.
-fn watch_delta_stream(manager: &Arc<Manager>, w: &mut UnixStream) {
-    const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(5);
-    const PING: &[u8] = br#"{"type":"ping"}"#;
-    let mut seen = manager.reg.generation();
-    let mut last = manager.watch_snapshot(seen);
-    if write_frame(w, &last.snapshot_bytes, false).is_err() {
-        return;
-    }
-    let mut written = std::time::Instant::now();
-    loop {
-        let next = manager.reg.wait_change(seen, HEARTBEAT);
-        let due_hb = written.elapsed() >= HEARTBEAT;
-        if next != seen {
-            seen = next;
-            let snap = manager.watch_snapshot(seen);
-            let (changed, removed) = crate::manager::diff_sessions(&last.sessions, &snap.sessions);
-            let rev_changed = last.revisions() != snap.revisions();
-            last = Arc::clone(&snap);
-            if !changed.is_empty() || !removed.is_empty() || rev_changed {
-                let frame = protoagent_protocol::WatchDeltaFrame::Delta {
-                    changed,
-                    removed,
-                    projects_gen: snap.projects_gen,
-                    health_rev: snap.health_rev,
-                    machine_rev: snap.machine_rev,
-                    github_rev: snap.github_rev,
-                    linear_rev: snap.linear_rev,
-                };
-                if let Ok(bytes) = serde_json::to_vec(&frame) {
-                    if write_frame(w, &bytes, false).is_err() {
-                        return;
-                    }
-                    written = std::time::Instant::now();
-                }
-                continue;
-            }
-        }
-        if due_hb {
-            if write_frame(w, PING, false).is_err() {
-                return;
-            }
-            written = std::time::Instant::now();
-        }
-    }
-}
-
-/// Session streaming: tail → tail_end → live. Client input → PTY.
-///
-/// Phases, in wire order: the replay (`Gap`, tail frames, `tail_end`), the status of a
-/// session that is already over, then live output with client input on its own thread,
-/// and the end (final status, unsubscribe, socket shutdown).
 /// Snapshot and live subscription prepared atomically for an attach stream.
 pub(super) struct PreparedAttach {
     pub(super) tail: Vec<u8>,
@@ -654,98 +339,6 @@ pub(super) fn prepare_attach(
     }
 }
 
-fn attach_stream(
-    manager: &Arc<Manager>,
-    r: BufReader<UnixStream>,
-    w: &mut UnixStream,
-    name: &str,
-    after_off: u64,
-    feed: bool,
-    mode: AttachMode,
-) {
-    let session = match manager.reg.get(name) {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = write_json(
-                w,
-                &AttachEvent::Status {
-                    status: e.to_string(),
-                    exit_code: -1,
-                },
-            );
-            return;
-        }
-    };
-
-    let PreparedAttach {
-        tail,
-        size,
-        replay,
-        total,
-        sub_id,
-        rx,
-    } = prepare_attach(&session, after_off, feed, None);
-    let mut unsub = HubUnsub::new(Arc::clone(&session), sub_id);
-    if !send_tail(w, &tail, size, replay, after_off, total) || send_ended(w, &session) {
-        // the client is gone, or a finished session has no live events: no thread to hold
-        return;
-    }
-
-    let input_thread = match spawn_input(manager, &session, r, name, sub_id, mode) {
-        Ok(h) => h,
-        Err(e) => {
-            dwarn!("daemon", "spawn input thread for {name}: {e}");
-            let _ = w.shutdown(std::net::Shutdown::Both);
-            return;
-        }
-    };
-    if let Some((status, exit_code)) = stream_live(w, &rx) {
-        let _ = write_json(w, &AttachEvent::Status { status, exit_code });
-    }
-
-    unsub.unsubscribe_now();
-    // the input thread is blocked in read_frame_into, and r/w close only after join — without
-    // shutdown that would deadlock: the hub dropped a lagging client, and the client waits for
-    // data forever. EOF → client reconnects with cursor and receives Gap + tail.
-    let _ = w.shutdown(std::net::Shutdown::Both);
-    let _ = input_thread.join();
-}
-
-/// Unsubscribes a hub subscriber on drop unless disarmed, ensuring idle-attach disconnects
-/// or early returns never leak connection threads, `ConnSlot`s, or `Hub` entries.
-struct HubUnsub {
-    session: Arc<crate::registry::Session>,
-    sub_id: u64,
-    active: bool,
-}
-
-impl HubUnsub {
-    fn new(session: Arc<crate::registry::Session>, sub_id: u64) -> Self {
-        Self {
-            session,
-            sub_id,
-            active: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.active = false;
-    }
-
-    fn unsubscribe_now(&mut self) {
-        if self.active {
-            self.active = false;
-            self.session.hub.unsubscribe(self.sub_id);
-        }
-    }
-}
-
-impl Drop for HubUnsub {
-    fn drop(&mut self) {
-        self.unsubscribe_now();
-    }
-}
-
 /// A cursor further behind than this is stale: `Gap` + snapshot instead of the missed bytes.
 const TAIL_MAX: u64 = 512 * 1024;
 
@@ -771,157 +364,6 @@ fn replay_from(after_off: u64, total: u64) -> Replay {
         Replay::Gap
     } else {
         Replay::Missed(total - after_off)
-    }
-}
-
-/// Sends `Gap` (if stale), the snapshot's `Size` (for PTY sessions), the tail in frames of at
-/// most 32 KB, and `tail_end`. Emitting `Size` before the tail lets clients resize their grid
-/// before parsing wrapped lines and relative cursor moves in the snapshot. A snapshot counts into
-/// the client's cursor like output; `tail_end` resets the cursor right after. False when the
-/// client is gone.
-fn send_tail(
-    w: &mut UnixStream,
-    tail: &[u8],
-    size: Option<(u16, u16)>,
-    replay: Replay,
-    after_off: u64,
-    total: u64,
-) -> bool {
-    if replay == Replay::Gap && write_json(w, &AttachEvent::Gap { dropped: after_off }).is_err() {
-        return false;
-    }
-    if let Some((cols, rows)) = size {
-        if write_json(w, &AttachEvent::Size { cols, rows }).is_err() {
-            return false;
-        }
-    }
-    for chunk in tail.chunks(32 * 1024) {
-        if write_frame(w, chunk, true).is_err() {
-            return false;
-        }
-    }
-    write_json(w, &AttachEvent::TailEnd { offset: total }).is_ok()
-}
-
-/// Sends the status of a session that is already over; true then: no live events follow.
-fn send_ended(w: &mut UnixStream, session: &crate::registry::Session) -> bool {
-    let status = session.status();
-    if status == Status::Running {
-        return false;
-    }
-    let code = session.snapshot().exit_code;
-    let _ = write_json(
-        w,
-        &AttachEvent::Status {
-            status: status.as_str().into(),
-            exit_code: code,
-        },
-    );
-    true
-}
-
-/// Reads client input and resizes: binary frames go to the PTY, JSON frames are resizes.
-/// Ends when the socket or the child is gone. Unsubscribes `sub_id` on client EOF/error so
-/// an idle attach wakes `stream_live` immediately.
-fn spawn_input(
-    manager: &Arc<Manager>,
-    session: &Arc<crate::registry::Session>,
-    mut r: BufReader<UnixStream>,
-    name: &str,
-    sub_id: u64,
-    mode: AttachMode,
-) -> std::io::Result<std::thread::JoinHandle<()>> {
-    let session_for_input = Arc::clone(session);
-    let reg = manager.reg.clone();
-    std::thread::Builder::new()
-        .name(format!("in-{name}"))
-        .spawn(move || {
-            let mut unsub = HubUnsub::new(Arc::clone(&session_for_input), sub_id);
-            let mut buf = Vec::new();
-            loop {
-                match read_frame_into(&mut r, &mut buf) {
-                    Ok(binary) => {
-                        if mode == AttachMode::ReadOnly {
-                            shrink_buf(&mut buf);
-                            continue;
-                        }
-                        if binary {
-                            let child = session_for_input.child.lock().unwrap().clone();
-                            let Some(child) = child else {
-                                // session already exiting: let stream_live deliver final output + Status
-                                unsub.disarm();
-                                return;
-                            };
-                            let turn_changed = session_for_input.user_input(&buf);
-                            if child.write(&buf).is_err() {
-                                unsub.disarm();
-                                return;
-                            }
-                            session_for_input.queue_echo(&buf);
-                            if turn_changed {
-                                reg.notify();
-                            }
-                        } else if mode == AttachMode::Interactive {
-                            if let Ok(ev) = serde_json::from_slice::<ResizeMsg>(&buf) {
-                                let _ = session_for_input.resize(ev.cols, ev.rows);
-                            }
-                        }
-                        shrink_buf(&mut buf);
-                    }
-                    Err(_) => return,
-                }
-            }
-        })
-}
-
-/// Streams session output and size changes until its status (returned, to be sent as the last
-/// frame), the hub dropping a lagging subscriber (the channel closes: `None`) or a failed write
-/// (`None`).
-fn stream_live(w: &mut UnixStream, rx: &crate::hub::HubRx) -> Option<(String, i32)> {
-    use std::ops::ControlFlow::{Break, Continue};
-    // one batch buffer per stream: built from a fresh small Vec, a frame regrew to BATCH
-    let mut buf = Vec::new();
-    while let Ok(ev) = rx.recv() {
-        let first = match ev {
-            HubEvent::Output(data) => data,
-            ev => match control(w, ev) {
-                Break(end) => return end,
-                Continue(()) => continue,
-            },
-        };
-        // nothing else queued: the shared buffer goes out as is, no copy per subscriber
-        let (out, ctl): (&[u8], _) = match rx.try_recv().ok() {
-            None => (&first, None),
-            Some(next) => {
-                let mut next = Some(next);
-                let queued = || next.take().or_else(|| rx.try_recv().ok());
-                buf.clear();
-                buf.extend_from_slice(&first);
-                let ctl = batch(&mut buf, queued);
-                (&buf, ctl)
-            }
-        };
-        if rx.is_lagged() || write_frame(w, out, true).is_err() {
-            return None;
-        }
-        if let Some(Break(end)) = ctl.map(|ev| control(w, ev)) {
-            return end;
-        }
-    }
-    None
-}
-
-/// A non-output hub event on an attach stream: a size goes out as an event and the stream
-/// goes on; a status ends it (returned for the caller to send) and so does a failed write.
-fn control(w: &mut UnixStream, ev: HubEvent) -> std::ops::ControlFlow<Option<(String, i32)>> {
-    use std::ops::ControlFlow::{Break, Continue};
-    match ev {
-        HubEvent::Status(s, code) => Break(Some((s, code))),
-        HubEvent::Size(cols, rows) => match write_json(w, &AttachEvent::Size { cols, rows }) {
-            Ok(_) => Continue(()),
-            Err(_) => Break(None),
-        },
-        HubEvent::Output(_) => Continue(()),
     }
 }
 
@@ -1032,7 +474,107 @@ fn machine(manager: &Manager) -> protoagent_protocol::Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protoagent_protocol::{read_frame, Response};
+    use protoagent_protocol::{
+        read_frame, read_json, write_frame, write_json, AttachEvent, Hello, HelloAck, Request,
+        Response, PROTO_VERSION,
+    };
+    use std::io::Read;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TestServer {
+        dir: std::path::PathBuf,
+        sock: std::path::PathBuf,
+        manager: Arc<Manager>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl TestServer {
+        fn start(
+            dir: std::path::PathBuf,
+            manager: Arc<Manager>,
+            handshake_timeout: std::time::Duration,
+            write_timeout: std::time::Duration,
+            max_conns: usize,
+        ) -> Self {
+            let sock = dir.join("d.sock");
+            let listener = UnixListener::bind(&sock).expect("bind test listener");
+            let stop = Arc::new(AtomicBool::new(false));
+            let srv_mgr = Arc::clone(&manager);
+            let srv_stop = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                serve_listener_with_timeouts(
+                    srv_mgr,
+                    listener,
+                    handshake_timeout,
+                    write_timeout,
+                    max_conns,
+                    srv_stop,
+                )
+                .expect("event loop");
+            });
+            Self {
+                dir,
+                sock,
+                manager,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            // Wake watch-notifier immediately instead of waiting for its 250ms poll timeout.
+            self.manager.reg.notify();
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn connect_client(sock: &std::path::Path) -> UnixStream {
+        let stream = UnixStream::connect(sock).expect("connect test client");
+        let timeout = Some(std::time::Duration::from_secs(5));
+        stream.set_read_timeout(timeout).expect("set read timeout");
+        stream
+            .set_write_timeout(timeout)
+            .expect("set write timeout");
+        stream
+    }
+
+    fn probe_health(sock: &std::path::Path) -> bool {
+        let Ok(mut stream) = UnixStream::connect(sock) else {
+            return false;
+        };
+        let timeout = Some(std::time::Duration::from_millis(500));
+        let _ = stream.set_read_timeout(timeout);
+        let _ = stream.set_write_timeout(timeout);
+        if write_json(
+            &mut stream,
+            &Hello {
+                proto: PROTO_VERSION,
+                client: "probe".into(),
+                auth: None,
+            },
+        )
+        .is_err()
+        {
+            return false;
+        }
+        if read_json::<_, HelloAck>(&mut stream).is_err() {
+            return false;
+        }
+        let req = serde_json::json!({"action": "health", "id": 1});
+        if write_frame(&mut stream, req.to_string().as_bytes(), false).is_err() {
+            return false;
+        }
+        read_json::<_, Response>(&mut stream).is_ok_and(|resp| resp.ok)
+    }
 
     /// The second of two calls at once answers the last value, not about 0 % (#318).
     #[test]
@@ -1105,41 +647,96 @@ mod tests {
     }
 
     #[test]
-    fn conn_slot_caps_and_releases() {
-        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let s1 = ConnSlot::try_acquire(&counter, 2).expect("slot 1");
-        let s2 = ConnSlot::try_acquire(&counter, 2).expect("slot 2");
-        assert!(ConnSlot::try_acquire(&counter, 2).is_none());
-        drop(s1);
-        let _s3 = ConnSlot::try_acquire(&counter, 2).expect("slot 3 after release");
-        drop(s2);
-        assert_eq!(counter.load(Ordering::Relaxed), 1);
+    fn connection_limit_caps_and_releases() {
+        let (dir, manager) = temp_manager();
+        let srv = TestServer::start(dir, manager, HANDSHAKE_TIMEOUT, WRITE_TIMEOUT, 2);
+
+        let mut c1 = connect_client(&srv.sock);
+        client_handshake(&mut c1);
+        let req = serde_json::json!({"action": "health", "id": 1});
+        write_frame(&mut c1, req.to_string().as_bytes(), false).expect("c1 health");
+        assert!(read_json::<_, Response>(&mut c1).expect("c1 resp").ok);
+
+        let mut c2 = connect_client(&srv.sock);
+        client_handshake(&mut c2);
+        let req = serde_json::json!({"action": "health", "id": 2});
+        write_frame(&mut c2, req.to_string().as_bytes(), false).expect("c2 health");
+        assert!(read_json::<_, Response>(&mut c2).expect("c2 resp").ok);
+
+        // Third client exceeds max_conns=2 and is dropped immediately.
+        let mut c3 = connect_client(&srv.sock);
+        let _ = write_json(
+            &mut c3,
+            &Hello {
+                proto: PROTO_VERSION,
+                client: "overflow".into(),
+                auth: None,
+            },
+        );
+        assert!(
+            read_json::<_, HelloAck>(&mut c3).is_err(),
+            "connection beyond max_conns must be dropped"
+        );
+        drop(c3);
+
+        // Dropping one live client frees a slot for a subsequent connection.
+        drop(c1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !probe_health(&srv.sock) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "connection slot was not released after client disconnect"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drop(c2);
     }
 
     #[test]
     fn serve_closes_stalled_handshake_after_timeout() {
-        let dir = std::env::temp_dir().join(format!("pa-hs-timeout-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let manager = Arc::new(Manager::new(dir.clone(), std::process::id() as i32));
-        let (server_end, _client_end) = UnixStream::pair().expect("pair");
-        let t0 = std::time::Instant::now();
-        serve_with_timeouts(
+        let (dir, manager) = temp_manager();
+        let srv = TestServer::start(
+            dir,
             manager,
-            server_end,
-            std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(80),
             WRITE_TIMEOUT,
+            1,
         );
+        let mut client_end = connect_client(&srv.sock);
+        client_end
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .expect("set read timeout");
+        let t0 = std::time::Instant::now();
+        let mut byte = [0u8; 1];
+        let closed = match client_end.read(&mut byte) {
+            Ok(0) => true,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                false
+            }
+            Err(_) => true,
+            Ok(_) => false,
+        };
         assert!(
-            t0.elapsed() < std::time::Duration::from_secs(1),
-            "stalled handshake did not time out promptly: {:?}",
+            closed && t0.elapsed() < std::time::Duration::from_secs(2),
+            "stalled handshake did not close promptly: closed={closed} elapsed={:?}",
             t0.elapsed()
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            probe_health(&srv.sock),
+            "connection slot was not released after stalled handshake timeout"
+        );
+        drop(client_end);
     }
 
-    fn temp_manager(tag: &str) -> (std::path::PathBuf, Arc<Manager>) {
-        let dir = std::env::temp_dir().join(format!("pa-{tag}-{}", std::process::id()));
+    fn temp_manager() -> (std::path::PathBuf, Arc<Manager>) {
+        // Keep paths short so Unix socket addresses stay well under macOS SUN_LEN (104 bytes).
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("pa-{}-{seq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("logs")).unwrap();
         let manager = Arc::new(Manager::new(dir.clone(), std::process::id() as i32));
@@ -1210,56 +807,48 @@ mod tests {
 
     #[test]
     fn idle_attach_disconnect_releases_hub_subscriber_and_conn_slot() {
-        let (dir, manager) = temp_manager("idle-attach");
+        let (dir, manager) = temp_manager();
         let session = register_running_session(&manager, &dir, "idle");
-        let active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let slot = ConnSlot::try_acquire(&active_conns, MAX_CONNS).expect("slot");
-        let (server_end, mut client_end) = UnixStream::pair().expect("pair");
-        let m = Arc::clone(&manager);
-        let server_thread = std::thread::spawn(move || {
-            let _slot = slot;
-            serve_with_timeouts(m, server_end, HANDSHAKE_TIMEOUT, WRITE_TIMEOUT);
-        });
+        let srv = TestServer::start(dir, manager, HANDSHAKE_TIMEOUT, WRITE_TIMEOUT, 1);
+        let mut client_end = connect_client(&srv.sock);
 
         client_handshake(&mut client_end);
         client_attach(&mut client_end, "idle");
         assert_eq!(session.hub.subscribers(), 1);
-        assert_eq!(active_conns.load(Ordering::Acquire), 1);
 
         // Disconnect cleanly while zero PTY output is produced.
         drop(client_end);
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while active_conns.load(Ordering::Acquire) != 0 || session.hub.subscribers() != 0 {
+        while session.hub.subscribers() != 0 {
             assert!(
                 std::time::Instant::now() < deadline,
-                "idle attach leaked: conns={}, subs={}",
-                active_conns.load(Ordering::Acquire),
+                "idle attach leaked subscriber: subs={}",
                 session.hub.subscribers()
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        server_thread.join().expect("server thread");
-        let _ = std::fs::remove_dir_all(&dir);
+        while !probe_health(&srv.sock) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "idle attach leaked connection slot"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]
     fn stalled_attach_reader_times_out_and_releases_conn_slot() {
-        let (dir, manager) = temp_manager("stalled-attach");
+        let (dir, manager) = temp_manager();
         let session = register_running_session(&manager, &dir, "stalled");
-        let active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let slot = ConnSlot::try_acquire(&active_conns, MAX_CONNS).expect("slot");
-        let (server_end, mut client_end) = UnixStream::pair().expect("pair");
-        let m = Arc::clone(&manager);
-        let server_thread = std::thread::spawn(move || {
-            let _slot = slot;
-            serve_with_timeouts(
-                m,
-                server_end,
-                HANDSHAKE_TIMEOUT,
-                std::time::Duration::from_millis(150),
-            );
-        });
+        let srv = TestServer::start(
+            dir,
+            manager,
+            HANDSHAKE_TIMEOUT,
+            std::time::Duration::from_millis(150),
+            1,
+        );
+        let mut client_end = connect_client(&srv.sock);
 
         client_handshake(&mut client_end);
         client_attach(&mut client_end, "stalled");
@@ -1274,39 +863,38 @@ mod tests {
         const { assert!(16 * (64 << 10) < crate::hub::LAG_LIMIT) };
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while active_conns.load(Ordering::Acquire) != 0 || session.hub.subscribers() != 0 {
+        while session.hub.subscribers() != 0 {
             assert!(
                 std::time::Instant::now() < deadline,
-                "stalled attach did not time out: conns={}, subs={}",
-                active_conns.load(Ordering::Acquire),
+                "stalled attach did not time out: subs={}",
                 session.hub.subscribers()
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        server_thread.join().expect("server thread");
+        while !probe_health(&srv.sock) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stalled attach leaked connection slot"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         drop(client_end);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn stalled_watch_reader_times_out_and_releases_conn_slot() {
-        let (dir, manager) = temp_manager("stalled-watch");
+        let (dir, manager) = temp_manager();
         for i in 0..20 {
             register_running_session(&manager, &dir, &format!("s-{i:02}"));
         }
-        let active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let slot = ConnSlot::try_acquire(&active_conns, MAX_CONNS).expect("slot");
-        let (server_end, mut client_end) = UnixStream::pair().expect("pair");
-        let m = Arc::clone(&manager);
-        let server_thread = std::thread::spawn(move || {
-            let _slot = slot;
-            serve_with_timeouts(
-                m,
-                server_end,
-                HANDSHAKE_TIMEOUT,
-                std::time::Duration::from_millis(150),
-            );
-        });
+        let srv = TestServer::start(
+            dir,
+            Arc::clone(&manager),
+            HANDSHAKE_TIMEOUT,
+            std::time::Duration::from_millis(150),
+            1,
+        );
+        let mut client_end = connect_client(&srv.sock);
 
         client_handshake(&mut client_end);
         let req = serde_json::json!({"action": "watch", "id": 1});
@@ -1317,17 +905,20 @@ mod tests {
 
         // Keep client_end open without reading and churn watch updates to fill the socket buffer.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while active_conns.load(Ordering::Acquire) != 0 {
+        loop {
+            for _ in 0..10 {
+                manager.reg.projects_changed();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            if probe_health(&srv.sock) {
+                break;
+            }
             assert!(
                 std::time::Instant::now() < deadline,
-                "stalled watch did not time out"
+                "stalled watch did not time out and release connection slot"
             );
-            manager.reg.projects_changed();
-            std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        server_thread.join().expect("server thread");
         drop(client_end);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1349,13 +940,10 @@ mod tests {
 
     #[test]
     fn attach_response_echoes_request_id_on_ok_and_not_found() {
-        let (dir, manager) = temp_manager("attach-req-id");
+        let (dir, manager) = temp_manager();
         register_running_session(&manager, &dir, "live");
-        let (server_end, mut client_end) = UnixStream::pair().expect("pair");
-        let m = Arc::clone(&manager);
-        let server_thread = std::thread::spawn(move || {
-            serve_with_timeouts(m, server_end, HANDSHAKE_TIMEOUT, WRITE_TIMEOUT);
-        });
+        let srv = TestServer::start(dir, manager, HANDSHAKE_TIMEOUT, WRITE_TIMEOUT, MAX_CONNS);
+        let mut client_end = connect_client(&srv.sock);
 
         client_handshake(&mut client_end);
         let missing = serde_json::json!({
@@ -1385,13 +973,11 @@ mod tests {
         assert!(resp.ok);
 
         drop(client_end);
-        server_thread.join().expect("server thread");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn oversized_response_returns_too_large_and_keeps_connection_open() {
-        let (dir, manager) = temp_manager("too-large");
+        let (dir, manager) = temp_manager();
         let big_cmd = "x".repeat(10_000);
         for i in 0..500 {
             let name = format!("s-{i:04}");
@@ -1413,11 +999,8 @@ mod tests {
             manager.reg.sessions.write().unwrap().insert(name, session);
         }
 
-        let (server_end, mut client_end) = UnixStream::pair().expect("pair");
-        let m = Arc::clone(&manager);
-        let server_thread = std::thread::spawn(move || {
-            serve_with_timeouts(m, server_end, HANDSHAKE_TIMEOUT, WRITE_TIMEOUT);
-        });
+        let srv = TestServer::start(dir, manager, HANDSHAKE_TIMEOUT, WRITE_TIMEOUT, MAX_CONNS);
+        let mut client_end = connect_client(&srv.sock);
 
         client_handshake(&mut client_end);
         let list_req = serde_json::json!({"action": "list", "id": 7});
@@ -1438,8 +1021,6 @@ mod tests {
         assert!(resp.ok);
 
         drop(client_end);
-        server_thread.join().expect("server thread");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

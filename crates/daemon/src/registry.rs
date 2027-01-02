@@ -192,6 +192,10 @@ pub struct Session {
 }
 
 /// Guard dereferencing to a lazily allocated [`crate::screen::Screen`] under `lock_order::SCREEN`.
+///
+/// Listed in `crates/daemon/clippy.toml` (`await-holding-invalid-types`); any new guard wrapper
+/// around `Ranked*Guard` or `std::sync` lock guards must be listed there too because
+/// `clippy::await_holding_invalid_type` does not recurse into wrapper fields.
 pub struct ScreenGuard<'a>(RankedGuard<'a, Option<crate::screen::Screen>, { lock_order::SCREEN }>);
 
 impl std::ops::Deref for ScreenGuard<'_> {
