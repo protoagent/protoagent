@@ -1741,7 +1741,10 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        let denied_s = denied.to_string_lossy().into_owned();
+        let denied_canon = fs::canonicalize(&denied)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
 
         let effective = build_terminal_sandbox_policy(&fs_pol, &sb_pol);
         let sbpl = protoagent_sys::sandbox::macos_seatbelt_profile(&effective);
@@ -1752,6 +1755,16 @@ mod tests {
         assert!(
             sbpl.contains(&format!("(deny file-write* (subpath \"{extra_canon}\"))")),
             "macOS SBPL must deny writes to additional_directories under read_only_workdir: {sbpl}"
+        );
+        assert!(
+            sbpl.contains(&format!(
+                "(deny file-read* file-write* (subpath \"{denied_canon}\"))"
+            )),
+            "macOS SBPL must deny denylist paths: {sbpl}"
+        );
+        assert!(
+            !sbpl.contains("ctl.sock"),
+            "ctl_sock must not appear in terminal SBPL profile: {sbpl}"
         );
 
         let args = vec!["hi".to_string()];
@@ -1765,20 +1778,52 @@ mod tests {
             &caller_env,
         )
         .expect("sandboxed command");
-        assert!(boxed
-            .args
-            .windows(3)
-            .any(|w| w == ["--ro-bind", &wd_canon, &wd_canon]));
-        assert!(boxed
-            .args
-            .windows(3)
-            .any(|w| w == ["--ro-bind", &extra_canon, &extra_canon]));
-        assert!(boxed.args.windows(2).any(|w| w == ["--tmpfs", &denied_s]));
-        assert!(
-            !boxed.args.iter().any(|a| a.contains("ctl.sock")),
-            "ctl_sock must not be bound into terminal command: {:?}",
-            boxed.args
-        );
+        if boxed.program == "/usr/bin/sandbox-exec" {
+            assert_eq!(boxed.args.first().map(String::as_str), Some("-p"));
+            assert_eq!(
+                boxed.args.get(2..).unwrap_or(&[]),
+                ["--", "echo", "hi"],
+                "unexpected sandbox-exec command tail: {:?}",
+                boxed.args
+            );
+            let profile = &boxed.args[1];
+            assert!(
+                profile.contains(&format!("(deny file-write* (subpath \"{wd_canon}\"))")),
+                "sandbox-exec profile must deny writes to read_only_workdir: {profile}"
+            );
+            assert!(
+                profile.contains(&format!("(deny file-write* (subpath \"{extra_canon}\"))")),
+                "sandbox-exec profile must deny writes to additional_directories: {profile}"
+            );
+            assert!(
+                profile.contains(&format!(
+                    "(deny file-read* file-write* (subpath \"{denied_canon}\"))"
+                )),
+                "sandbox-exec profile must deny denylist paths: {profile}"
+            );
+            assert!(
+                !profile.contains("ctl.sock"),
+                "ctl_sock must not be allowed in terminal sandbox-exec profile: {profile}"
+            );
+        } else {
+            assert!(boxed
+                .args
+                .windows(3)
+                .any(|w| w == ["--ro-bind", &wd_canon, &wd_canon]));
+            assert!(boxed
+                .args
+                .windows(3)
+                .any(|w| w == ["--ro-bind", &extra_canon, &extra_canon]));
+            assert!(boxed
+                .args
+                .windows(2)
+                .any(|w| w == ["--tmpfs", &denied_canon]));
+            assert!(
+                !boxed.args.iter().any(|a| a.contains("ctl.sock")),
+                "ctl_sock must not be bound into terminal command: {:?}",
+                boxed.args
+            );
+        }
         assert!(boxed.env.iter().any(|(k, v)| k == "NO_COLOR" && v == "1"));
         assert!(!boxed.env.iter().any(|(k, _)| {
             matches!(
@@ -1793,7 +1838,7 @@ mod tests {
             )
         }));
 
-        // Optional live nested-bwrap check (skipped inside sandboxed pipeline steps).
+        // Optional live sandbox check (skipped inside sandboxed pipeline steps).
         if !skipped_in_a_sandboxed_step("terminal_read_only_workdir_live_bwrap") {
             let live_sb = SandboxPolicy {
                 bwrap_bin: None,
@@ -1812,17 +1857,18 @@ mod tests {
                 &["-c".into(), script],
                 &[],
             )
-            .expect("live bwrap");
+            .expect("live sandbox");
             let out = protoagent_sys::output(
                 Command::new(&live_boxed.program)
                     .args(&live_boxed.args)
+                    .current_dir(&cwd)
                     .env_clear()
                     .envs(live_boxed.env),
             )
-            .expect("run bwrap");
+            .expect("run sandbox");
             assert!(
                 out.status.success(),
-                "bwrap failed to enter sandbox or allowed ro write: status={:?}, stderr={}",
+                "sandbox failed to enter or allowed ro write: status={:?}, stderr={}",
                 out.status,
                 String::from_utf8_lossy(&out.stderr)
             );
