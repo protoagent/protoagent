@@ -33,6 +33,9 @@ pub fn headless(run: &Run, step: usize) -> bool {
     run.headless && run.pipeline.steps[step].headless
 }
 
+/// Maximum bounded retries for `TurnErrorKind::RateLimit` on a single step attempt.
+const MAX_RATE_LIMIT_RETRIES: u32 = 3;
+
 const HISTORY_CAP: usize = 500;
 
 /// Returns the contiguous slice `start..end` of steps sharing the same `parallel` group name
@@ -118,6 +121,24 @@ pub fn render_prompt(run: &Run, step: usize) -> String {
     if headless(run, step) {
         contract = format!("{contract} {HEADLESS_CONTRACT}");
     }
+    if let Some(target) = run.pipeline.steps[step]
+        .context
+        .as_deref()
+        .and_then(|c| c.strip_prefix("handoff:"))
+    {
+        let already_referenced = template(run, step).is_some_and(|t| t.contains("{handoff}"));
+        if !already_referenced {
+            contract = format!(
+                "{contract} Read `{dir}/portable-handoff-{target}.md` for the portable handoff context from step `{target}`."
+            );
+        }
+    }
+    if !run.steps[step].context_file.is_empty() {
+        let cf = &run.steps[step].context_file;
+        contract = format!(
+            "{contract} Previous attempt hit context overflow. Read `{cf}` for the portable handoff summary and continue this step."
+        );
+    }
     if body.is_empty() {
         contract
     } else {
@@ -130,23 +151,32 @@ pub fn render_prompt(run: &Run, step: usize) -> String {
 fn render_body(run: &Run, step: usize, dir: &str) -> Option<String> {
     let template = template(run, step)?;
     let id = &run.pipeline.steps[step].id;
+    // Explicit `context = "handoff:<target>"` overrides `{handoff}` to point at the
+    // sanitized cross-agent portable handoff file.
+    let explicit_handoff = run.pipeline.steps[step]
+        .context
+        .as_deref()
+        .and_then(|c| c.strip_prefix("handoff:"))
+        .map(|target| format!("{dir}/portable-handoff-{target}.md"));
     // the nearest earlier step that ended with a session (a gate leaves no handoff)
     // and whose handoff file exists (or was not yet checked on disk)
-    let handoff = run.steps[..step]
-        .iter()
-        .zip(&run.pipeline.steps)
-        .rev()
-        .find(|(s, _)| {
-            matches!(
-                s.state,
-                StepState::Done {
-                    assignment: Some(_),
-                    ..
-                }
-            ) && s.has_handoff != Some(false)
-        })
-        .map(|(_, p)| format!("{dir}/handoff-{}.md", p.id))
-        .unwrap_or_default();
+    let handoff = explicit_handoff.unwrap_or_else(|| {
+        run.steps[..step]
+            .iter()
+            .zip(&run.pipeline.steps)
+            .rev()
+            .find(|(s, _)| {
+                matches!(
+                    s.state,
+                    StepState::Done {
+                        assignment: Some(_),
+                        ..
+                    }
+                ) && s.has_handoff != Some(false)
+            })
+            .map(|(_, p)| format!("{dir}/handoff-{}.md", p.id))
+            .unwrap_or_default()
+    });
     let attempt = run.steps[step].attempt;
     let feedback = if attempt > 0 {
         format!("{dir}/feedback-{id}-{attempt}.md")
@@ -282,6 +312,7 @@ pub fn hand_over(run: &Run, step: usize) -> Option<Run> {
             worktree: true,
             max_minutes: run.pipeline.max_minutes,
             max_usd: None,
+            max_concurrent_agents: None,
             steps: vec![spec],
         },
         roles: Vec::new(),
@@ -294,17 +325,7 @@ pub fn hand_over(run: &Run, step: usize) -> Option<Run> {
         cursor: 0,
         steps: vec![super::StepRun {
             attempt: run.steps[step].attempt,
-            state: StepState::Pending,
-            pending_input: None,
-            prev_assignment: None,
-            has_handoff: None,
-            waiting_since: String::new(),
-            tree: String::new(),
-            skipped: false,
-            verdict: None,
-            spend: Default::default(),
-            last_feedback_hash: String::new(),
-            unverified: Vec::new(),
+            ..Default::default()
         }],
         history: Vec::new(),
         created_at: String::new(),
@@ -576,8 +597,13 @@ impl Step {
                         self.release_step_wait(idx);
                     }
                     // feedback goes in only now, so it cannot land in a permission dialog
-                    if running && *idle && !*waiting {
+                    let backoff_ready = self.r.steps[idx].retry_after.is_empty()
+                        || secs(&self.r.steps[idx].retry_after)
+                            .zip(secs(&self.now()))
+                            .is_some_and(|(until, now)| now >= until);
+                    if running && *idle && !*waiting && backoff_ready {
                         if let Some(text) = self.r.steps[idx].pending_input.take() {
+                            self.r.steps[idx].retry_after.clear();
                             // what it reports from here on is work of the replay
                             self.r.replay_stale.retain(|a| a != assignment);
                             let assignment = assignment.clone();
@@ -772,6 +798,26 @@ impl Step {
                     self.r.steps[idx].unverified = items.clone();
                 }
             }
+            Event::TurnError {
+                assignment,
+                kind,
+                message,
+                can_compact,
+                session_alive,
+            } => {
+                if running {
+                    if let Some(idx) = self.find_running(assignment) {
+                        self.handle_turn_error(
+                            idx,
+                            assignment,
+                            kind,
+                            message,
+                            *can_compact,
+                            *session_alive,
+                        );
+                    }
+                }
+            }
             // handled above
             Event::Replay { .. } => {}
         }
@@ -797,8 +843,20 @@ impl Step {
             {
                 live.insert(assignment.clone());
             }
+            let protocol_fatal = matches!(
+                &s.state,
+                StepState::Failed { reason, .. } if reason.starts_with("protocol_fatal:")
+            );
             if let Some(a) = s.state.assignment() {
-                s.prev_assignment = Some(a.to_string());
+                if protocol_fatal {
+                    live.insert(a.to_string());
+                    if !s.replaced_assignments.iter().any(|x| x == a) {
+                        s.replaced_assignments.push(a.to_string());
+                    }
+                    s.prev_assignment = None;
+                } else {
+                    s.prev_assignment = Some(a.to_string());
+                }
             }
             let with_feedback = i == t && !feedback.is_empty();
             s.attempt = u32::from(with_feedback);
@@ -823,6 +881,14 @@ impl Step {
             s.verdict = None;
             s.unverified.clear();
             s.last_feedback_hash.clear();
+            s.rate_limit_retries = 0;
+            s.retry_after.clear();
+            s.fallback_used = false;
+            s.overflow_recovered = false;
+            s.context_file.clear();
+            s.context_source_assignment = None;
+            s.active_agent = None;
+            s.active_model = None;
         }
         // a session at work would go on changing the worktree under the replayed step
         self.acts.extend(
@@ -919,6 +985,8 @@ impl Step {
 
     fn finish_at(&mut self, i: usize, assignment: Option<String>, event: &str, detail: &str) {
         self.release_step_wait(i);
+        self.r.steps[i].retry_after.clear();
+        self.r.steps[i].context_source_assignment = None;
         self.r.steps[i].state = StepState::Done {
             assignment,
             ended_at: self.now(),
@@ -1112,6 +1180,49 @@ impl Step {
                 {
                     self.acts.push(Action::CreateWorktree);
                 }
+                if let Some(target) = self.r.pipeline.steps[i]
+                    .context
+                    .as_deref()
+                    .and_then(|c| c.strip_prefix("handoff:"))
+                {
+                    if let Some(target_idx) = self.r.pipeline.steps[..i]
+                        .iter()
+                        .position(|s| s.id == target)
+                    {
+                        if let Some(from_assignment) = self.r.steps[target_idx]
+                            .state
+                            .assignment()
+                            .map(str::to_string)
+                        {
+                            let dest = format!("{}/portable-handoff-{target}.md", run_dir(&self.r));
+                            let max_bytes = self.r.pipeline.steps[i]
+                                .handoff_max_bytes
+                                .unwrap_or(crate::handoff::DEFAULT_HANDOFF_MAX_BYTES);
+                            self.acts.push(Action::WritePortableHandoff {
+                                step: i,
+                                from_assignment,
+                                from_step_id: target.to_string(),
+                                dest,
+                                max_bytes,
+                            });
+                        }
+                    }
+                }
+                if !self.r.steps[i].context_file.is_empty() {
+                    if let Some(from_assignment) = self.r.steps[i].context_source_assignment.clone()
+                    {
+                        let max_bytes = self.r.pipeline.steps[i]
+                            .handoff_max_bytes
+                            .unwrap_or(crate::handoff::DEFAULT_HANDOFF_MAX_BYTES);
+                        self.acts.push(Action::WritePortableHandoff {
+                            step: i,
+                            from_assignment,
+                            from_step_id: self.id(i),
+                            dest: self.r.steps[i].context_file.clone(),
+                            max_bytes,
+                        });
+                    }
+                }
                 self.acts.push(Action::CreateStep { step: i, spec });
                 self.log(Some(i), "started", "");
             }
@@ -1165,6 +1276,34 @@ impl Step {
     }
 
     fn restart_single(&mut self, i: usize) {
+        self.r.steps[i].rate_limit_retries = 0;
+        self.r.steps[i].retry_after.clear();
+        self.r.steps[i].fallback_used = false;
+        self.r.steps[i].overflow_recovered = false;
+        self.r.steps[i].context_file.clear();
+        self.r.steps[i].context_source_assignment = None;
+        self.r.steps[i].active_agent = None;
+        self.r.steps[i].active_model = None;
+        if let StepState::Failed {
+            assignment: Some(a),
+            reason,
+        } = &self.r.steps[i].state
+        {
+            if reason.starts_with("protocol_fatal:") {
+                let old = a.clone();
+                self.acts.push(Action::Stop {
+                    assignment: old.clone(),
+                });
+                let replaced = &mut self.r.steps[i].replaced_assignments;
+                if !replaced.iter().any(|x| x == &old) {
+                    replaced.push(old);
+                }
+                self.r.steps[i].prev_assignment = None;
+                self.r.steps[i].pending_input = None;
+                self.start_single(i);
+                return;
+            }
+        }
         let assignment = match &self.r.steps[i].state {
             StepState::Done { assignment, .. } | StepState::Failed { assignment, .. } => {
                 assignment.clone()
@@ -1223,6 +1362,19 @@ impl Step {
 
     /// The assignment of agent / run step `i`; None for a gate or an unknown role.
     fn spec(&self, i: usize) -> Option<NewAssignment> {
+        self.spec_with_override(
+            i,
+            self.r.steps[i].active_agent.as_deref(),
+            self.r.steps[i].active_model.as_deref(),
+        )
+    }
+
+    fn spec_with_override(
+        &self,
+        i: usize,
+        override_agent: Option<&str>,
+        override_model: Option<&str>,
+    ) -> Option<NewAssignment> {
         let step = &self.r.pipeline.steps[i];
         let mut spec = match &step.kind {
             StepKind::Role { role } => find_role(&self.r.roles, role)?.assignment(),
@@ -1244,14 +1396,29 @@ impl Step {
             },
             StepKind::Gate { .. } => return None,
         };
+        if let Some(agent) = override_agent {
+            spec.agent = agent.to_string();
+            // Do not carry vendor-specific flags (`--model`, `--permission-mode`, etc.) from the
+            // primary step or role onto a different fallback agent.
+            spec.args.clear();
+        }
         let run: String = self.r.id.chars().take(4).collect();
         spec.name = format!("{}·{run}: {}", self.r.pipeline.name, step.id);
         spec.unique_name = true;
         // the engine places the step in the run's worktree
         spec.worktree = false;
-        let kind = crate::agent::AgentKind::from_name(&spec.agent);
+        let builtin = crate::profiles::Profile::builtin(&spec.agent);
+        let kind = builtin
+            .as_ref()
+            .map(|p| p.kind())
+            .unwrap_or_else(|| crate::agent::AgentKind::from_name(&spec.agent));
         let caps = kind.caps();
-        if spec.agent != "sh" && caps.user_prompt {
+        let use_headless = if override_agent.is_some() {
+            self.r.headless && caps.headless
+        } else {
+            headless(&self.r, i)
+        };
+        if spec.agent != "sh" && (caps.user_prompt || use_headless) {
             spec.prompt = render_prompt(&self.r, i);
             // run_dir lies outside the worktree; without --add-dir acceptEdits asks for the
             // handoff file, without the allowlist Claude asks before `protoagent handoff`
@@ -1262,17 +1429,267 @@ impl Step {
                 spec.args
                     .extend(["--allowedTools".into(), HANDOFF_ALLOW.into()]);
             }
-            if headless(&self.r, i) {
+            if use_headless {
                 spec.headless = true;
             }
         }
-        if let Some(model) = step.model.as_deref() {
-            let model_args = crate::backend::backend(kind).cli().model_args(model);
-            if !model_args.is_empty() {
-                spec.args.extend(model_args);
+        let effective_model = if override_agent.is_some() {
+            override_model
+        } else {
+            override_model.or(step.model.as_deref())
+        };
+        if let Some(model) = effective_model {
+            if override_model.is_some() {
+                let mut filtered = Vec::with_capacity(spec.args.len());
+                let mut it = std::mem::take(&mut spec.args).into_iter();
+                while let Some(a) = it.next() {
+                    if a == "--model" {
+                        let _ = it.next();
+                        continue;
+                    }
+                    if a.starts_with("--model=") {
+                        continue;
+                    }
+                    filtered.push(a);
+                }
+                spec.args = filtered;
+            }
+            if builtin.is_some() {
+                let model_args = crate::backend::backend(kind).cli().model_args(model);
+                if !model_args.is_empty() {
+                    spec.args.extend(model_args);
+                }
             }
         }
         Some(spec)
+    }
+
+    /// Pauses the run immediately without following `on_fail`, preventing retry storms on
+    /// terminal turn errors (`Auth`, `LoopAborted`, `BudgetExceeded`, `ProtocolFatal`, etc.).
+    fn escalate_pause(&mut self, i: usize, reason: &str) {
+        self.release_step_wait(i);
+        self.r.steps[i].retry_after.clear();
+        let assignment = match &self.r.steps[i].state {
+            StepState::Starting { assignment } | StepState::Running { assignment, .. } => {
+                Some(assignment.clone())
+            }
+            _ => None,
+        };
+        self.r.steps[i].state = StepState::Failed {
+            assignment,
+            reason: reason.into(),
+        };
+        self.log(Some(i), "failed", reason);
+        self.r.state = RunState::Paused;
+        self.hold();
+        self.log(None, "paused", reason);
+        let id = self.id(i);
+        self.notify(format!("step `{id}` paused: {reason}"));
+    }
+
+    fn handle_turn_error(
+        &mut self,
+        idx: usize,
+        assignment: &str,
+        kind: &protoagent_protocol::events::TurnErrorKind,
+        message: &str,
+        can_compact: bool,
+        session_alive: bool,
+    ) {
+        use protoagent_protocol::events::TurnErrorKind;
+        match kind {
+            TurnErrorKind::RateLimit { retry_after_ms } => {
+                if session_alive && self.r.steps[idx].rate_limit_retries < MAX_RATE_LIMIT_RETRIES {
+                    self.r.steps[idx].rate_limit_retries += 1;
+                    let retries = self.r.steps[idx].rate_limit_retries;
+                    let delay_secs = match retry_after_ms {
+                        Some(ms) => ms.div_ceil(1000).clamp(1, 120),
+                        None => (5u64).saturating_mul(1u64 << (retries - 1)),
+                    };
+                    if let Some(now_s) = secs(&self.now()) {
+                        self.r.steps[idx].retry_after =
+                            rfc3339(now_s.saturating_add(delay_secs as i64));
+                    } else {
+                        self.r.steps[idx].retry_after.clear();
+                    }
+                    self.r.steps[idx].pending_input = Some(
+                        "Rate limit backoff elapsed; continue this step and run `protoagent handoff` when complete."
+                            .into(),
+                    );
+                    let detail = format!(
+                        "retry {retries}/{MAX_RATE_LIMIT_RETRIES} in {delay_secs}s: {message}"
+                    );
+                    self.log(Some(idx), "rate_limit_retry", &detail);
+                } else {
+                    self.escalate_pause(
+                        idx,
+                        &format!(
+                            "rate_limit: retries exhausted ({}/{}): {message}",
+                            self.r.steps[idx].rate_limit_retries, MAX_RATE_LIMIT_RETRIES
+                        ),
+                    );
+                }
+            }
+            TurnErrorKind::ProviderOverloaded => {
+                let fallback_agent = self.r.pipeline.steps[idx].fallback_agent.clone();
+                let fallback_model = self.r.pipeline.steps[idx].fallback_model.clone();
+                if !self.r.steps[idx].fallback_used {
+                    if let Some(agent) = fallback_agent {
+                        self.r.steps[idx].fallback_used = true;
+                        self.r.steps[idx].active_agent = Some(agent.clone());
+                        self.r.steps[idx].active_model = fallback_model.clone();
+                        self.r.steps[idx].retry_after.clear();
+                        self.r.steps[idx].rate_limit_retries = 0;
+                        self.r.steps[idx].pending_input = None;
+                        self.log(Some(idx), "fallback", &format!("agent={agent}"));
+                        self.acts.push(Action::Stop {
+                            assignment: assignment.to_string(),
+                        });
+                        if let Some(spec) =
+                            self.spec_with_override(idx, Some(&agent), fallback_model.as_deref())
+                        {
+                            let replaced = &mut self.r.steps[idx].replaced_assignments;
+                            if !replaced.iter().any(|x| x == assignment) {
+                                replaced.push(assignment.to_string());
+                            }
+                            self.r.steps[idx].state = StepState::Pending;
+                            self.r.steps[idx].prev_assignment = None;
+                            self.acts.push(Action::CreateStep { step: idx, spec });
+                            self.notify(format!(
+                                "step `{}` switched to fallback agent `{agent}`",
+                                self.id(idx)
+                            ));
+                        } else {
+                            self.escalate_pause(
+                                idx,
+                                &format!("provider_overloaded: fallback `{agent}` unavailable"),
+                            );
+                        }
+                        return;
+                    }
+                    if let Some(model) = fallback_model {
+                        self.r.steps[idx].fallback_used = true;
+                        self.r.steps[idx].active_model = Some(model.clone());
+                        self.log(Some(idx), "fallback", &format!("model={model}"));
+                        if session_alive {
+                            self.acts.push(Action::SetModel {
+                                assignment: assignment.to_string(),
+                                model: model.clone(),
+                            });
+                            self.r.steps[idx].pending_input = Some(format!(
+                                "Switched to fallback model `{model}` after provider overload. Continue this step and run `protoagent handoff` when complete."
+                            ));
+                        } else {
+                            self.r.steps[idx].pending_input = None;
+                            self.r.steps[idx].retry_after.clear();
+                            self.r.steps[idx].rate_limit_retries = 0;
+                            self.acts.push(Action::Stop {
+                                assignment: assignment.to_string(),
+                            });
+                            if let Some(spec) = self.spec_with_override(idx, None, Some(&model)) {
+                                let replaced = &mut self.r.steps[idx].replaced_assignments;
+                                if !replaced.iter().any(|x| x == assignment) {
+                                    replaced.push(assignment.to_string());
+                                }
+                                self.r.steps[idx].state = StepState::Pending;
+                                self.r.steps[idx].prev_assignment = None;
+                                self.acts.push(Action::CreateStep { step: idx, spec });
+                                self.notify(format!(
+                                    "step `{}` restarted on fallback model `{model}`",
+                                    self.id(idx)
+                                ));
+                            } else {
+                                self.escalate_pause(
+                                    idx,
+                                    &format!(
+                                        "provider_overloaded: fallback model `{model}` unavailable"
+                                    ),
+                                );
+                            }
+                        }
+                        return;
+                    }
+                }
+                self.escalate_pause(idx, &format!("provider_overloaded: {message}"));
+            }
+            TurnErrorKind::ContextOverflow => {
+                if !self.r.steps[idx].overflow_recovered && can_compact && session_alive {
+                    self.r.steps[idx].overflow_recovered = true;
+                    self.log(Some(idx), "context_compact", message);
+                    self.acts.push(Action::Compact {
+                        assignment: assignment.to_string(),
+                    });
+                    self.r.steps[idx].pending_input = Some(
+                        "Context window was compacted after overflow. Continue this step and run `protoagent handoff` when complete."
+                            .into(),
+                    );
+                } else if !self.r.steps[idx].overflow_recovered {
+                    self.r.steps[idx].overflow_recovered = true;
+                    let step_id = self.id(idx);
+                    let dest = format!("{}/context-{step_id}.md", run_dir(&self.r));
+                    let max_bytes = self.r.pipeline.steps[idx]
+                        .handoff_max_bytes
+                        .unwrap_or(crate::handoff::DEFAULT_HANDOFF_MAX_BYTES);
+                    self.r.steps[idx].context_file = dest.clone();
+                    self.r.steps[idx].context_source_assignment = Some(assignment.to_string());
+                    self.r.steps[idx].pending_input = None;
+                    self.r.steps[idx].retry_after.clear();
+                    self.r.steps[idx].rate_limit_retries = 0;
+                    self.log(Some(idx), "context_handoff", &dest);
+                    self.acts.push(Action::Stop {
+                        assignment: assignment.to_string(),
+                    });
+                    self.acts.push(Action::WritePortableHandoff {
+                        step: idx,
+                        from_assignment: assignment.to_string(),
+                        from_step_id: step_id.clone(),
+                        dest,
+                        max_bytes,
+                    });
+                    self.r.steps[idx].state = StepState::Pending;
+                    self.r.steps[idx].prev_assignment = None;
+                    if let Some(spec) = self.spec(idx) {
+                        let replaced = &mut self.r.steps[idx].replaced_assignments;
+                        if !replaced.iter().any(|x| x == assignment) {
+                            replaced.push(assignment.to_string());
+                        }
+                        self.acts.push(Action::CreateStep { step: idx, spec });
+                        self.notify(format!(
+                            "step `{step_id}` hit context overflow; restarting with portable handoff"
+                        ));
+                    } else {
+                        self.escalate_pause(
+                            idx,
+                            &format!("context_overflow: cannot restart step: {message}"),
+                        );
+                    }
+                } else {
+                    self.escalate_pause(
+                        idx,
+                        &format!("context_overflow: recovery exhausted: {message}"),
+                    );
+                }
+            }
+            TurnErrorKind::LoopAborted => {
+                self.escalate_pause(idx, &format!("loop_aborted: {message}"));
+            }
+            TurnErrorKind::BudgetExceeded => {
+                self.escalate_pause(idx, &format!("budget_exceeded: {message}"));
+            }
+            TurnErrorKind::Auth => {
+                self.escalate_pause(idx, &format!("auth: {message}"));
+            }
+            TurnErrorKind::ProtocolFatal => {
+                self.acts.push(Action::Stop {
+                    assignment: assignment.to_string(),
+                });
+                self.escalate_pause(idx, &format!("protocol_fatal: {message}"));
+            }
+            TurnErrorKind::ToolFailure => {
+                self.fail_at(idx, &format!("tool_failure: {message}"));
+            }
+            TurnErrorKind::Cancelled => {}
+        }
     }
 
     /// The current step failed: return via `on_fail` while attempts last, else pause.
@@ -1377,6 +1794,14 @@ impl Step {
             s.skipped = false;
             s.verdict = None;
             s.unverified.clear();
+            s.rate_limit_retries = 0;
+            s.retry_after.clear();
+            s.fallback_used = false;
+            s.overflow_recovered = false;
+            s.context_file.clear();
+            s.context_source_assignment = None;
+            s.active_agent = None;
+            s.active_model = None;
         }
         // the sessions of these steps are reopened too, and still hold their earlier result
         let why = format!(
@@ -1393,6 +1818,14 @@ impl Step {
             };
         }
         self.r.steps[t].verdict = None;
+        self.r.steps[t].rate_limit_retries = 0;
+        self.r.steps[t].retry_after.clear();
+        self.r.steps[t].fallback_used = false;
+        self.r.steps[t].overflow_recovered = false;
+        self.r.steps[t].context_file.clear();
+        self.r.steps[t].context_source_assignment = None;
+        self.r.steps[t].active_agent = None;
+        self.r.steps[t].active_model = None;
         self.log(Some(t), "returned", &from);
         self.restart(t);
         if let (true, StepState::Starting { .. }) = (self.is_agent(t), self.cur()) {

@@ -453,6 +453,7 @@ mod tests {
                 worktree: true,
                 max_minutes: 60,
                 max_usd: None,
+                max_concurrent_agents: None,
                 steps: vec![],
             },
             roles: Default::default(),

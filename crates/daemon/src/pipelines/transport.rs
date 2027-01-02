@@ -122,14 +122,20 @@ impl StepTransport for LocalTransport {
             worktree,
             branch,
             sandbox,
-            spec,
+            active_agent,
+            active_model,
+            exclude_assignments,
+            mut spec,
             ..
         } = job;
         // from the confirmed text, not from `run.json`, which an agent can write
         let holdout = Holdout::new(pipeline, &step_id, Path::new(&workdir), &worktree)?;
         let store = protoagent_core::store::Store::open_in(&m.reg.home, &workdir)?;
         if let Some(existing) = store.list()?.into_iter().find(|a| {
-            a.run == run_id && (a.step == step_id || (a.step.is_empty() && a.name == spec.name))
+            a.run == run_id
+                && a.agent == spec.agent
+                && !exclude_assignments.iter().any(|x| x == &a.id)
+                && (a.step == step_id || (a.step.is_empty() && a.name == spec.name))
         }) {
             dinfo!(
                 "engine",
@@ -142,6 +148,77 @@ impl StepTransport for LocalTransport {
                 h.save(&m.reg.home, &existing.id)?;
             }
             return Ok(existing.id);
+        }
+        if spec.agent != "sh" {
+            if let Some(step_cfg) = pipeline.steps.iter().find(|s| s.id == step_id) {
+                if let Ok(profile) = m.resolve_profile(&workdir, &spec.agent) {
+                    if active_model.is_some() {
+                        let mut filtered = Vec::with_capacity(spec.args.len());
+                        let mut it = std::mem::take(&mut spec.args).into_iter();
+                        while let Some(a) = it.next() {
+                            if a == "--model" {
+                                let _ = it.next();
+                                continue;
+                            }
+                            if a.starts_with("--model=") {
+                                continue;
+                            }
+                            filtered.push(a);
+                        }
+                        spec.args = filtered;
+                    }
+                    let mut step_for_intent = step_cfg.clone();
+                    step_for_intent.model = active_model.clone().or_else(|| {
+                        active_agent
+                            .is_none()
+                            .then(|| step_cfg.model.clone())
+                            .flatten()
+                    });
+                    let (model, effort) = protoagent_core::pipeline::resolve_step_intent(
+                        &profile,
+                        &step_for_intent,
+                        &spec.args,
+                    );
+                    let kind = protoagent_core::agent::for_profile(&profile);
+                    let use_driver = spec.headless
+                        && match profile.acp.as_ref() {
+                            Some(c) => {
+                                c.transport
+                                    != protoagent_protocol::agent::HeadlessTransport::StreamJson
+                            }
+                            None => kind.config_client_name() == "acp",
+                        };
+                    if let Some(model) = model {
+                        if use_driver {
+                            spec.args.extend(["--model".into(), model]);
+                        } else {
+                            spec.args.extend(
+                                protoagent_core::backend::backend(kind)
+                                    .cli()
+                                    .model_args(&model),
+                            );
+                        }
+                    }
+                    if let Some(effort) = effort {
+                        if use_driver {
+                            spec.args.extend(["--effort".into(), effort]);
+                        } else {
+                            match kind.caps().effort_arg {
+                                Some(protoagent_protocol::agent::EffortArg::Flag(flag)) => {
+                                    spec.args.extend([flag.into(), effort]);
+                                }
+                                Some(protoagent_protocol::agent::EffortArg::ConfigPrefix(
+                                    flag,
+                                    prefix,
+                                )) => {
+                                    spec.args.extend([flag.into(), format!("{prefix}{effort}")]);
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                }
+            }
         }
         let a = m.assignment_new_step(
             &workdir, spec, &run_id, &step_id, &worktree, &branch, sandbox,
@@ -358,7 +435,10 @@ fn copy_inputs(run_dir: &Path, to: &Path) -> anyhow::Result<()> {
         let name = e.file_name().to_string_lossy().to_string();
         let text = name == "task.md"
             || (name.ends_with(".md")
-                && (name.starts_with("handoff-") || name.starts_with("feedback-")))
+                && (name.starts_with("handoff-")
+                    || name.starts_with("portable-handoff-")
+                    || name.starts_with("context-")
+                    || name.starts_with("feedback-")))
             || (name.starts_with("output-") && name.ends_with(".txt"));
         if text {
             copy_text(&e.path(), &to.join(&name))?;
@@ -472,6 +552,7 @@ fn ended(report: StepReport) -> Ended {
             .map(|v| protoagent_core::pipeline::verdict::Verdict {
                 ok: v.ok,
                 findings: v.findings,
+                deliverables: v.deliverables,
             }),
     }
 }
@@ -766,5 +847,41 @@ mod tests {
     fn only_a_step_of_a_node_has_a_node() {
         assert_eq!(on_node("a1b2c3d4"), None);
         assert_eq!(on_node("gpu:a1b2c3d4"), Some(("gpu", "a1b2c3d4")));
+    }
+
+    #[test]
+    fn copy_inputs_copies_portable_handoff_and_context_regular_files_only() {
+        let dir = std::env::temp_dir().join(format!("pa-copy-inputs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("task.md"), "task").unwrap();
+        std::fs::write(src.join("handoff-a.md"), "h").unwrap();
+        std::fs::write(src.join("portable-handoff-a.md"), "ph").unwrap();
+        std::fs::write(src.join("context-b.md"), "ctx").unwrap();
+        std::fs::write(dir.join("secret"), "secret").unwrap();
+        std::os::unix::fs::symlink(dir.join("secret"), src.join("portable-handoff-link.md"))
+            .unwrap();
+
+        copy_inputs(&src, &dst).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dst.join("task.md")).unwrap(),
+            "task"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst.join("handoff-a.md")).unwrap(),
+            "h"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst.join("portable-handoff-a.md")).unwrap(),
+            "ph"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst.join("context-b.md")).unwrap(),
+            "ctx"
+        );
+        assert!(!dst.join("portable-handoff-link.md").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -35,6 +35,10 @@ impl CliAdapter for AcpCli {
     fn format_cmd_suffix(&self, assignment: &Assignment, fresh: bool) -> String {
         format_default_cmd_suffix(AgentKind::Acp, assignment, fresh, |flag, _| flag)
     }
+
+    fn model_args(&self, model: &str) -> Vec<String> {
+        vec!["--model".into(), model.to_string()]
+    }
 }
 
 struct AcpHeadless;
@@ -52,8 +56,8 @@ impl HeadlessProtocol for AcpHeadless {
         crate::feed::acp::apply(_feed, line);
     }
 
-    fn parse_step_result(&self, _line: &str) -> Option<StepResult> {
-        None
+    fn parse_step_result(&self, line: &str) -> Option<StepResult> {
+        super::parse_canonical_step_result(line)
     }
 
     fn user_message_with_images(&self, text: &str, images: &[(String, String)]) -> String {

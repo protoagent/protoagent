@@ -90,6 +90,8 @@ enum PendingRpc {
     SessionResume,
     SessionLoad,
     SessionPrompt,
+    Compact,
+    SetModel,
     Control { label: &'static str },
 }
 
@@ -120,6 +122,10 @@ pub struct AcpDriver {
     pending_permissions: HashMap<String, PendingPermission>,
     pending_elicitations: HashMap<String, Value>,
     auth_blocked_handshake: Option<PendingRpc>,
+    compact_in_flight: bool,
+    model_barriers_in_flight: usize,
+    mcp_blocked: bool,
+    mcp_block_reason: Option<String>,
     reconciler: LoadReconciler,
     blob_policy: BlobSpillPolicy,
     load_turns: Vec<ReplayedTurn>,
@@ -149,6 +155,10 @@ impl AcpDriver {
             pending_permissions: HashMap::new(),
             pending_elicitations: HashMap::new(),
             auth_blocked_handshake: None,
+            compact_in_flight: false,
+            model_barriers_in_flight: 0,
+            mcp_blocked: false,
+            mcp_block_reason: None,
             reconciler: LoadReconciler::new(Default::default(), 0),
             blob_policy: BlobSpillPolicy::default(),
             load_turns: Vec::new(),
@@ -310,11 +320,21 @@ impl AcpDriver {
                     self.auth_blocked_handshake = Some(pending.clone());
                 }
                 let auth_methods = err.get("data").map(parse_auth_methods).unwrap_or_default();
-                if matches!(pending, PendingRpc::SessionLoad) {
-                    if let Some(s) = self.state.session_mut() {
-                        s.load_in_progress = false;
+                match pending {
+                    PendingRpc::SessionLoad => {
+                        if let Some(s) = self.state.session_mut() {
+                            s.load_in_progress = false;
+                        }
+                        self.load_turns.clear();
                     }
-                    self.load_turns.clear();
+                    PendingRpc::Compact => {
+                        self.compact_in_flight = false;
+                    }
+                    PendingRpc::SetModel => {
+                        self.model_barriers_in_flight =
+                            self.model_barriers_in_flight.saturating_sub(1);
+                    }
+                    _ => {}
                 }
                 out.push(DriverAction::EmitFeed {
                     scope_id: None,
@@ -357,18 +377,66 @@ impl AcpDriver {
                     s.active_prompt_id = None;
                 }
                 self.cancel_pending_requests(out);
+                let kind =
+                    crate::driver::guard::classify_turn_error(Some(code), &message, Some("error"));
+                if kind == TurnErrorKind::Auth {
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::AuthRequired {
+                            message: message.clone(),
+                            auth_methods: err
+                                .get("data")
+                                .map(parse_auth_methods)
+                                .unwrap_or_default(),
+                            terminal_cmd: self.cfg.auth_hint.clone(),
+                        },
+                    });
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::TurnEnd {
+                            stop_reason: "auth_required".into(),
+                            error: Some(message),
+                            error_kind: Some(TurnErrorKind::Auth),
+                            usage: None,
+                        },
+                    });
+                    out.push(DriverAction::Turn(TurnSignal::Ended {
+                        stop_reason: "auth_required".into(),
+                    }));
+                } else {
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::TurnEnd {
+                            stop_reason: "error".into(),
+                            error: Some(message),
+                            error_kind: Some(kind),
+                            usage: None,
+                        },
+                    });
+                    out.push(DriverAction::Turn(TurnSignal::Ended {
+                        stop_reason: "error".into(),
+                    }));
+                    self.flush_pending_prompt(out);
+                }
+            } else if matches!(pending, PendingRpc::Compact) {
+                self.compact_in_flight = false;
                 out.push(DriverAction::EmitFeed {
                     scope_id: None,
-                    event: CanonicalEvent::TurnEnd {
-                        stop_reason: "error".into(),
-                        error: Some(message.clone()),
-                        error_kind: None,
-                        usage: None,
+                    event: CanonicalEvent::Notice {
+                        severity: "warning".into(),
+                        message: format!("ACP session/compact failed ({code}): {message}"),
                     },
                 });
-                out.push(DriverAction::Turn(TurnSignal::Ended {
-                    stop_reason: "error".into(),
-                }));
+                self.flush_pending_prompt(out);
+            } else if matches!(pending, PendingRpc::SetModel) {
+                self.model_barriers_in_flight = self.model_barriers_in_flight.saturating_sub(1);
+                out.push(DriverAction::EmitFeed {
+                    scope_id: None,
+                    event: CanonicalEvent::Notice {
+                        severity: "warning".into(),
+                        message: format!("ACP session/set_model failed ({code}): {message}"),
+                    },
+                });
                 self.flush_pending_prompt(out);
             } else {
                 let ctx_label = match &pending {
@@ -417,6 +485,34 @@ impl AcpDriver {
                 out.push(DriverAction::Turn(TurnSignal::Ended { stop_reason }));
                 self.flush_pending_prompt(out);
             }
+            PendingRpc::Compact => {
+                let before_tokens = result
+                    .get("beforeTokens")
+                    .or_else(|| result.get("before_tokens"))
+                    .and_then(Value::as_u64);
+                let after_tokens = result
+                    .get("afterTokens")
+                    .or_else(|| result.get("after_tokens"))
+                    .and_then(Value::as_u64);
+                let summary = result
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                out.push(DriverAction::EmitFeed {
+                    scope_id: None,
+                    event: CanonicalEvent::Compaction {
+                        before_tokens,
+                        after_tokens,
+                        summary,
+                    },
+                });
+                self.compact_in_flight = false;
+                self.flush_pending_prompt(out);
+            }
+            PendingRpc::SetModel => {
+                self.model_barriers_in_flight = self.model_barriers_in_flight.saturating_sub(1);
+                self.flush_pending_prompt(out);
+            }
             PendingRpc::Control { label } => {
                 if label == "authenticate" {
                     out.push(DriverAction::EmitFeed {
@@ -435,6 +531,8 @@ impl AcpDriver {
                         if no_session {
                             self.send_session_open(handshake, out);
                         }
+                    } else if !no_session {
+                        self.flush_pending_prompt(out);
                     }
                 }
             }
@@ -470,6 +568,47 @@ impl AcpDriver {
         } else {
             AcpProtocolState::V1(base)
         };
+
+        if !self.ctx.required_mcp_transports.is_empty() {
+            let unsupported: Vec<&str> = self
+                .ctx
+                .required_mcp_transports
+                .iter()
+                .map(String::as_str)
+                .filter(|t| !capabilities.supports_mcp_transport(t, self.cfg.drops_mcp_servers))
+                .collect();
+            if !unsupported.is_empty() {
+                self.mcp_blocked = true;
+                self.pending_prompts.clear();
+                self.pending_controls.clear();
+                let msg = format!(
+                    "agent does not support required MCP transport(s): {}",
+                    unsupported.join(", ")
+                );
+                self.mcp_block_reason = Some(msg.clone());
+                out.push(DriverAction::EmitFeed {
+                    scope_id: None,
+                    event: CanonicalEvent::Notice {
+                        severity: "error".into(),
+                        message: msg.clone(),
+                    },
+                });
+                out.push(DriverAction::EmitFeed {
+                    scope_id: None,
+                    event: CanonicalEvent::TurnEnd {
+                        stop_reason: "mcp_unsupported".into(),
+                        error: Some(msg),
+                        error_kind: Some(TurnErrorKind::ProtocolFatal),
+                        usage: None,
+                    },
+                });
+                out.push(DriverAction::Turn(TurnSignal::Ended {
+                    stop_reason: "mcp_unsupported".into(),
+                }));
+                out.push(DriverAction::CloseStdin);
+                return;
+            }
+        }
 
         let pending = if let Some(_resume_id) = self.ctx.resume_id.as_ref() {
             if capabilities.can_resume {
@@ -707,34 +846,44 @@ impl AcpDriver {
                 );
             }
             SessionControl::SetModel { model } => {
-                if let Some(opt) = self
+                let model_opt_id = self
                     .last_config_options
                     .iter()
                     .find(|o| o.category == "model")
-                {
+                    .map(|o| o.id.clone());
+                let sent = if let Some(config_id) = model_opt_id {
                     self.send_rpc(
                         "session/set_config_option",
                         json!({
                             "sessionId": session_id,
-                            "configId": opt.id,
+                            "configId": config_id,
                             "value": model,
                         }),
-                        PendingRpc::Control {
-                            label: "set_config_option",
-                        },
+                        PendingRpc::SetModel,
                         self.cfg.handshake_timeout_ms,
                         true,
                         out,
-                    );
+                    )
                 } else {
                     self.send_rpc(
                         "session/set_model",
                         json!({ "sessionId": session_id, "modelId": model }),
-                        PendingRpc::Control { label: "set_model" },
+                        PendingRpc::SetModel,
                         self.cfg.handshake_timeout_ms,
                         true,
                         out,
-                    );
+                    )
+                };
+                if sent.is_some() {
+                    self.model_barriers_in_flight = self.model_barriers_in_flight.saturating_add(1);
+                } else {
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::Notice {
+                            severity: "warning".into(),
+                            message: "failed to switch model: RPC table is full".into(),
+                        },
+                    });
                 }
             }
             SessionControl::SetEffort { effort } => {
@@ -784,6 +933,49 @@ impl AcpDriver {
                         json!({ "sessionId": session_id, "text": text }),
                         out,
                     );
+                }
+            }
+            SessionControl::Compact => {
+                let can_compact = self
+                    .state
+                    .session_ref()
+                    .is_some_and(|s| s.capabilities.can_compact);
+                if !can_compact {
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::Notice {
+                            severity: "info".into(),
+                            message: "compaction is not supported by this agent".into(),
+                        },
+                    });
+                } else if self.compact_in_flight {
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::Notice {
+                            severity: "info".into(),
+                            message: "compaction is already in progress".into(),
+                        },
+                    });
+                } else if self
+                    .send_rpc(
+                        "session/compact",
+                        json!({ "sessionId": session_id }),
+                        PendingRpc::Compact,
+                        self.cfg.handshake_timeout_ms,
+                        true,
+                        out,
+                    )
+                    .is_some()
+                {
+                    self.compact_in_flight = true;
+                } else {
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::Notice {
+                            severity: "warning".into(),
+                            message: "failed to start compaction: RPC table is full".into(),
+                        },
+                    });
                 }
             }
             SessionControl::Authenticate { method_id } => {
@@ -1165,6 +1357,33 @@ impl AcpDriver {
                 let usage = parse_token_usage(update);
                 self.push_feed_event(scope_id, CanonicalEvent::Usage(usage), out);
             }
+            "compaction_update" | "compaction_summary_chunk" => {
+                let before_tokens = update
+                    .get("beforeTokens")
+                    .or_else(|| update.get("before_tokens"))
+                    .and_then(Value::as_u64);
+                let after_tokens = update
+                    .get("afterTokens")
+                    .or_else(|| update.get("after_tokens"))
+                    .and_then(Value::as_u64);
+                let summary = update
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| {
+                        let t = extract_text_content(update);
+                        (!t.is_empty()).then_some(t)
+                    });
+                self.push_feed_event(
+                    scope_id,
+                    CanonicalEvent::Compaction {
+                        before_tokens,
+                        after_tokens,
+                        summary,
+                    },
+                    out,
+                );
+            }
             other => {
                 let raw = RawValue::from_string(update.to_string())
                     .unwrap_or_else(|_| RawValue::from_string("null".into()).expect("static json"));
@@ -1322,6 +1541,9 @@ impl AcpDriver {
     }
 
     fn flush_pending_prompt(&mut self, out: &mut Vec<DriverAction>) {
+        if self.compact_in_flight || self.model_barriers_in_flight > 0 || self.mcp_blocked {
+            return;
+        }
         let Some((session_id, supports_images)) = self.state.session_ref().and_then(|s| {
             s.session_id
                 .clone()
@@ -1391,6 +1613,10 @@ impl SessionDriver for AcpDriver {
     fn on_start(&mut self, ctx: &StartContext, out: &mut Vec<DriverAction>) {
         self.ctx = ctx.clone();
         self.now_ms = ctx.now_ms;
+        self.compact_in_flight = false;
+        self.model_barriers_in_flight = 0;
+        self.mcp_blocked = false;
+        self.mcp_block_reason = None;
         self.reconciler = LoadReconciler::new(ctx.recovery.clone(), ctx.local_epoch);
         self.state = AcpProtocolState::Initializing(InitHandshakeState {
             started_ms: ctx.now_ms,
@@ -1491,6 +1717,34 @@ impl SessionDriver for AcpDriver {
                         },
                     });
                 }
+                PendingRpc::Compact => {
+                    self.compact_in_flight = false;
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::Notice {
+                            severity: "warning".into(),
+                            message: format!(
+                                "ACP session/compact timed out after {} ms",
+                                self.cfg.handshake_timeout_ms
+                            ),
+                        },
+                    });
+                    self.flush_pending_prompt(out);
+                }
+                PendingRpc::SetModel => {
+                    self.model_barriers_in_flight = self.model_barriers_in_flight.saturating_sub(1);
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::Notice {
+                            severity: "warning".into(),
+                            message: format!(
+                                "ACP session/set_model timed out after {} ms",
+                                self.cfg.handshake_timeout_ms
+                            ),
+                        },
+                    });
+                    self.flush_pending_prompt(out);
+                }
                 PendingRpc::Initialize | PendingRpc::Control { .. } => {}
             }
         }
@@ -1499,6 +1753,31 @@ impl SessionDriver for AcpDriver {
     fn on_command(&mut self, cmd: DriverCommand, out: &mut Vec<DriverAction>) {
         match cmd {
             DriverCommand::Prompt { text, images } => {
+                if self.mcp_blocked {
+                    let detail = self.mcp_block_reason.clone().unwrap_or_else(|| {
+                        "session is blocked due to unsupported MCP transports".into()
+                    });
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::Notice {
+                            severity: "error".into(),
+                            message: format!("session is blocked: {detail}"),
+                        },
+                    });
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::TurnEnd {
+                            stop_reason: "mcp_unsupported".into(),
+                            error: Some(detail),
+                            error_kind: Some(TurnErrorKind::ProtocolFatal),
+                            usage: None,
+                        },
+                    });
+                    out.push(DriverAction::Turn(TurnSignal::Ended {
+                        stop_reason: "mcp_unsupported".into(),
+                    }));
+                    return;
+                }
                 if self.pending_prompts.len() >= MAX_PENDING_PROMPTS {
                     out.push(DriverAction::EmitFeed {
                         scope_id: None,
@@ -1573,6 +1852,9 @@ impl SessionDriver for AcpDriver {
                 self.cancel_pending_requests(out);
             }
             DriverCommand::Control { control } => {
+                if self.mcp_blocked {
+                    return;
+                }
                 let session_id = self
                     .state
                     .session_ref()
@@ -1638,6 +1920,8 @@ impl SessionDriver for AcpDriver {
 
     fn on_shutdown(&mut self, out: &mut Vec<DriverAction>) {
         self.pending_host_calls.clear();
+        self.compact_in_flight = false;
+        self.model_barriers_in_flight = 0;
         if let Some(session_id) = self.state.session_ref().and_then(|s| s.session_id.clone()) {
             Self::send_notification("session/cancel", json!({ "sessionId": session_id }), out);
         }
@@ -2401,8 +2685,44 @@ mod tests {
                 ("session/set_model".into(), "real-sid-42".into()),
                 ("session/set_config_option".into(), "real-sid-42".into()),
                 ("_qwen/a2ui".into(), "real-sid-42".into()),
-                ("session/prompt".into(), "real-sid-42".into()),
             ]
+        );
+        // `session/prompt` waits behind the in-flight `session/set_model` barrier until it replies.
+        let set_model_id = out
+            .iter()
+            .find_map(|a| match a {
+                DriverAction::WriteStdin { bytes, .. } => {
+                    let v: Value = serde_json::from_slice(bytes).ok()?;
+                    (v["method"] == "session/set_model")
+                        .then(|| v["id"].as_u64())
+                        .flatten()
+                }
+                _ => None,
+            })
+            .expect("session/set_model id");
+        out.clear();
+        let set_model_reply = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": set_model_id,
+            "result": {}
+        });
+        drv.on_stdout(format!("{set_model_reply}\n").as_bytes(), &mut out);
+        let flushed: Vec<(String, String)> = out
+            .iter()
+            .filter_map(|a| match a {
+                DriverAction::WriteStdin { bytes, .. } => {
+                    let v: Value = serde_json::from_slice(bytes).ok()?;
+                    Some((
+                        v["method"].as_str()?.to_string(),
+                        v["params"]["sessionId"].as_str()?.to_string(),
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            flushed,
+            vec![("session/prompt".into(), "real-sid-42".into())]
         );
     }
 
@@ -2990,5 +3310,619 @@ mod tests {
             .expect("saturation error reply");
         assert_eq!(sat_reply["id"], 999);
         assert_eq!(sat_reply["error"]["code"], -32603);
+    }
+
+    fn init_acp_driver(
+        caps: Value,
+        cfg: AcpProfileCfg,
+        ctx: StartContext,
+    ) -> (AcpDriver, Vec<DriverAction>) {
+        let mut drv = AcpDriver::new(cfg);
+        let mut out = Vec::new();
+        drv.on_start(&ctx, &mut out);
+        let init_id = out
+            .iter()
+            .find_map(|a| match a {
+                DriverAction::WriteStdin { bytes, .. } => {
+                    let v: Value = serde_json::from_slice(bytes).ok()?;
+                    (v.get("method").and_then(Value::as_str) == Some("initialize"))
+                        .then(|| v.get("id")?.as_i64())
+                        .flatten()
+                }
+                _ => None,
+            })
+            .expect("initialize rpc");
+        out.clear();
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": init_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "mock", "version": "1.0"},
+                "agentCapabilities": caps
+            }
+        });
+        drv.on_stdout(format!("{reply}\n").as_bytes(), &mut out);
+        (drv, out)
+    }
+
+    fn finish_session_new(drv: &mut AcpDriver, out: &[DriverAction]) {
+        let new_id = out
+            .iter()
+            .find_map(|a| match a {
+                DriverAction::WriteStdin { bytes, .. } => {
+                    let v: Value = serde_json::from_slice(bytes).ok()?;
+                    (v.get("method").and_then(Value::as_str) == Some("session/new"))
+                        .then(|| v.get("id")?.as_i64())
+                        .flatten()
+                }
+                _ => None,
+            })
+            .expect("session/new rpc");
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": new_id,
+            "result": {"sessionId": "s-1"}
+        });
+        let mut tmp = Vec::new();
+        drv.on_stdout(format!("{reply}\n").as_bytes(), &mut tmp);
+    }
+
+    fn last_rpc_id(out: &[DriverAction], method: &str) -> Option<i64> {
+        out.iter().rev().find_map(|a| match a {
+            DriverAction::WriteStdin { bytes, .. } => {
+                let v: Value = serde_json::from_slice(bytes).ok()?;
+                (v.get("method").and_then(Value::as_str) == Some(method))
+                    .then(|| v.get("id")?.as_i64())
+                    .flatten()
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn session_prompt_errors_classify_and_auth_does_not_flush_pending_prompt() {
+        let cases = [
+            (
+                -32603,
+                "429 rate limit exceeded",
+                TurnErrorKind::RateLimit {
+                    retry_after_ms: None,
+                },
+            ),
+            (-32603, "503 overloaded", TurnErrorKind::ProviderOverloaded),
+            (
+                -32603,
+                "maximum context length exceeded",
+                TurnErrorKind::ContextOverflow,
+            ),
+            (-32000, "unauthorized: please login", TurnErrorKind::Auth),
+        ];
+        for (code, msg, expected) in cases {
+            let (mut drv, out) = init_acp_driver(
+                json!({"sessionCapabilities": {}}),
+                AcpProfileCfg::default(),
+                start_ctx(),
+            );
+            finish_session_new(&mut drv, &out);
+
+            let mut out = Vec::new();
+            drv.on_command(
+                DriverCommand::Prompt {
+                    text: "first".into(),
+                    images: vec![],
+                },
+                &mut out,
+            );
+            drv.on_command(
+                DriverCommand::Prompt {
+                    text: "queued".into(),
+                    images: vec![],
+                },
+                &mut out,
+            );
+            let prompt_id = last_rpc_id(&out, "session/prompt").expect("prompt id");
+            out.clear();
+            let err = json!({
+                "jsonrpc": "2.0",
+                "id": prompt_id,
+                "error": {"code": code, "message": msg}
+            });
+            drv.on_stdout(format!("{err}\n").as_bytes(), &mut out);
+
+            let got_kind = out.iter().find_map(|a| match a {
+                DriverAction::EmitFeed {
+                    event: CanonicalEvent::TurnEnd { error_kind, .. },
+                    ..
+                } => error_kind.clone(),
+                _ => None,
+            });
+            assert_eq!(got_kind, Some(expected.clone()), "case={msg}");
+            let flushed_next = last_rpc_id(&out, "session/prompt").is_some();
+            if expected == TurnErrorKind::Auth {
+                assert!(out.iter().any(|a| matches!(
+                    a,
+                    DriverAction::EmitFeed {
+                        event: CanonicalEvent::AuthRequired { .. },
+                        ..
+                    }
+                )));
+                assert!(!flushed_next, "Auth error must not flush queued prompt");
+            } else {
+                assert!(flushed_next, "non-Auth error should flush queued prompt");
+            }
+        }
+    }
+
+    #[test]
+    fn compact_control_latch_saturation_error_timeout_and_notifications() {
+        // Unsupported compaction emits info notice and never latches.
+        let (mut drv, out) = init_acp_driver(json!({}), AcpProfileCfg::default(), start_ctx());
+        finish_session_new(&mut drv, &out);
+        let mut out = Vec::new();
+        drv.on_command(
+            DriverCommand::Control {
+                control: SessionControl::Compact,
+            },
+            &mut out,
+        );
+        assert!(last_rpc_id(&out, "session/compact").is_none());
+        assert!(!drv.compact_in_flight);
+
+        // Supported compaction: Ok, Error, and Timeout all clear latch and flush queued prompt.
+        for outcome in ["ok", "err", "timeout"] {
+            let (mut drv, out) = init_acp_driver(
+                json!({"sessionCapabilities": {"compaction": {}}}),
+                AcpProfileCfg::default(),
+                start_ctx(),
+            );
+            finish_session_new(&mut drv, &out);
+
+            let mut out = Vec::new();
+            drv.on_command(
+                DriverCommand::Control {
+                    control: SessionControl::Compact,
+                },
+                &mut out,
+            );
+            let compact_id = last_rpc_id(&out, "session/compact").expect("compact rpc");
+            assert!(drv.compact_in_flight);
+
+            // Duplicate Compact is deduplicated.
+            out.clear();
+            drv.on_command(
+                DriverCommand::Control {
+                    control: SessionControl::Compact,
+                },
+                &mut out,
+            );
+            assert!(last_rpc_id(&out, "session/compact").is_none());
+
+            // Queued prompt waits behind compact_in_flight.
+            out.clear();
+            drv.on_command(
+                DriverCommand::Prompt {
+                    text: "after compact".into(),
+                    images: vec![],
+                },
+                &mut out,
+            );
+            assert!(last_rpc_id(&out, "session/prompt").is_none());
+
+            out.clear();
+            match outcome {
+                "ok" => {
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": compact_id,
+                        "result": {"beforeTokens": 9000, "afterTokens": 1200, "summary": "trimmed"}
+                    });
+                    drv.on_stdout(format!("{reply}\n").as_bytes(), &mut out);
+                    assert!(out.iter().any(|a| matches!(
+                        a,
+                        DriverAction::EmitFeed {
+                            event: CanonicalEvent::Compaction {
+                                before_tokens: Some(9000),
+                                after_tokens: Some(1200),
+                                summary: Some(s),
+                            },
+                            ..
+                        } if s == "trimmed"
+                    )));
+                }
+                "err" => {
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": compact_id,
+                        "error": {"code": -32000, "message": "compact failed"}
+                    });
+                    drv.on_stdout(format!("{reply}\n").as_bytes(), &mut out);
+                }
+                "timeout" => {
+                    drv.on_tick(1000 + drv.cfg.handshake_timeout_ms + 10, &mut out);
+                }
+                _ => unreachable!(),
+            }
+            assert!(!drv.compact_in_flight, "outcome={outcome}");
+            assert!(
+                last_rpc_id(&out, "session/prompt").is_some(),
+                "queued prompt must flush after compact {outcome}"
+            );
+        }
+
+        // Saturated RPC table must NOT latch compact_in_flight.
+        let (mut drv, out) = init_acp_driver(
+            json!({"sessionCapabilities": {"compaction": {}}}),
+            AcpProfileCfg::default(),
+            start_ctx(),
+        );
+        finish_session_new(&mut drv, &out);
+        for i in 0..MAX_INFLIGHT_RPC {
+            let mut dummy = Vec::new();
+            drv.send_rpc(
+                "session/set_model",
+                json!({"sessionId": "s-1", "modelId": format!("m{i}")}),
+                PendingRpc::Control { label: "set_model" },
+                60_000,
+                true,
+                &mut dummy,
+            );
+        }
+        let mut out = Vec::new();
+        drv.on_command(
+            DriverCommand::Control {
+                control: SessionControl::Compact,
+            },
+            &mut out,
+        );
+        assert!(
+            !drv.compact_in_flight,
+            "RPC saturation must not latch compact_in_flight"
+        );
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::Notice { message, .. },
+                ..
+            } if message.contains("RPC table is full")
+        )));
+
+        // Compaction update notifications map to CanonicalEvent::Compaction.
+        let mut out = Vec::new();
+        let notif1 = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s-1",
+                "update": {"sessionUpdate": "compaction_update", "beforeTokens": 5000, "afterTokens": 900}
+            }
+        });
+        let notif2 = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s-1",
+                "update": {"sessionUpdate": "compaction_summary_chunk", "content": {"type": "text", "text": "summary chunk"}}
+            }
+        });
+        drv.on_stdout(format!("{notif1}\n{notif2}\n").as_bytes(), &mut out);
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::Compaction {
+                    before_tokens: Some(5000),
+                    after_tokens: Some(900),
+                    ..
+                },
+                ..
+            }
+        )));
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::Compaction { summary: Some(s), .. },
+                ..
+            } if s == "summary chunk"
+        )));
+    }
+
+    #[test]
+    fn post_initialize_mcp_check_blocks_session_and_clears_queues() {
+        let mut ctx = start_ctx();
+        ctx.required_mcp_transports = vec!["http".into()];
+        let mut drv = AcpDriver::new(AcpProfileCfg::default());
+        let mut out = Vec::new();
+        drv.on_start(&ctx, &mut out);
+        let init_id = last_rpc_id(&out, "initialize").expect("init id");
+        drv.on_command(
+            DriverCommand::Prompt {
+                text: "queued".into(),
+                images: vec![],
+            },
+            &mut out,
+        );
+        drv.on_command(
+            DriverCommand::Control {
+                control: SessionControl::SetModel { model: "m".into() },
+            },
+            &mut out,
+        );
+        assert_eq!(drv.pending_prompts.len(), 1);
+        assert_eq!(drv.pending_controls.len(), 1);
+
+        out.clear();
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": init_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"mcpCapabilities": {"http": false}}
+            }
+        });
+        drv.on_stdout(format!("{reply}\n").as_bytes(), &mut out);
+        assert!(drv.mcp_blocked);
+        assert!(drv.pending_prompts.is_empty());
+        assert!(drv.pending_controls.is_empty());
+        assert!(last_rpc_id(&out, "session/new").is_none());
+        assert!(out.iter().any(|a| matches!(a, DriverAction::CloseStdin)));
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::TurnEnd {
+                    error_kind: Some(TurnErrorKind::ProtocolFatal),
+                    ..
+                },
+                ..
+            }
+        )));
+
+        // Subsequent commands are dropped while blocked, and refused prompts emit ProtocolFatal.
+        out.clear();
+        drv.on_command(
+            DriverCommand::Prompt {
+                text: "late".into(),
+                images: vec![],
+            },
+            &mut out,
+        );
+        drv.on_command(
+            DriverCommand::Control {
+                control: SessionControl::Compact,
+            },
+            &mut out,
+        );
+        assert!(drv.pending_prompts.is_empty());
+        assert!(drv.pending_controls.is_empty());
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::Notice { message, .. },
+                ..
+            } if message.contains("blocked")
+        )));
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::TurnEnd {
+                    stop_reason,
+                    error_kind: Some(TurnErrorKind::ProtocolFatal),
+                    ..
+                },
+                ..
+            } if stop_reason == "mcp_unsupported"
+        )));
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::Turn(TurnSignal::Ended { stop_reason }) if stop_reason == "mcp_unsupported"
+        )));
+    }
+
+    #[test]
+    fn set_model_barrier_blocks_prompt_until_reply_error_or_timeout_and_skips_saturation() {
+        for (use_config_opt, outcome) in [
+            (false, "ok"),
+            (true, "ok"),
+            (false, "err"),
+            (false, "timeout"),
+        ] {
+            let (mut drv, out) = init_acp_driver(json!({}), AcpProfileCfg::default(), start_ctx());
+            finish_session_new(&mut drv, &out);
+            if use_config_opt {
+                drv.last_config_options =
+                    vec![protoagent_protocol::events::NormalizedConfigOption {
+                        id: "model-opt".into(),
+                        label: "Model".into(),
+                        category: "model".into(),
+                        current_value: Some("m0".into()),
+                        choices: vec![],
+                    }];
+            }
+            let expected_method = if use_config_opt {
+                "session/set_config_option"
+            } else {
+                "session/set_model"
+            };
+            let mut out = Vec::new();
+            drv.on_command(
+                DriverCommand::Control {
+                    control: SessionControl::SetModel {
+                        model: "backup-m".into(),
+                    },
+                },
+                &mut out,
+            );
+            let rpc_id = last_rpc_id(&out, expected_method).expect("set model rpc");
+            assert_eq!(drv.model_barriers_in_flight, 1);
+
+            out.clear();
+            drv.on_command(
+                DriverCommand::Prompt {
+                    text: "after model".into(),
+                    images: vec![],
+                },
+                &mut out,
+            );
+            assert!(
+                last_rpc_id(&out, "session/prompt").is_none(),
+                "prompt must wait for {expected_method} barrier"
+            );
+
+            out.clear();
+            match outcome {
+                "ok" => {
+                    let reply = json!({ "jsonrpc": "2.0", "id": rpc_id, "result": {} });
+                    drv.on_stdout(format!("{reply}\n").as_bytes(), &mut out);
+                }
+                "err" => {
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "error": {"code": -32603, "message": "boom"}
+                    });
+                    drv.on_stdout(format!("{reply}\n").as_bytes(), &mut out);
+                }
+                "timeout" => {
+                    drv.on_tick(1000 + drv.cfg.handshake_timeout_ms + 10, &mut out);
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(drv.model_barriers_in_flight, 0);
+            assert!(
+                last_rpc_id(&out, "session/prompt").is_some(),
+                "prompt must flush after {expected_method} {outcome}"
+            );
+        }
+
+        // RPC saturation must not increment model_barriers_in_flight.
+        let (mut drv, out) = init_acp_driver(json!({}), AcpProfileCfg::default(), start_ctx());
+        finish_session_new(&mut drv, &out);
+        for i in 0..MAX_INFLIGHT_RPC {
+            let mut dummy = Vec::new();
+            drv.send_rpc(
+                "session/set_model",
+                json!({"sessionId": "s-1", "modelId": format!("m{i}")}),
+                PendingRpc::Control { label: "set_model" },
+                60_000,
+                true,
+                &mut dummy,
+            );
+        }
+        let mut out = Vec::new();
+        drv.on_command(
+            DriverCommand::Control {
+                control: SessionControl::SetModel {
+                    model: "m-sat".into(),
+                },
+            },
+            &mut out,
+        );
+        assert_eq!(drv.model_barriers_in_flight, 0);
+    }
+
+    #[test]
+    fn auth_error_on_compact_and_set_model_releases_barriers_for_post_auth_prompts() {
+        for is_compact in [false, true] {
+            for prequeue_prompt in [false, true] {
+                let (mut drv, out) = init_acp_driver(
+                    json!({"sessionCapabilities": {"compaction": {}}}),
+                    AcpProfileCfg::default(),
+                    start_ctx(),
+                );
+                finish_session_new(&mut drv, &out);
+
+                let mut out = Vec::new();
+                let (ctrl, expected_method) = if is_compact {
+                    (SessionControl::Compact, "session/compact")
+                } else {
+                    (
+                        SessionControl::SetModel {
+                            model: "backup-m".into(),
+                        },
+                        "session/set_model",
+                    )
+                };
+                drv.on_command(DriverCommand::Control { control: ctrl }, &mut out);
+                let rpc_id = last_rpc_id(&out, expected_method).expect("barrier rpc");
+                if is_compact {
+                    assert!(drv.compact_in_flight);
+                } else {
+                    assert_eq!(drv.model_barriers_in_flight, 1);
+                }
+
+                if prequeue_prompt {
+                    out.clear();
+                    drv.on_command(
+                        DriverCommand::Prompt {
+                            text: "queued-before-auth".into(),
+                            images: vec![],
+                        },
+                        &mut out,
+                    );
+                    assert!(last_rpc_id(&out, "session/prompt").is_none());
+                }
+
+                // Auth-matching -32000 error with data.authMethods must release the barrier
+                // without flushing any pre-queued prompt before authenticate succeeds.
+                out.clear();
+                let auth_err = json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "error": {
+                        "code": -32000,
+                        "message": "login required",
+                        "data": { "authMethods": [{ "id": "oauth", "name": "OAuth" }] }
+                    }
+                });
+                drv.on_stdout(format!("{auth_err}\n").as_bytes(), &mut out);
+                assert!(out.iter().any(|a| matches!(
+                    a,
+                    DriverAction::EmitFeed {
+                        event: CanonicalEvent::AuthRequired { message, .. },
+                        ..
+                    } if message == "login required"
+                )));
+                assert!(!drv.compact_in_flight, "compact barrier wedged");
+                assert_eq!(drv.model_barriers_in_flight, 0, "set_model barrier wedged");
+                assert!(
+                    last_rpc_id(&out, "session/prompt").is_none(),
+                    "must not flush prompt during auth error"
+                );
+
+                // Authenticate succeeds -> pre-queued prompt flushes, or subsequent prompt sends.
+                out.clear();
+                drv.on_command(
+                    DriverCommand::Control {
+                        control: SessionControl::Authenticate {
+                            method_id: "oauth".into(),
+                        },
+                    },
+                    &mut out,
+                );
+                let auth_rpc_id = last_rpc_id(&out, "authenticate").expect("authenticate rpc");
+                out.clear();
+                let auth_ok = json!({ "jsonrpc": "2.0", "id": auth_rpc_id, "result": {} });
+                drv.on_stdout(format!("{auth_ok}\n").as_bytes(), &mut out);
+                if prequeue_prompt {
+                    assert!(
+                        last_rpc_id(&out, "session/prompt").is_some(),
+                        "queued prompt must flush after authenticate ok ({expected_method})"
+                    );
+                } else {
+                    assert!(last_rpc_id(&out, "session/prompt").is_none());
+                    out.clear();
+                    drv.on_command(
+                        DriverCommand::Prompt {
+                            text: "after-auth".into(),
+                            images: vec![],
+                        },
+                        &mut out,
+                    );
+                    assert!(
+                        last_rpc_id(&out, "session/prompt").is_some(),
+                        "post-auth prompt must deliver after {expected_method} auth error"
+                    );
+                }
+            }
+        }
     }
 }

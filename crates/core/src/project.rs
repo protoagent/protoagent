@@ -334,7 +334,7 @@ pub fn snapshot_with_jobs(
     let runs = shown_runs(crate::pipeline::run::list(Path::new(&abs)), &assignments);
     let pipeline_mtimes = crate::pipeline::mtimes(Path::new(&abs));
     let pipelines: Vec<(String, Result<crate::pipeline::Pipeline, String>)> =
-        crate::pipeline::list(Path::new(&abs), &roles)
+        crate::pipeline::list_with_profiles(Path::new(&abs), &roles, &profiles)
             .into_iter()
             .map(|(name, p)| (name, p.map_err(|e| e.to_string())))
             .collect();

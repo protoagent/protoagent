@@ -136,7 +136,32 @@ Exactly one of `role` / `agent` / `run` / `gate` specifies the step kind.
 - `sandbox = true|false` — **implemented** (O1b/A5): overrides the profile's `sandbox: Option<bool>`;
 - `holdout_dir = "<dir>"` — **implemented** (B8): run steps only, hidden acceptance checks (§3.6);
 - `node = "<id>"` — agent, role and run steps: runs on that fleet node (§3.7). `[a-zA-Z0-9_-]+`,
-  otherwise `BadNode`; on a gate it is `NodeGate`, on a step `holdout_dir` covers `NodeHoldout`.
+  otherwise `BadNode`; on a gate it is `NodeGate`, on a step `holdout_dir` covers `NodeHoldout`;
+- `max_concurrent_agents` (pipeline TOML and `<home>/config.toml`, `>= 1`) — caps simultaneous local
+  agent steps (`Running` + in-flight `OpenStep`, excluding `Done`) with FIFO queueing so shell/gate
+  steps are never starved; the stricter cap applies;
+- `required_mcp_transports = ["stdio" | "http" | "sse"]` — agent/role steps only; validated in
+  `preflight::check_mcp_transports` and `run_start` (checking primary and `fallback_agent` against
+  `drops_mcp_servers` and `supported_mcp_transports`) before creating `run_dir`, and enforced
+  post-`initialize` in `AcpDriver` (`mcp_blocked` + `TurnErrorKind::ProtocolFatal`);
+- `model_intent` (`fast`|`balanced`|`deep`), `effort` (`low`|`medium`|`high`|`max`) — agent/role
+  steps; resolved against `AcpProfileCfg::intents` via `resolve_step_intent` without overriding
+  explicit flags;
+- `fallback_agent`, `fallback_model` — agent/role steps; used once on `TurnErrorKind::ProviderOverloaded`
+  (fresh restart with `unique_name = true` so the new assignment auto-disambiguates, or
+  `SetModel`/restart for `fallback_model`); active fallback overrides persist on `StepRun`, and
+  `fallback_agent` profiles are included in trust snapshots;
+- `context = "handoff:<earlier-step>"`, `handoff_max_bytes` (`>= 1`, default 16 KiB) — agent/role
+  steps; builds `portable-handoff-<earlier-step>.md` from canonical logs (stripping `ThoughtDelta`,
+  falling back to regular-file `handoff-<earlier-step>.md`) and overrides `{handoff}`.
+
+Headless steps also handle `Event::TurnError`: `RateLimit` (up to 3 bounded-backoff retries via
+`retry_after`, then pause bypassing `on_fail`), `ProviderOverloaded` (fallback once, else pause),
+`ContextOverflow` (`Action::Compact` when `can_compact && alive`, else `context-<step>.md`
+`PortableHandoff` restart, else pause), `LoopAborted`/`BudgetExceeded`/`Auth`/`ProtocolFatal`
+(immediate pause bypassing `on_fail`), `ToolFailure` (follows `on_fail`), and `Cancelled` (no-op).
+`Verdict` / `HandoffVerdict` accept optional strictly validated `deliverables` (≤ 32 entries,
+`kind` `[a-z0-9_-]+`, relative non-`..` paths, lowercase 64-hex `sha256`, `deny_unknown_fields`).
 
 **What counts as a step failure:**
 - agent: `protoagent handoff --blocked`, session exit without handoff, `timeout`;
@@ -509,8 +534,9 @@ Source of truth is the code: `spec.rs`, `run.rs`, `mod.rs`. Below is what you ne
   `failed`, `gate`, `approved`, `rejected`, `returned`, `retry`, `skipped`, `paused`, `resumed`,
   `aborted`, `replayed`, `cached`, `done`.
 - `Event`: `Handoff`, `Blocked`, `Session`, `Approve`, `Reject`, `Retry`, `Skip`, `Pause`, `Resume`,
-  `Abort`, `Now`, `Recover`, `Replay`, `Spend`, `CacheHit`, `Unverified`, `ActionFailed`. `Action`: `CreateWorktree`, `CreateStep`, `OpenStep`, `Input`, `Stop`,
-  `WriteFeedback`, `Notify`.
+  `Abort`, `Now`, `Recover`, `Replay`, `Spend`, `CacheHit`, `Unverified`, `ActionFailed`,
+  `TurnError`. `Action`: `CreateWorktree`, `CreateStep`, `OpenStep`, `Input`, `Stop`,
+  `WriteFeedback`, `Notify`, `Compact`, `SetModel`, `WritePortableHandoff`.
 - `next(&Run, &Event) -> (Run, Vec<Action>)` — pure function: no IO or clock access. An event not for
   the current step is a no-op; repeating an event yields the same result as a single event.
 

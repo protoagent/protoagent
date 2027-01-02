@@ -1721,6 +1721,7 @@ requires = ["review"]
             Some(protoagent_protocol::HandoffVerdict {
                 ok: false,
                 findings: vec!["bug at line 10".into(), "missing test".into()],
+                deliverables: vec![],
             }),
         )
         .unwrap();
@@ -1745,6 +1746,7 @@ requires = ["review"]
             Some(protoagent_protocol::HandoffVerdict {
                 ok: true,
                 findings: vec![],
+                deliverables: vec![],
             }),
         )
         .unwrap();
@@ -1810,6 +1812,7 @@ max_attempts = 2
             Some(protoagent_protocol::HandoffVerdict {
                 ok: false,
                 findings: vec!["bug".into()],
+                deliverables: vec![],
             }),
         )
         .unwrap();
@@ -1894,6 +1897,7 @@ prompt = "Handoffs:\n{handoffs}\nFindings:\n{findings}"
             Some(protoagent_protocol::HandoffVerdict {
                 ok: false,
                 findings: vec!["b.rs:20 issue B".into()],
+                deliverables: vec![],
             }),
         )
         .unwrap();
@@ -1909,6 +1913,7 @@ prompt = "Handoffs:\n{handoffs}\nFindings:\n{findings}"
             Some(protoagent_protocol::HandoffVerdict {
                 ok: false,
                 findings: vec!["a.rs:10 issue A".into()],
+                deliverables: vec![],
             }),
         )
         .unwrap();
@@ -2444,6 +2449,7 @@ requires = ["gate", "review"]
         Some(protoagent_protocol::HandoffVerdict {
             ok,
             findings: if ok { vec![] } else { vec!["bug".into()] },
+            deliverables: vec![],
         })
     };
     let r = wait_run(&s, &id, "code running", |r| step_state(r, 0) == "running");
@@ -2525,4 +2531,1167 @@ cacheable = true
         let count = std::fs::read_to_string(s.proj.join(".protoagent/runs/count")).unwrap();
         assert_eq!(count.lines().count(), 1);
     }
+}
+
+fn write_mock_acp_profile(
+    proj: &std::path::Path,
+    name: &str,
+    script_path: &std::path::Path,
+    extra_acp: &str,
+) {
+    let toml = format!(
+        "name = \"{name}\"\nfamily = \"acp\"\nlaunch = \"python3 {script}\"\nsandbox = false\n\n[detect]\nkind = \"none\"\n\n[acp]\n{extra_acp}\n",
+        script = script_path.display()
+    );
+    std::fs::write(
+        proj.join(".protoagent/agents.d")
+            .join(format!("{name}.toml")),
+        toml,
+    )
+    .unwrap();
+}
+
+fn write_py(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
+    let p = dir.join(name);
+    let full = format!("{}\n{body}", py_preamble());
+    std::fs::write(&p, full).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&p, perms).unwrap();
+    }
+    p
+}
+
+fn py_preamble() -> String {
+    format!(
+        r#"#!/usr/bin/env python3
+import json, os, socket, struct, sys, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def _write_frame(sock, obj):
+    body = json.dumps(obj).encode()
+    sock.sendall(struct.pack("<IB", len(body), 0) + body)
+
+def _recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise RuntimeError("socket closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+def _read_frame(sock):
+    length, _flags = struct.unpack("<IB", _recv_exact(sock, 5))
+    return json.loads(_recv_exact(sock, length).decode())
+
+def do_handoff(verdict=None):
+    sock_path = os.environ["PROTOAGENT_CTL"]
+    sess = os.environ["PROTOAGENT_SESSION"]
+    req = {{"id": 1, "action": "handoff", "name": sess}}
+    if verdict is not None:
+        req["verdict"] = verdict
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.connect(sock_path)
+        _write_frame(s, {{"proto": {proto}, "client": "mock-acp"}})
+        ack = _read_frame(s)
+        assert ack.get("ok") is not False, ack
+        _write_frame(s, req)
+        resp = _read_frame(s)
+        assert resp.get("ok") is True, resp
+
+def log_line(path, text):
+    with open(path, "a") as f:
+        f.write(text + "\n")
+"#,
+        proto = protoagent_protocol::PROTO_VERSION
+    )
+}
+
+#[test]
+fn wave3b_max_concurrent_agents_throttles_agent_without_starving_shell() {
+    let toml = r#"
+name = "conc"
+max_concurrent_agents = 1
+
+[[step]]
+id = "a1"
+agent = "fake"
+headless = false
+parallel = "g"
+
+[[step]]
+id = "sh1"
+run = "echo ok > sh1-ran"
+parallel = "g"
+
+[[step]]
+id = "a2"
+agent = "fake"
+headless = false
+parallel = "g"
+"#;
+    let s = setup("w3b-conc", "conc", toml);
+    let _d = start(&s);
+    let started_run = conn(&s)
+        .run_start(&s.wd, "conc", "test concurrency", true, false)
+        .unwrap();
+    let id = started_run["id"].as_str().unwrap().to_string();
+
+    // First agent runs AND shell completes while second agent waits in `starting`.
+    let mid = wait_run(&s, &id, "a1 running and sh1 done", |r| {
+        step_state(r, 0) == "running" && step_state(r, 1) == "done"
+    });
+    assert_eq!(step_state(&mid, 2), "starting", "{mid}");
+    assert!(s.proj.join("sh1-ran").exists());
+    // Give the engine several ticks to prove a2 stays throttled.
+    std::thread::sleep(Duration::from_millis(400));
+    let still = run(&s, &id);
+    assert_eq!(step_state(&still, 2), "starting", "{still}");
+
+    // Hand off a1 -> a2 acquires the freed slot and runs to completion.
+    let a1 = still["steps"][0]["assignment"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ctl_conn(&s, &a1).handoff(&a1, None).unwrap();
+    let next = wait_run(&s, &id, "a2 running after a1 handoff", |r| {
+        step_state(r, 2) == "running"
+    });
+    let a2 = next["steps"][2]["assignment"].as_str().unwrap().to_string();
+    ctl_conn(&s, &a2).handoff(&a2, None).unwrap();
+    let done = wait_run(&s, &id, "conc done", |r| r["state"] == "done");
+    assert_eq!(done["state"], "done");
+}
+
+#[test]
+fn wave3b_required_mcp_transports_fail_fast_preflight_and_post_initialize() {
+    let toml_drop = r#"
+name = "mcp-drop"
+[[step]]
+id = "s"
+agent = "dropper"
+required_mcp_transports = ["stdio"]
+"#;
+    let s = setup("w3b-mcp-drop", "mcp-drop", toml_drop);
+    let noop_py = write_py(&s.home, "noop.py", "");
+    write_mock_acp_profile(&s.proj, "dropper", &noop_py, "drops_mcp_servers = true\n");
+    let _d = start(&s);
+    let err = conn(&s)
+        .run_start(&s.wd, "mcp-drop", "t", true, true)
+        .expect_err("must reject drops_mcp_servers at run_start");
+    assert!(err.to_string().contains("drops mcpServers"), "{err:#}");
+    let runs_dir = s.proj.join(".protoagent/runs");
+    assert!(
+        !runs_dir.exists() || std::fs::read_dir(&runs_dir).unwrap().count() == 0,
+        "must not create run_dir on preflight failure"
+    );
+
+    // Post-initialize check: profile does not declare supported_mcp_transports, so it passes
+    // preflight, then mock advertises mcpCapabilities: { http: false }.
+    let trace = s.home.join("mcp-trace.log");
+    let py = write_py(
+        &s.home,
+        "no_http.py",
+        &format!(
+            r#"
+TRACE = {trace:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    log_line(TRACE, str(method))
+    if method == "initialize":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentCapabilities":{{"mcpCapabilities":{{"http":False}}}}}}}})
+"#,
+            trace = trace.to_string_lossy().to_string()
+        ),
+    );
+    write_mock_acp_profile(&s.proj, "no-http", &py, "");
+    std::fs::write(
+        s.proj.join(".protoagent/pipelines/mcp-init.toml"),
+        "name = \"mcp-init\"\n[[step]]\nid = \"s\"\nagent = \"no-http\"\nrequired_mcp_transports = [\"http\"]\n",
+    )
+    .unwrap();
+    let started = conn(&s)
+        .run_start(&s.wd, "mcp-init", "t", true, true)
+        .unwrap();
+    let id = started["id"].as_str().unwrap().to_string();
+    let paused = wait_run(&s, &id, "paused on mcp post-init", |r| {
+        r["state"] == "paused"
+    });
+    let reason = paused["steps"][0]["reason"].as_str().unwrap_or("");
+    assert!(reason.contains("protocol_fatal"), "{paused}");
+    let traced = std::fs::read_to_string(&trace).unwrap_or_default();
+    assert!(
+        !traced.contains("session/new"),
+        "must not open session: {traced}"
+    );
+
+    // Retry after post-initialize MCP block must re-pause cleanly with protocol_fatal (not hang).
+    conn(&s).run_action(&s.wd, &id, RunVerb::Retry, "").unwrap();
+    let paused_again = wait_run(&s, &id, "re-paused on mcp post-init retry", |r| {
+        r["state"] == "paused"
+            && r["history"]
+                .as_array()
+                .is_some_and(|h| h.iter().filter(|e| e["event"] == "paused").count() >= 2)
+    });
+    assert!(
+        paused_again["steps"][0]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("protocol_fatal"),
+        "{paused_again}"
+    );
+    let traced = std::fs::read_to_string(&trace).unwrap_or_default();
+    assert!(
+        !traced.contains("session/new"),
+        "retry must not open session: {traced}"
+    );
+
+    // Even if a stubborn MCP-blocked ACP process ignores stdin EOF and stays alive, Retry must
+    // still re-pause cleanly via ProtocolFatal on the refused prompt instead of timing out.
+    let stubborn_py = write_py(
+        &s.home,
+        "no_http_stubborn.py",
+        r#"
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"http":False}}}})
+        break
+time.sleep(30)
+"#,
+    );
+    write_mock_acp_profile(&s.proj, "no-http-stubborn", &stubborn_py, "");
+    std::fs::write(
+        s.proj.join(".protoagent/pipelines/mcp-stubborn.toml"),
+        "name = \"mcp-stubborn\"\n[[step]]\nid = \"s\"\nagent = \"no-http-stubborn\"\nrequired_mcp_transports = [\"http\"]\n",
+    )
+    .unwrap();
+    let started_s = conn(&s)
+        .run_start(&s.wd, "mcp-stubborn", "t", true, true)
+        .unwrap();
+    let id_s = started_s["id"].as_str().unwrap().to_string();
+    let p1 = wait_run(&s, &id_s, "stubborn paused on mcp post-init", |r| {
+        r["state"] == "paused"
+    });
+    assert!(
+        p1["steps"][0]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("protocol_fatal"),
+        "{p1}"
+    );
+    conn(&s)
+        .run_action(&s.wd, &id_s, RunVerb::Retry, "")
+        .unwrap();
+    let p2 = wait_run(&s, &id_s, "stubborn re-paused on retry", |r| {
+        r["state"] == "paused"
+            && r["history"]
+                .as_array()
+                .is_some_and(|h| h.iter().filter(|e| e["event"] == "paused").count() >= 2)
+    });
+    assert!(
+        p2["steps"][0]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("protocol_fatal"),
+        "{p2}"
+    );
+}
+
+#[test]
+fn wave3b_mock_acp_rate_limit_fallback_and_context_overflow() {
+    let s = setup(
+        "w3b-acp-err",
+        "rl-ok",
+        "name=\"rl-ok\"\n[[step]]\nid=\"s\"\nagent=\"rl\"\n",
+    );
+    // RateLimit: fails once with retry after 1s, then succeeds on retry.
+    let rl_state = s.home.join("rl-count");
+    let rl_py = write_py(
+        &s.home,
+        "rl.py",
+        &format!(
+            r#"
+COUNT = {count:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}})
+    elif method == "session/new":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"rl-1"}}}})
+    elif method == "session/prompt":
+        n = int(open(COUNT).read()) if os.path.exists(COUNT) else 0
+        open(COUNT, "w").write(str(n + 1))
+        if n == 0:
+            send({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32603,"message":"429 rate limit exceeded, retry after 1s"}}}})
+        else:
+            do_handoff()
+            send({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}})
+"#,
+            count = rl_state.to_string_lossy().to_string()
+        ),
+    );
+    write_mock_acp_profile(&s.proj, "rl", &rl_py, "");
+
+    // Always rate-limited -> exhausts retries and pauses bypassing on_fail.
+    let rl_bad_py = write_py(
+        &s.home,
+        "rl_bad.py",
+        r#"
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{}}})
+    elif method == "session/new":
+        send({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"rl-bad"}})
+    elif method == "session/prompt":
+        send({"jsonrpc":"2.0","id":mid,"error":{"code":-32603,"message":"429 rate limit exceeded, retry after 1s"}})
+"#,
+    );
+    write_mock_acp_profile(&s.proj, "rl-bad", &rl_bad_py, "");
+
+    // Overloaded primary + healthy fallback.
+    let ov_py = write_py(
+        &s.home,
+        "ov.py",
+        r#"
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{}}})
+    elif method == "session/new":
+        send({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"ov-1"}})
+    elif method == "session/prompt":
+        send({"jsonrpc":"2.0","id":mid,"error":{"code":-32603,"message":"503 overloaded"}})
+"#,
+    );
+    let ok_py = write_py(
+        &s.home,
+        "ok.py",
+        r#"
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{}}})
+    elif method == "session/new":
+        send({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"ok-1"}})
+    elif method == "session/prompt":
+        do_handoff()
+        send({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}})
+"#,
+    );
+    write_mock_acp_profile(&s.proj, "ov", &ov_py, "");
+    write_mock_acp_profile(&s.proj, "ok-agent", &ok_py, "");
+
+    // ContextOverflow with compact capability.
+    let compact_flag = s.home.join("compacted");
+    let ctx_compact_py = write_py(
+        &s.home,
+        "ctx_compact.py",
+        &format!(
+            r#"
+FLAG = {flag:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentCapabilities":{{"sessionCapabilities":{{"compaction":{{}}}}}}}}}})
+    elif method == "session/new":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"cc-1"}}}})
+    elif method == "session/compact":
+        open(FLAG, "w").write("1")
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"beforeTokens":9000,"afterTokens":1000}}}})
+    elif method == "session/prompt":
+        if not os.path.exists(FLAG):
+            send({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32603,"message":"maximum context length exceeded"}}}})
+        else:
+            do_handoff()
+            send({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}})
+"#,
+            flag = compact_flag.to_string_lossy().to_string()
+        ),
+    );
+    write_mock_acp_profile(&s.proj, "ctx-compact", &ctx_compact_py, "");
+
+    // ContextOverflow without compact capability -> context-<step>.md restart stripping ThoughtDelta.
+    let ctx_ho_py = write_py(
+        &s.home,
+        "ctx_ho.py",
+        r#"
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{}}})
+    elif method == "session/new":
+        send({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"ch-1"}})
+    elif method == "session/prompt":
+        text = json.dumps(msg.get("params", {}))
+        if "context-s.md" in text:
+            do_handoff()
+            send({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}})
+        else:
+            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ch-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"SECRET_THOUGHT_XYZ"}}}})
+            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ch-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Partial work complete"}}}})
+            send({"jsonrpc":"2.0","id":mid,"error":{"code":-32603,"message":"maximum context length exceeded"}})
+"#,
+    );
+    write_mock_acp_profile(&s.proj, "ctx-ho", &ctx_ho_py, "");
+
+    let pdir = s.proj.join(".protoagent/pipelines");
+    std::fs::write(
+        pdir.join("rl-bad.toml"),
+        "name=\"rl-bad\"\n[[step]]\nid=\"p0\"\nrun=\"true\"\n[[step]]\nid=\"s\"\nagent=\"rl-bad\"\non_fail=\"p0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pdir.join("ov-fb.toml"),
+        "name=\"ov-fb\"\n[[step]]\nid=\"s\"\nagent=\"ov\"\nfallback_agent=\"ok-agent\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pdir.join("ov-pause.toml"),
+        "name=\"ov-pause\"\n[[step]]\nid=\"p0\"\nrun=\"true\"\n[[step]]\nid=\"s\"\nagent=\"ov\"\non_fail=\"p0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pdir.join("ctx-compact.toml"),
+        "name=\"ctx-compact\"\n[[step]]\nid=\"s\"\nagent=\"ctx-compact\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pdir.join("ctx-ho.toml"),
+        "name=\"ctx-ho\"\n[[step]]\nid=\"s\"\nagent=\"ctx-ho\"\n",
+    )
+    .unwrap();
+
+    let _d = start(&s);
+
+    // 1. RateLimit retry & success.
+    let r = conn(&s).run_start(&s.wd, "rl-ok", "t", true, true).unwrap();
+    let done = wait_run(&s, r["id"].as_str().unwrap(), "rl-ok done", |r| {
+        r["state"] == "done"
+    });
+    assert_eq!(done["steps"][0]["rate_limit_retries"], 1, "{done}");
+
+    // 2. RateLimit exhaustion pauses bypassing on_fail.
+    let r = conn(&s)
+        .run_start(&s.wd, "rl-bad", "t", true, true)
+        .unwrap();
+    let paused = wait_run(&s, r["id"].as_str().unwrap(), "rl-bad paused", |r| {
+        r["state"] == "paused"
+    });
+    assert_eq!(paused["cursor"], 1, "{paused}");
+    assert_eq!(paused["steps"][1]["rate_limit_retries"], 3, "{paused}");
+
+    // 3. ProviderOverloaded switches to fallback_agent.
+    let r = conn(&s).run_start(&s.wd, "ov-fb", "t", true, true).unwrap();
+    let done = wait_run(&s, r["id"].as_str().unwrap(), "ov-fb done", |r| {
+        r["state"] == "done"
+    });
+    assert_eq!(done["steps"][0]["fallback_used"], true, "{done}");
+
+    // 4. ProviderOverloaded without fallback pauses bypassing on_fail.
+    let r = conn(&s)
+        .run_start(&s.wd, "ov-pause", "t", true, true)
+        .unwrap();
+    let paused = wait_run(&s, r["id"].as_str().unwrap(), "ov-pause paused", |r| {
+        r["state"] == "paused"
+    });
+    assert_eq!(paused["cursor"], 1, "{paused}");
+
+    // 5. ContextOverflow triggers session/compact.
+    let r = conn(&s)
+        .run_start(&s.wd, "ctx-compact", "t", true, true)
+        .unwrap();
+    let done = wait_run(&s, r["id"].as_str().unwrap(), "ctx-compact done", |r| {
+        r["state"] == "done"
+    });
+    assert_eq!(done["steps"][0]["overflow_recovered"], true, "{done}");
+    assert!(compact_flag.exists());
+
+    // 6. ContextOverflow without compact writes context-s.md (stripping ThoughtDelta) and restarts.
+    let r = conn(&s)
+        .run_start(&s.wd, "ctx-ho", "t", true, true)
+        .unwrap();
+    let rid = r["id"].as_str().unwrap().to_string();
+    let done = wait_run(&s, &rid, "ctx-ho done", |r| r["state"] == "done");
+    assert_eq!(done["steps"][0]["overflow_recovered"], true, "{done}");
+    let cf = s
+        .proj
+        .join(".protoagent/runs")
+        .join(&rid)
+        .join("context-s.md");
+    let body = std::fs::read_to_string(&cf).expect("context-s.md");
+    assert!(body.contains("Partial work complete"), "{body}");
+    assert!(!body.contains("SECRET_THOUGHT_XYZ"), "{body}");
+}
+
+#[test]
+fn wave3b_mock_acp_auth_and_loop_aborted_bypass_on_fail() {
+    let s = setup(
+        "w3b-term",
+        "auth",
+        "name=\"auth\"\n[[step]]\nid=\"p0\"\nrun=\"true\"\n[[step]]\nid=\"s\"\nagent=\"auth-ag\"\non_fail=\"p0\"\n",
+    );
+    let auth_py = write_py(
+        &s.home,
+        "auth.py",
+        r#"
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{}}})
+    elif method == "session/new":
+        send({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"au-1"}})
+    elif method == "session/prompt":
+        send({"jsonrpc":"2.0","id":mid,"error":{"code":-32000,"message":"unauthorized: please login"}})
+"#,
+    );
+    let loop_py = write_py(
+        &s.home,
+        "loop.py",
+        r#"
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{}}})
+    elif method == "session/new":
+        send({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"lp-1"}})
+    elif method == "session/prompt":
+        for i in range(4):
+            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"lp-1","update":{"sessionUpdate":"tool_call","toolCallId":f"t{i}","title":"cargo test","kind":"execute","rawInput":{"cmd":"cargo test"}}}})
+            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"lp-1","update":{"sessionUpdate":"tool_call_update","toolCallId":f"t{i}","status":"failed","rawOutput":"boom failed"}}})
+        time.sleep(0.3)
+        send({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"cancelled"}})
+"#,
+    );
+    write_mock_acp_profile(&s.proj, "auth-ag", &auth_py, "");
+    write_mock_acp_profile(&s.proj, "loop-ag", &loop_py, "");
+    std::fs::write(
+        s.proj.join(".protoagent/pipelines/loop.toml"),
+        "name=\"loop\"\n[[step]]\nid=\"p0\"\nrun=\"true\"\n[[step]]\nid=\"s\"\nagent=\"loop-ag\"\non_fail=\"p0\"\n",
+    )
+    .unwrap();
+    let _d = start(&s);
+
+    let r = conn(&s).run_start(&s.wd, "auth", "t", true, true).unwrap();
+    let paused = wait_run(&s, r["id"].as_str().unwrap(), "auth paused", |r| {
+        r["state"] == "paused"
+    });
+    assert_eq!(paused["cursor"], 1, "{paused}");
+    assert!(
+        paused["steps"][1]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("auth:"),
+        "{paused}"
+    );
+
+    let r = conn(&s).run_start(&s.wd, "loop", "t", true, true).unwrap();
+    let paused = wait_run(&s, r["id"].as_str().unwrap(), "loop paused", |r| {
+        r["state"] == "paused"
+    });
+    assert_eq!(paused["cursor"], 1, "{paused}");
+    assert!(
+        paused["steps"][1]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("loop_aborted"),
+        "{paused}"
+    );
+}
+
+#[test]
+fn wave3b_cross_agent_portable_handoff_and_verdict_deliverables() {
+    let toml = r#"
+name = "ph"
+[[step]]
+id = "step1"
+agent = "ag1"
+verdict = true
+
+[[step]]
+id = "step2"
+agent = "ag2"
+context = "handoff:step1"
+handoff_max_bytes = 512
+"#;
+    let s = setup("w3b-ph", "ph", toml);
+    let sha = "a".repeat(64);
+    let ag1_py = write_py(
+        &s.home,
+        "ag1.py",
+        &format!(
+            r#"
+SHA = {sha:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}})
+    elif method == "session/new":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"ag1-1"}}}})
+    elif method == "session/prompt":
+        send({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"ag1-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"INTERNAL_REASONING_999"}}}}}}}})
+        send({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"ag1-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"deliverable-content-" * 100}}}}}}}})
+        do_handoff({{
+            "ok": True,
+            "findings": [],
+            "deliverables": [{{
+                "kind": "report",
+                "label": "Audit summary",
+                "path": "docs/audit.md",
+                "summary": "All checks green",
+                "sha256": SHA
+            }}]
+        }})
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}})
+"#,
+            sha = sha
+        ),
+    );
+    let seen_file = s.home.join("ag2-prompt.txt");
+    let ag2_py = write_py(
+        &s.home,
+        "ag2.py",
+        &format!(
+            r#"
+SEEN = {seen:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}})
+    elif method == "session/new":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"ag2-1"}}}})
+    elif method == "session/prompt":
+        open(SEEN, "w").write(json.dumps(msg.get("params", {{}})))
+        do_handoff()
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}})
+"#,
+            seen = seen_file.to_string_lossy().to_string()
+        ),
+    );
+    write_mock_acp_profile(&s.proj, "ag1", &ag1_py, "");
+    write_mock_acp_profile(&s.proj, "ag2", &ag2_py, "");
+    let _d = start(&s);
+
+    let r = conn(&s)
+        .run_start(&s.wd, "ph", "Produce report", true, true)
+        .unwrap();
+    let rid = r["id"].as_str().unwrap().to_string();
+    let done = wait_run(&s, &rid, "ph done", |r| r["state"] == "done");
+
+    let ph = s
+        .proj
+        .join(".protoagent/runs")
+        .join(&rid)
+        .join("portable-handoff-step1.md");
+    let bytes = std::fs::read(&ph).expect("portable-handoff-step1.md");
+    assert!(bytes.len() <= 512, "len={}", bytes.len());
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(!text.contains("INTERNAL_REASONING_999"), "{text}");
+
+    let prompt_seen = std::fs::read_to_string(&seen_file).expect("ag2 prompt");
+    assert!(
+        prompt_seen.contains("portable-handoff-step1.md"),
+        "{prompt_seen}"
+    );
+
+    let delivs = done["steps"][0]["verdict"]["deliverables"]
+        .as_array()
+        .expect("deliverables persisted on run.json");
+    assert_eq!(delivs.len(), 1);
+    assert_eq!(delivs[0]["kind"], "report");
+    assert_eq!(delivs[0]["label"], "Audit summary");
+    assert_eq!(delivs[0]["path"], "docs/audit.md");
+    assert_eq!(delivs[0]["summary"], "All checks green");
+    assert_eq!(delivs[0]["sha256"], sha);
+}
+
+#[test]
+fn wave3b_retry_after_auth_and_on_fail_after_tool_failure_reprompt_cleanly() {
+    let s = setup(
+        "w3b-retry",
+        "auth-retry",
+        "name=\"auth-retry\"\n[[step]]\nid=\"s\"\nagent=\"auth-once\"\n",
+    );
+    let auth_count = s.home.join("auth-count");
+    let auth_py = write_py(
+        &s.home,
+        "auth_once.py",
+        &format!(
+            r#"
+COUNT = {count:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}})
+    elif method == "session/new":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"ao-1"}}}})
+    elif method == "session/prompt":
+        n = int(open(COUNT).read()) if os.path.exists(COUNT) else 0
+        open(COUNT, "w").write(str(n + 1))
+        if n == 0:
+            send({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32000,"message":"unauthorized: please login"}}}})
+        else:
+            do_handoff()
+            send({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}})
+"#,
+            count = auth_count.to_string_lossy().to_string()
+        ),
+    );
+    let tf_count = s.home.join("tf-count");
+    let tf_py = write_py(
+        &s.home,
+        "tf_once.py",
+        &format!(
+            r#"
+COUNT = {count:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}})
+    elif method == "session/new":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"tf-1"}}}})
+    elif method == "session/prompt":
+        n = int(open(COUNT).read()) if os.path.exists(COUNT) else 0
+        open(COUNT, "w").write(str(n + 1))
+        if n == 0:
+            send({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32603,"message":"tool execution crashed"}}}})
+        else:
+            do_handoff()
+            send({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}})
+"#,
+            count = tf_count.to_string_lossy().to_string()
+        ),
+    );
+    let ok_py = write_py(
+        &s.home,
+        "ok_p0.py",
+        r#"
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{}}})
+    elif method == "session/new":
+        send({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"p0-1"}})
+    elif method == "session/prompt":
+        do_handoff()
+        send({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}})
+"#,
+    );
+    write_mock_acp_profile(&s.proj, "auth-once", &auth_py, "");
+    write_mock_acp_profile(&s.proj, "tf-once", &tf_py, "");
+    write_mock_acp_profile(&s.proj, "ok-p0", &ok_py, "");
+    std::fs::write(
+        s.proj.join(".protoagent/pipelines/tf-loop.toml"),
+        "name=\"tf-loop\"\n[[step]]\nid=\"p0\"\nagent=\"ok-p0\"\n[[step]]\nid=\"s\"\nagent=\"tf-once\"\non_fail=\"p0\"\n",
+    )
+    .unwrap();
+    let _d = start(&s);
+
+    let r = conn(&s)
+        .run_start(&s.wd, "auth-retry", "t", true, true)
+        .unwrap();
+    let rid = r["id"].as_str().unwrap().to_string();
+    wait_run(&s, &rid, "auth paused", |r| r["state"] == "paused");
+    conn(&s)
+        .run_action(&s.wd, &rid, RunVerb::Retry, "")
+        .unwrap();
+    let done = wait_run(&s, &rid, "auth-retry done", |r| r["state"] == "done");
+    assert_eq!(done["state"], "done");
+    assert_eq!(std::fs::read_to_string(&auth_count).unwrap(), "2");
+
+    let r2 = conn(&s)
+        .run_start(&s.wd, "tf-loop", "t", true, true)
+        .unwrap();
+    let rid2 = r2["id"].as_str().unwrap().to_string();
+    let done2 = wait_run(&s, &rid2, "tf-loop done", |r| r["state"] == "done");
+    assert_eq!(done2["steps"][0]["attempt"], 1, "{done2}");
+    assert_eq!(std::fs::read_to_string(&tf_count).unwrap(), "2");
+
+    // Replaying a paused live Auth session must not immediately re-fire the stale TurnError.
+    std::fs::remove_file(&auth_count).unwrap();
+    let r3 = conn(&s)
+        .run_start(&s.wd, "auth-retry", "t", true, true)
+        .unwrap();
+    let rid3 = r3["id"].as_str().unwrap().to_string();
+    wait_run(&s, &rid3, "auth paused before replay", |r| {
+        r["state"] == "paused"
+    });
+    conn(&s)
+        .run_replay(&s.wd, &rid3, 0, "after re-auth")
+        .unwrap();
+    let done3 = wait_run(&s, &rid3, "auth-replay done", |r| r["state"] == "done");
+    assert_eq!(done3["state"], "done");
+    assert_eq!(std::fs::read_to_string(&auth_count).unwrap(), "2");
+    let history: Vec<&str> = done3["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["event"].as_str())
+        .collect();
+    assert_eq!(
+        history.iter().filter(|&&e| e == "paused").count(),
+        1,
+        "{history:?}"
+    );
+    let replay_pos = history
+        .iter()
+        .position(|&e| e == "replayed")
+        .expect("replayed event");
+    let done_pos = history
+        .iter()
+        .position(|&e| e == "done")
+        .expect("done event");
+    assert!(replay_pos < done_pos, "{history:?}");
+}
+
+#[test]
+fn wave3b_pre_drafted_handoff_waits_for_compact_and_set_model_barriers() {
+    let s = setup(
+        "w3b-barrier",
+        "cmp",
+        "name=\"cmp\"\n[[step]]\nid=\"s\"\nagent=\"cmp-ag\"\n",
+    );
+    let cmp_order = s.home.join("cmp-order.log");
+    let cmp_py = write_py(
+        &s.home,
+        "cmp.py",
+        &format!(
+            r#"
+ORDER = {order:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentCapabilities":{{"sessionCapabilities":{{"compaction":{{}}}}}}}}}})
+    elif method == "session/new":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"cb-1"}}}})
+    elif method == "session/compact":
+        time.sleep(0.2)
+        log_line(ORDER, "compact_done")
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"beforeTokens":9000,"afterTokens":500}}}})
+    elif method == "session/prompt":
+        txt = json.dumps(msg.get("params", {{}}))
+        if "compacted after overflow" in txt:
+            log_line(ORDER, "prompt_after_compact")
+            do_handoff()
+            send({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}})
+        else:
+            run_dir = os.environ["PROTOAGENT_RUN_DIR"]
+            open(os.path.join(run_dir, "handoff-s.md"), "w").write("draft before overflow\n")
+            log_line(ORDER, "overflow")
+            send({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32603,"message":"maximum context length exceeded"}}}})
+"#,
+            order = cmp_order.to_string_lossy().to_string()
+        ),
+    );
+    let mdl_order = s.home.join("mdl-order.log");
+    let mdl_py = write_py(
+        &s.home,
+        "mdl.py",
+        &format!(
+            r#"
+ORDER = {order:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}})
+    elif method == "session/new":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"mb-1"}}}})
+    elif method == "session/set_model":
+        time.sleep(0.2)
+        log_line(ORDER, "set_model:" + msg.get("params", {{}}).get("modelId", ""))
+        send({{"jsonrpc":"2.0","id":mid,"result":{{}}}})
+    elif method == "session/prompt":
+        txt = json.dumps(msg.get("params", {{}}))
+        if "Switched to fallback model" in txt:
+            log_line(ORDER, "prompt_after_model")
+            do_handoff()
+            send({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}})
+        else:
+            run_dir = os.environ["PROTOAGENT_RUN_DIR"]
+            open(os.path.join(run_dir, "handoff-s.md"), "w").write("draft before overload\n")
+            log_line(ORDER, "overload")
+            send({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32603,"message":"503 overloaded"}}}})
+"#,
+            order = mdl_order.to_string_lossy().to_string()
+        ),
+    );
+    write_mock_acp_profile(&s.proj, "cmp-ag", &cmp_py, "");
+    write_mock_acp_profile(&s.proj, "mdl-ag", &mdl_py, "");
+    std::fs::write(
+        s.proj.join(".protoagent/pipelines/mdl.toml"),
+        "name=\"mdl\"\n[[step]]\nid=\"s\"\nagent=\"mdl-ag\"\nfallback_model=\"backup-m\"\n",
+    )
+    .unwrap();
+    let _d = start(&s);
+
+    let r1 = conn(&s).run_start(&s.wd, "cmp", "t", true, true).unwrap();
+    let done1 = wait_run(&s, r1["id"].as_str().unwrap(), "cmp done", |r| {
+        r["state"] == "done"
+    });
+    assert_eq!(done1["steps"][0]["overflow_recovered"], true, "{done1}");
+    let seq1 = std::fs::read_to_string(&cmp_order).unwrap();
+    let lines1: Vec<&str> = seq1.lines().collect();
+    assert_eq!(
+        lines1,
+        vec!["overflow", "compact_done", "prompt_after_compact"],
+        "{seq1}"
+    );
+
+    let r2 = conn(&s).run_start(&s.wd, "mdl", "t", true, true).unwrap();
+    let done2 = wait_run(&s, r2["id"].as_str().unwrap(), "mdl done", |r| {
+        r["state"] == "done"
+    });
+    assert_eq!(done2["steps"][0]["fallback_used"], true, "{done2}");
+    let seq2 = std::fs::read_to_string(&mdl_order).unwrap();
+    let lines2: Vec<&str> = seq2.lines().collect();
+    assert_eq!(
+        lines2,
+        vec!["overload", "set_model:backup-m", "prompt_after_model"],
+        "{seq2}"
+    );
+}
+
+#[test]
+fn wave3b_custom_acp_fallback_model_pipelines_list_codex_mcp_and_stream_json_handoff() {
+    let s = setup(
+        "w3b-misc",
+        "fb-custom",
+        "name=\"fb-custom\"\n[[step]]\nid=\"s\"\nagent=\"ov-ag\"\nheadless=true\nfallback_agent=\"fb-acp\"\nfallback_model=\"backup-m\"\n",
+    );
+    let ov_py = write_py(
+        &s.home,
+        "ov_misc.py",
+        r#"
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{}}})
+    elif method == "session/new":
+        send({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"ovm-1"}})
+    elif method == "session/prompt":
+        send({"jsonrpc":"2.0","id":mid,"error":{"code":-32603,"message":"503 overloaded"}})
+"#,
+    );
+    let fb_trace = s.home.join("fb-models.log");
+    let fb_py = write_py(
+        &s.home,
+        "fb_acp.py",
+        &format!(
+            r#"
+TRACE = {trace:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}})
+    elif method == "session/new":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"fbm-1"}}}})
+    elif method == "session/set_model":
+        log_line(TRACE, msg.get("params", {{}}).get("modelId", ""))
+        send({{"jsonrpc":"2.0","id":mid,"result":{{}}}})
+    elif method == "session/prompt":
+        do_handoff()
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}})
+"#,
+            trace = fb_trace.to_string_lossy().to_string()
+        ),
+    );
+    let codex_trace = s.home.join("codex-trace.log");
+    let codex_py = write_py(
+        &s.home,
+        "codex_mock.py",
+        &format!(
+            r#"
+TRACE = {trace:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    log_line(TRACE, str(method))
+    if method == "initialize":
+        send({{"id":mid,"result":{{"version":"0.1.0"}}}})
+"#,
+            trace = codex_trace.to_string_lossy().to_string()
+        ),
+    );
+    let sj_py = write_py(
+        &s.home,
+        "sj_mock.py",
+        r#"
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    do_handoff()
+    send({"type":"result","is_error":False,"num_turns":1,"total_cost_usd":0.0})
+    break
+"#,
+    );
+    let seen_sj = s.home.join("after-sj.txt");
+    let after_sj_py = write_py(
+        &s.home,
+        "after_sj.py",
+        &format!(
+            r#"
+SEEN = {seen:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}})
+    elif method == "session/new":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"asj-1"}}}})
+    elif method == "session/prompt":
+        open(SEEN, "w").write(json.dumps(msg.get("params", {{}})))
+        do_handoff()
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}})
+"#,
+            seen = seen_sj.to_string_lossy().to_string()
+        ),
+    );
+    write_mock_acp_profile(&s.proj, "ov-ag", &ov_py, "");
+    write_mock_acp_profile(&s.proj, "fb-acp", &fb_py, "");
+    write_mock_acp_profile(&s.proj, "after-sj", &after_sj_py, "");
+    std::fs::write(
+        s.proj.join(".protoagent/agents.d/cdx-mock.toml"),
+        format!(
+            "name = \"cdx-mock\"\nfamily = \"codex\"\nlaunch = \"python3 {s}\"\nsandbox = false\n\n[detect]\nkind = \"none\"\n\n[acp]\ntransport = \"codex-app-server\"\n",
+            s = codex_py.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        s.proj.join(".protoagent/agents.d/sj-mock.toml"),
+        format!(
+            "name = \"sj-mock\"\nfamily = \"claude\"\nlaunch = \"python3 {s}\"\nsandbox = false\n\n[detect]\nkind = \"none\"\n\n[acp]\ntransport = \"stream-json\"\n",
+            s = sj_py.display()
+        ),
+    )
+    .unwrap();
+    let pdir = s.proj.join(".protoagent/pipelines");
+    std::fs::write(
+        pdir.join("cdx-mcp.toml"),
+        "name=\"cdx-mcp\"\n[[step]]\nid=\"s\"\nagent=\"cdx-mock\"\nrequired_mcp_transports=[\"http\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pdir.join("sj-ho.toml"),
+        "name=\"sj-ho\"\n[[step]]\nid=\"prev\"\nagent=\"sj-mock\"\n[[step]]\nid=\"next\"\nagent=\"after-sj\"\nprompt=\"H=[{handoff}]\"\n",
+    )
+    .unwrap();
+    let _d = start(&s);
+
+    // 1. `pipelines` lists custom family=acp with headless=true cleanly (no parse error).
+    let listed = conn(&s).pipelines(&s.wd).unwrap();
+    let fb_entry = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "fb-custom")
+        .expect("fb-custom entry");
+    assert!(fb_entry.get("error").is_none(), "{fb_entry}");
+
+    // 2. Custom family=acp fallback_agent receives fallback_model via session/set_model.
+    let r1 = conn(&s)
+        .run_start(&s.wd, "fb-custom", "t", true, true)
+        .unwrap();
+    wait_run(&s, r1["id"].as_str().unwrap(), "fb-custom done", |r| {
+        r["state"] == "done"
+    });
+    assert_eq!(
+        std::fs::read_to_string(&fb_trace).unwrap().trim(),
+        "backup-m"
+    );
+
+    // 3. Codex app-server transport enforces required_mcp_transports post-initialize.
+    let r2 = conn(&s)
+        .run_start(&s.wd, "cdx-mcp", "t", true, true)
+        .unwrap();
+    let paused = wait_run(&s, r2["id"].as_str().unwrap(), "cdx-mcp paused", |r| {
+        r["state"] == "paused"
+    });
+    assert!(
+        paused["steps"][0]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("protocol_fatal"),
+        "{paused}"
+    );
+    let ctraced = std::fs::read_to_string(&codex_trace).unwrap_or_default();
+    assert!(!ctraced.contains("thread/start"), "{ctraced}");
+
+    // 4. Stream-json headless step without handoff-prev.md renders `{handoff}` empty (H=[]).
+    let r3 = conn(&s).run_start(&s.wd, "sj-ho", "t", true, true).unwrap();
+    let done3 = wait_run(&s, r3["id"].as_str().unwrap(), "sj-ho done", |r| {
+        r["state"] == "done"
+    });
+    assert_eq!(done3["steps"][0]["has_handoff"], false, "{done3}");
+    let prompt_seen = std::fs::read_to_string(&seen_sj).expect("after-sj prompt");
+    assert!(prompt_seen.contains("H=[]"), "{prompt_seen}");
 }

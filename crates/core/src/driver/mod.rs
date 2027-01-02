@@ -42,6 +42,8 @@ pub struct StartContext {
     pub local_epoch: u64,
     pub bypass: bool,
     pub read_only_workdir: bool,
+    /// MCP transports required by the pipeline step (verified after `initialize`).
+    pub required_mcp_transports: Vec<String>,
     pub now_ms: u64,
 }
 

@@ -336,7 +336,10 @@ trigger is then handled in this order:
 1. **Limits**, checked before the poll and again before every start. They look at all runs of the
    project, those started by hand included:
    - `max_concurrent_runs`: runs that are not `done`, `failed` or `aborted`. A run paused for the
-     human holds its slot.
+     human holds its slot. Separately, pipeline execution enforces optional node- and
+     pipeline-level `max_concurrent_agents` (in `<home>/config.toml` or pipeline TOML) on active
+     local agent steps (`Running` + in-flight `OpenStep`, excluding `Done`) via a FIFO wait queue
+     without throttling shell, gate, or remote steps.
    - `max_consecutive_failures`: the last settled runs that failed in a row; a run paused on a
      failed step counts, an aborted one is ignored. Replaying or deleting the failed runs, or a
      run that ends `done`, closes the breaker.

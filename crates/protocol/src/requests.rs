@@ -737,7 +737,7 @@ pub enum Request {
     /// assert_eq!(v, serde_json::json!({"action": "handoff", "name": "s1"}));
     /// let v = serde_json::to_value(Request::Handoff { name: "s1".into(), blocked: Some("no access".into()), verdict: None }).unwrap();
     /// assert_eq!(v, serde_json::json!({"action": "handoff", "name": "s1", "blocked": "no access"}));
-    /// let v = serde_json::to_value(Request::Handoff { name: "s1".into(), blocked: None, verdict: Some(HandoffVerdict { ok: true, findings: vec![] }) }).unwrap();
+    /// let v = serde_json::to_value(Request::Handoff { name: "s1".into(), blocked: None, verdict: Some(HandoffVerdict { ok: true, findings: vec![], deliverables: vec![] }) }).unwrap();
     /// assert_eq!(v, serde_json::json!({"action": "handoff", "name": "s1", "verdict": {"ok": true}}));
     /// ```
     Handoff {

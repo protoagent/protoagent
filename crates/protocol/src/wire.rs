@@ -913,6 +913,7 @@ mod frame_tests {
             verdict: Some(HandoffVerdict {
                 ok: false,
                 findings: vec!["bug at x.rs:4".into()],
+                deliverables: Vec::new(),
             }),
         };
         let rv = serde_json::to_value(&rej).unwrap();
@@ -924,14 +925,55 @@ mod frame_tests {
                 "verdict": {"ok": false, "findings": ["bug at x.rs:4"]}
             })
         );
+        assert!(rv["verdict"].get("deliverables").is_none());
         let back: Request = serde_json::from_value(rv).unwrap();
         assert!(matches!(
             back,
             Request::Handoff {
-                verdict: Some(HandoffVerdict { ok: false, ref findings }),
+                verdict: Some(HandoffVerdict { ok: false, ref findings, ref deliverables }),
                 ..
-            } if findings == &["bug at x.rs:4"]
+            } if findings == &["bug at x.rs:4"] && deliverables.is_empty()
         ));
+
+        let with_deliv = Request::Handoff {
+            name: "s1".into(),
+            blocked: None,
+            verdict: Some(HandoffVerdict {
+                ok: true,
+                findings: Vec::new(),
+                deliverables: vec![HandoffDeliverable {
+                    kind: "report".into(),
+                    label: "Audit summary".into(),
+                    path: Some("docs/audit.md".into()),
+                    summary: Some("All checks green".into()),
+                    sha256: Some("a".repeat(64)),
+                }],
+            }),
+        };
+        let dv = serde_json::to_value(&with_deliv).unwrap();
+        assert_eq!(
+            dv["verdict"]["deliverables"][0]["kind"],
+            serde_json::json!("report")
+        );
+        let dback: Request = serde_json::from_value(dv).unwrap();
+        assert!(matches!(
+            dback,
+            Request::Handoff {
+                ref name,
+                blocked: None,
+                verdict: Some(HandoffVerdict { ok: true, ref findings, ref deliverables }),
+            } if name == "s1" && findings.is_empty() && deliverables == &[HandoffDeliverable {
+                kind: "report".into(),
+                label: "Audit summary".into(),
+                path: Some("docs/audit.md".into()),
+                summary: Some("All checks green".into()),
+                sha256: Some("a".repeat(64)),
+            }]
+        ));
+
+        let legacy_verdict: HandoffVerdict =
+            serde_json::from_value(serde_json::json!({"ok": true})).unwrap();
+        assert!(legacy_verdict.deliverables.is_empty());
     }
 
     #[test]

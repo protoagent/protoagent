@@ -1597,44 +1597,32 @@ mod tests {
             parallel: None,
             join: JoinPolicy::Collect,
             model: None,
+            model_intent: None,
+            effort: None,
+            fallback_agent: None,
+            fallback_model: None,
+            context: None,
+            handoff_max_bytes: None,
             cacheable: false,
             holdout_dir: None,
             node: None,
             required_mcp_transports: Vec::new(),
         };
         let done = |tree: &str| StepRun {
-            attempt: 0,
             state: StepState::Done {
                 assignment: None,
                 ended_at: String::new(),
             },
-            pending_input: None,
-            prev_assignment: None,
-            has_handoff: None,
-            waiting_since: String::new(),
             tree: tree.into(),
-            skipped: false,
-            verdict: None,
-            spend: Default::default(),
-            last_feedback_hash: String::new(),
-            unverified: Vec::new(),
+            ..Default::default()
         };
         let failed = StepRun {
-            attempt: 0,
             state: StepState::Failed {
                 assignment: None,
                 reason: "boom".into(),
             },
-            pending_input: None,
-            prev_assignment: None,
-            has_handoff: None,
-            waiting_since: String::new(),
             tree: "t2".into(),
-            skipped: false,
-            verdict: None,
-            spend: Default::default(),
-            last_feedback_hash: String::new(),
-            unverified: Vec::new(),
+            ..Default::default()
         };
         Run {
             v: 1,
@@ -1645,6 +1633,7 @@ mod tests {
                 worktree: false,
                 max_minutes: 0,
                 max_usd: None,
+                max_concurrent_agents: None,
                 steps: vec![
                     step(
                         "implement",
@@ -1726,6 +1715,7 @@ mod tests {
         r.steps[2].verdict = Some(Verdict {
             ok: false,
             findings: vec!["bug A".into(), "bug B".into()],
+            deliverables: vec![],
         });
         let (why, actions) = failed_recovery(&r, 2, "audit", "verdict: rejected", "");
         assert!(why.contains("Fix in implement"), "{why}");

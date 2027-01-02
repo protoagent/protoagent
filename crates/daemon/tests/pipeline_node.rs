@@ -384,6 +384,7 @@ node = \"gpu\"\non_fail = \"code\"\n\
     let no = HandoffVerdict {
         ok: false,
         findings: vec!["a.rs:1 leak".into()],
+        deliverables: vec![],
     };
     f.handoff_there("no", Some(no));
     let r = f.here.wait_run("rejected", |r| r["state"] == "paused");

@@ -6,11 +6,16 @@ use super::{received, CLEANUP_WORKERS, STEP_WORKERS, WORKER_QUEUE};
 use crate::manager::Manager;
 use crate::registry::Status;
 use crossbeam_channel::{bounded, Sender, TrySendError};
+use protoagent_core::handoff::{self, HandoffOpts};
 use protoagent_core::pipeline::{read_spend, trust, Pipeline, Reading, Run};
 use protoagent_core::store::Assignment;
+use protoagent_protocol::events::{CanonicalEnvelope, CanonicalEvent};
 use std::collections::HashSet;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+const PORTABLE_HANDOFF_LOG_TAIL_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) struct CreateStepJob {
     pub(super) path: PathBuf,
@@ -26,7 +31,28 @@ pub(super) struct CreateStepJob {
     /// a step with `node`: that node and the run to hand over (`pipeline::hand_over`). No run is an
     /// error of the step: it must never run here instead
     pub(super) remote: Option<(String, Option<Run>)>,
+    /// earlier `Done` headless agent steps whose missing `handoff-<prev>.md` should be synthesized
+    /// from canonical ACP logs before spawning this step: `(step_idx, from_assignment, dest, max_bytes)`
+    pub(super) synthesize_handoffs: Vec<(usize, String, PathBuf, usize)>,
+    /// snapshot used to re-render `spec.prompt` after `synthesize_handoffs` finishes
+    pub(super) prompt_run: Option<Run>,
+    /// persisted fallback overrides for this step attempt
+    pub(super) active_agent: Option<String>,
+    pub(super) active_model: Option<String>,
+    /// assignments intentionally replaced by fallback/overflow restarts (never reused as orphans)
+    pub(super) exclude_assignments: Vec<String>,
     pub(super) spec: protoagent_protocol::NewAssignment,
+}
+
+pub(super) struct WritePortableHandoffJob {
+    pub(super) path: PathBuf,
+    pub(super) gen: u64,
+    pub(super) from_assignment: String,
+    pub(super) from_step_id: String,
+    pub(super) run_dir: PathBuf,
+    pub(super) exec_dir: PathBuf,
+    pub(super) dest: PathBuf,
+    pub(super) max_bytes: usize,
 }
 
 pub(super) struct WriteFeedbackJob {
@@ -58,6 +84,7 @@ pub(super) enum StepJob {
         stale: Option<bool>,
     },
     WriteFeedback(Box<WriteFeedbackJob>),
+    WritePortableHandoff(Box<WritePortableHandoffJob>),
     /// read the cost and tokens of step sessions: (assignment, headless)
     Meter {
         path: PathBuf,
@@ -98,6 +125,7 @@ pub(super) enum Done {
         path: PathBuf,
         gen: u64,
         step: usize,
+        synth_results: Vec<(usize, bool)>,
         result: anyhow::Result<String>,
     },
     StepOpened {
@@ -110,6 +138,11 @@ pub(super) enum Done {
         result: anyhow::Result<()>,
     },
     FeedbackWritten {
+        path: PathBuf,
+        gen: u64,
+        result: anyhow::Result<()>,
+    },
+    PortableHandoffWritten {
         path: PathBuf,
         gen: u64,
         result: anyhow::Result<()>,
@@ -230,8 +263,48 @@ fn run_step_job(m: &Manager, job: StepJob) -> Done {
             });
             Done::Worktree { path, gen, result }
         }
-        StepJob::CreateStep(job) => {
+        StepJob::CreateStep(mut job) => {
             let (path, gen, step) = (job.path.clone(), job.gen, job.step);
+            let run_dir = super::runs_dir(Path::new(&job.workdir)).join(&job.run_id);
+            let exec_dir = if job.worktree.is_empty() {
+                PathBuf::from(&job.workdir)
+            } else {
+                PathBuf::from(&job.worktree)
+            };
+            let mut synth_results = Vec::new();
+            for (prev_idx, from_assignment, dest, max_bytes) in &job.synthesize_handoffs {
+                if dest.exists() {
+                    synth_results.push((*prev_idx, true));
+                    continue;
+                }
+                let raw = read_session_log_tail(m, from_assignment);
+                let events = handoff::parse_canonical_log(&raw);
+                if events.is_empty() {
+                    synth_results.push((*prev_idx, false));
+                    continue;
+                }
+                let opts = build_handoff_opts(&run_dir, &exec_dir, *max_bytes);
+                let h = handoff::build_handoff(&events, &opts);
+                if let Err(e) = protoagent_core::paths::atomic_write(dest, h.render().as_bytes()) {
+                    dwarn!("engine", "synthesize handoff {}: {e:#}", dest.display());
+                    synth_results.push((*prev_idx, false));
+                } else {
+                    synth_results.push((*prev_idx, true));
+                }
+            }
+            if let Some(mut run_copy) = job.prompt_run.take() {
+                for &(prev_idx, ok) in &synth_results {
+                    if let Some(s) = run_copy.steps.get_mut(prev_idx) {
+                        s.has_handoff = Some(ok);
+                    }
+                }
+                if job.spec.agent != "sh" && !job.spec.prompt.is_empty() {
+                    if job.spec.headless {
+                        run_copy.pipeline.steps[step].headless = true;
+                    }
+                    job.spec.prompt = protoagent_core::pipeline::render_prompt(&run_copy, step);
+                }
+            }
             let result = confirmed_pipeline(&m.reg.home, &job).and_then(|pipeline| {
                 let node = job.remote.as_ref().map(|(node, _)| node.as_str());
                 transport::for_step(node).create(m, *job, &pipeline)
@@ -240,6 +313,7 @@ fn run_step_job(m: &Manager, job: StepJob) -> Done {
                 path,
                 gen,
                 step,
+                synth_results,
                 result,
             }
         }
@@ -294,6 +368,11 @@ fn run_step_job(m: &Manager, job: StepJob) -> Done {
             };
             let result = protoagent_core::paths::atomic_write(&file, body.as_bytes());
             Done::FeedbackWritten { path, gen, result }
+        }
+        StepJob::WritePortableHandoff(job) => {
+            let (path, gen) = (job.path.clone(), job.gen);
+            let result = write_portable_handoff(m, &job);
+            Done::PortableHandoffWritten { path, gen, result }
         }
         StepJob::Meter {
             path,
@@ -416,6 +495,76 @@ fn sanitize_feedback_tail(raw: &str) -> String {
     filter_feedback_lines(&text)
 }
 
+fn read_session_log_tail(m: &Manager, assignment: &str) -> Vec<u8> {
+    if assignment.is_empty() || assignment.contains(['/', '\\']) || assignment == ".." {
+        return Vec::new();
+    }
+    if let Ok(s) = m.reg.get(assignment) {
+        return s.log.lock().unwrap().tail(PORTABLE_HANDOFF_LOG_TAIL_BYTES);
+    }
+    let path = m.reg.logs_dir.join(format!("{assignment}.log"));
+    let Ok(mut file) = std::fs::File::open(&path) else {
+        return Vec::new();
+    };
+    let len = file.metadata().map(|md| md.len()).unwrap_or(0);
+    let cap = PORTABLE_HANDOFF_LOG_TAIL_BYTES as u64;
+    let truncated = len > cap;
+    if truncated && file.seek(SeekFrom::End(-(cap as i64))).is_err() {
+        return Vec::new();
+    }
+    let mut raw = Vec::new();
+    if file.take(cap).read_to_end(&mut raw).is_err() {
+        return Vec::new();
+    }
+    if truncated {
+        if let Some(pos) = raw.iter().position(|&b| b == b'\n') {
+            return raw[pos + 1..].to_vec();
+        }
+    }
+    raw
+}
+
+fn build_handoff_opts(run_dir: &Path, exec_dir: &Path, max_bytes: usize) -> HandoffOpts {
+    let goal = super::report::open_text(&run_dir.join("task.md")).unwrap_or_default();
+    let git_status_short = crate::assignments::git(exec_dir, &["status", "--short"]).ok();
+    let git_diff_stat = crate::assignments::git(exec_dir, &["diff", "--stat"]).ok();
+    HandoffOpts {
+        max_bytes: max_bytes.max(1),
+        goal,
+        constraints: Vec::new(),
+        git_status_short: git_status_short.filter(|s| !s.is_empty()),
+        git_diff_stat: git_diff_stat.filter(|s| !s.is_empty()),
+    }
+}
+
+fn write_portable_handoff(m: &Manager, job: &WritePortableHandoffJob) -> anyhow::Result<()> {
+    let opts = build_handoff_opts(&job.run_dir, &job.exec_dir, job.max_bytes);
+    let raw = read_session_log_tail(m, &job.from_assignment);
+    let events = handoff::parse_canonical_log(&raw);
+    let portable = if !events.is_empty() {
+        handoff::build_handoff(&events, &opts)
+    } else if !job.from_step_id.is_empty() {
+        let fallback_path = job.run_dir.join(format!("handoff-{}.md", job.from_step_id));
+        match super::report::open_text(&fallback_path) {
+            Ok(text) if !text.trim().is_empty() => {
+                let synthetic = CanonicalEnvelope::acp(
+                    0,
+                    None,
+                    CanonicalEvent::TextDelta {
+                        text,
+                        message_id: None,
+                    },
+                );
+                handoff::build_handoff(&[synthetic], &opts)
+            }
+            _ => handoff::build_handoff(&[], &opts),
+        }
+    } else {
+        handoff::build_handoff(&[], &opts)
+    };
+    protoagent_core::paths::atomic_write(&job.dest, portable.render().as_bytes())
+}
+
 /// The last 200 sanitized lines (at most 16 KiB) session `assignment` printed; empty when there
 /// is no such session.
 pub(super) fn output_tail(m: &Manager, assignment: &str) -> String {
@@ -461,7 +610,11 @@ pub(super) fn delete_run_files(
 ) -> anyhow::Result<()> {
     let mut seen = HashSet::new();
     let assignments = (run.steps.iter())
-        .flat_map(|s| [step_assignment(s), s.prev_assignment.clone()])
+        .flat_map(|s| {
+            [step_assignment(s), s.prev_assignment.clone()]
+                .into_iter()
+                .chain(s.replaced_assignments.iter().cloned().map(Some))
+        })
         .chain([extra_assignment])
         .flatten();
     for a in assignments {

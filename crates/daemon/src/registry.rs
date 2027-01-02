@@ -81,8 +81,23 @@ pub fn reports_turns(profile_name: &str, cmd: &str) -> bool {
     )
 }
 
+/// Last normalized turn outcome and compaction capability observed from a driver-backed session.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TurnOutcome {
+    /// Strictly monotonic counter incremented on each `TurnEnd` (and `AuthRequired`).
+    pub seq: u64,
+    pub stop_reason: String,
+    pub error: Option<String>,
+    pub error_kind: Option<protoagent_protocol::events::TurnErrorKind>,
+    pub can_compact: bool,
+}
+
+static NEXT_SESSION_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
 /// Daemon session. name = assignment id.
 pub struct Session {
+    /// Process-unique monotonic id distinguishing live reopens from respawned processes.
+    pub instance_id: u64,
     pub name: String,
     pub profile_name: String,
     pub cmd: String,
@@ -169,6 +184,8 @@ pub struct Session {
     /// Compact turn-level recovery anchor persisted off-shard by `registry-persist`
     /// (`turn_recovery.json`), keeping `out-mux-<k>` free of `atomic_write`/`fsync`.
     pub turn_recovery: Ranked<protoagent_core::acp::TurnRecoveryState, { lock_order::LEAF }>,
+    /// Latest typed turn outcome and compaction state for pipeline `TurnErrorKind` reactions.
+    pub last_turn_outcome: Ranked<TurnOutcome, { lock_order::LEAF }>,
 }
 
 /// Guard dereferencing to a lazily allocated [`crate::screen::Screen`] under `lock_order::SCREEN`.
@@ -380,6 +397,8 @@ impl Session {
             replies: Ranked::default(),
             driver_mailbox: None,
             turn_recovery: Ranked::default(),
+            last_turn_outcome: Ranked::default(),
+            instance_id: NEXT_SESSION_INSTANCE.fetch_add(1, Ordering::Relaxed),
             feed: Ranked::default(),
             turn: Ranked::new({
                 let mut t = Turn::default();
@@ -538,6 +557,11 @@ impl Session {
         let t = self.turn.lock().unwrap();
         let i = self.info.lock().unwrap();
         (i.status, t.idle(), t.waiting(), i.exit_code, t.turn_seq())
+    }
+
+    /// Snapshot of the latest typed turn outcome reported by a driver-backed session.
+    pub fn last_turn_outcome(&self) -> TurnOutcome {
+        self.last_turn_outcome.lock().unwrap().clone()
     }
 
     pub fn set_status(&self, s: Status, exit_code: i32) {

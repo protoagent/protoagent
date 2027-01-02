@@ -3,6 +3,7 @@
 use super::transport::{on_node, Ended, Polled};
 use super::workers::{
     CleanupJob, CleanupPool, CreateStepJob, DeleteJob, Done, StepJob, StepPool, WriteFeedbackJob,
+    WritePortableHandoffJob,
 };
 use super::{read_run, Msg, NODE_AWAY, NODE_POLL};
 use crate::manager::Manager;
@@ -37,6 +38,7 @@ enum FlightKind {
     CreateStep(usize),
     OpenStep(usize, String),
     WriteFeedback(usize, u32),
+    WritePortableHandoff(usize, String),
 }
 
 impl FlightKind {
@@ -50,6 +52,9 @@ impl FlightKind {
             Action::WriteFeedback { step, attempt, .. } => {
                 Some(Self::WriteFeedback(*step, *attempt))
             }
+            Action::WritePortableHandoff { step, dest, .. } => {
+                Some(Self::WritePortableHandoff(*step, dest.clone()))
+            }
             _ => None,
         }
     }
@@ -61,7 +66,9 @@ impl FlightKind {
                 assignment: String::new(),
                 reason,
             },
-            Self::CreateStep(step) | Self::WriteFeedback(step, _) => Event::ActionFailed {
+            Self::CreateStep(step)
+            | Self::WriteFeedback(step, _)
+            | Self::WritePortableHandoff(step, _) => Event::ActionFailed {
                 step: *step,
                 reason,
             },
@@ -124,6 +131,20 @@ fn is_agent_step(run: &Run, step: usize) -> bool {
     )
 }
 
+fn uses_canonical_driver(m: &Manager, workdir: &str, agent: &str, headless: bool) -> bool {
+    if !headless || agent == "sh" {
+        return false;
+    }
+    let Ok(profile) = m.resolve_profile(workdir, agent) else {
+        return false;
+    };
+    let kind = protoagent_core::agent::for_profile(&profile);
+    match profile.acp.as_ref() {
+        Some(c) => c.transport != protoagent_protocol::agent::HeadlessTransport::StreamJson,
+        None => kind.config_client_name() == "acp",
+    }
+}
+
 pub(super) struct Engine {
     m: Arc<Manager>,
     /// run.json path → state of every run that is not over
@@ -152,6 +173,16 @@ pub(super) struct Engine {
     /// run.json path → keys of its `cacheable` steps as their sessions were opened, by step. Lost
     /// with the daemon: a step under way then ends without a cache entry
     cache_starts: HashMap<PathBuf, HashMap<usize, CacheKey>>,
+    /// FIFO queue of local agent steps waiting for `max_concurrent_agents` capacity
+    agent_wait_queue: VecDeque<(PathBuf, usize, String)>,
+    /// stamp-cached node-level pipeline governor settings from `<home>/config.toml`
+    node_config: (
+        Option<(std::time::SystemTime, u64)>,
+        pipeline::NodePipelineConfig,
+    ),
+    /// run.json path → step index → last `(assignment, session_instance_id, turn_outcome.seq)`
+    /// already sent as `TurnError`
+    handled_turn_errors: HashMap<PathBuf, HashMap<usize, (String, u64, u64)>>,
     next_gen: u64,
     runs_json: PathBuf,
     /// internal completion channel (unbounded: bounded by `active` + `deleting` workers)
@@ -185,6 +216,9 @@ impl Engine {
             pending_submits: Vec::new(),
             idle_track: HashMap::new(),
             cache_starts: HashMap::new(),
+            agent_wait_queue: VecDeque::new(),
+            node_config: (None, pipeline::NodePipelineConfig::default()),
+            handled_turn_errors: HashMap::new(),
             next_gen: 1,
             runs_json,
             done_rx,
@@ -306,6 +340,7 @@ impl Engine {
     fn tick(&mut self) {
         self.drain_pending_stops();
         self.drain_pending_submits();
+        self.drain_agent_wait_queue();
         let now = now_rfc3339();
         let paths: Vec<PathBuf> = self.active.keys().cloned().collect();
         for path in paths {
@@ -321,53 +356,120 @@ impl Engine {
                 continue;
             };
             let g = protoagent_core::pipeline::group_range(&run.pipeline.steps, run.cursor);
-            let running_members: Vec<(String, bool)> = g
+            let running_members: Vec<(usize, String, bool)> = g
                 .filter_map(|idx| match &run.steps[idx].state {
-                    StepState::Running { assignment, .. } => {
-                        Some((assignment.clone(), run.steps[idx].pending_input.is_some()))
-                    }
+                    StepState::Running { assignment, .. } => Some((
+                        idx,
+                        assignment.clone(),
+                        run.steps[idx].pending_input.is_some(),
+                    )),
                     _ => None,
                 })
                 .collect();
-            for (assignment, had_pending_input) in running_members {
+            for (idx, assignment, had_pending_input) in running_members {
                 if on_node(&assignment).is_some() {
                     self.poll_node(&path, assignment);
                     continue;
                 }
                 // a few fields, not a clone of the whole `SessionInfo`
-                let (ev, alive, idle, waiting, turn_seq) = match self.m.reg.get(&assignment) {
-                    Ok(s) => {
-                        let (status, idle, waiting, exit_code, turn_seq) = s.step_state();
-                        let alive = matches!(status, Status::Running | Status::Restarting);
-                        (
-                            Event::Session {
-                                assignment: assignment.clone(),
+                let (ev, alive, idle, waiting, turn_seq, instance_id, outcome) =
+                    match self.m.reg.get(&assignment) {
+                        Ok(s) => {
+                            let (status, idle, waiting, exit_code, turn_seq) = s.step_state();
+                            let alive = matches!(status, Status::Running | Status::Restarting);
+                            let outcome = s.last_turn_outcome();
+                            (
+                                Event::Session {
+                                    assignment: assignment.clone(),
+                                    alive,
+                                    idle,
+                                    waiting,
+                                    exit_code: Some(exit_code),
+                                },
                                 alive,
                                 idle,
                                 waiting,
-                                exit_code: Some(exit_code),
+                                turn_seq,
+                                s.instance_id,
+                                Some(outcome),
+                            )
+                        }
+                        // the session was deleted under the run
+                        Err(_) => (
+                            Event::Session {
+                                assignment: assignment.clone(),
+                                alive: false,
+                                idle: false,
+                                waiting: false,
+                                exit_code: None,
                             },
-                            alive,
-                            idle,
-                            waiting,
-                            turn_seq,
-                        )
+                            false,
+                            false,
+                            false,
+                            0,
+                            0,
+                            None,
+                        ),
+                    };
+                if let Some(outcome) = outcome {
+                    if let Some(kind) = outcome.error_kind {
+                        let seen = self
+                            .handled_turn_errors
+                            .get(&path)
+                            .and_then(|m| m.get(&idx))
+                            .is_some_and(|(a, inst, seq)| {
+                                a == &assignment && *inst == instance_id && *seq == outcome.seq
+                            });
+                        if !seen {
+                            self.handled_turn_errors
+                                .entry(path.clone())
+                                .or_default()
+                                .insert(idx, (assignment.clone(), instance_id, outcome.seq));
+                            let pre_err_stamp = self
+                                .active
+                                .get(&path)
+                                .map(|r| file_stamp(&handoff_file_path(r, idx)))
+                                .unwrap_or(None);
+                            if self.idle_track_mut(&path, idx).is_none() {
+                                self.init_idle_track(&path, idx);
+                            }
+                            if let Some(track) = self.idle_track_mut(&path, idx) {
+                                track.handled_turn = Some(turn_seq);
+                                track.initial_stamp = pre_err_stamp;
+                            }
+                            if kind != protoagent_protocol::events::TurnErrorKind::Cancelled {
+                                let message = outcome
+                                    .error
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(outcome.stop_reason);
+                                self.feed(
+                                    &path,
+                                    Event::TurnError {
+                                        assignment: assignment.clone(),
+                                        kind,
+                                        message,
+                                        can_compact: outcome.can_compact,
+                                        session_alive: alive,
+                                    },
+                                );
+                                let still_same = self.active.get(&path).is_some_and(|r| {
+                                    matches!(
+                                        &r.steps[idx].state,
+                                        StepState::Running { assignment: a, .. } if a == &assignment
+                                    )
+                                });
+                                if !still_same {
+                                    continue;
+                                }
+                                // Deliver any `pending_input` queued by `TurnError` (behind
+                                // driver Compact/SetModel barriers) without falling through into
+                                // `check_idle_handoff` on the same tick.
+                                self.feed(&path, ev);
+                                continue;
+                            }
+                        }
                     }
-                    // the session was deleted under the run
-                    Err(_) => (
-                        Event::Session {
-                            assignment: assignment.clone(),
-                            alive: false,
-                            idle: false,
-                            waiting: false,
-                            exit_code: None,
-                        },
-                        false,
-                        false,
-                        false,
-                        0,
-                    ),
-                };
+                }
                 if !alive {
                     self.capture_tree(&path);
                     self.capture_unverified(&path, &assignment);
@@ -675,7 +777,21 @@ impl Engine {
         if let Ok(hash) = pipeline::tree::fingerprint(Path::new(dir)) {
             run.tree = hash;
         }
+        for (i, step) in run.steps.iter().enumerate().skip(start) {
+            if let Some(assignment) = step_assignment(step) {
+                if let Ok(s) = self.m.reg.get(&assignment) {
+                    let outcome = s.last_turn_outcome();
+                    if outcome.error_kind.is_some() {
+                        self.handled_turn_errors
+                            .entry(path.to_path_buf())
+                            .or_default()
+                            .insert(i, (assignment, s.instance_id, outcome.seq));
+                    }
+                }
+            }
+        }
         self.idle_track.remove(path);
+        self.agent_wait_queue.retain(|(p, _, _)| p != path);
         self.settling.remove(path);
         self.active.insert(path.to_path_buf(), run);
         self.save_index();
@@ -750,7 +866,10 @@ impl Engine {
             let Some(i) = running else {
                 return;
             };
-            if !is_agent_step(run, i) || run.steps[i].pending_input.is_some() {
+            if !is_agent_step(run, i)
+                || run.steps[i].pending_input.is_some()
+                || !run.steps[i].retry_after.is_empty()
+            {
                 return;
             }
             (
@@ -968,10 +1087,13 @@ impl Engine {
             self.active.remove(path);
             self.idle_track.remove(path);
             self.cache_starts.remove(path);
+            self.handled_turn_errors.remove(path);
+            self.agent_wait_queue.retain(|(p, _, _)| p != path);
             self.settling
                 .insert(path.to_path_buf(), Instant::now() + SETTLE);
             self.save_index();
         }
+        self.drain_agent_wait_queue();
     }
 
     /// The result of a `cacheable` step about to start, if this or an earlier run has it.
@@ -1081,6 +1203,63 @@ impl Engine {
                 }
                 Action::Stop { assignment } => self.dispatch_stop(assignment),
                 Action::Input { assignment, text } => self.exec_input(path, assignment, text),
+                Action::Compact { assignment } => {
+                    if let Err(e) = self
+                        .m
+                        .session_control(&assignment, protoagent_protocol::SessionControl::Compact)
+                    {
+                        dwarn!("engine", "compact {assignment}: {e:#}");
+                        self.update(path, |r| {
+                            if let Some(s) = r
+                                .steps
+                                .iter_mut()
+                                .find(|s| s.state.assignment() == Some(assignment.as_str()))
+                            {
+                                s.overflow_recovered = false;
+                            }
+                        });
+                        self.feed(
+                            path,
+                            Event::TurnError {
+                                assignment,
+                                kind: protoagent_protocol::events::TurnErrorKind::ContextOverflow,
+                                message: format!("compact failed: {e:#}"),
+                                can_compact: false,
+                                session_alive: false,
+                            },
+                        );
+                    }
+                }
+                Action::SetModel { assignment, model } => {
+                    if let Err(e) = self.m.session_control(
+                        &assignment,
+                        protoagent_protocol::SessionControl::SetModel {
+                            model: model.clone(),
+                        },
+                    ) {
+                        dwarn!("engine", "set_model {assignment} ({model}): {e:#}");
+                        self.update(path, |r| {
+                            if let Some(s) = r
+                                .steps
+                                .iter_mut()
+                                .find(|s| s.state.assignment() == Some(assignment.as_str()))
+                            {
+                                s.fallback_used = false;
+                            }
+                        });
+                        self.feed(
+                            path,
+                            Event::TurnError {
+                                assignment,
+                                kind:
+                                    protoagent_protocol::events::TurnErrorKind::ProviderOverloaded,
+                                message: format!("set_model `{model}` failed: {e:#}"),
+                                can_compact: false,
+                                session_alive: false,
+                            },
+                        );
+                    }
+                }
                 act => {
                     if self.in_flight.contains_key(path) {
                         let mut stops = Vec::new();
@@ -1248,6 +1427,97 @@ impl Engine {
         }
     }
 
+    fn refresh_node_config(&mut self) -> &pipeline::NodePipelineConfig {
+        let path = self.m.reg.home.join("config.toml");
+        let stamp = file_stamp(&path);
+        if stamp != self.node_config.0 {
+            self.node_config = (stamp, pipeline::load_node_config(&self.m.reg.home));
+        }
+        &self.node_config.1
+    }
+
+    /// Counts local agent steps that currently hold a concurrency slot: `StepState::Running` or
+    /// an in-flight `FlightKind::OpenStep`. `StepState::Done` is intentionally excluded because
+    /// finished step sessions stay alive for `on_fail` loop-backs until the run finishes.
+    fn active_local_agent_counts(&self) -> (usize, HashMap<PathBuf, usize>) {
+        let mut total = 0usize;
+        let mut per_run: HashMap<PathBuf, usize> = HashMap::new();
+        for (path, run) in &self.active {
+            let mut count = 0usize;
+            for (i, s) in run.steps.iter().enumerate() {
+                if is_agent_step(run, i) {
+                    if let StepState::Running { assignment, .. } = &s.state {
+                        if on_node(assignment).is_none() {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(flight) = self.in_flight.get(path) {
+                if let FlightKind::OpenStep(i, assignment) = &flight.kind {
+                    if *i < run.steps.len()
+                        && is_agent_step(run, *i)
+                        && on_node(assignment).is_none()
+                    {
+                        count += 1;
+                    }
+                }
+            }
+            if count > 0 {
+                total += count;
+                per_run.insert(path.clone(), count);
+            }
+        }
+        (total, per_run)
+    }
+
+    fn can_open_local_agent(&mut self, path: &Path, step: usize, assignment: &str) -> bool {
+        let (is_local_agent, run_cap) = match self.active.get(path) {
+            Some(r) if step < r.steps.len() => (
+                is_agent_step(r, step) && on_node(assignment).is_none(),
+                r.pipeline.max_concurrent_agents,
+            ),
+            _ => return true,
+        };
+        if !is_local_agent {
+            return true;
+        }
+        let node_cap = self.refresh_node_config().max_concurrent_agents;
+        if node_cap.is_none() && run_cap.is_none() {
+            return true;
+        }
+        let (total, per_run) = self.active_local_agent_counts();
+        node_cap.is_none_or(|cap| total < cap)
+            && run_cap.is_none_or(|cap| per_run.get(path).copied().unwrap_or(0) < cap)
+    }
+
+    fn drain_agent_wait_queue(&mut self) {
+        let n = self.agent_wait_queue.len();
+        for _ in 0..n {
+            let Some((path, step, assignment)) = self.agent_wait_queue.pop_front() else {
+                break;
+            };
+            let still_waiting = self.active.get(&path).is_some_and(|r| {
+                r.state == RunState::Running
+                    && step < r.steps.len()
+                    && matches!(
+                        &r.steps[step].state,
+                        StepState::Starting { assignment: a } if a == &assignment
+                    )
+            });
+            if !still_waiting {
+                continue;
+            }
+            if self.in_flight.contains_key(&path)
+                || !self.can_open_local_agent(&path, step, &assignment)
+            {
+                self.agent_wait_queue.push_back((path, step, assignment));
+                continue;
+            }
+            self.dispatch_actions(&path, vec![Action::OpenStep { step, assignment }]);
+        }
+    }
+
     fn clear_report(&self, path: &Path, step: usize) {
         if let Some(run) = self.active.get(path) {
             let dir = PathBuf::from(pipeline::run_dir(run));
@@ -1293,6 +1563,26 @@ impl Engine {
                     self.feed(path, hit);
                     return StartOutcome::Skipped;
                 }
+                // `Done::Stopped` issues it again
+                if self.stopping.contains(assignment) {
+                    return StartOutcome::Skipped;
+                }
+                if !self.can_open_local_agent(path, *step, assignment) {
+                    if !self
+                        .agent_wait_queue
+                        .iter()
+                        .any(|(p, s, a)| p == path && s == step && a == assignment)
+                    {
+                        self.agent_wait_queue.push_back((
+                            path.to_path_buf(),
+                            *step,
+                            assignment.clone(),
+                        ));
+                    }
+                    return StartOutcome::Skipped;
+                }
+                self.agent_wait_queue
+                    .retain(|(p, s, a)| !(p == path && s == step && a == assignment));
                 self.clear_report(path, *step);
                 self.note_cache_start(path, *step);
             }
@@ -1316,7 +1606,8 @@ impl Engine {
             ),
             Action::CreateStep { step, mut spec } => {
                 let dir = PathBuf::from(pipeline::run_dir(run));
-                let checks: Vec<(usize, bool)> = (0..step)
+                let mut synthesize_handoffs = Vec::new();
+                let checks: Vec<(usize, Option<bool>)> = (0..step)
                     .filter(|&j| {
                         matches!(
                             run.steps[j].state,
@@ -1328,29 +1619,70 @@ impl Engine {
                     })
                     .map(|j| {
                         let p = dir.join(format!("handoff-{}.md", run.pipeline.steps[j].id));
-                        (j, p.exists())
+                        let exists = p.exists();
+                        if !exists && pipeline::headless(run, j) && is_agent_step(run, j) {
+                            let prev_agent = run.steps[j].active_agent.as_deref().or_else(|| {
+                                match &run.pipeline.steps[j].kind {
+                                    StepKind::Agent { agent, .. } => Some(agent.as_str()),
+                                    StepKind::Role { role } => run
+                                        .roles
+                                        .iter()
+                                        .find(|r| r.id == *role || r.name == *role)
+                                        .map(|r| r.agent.as_str()),
+                                    _ => None,
+                                }
+                            });
+                            if prev_agent.is_some_and(|a| {
+                                uses_canonical_driver(&self.m, &run.workdir, a, true)
+                            }) {
+                                if let Some(from_a) = run.steps[j].state.assignment() {
+                                    let max_bytes =
+                                        run.pipeline.steps[step].handoff_max_bytes.unwrap_or(
+                                            protoagent_core::handoff::DEFAULT_HANDOFF_MAX_BYTES,
+                                        );
+                                    synthesize_handoffs.push((j, from_a.to_string(), p, max_bytes));
+                                    // Keep `None` until the worker synthesizes and re-renders prompt.
+                                    return (j, None);
+                                }
+                            }
+                        }
+                        (j, Some(exists))
                     })
                     .collect();
                 let changed = checks
                     .iter()
-                    .any(|&(j, exists)| run.steps[j].has_handoff != Some(exists));
+                    .any(|&(j, exists)| run.steps[j].has_handoff != exists);
                 if changed {
                     self.update(path, |r| {
                         for (j, exists) in checks {
-                            r.steps[j].has_handoff = Some(exists);
+                            r.steps[j].has_handoff = exists;
                         }
                     });
                 }
                 let Some(run) = self.active.get(path) else {
                     return StartOutcome::Skipped;
                 };
-                if spec.agent != "sh"
-                    && protoagent_core::agent::AgentKind::from_name(&spec.agent)
-                        .caps()
-                        .user_prompt
-                {
-                    spec.prompt = pipeline::render_prompt(run, step);
+                if spec.agent != "sh" {
+                    let caps = self
+                        .m
+                        .resolve_profile(&run.workdir, &spec.agent)
+                        .map(|p| p.kind().caps())
+                        .unwrap_or_else(|_| {
+                            protoagent_core::agent::AgentKind::from_name(&spec.agent).caps()
+                        });
+                    if run.headless
+                        && caps.headless
+                        && (pipeline::headless(run, step)
+                            || run.pipeline.steps[step].fallback_agent.as_deref()
+                                == Some(spec.agent.as_str()))
+                    {
+                        spec.headless = true;
+                    }
+                    if caps.user_prompt || spec.headless {
+                        spec.prompt = pipeline::render_prompt(run, step);
+                    }
                 }
+                let prompt_run = (!synthesize_handoffs.is_empty()).then(|| run.clone());
                 (
                     FlightKind::CreateStep(step),
                     StepJob::CreateStep(Box::new(CreateStepJob {
@@ -1373,15 +1705,16 @@ impl Engine {
                         },
                         remote: (run.pipeline.steps[step].node.clone())
                             .map(|node| (node, pipeline::hand_over(run, step))),
+                        synthesize_handoffs,
+                        prompt_run,
+                        active_agent: run.steps[step].active_agent.clone(),
+                        active_model: run.steps[step].active_model.clone(),
+                        exclude_assignments: run.steps[step].replaced_assignments.clone(),
                         spec,
                     })),
                 )
             }
             Action::OpenStep { step, assignment } => {
-                // `Done::Stopped` issues it again
-                if self.stopping.contains(&assignment) {
-                    return StartOutcome::Skipped;
-                }
                 let stale =
                     (run.replay_stale.contains(&assignment)).then(|| pipeline::headless(run, step));
                 if stale.is_some() && self.metering.contains(path) {
@@ -1429,6 +1762,33 @@ impl Engine {
                         file,
                         from,
                         reason,
+                    })),
+                )
+            }
+            Action::WritePortableHandoff {
+                step,
+                from_assignment,
+                from_step_id,
+                dest,
+                max_bytes,
+            } => {
+                let run_dir = PathBuf::from(pipeline::run_dir(run));
+                let exec_dir = if run.worktree.is_empty() {
+                    PathBuf::from(&run.workdir)
+                } else {
+                    PathBuf::from(&run.worktree)
+                };
+                (
+                    FlightKind::WritePortableHandoff(step, dest.clone()),
+                    StepJob::WritePortableHandoff(Box::new(WritePortableHandoffJob {
+                        path: path.to_path_buf(),
+                        gen,
+                        from_assignment,
+                        from_step_id,
+                        run_dir,
+                        exec_dir,
+                        dest: PathBuf::from(dest),
+                        max_bytes,
                     })),
                 )
             }
@@ -1482,7 +1842,8 @@ impl Engine {
             Done::Deleted(path) => {
                 self.deleting.remove(&path);
             }
-            Done::FeedbackWritten { path, gen, result } => {
+            Done::FeedbackWritten { path, gen, result }
+            | Done::PortableHandoffWritten { path, gen, result } => {
                 let Some(mut flight) = self.take_flight(&path, gen) else {
                     return;
                 };
@@ -1528,6 +1889,7 @@ impl Engine {
                 path,
                 gen,
                 step,
+                synth_results,
                 result,
             } => {
                 let Some(mut flight) = self.take_flight(&path, gen) else {
@@ -1541,6 +1903,11 @@ impl Engine {
                         }
                         if self.active.contains_key(&path) {
                             self.update(&path, |r| {
+                                for (prev_idx, ok) in synth_results {
+                                    if let Some(s) = r.steps.get_mut(prev_idx) {
+                                        s.has_handoff = Some(ok);
+                                    }
+                                }
                                 r.steps[step].state = StepState::Starting {
                                     assignment: assignment.clone(),
                                 }
@@ -1624,6 +1991,7 @@ impl Engine {
                 }
             }
         }
+        self.drain_agent_wait_queue();
     }
 
     fn take_flight(&mut self, path: &Path, gen: u64) -> Option<Flight> {
@@ -1686,6 +2054,8 @@ impl Engine {
             Some(r) => {
                 self.idle_track.remove(&path);
                 self.cache_starts.remove(&path);
+                self.handled_turn_errors.remove(&path);
+                self.agent_wait_queue.retain(|(p, _, _)| p != &path);
                 r
             }
             None => match read_run(&path) {
@@ -1698,6 +2068,7 @@ impl Engine {
         };
         self.settling.remove(&path);
         self.save_index();
+        self.drain_agent_wait_queue();
         self.deleting.insert(path.clone());
         if let Err(e) = self.cleanup.send(CleanupJob::Delete(Box::new(DeleteJob {
             path: path.clone(),
@@ -2274,5 +2645,139 @@ mod tests {
             }
         }
         assert_eq!(q.into_iter().collect::<Vec<_>>(), vec!["s1", "s2", "s3"]);
+    }
+
+    #[test]
+    fn max_concurrent_agents_counts_running_and_open_excludes_done_and_queues_fifo() {
+        let home = std::env::temp_dir().join(format!("pa-engine-conc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        // Stricter node config (1) overrides pipeline cap (3).
+        std::fs::write(
+            home.join("config.toml"),
+            "[pipeline]\nmax_concurrent_agents = 1\n",
+        )
+        .unwrap();
+        let m = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
+        let mut e = Engine::new(m);
+
+        let mk_run = |id: &str, state0: StepState, state1: StepState| -> Run {
+            let json = format!(
+                r#"{{
+                  "v": 1, "id": "{id}",
+                  "pipeline": {{
+                    "name": "p",
+                    "max_concurrent_agents": 3,
+                    "step": [
+                      {{"id": "a", "agent": "claude", "parallel": "g"}},
+                      {{"id": "sh", "run": "true", "parallel": "g"}}
+                    ]
+                  }},
+                  "roles": [], "workdir": "/p", "state": "running", "cursor": 0,
+                  "steps": [
+                    {{"attempt": 0, "state": "pending"}},
+                    {{"attempt": 0, "state": "pending"}}
+                  ],
+                  "history": [], "created_at": "2026-11-05T10:00:00Z"
+                }}"#
+            );
+            let mut r: Run = serde_json::from_str(&json).unwrap();
+            r.steps[0].state = state0;
+            r.steps[1].state = state1;
+            r
+        };
+
+        let p1 = home.join("r1.json");
+        let p2 = home.join("r2.json");
+        let p3 = home.join("r3.json");
+        e.active.insert(
+            p1.clone(),
+            mk_run(
+                "r1",
+                StepState::Done {
+                    assignment: Some("done-a".into()),
+                    ended_at: String::new(),
+                },
+                StepState::Pending,
+            ),
+        );
+        e.active.insert(
+            p2.clone(),
+            mk_run(
+                "r2",
+                StepState::Starting {
+                    assignment: "wait-a".into(),
+                },
+                StepState::Starting {
+                    assignment: "sh-2".into(),
+                },
+            ),
+        );
+        e.active.insert(
+            p3.clone(),
+            mk_run(
+                "r3",
+                StepState::Starting {
+                    assignment: "wait-b".into(),
+                },
+                StepState::Pending,
+            ),
+        );
+
+        // Done session in r1 does NOT consume a concurrency slot.
+        assert_eq!(e.active_local_agent_counts().0, 0);
+        assert!(e.can_open_local_agent(&p2, 0, "wait-a"));
+
+        // Mark r1 step 0 as Running -> fills node cap of 1.
+        e.active.get_mut(&p1).unwrap().steps[0].state = StepState::Running {
+            assignment: "run-a".into(),
+            since: String::new(),
+        };
+        assert_eq!(e.active_local_agent_counts().0, 1);
+        assert!(!e.can_open_local_agent(&p2, 0, "wait-a"));
+        // Shell step in r2 is NOT throttled.
+        assert!(e.can_open_local_agent(&p2, 1, "sh-2"));
+
+        // start_step_action queues r2 and r3 in FIFO order without blocking shell step.
+        assert!(matches!(
+            e.start_step_action(
+                &p2,
+                Action::OpenStep {
+                    step: 0,
+                    assignment: "wait-a".into(),
+                },
+                VecDeque::new(),
+            ),
+            StartOutcome::Skipped
+        ));
+        assert!(matches!(
+            e.start_step_action(
+                &p3,
+                Action::OpenStep {
+                    step: 0,
+                    assignment: "wait-b".into(),
+                },
+                VecDeque::new(),
+            ),
+            StartOutcome::Skipped
+        ));
+        assert_eq!(e.agent_wait_queue.len(), 2);
+        assert_eq!(e.agent_wait_queue[0].2, "wait-a");
+        assert_eq!(e.agent_wait_queue[1].2, "wait-b");
+
+        // Free r1 slot -> FIFO head `wait-a` is dispatched (enters in_flight as OpenStep) while `wait-b` stays queued.
+        e.active.get_mut(&p1).unwrap().steps[0].state = StepState::Done {
+            assignment: Some("run-a".into()),
+            ended_at: String::new(),
+        };
+        e.drain_agent_wait_queue();
+        assert_eq!(
+            e.in_flight.get(&p2).map(|f| &f.kind),
+            Some(&FlightKind::OpenStep(0, "wait-a".into()))
+        );
+        assert_eq!(e.active_local_agent_counts().0, 1);
+        assert_eq!(e.agent_wait_queue.len(), 1);
+        assert_eq!(e.agent_wait_queue[0].2, "wait-b");
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

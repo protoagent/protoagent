@@ -133,10 +133,46 @@ impl PortableHandoff {
     }
 }
 
+/// Extracts the final root-scope assistant deliverable text (after the last root-scope tool
+/// call), stripping `ThoughtDelta` reasoning and subagent scopes.
+pub fn extract_final_deliverable_text(events: &[CanonicalEnvelope]) -> String {
+    let mut deliverable = String::new();
+    for env in events {
+        match &env.event {
+            CanonicalEvent::TextDelta { text, .. } if env.scope_id.is_none() => {
+                deliverable.push_str(text);
+            }
+            CanonicalEvent::ToolCall { .. } if env.scope_id.is_none() => {
+                deliverable.clear();
+            }
+            _ => {}
+        }
+    }
+    deliverable.trim().to_string()
+}
+
+/// Parses canonical `protoagent_acp_v1` JSONL log bytes, skipping non-ACP and malformed lines.
+pub fn parse_canonical_log(raw: &[u8]) -> Vec<CanonicalEnvelope> {
+    let text = String::from_utf8_lossy(raw);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        if let Ok(env) = serde_json::from_str::<CanonicalEnvelope>(trimmed) {
+            if env.proto == "acp" {
+                out.push(env);
+            }
+        }
+    }
+    out
+}
+
 /// Builds a [`PortableHandoff`] from canonical events, stripping raw `ThoughtDelta` reasoning
 /// and enforcing `opts.max_bytes` via deterministic priority truncation (5 -> 4 -> 3 -> 2 -> 1).
 pub fn build_handoff(events: &[CanonicalEnvelope], opts: &HandoffOpts) -> PortableHandoff {
-    let mut deliverable = String::new();
+    let deliverable = extract_final_deliverable_text(events);
     let mut modified: BTreeSet<String> = BTreeSet::new();
     let mut last_failure: Option<String> = None;
     let mut blob_refs: Vec<BlobRef> = Vec::new();
@@ -154,11 +190,6 @@ pub fn build_handoff(events: &[CanonicalEnvelope], opts: &HandoffOpts) -> Portab
                 }
                 blob_refs.extend(attachments.iter().cloned());
             }
-            CanonicalEvent::TextDelta { text, .. } => {
-                if env.scope_id.is_none() {
-                    deliverable.push_str(text);
-                }
-            }
             CanonicalEvent::ToolCall {
                 kind,
                 locations,
@@ -166,11 +197,6 @@ pub fn build_handoff(events: &[CanonicalEnvelope], opts: &HandoffOpts) -> Portab
                 patch_blob,
                 ..
             } => {
-                // Deliverable is root-scope assistant text emitted strictly after the last
-                // root-scope tool call; subagent scopes never mix into or clear it.
-                if env.scope_id.is_none() {
-                    deliverable.clear();
-                }
                 let lower_kind = kind.to_ascii_lowercase();
                 if patch.is_some()
                     || patch_blob.is_some()
@@ -245,7 +271,7 @@ pub fn build_handoff(events: &[CanonicalEnvelope], opts: &HandoffOpts) -> Portab
     let mut h = PortableHandoff {
         goal,
         constraints: opts.constraints.clone(),
-        deliverable: deliverable.trim().to_string(),
+        deliverable,
         modified_files: modified.into_iter().collect(),
         git_status_short,
         git_diff_stat: opts
@@ -367,6 +393,11 @@ fn enforce_max_bytes(h: &mut PortableHandoff, max_bytes: usize) {
         h.truncated = true;
     }
     shrink_string_field(h, |x| &mut x.goal, max_bytes);
+    if h.render().len() > max_bytes {
+        h.deliverable.clear();
+        h.goal.clear();
+        h.truncated = true;
+    }
 }
 
 #[cfg(test)]
@@ -512,5 +543,46 @@ mod tests {
         assert!(!handoff.render().contains("SUBAGENT_NOISE"));
         assert!(handoff.modified_files.contains(&"src/new.rs".into()));
         assert!(!handoff.modified_files.iter().any(|f| f.contains(" -> ")));
+    }
+
+    #[test]
+    fn parse_canonical_log_and_build_from_log_skip_noise_and_respect_tiny_utf8_budget() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"not json\n{\"proto\":\"other\",\"event\":\"text_delta\"}\n");
+        for env in [
+            CanonicalEnvelope::acp(
+                1,
+                None,
+                CanonicalEvent::ThoughtDelta {
+                    text: "HIDDEN_REASONING".into(),
+                    message_id: None,
+                },
+            ),
+            CanonicalEnvelope::acp(
+                2,
+                None,
+                CanonicalEvent::TextDelta {
+                    text: "café summary 😀".repeat(20),
+                    message_id: None,
+                },
+            ),
+        ] {
+            serde_json::to_writer(&mut raw, &env).unwrap();
+            raw.push(b'\n');
+        }
+        let parsed = parse_canonical_log(&raw);
+        assert_eq!(parsed.len(), 2);
+        let h = build_handoff(
+            &parsed,
+            &HandoffOpts {
+                max_bytes: 16,
+                goal: "日本語のゴール".repeat(5),
+                ..HandoffOpts::default()
+            },
+        );
+        let rendered = h.render();
+        assert!(rendered.len() <= 16, "rendered={} bytes", rendered.len());
+        assert!(!rendered.contains("HIDDEN_REASONING"));
+        assert!(h.truncated);
     }
 }

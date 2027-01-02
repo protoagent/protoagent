@@ -1050,9 +1050,18 @@ impl DriverRuntime {
             log.flush();
             session.hub.broadcast_output(&buf);
         }
-        if session.on_turn(Event::TurnEnd("write_refused".into())) {
-            reg.notify();
+        let _ = session.on_turn(Event::TurnEnd("write_refused".into()));
+        {
+            let mut outcome = session.last_turn_outcome.lock().unwrap();
+            outcome.seq = outcome.seq.saturating_add(1);
+            outcome.stop_reason = "write_refused".into();
+            outcome.error = match &turn_end.event {
+                CanonicalEvent::TurnEnd { error, .. } => error.clone(),
+                _ => None,
+            };
+            outcome.error_kind = Some(TurnErrorKind::ProtocolFatal);
         }
+        reg.notify();
         if self.recovery.in_progress_turn {
             self.recovery.in_progress_turn = false;
             *session.turn_recovery.lock().unwrap() = self.recovery.clone();
@@ -1521,9 +1530,17 @@ impl DriverRuntime {
                         self.evaluate_events(&mut batch, &mut eval);
                         batch.append(&mut eval.synthetic_events);
                         self.coalesced_buf = batch;
-                        self.commit_burst(session, ts_ms, eval.flush_log);
+                        if self.commit_burst(session, ts_ms, eval.flush_log) {
+                            reg.notify();
+                        }
                         batch = Vec::new();
                         eval.flush_log = false;
+                    }
+                    if matches!(sig, TurnSignal::Started) {
+                        let mut outcome = session.last_turn_outcome.lock().unwrap();
+                        outcome.stop_reason.clear();
+                        outcome.error = None;
+                        outcome.error_kind = None;
                     }
                     self.apply_turn_signal(&sig, &mut eval.recovery_dirty);
                     turn_signals.push(sig);
@@ -1536,7 +1553,9 @@ impl DriverRuntime {
             self.evaluate_events(&mut batch, &mut eval);
             batch.append(&mut eval.synthetic_events);
             self.coalesced_buf = batch;
-            self.commit_burst(session, ts_ms, eval.flush_log);
+            if self.commit_burst(session, ts_ms, eval.flush_log) {
+                reg.notify();
+            }
         }
         if eval.flush_wire {
             self.submit_wire_flush(Vec::new());
@@ -1945,6 +1964,12 @@ impl DriverRuntime {
                                     reg,
                                     assign_lock,
                                 );
+                                if matches!(sig, TurnSignal::Started) {
+                                    let mut outcome = session.last_turn_outcome.lock().unwrap();
+                                    outcome.stop_reason.clear();
+                                    outcome.error = None;
+                                    outcome.error_kind = None;
+                                }
                                 self.apply_turn_signal(&sig, &mut recovery_dirty);
                                 turn_signals.push(sig);
                             } else {
@@ -1975,6 +2000,22 @@ impl DriverRuntime {
                                 flush_log = eval.flush_log;
                                 flush_wire = eval.flush_wire;
                                 pass_events.extend(batch);
+                            }
+                            if matches!(sig, TurnSignal::Started) {
+                                if !synthetic_events.is_empty() {
+                                    pass_events.append(&mut synthetic_events);
+                                }
+                                if !pass_events.is_empty() {
+                                    self.coalesced_buf = std::mem::take(&mut pass_events);
+                                    if self.commit_burst(session, ts_ms, flush_log) {
+                                        reg.notify();
+                                    }
+                                    flush_log = false;
+                                }
+                                let mut outcome = session.last_turn_outcome.lock().unwrap();
+                                outcome.stop_reason.clear();
+                                outcome.error = None;
+                                outcome.error_kind = None;
                             }
                             self.apply_turn_signal(&sig, &mut recovery_dirty);
                             turn_signals.push(sig);
@@ -2009,7 +2050,9 @@ impl DriverRuntime {
                                 flush_wire = eval.flush_wire;
                                 pass_events.extend(batch);
                                 self.coalesced_buf = std::mem::take(&mut pass_events);
-                                self.commit_burst(session, ts_ms, flush_log);
+                                if self.commit_burst(session, ts_ms, flush_log) {
+                                    reg.notify();
+                                }
                                 flush_log = false;
                             }
                         }
@@ -2202,13 +2245,15 @@ impl DriverRuntime {
             }
             // Flush this pass's events before re-running guards on follow-up actions so guards
             // never re-evaluate the same PermissionRequest or ToolUpdate twice.
-            self.commit_burst(session, ts_ms, flush_log);
+            if self.commit_burst(session, ts_ms, flush_log) {
+                reg.notify();
+            }
             flush_log = false;
         }
 
         // Commit any remaining coalesced events in one log lock.
-        if !self.coalesced_buf.is_empty() {
-            self.commit_burst(session, ts_ms, flush_log);
+        if !self.coalesced_buf.is_empty() && self.commit_burst(session, ts_ms, flush_log) {
+            reg.notify();
         }
 
         if flush_wire {
@@ -2375,9 +2420,10 @@ impl DriverRuntime {
     /// Serializes coalesced envelopes into `self.scratch` and commits log append, optional
     /// page-cache flush, direct in-memory `Feed::apply_event`, and hub broadcast under one
     /// `session.log` lock acquisition (zero double JSON parse, zero `fsync`).
-    fn commit_burst(&mut self, session: &Arc<Session>, ts_ms: u64, flush_log: bool) {
+    /// Returns `true` when `session.last_turn_outcome.seq` advanced and the engine should wake.
+    fn commit_burst(&mut self, session: &Arc<Session>, ts_ms: u64, flush_log: bool) -> bool {
         if self.coalesced_buf.is_empty() {
-            return;
+            return false;
         }
         self.scratch.clear();
         for (scope_id, event) in &self.coalesced_buf {
@@ -2392,6 +2438,16 @@ impl DriverRuntime {
                 self.scratch.push(b'\n');
             }
         }
+
+        let burst_has_auth_turn_end = self.coalesced_buf.iter().any(|(_, ev)| {
+            matches!(
+                ev,
+                CanonicalEvent::TurnEnd {
+                    error_kind: Some(TurnErrorKind::Auth),
+                    ..
+                }
+            )
+        });
 
         {
             let mut log = session.log.lock().unwrap();
@@ -2422,10 +2478,70 @@ impl DriverRuntime {
             }
         }
 
+        // Update `last_turn_outcome` strictly outside `session.log`, `session.feed`, and `session.turn`.
+        let mut notify_engine = false;
+        let has_outcome_event = self.coalesced_buf.iter().any(|(_, ev)| {
+            matches!(
+                ev,
+                CanonicalEvent::Init { .. }
+                    | CanonicalEvent::AuthRequired { .. }
+                    | CanonicalEvent::Notice { .. }
+                    | CanonicalEvent::TurnEnd { .. }
+            )
+        });
+        if has_outcome_event {
+            let mut outcome = session.last_turn_outcome.lock().unwrap();
+            for (_, event) in &self.coalesced_buf {
+                match event {
+                    CanonicalEvent::Init { capabilities, .. } => {
+                        outcome.can_compact = capabilities.can_compact;
+                    }
+                    CanonicalEvent::AuthRequired { message, .. } => {
+                        if !burst_has_auth_turn_end {
+                            outcome.seq = outcome.seq.saturating_add(1);
+                            outcome.stop_reason = "auth_required".into();
+                            outcome.error = Some(message.clone());
+                            outcome.error_kind = Some(TurnErrorKind::Auth);
+                            notify_engine = true;
+                        }
+                    }
+                    CanonicalEvent::Notice { severity, message }
+                        if severity == "internal" && message == "auth_resolved" =>
+                    {
+                        if outcome.error_kind == Some(TurnErrorKind::Auth) {
+                            outcome.error_kind = None;
+                            outcome.error = None;
+                            outcome.stop_reason.clear();
+                        }
+                    }
+                    CanonicalEvent::TurnEnd {
+                        stop_reason,
+                        error,
+                        error_kind,
+                        ..
+                    } => {
+                        let preserve_terminal = matches!(
+                            outcome.error_kind,
+                            Some(TurnErrorKind::LoopAborted | TurnErrorKind::BudgetExceeded)
+                        );
+                        if !preserve_terminal {
+                            outcome.seq = outcome.seq.saturating_add(1);
+                            outcome.stop_reason = stop_reason.clone();
+                            outcome.error = error.clone();
+                            outcome.error_kind = error_kind.clone();
+                            notify_engine = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         self.coalesced_buf.clear();
         if self.scratch.capacity() > 64 * 1024 {
             self.scratch.shrink_to(16 * 1024);
         }
+        notify_engine
     }
 }
 
@@ -5080,6 +5196,81 @@ for line in sys.stdin:
             "{solo_len}:SOLO:SSSSSSS::END!\n12:NONCTRL:SOL\n:L:SOL\n12:CMD:PROMPT2\n:OMPT2\n"
         );
         assert_eq!(received2, expected2, "solo drain writes must stay FIFO");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn last_turn_outcome_preserves_same_burst_error_and_terminal_kinds() {
+        let home = std::env::temp_dir().join(format!("pa-rt-outcome-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let mut t = make_runtime(&home, None, PolicyContext::default());
+        let assign = AssignLocks::default();
+
+        // Same-burst Started -> TurnEnd(Auth) -> Ended must keep error_kind=Auth (not wiped).
+        t.rt.actions_buf.extend([
+            DriverAction::Turn(TurnSignal::Started),
+            DriverAction::EmitFeed {
+                scope_id: None,
+                event: CanonicalEvent::TurnEnd {
+                    stop_reason: "auth_required".into(),
+                    error: Some("login".into()),
+                    error_kind: Some(TurnErrorKind::Auth),
+                    usage: None,
+                },
+            },
+            DriverAction::Turn(TurnSignal::Ended {
+                stop_reason: "auth_required".into(),
+            }),
+        ]);
+        t.rt.process_actions(&t.session, &t.reg, &assign);
+        assert_eq!(
+            t.session.last_turn_outcome().error_kind,
+            Some(TurnErrorKind::Auth)
+        );
+
+        // LoopAborted and BudgetExceeded survive follow-up TurnEnd with stop_reason="error" or
+        // "end_turn", then clear on the next TurnSignal::Started.
+        for (term_kind, followup_stop) in [
+            (TurnErrorKind::LoopAborted, "error"),
+            (TurnErrorKind::BudgetExceeded, "end_turn"),
+        ] {
+            t.rt.actions_buf
+                .push(DriverAction::Turn(TurnSignal::Started));
+            t.rt.process_actions(&t.session, &t.reg, &assign);
+            assert_eq!(t.session.last_turn_outcome().error_kind, None);
+
+            t.rt.actions_buf.push(DriverAction::EmitFeed {
+                scope_id: None,
+                event: CanonicalEvent::TurnEnd {
+                    stop_reason: "aborted".into(),
+                    error: Some("terminal".into()),
+                    error_kind: Some(term_kind.clone()),
+                    usage: None,
+                },
+            });
+            t.rt.process_actions(&t.session, &t.reg, &assign);
+            assert_eq!(
+                t.session.last_turn_outcome().error_kind,
+                Some(term_kind.clone())
+            );
+
+            t.rt.actions_buf.push(DriverAction::EmitFeed {
+                scope_id: None,
+                event: CanonicalEvent::TurnEnd {
+                    stop_reason: followup_stop.into(),
+                    error: Some("cancelled".into()),
+                    error_kind: Some(TurnErrorKind::Cancelled),
+                    usage: None,
+                },
+            });
+            t.rt.process_actions(&t.session, &t.reg, &assign);
+            assert_eq!(
+                t.session.last_turn_outcome().error_kind,
+                Some(term_kind),
+                "follow-up {followup_stop} must not overwrite terminal error_kind"
+            );
+        }
         let _ = std::fs::remove_dir_all(&home);
     }
 }

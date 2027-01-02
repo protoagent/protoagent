@@ -48,6 +48,27 @@ pub struct SessionCapabilities {
     pub has_approval_gate: bool,
     #[serde(default)]
     pub can_compact: bool,
+    #[serde(default)]
+    pub mcp_http: bool,
+    #[serde(default)]
+    pub mcp_sse: bool,
+}
+
+impl SessionCapabilities {
+    /// Strict allowlist check for whether an MCP transport is supported by this session.
+    ///
+    /// Returns `false` whenever `drops_mcp_servers` is true or `transport` is unknown.
+    pub fn supports_mcp_transport(&self, transport: &str, drops_mcp_servers: bool) -> bool {
+        if drops_mcp_servers {
+            return false;
+        }
+        match transport {
+            "stdio" => true,
+            "http" => self.mcp_http,
+            "sse" => self.mcp_sse,
+            _ => false,
+        }
+    }
 }
 
 /// Whether a [`TokenUsage`] report represents a single-turn delta or a running session total.
@@ -1456,5 +1477,29 @@ mod tests {
         };
         assert_eq!(usage.cache_hit_ratio(), Some(0.6));
         assert_eq!(usage.context_fill_ratio(), Some(0.4));
+    }
+
+    #[test]
+    fn session_capabilities_mcp_transport_allowlist_and_defaults() {
+        let legacy: SessionCapabilities =
+            serde_json::from_str(r#"{"can_compact":true}"#).expect("legacy caps");
+        assert!(legacy.can_compact);
+        assert!(!legacy.mcp_http);
+        assert!(!legacy.mcp_sse);
+        assert!(legacy.supports_mcp_transport("stdio", false));
+        assert!(!legacy.supports_mcp_transport("stdio", true));
+        assert!(!legacy.supports_mcp_transport("http", false));
+        assert!(!legacy.supports_mcp_transport("sse", false));
+        assert!(!legacy.supports_mcp_transport("ws", false));
+
+        let caps = SessionCapabilities {
+            mcp_http: true,
+            mcp_sse: false,
+            ..Default::default()
+        };
+        assert!(caps.supports_mcp_transport("http", false));
+        assert!(!caps.supports_mcp_transport("http", true));
+        assert!(!caps.supports_mcp_transport("sse", false));
+        assert!(!caps.supports_mcp_transport("HTTP", false));
     }
 }

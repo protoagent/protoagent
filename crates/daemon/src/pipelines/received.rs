@@ -228,6 +228,7 @@ impl Manager {
             verdict: step.verdict.clone().map(|v| HandoffVerdict {
                 ok: v.ok,
                 findings: v.findings,
+                deliverables: v.deliverables,
             }),
             cost_usd: step.spend.cost_usd,
             input: step.spend.input,
