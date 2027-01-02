@@ -383,10 +383,31 @@ resume = ""
 kind = "none"
 "#;
 
+/// Pi Coding Agent (`@earendil-works/pi-coding-agent`, custom JSONL RPC over `--mode rpc`).
+pub const PI_TOML: &str = r#"
+name = "pi"
+description = "Pi Coding Agent (RPC)"
+family = "acp"
+launch = "pi"
+resume = "pi --session {session_id}"
+sandbox_writable = [".pi"]
+sandbox_env = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"]
+
+[detect]
+kind = "none"
+
+[acp]
+args = ["--mode", "rpc"]
+transport = "pi-rpc"
+auth_hint = "export ANTHROPIC_API_KEY or OPENAI_API_KEY"
+enable_fs_callbacks = false
+enable_terminal_callbacks = false
+"#;
+
 /// Profiles that exist without any `agents.d` file.
-pub const BUILTIN: [&str; 15] = [
+pub const BUILTIN: [&str; 16] = [
     "claude", "agy", "codex", "opencode", "gemini", "kimi", "cursor", "cline", "vibe", "goose",
-    "copilot", "auggie", "qwen", "shell", "sh",
+    "copilot", "auggie", "qwen", "pi", "shell", "sh",
 ];
 
 /// Whether a user may pick this profile for a session or a role: `sh` only runs pipeline steps.
@@ -425,6 +446,7 @@ impl Profile {
             "copilot" => COPILOT_TOML,
             "auggie" => AUGGIE_TOML,
             "qwen" => QWEN_TOML,
+            "pi" => PI_TOML,
             "shell" => SHELL_TOML,
             "sh" => SH_TOML,
             _ => return None,
@@ -893,7 +915,7 @@ kind = "none"
     #[test]
     fn generic_acp_profiles_match_dossiers_and_defaults() {
         let generic = ["cline", "vibe", "goose", "copilot", "auggie", "qwen"];
-        assert_eq!(BUILTIN.len(), 15);
+        assert_eq!(BUILTIN.len(), 16);
         for name in generic {
             assert!(BUILTIN.contains(&name), "{name} missing from BUILTIN");
             let prof = Profile::builtin(name).expect("builtin generic ACP profile");
@@ -1022,5 +1044,31 @@ kind = "none"
             qwen_acp.supported_mcp_transports.as_deref(),
             Some(&["stdio".to_string(), "http".to_string(), "sse".to_string()][..])
         );
+    }
+
+    #[test]
+    fn pi_profile_uses_pi_rpc_transport_and_strict_defaults() {
+        assert!(BUILTIN.contains(&"pi"));
+        let pi = Profile::builtin("pi").expect("builtin pi profile");
+        pi.validate().expect("pi profile validates");
+        assert_eq!(pi.family, Some(crate::agent::AgentKind::Acp));
+        assert!(pickable(&pi));
+        assert_eq!(pi.launch, "pi");
+        assert_eq!(pi.resume_cmd("sess-123"), "pi --session 'sess-123'");
+        assert_eq!(pi.sandbox_writable, vec![".pi"]);
+        assert_eq!(
+            pi.sandbox_env,
+            vec!["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"]
+        );
+        let acp = pi.acp.as_ref().expect("pi acp config present");
+        assert_eq!(
+            acp.transport,
+            protoagent_protocol::agent::HeadlessTransport::PiRpc
+        );
+        assert_eq!(acp.args, vec!["--mode", "rpc"]);
+        assert!(!acp.enable_fs_callbacks);
+        assert!(!acp.enable_terminal_callbacks);
+        assert!(!acp.multiplex);
+        assert!(acp.auth_hint.is_some());
     }
 }

@@ -51,7 +51,7 @@ read `Store` and mutate via `core::client::daemon`.
 ## Agent profiles (TOML, layers)
 
 ```
-builtin (in binary: claude, agy, codex, opencode, gemini, kimi, cursor, cline, vibe, goose, copilot, auggie, qwen, shell, sh)
+builtin (in binary: claude, agy, codex, opencode, gemini, kimi, cursor, cline, vibe, goose, copilot, auggie, qwen, pi, shell, sh)
   ← ~/.protoagent/agents.d/*.toml
   ← <dir>/.protoagent/agents.d/*.toml
 ```
@@ -89,7 +89,14 @@ PTY hooks intentionally omitted because `CLINE_HOOKS_DIR` is unread in `3.0.77`)
 (`vibe-acp`, `handshake_timeout_ms = 15000`, `stdio`/`http` MCP), `goose` (`goose-acp`,
 `-32603` + `GOOSE_PROVIDER` auth matcher, `stdio`/`http` MCP), `copilot` (`copilot --acp`,
 `_session/steering`, `github.com/copilot` event opt-in), `auggie` (`auggie --acp`), and `qwen`
-(`qwen --acp` flag, `qwen.structuredQuestions` client meta).
+(`qwen --acp` flag, `qwen.structuredQuestions` client meta). `pi` (`@earendil-works/pi-coding-agent`,
+`pi --mode rpc`, `transport = "pi-rpc"`, `family = "acp"`, `enable_fs_callbacks = false`,
+`enable_terminal_callbacks = false`, `multiplex` rejected by `SharedServerPool`) uses strict LF-only
+framing, resumes stored sessions via `--session <id>` (PTY `resume = "pi --session {session_id}"`)
+and verifies `get_state` `sessionId` against `resume_id`, treats `agent_settled` (not `agent_end`) as
+the end-of-turn boundary, advertises `has_approval_gate = false`, and maps `extension_ui_request`
+dialogs (`confirm`, `select`, `input`, `editor`) to fail-closed `PermissionRequest` /
+`ElicitationRequest` replies.
 
 Merge semantics: the home layer replaces a profile with the same name completely (or adds a
 new one). The project layer (untrusted repository) cannot override commands of a known

@@ -8,6 +8,7 @@ pub mod acp;
 pub mod codex_rpc;
 pub mod common;
 pub mod guard;
+pub mod pi_rpc;
 
 use crate::acp::{AcpProfileCfg, TurnRecoveryState};
 use protoagent_protocol::agent::HeadlessTransport;
@@ -168,38 +169,6 @@ pub trait SessionDriver: Send {
     fn on_shutdown(&mut self, out: &mut Vec<DriverAction>);
 }
 
-/// Fallback driver for transports not yet implemented (`PiRpc`).
-struct UnimplementedTransportDriver {
-    transport: HeadlessTransport,
-    notified: bool,
-}
-
-impl SessionDriver for UnimplementedTransportDriver {
-    fn on_start(&mut self, _ctx: &StartContext, out: &mut Vec<DriverAction>) {
-        if !self.notified {
-            self.notified = true;
-            out.push(DriverAction::EmitFeed {
-                scope_id: None,
-                event: CanonicalEvent::Notice {
-                    severity: "warning".into(),
-                    message: format!(
-                        "transport {:?} driver is not implemented yet",
-                        self.transport
-                    ),
-                },
-            });
-        }
-    }
-
-    fn on_stdout(&mut self, _chunk: &[u8], _out: &mut Vec<DriverAction>) {}
-    fn on_tick(&mut self, _now_ms: u64, _out: &mut Vec<DriverAction>) {}
-    fn on_command(&mut self, _cmd: DriverCommand, _out: &mut Vec<DriverAction>) {}
-    fn on_host_reply(&mut self, _reply: HostReply, _out: &mut Vec<DriverAction>) {}
-    fn on_shutdown(&mut self, out: &mut Vec<DriverAction>) {
-        out.push(DriverAction::CloseStdin);
-    }
-}
-
 /// Whether the Sans-I/O driver for `transport` implements [`StartContext::fork_from`].
 pub const fn driver_supports_fork(transport: HeadlessTransport) -> bool {
     matches!(transport, HeadlessTransport::CodexAppServer)
@@ -212,10 +181,7 @@ pub fn create_driver(transport: HeadlessTransport, cfg: &AcpProfileCfg) -> Box<d
         HeadlessTransport::CodexAppServer => {
             Box::new(codex_rpc::CodexAppServerDriver::new(cfg.clone()))
         }
-        HeadlessTransport::PiRpc => Box::new(UnimplementedTransportDriver {
-            transport,
-            notified: false,
-        }),
+        HeadlessTransport::PiRpc => Box::new(pi_rpc::PiRpcDriver::new(cfg.clone())),
         HeadlessTransport::StreamJson => {
             unreachable!("stream-json uses legacy passthrough, not SessionDriver")
         }

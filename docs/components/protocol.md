@@ -145,6 +145,12 @@ Wave 0A adds frozen v1 canonical wire DTOs directly in `protoagent-protocol` (`A
   `protoagent_acp_v1` events for `codex app-server --listen stdio://`. Note the verified wire
   quirk: `codex app-server` omits `"jsonrpc": "2.0"` on all messages, so outbound frames omit it
   and inbound decoding accepts frames with or without `"jsonrpc"`.
+- `PiRpcDriver` (`crates/core/src/driver/pi_rpc.rs`) emits the same canonical `protoagent_acp_v1`
+  events for `pi --mode rpc`: strict LF-only framing (`U+2028`/`U+2029` preserved), `get_state`
+  handshake followed by `get_available_models` and `get_commands`, `agent_settled` turn boundary
+  (unless `prompt` returns `disposition: "handled"`), `has_approval_gate = false`, and
+  `extension_ui_request` / `extension_ui_response` bridging with `WireRing` redaction of
+  `extension_ui_response.value` and `extension_ui_request.prefill`.
 
 ### Semantic Session Control (`cap::SEMANTIC_CONTROL`)
 

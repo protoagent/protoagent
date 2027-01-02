@@ -3929,6 +3929,10 @@ impl SharedServerPool {
         sandbox: Option<&SandboxPolicy>,
         opts: AcquireOpts,
     ) -> anyhow::Result<(SharedServerHandle, Arc<SharedPeerControl>)> {
+        anyhow::ensure!(
+            key.transport != HeadlessTransport::PiRpc,
+            "multiplexing is not supported for pi-rpc transport"
+        );
         let _spawn_guard = self.spawn_lock.lock().unwrap();
         let seq = self.next_peer_seq.fetch_add(1, Ordering::Relaxed);
         let inbox = Arc::new(PeerInbox::new());
@@ -5864,30 +5868,27 @@ sys.exit(0)
     #[test]
     fn shared_server_init_inflight_timeout_and_detach_retire_dead_server() {
         let dir = temp_dir("init-timeout");
-        let counter_file = dir.join("run_count.txt");
+        let mode_file = dir.join("mode.txt");
         let script = dir.join("hang_then_ok.py");
         let code = r#"#!/usr/bin/env python3
 import json, os, sys, time
-counter_file = sys.argv[1]
-n = 0
-if os.path.exists(counter_file):
-    n = int(open(counter_file).read().strip() or "0")
-n += 1
-open(counter_file, "w").write(str(n))
+mode_file = sys.argv[1]
+mode = open(mode_file).read().strip() if os.path.exists(mode_file) else "hang"
 for line in sys.stdin:
     msg = json.loads(line)
     if msg.get("method") == "initialize":
-        if n <= 2:
+        if mode != "ok":
             time.sleep(60)
         else:
-            sys.stdout.write(json.dumps({"id": msg["id"], "result": {"run": n}}) + "\n")
+            sys.stdout.write(json.dumps({"id": msg["id"], "result": {"run": 3, "pid": os.getpid()}}) + "\n")
             sys.stdout.flush()
 "#;
         std::fs::write(&script, code).unwrap();
         let mut perms = std::fs::metadata(&script).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&script, perms).unwrap();
-        let cmd = format!("python3 {} {}", script.display(), counter_file.display());
+        std::fs::write(&mode_file, "hang").unwrap();
+        let cmd = format!("exec python3 {} {}", script.display(), mode_file.display());
         let mgr = start_test_manager(&dir);
         let pool = SharedServerPool::new(mgr.reg.clone());
         let key = MultiplexKey {
@@ -5963,7 +5964,8 @@ for line in sys.stdin:
             std::thread::sleep(Duration::from_millis(15));
         }
 
-        // Run #3: spawns fresh PID #3 and succeeds immediately.
+        // Run #3: switch mode to "ok", spawn fresh PID #3, and succeed immediately.
+        std::fs::write(&mode_file, "ok").unwrap();
         let (p3, _c3) = pool
             .acquire_with_opts(
                 key,
@@ -5979,6 +5981,11 @@ for line in sys.stdin:
             .unwrap();
         assert_ne!(
             p3.pid(),
+            pid1,
+            "detached InFlight server must not be reused"
+        );
+        assert_ne!(
+            p3.pid(),
             pid2,
             "timed-out InFlight server must not be reused"
         );
@@ -5987,8 +5994,9 @@ for line in sys.stdin:
             true,
         )
         .unwrap();
-        let ok = read_json_lines(&p3, Duration::from_secs(3));
+        let ok = read_json_lines(&p3, Duration::from_secs(5));
         assert_eq!(ok[0]["result"]["run"], 3);
+        assert_eq!(ok[0]["result"]["pid"].as_i64(), Some(p3.pid() as i64));
 
         pool.shutdown_and_join();
         drop(mgr);
@@ -7306,6 +7314,36 @@ for line in sys.stdin:
         );
         assert!(b_buf.is_empty(), "flushed frames must never leak to B");
 
+        pool.shutdown_and_join();
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_server_pool_rejects_pi_rpc_transport() {
+        let dir = temp_dir("mux-reject-pi");
+        let mgr = crate::manager::Manager::new(dir.clone(), std::process::id() as i32);
+        let pool = SharedServerPool::new(mgr.reg.clone());
+        let key = MultiplexKey {
+            profile: "pi".into(),
+            transport: HeadlessTransport::PiRpc,
+            command: "pi --mode rpc".into(),
+            cwd: dir.clone(),
+            read_only_workdir: false,
+            sandbox_policy_hash: hash_sandbox_policy(None, &[], &[], &[], &[]),
+            env_hash: hash_env(&BTreeMap::new()),
+        };
+        let err = pool
+            .acquire(
+                key,
+                "pi --mode rpc",
+                dir.to_str().unwrap(),
+                &BTreeMap::new(),
+                None,
+            )
+            .err()
+            .expect("PiRpc must be rejected by SharedServerPool");
+        assert!(err.to_string().contains("pi-rpc"), "unexpected err: {err}");
         pool.shutdown_and_join();
         drop(mgr);
         let _ = std::fs::remove_dir_all(&dir);

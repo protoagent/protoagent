@@ -11,6 +11,7 @@ use protoagent_core::driver::common::{
     LINE_SHRINK_TARGET,
 };
 use protoagent_core::driver::guard::{classify_turn_error, LoopDetector, LoopVerdict};
+use protoagent_core::driver::pi_rpc::PiRpcDriver;
 use protoagent_core::driver::{
     DriverAction, DriverCommand, DriverError, HostReply, SessionDriver, StartContext,
 };
@@ -194,6 +195,82 @@ fn all_13_cli_fixtures_conform_offline() {
                     fx["get_state_response"]["response"]["success"].as_bool(),
                     Some(true)
                 );
+
+                let mut drv = PiRpcDriver::new(AcpProfileCfg::default());
+                let mut out = Vec::new();
+                drv.on_start(
+                    &StartContext {
+                        cwd: PathBuf::from("/tmp/repo"),
+                        now_ms: 1000,
+                        ..StartContext::default()
+                    },
+                    &mut out,
+                );
+                let get_state_id = out
+                    .iter()
+                    .find_map(|a| match a {
+                        DriverAction::WriteStdin { bytes, .. } => {
+                            let v: Value = serde_json::from_slice(bytes).ok()?;
+                            (v["type"] == "get_state").then(|| v["id"].clone())
+                        }
+                        _ => None,
+                    })
+                    .expect("pi driver must emit get_state");
+                let mut state_resp = fx["get_state_response"]["response"].clone();
+                state_resp["id"] = get_state_id;
+                out.clear();
+                let mut line = serde_json::to_vec(&state_resp).expect("serialize get_state");
+                line.push(b'\n');
+                drv.on_stdout(&line, &mut out);
+                assert!(out.iter().any(|a| matches!(
+                    a,
+                    DriverAction::SessionId(sid) if sid == "sess-fixture-pi-001"
+                )));
+                assert!(out.iter().any(|a| matches!(
+                    a,
+                    DriverAction::EmitFeed {
+                        event: CanonicalEvent::Init { agent_name, capabilities, .. },
+                        ..
+                    } if agent_name == "pi" && !capabilities.has_approval_gate
+                )));
+                let models_id = out
+                    .iter()
+                    .find_map(|a| match a {
+                        DriverAction::WriteStdin { bytes, .. } => {
+                            let v: Value = serde_json::from_slice(bytes).ok()?;
+                            (v["type"] == "get_available_models").then(|| v["id"].clone())
+                        }
+                        _ => None,
+                    })
+                    .expect("pi driver must request get_available_models");
+                let commands_id = out
+                    .iter()
+                    .find_map(|a| match a {
+                        DriverAction::WriteStdin { bytes, .. } => {
+                            let v: Value = serde_json::from_slice(bytes).ok()?;
+                            (v["type"] == "get_commands").then(|| v["id"].clone())
+                        }
+                        _ => None,
+                    })
+                    .expect("pi driver must request get_commands");
+                let mut models_resp = fx["get_available_models_response"]["response"].clone();
+                models_resp["id"] = models_id;
+                let mut cmds_resp = fx["get_commands_response"]["response"].clone();
+                cmds_resp["id"] = commands_id;
+                out.clear();
+                for resp in [models_resp, cmds_resp] {
+                    let mut b = serde_json::to_vec(&resp).expect("serialize pi probe response");
+                    b.push(b'\n');
+                    drv.on_stdout(&b, &mut out);
+                }
+                assert!(out.iter().any(|a| matches!(
+                    a,
+                    DriverAction::EmitFeed {
+                        event: CanonicalEvent::CommandsUpdate { commands },
+                        ..
+                    } if commands.iter().any(|c| c.name == "llama")
+                        && commands.iter().any(|c| c.name == "mcp")
+                )));
                 non_acp_seen.push(name);
             }
             other => panic!("unexpected transport {other} in fixture {name}"),
@@ -1221,4 +1298,171 @@ fn generic_acp_profiles_and_fixtures_conform() {
                 })
         )));
     }
+}
+
+#[test]
+fn pi_rpc_driver_full_conformance() {
+    let mut drv = PiRpcDriver::new(AcpProfileCfg::default());
+    let mut out = Vec::new();
+    let feed = |d: &mut PiRpcDriver, v: Value, o: &mut Vec<DriverAction>| {
+        let mut b = serde_json::to_vec(&v).expect("encode json");
+        b.push(b'\n');
+        d.on_stdout(&b, o);
+    };
+    drv.on_start(
+        &StartContext {
+            cwd: PathBuf::from("/tmp/repo"),
+            now_ms: 0,
+            ..StartContext::default()
+        },
+        &mut out,
+    );
+    let gs_id = out
+        .iter()
+        .find_map(|a| match a {
+            DriverAction::WriteStdin { bytes, .. } => serde_json::from_slice::<Value>(bytes)
+                .ok()?
+                .get("id")?
+                .as_str()
+                .map(str::to_string),
+            _ => None,
+        })
+        .expect("get_state id");
+    out.clear();
+    feed(
+        &mut drv,
+        json!({
+            "id": gs_id,
+            "type": "response",
+            "command": "get_state",
+            "success": true,
+            "data": { "sessionId": "pi-conf-1", "thinkingLevel": "off" }
+        }),
+        &mut out,
+    );
+
+    // Prompt + strict LF U+2028/U+2029 delta + agent_end ignored until agent_settled.
+    out.clear();
+    drv.on_command(
+        DriverCommand::Prompt {
+            text: "check".into(),
+            images: vec![],
+        },
+        &mut out,
+    );
+    let pid = out
+        .iter()
+        .find_map(|a| match a {
+            DriverAction::WriteStdin { bytes, .. } => {
+                let v: Value = serde_json::from_slice(bytes).ok()?;
+                (v["type"] == "prompt")
+                    .then(|| v["id"].as_str().map(str::to_string))
+                    .flatten()
+            }
+            _ => None,
+        })
+        .expect("prompt id");
+    out.clear();
+    feed(
+        &mut drv,
+        json!({ "id": pid, "type": "response", "command": "prompt", "success": true, "data": { "disposition": "started" } }),
+        &mut out,
+    );
+    feed(&mut drv, json!({ "type": "agent_start" }), &mut out);
+    drv.on_stdout(
+        "{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"delta\":\"x\u{2028}y\u{2029}z\"}}\n".as_bytes(),
+        &mut out,
+    );
+    feed(
+        &mut drv,
+        json!({ "type": "agent_end", "willRetry": false }),
+        &mut out,
+    );
+    assert!(out.iter().any(|a| matches!(
+        a,
+        DriverAction::EmitFeed {
+            event: CanonicalEvent::TextDelta { text, .. },
+            ..
+        } if text == "x\u{2028}y\u{2029}z"
+    )));
+    assert!(!out.iter().any(|a| matches!(
+        a,
+        DriverAction::Turn(protoagent_core::driver::TurnSignal::Ended { .. })
+    )));
+
+    // extension_ui_request: confirm, select, input, notify.
+    feed(
+        &mut drv,
+        json!({ "type": "extension_ui_request", "id": "c1", "method": "confirm", "title": "Proceed" }),
+        &mut out,
+    );
+    feed(
+        &mut drv,
+        json!({ "type": "extension_ui_request", "id": "s1", "method": "select", "title": "Pick", "options": ["a", "b"] }),
+        &mut out,
+    );
+    feed(
+        &mut drv,
+        json!({ "type": "extension_ui_request", "id": "i1", "method": "input", "title": "Name" }),
+        &mut out,
+    );
+    feed(
+        &mut drv,
+        json!({ "type": "extension_ui_request", "method": "notify", "message": "info msg" }),
+        &mut out,
+    );
+    assert!(out.iter().any(|a| matches!(a, DriverAction::EmitFeed { event: CanonicalEvent::PermissionRequest { request_id, .. }, .. } if request_id == "c1")));
+    assert!(out.iter().any(|a| matches!(a, DriverAction::EmitFeed { event: CanonicalEvent::ElicitationRequest { request_id, .. }, .. } if request_id == "s1")));
+    assert!(out.iter().any(|a| matches!(a, DriverAction::EmitFeed { event: CanonicalEvent::ElicitationRequest { request_id, .. }, .. } if request_id == "i1")));
+
+    // Cancel clears pending dialogs and emits abort; unknown frame maps to Ext; agent_settled ends turn.
+    out.clear();
+    drv.on_command(DriverCommand::Cancel, &mut out);
+    assert!(out.iter().any(|a| matches!(a, DriverAction::WriteStdin { bytes, .. } if serde_json::from_slice::<Value>(bytes).is_ok_and(|v| v["type"] == "abort"))));
+    assert!(out.iter().any(|a| matches!(a, DriverAction::WriteStdin { bytes, .. } if serde_json::from_slice::<Value>(bytes).is_ok_and(|v| v["id"] == "c1" && v["cancelled"] == true))));
+    assert!(out.iter().any(|a| matches!(a, DriverAction::WriteStdin { bytes, .. } if serde_json::from_slice::<Value>(bytes).is_ok_and(|v| v["id"] == "s1" && v["cancelled"] == true))));
+    assert!(out.iter().any(|a| matches!(a, DriverAction::WriteStdin { bytes, .. } if serde_json::from_slice::<Value>(bytes).is_ok_and(|v| v["id"] == "i1" && v["cancelled"] == true))));
+
+    out.clear();
+    feed(
+        &mut drv,
+        json!({ "type": "vendor_extra", "k": 1 }),
+        &mut out,
+    );
+    feed(
+        &mut drv,
+        json!({ "type": "agent_settled", "aborted": true }),
+        &mut out,
+    );
+    assert!(out.iter().any(|a| matches!(a, DriverAction::EmitFeed { event: CanonicalEvent::Ext { namespace, kind, .. }, .. } if namespace == "pi" && kind == "vendor_extra")));
+    assert!(out.iter().any(|a| matches!(a, DriverAction::Turn(protoagent_core::driver::TurnSignal::Ended { stop_reason }) if stop_reason == "cancelled")));
+
+    // Prompt with disposition "handled" ends turn immediately.
+    out.clear();
+    drv.on_command(
+        DriverCommand::Prompt {
+            text: "/clear".into(),
+            images: vec![],
+        },
+        &mut out,
+    );
+    let pid2 = out
+        .iter()
+        .find_map(|a| match a {
+            DriverAction::WriteStdin { bytes, .. } => {
+                let v: Value = serde_json::from_slice(bytes).ok()?;
+                (v["type"] == "prompt")
+                    .then(|| v["id"].as_str().map(str::to_string))
+                    .flatten()
+            }
+            _ => None,
+        })
+        .expect("second prompt id");
+    out.clear();
+    feed(
+        &mut drv,
+        json!({ "id": pid2, "type": "response", "command": "prompt", "success": true, "data": { "disposition": "handled" } }),
+        &mut out,
+    );
+    assert!(out.iter().any(|a| matches!(a, DriverAction::Turn(protoagent_core::driver::TurnSignal::Ended { stop_reason }) if stop_reason == "end_turn")));
 }

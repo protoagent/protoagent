@@ -232,7 +232,10 @@ impl Manager {
                 Some(c) => c.transport != protoagent_protocol::agent::HeadlessTransport::StreamJson,
                 None => kind.config_client_name() == "acp",
             };
-        let use_multiplex = use_driver && profile.acp.as_ref().is_some_and(|c| c.multiplex);
+        let use_multiplex = use_driver
+            && profile.acp.as_ref().is_some_and(|c| {
+                c.multiplex && c.transport != protoagent_protocol::agent::HeadlessTransport::PiRpc
+            });
         let discover_from = (!use_driver && session_id.is_empty())
             .then(|| protoagent_core::detect::snapshot(profile, &cwd))
             .filter(|_| profile.detect.kind != protoagent_core::profiles::DetectKind::None);
@@ -793,7 +796,7 @@ fn build_command(
             );
         }
         let cmdline = protoagent_core::budgets::wrap_command(
-            &build_acp_command(profile, acp, assignment),
+            &build_acp_command(profile, acp, assignment, None),
             &session_budgets(profile, assignment),
         );
         return Ok((String::new(), cmdline, None));
@@ -839,7 +842,11 @@ fn build_command(
         let first = headless
             .filter(|a| fresh && !a.prompt.trim().is_empty())
             .map(|a| a.prompt.clone());
-        (build_acp_command(profile, acp, assignment), first)
+        let resume_sid = (!fresh && !session_id.is_empty()).then_some(session_id.as_str());
+        (
+            build_acp_command(profile, acp, assignment, resume_sid),
+            first,
+        )
     } else {
         for arg in headless
             .map(|_| kind.headless_interactive_args())
@@ -905,6 +912,7 @@ fn build_acp_command(
     profile: &Profile,
     acp: &protoagent_core::acp::AcpProfileCfg,
     assignment: Option<&Assignment>,
+    resume_session_id: Option<&str>,
 ) -> String {
     let quote_if_needed = |s: &str| {
         if s.chars()
@@ -925,6 +933,12 @@ fn build_acp_command(
     }
     for arg in &acp.args {
         parts.push(quote_if_needed(arg));
+    }
+    if acp.transport == protoagent_protocol::agent::HeadlessTransport::PiRpc {
+        if let Some(sid) = resume_session_id.filter(|s| !s.is_empty()) {
+            parts.push("--session".into());
+            parts.push(quote_if_needed(sid));
+        }
     }
     let is_bypass = assignment.is_some_and(|a| {
         a.args.iter().any(|x| {
@@ -1148,7 +1162,8 @@ mod tests {
             ("goose", "goose-acp", foreign.clone()),
             ("copilot", "copilot --acp", foreign.clone()),
             ("auggie", "auggie --acp", foreign.clone()),
-            ("qwen", "qwen --acp", foreign),
+            ("qwen", "qwen --acp", foreign.clone()),
+            ("pi", "pi --mode rpc", foreign),
             // Kimi keeps its documented `--yolo` distinction alongside `--auto`.
             ("kimi", "kimi acp --yolo", vec!["--yolo".to_string()]),
         ];
@@ -1165,6 +1180,44 @@ mod tests {
             assert_eq!(cmd, wrapped(&p, expected), "profile {name}");
             assert_eq!(first.as_deref(), Some("hello"));
         }
+    }
+
+    #[test]
+    fn pi_headless_and_pty_resume_pass_session_flag_and_reject_flag_ids() {
+        let p = Profile::builtin("pi").expect("builtin pi profile");
+        let a = Assignment {
+            agent: "pi".into(),
+            headless: true,
+            prompt: "hello".into(),
+            ..Default::default()
+        };
+        let (_, fresh_cmd, fresh_first) = build_command(&p, "", None, Some(&a), |_| false).unwrap();
+        assert_eq!(fresh_cmd, wrapped(&p, "pi --mode rpc"));
+        assert_eq!(fresh_first.as_deref(), Some("hello"));
+
+        let (resumed_sid, resumed_cmd, resumed_first) =
+            build_command(&p, "pi-sess-42", None, Some(&a), |s| s == "pi-sess-42").unwrap();
+        assert_eq!(resumed_sid, "pi-sess-42");
+        assert_eq!(
+            resumed_cmd,
+            wrapped(&p, "pi --mode rpc --session pi-sess-42")
+        );
+        assert_eq!(resumed_first, None);
+
+        let (_, quoted_cmd, _) =
+            build_command(&p, "sess$1", None, Some(&a), |s| s == "sess$1").unwrap();
+        assert_eq!(quoted_cmd, wrapped(&p, "pi --mode rpc --session 'sess$1'"));
+
+        let pty_a = Assignment {
+            agent: "pi".into(),
+            headless: false,
+            ..Default::default()
+        };
+        let (_, pty_cmd, _) =
+            build_command(&p, "pi-sess-42", None, Some(&pty_a), |s| s == "pi-sess-42").unwrap();
+        assert_eq!(pty_cmd, wrapped(&p, "pi --session 'pi-sess-42'"));
+
+        assert!(build_command(&p, "--no-session", None, Some(&a), |_| true).is_err());
     }
 
     #[test]

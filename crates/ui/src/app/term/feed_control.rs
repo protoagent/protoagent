@@ -605,6 +605,21 @@ impl App {
                         return Task::none();
                     }
                 };
+                if matches!(namespace.as_str(), "_auggie" | "auggie") && kind == "enhancePrompt" {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.get()) {
+                        if val.get("action").and_then(serde_json::Value::as_str) == Some("apply") {
+                            if let Some(prompt) = val
+                                .get("enhancedPrompt")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                if let Some(t) = self.ws.terms.get_mut(&session) {
+                                    t.set_draft(prompt);
+                                }
+                            }
+                        }
+                    }
+                }
                 let req = protoagent_protocol::SessionControl::ExtCommand {
                     namespace,
                     kind,

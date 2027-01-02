@@ -109,7 +109,10 @@ pub fn contains_secret_key_ascii(buf: &[u8]) -> bool {
 }
 
 fn should_redact_wire_frame(buf: &[u8]) -> bool {
-    contains_secret_key_ascii(buf) || contains_ascii_ci(buf, b"auth")
+    contains_secret_key_ascii(buf)
+        || contains_ascii_ci(buf, b"auth")
+        || contains_ascii_ci(buf, b"extension_ui_response")
+        || contains_ascii_ci(buf, b"extension_ui_request")
 }
 
 fn contains_bearer_ascii(buf: &[u8]) -> bool {
@@ -354,6 +357,14 @@ fn redact_json_value(val: &mut Value) {
                 .get("method")
                 .and_then(Value::as_str)
                 .is_some_and(|m| m.eq_ignore_ascii_case("authenticate"));
+            let is_extension_ui_response = map
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("extension_ui_response"));
+            let is_extension_ui_request = map
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("extension_ui_request"));
             // Redact `{name|key: "<secret>", value: "..."}` env/header pair shapes.
             let secret_pair = map
                 .get("name")
@@ -368,6 +379,8 @@ fn redact_json_value(val: &mut Value) {
                     continue;
                 }
                 if (is_auth_method && k == "params")
+                    || (is_extension_ui_response && k == "value")
+                    || (is_extension_ui_request && k == "prefill")
                     || (secret_pair && k == "value")
                     || contains_secret_key_ascii(k.as_bytes())
                     || k.eq_ignore_ascii_case("auth")
@@ -5615,6 +5628,208 @@ for line in sys.stdin:
         );
         pool.shutdown_and_join();
         drop(mgr);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn wire_ring_redacts_extension_ui_response_value_but_keeps_status() {
+        let mut ring = WireRing::new(64 << 10, 1 << 20);
+        ring.push(
+            WireDir::Out,
+            br#"{"type":"extension_ui_response","id":"ui-1","value":"my-private-reply-42"}"#,
+            1,
+        );
+        ring.push(
+            WireDir::Out,
+            br#"{"type":"extension_ui_response","id":"ui-2","confirmed":true}"#,
+            2,
+        );
+        let f1 = String::from_utf8_lossy(&ring.frames()[0].payload);
+        assert!(!f1.contains("my-private-reply-42"), "value leaked: {f1}");
+        assert!(f1.contains("[REDACTED]"), "expected redaction: {f1}");
+        let f2 = String::from_utf8_lossy(&ring.frames()[1].payload);
+        assert!(f2.contains("\"confirmed\":true"), "status lost: {f2}");
+    }
+
+    #[test]
+    fn wire_ring_redacts_extension_ui_request_prefill_without_secret_keywords() {
+        let dir = temp_home("wire-prefill");
+        let wire_path = dir.join("sess.wire.jsonl");
+        let mut ring = WireRing::new(64 << 10, 1 << 20);
+        ring.push(
+            WireDir::In,
+            br#"{"type":"extension_ui_request","id":"ui-9","method":"editor","title":"Edit release note","prefill":"blue-whale-99-private-draft"}"#,
+            10,
+        );
+        ring.push(
+            WireDir::In,
+            br#"{"type":"extension_ui_request","id":"ui-10","method":"input","title":"API token","prefill":"cobalt-fox-42"}"#,
+            11,
+        );
+
+        let f1 = String::from_utf8_lossy(&ring.frames()[0].payload);
+        assert!(
+            !f1.contains("blue-whale-99-private-draft"),
+            "prefill leaked in RAM: {f1}"
+        );
+        let v1: Value = serde_json::from_str(&f1).expect("valid redacted json");
+        assert_eq!(v1["type"], "extension_ui_request");
+        assert_eq!(v1["id"], "ui-9");
+        assert_eq!(v1["method"], "editor");
+        assert_eq!(v1["title"], "Edit release note");
+        assert_eq!(v1["prefill"], "[REDACTED]");
+
+        let f2 = String::from_utf8_lossy(&ring.frames()[1].payload);
+        assert!(!f2.contains("cobalt-fox-42"), "prefill leaked in RAM: {f2}");
+        let v2: Value = serde_json::from_str(&f2).expect("valid redacted json");
+        assert_eq!(v2["prefill"], "[REDACTED]");
+        assert_eq!(v2["title"], "[REDACTED]");
+
+        ring.flush_to_disk(&wire_path).expect("flush wire jsonl");
+        let disk = std::fs::read_to_string(&wire_path).expect("read wire jsonl");
+        assert!(
+            !disk.contains("blue-whale-99-private-draft"),
+            "prefill leaked on disk: {disk}"
+        );
+        assert!(
+            !disk.contains("cobalt-fox-42"),
+            "prefill leaked on disk: {disk}"
+        );
+        assert!(disk.contains("[REDACTED]"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn driver_runtime_runs_pi_rpc_burst_confirm_redaction_and_agent_settled() {
+        let home = temp_home("pi-rt");
+        let assign_lock = AssignLocks::default();
+        let reg = Arc::new(Registry::new(home.clone()));
+        let child = PtyChild::spawn_pipes("sleep 10", "/tmp", &Default::default(), |_| {}).unwrap();
+        let mb = Arc::new(DriverMailbox::new());
+        let sess = Arc::new(Session {
+            headless: true,
+            driver_mailbox: Some(Arc::clone(&mb)),
+            ..Session::new(
+                "pi-rt",
+                "pi",
+                "pi --mode rpc",
+                SessionInfo {
+                    name: "pi-rt".into(),
+                    workdir: home.display().to_string(),
+                    status: crate::registry::Status::Running,
+                    pid: child.pid,
+                    ..Default::default()
+                },
+                Some(Arc::clone(&child)),
+                &home,
+            )
+        });
+        let driver = protoagent_core::driver::create_driver(
+            protoagent_protocol::agent::HeadlessTransport::PiRpc,
+            &protoagent_core::acp::AcpProfileCfg::default(),
+        );
+        let mut rt = DriverRuntime::new(DriverRuntimeInit {
+            driver,
+            channel: SessionChannel::DedicatedPipe(Arc::clone(&child)),
+            mailbox: Arc::clone(&mb),
+            start_ctx: StartContext {
+                cwd: home.clone(),
+                now_ms: 10,
+                ..StartContext::default()
+            },
+            policy_ctx: PolicyContext {
+                cwd: home.clone(),
+                unattended: true,
+                ..PolicyContext::default()
+            },
+            pricing: PricingCatalog::default(),
+            max_usd: None,
+            model_name: String::new(),
+            fs_workers: None,
+            fs_policy: None,
+            enable_terminal_callbacks: false,
+            sandbox_policy: None,
+            wire_log_path: None,
+        });
+        rt.on_stdout(
+            br#"{"id":"1","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-rt-1","thinkingLevel":"off"}}
+"#,
+            &sess,
+            &reg,
+            &assign_lock,
+        );
+        mb.push_command(DriverCommand::Prompt {
+            text: "hi".into(),
+            images: vec![],
+        })
+        .unwrap();
+        rt.drain_commands(&sess, &reg, &assign_lock);
+        rt.on_stdout(
+            concat!(
+                r#"{"type":"agent_start"}"#, "\n",
+                r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hel"}}"#, "\n",
+                r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"lo"}}"#, "\n",
+                r#"{"type":"extension_ui_request","id":"c1","method":"confirm","title":"Run deploy","message":"Prod?"}"#, "\n",
+                r#"{"type":"extension_ui_request","id":"i1","method":"input","title":"API Secret"}"#, "\n",
+                r#"{"type":"agent_end","willRetry":true}"#, "\n"
+            )
+            .as_bytes(),
+            &sess,
+            &reg,
+            &assign_lock,
+        );
+        // Unattended policy must NOT auto-allow extension_confirm; agent_end keeps turn active.
+        assert!(!sess.snapshot().waiting_since.is_empty());
+        let log_mid = String::from_utf8_lossy(&sess.log.lock().unwrap().tail(16384)).into_owned();
+        assert!(
+            !log_mid.contains("\"event\":\"turn_end\""),
+            "agent_end must not emit turn_end: {log_mid}"
+        );
+        mb.push_command(DriverCommand::Permission {
+            request_id: "c1".into(),
+            decision: PermissionDecision::SelectOption {
+                option_id: "confirm".into(),
+            },
+        })
+        .unwrap();
+        mb.push_command(DriverCommand::Control {
+            control: SessionControl::ElicitationReply {
+                request_id: "i1".into(),
+                action: "accept".into(),
+                content: Some(serde_json::json!({ "value": "blue-whale-99" })),
+            },
+        })
+        .unwrap();
+        rt.drain_commands(&sess, &reg, &assign_lock);
+        rt.on_stdout(
+            br#"{"type":"agent_settled","aborted":false}
+"#,
+            &sess,
+            &reg,
+            &assign_lock,
+        );
+        // Coalesced text delta and redacted WireRing answer.
+        let log_txt = String::from_utf8_lossy(&sess.log.lock().unwrap().tail(16384)).into_owned();
+        assert!(
+            log_txt.contains("\"text\":\"hello\""),
+            "expected coalesced hello: {log_txt}"
+        );
+        assert!(
+            log_txt.contains("\"event\":\"turn_end\""),
+            "expected turn_end on agent_settled: {log_txt}"
+        );
+        let wire_joined: String = rt
+            .wire_ring
+            .frames()
+            .iter()
+            .map(|f| String::from_utf8_lossy(&f.payload).into_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !wire_joined.contains("blue-whale-99"),
+            "WireRing leaked extension_ui_response value: {wire_joined}"
+        );
+        child.kill();
         let _ = std::fs::remove_dir_all(&home);
     }
 }

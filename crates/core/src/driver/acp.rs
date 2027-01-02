@@ -93,6 +93,7 @@ enum PendingRpc {
     Compact,
     SetModel,
     Steer { text: String },
+    ExtCommand { namespace: String, kind: String },
     Control { label: &'static str },
 }
 
@@ -474,6 +475,16 @@ impl AcpDriver {
                         message: format!("ACP steering failed ({code}): {message}"),
                     },
                 });
+            } else if let PendingRpc::ExtCommand { namespace, kind } = &pending {
+                out.push(DriverAction::EmitFeed {
+                    scope_id: None,
+                    event: CanonicalEvent::Notice {
+                        severity: "warning".into(),
+                        message: format!(
+                            "ACP extension command {namespace}/{kind} failed ({code}): {message}"
+                        ),
+                    },
+                });
             } else {
                 let ctx_label = match &pending {
                     PendingRpc::Control { label } => format!(" ({label})"),
@@ -588,6 +599,26 @@ impl AcpDriver {
                         event: CanonicalEvent::Notice {
                             severity: "warning".into(),
                             message: format!("ACP steering returned outcome \"{other}\""),
+                        },
+                    });
+                }
+            }
+            PendingRpc::ExtCommand { namespace, kind } => {
+                let emit_ext = match &result {
+                    Value::Object(map) => !map.is_empty(),
+                    Value::Array(arr) => !arr.is_empty(),
+                    _ => false,
+                };
+                if emit_ext {
+                    let raw = RawValue::from_string(result.to_string()).unwrap_or_else(|_| {
+                        RawValue::from_string("null".into()).expect("static json")
+                    });
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::Ext {
+                            namespace,
+                            kind,
+                            payload: raw,
                         },
                     });
                 }
@@ -1134,17 +1165,37 @@ impl AcpDriver {
                 payload,
             } => {
                 let parsed: Value = serde_json::from_str(payload.get()).unwrap_or(Value::Null);
-                let method = format!("_{namespace}/{kind}");
-                self.send_rpc(
-                    &method,
-                    json!({ "sessionId": session_id, "payload": parsed }),
-                    PendingRpc::Control {
-                        label: "ext_command",
-                    },
-                    self.cfg.handshake_timeout_ms,
-                    true,
-                    out,
-                );
+                let ns = namespace.trim_start_matches('_');
+                let method = format!("_{ns}/{kind}");
+                let params = if ns == "auggie"
+                    && kind == "enhancePrompt"
+                    && parsed.get("action").is_none()
+                    && parsed.get("draft").and_then(Value::as_str).is_some()
+                {
+                    let draft = parsed.get("draft").and_then(Value::as_str).unwrap_or("");
+                    json!({ "sessionId": session_id, "draft": draft })
+                } else {
+                    json!({ "sessionId": session_id, "payload": parsed })
+                };
+                if self
+                    .send_rpc(
+                        &method,
+                        params,
+                        PendingRpc::ExtCommand { namespace, kind },
+                        self.cfg.handshake_timeout_ms,
+                        true,
+                        out,
+                    )
+                    .is_none()
+                {
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::Notice {
+                            severity: "warning".into(),
+                            message: "failed to send extension command: RPC table is full".into(),
+                        },
+                    });
+                }
             }
             _ => {}
         }
@@ -1160,13 +1211,18 @@ impl AcpDriver {
             .map(str::to_string);
 
         if method != "session/update" {
+            let (namespace, kind) = match method {
+                "_vibe/review" => ("vibe", "review"),
+                "_auggie/enhancePrompt" => ("_auggie", "enhancePrompt"),
+                _ => ("acp", method),
+            };
             let raw = RawValue::from_string(params.to_string())
                 .unwrap_or_else(|_| RawValue::from_string("null".into()).expect("static json"));
             self.push_feed_event(
                 scope_id,
                 CanonicalEvent::Ext {
-                    namespace: "acp".into(),
-                    kind: method.to_string(),
+                    namespace: namespace.into(),
+                    kind: kind.into(),
                     payload: raw,
                 },
                 out,
@@ -1506,6 +1562,19 @@ impl AcpDriver {
                     CanonicalEvent::Ext {
                         namespace: "qwen".into(),
                         kind: "a2ui".into(),
+                        payload: raw,
+                    },
+                    out,
+                );
+            }
+            "vibe/review" => {
+                let raw = RawValue::from_string(update.to_string())
+                    .unwrap_or_else(|_| RawValue::from_string("null".into()).expect("static json"));
+                self.push_feed_event(
+                    scope_id,
+                    CanonicalEvent::Ext {
+                        namespace: "vibe".into(),
+                        kind: "review".into(),
                         payload: raw,
                     },
                     out,
@@ -1938,6 +2007,18 @@ impl SessionDriver for AcpDriver {
                             severity: "warning".into(),
                             message: format!(
                                 "ACP steering timed out after {} ms",
+                                self.cfg.handshake_timeout_ms
+                            ),
+                        },
+                    });
+                }
+                PendingRpc::ExtCommand { namespace, kind } => {
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::Notice {
+                            severity: "warning".into(),
+                            message: format!(
+                                "ACP extension command {namespace}/{kind} timed out after {} ms",
                                 self.cfg.handshake_timeout_ms
                             ),
                         },
@@ -4401,6 +4482,83 @@ mod tests {
                 event: CanonicalEvent::Notice { severity, message },
                 ..
             } if severity == "warning" && message.contains("dropped")
+        )));
+    }
+
+    #[test]
+    fn ext_command_normalizes_leading_underscore_emits_result_and_warns_when_full() {
+        let (mut drv, out) = init_acp_driver(json!({}), AcpProfileCfg::default(), start_ctx());
+        finish_session_new(&mut drv, &out);
+        let mut out = Vec::new();
+        drv.on_command(
+            DriverCommand::Control {
+                control: SessionControl::ExtCommand {
+                    namespace: "_auggie".into(),
+                    kind: "enhancePrompt".into(),
+                    payload: RawValue::from_string(r#"{"draft":"fix tests"}"#.into()).expect("raw"),
+                },
+            },
+            &mut out,
+        );
+        let sent: Value = out
+            .iter()
+            .find_map(|a| match a {
+                DriverAction::WriteStdin { bytes, .. } => serde_json::from_slice(bytes).ok(),
+                _ => None,
+            })
+            .expect("outbound ext RPC");
+        assert_eq!(sent["method"], "_auggie/enhancePrompt");
+        assert_eq!(sent["params"]["draft"], "fix tests");
+        let rpc_id = sent["id"].as_u64().expect("rpc id");
+
+        out.clear();
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": { "enhancedPrompt": "Fix the failing unit tests." }
+        });
+        drv.on_stdout(format!("{reply}\n").as_bytes(), &mut out);
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::Ext { namespace, kind, payload },
+                ..
+            } if namespace == "_auggie"
+                && kind == "enhancePrompt"
+                && payload.get().contains("Fix the failing unit tests.")
+        )));
+
+        // Saturate RPC table and confirm ExtCommand emits a warning Notice instead of silently dropping.
+        for i in 0..MAX_INFLIGHT_RPC {
+            let mut sink = Vec::new();
+            drv.on_command(
+                DriverCommand::Control {
+                    control: SessionControl::ExtCommand {
+                        namespace: "qwen".into(),
+                        kind: "a2ui".into(),
+                        payload: RawValue::from_string(format!(r#"{{"i":{i}}}"#)).expect("raw"),
+                    },
+                },
+                &mut sink,
+            );
+        }
+        out.clear();
+        drv.on_command(
+            DriverCommand::Control {
+                control: SessionControl::ExtCommand {
+                    namespace: "qwen".into(),
+                    kind: "a2ui".into(),
+                    payload: RawValue::from_string(r#"{"overflow":true}"#.into()).expect("raw"),
+                },
+            },
+            &mut out,
+        );
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::Notice { severity, message },
+                ..
+            } if severity == "warning" && message.contains("RPC table is full")
         )));
     }
 }
