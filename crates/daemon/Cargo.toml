@@ -22,7 +22,7 @@ base64 = { workspace = true }
 thiserror = { workspace = true }
 libc = { workspace = true }
 crossbeam-channel = { workspace = true }
-mio = { version = "1", features = ["os-poll", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync"] }
 regex = { workspace = true }
 sha2 = { workspace = true }
 portable-pty = "0.8"

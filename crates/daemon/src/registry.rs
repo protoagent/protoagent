@@ -786,6 +786,8 @@ pub struct Registry {
         Ranked<(u64, u64), { lock_order::SIGNAL }>,
         std::sync::Condvar,
     )>,
+    /// Async generation broadcast for the Tokio Unix socket server's `Watch` / `WatchDelta` tasks.
+    watch_gen: Arc<tokio::sync::watch::Sender<u64>>,
     /// generation of project data clients cache (`SessionsUpdate::projects_gen`)
     projects_gen: Arc<AtomicU64>,
     /// pushed revision counters for `Request::WatchDelta` clients (initialized to 1)
@@ -882,6 +884,7 @@ impl Registry {
             persist_lock: Arc::new(Ranked::new(())),
             persist_worker: Arc::new(PersistWorker::new()),
             changes: Arc::default(),
+            watch_gen: Arc::new(tokio::sync::watch::channel(0u64).0),
             projects_gen: Arc::default(),
             health_rev: Arc::new(AtomicU64::new(1)),
             machine_rev: Arc::new(AtomicU64::new(1)),
@@ -905,47 +908,92 @@ impl Registry {
         self.pid_index.lock().unwrap().get(&pid).cloned()
     }
 
+    /// Subscribes to monotonic `all_gen` updates without a polling notifier thread.
+    pub fn subscribe_watch(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.watch_gen.subscribe()
+    }
+
+    fn publish_watch_gen(&self, next: u64) {
+        self.watch_gen.send_if_modified(|cur| {
+            if next > *cur {
+                *cur = next;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     /// Something in the session list changed (status, a session added or removed, turn state).
     pub fn notify(&self) {
         self.health_rev.fetch_add(1, Ordering::Release);
         self.machine_rev.fetch_add(1, Ordering::Release);
-        let (gen, cv) = &*self.changes;
-        let mut g = gen.lock().unwrap();
-        g.0 += 1;
-        g.1 += 1;
-        cv.notify_all();
+        let next = {
+            let (gen, cv) = &*self.changes;
+            let mut g = gen.lock().unwrap();
+            g.0 += 1;
+            g.1 += 1;
+            let next = g.0;
+            cv.notify_all();
+            next
+        };
+        self.publish_watch_gen(next);
     }
 
     /// Pure metrics tick (rss, cpu, bytes): wakes session-list watchers, not `pipeline-watch`.
     pub fn notify_metrics(&self) {
         self.machine_rev.fetch_add(1, Ordering::Release);
-        let (gen, cv) = &*self.changes;
-        gen.lock().unwrap().0 += 1;
-        cv.notify_all();
+        let next = {
+            let (gen, cv) = &*self.changes;
+            let mut g = gen.lock().unwrap();
+            g.0 += 1;
+            let next = g.0;
+            cv.notify_all();
+            next
+        };
+        self.publish_watch_gen(next);
     }
 
     /// Bumps the daemon health revision and wakes watch clients without waking `pipeline-watch`.
     pub fn health_changed(&self) {
         self.health_rev.fetch_add(1, Ordering::Release);
-        let (gen, cv) = &*self.changes;
-        gen.lock().unwrap().0 += 1;
-        cv.notify_all();
+        let next = {
+            let (gen, cv) = &*self.changes;
+            let mut g = gen.lock().unwrap();
+            g.0 += 1;
+            let next = g.0;
+            cv.notify_all();
+            next
+        };
+        self.publish_watch_gen(next);
     }
 
     /// Bumps the GitHub revision and wakes watch clients without waking `pipeline-watch`.
     pub fn github_changed(&self) {
         self.github_rev.fetch_add(1, Ordering::Release);
-        let (gen, cv) = &*self.changes;
-        gen.lock().unwrap().0 += 1;
-        cv.notify_all();
+        let next = {
+            let (gen, cv) = &*self.changes;
+            let mut g = gen.lock().unwrap();
+            g.0 += 1;
+            let next = g.0;
+            cv.notify_all();
+            next
+        };
+        self.publish_watch_gen(next);
     }
 
     /// Bumps the Linear revision and wakes watch clients without waking `pipeline-watch`.
     pub fn linear_changed(&self) {
         self.linear_rev.fetch_add(1, Ordering::Release);
-        let (gen, cv) = &*self.changes;
-        gen.lock().unwrap().0 += 1;
-        cv.notify_all();
+        let next = {
+            let (gen, cv) = &*self.changes;
+            let mut g = gen.lock().unwrap();
+            g.0 += 1;
+            let next = g.0;
+            cv.notify_all();
+            next
+        };
+        self.publish_watch_gen(next);
     }
 
     pub fn health_rev(&self) -> u64 {
@@ -1096,16 +1144,6 @@ impl Registry {
         self.projects_gen.load(Ordering::SeqCst)
     }
 
-    /// Waits until the generation moves past `seen` or `timeout` passes; returns the current one.
-    pub fn wait_change(&self, seen: u64, timeout: std::time::Duration) -> u64 {
-        let (gen, cv) = &*self.changes;
-        let g = gen.lock().unwrap();
-        g.wait_timeout_while(cv, timeout, |g| g.0 == seen)
-            .unwrap()
-            .0
-             .0
-    }
-
     /// Waits until a lifecycle/turn change moves `lifecycle_gen` past `seen` or `timeout` passes.
     pub fn wait_lifecycle_change(&self, seen: u64, timeout: std::time::Duration) -> u64 {
         let (gen, cv) = &*self.changes;
@@ -1234,6 +1272,7 @@ impl Registry {
             zombies,
             daemon_rss_kb,
             halted: protoagent_core::paths::halted_file(&self.home).exists(),
+            runtime: None,
         }
     }
 

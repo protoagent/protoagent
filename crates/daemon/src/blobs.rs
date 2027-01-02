@@ -2,7 +2,7 @@
 //!
 //! Owned by the daemon's [`crate::manager::Manager`]. All blocking disk I/O and SHA-256 hashing
 //! execute on `"rpc-io"` workers (`Request::BlobPut` / `Request::BlobGet`) or the dedicated
-//! `"blob-io"` thread (`crate::fs_workers`), never on the `mio` event loop or `out-mux-<k>`.
+//! `"blob-io"` thread (`crate::fs_workers`), never on the `tokio` server or `out-mux-<k>`.
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;

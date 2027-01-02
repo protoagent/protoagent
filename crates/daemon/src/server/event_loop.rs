@@ -1,285 +1,426 @@
-//! Non-blocking `mio` event loop serving daemon Unix sockets with zero per-connection or
-//! per-attach threads. Blocking RPCs run on [`super::worker_pool::WorkerPool`] with cooperative
-//! cancellation when a client disconnects.
+//! `tokio`-based Unix socket server replacing the legacy `mio` event loop.
+//! Each connection runs an owned reader task and an owned two-lane prioritized writer task
+//! (ready for Protocol v3 multiplexing), dynamic `ctl.sock` listeners arrive over
+//! `tokio::sync::mpsc`, `Watch` / `WatchDelta` subscribe to `tokio::sync::watch`, and blocking
+//! RPCs plus cold `Attach` preparation execute on the bounded dual-lane [`WorkerPool`].
 
 use super::ctl::CtlCmd;
-use super::worker_pool::{AttachJob, RpcJob, WorkerJob, WorkerPool, WorkerResult};
+use super::worker_pool::{AttachJob, RpcJob, WorkerJob, WorkerPool};
 use super::{
     batch, err, error_response, ClientRole, PreparedAttach, Replay, ServerResponse,
     HANDSHAKE_TIMEOUT, MAX_CONNS, WRITE_TIMEOUT,
 };
 use crate::hub::{HubEvent, HubRx};
 use crate::manager::{diff_sessions, Manager, WatchSnapshot};
-use crate::registry::Session;
+use crate::registry::{Session, Status};
 use crossbeam_channel::TryRecvError;
-use mio::net::{UnixListener as MioListener, UnixStream as MioStream};
-use mio::{Events, Interest, Poll, Token, Waker};
 use protoagent_protocol::{
     AttachEvent, AttachMode, Hello, HelloAck, Request, WatchDeltaFrame, WireRequest, FLAG_BINARY,
     MAX_FRAME, PROTO_VERSION,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{ErrorKind, IoSlice, Read, Write};
+use std::collections::HashMap;
+use std::future::Future;
+use std::io::{ErrorKind, IoSlice};
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixListener;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-const LISTENER_TOKEN: Token = Token(0);
-const WAKER_TOKEN: Token = Token(1);
-const FIRST_CONN_TOKEN: usize = 2;
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::Duration;
+use tokio::io::Interest;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{UnixListener as TokioListener, UnixStream as TokioStream};
+use tokio::sync::{mpsc, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 const WATCH_HEARTBEAT: Duration = Duration::from_secs(5);
-const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 const WATCH_DELTA_PING: &[u8] = br#"{"type":"ping"}"#;
-const ATTACH_WRITE_BACKPRESSURE: usize = 512 * 1024;
 const MAX_READ_BUF_KEEP: usize = 64 * 1024;
 const MAX_READ_BUF_BYTES: usize = (MAX_FRAME as usize) + 5 + 8192;
 const ACCEPT_FD_BACKOFF: Duration = Duration::from_millis(100);
+const PARKED_RETRY_INTERVAL: Duration = Duration::from_millis(5);
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Attach input taken from one client per turn of the loop: a client that never stops sending
-/// must not keep the others waiting, nor run a large paste into `MAX_READ_BUF_BYTES`.
+/// High-priority writer lane capacity (handshake, RPC responses, watch updates/pings).
+const HIGH_LANE_CAP: usize = 32;
+/// Normal-priority writer lane capacity (attach tail and live PTY output chunks).
+const NORMAL_LANE_CAP: usize = 4;
+
+/// Attach input taken from one client per turn so a nonstop sender cannot starve peers.
 const ATTACH_READ_PASS: usize = 64 * 1024;
-/// The same in frames, for a client that sends tiny ones: each has its own cost.
+/// Maximum attach frames processed per turn for clients sending tiny frames.
 const ATTACH_FRAMES_PASS: usize = 256;
 
-/// How `Conn::read_available` ended.
-enum ReadPass {
-    /// the socket is empty; mio reports the next bytes
-    Drained,
-    /// enough complete input to process first; the socket may hold more
-    Partial,
-    Closed,
+enum Either<A, B> {
+    A(A),
+    B(B),
 }
 
-/// Coalesced wakeup handle shared with `Hub` subscribers, the RPC worker pool, and the
-/// single `watch-notifier` thread.
-struct LoopWaker {
-    waker: Waker,
-    pending: AtomicBool,
+/// Biased two-future race polling `a` strictly before `b` without needing `tokio::select!`.
+async fn race2<A, B>(a: A, b: B) -> Either<A::Output, B::Output>
+where
+    A: Future,
+    B: Future,
+{
+    let mut a = std::pin::pin!(a);
+    let mut b = std::pin::pin!(b);
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(v) = a.as_mut().poll(cx) {
+            return Poll::Ready(Either::A(v));
+        }
+        if let Poll::Ready(v) = b.as_mut().poll(cx) {
+            return Poll::Ready(Either::B(v));
+        }
+        Poll::Pending
+    })
+    .await
 }
 
-impl LoopWaker {
-    fn new(waker: Waker) -> Arc<Self> {
-        Arc::new(Self {
-            waker,
-            pending: AtomicBool::new(false),
-        })
-    }
+/// Race-free cancellation flag backed by `tokio::sync::Notify`.
+#[derive(Clone, Default)]
+struct CancelFlag {
+    flag: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
 
-    fn wake(&self) {
-        if !self.pending.swap(true, Ordering::AcqRel) {
-            let _ = self.waker.wake();
+impl CancelFlag {
+    fn cancel(&self) {
+        if !self.flag.swap(true, Ordering::Release) {
+            self.notify.notify_waiters();
         }
     }
 
-    fn clear(&self) {
-        self.pending.store(false, Ordering::Release);
+    fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        loop {
+            let mut notified = std::pin::pin!(self.notify.notified());
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
     }
 }
 
-struct WriteChunk {
-    header: [u8; 5],
+/// Per-connection cancellation combined with server-wide shutdown.
+#[derive(Clone)]
+struct ConnCancel {
+    local: CancelFlag,
+    server: CancelFlag,
+}
+
+impl ConnCancel {
+    fn new(server: CancelFlag) -> Self {
+        Self {
+            local: CancelFlag::default(),
+            server,
+        }
+    }
+
+    fn cancel(&self) {
+        self.local.cancel();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.local.is_cancelled() || self.server.is_cancelled()
+    }
+
+    async fn cancelled(&self) {
+        let _ = race2(self.local.cancelled(), self.server.cancelled()).await;
+    }
+}
+
+/// Sets a worker job's cooperative cancellation flag if the caller drops before completion.
+struct CancelOnDrop {
+    flag: Arc<AtomicBool>,
+    active: bool,
+}
+
+impl CancelOnDrop {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        Self { flag, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.active {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Guarantees an attached `Hub` subscription is released on every exit or cancellation path.
+struct SubGuard {
+    session: Arc<Session>,
+    sub_id: u64,
+    active: bool,
+}
+
+impl SubGuard {
+    fn new(session: Arc<Session>, sub_id: u64) -> Self {
+        Self {
+            session,
+            sub_id,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for SubGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.session.hub.unsubscribe(self.sub_id);
+        }
+    }
+}
+
+/// Tracks active connection supervisor tasks for graceful shutdown draining.
+struct ActiveConnGuard {
+    count: Arc<AtomicUsize>,
+    done: Arc<Notify>,
+}
+
+impl ActiveConnGuard {
+    fn new(count: Arc<AtomicUsize>, done: Arc<Notify>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self { count, done }
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        if self.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.done.notify_waiters();
+        }
+    }
+}
+
+struct OutboundFrame {
     payload: Arc<[u8]>,
+    binary: bool,
+    close_after: bool,
+}
+
+impl OutboundFrame {
+    fn new(payload: Arc<[u8]>, binary: bool, close_after: bool) -> Self {
+        Self {
+            payload,
+            binary,
+            close_after,
+        }
+    }
+}
+
+fn encode_json(val: &impl serde::Serialize, close_after: bool) -> Option<OutboundFrame> {
+    let bytes = serde_json::to_vec(val).ok()?;
+    if bytes.len() > MAX_FRAME as usize {
+        return None;
+    }
+    Some(OutboundFrame::new(bytes.into(), false, close_after))
+}
+
+fn encode_response(resp: &ServerResponse) -> OutboundFrame {
+    let mut bytes = Vec::new();
+    let res = serde_json::to_writer(&mut bytes, resp)
+        .map_err(protoagent_protocol::FrameError::from)
+        .and_then(|()| {
+            let len = bytes.len();
+            if len > MAX_FRAME as usize {
+                Err(protoagent_protocol::FrameError::TooLarge(
+                    len.min(u32::MAX as usize) as u32,
+                ))
+            } else {
+                Ok(())
+            }
+        });
+    match res {
+        Ok(()) => OutboundFrame::new(bytes.into(), false, false),
+        Err(protoagent_protocol::FrameError::TooLarge(len)) => {
+            dwarn!(
+                "daemon",
+                "response {} exceeded MAX_FRAME ({len} > {} bytes)",
+                resp.id,
+                MAX_FRAME
+            );
+            let fallback = ServerResponse {
+                id: resp.id,
+                ok: false,
+                code: Some(protoagent_protocol::ERR_TOO_LARGE.to_string()),
+                error: Some(format!(
+                    "response exceeded maximum frame size ({len} > {} bytes)",
+                    MAX_FRAME
+                )),
+                ..Default::default()
+            };
+            encode_json(&fallback, false).unwrap_or_else(|| {
+                OutboundFrame::new(
+                    Arc::from(br#"{"id":0,"ok":false,"code":"too_large","error":"response exceeded maximum frame size"}"#.as_slice()),
+                    false,
+                    false,
+                )
+            })
+        }
+        Err(protoagent_protocol::FrameError::Json(e)) => {
+            dwarn!("daemon", "serialize response {}: {e}", resp.id);
+            let fallback = err(resp.id, &format!("failed to serialize response: {e}"));
+            encode_json(&fallback, false).unwrap_or_else(|| {
+                OutboundFrame::new(
+                    Arc::from(
+                        br#"{"id":0,"ok":false,"error":"failed to serialize response"}"#.as_slice(),
+                    ),
+                    false,
+                    false,
+                )
+            })
+        }
+        Err(_) => OutboundFrame::new(
+            Arc::from(br#"{"id":0,"ok":false,"error":"failed to encode response"}"#.as_slice()),
+            false,
+            false,
+        ),
+    }
+}
+
+/// Shared per-generation cache so multiple `WatchDelta` clients compute each
+/// `(prev_snapshot_id, cur_snapshot_id)` diff once. Snapshots advance strictly monotonically
+/// by `gen`, and locks are never held across `.await`.
+#[derive(Default)]
+struct WatchDeltaCacheInner {
+    snap: Option<Arc<WatchSnapshot>>,
+    deltas: HashMap<u64, Option<Arc<[u8]>>>,
+}
+
+#[derive(Default)]
+struct WatchDeltaCache {
+    inner: Mutex<WatchDeltaCacheInner>,
+}
+
+impl WatchDeltaCache {
+    fn delta_for(
+        &self,
+        manager: &Manager,
+        cur_gen: u64,
+        last: &Arc<WatchSnapshot>,
+    ) -> (Arc<WatchSnapshot>, Option<Arc<[u8]>>) {
+        let cached_snap = {
+            let guard = self.inner.lock().unwrap();
+            guard.snap.as_ref().filter(|s| s.gen >= cur_gen).cloned()
+        };
+        let snap = match cached_snap {
+            Some(s) => s,
+            None => {
+                let fresh = manager.watch_snapshot(cur_gen);
+                let mut guard = self.inner.lock().unwrap();
+                if guard.snap.as_ref().is_none_or(|s| fresh.gen > s.gen) {
+                    guard.snap = Some(Arc::clone(&fresh));
+                    guard.deltas.clear();
+                    fresh
+                } else {
+                    guard.snap.clone().unwrap_or(fresh)
+                }
+            }
+        };
+
+        if last.id == snap.id {
+            return (snap, None);
+        }
+
+        let prev_id = last.id;
+        {
+            let guard = self.inner.lock().unwrap();
+            if guard.snap.as_ref().is_some_and(|s| s.id == snap.id) {
+                if let Some(delta) = guard.deltas.get(&prev_id) {
+                    return (snap, delta.clone());
+                }
+            }
+        }
+
+        let (changed, removed) = diff_sessions(&last.sessions, &snap.sessions);
+        let rev_changed = last.revisions() != snap.revisions();
+        let computed: Option<Arc<[u8]>> =
+            if changed.is_empty() && removed.is_empty() && !rev_changed {
+                None
+            } else {
+                let frame = WatchDeltaFrame::Delta {
+                    changed,
+                    removed,
+                    projects_gen: snap.projects_gen,
+                    health_rev: snap.health_rev,
+                    machine_rev: snap.machine_rev,
+                    github_rev: snap.github_rev,
+                    linear_rev: snap.linear_rev,
+                };
+                serde_json::to_vec(&frame).ok().map(Into::into)
+            };
+
+        let mut guard = self.inner.lock().unwrap();
+        if guard.snap.as_ref().is_some_and(|s| s.id == snap.id) {
+            guard
+                .deltas
+                .entry(prev_id)
+                .or_insert_with(|| computed.clone());
+        }
+        (snap, computed)
+    }
+}
+
+struct ServerCtx {
+    manager: Arc<Manager>,
+    pool: Arc<WorkerPool>,
+    conns: Arc<Semaphore>,
+    active_conns: Arc<AtomicUsize>,
+    active_done: Arc<Notify>,
+    watch_delta_cache: WatchDeltaCache,
+    ping_bytes: Arc<[u8]>,
+    handshake_timeout: Duration,
+    write_timeout: Duration,
+    max_conns: usize,
+    server_cancel: CancelFlag,
+    rt_handle: tokio::runtime::Handle,
+}
+
+/// Incremental frame buffer for one connection's owned reader task.
+#[derive(Default)]
+struct ReaderBuf {
+    buf: Vec<u8>,
     off: usize,
 }
 
-enum ConnState {
-    Handshake {
-        deadline: Instant,
-    },
-    Control {
-        in_flight: Option<Arc<AtomicBool>>,
-    },
-    Watch {
-        last: Option<Arc<[u8]>>,
-        last_written: Instant,
-    },
-    WatchDelta {
-        last: Arc<WatchSnapshot>,
-        last_written: Instant,
-    },
-    Attach {
-        session: Arc<Session>,
-        sub_id: u64,
-        rx: HubRx,
-        mode: AttachMode,
-        /// input the agent has no room for yet; the client is not read until it is taken
-        parked: Option<Vec<u8>>,
-        close_after_flush: bool,
-    },
-}
-
-struct Conn {
-    stream: MioStream,
-    role: ClientRole,
-    read_buf: Vec<u8>,
-    /// bytes of `read_buf` already handed out as frames; 0 outside `process_incoming`
-    read_off: usize,
-    write_queue: VecDeque<WriteChunk>,
-    write_bytes: usize,
-    write_since: Option<Instant>,
-    interest: Interest,
-    /// the socket, or `read_buf`, may hold input nobody took: mio is edge-triggered and will
-    /// not report it again
-    unread: bool,
-    /// the client closed its side, also reported once
-    hung_up: bool,
-    close_after_flush: bool,
-    state: ConnState,
-}
-
-impl Conn {
-    fn new(stream: MioStream, handshake_timeout: Duration, role: ClientRole) -> Self {
-        Self {
-            stream,
-            role,
-            read_buf: Vec::new(),
-            read_off: 0,
-            write_queue: VecDeque::new(),
-            write_bytes: 0,
-            write_since: None,
-            interest: Interest::READABLE,
-            unread: false,
-            hung_up: false,
-            close_after_flush: false,
-            state: ConnState::Handshake {
-                deadline: Instant::now() + handshake_timeout,
-            },
-        }
+impl ReaderBuf {
+    fn len(&self) -> usize {
+        self.buf.len().saturating_sub(self.off)
     }
 
-    fn enqueue_arc_frame(&mut self, payload: Arc<[u8]>, binary: bool) -> bool {
-        if payload.len() > MAX_FRAME as usize {
-            self.close_after_flush = true;
-            return false;
-        }
-        let len = (payload.len() as u32).to_le_bytes();
-        let header = [
-            len[0],
-            len[1],
-            len[2],
-            len[3],
-            if binary { FLAG_BINARY } else { 0 },
-        ];
-        if self.write_queue.is_empty() {
-            self.write_since = Some(Instant::now());
-        }
-        self.write_bytes = self
-            .write_bytes
-            .saturating_add(header.len() + payload.len());
-        self.write_queue.push_back(WriteChunk {
-            header,
-            payload,
-            off: 0,
-        });
-        true
-    }
-
-    fn enqueue_frame(&mut self, payload: &[u8], binary: bool) {
-        let _ = self.enqueue_arc_frame(Arc::from(payload), binary);
-    }
-
-    fn enqueue_json(&mut self, val: &impl serde::Serialize) -> bool {
-        match serde_json::to_vec(val) {
-            Ok(bytes) => {
-                if bytes.len() > MAX_FRAME as usize {
-                    return false;
-                }
-                self.enqueue_arc_frame(bytes.into(), false)
-            }
-            Err(_) => false,
-        }
-    }
-
-    fn enqueue_response(&mut self, resp: &ServerResponse) {
-        let mut bytes = Vec::new();
-        let res = serde_json::to_writer(&mut bytes, resp)
-            .map_err(protoagent_protocol::FrameError::from)
-            .and_then(|()| {
-                let len = bytes.len();
-                if len > MAX_FRAME as usize {
-                    Err(protoagent_protocol::FrameError::TooLarge(
-                        len.min(u32::MAX as usize) as u32,
-                    ))
-                } else {
-                    Ok(())
-                }
-            });
-        match res {
-            Ok(()) => {
-                let _ = self.enqueue_arc_frame(bytes.into(), false);
-            }
-            Err(protoagent_protocol::FrameError::TooLarge(len)) => {
-                dwarn!(
-                    "daemon",
-                    "response {} exceeded MAX_FRAME ({len} > {} bytes)",
-                    resp.id,
-                    MAX_FRAME
-                );
-                let fallback = ServerResponse {
-                    id: resp.id,
-                    ok: false,
-                    code: Some(protoagent_protocol::ERR_TOO_LARGE.to_string()),
-                    error: Some(format!(
-                        "response exceeded maximum frame size ({len} > {} bytes)",
-                        MAX_FRAME
-                    )),
-                    ..Default::default()
-                };
-                let _ = self.enqueue_json(&fallback);
-            }
-            Err(protoagent_protocol::FrameError::Json(e)) => {
-                dwarn!("daemon", "serialize response {}: {e}", resp.id);
-                let fallback = err(resp.id, &format!("failed to serialize response: {e}"));
-                let _ = self.enqueue_json(&fallback);
-            }
-            Err(_) => {}
-        }
-    }
-
-    /// Reads until `WouldBlock`, or for an attach that sends input until `ATTACH_READ_PASS`
-    /// with a complete frame in it. `Closed` if the connection closed, errored, or buffered
-    /// more than [`MAX_READ_BUF_BYTES`].
-    fn read_available(&mut self) -> ReadPass {
-        let in_passes =
-            matches!(&self.state, ConnState::Attach { mode, .. } if *mode != AttachMode::ReadOnly);
-        if in_passes && self.has_frame() {
-            return ReadPass::Partial; // left over from the last pass
-        }
-        let mut tmp = [0u8; 8192];
-        loop {
-            if in_passes && self.read_buf.len() >= ATTACH_READ_PASS && self.has_frame() {
-                return ReadPass::Partial;
-            }
-            match self.stream.read(&mut tmp) {
-                Ok(0) => return ReadPass::Closed,
-                Ok(n) => {
-                    if self.read_buf.len().saturating_add(n) > MAX_READ_BUF_BYTES {
-                        return ReadPass::Closed;
-                    }
-                    self.read_buf.extend_from_slice(&tmp[..n]);
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => return ReadPass::Drained,
-                Err(_) => return ReadPass::Closed,
-            }
-        }
-    }
-
-    /// Whether `next_frame` has something to say: a complete frame, or an oversized header.
     fn has_frame(&self) -> bool {
-        self.read_buf.first_chunk::<4>().is_some_and(|h| {
+        let slice = &self.buf[self.off..];
+        slice.first_chunk::<4>().is_some_and(|h| {
             let len = u32::from_le_bytes(*h);
-            len > MAX_FRAME || self.read_buf.len() >= 5 + len as usize
+            len > MAX_FRAME || slice.len() >= 5 + len as usize
         })
     }
 
-    /// Attempts to extract one complete wire frame from `read_buf`.
-    /// Returns `Err(())` if the frame header exceeds `MAX_FRAME`.
     fn next_frame(&mut self) -> Result<Option<(bool, Vec<u8>)>, ()> {
-        let buf = &self.read_buf[self.read_off..];
-        let Some((head, body)) = buf.split_first_chunk::<5>() else {
+        let slice = &self.buf[self.off..];
+        let Some((head, body)) = slice.split_first_chunk::<5>() else {
             return Ok(None);
         };
         let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
@@ -290,194 +431,153 @@ impl Conn {
             return Ok(None);
         };
         let frame = ((head[4] & FLAG_BINARY) != 0, payload.to_vec());
-        self.read_off += head.len() + payload.len();
+        self.off += head.len() + payload.len();
         Ok(Some(frame))
     }
 
-    /// Drops the frames already handed out: once for all of them, since moving the rest of the
-    /// buffer after each of many tiny frames would be quadratic.
-    fn compact_read_buf(&mut self) {
-        self.read_buf.drain(..std::mem::take(&mut self.read_off));
-        if self.read_buf.is_empty() && self.read_buf.capacity() > MAX_READ_BUF_KEEP {
-            self.read_buf.shrink_to(0);
+    fn compact(&mut self) {
+        if self.off > 0 {
+            self.buf.drain(..std::mem::take(&mut self.off));
+        }
+        if self.buf.is_empty() && self.buf.capacity() > MAX_READ_BUF_KEEP {
+            self.buf.shrink_to(0);
         }
     }
 
-    /// Drains queued writes until empty or `WouldBlock`. Returns `false` on error or stall timeout.
-    fn flush_writes(&mut self, write_timeout: Duration) -> bool {
-        while let Some(front) = self.write_queue.front_mut() {
-            let total = front.header.len() + front.payload.len();
-            if front.off >= total {
-                self.write_queue.pop_front();
-                continue;
-            }
-            let res = if front.off < front.header.len() {
-                let slices = [
-                    IoSlice::new(&front.header[front.off..]),
-                    IoSlice::new(&front.payload),
-                ];
-                self.stream.write_vectored(&slices)
-            } else {
-                let payload_off = front.off - front.header.len();
-                let slices = [IoSlice::new(&front.payload[payload_off..])];
-                self.stream.write_vectored(&slices)
-            };
-            match res {
-                Ok(0) => return false,
-                Ok(n) => {
-                    front.off += n;
-                    self.write_bytes = self.write_bytes.saturating_sub(n);
-                    self.write_since = Some(Instant::now());
-                    if front.off >= total {
-                        self.write_queue.pop_front();
-                    }
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    if self
-                        .write_since
-                        .is_some_and(|since| since.elapsed() >= write_timeout)
-                    {
-                        return false;
-                    }
-                    return true;
-                }
-                Err(_) => return false,
+    fn push_bytes(&mut self, bytes: &[u8]) -> bool {
+        if self.buf.len().saturating_add(bytes.len()) > MAX_READ_BUF_BYTES {
+            self.compact();
+            if self.buf.len().saturating_add(bytes.len()) > MAX_READ_BUF_BYTES {
+                return false;
             }
         }
-        self.write_since = None;
+        self.buf.extend_from_slice(bytes);
         true
     }
+}
 
-    fn input_parked(&self) -> bool {
-        matches!(
-            self.state,
-            ConnState::Attach {
-                parked: Some(_),
-                close_after_flush: false,
-                ..
-            }
-        )
-    }
+enum ReadOnce {
+    Drained,
+    Read,
+    Closed,
+}
 
-    fn desired_interest(&self) -> Interest {
-        if self.write_queue.is_empty() {
-            Interest::READABLE
-        } else {
-            Interest::READABLE | Interest::WRITABLE
+/// Performs one non-blocking read pass into `rbuf`, returning `Drained` on `WouldBlock` and
+/// tracking `hung_up` from Tokio's `READ_CLOSED` readiness flag.
+fn try_read_into(
+    read_half: &OwnedReadHalf,
+    rbuf: &mut ReaderBuf,
+    max_bytes: usize,
+    tmp: &mut [u8],
+) -> ReadOnce {
+    let mut read_total = 0usize;
+    loop {
+        if max_bytes > 0 && read_total >= max_bytes && rbuf.has_frame() {
+            return ReadOnce::Read;
         }
-    }
-
-    fn cleanup(&mut self) {
-        match &mut self.state {
-            ConnState::Control { in_flight } => {
-                if let Some(cancel) = in_flight.take() {
-                    cancel.store(true, Ordering::Release);
+        let avail = MAX_READ_BUF_BYTES.saturating_sub(rbuf.len());
+        if avail == 0 {
+            return ReadOnce::Closed;
+        }
+        let to_read = tmp.len().min(avail);
+        match read_half.try_read(&mut tmp[..to_read]) {
+            Ok(0) => return ReadOnce::Closed,
+            Ok(n) => {
+                if !rbuf.push_bytes(&tmp[..n]) {
+                    return ReadOnce::Closed;
+                }
+                read_total += n;
+                if max_bytes == 0 {
+                    return ReadOnce::Read;
                 }
             }
-            ConnState::Attach {
-                session, sub_id, ..
-            } => {
-                session.hub.unsubscribe(*sub_id);
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                return if read_total > 0 {
+                    ReadOnce::Read
+                } else {
+                    ReadOnce::Drained
+                };
             }
-            ConnState::Handshake { .. }
-            | ConnState::Watch { .. }
-            | ConnState::WatchDelta { .. } => {}
+            Err(_) => return ReadOnce::Closed,
         }
     }
 }
 
-impl Drop for Conn {
-    fn drop(&mut self) {
-        self.cleanup();
+enum ReadEvent {
+    Data,
+    Closed,
+    Cancelled,
+    TimedOut,
+}
+
+async fn read_next(
+    read_half: &OwnedReadHalf,
+    rbuf: &mut ReaderBuf,
+    hung_up: &mut bool,
+    cancel: &ConnCancel,
+    deadline: Option<Instant>,
+    max_bytes: usize,
+    tmp: &mut [u8],
+) -> ReadEvent {
+    loop {
+        match try_read_into(read_half, rbuf, max_bytes, tmp) {
+            ReadOnce::Read => return ReadEvent::Data,
+            ReadOnce::Closed => return ReadEvent::Closed,
+            ReadOnce::Drained => {}
+        }
+        if *hung_up {
+            return ReadEvent::Closed;
+        }
+        let ready_fut = async {
+            match deadline {
+                Some(dl) => tokio::time::timeout_at(dl, read_half.ready(Interest::READABLE)).await,
+                None => Ok(read_half.ready(Interest::READABLE).await),
+            }
+        };
+        match race2(cancel.cancelled(), ready_fut).await {
+            Either::A(()) => return ReadEvent::Cancelled,
+            Either::B(Err(_)) => return ReadEvent::TimedOut,
+            Either::B(Ok(Err(_))) => return ReadEvent::Closed,
+            Either::B(Ok(Ok(ready))) => {
+                *hung_up |= ready.is_read_closed();
+            }
+        }
     }
 }
 
-/// Per-loop index sets of active connections to avoid scanning all `conns` on every poll wakeup.
-#[derive(Default)]
-struct ConnSets {
-    unread: HashSet<Token>,
-    parked: HashSet<Token>,
-    handshake: HashSet<Token>,
-    pending_control: HashSet<Token>,
-    watch: HashSet<Token>,
-    watch_delta: HashSet<Token>,
-    attach: HashSet<Token>,
-    pending_write: HashSet<Token>,
-}
-
-impl ConnSets {
-    fn sync(&mut self, tok: Token, conn: &Conn) {
-        set_membership(&mut self.unread, tok, conn.unread);
-        set_membership(&mut self.parked, tok, conn.input_parked());
-        set_membership(
-            &mut self.handshake,
-            tok,
-            matches!(conn.state, ConnState::Handshake { .. }),
-        );
-        set_membership(
-            &mut self.pending_control,
-            tok,
-            matches!(conn.state, ConnState::Control { in_flight: None })
-                && !conn.read_buf.is_empty(),
-        );
-        set_membership(
-            &mut self.watch,
-            tok,
-            matches!(conn.state, ConnState::Watch { .. }),
-        );
-        set_membership(
-            &mut self.watch_delta,
-            tok,
-            matches!(conn.state, ConnState::WatchDelta { .. }),
-        );
-        set_membership(
-            &mut self.attach,
-            tok,
-            matches!(
-                conn.state,
-                ConnState::Attach {
-                    close_after_flush: false,
-                    ..
-                }
-            ),
-        );
-        set_membership(&mut self.pending_write, tok, !conn.write_queue.is_empty());
+/// Checks for peer hangup without reading bytes from the socket (preserves push-back while parked).
+fn check_read_closed_nonblocking(read_half: &OwnedReadHalf) -> bool {
+    {
+        use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+        let mut fds = [PollFd::new(read_half.as_ref().as_fd(), PollFlags::empty())];
+        if let Ok(n) = poll(&mut fds, PollTimeout::ZERO) {
+            if n > 0
+                && fds[0]
+                    .revents()
+                    .is_some_and(|r| r.intersects(PollFlags::POLLHUP | PollFlags::POLLERR))
+            {
+                return true;
+            }
+        }
     }
-
-    fn remove(&mut self, tok: Token) {
-        self.unread.remove(&tok);
-        self.parked.remove(&tok);
-        self.handshake.remove(&tok);
-        self.pending_control.remove(&tok);
-        self.watch.remove(&tok);
-        self.watch_delta.remove(&tok);
-        self.attach.remove(&tok);
-        self.pending_write.remove(&tok);
-    }
-
-    fn has_runnable_unread(&self) -> bool {
-        self.unread.iter().any(|tok| !self.parked.contains(tok))
-    }
-}
-
-fn set_membership(set: &mut HashSet<Token>, tok: Token, present: bool) {
-    if present {
-        set.insert(tok);
-    } else {
-        set.remove(&tok);
-    }
+    let mut ready_fut = std::pin::pin!(read_half.ready(Interest::READABLE));
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    matches!(
+        ready_fut.as_mut().poll(&mut cx),
+        Poll::Ready(Ok(ready)) if ready.is_read_closed()
+    )
 }
 
 pub fn serve_listener(manager: Arc<Manager>, listener: UnixListener) -> anyhow::Result<()> {
-    let stop = Arc::new(AtomicBool::new(false));
-    serve_listener_with_timeouts(
+    serve_listener_inner(
         manager,
         listener,
         HANDSHAKE_TIMEOUT,
         WRITE_TIMEOUT,
         MAX_CONNS,
-        stop,
+        None,
     )
 }
 
@@ -489,939 +589,1188 @@ pub fn serve_listener_with_timeouts(
     max_conns: usize,
     stop: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
+    serve_listener_inner(
+        manager,
+        listener,
+        handshake_timeout,
+        write_timeout,
+        max_conns,
+        Some(stop),
+    )
+}
+
+fn serve_listener_inner(
+    manager: Arc<Manager>,
+    listener: UnixListener,
+    handshake_timeout: Duration,
+    write_timeout: Duration,
+    max_conns: usize,
+    stop: Option<Arc<AtomicBool>>,
+) -> anyhow::Result<()> {
     listener.set_nonblocking(true)?;
-    let mut mio_listener = MioListener::from_std(listener);
-    let mut poll = Poll::new()?;
-    poll.registry()
-        .register(&mut mio_listener, LISTENER_TOKEN, Interest::READABLE)?;
+    let workers = (protoagent_sys::cores() as usize).clamp(2, 4);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(4)
+        .thread_name("net-tokio")
+        .enable_io()
+        .enable_time()
+        .build()?;
 
-    let waker = LoopWaker::new(Waker::new(poll.registry(), WAKER_TOKEN)?);
-    let wake_fn: Arc<dyn Fn() + Send + Sync> = {
-        let w = Arc::clone(&waker);
-        Arc::new(move || w.wake())
-    };
-    manager.ctl.attach(Arc::clone(&wake_fn));
-    let pool = WorkerPool::new(Arc::clone(&wake_fn));
+    let server_cancel = CancelFlag::default();
+    let pool = Arc::new(WorkerPool::new(rt.handle().clone()));
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let active_done = Arc::new(Notify::new());
+    let ctx = Arc::new(ServerCtx {
+        manager: Arc::clone(&manager),
+        pool: Arc::clone(&pool),
+        conns: Arc::new(Semaphore::new(max_conns)),
+        active_conns: Arc::clone(&active_conns),
+        active_done: Arc::clone(&active_done),
+        watch_delta_cache: WatchDeltaCache::default(),
+        ping_bytes: Arc::from(WATCH_DELTA_PING),
+        handshake_timeout,
+        write_timeout,
+        max_conns,
+        server_cancel: server_cancel.clone(),
+        rt_handle: rt.handle().clone(),
+    });
 
-    let watch_clients = Arc::new(AtomicUsize::new(0));
-    let watch_delta_clients = Arc::new(AtomicUsize::new(0));
-    let notifier_stop = Arc::clone(&stop);
-    let notifier_manager = Arc::clone(&manager);
-    let notifier_reg = manager.reg.clone();
-    let notifier_wake = Arc::clone(&waker);
-    let notifier_watch = Arc::clone(&watch_clients);
-    let notifier_watch_delta = Arc::clone(&watch_delta_clients);
-    let notifier = std::thread::Builder::new()
-        .name("watch-notifier".into())
-        .spawn(move || {
-            let mut seen = notifier_reg.generation();
-            while !notifier_stop.load(Ordering::Acquire) {
-                let next = notifier_reg.wait_change(seen, Duration::from_millis(250));
-                if next != seen {
-                    seen = next;
-                    // Pre-build cached watch frames off the mio event loop when watchers exist.
-                    if notifier_watch_delta.load(Ordering::Relaxed) > 0 {
-                        let _ = notifier_manager.watch_snapshot(seen);
+    let res = rt.block_on(async move {
+        let tokio_listener = TokioListener::from_std(listener)?;
+        let (ctl_initial, ctl_rx) = ctx.manager.ctl.attach();
+        let ctl_handle = tokio::spawn(run_ctl_coordinator(Arc::clone(&ctx), ctl_initial, ctl_rx));
+        let stop_handle = stop.map(|stop_flag| {
+            let cancel = ctx.server_cancel.clone();
+            tokio::spawn(async move {
+                loop {
+                    if stop_flag.load(Ordering::Acquire) {
+                        cancel.cancel();
+                        return;
                     }
-                    if notifier_watch.load(Ordering::Relaxed) > 0 {
-                        let _ = notifier_manager.watch_update(seen);
-                    }
-                    notifier_wake.wake();
-                }
-            }
-        })?;
-
-    let maintenance_interval = MAINTENANCE_INTERVAL
-        .min(handshake_timeout / 2)
-        .min(write_timeout / 2)
-        .max(Duration::from_millis(5));
-    let poll_timeout = Duration::from_millis(50)
-        .min(maintenance_interval)
-        .max(Duration::from_millis(5));
-    let mut events = Events::with_capacity(256);
-    let mut conns: HashMap<Token, Conn> = HashMap::new();
-    let mut sets = ConnSets::default();
-    let mut ctl_listeners: HashMap<Token, (String, std::path::PathBuf, MioListener)> =
-        HashMap::new();
-    let mut ctl_by_session: HashMap<String, Token> = HashMap::new();
-    let mut next_token: usize = FIRST_CONN_TOKEN;
-    let mut last_watch_gen = manager.reg.generation();
-    let mut next_maintenance = Instant::now() + maintenance_interval;
-    let mut accept_paused_until: Option<Instant> = None;
-    let ping_bytes: Arc<[u8]> = Arc::from(WATCH_DELTA_PING);
-    let mut ctl_accept_ready = Vec::new();
-    let mut writable = Vec::new();
-    let mut dirty: HashSet<Token> = HashSet::new();
-    let mut attach_ready: Vec<Token> = Vec::new();
-    let mut scratch: Vec<Token> = Vec::new();
-    let mut to_close: HashSet<Token> = HashSet::new();
-
-    let alloc_token =
-        |next_token: &mut usize,
-         conns: &HashMap<Token, Conn>,
-         ctl_listeners: &HashMap<Token, (String, std::path::PathBuf, MioListener)>| {
-            let mut tok = Token(*next_token);
-            while tok.0 < FIRST_CONN_TOKEN
-                || conns.contains_key(&tok)
-                || ctl_listeners.contains_key(&tok)
-            {
-                *next_token = next_token.wrapping_add(1).max(FIRST_CONN_TOKEN);
-                tok = Token(*next_token);
-            }
-            *next_token = next_token.wrapping_add(1).max(FIRST_CONN_TOKEN);
-            tok
-        };
-
-    while !stop.load(Ordering::Acquire) {
-        // Register/unregister any per-session ctl.sock listeners requested by Manager.
-        for cmd in manager.ctl.drain() {
-            match cmd {
-                CtlCmd::Register {
-                    session,
-                    path,
-                    listener,
-                } => {
-                    if let Some(old_tok) = ctl_by_session.remove(&session) {
-                        if let Some((_, old_path, mut old_l)) = ctl_listeners.remove(&old_tok) {
-                            let _ = poll.registry().deregister(&mut old_l);
-                            if old_path != path {
-                                let _ = std::fs::remove_file(old_path);
-                            }
-                        }
-                    }
-                    let mut mio_l = MioListener::from_std(listener);
-                    let ltok = alloc_token(&mut next_token, &conns, &ctl_listeners);
-                    if poll
-                        .registry()
-                        .register(&mut mio_l, ltok, Interest::READABLE)
-                        .is_ok()
-                    {
-                        ctl_by_session.insert(session.clone(), ltok);
-                        ctl_listeners.insert(ltok, (session, path, mio_l));
-                    } else {
-                        let _ = std::fs::remove_file(&path);
+                    if matches!(
+                        race2(cancel.cancelled(), tokio::time::sleep(STOP_POLL_INTERVAL)).await,
+                        Either::A(())
+                    ) {
+                        return;
                     }
                 }
-                CtlCmd::Unregister { session } => {
-                    if let Some(old_tok) = ctl_by_session.remove(&session) {
-                        if let Some((_, old_path, mut old_l)) = ctl_listeners.remove(&old_tok) {
-                            let _ = poll.registry().deregister(&mut old_l);
-                            let _ = std::fs::remove_file(old_path);
-                        }
+            })
+        });
+
+        run_accept_loop(
+            Arc::clone(&ctx),
+            tokio_listener,
+            ClientRole::Human,
+            ctx.server_cancel.clone(),
+        )
+        .await;
+        ctx.server_cancel.cancel();
+        ctx.manager.ctl.detach();
+
+        let _ = ctl_handle.await;
+        if let Some(h) = stop_handle {
+            let _ = h.await;
+        }
+        let _ = tokio::time::timeout(
+            SHUTDOWN_DRAIN_TIMEOUT,
+            wait_active_conns_zero(&ctx.active_conns, &ctx.active_done),
+        )
+        .await;
+        Ok::<(), anyhow::Error>(())
+    });
+
+    server_cancel.cancel();
+    manager.ctl.detach();
+    rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    drop(pool);
+    res
+}
+
+async fn wait_active_conns_zero(count: &AtomicUsize, done: &Notify) {
+    loop {
+        if count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut notified = std::pin::pin!(done.notified());
+        notified.as_mut().enable();
+        if count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        notified.await;
+    }
+}
+
+async fn run_accept_loop(
+    ctx: Arc<ServerCtx>,
+    listener: TokioListener,
+    role: ClientRole,
+    cancel: CancelFlag,
+) {
+    loop {
+        match race2(cancel.cancelled(), listener.accept()).await {
+            Either::A(()) => return,
+            Either::B(Ok((stream, _))) => {
+                let Ok(permit) = Arc::clone(&ctx.conns).try_acquire_owned() else {
+                    match &role {
+                        ClientRole::Human => dwarn!(
+                            "daemon",
+                            "connection limit ({}) reached, dropping client",
+                            ctx.max_conns
+                        ),
+                        ClientRole::Step { .. } => dwarn!(
+                            "daemon",
+                            "connection limit ({}) reached, dropping ctl client",
+                            ctx.max_conns
+                        ),
                     }
+                    drop(stream);
+                    continue;
+                };
+                spawn_connection(Arc::clone(&ctx), stream, permit, role.clone());
+            }
+            Either::B(Err(e)) if e.kind() == ErrorKind::Interrupted => continue,
+            Either::B(Err(e)) if protoagent_sys::is_fd_limit_error(&e) => {
+                dwarn!(
+                    "daemon",
+                    "accept hit fd limit ({e}); pausing accept for {}ms",
+                    ACCEPT_FD_BACKOFF.as_millis()
+                );
+                if matches!(
+                    race2(cancel.cancelled(), tokio::time::sleep(ACCEPT_FD_BACKOFF)).await,
+                    Either::A(())
+                ) {
+                    return;
+                }
+            }
+            Either::B(Err(e)) => {
+                match &role {
+                    ClientRole::Human => dwarn!("daemon", "accept: {e}"),
+                    ClientRole::Step { session } => dwarn!("daemon", "ctl accept ({session}): {e}"),
+                }
+                if matches!(
+                    race2(cancel.cancelled(), tokio::time::sleep(ACCEPT_FD_BACKOFF)).await,
+                    Either::A(())
+                ) {
+                    return;
                 }
             }
         }
+    }
+}
 
-        // a client read only in part has its turn again right after everyone else's
-        let timeout = if sets.has_runnable_unread() {
-            Duration::ZERO
-        } else {
-            poll_timeout
-        };
-        if let Err(e) = poll.poll(&mut events, Some(timeout)) {
-            if e.kind() == ErrorKind::Interrupted {
-                continue;
+struct CtlEntry {
+    cancel: CancelFlag,
+    handle: JoinHandle<()>,
+}
+
+/// Applies a dynamic `ctl.sock` lifecycle command without unlinking socket files on Tokio
+/// workers; `CtlHub::{open, close, close_all}` already unlink under `CtlHub::inner` lock,
+/// preventing a late `Unregister` / `CloseAll` from deleting a freshly reopened socket.
+async fn apply_ctl_cmd(
+    ctx: &Arc<ServerCtx>,
+    listeners: &mut HashMap<String, CtlEntry>,
+    cmd: CtlCmd,
+) {
+    match cmd {
+        CtlCmd::Register {
+            session, listener, ..
+        } => {
+            if let Some(old) = listeners.remove(&session) {
+                old.cancel.cancel();
+                let _ = old.handle.await;
             }
-            dwarn!("daemon", "mio poll error: {e}");
+            if let Ok(tokio_l) = TokioListener::from_std(listener) {
+                let cancel = CancelFlag::default();
+                let handle = tokio::spawn(run_accept_loop(
+                    Arc::clone(ctx),
+                    tokio_l,
+                    ClientRole::Step {
+                        session: session.clone(),
+                    },
+                    cancel.clone(),
+                ));
+                listeners.insert(session, CtlEntry { cancel, handle });
+            }
+        }
+        CtlCmd::Unregister { session } => {
+            if let Some(old) = listeners.remove(&session) {
+                old.cancel.cancel();
+                let _ = old.handle.await;
+            }
+        }
+        CtlCmd::CloseAll => {
+            for (_, old) in listeners.drain() {
+                old.cancel.cancel();
+                let _ = old.handle.await;
+            }
+        }
+    }
+}
+
+async fn run_ctl_coordinator(
+    ctx: Arc<ServerCtx>,
+    initial: Vec<CtlCmd>,
+    mut rx: mpsc::Receiver<CtlCmd>,
+) {
+    let mut listeners: HashMap<String, CtlEntry> = HashMap::new();
+    for cmd in initial {
+        apply_ctl_cmd(&ctx, &mut listeners, cmd).await;
+    }
+
+    loop {
+        if ctx.server_cancel.is_cancelled() {
             break;
         }
-
-        let mut wake_fired = false;
-        let mut accept_ready = false;
-        ctl_accept_ready.clear();
-        writable.clear();
-        dirty.clear();
-        attach_ready.clear();
-        to_close.clear();
-
-        for ev in &events {
-            match ev.token() {
-                LISTENER_TOKEN => accept_ready = true,
-                WAKER_TOKEN => wake_fired = true,
-                tok if ctl_listeners.contains_key(&tok) => ctl_accept_ready.push(tok),
-                tok => {
-                    if let Some(conn) = conns.get_mut(&tok) {
-                        if ev.is_readable() {
-                            conn.unread = true;
-                            sets.unread.insert(tok);
-                        }
-                        conn.hung_up |= ev.is_read_closed();
-                    }
-                    if ev.is_writable() {
-                        writable.push(tok);
-                    }
+        match race2(ctx.server_cancel.cancelled(), rx.recv()).await {
+            Either::A(()) | Either::B(None) => break,
+            Either::B(Some(cmd)) => {
+                apply_ctl_cmd(&ctx, &mut listeners, cmd).await;
+                // Drain `rx` and `pending` atomically under `CtlHub::inner` to preserve FIFO order.
+                for next in ctx.manager.ctl.drain_ready(&mut rx) {
+                    apply_ctl_cmd(&ctx, &mut listeners, next).await;
                 }
             }
         }
+    }
 
-        if accept_ready && accept_paused_until.is_none() {
-            loop {
-                match mio_listener.accept() {
-                    Ok((mut stream, _)) => {
-                        if conns.len() >= max_conns {
-                            dwarn!(
-                                "daemon",
-                                "connection limit ({max_conns}) reached, dropping client"
-                            );
-                            continue;
-                        }
-                        let tok = alloc_token(&mut next_token, &conns, &ctl_listeners);
-                        if poll
-                            .registry()
-                            .register(&mut stream, tok, Interest::READABLE)
-                            .is_ok()
-                        {
-                            let conn = Conn::new(stream, handshake_timeout, ClientRole::Human);
-                            sets.sync(tok, &conn);
-                            conns.insert(tok, conn);
-                        }
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(e) if protoagent_sys::is_fd_limit_error(&e) => {
-                        dwarn!(
-                            "daemon",
-                            "accept hit fd limit ({e}); pausing accept for {}ms",
-                            ACCEPT_FD_BACKOFF.as_millis()
-                        );
-                        let _ = poll.registry().deregister(&mut mio_listener);
-                        accept_paused_until = Some(Instant::now() + ACCEPT_FD_BACKOFF);
-                        break;
-                    }
-                    Err(e) => {
-                        dwarn!("daemon", "accept: {e}");
-                        break;
-                    }
-                }
+    for (_, entry) in listeners.drain() {
+        entry.cancel.cancel();
+        let _ = entry.handle.await;
+    }
+}
+
+fn spawn_connection(
+    ctx: Arc<ServerCtx>,
+    stream: TokioStream,
+    permit: OwnedSemaphorePermit,
+    role: ClientRole,
+) {
+    let conn_guard =
+        ActiveConnGuard::new(Arc::clone(&ctx.active_conns), Arc::clone(&ctx.active_done));
+    let conn_cancel = ConnCancel::new(ctx.server_cancel.clone());
+    let (read_half, write_half) = stream.into_split();
+    let (high_tx, high_rx) = mpsc::channel(HIGH_LANE_CAP);
+    let (normal_tx, normal_rx) = mpsc::channel(NORMAL_LANE_CAP);
+
+    let rt_handle = ctx.rt_handle.clone();
+    let mut writer_handle = rt_handle.spawn(run_writer(
+        write_half,
+        high_rx,
+        normal_rx,
+        ctx.write_timeout,
+        conn_cancel.clone(),
+    ));
+    let mut reader_handle = rt_handle.spawn(run_reader(
+        read_half,
+        Arc::clone(&ctx),
+        role,
+        high_tx,
+        normal_tx,
+        conn_cancel.clone(),
+    ));
+
+    rt_handle.spawn(async move {
+        let _conn_guard = conn_guard;
+        let (read_half, write_half) = match race2(&mut writer_handle, &mut reader_handle).await {
+            Either::A(writer_res) => {
+                conn_cancel.cancel();
+                let reader_res = reader_handle.await;
+                (reader_res.ok().map(|r| r.1), writer_res.ok())
             }
-        }
-
-        for &ltok in &ctl_accept_ready {
-            while let Some((session, _, l)) = ctl_listeners.get(&ltok) {
-                let accepted = (session.clone(), l.accept());
-                match accepted.1 {
-                    Ok((mut stream, _)) => {
-                        if conns.len() >= max_conns {
-                            dwarn!(
-                                "daemon",
-                                "connection limit ({max_conns}) reached, dropping ctl client"
-                            );
-                            continue;
-                        }
-                        let tok = alloc_token(&mut next_token, &conns, &ctl_listeners);
-                        if poll
-                            .registry()
-                            .register(&mut stream, tok, Interest::READABLE)
-                            .is_ok()
-                        {
-                            let conn = Conn::new(
-                                stream,
-                                handshake_timeout,
-                                ClientRole::Step {
-                                    session: accepted.0,
-                                },
-                            );
-                            sets.sync(tok, &conn);
-                            conns.insert(tok, conn);
-                        }
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(e) => {
-                        dwarn!("daemon", "ctl accept ({}): {e}", accepted.0);
-                        break;
-                    }
-                }
-            }
-        }
-
-        if wake_fired {
-            // Clear before draining so concurrent producers re-arm the waker instead of losing a wakeup.
-            waker.clear();
-        }
-
-        // Drain completed worker results (RPC responses and prepared Attach streams).
-        while let Some(res) = pool.try_recv_result() {
-            match res {
-                WorkerResult::Rpc { token, resp } => {
-                    if let Some(conn) = conns.get_mut(&token) {
-                        if let ConnState::Control { in_flight } = &mut conn.state {
-                            in_flight.take();
-                            conn.enqueue_response(&resp);
-                            sets.sync(token, conn);
-                            dirty.insert(token);
-                        }
-                    }
-                }
-                WorkerResult::Attach {
-                    token,
-                    req_id,
-                    session,
-                    after_off,
-                    mode,
-                    prepared:
-                        PreparedAttach {
-                            tail,
-                            size,
-                            replay,
-                            total,
-                            sub_id,
-                            rx,
-                        },
-                } => {
-                    let Some(conn) = conns.get_mut(&token) else {
-                        session.hub.unsubscribe(sub_id);
-                        continue;
-                    };
-                    if !matches!(conn.state, ConnState::Control { .. }) {
-                        session.hub.unsubscribe(sub_id);
-                        continue;
-                    }
-                    conn.enqueue_response(&ServerResponse {
-                        id: req_id,
-                        ok: true,
-                        ..Default::default()
-                    });
-                    if replay == Replay::Gap {
-                        let _ = conn.enqueue_json(&AttachEvent::Gap { dropped: after_off });
-                    }
-                    if let Some((cols, rows)) = size {
-                        let _ = conn.enqueue_json(&AttachEvent::Size { cols, rows });
-                    }
-                    for chunk in tail.chunks(32 * 1024) {
-                        conn.enqueue_frame(chunk, true);
-                    }
-                    let _ = conn.enqueue_json(&AttachEvent::TailEnd { offset: total });
-
-                    let status = session.status();
-                    if status != crate::registry::Status::Running {
-                        let code = session.snapshot().exit_code;
-                        let _ = conn.enqueue_json(&AttachEvent::Status {
-                            status: status.as_str().into(),
-                            exit_code: code,
-                        });
-                        session.hub.unsubscribe(sub_id);
-                        conn.close_after_flush = true;
-                        conn.state = ConnState::Control { in_flight: None };
-                    } else {
-                        conn.state = ConnState::Attach {
-                            session,
-                            sub_id,
-                            rx,
-                            mode,
-                            parked: None,
-                            close_after_flush: false,
-                        };
-                        if !conn.read_buf.is_empty() {
-                            conn.unread = true;
-                        }
-                        attach_ready.push(token);
-                    }
-                    sets.sync(token, conn);
-                    dirty.insert(token);
-                }
-            }
-        }
-
-        scratch.clear();
-        scratch.extend(
-            sets.unread
-                .iter()
-                .copied()
-                .filter(|tok| !sets.parked.contains(tok)),
-        );
-        for &tok in &scratch {
-            let Some(conn) = conns.get_mut(&tok) else {
-                sets.remove(tok);
-                continue;
-            };
-            if !read_incoming(tok, conn, &manager, &pool, &wake_fn) {
-                to_close.insert(tok);
-            } else {
-                sets.sync(tok, conn);
-                dirty.insert(tok);
-            }
-        }
-
-        for &tok in &writable {
-            let Some(conn) = conns.get_mut(&tok) else {
-                continue;
-            };
-            if !conn.flush_writes(write_timeout) {
-                to_close.insert(tok);
-            } else {
-                sets.sync(tok, conn);
-                dirty.insert(tok);
-                if !wake_fired && sets.attach.contains(&tok) {
-                    attach_ready.push(tok);
-                }
-            }
-        }
-
-        // Process Control buffered frames (after an RPC completes), parked Attach input,
-        // Watch updates immediately on generation change, and periodic maintenance
-        // (handshake deadlines, watch heartbeats, write stall timeouts).
-        let cur_watch_gen = manager.reg.generation();
-        let watch_changed = cur_watch_gen != last_watch_gen;
-        if watch_changed {
-            last_watch_gen = cur_watch_gen;
-        }
-        let now = Instant::now();
-        let run_maintenance = now >= next_maintenance;
-        if run_maintenance {
-            next_maintenance = now + maintenance_interval;
-        }
-
-        if run_maintenance && !sets.handshake.is_empty() {
-            for &tok in &sets.handshake {
-                if to_close.contains(&tok) {
-                    continue;
-                }
-                if let Some(conn) = conns.get(&tok) {
-                    if matches!(conn.state, ConnState::Handshake { deadline } if now >= deadline) {
-                        to_close.insert(tok);
-                    }
-                }
-            }
-        }
-
-        if !sets.pending_control.is_empty() {
-            scratch.clear();
-            scratch.extend(sets.pending_control.iter().copied());
-            for &tok in &scratch {
-                if to_close.contains(&tok) {
-                    continue;
-                }
-                let Some(conn) = conns.get_mut(&tok) else {
-                    sets.remove(tok);
-                    continue;
+            Either::B(reader_res) => {
+                let (exit, rh) = match reader_res {
+                    Ok((exit, rh)) => (exit, Some(rh)),
+                    Err(_) => (ReaderExit::Abort, None),
                 };
-                if !process_incoming(tok, conn, &manager, &pool, &wake_fn) {
-                    to_close.insert(tok);
+                if matches!(exit, ReaderExit::Abort) {
+                    conn_cancel.cancel();
+                }
+                let wh = writer_handle.await.ok();
+                (rh, wh)
+            }
+        };
+        // Release the connection slot BEFORE dropping socket halves so a peer observing EOF
+        // immediately sees the freed slot and unsubscribed Hub entry.
+        drop(permit);
+        drop(read_half);
+        drop(write_half);
+    });
+}
+
+enum ReaderExit {
+    /// Reader finished normally after enqueueing final frames; let writer flush them cleanly.
+    FlushWriter,
+    /// Reader hit EOF, timeout, protocol error, or cancellation; tear down writer immediately.
+    Abort,
+}
+
+async fn recv_prioritized(
+    high_rx: &mut mpsc::Receiver<OutboundFrame>,
+    normal_rx: &mut mpsc::Receiver<OutboundFrame>,
+    stashed_normal: &mut Option<OutboundFrame>,
+) -> Option<OutboundFrame> {
+    if let Ok(frame) = high_rx.try_recv() {
+        return Some(frame);
+    }
+    if let Some(normal) = stashed_normal.take() {
+        if let Ok(high) = high_rx.try_recv() {
+            *stashed_normal = Some(normal);
+            return Some(high);
+        }
+        return Some(normal);
+    }
+    std::future::poll_fn(|cx| {
+        let mut high_closed = false;
+        match high_rx.poll_recv(cx) {
+            Poll::Ready(Some(frame)) => return Poll::Ready(Some(frame)),
+            Poll::Ready(None) => high_closed = true,
+            Poll::Pending => {}
+        }
+        match normal_rx.poll_recv(cx) {
+            Poll::Ready(Some(normal)) => {
+                // Re-check `high_rx` after dequeueing from `normal_rx` so a high-priority frame
+                // sent between the two polls never gets overtaken by a subsequent normal frame.
+                if let Ok(high) = high_rx.try_recv() {
+                    *stashed_normal = Some(normal);
+                    Poll::Ready(Some(high))
                 } else {
-                    sets.sync(tok, conn);
-                    dirty.insert(tok);
+                    Poll::Ready(Some(normal))
                 }
             }
+            Poll::Ready(None) if high_closed => Poll::Ready(None),
+            Poll::Ready(None) | Poll::Pending => Poll::Pending,
         }
+    })
+    .await
+}
 
-        if !sets.parked.is_empty() {
-            scratch.clear();
-            scratch.extend(sets.parked.iter().copied());
-            for &tok in &scratch {
-                if to_close.contains(&tok) {
-                    continue;
-                }
-                let Some(conn) = conns.get_mut(&tok) else {
-                    sets.remove(tok);
-                    continue;
-                };
-                if !resume_input(tok, conn, &manager, &pool, &wake_fn) {
-                    to_close.insert(tok);
-                    continue;
-                }
-                // not reading pushes back on the client, but its hangup still counts
-                if conn.input_parked() && conn.hung_up {
-                    to_close.insert(tok);
-                    continue;
-                }
-                if !conn.input_parked() {
-                    sets.sync(tok, conn);
-                    dirty.insert(tok);
-                }
-            }
-        }
-
-        if (watch_changed || run_maintenance)
-            && (!sets.watch.is_empty() || !sets.watch_delta.is_empty())
-        {
-            let mut cur_snap: Option<Arc<WatchSnapshot>> = None;
-            let mut delta_cache: HashMap<u64, Option<Arc<[u8]>>> = HashMap::new();
-
-            for &tok in &sets.watch {
-                if to_close.contains(&tok) {
-                    continue;
-                }
-                let Some(conn) = conns.get_mut(&tok) else {
-                    continue;
-                };
-                let watch_to_send = match &mut conn.state {
-                    ConnState::Watch { last, last_written } => {
-                        let due_hb = now.duration_since(*last_written) >= WATCH_HEARTBEAT;
-                        if watch_changed || due_hb {
-                            let bytes = manager.watch_update(cur_watch_gen);
-                            if last.as_ref() != Some(&bytes) || due_hb {
-                                *last = Some(Arc::clone(&bytes));
-                                *last_written = now;
-                                Some(bytes)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-                if let Some(bytes) = watch_to_send {
-                    let _ = conn.enqueue_arc_frame(bytes, false);
-                    dirty.insert(tok);
-                }
-            }
-
-            for &tok in &sets.watch_delta {
-                if to_close.contains(&tok) {
-                    continue;
-                }
-                let Some(conn) = conns.get_mut(&tok) else {
-                    continue;
-                };
-                let watch_to_send = match &mut conn.state {
-                    ConnState::WatchDelta { last, last_written } => {
-                        let due_hb = now.duration_since(*last_written) >= WATCH_HEARTBEAT;
-                        if watch_changed && last.gen != cur_watch_gen {
-                            let snap = cur_snap
-                                .get_or_insert_with(|| manager.watch_snapshot(cur_watch_gen));
-                            let prev_gen = last.gen;
-                            let delta_bytes = delta_cache
-                                .entry(prev_gen)
-                                .or_insert_with(|| {
-                                    let (changed, removed) =
-                                        diff_sessions(&last.sessions, &snap.sessions);
-                                    let rev_changed = last.revisions() != snap.revisions();
-                                    if changed.is_empty() && removed.is_empty() && !rev_changed {
-                                        return None;
-                                    }
-                                    let frame = WatchDeltaFrame::Delta {
-                                        changed,
-                                        removed,
-                                        projects_gen: snap.projects_gen,
-                                        health_rev: snap.health_rev,
-                                        machine_rev: snap.machine_rev,
-                                        github_rev: snap.github_rev,
-                                        linear_rev: snap.linear_rev,
-                                    };
-                                    serde_json::to_vec(&frame).ok().map(Into::into)
-                                })
-                                .clone();
-                            *last = Arc::clone(snap);
-                            if let Some(bytes) = delta_bytes {
-                                *last_written = now;
-                                Some(bytes)
-                            } else if due_hb {
-                                *last_written = now;
-                                Some(Arc::clone(&ping_bytes))
-                            } else {
-                                None
-                            }
-                        } else if due_hb {
-                            *last_written = now;
-                            Some(Arc::clone(&ping_bytes))
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-                if let Some(bytes) = watch_to_send {
-                    let _ = conn.enqueue_arc_frame(bytes, false);
-                    dirty.insert(tok);
-                }
-            }
-        }
-
-        if wake_fired && !sets.attach.is_empty() {
-            scratch.clear();
-            scratch.extend(sets.attach.iter().copied());
+async fn write_frame_with_timeout(
+    write_half: &mut OwnedWriteHalf,
+    frame: &OutboundFrame,
+    write_timeout: Duration,
+    cancel: &ConnCancel,
+) -> bool {
+    if frame.payload.len() > MAX_FRAME as usize {
+        return false;
+    }
+    let len = (frame.payload.len() as u32).to_le_bytes();
+    let header = [
+        len[0],
+        len[1],
+        len[2],
+        len[3],
+        if frame.binary { FLAG_BINARY } else { 0 },
+    ];
+    let total = header.len() + frame.payload.len();
+    let mut off = 0usize;
+    let mut deadline = Instant::now() + write_timeout;
+    while off < total {
+        let res = if off < header.len() {
+            let slices = [IoSlice::new(&header[off..]), IoSlice::new(&frame.payload)];
+            write_half.try_write_vectored(&slices)
         } else {
-            scratch.clear();
-            scratch.append(&mut attach_ready);
-        }
-        for &tok in &scratch {
-            if to_close.contains(&tok) {
-                continue;
+            let payload_off = off - header.len();
+            let slices = [IoSlice::new(&frame.payload[payload_off..])];
+            write_half.try_write_vectored(&slices)
+        };
+        match res {
+            Ok(0) => return false,
+            Ok(n) => {
+                off += n;
+                // Advance the stall deadline strictly on forward write progress.
+                deadline = Instant::now() + write_timeout;
             }
-            let Some(conn) = conns.get_mut(&tok) else {
-                continue;
-            };
-            let prev_write = conn.write_bytes;
-            if !drain_attach_hub(conn) {
-                to_close.insert(tok);
-                continue;
-            }
-            let now_closing = matches!(
-                conn.state,
-                ConnState::Attach {
-                    close_after_flush: true,
-                    ..
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if cancel.is_cancelled() {
+                    return false;
                 }
-            );
-            if conn.write_bytes != prev_write || now_closing {
-                sets.sync(tok, conn);
-                dirty.insert(tok);
-            }
-        }
-
-        if run_maintenance && !sets.pending_write.is_empty() {
-            for &tok in &sets.pending_write {
-                if to_close.contains(&tok) {
-                    continue;
-                }
-                if let Some(conn) = conns.get(&tok) {
-                    if conn
-                        .write_since
-                        .is_some_and(|since| now.duration_since(since) >= write_timeout)
-                    {
-                        dirty.insert(tok);
-                    }
+                let wait = tokio::time::timeout_at(deadline, write_half.writable());
+                match race2(cancel.cancelled(), wait).await {
+                    Either::A(()) => return false,
+                    Either::B(Ok(Ok(()))) => continue,
+                    Either::B(Ok(Err(_))) | Either::B(Err(_)) => return false,
                 }
             }
-        }
-
-        for &tok in &dirty {
-            if to_close.contains(&tok) {
-                continue;
-            }
-            let Some(conn) = conns.get_mut(&tok) else {
-                continue;
-            };
-            if !conn.flush_writes(write_timeout) {
-                to_close.insert(tok);
-                continue;
-            }
-            let finished = conn.close_after_flush && conn.write_queue.is_empty()
-                || matches!(
-                    conn.state,
-                    ConnState::Attach {
-                        close_after_flush: true,
-                        ..
-                    }
-                ) && conn.write_queue.is_empty();
-            if finished {
-                to_close.insert(tok);
-                continue;
-            }
-            sets.sync(tok, conn);
-            let want = conn.desired_interest();
-            if want != conn.interest {
-                if poll
-                    .registry()
-                    .reregister(&mut conn.stream, tok, want)
-                    .is_ok()
-                {
-                    conn.interest = want;
-                } else {
-                    to_close.insert(tok);
-                }
-            }
-        }
-
-        let closed_any = !to_close.is_empty();
-        for &tok in &to_close {
-            sets.remove(tok);
-            if let Some(mut conn) = conns.remove(&tok) {
-                let _ = poll.registry().deregister(&mut conn.stream);
-            }
-        }
-
-        watch_clients.store(sets.watch.len(), Ordering::Relaxed);
-        watch_delta_clients.store(sets.watch_delta.len(), Ordering::Relaxed);
-
-        if let Some(until) = accept_paused_until {
-            if closed_any || Instant::now() >= until {
-                if poll
-                    .registry()
-                    .register(&mut mio_listener, LISTENER_TOKEN, Interest::READABLE)
-                    .is_ok()
-                {
-                    accept_paused_until = None;
-                } else {
-                    accept_paused_until = Some(Instant::now() + ACCEPT_FD_BACKOFF);
-                }
-            }
+            Err(_) => return false,
         }
     }
-
-    stop.store(true, Ordering::Release);
-    manager.ctl.detach();
-    let _ = notifier.join();
-    for (_, (_, path, mut l)) in ctl_listeners.drain() {
-        let _ = poll.registry().deregister(&mut l);
-        let _ = std::fs::remove_file(path);
-    }
-    drop(conns);
-    drop(pool);
-    Ok(())
+    true
 }
 
-/// Reads and processes what the client sent: all of it, or one pass of an attach (`unread` then
-/// stays set). Returns `false` if the connection should be closed immediately.
-fn read_incoming(
-    tok: Token,
-    conn: &mut Conn,
-    manager: &Arc<Manager>,
-    pool: &WorkerPool,
-    wake_fn: &Arc<dyn Fn() + Send + Sync>,
-) -> bool {
-    let more = match conn.read_available() {
-        ReadPass::Drained => false,
-        ReadPass::Partial => true,
-        ReadPass::Closed => return false,
-    };
-    // once the session is over nothing the client sends matters, only the flush to it
-    let closing = matches!(
-        conn.state,
-        ConnState::Attach {
-            close_after_flush: true,
-            ..
+async fn run_writer(
+    mut write_half: OwnedWriteHalf,
+    mut high_rx: mpsc::Receiver<OutboundFrame>,
+    mut normal_rx: mpsc::Receiver<OutboundFrame>,
+    write_timeout: Duration,
+    cancel: ConnCancel,
+) -> OwnedWriteHalf {
+    let mut stashed_normal = None;
+    while let Either::B(Some(frame)) = race2(
+        cancel.cancelled(),
+        recv_prioritized(&mut high_rx, &mut normal_rx, &mut stashed_normal),
+    )
+    .await
+    {
+        let close_after = frame.close_after;
+        if !write_frame_with_timeout(&mut write_half, &frame, write_timeout, &cancel).await {
+            return write_half;
         }
-    );
-    conn.unread = more && !closing;
-    process_incoming(tok, conn, manager, pool, wake_fn)
+        if close_after {
+            return write_half;
+        }
+    }
+    write_half
 }
 
-/// Processes complete incoming frames from `conn.read_buf` according to its current phase.
-/// Returns `false` if the connection should be closed immediately.
-fn process_incoming(
-    tok: Token,
-    conn: &mut Conn,
-    manager: &Arc<Manager>,
-    pool: &WorkerPool,
-    wake_fn: &Arc<dyn Fn() + Send + Sync>,
+async fn send_high(
+    tx: &mpsc::Sender<OutboundFrame>,
+    frame: OutboundFrame,
+    cancel: &ConnCancel,
 ) -> bool {
-    let keep = process_frames(tok, conn, manager, pool, wake_fn);
-    conn.compact_read_buf();
-    keep
+    matches!(
+        race2(cancel.cancelled(), tx.send(frame)).await,
+        Either::B(Ok(()))
+    )
 }
 
-fn process_frames(
-    tok: Token,
-    conn: &mut Conn,
-    manager: &Arc<Manager>,
-    pool: &WorkerPool,
-    wake_fn: &Arc<dyn Fn() + Send + Sync>,
+async fn send_normal_cancel(
+    tx: &mpsc::Sender<OutboundFrame>,
+    frame: OutboundFrame,
+    cancel: &ConnCancel,
 ) -> bool {
-    let mut attach_frames = 0;
+    matches!(
+        race2(cancel.cancelled(), tx.send(frame)).await,
+        Either::B(Ok(()))
+    )
+}
+
+async fn send_attach_frame(
+    normal_tx: &mpsc::Sender<OutboundFrame>,
+    frame: OutboundFrame,
+    cancel: &ConnCancel,
+    hub_notify: &Notify,
+    rx: &HubRx,
+) -> bool {
     loop {
-        if conn.close_after_flush {
-            return true;
+        if rx.is_lagged() || cancel.is_cancelled() {
+            return false;
         }
-        match &conn.state {
-            ConnState::Control {
-                in_flight: Some(_), ..
-            } => return true,
-            ConnState::Watch { .. } | ConnState::WatchDelta { .. } => return true,
-            ConnState::Attach {
-                close_after_flush: true,
-                ..
-            }
-            | ConnState::Attach {
-                parked: Some(_), ..
-            } => return true,
-            ConnState::Handshake { .. }
-            | ConnState::Control { in_flight: None }
-            | ConnState::Attach {
-                close_after_flush: false,
-                ..
-            } => {}
+        let mut notified = std::pin::pin!(hub_notify.notified());
+        notified.as_mut().enable();
+        if rx.is_lagged() {
+            return false;
         }
-
-        if matches!(conn.state, ConnState::Attach { .. }) {
-            if attach_frames == ATTACH_FRAMES_PASS {
-                conn.unread = true;
+        match normal_tx.try_reserve() {
+            Ok(permit) => {
+                if rx.is_lagged() {
+                    return false;
+                }
+                permit.send(frame);
                 return true;
             }
-            attach_frames += 1;
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                match race2(cancel.cancelled(), race2(notified, normal_tx.reserve())).await {
+                    Either::A(()) => return false,
+                    Either::B(Either::A(())) => continue,
+                    Either::B(Either::B(Ok(permit))) => {
+                        if rx.is_lagged() {
+                            return false;
+                        }
+                        permit.send(frame);
+                        return true;
+                    }
+                    Either::B(Either::B(Err(_))) => return false,
+                }
+            }
         }
-        let Ok(opt) = conn.next_frame() else {
-            return false;
-        };
-        let Some((binary, payload)) = opt else {
-            return true;
-        };
+    }
+}
 
-        match &mut conn.state {
-            ConnState::Handshake { .. } => {
+/// Awaits a `WorkerPool` `oneshot` reply while reading the socket to detect disconnect/cancel
+/// and buffer any pipelined requests.
+async fn await_reply_reading_socket<T>(
+    read_half: &OwnedReadHalf,
+    rbuf: &mut ReaderBuf,
+    hung_up: &mut bool,
+    cancel: &ConnCancel,
+    mut reply_rx: oneshot::Receiver<T>,
+    tmp: &mut [u8],
+) -> Option<T> {
+    loop {
+        if *hung_up {
+            return None;
+        }
+        let avail = MAX_READ_BUF_BYTES.saturating_sub(rbuf.len());
+        if avail == 0 {
+            return match race2(cancel.cancelled(), &mut reply_rx).await {
+                Either::A(()) => None,
+                Either::B(res) => res.ok(),
+            };
+        }
+        let read_fut = read_half.ready(Interest::READABLE);
+        match race2(cancel.cancelled(), race2(&mut reply_rx, read_fut)).await {
+            Either::A(()) => return None,
+            Either::B(Either::A(res)) => return res.ok(),
+            Either::B(Either::B(Err(_))) => return None,
+            Either::B(Either::B(Ok(ready))) => {
+                *hung_up |= ready.is_read_closed();
+                match try_read_into(read_half, rbuf, 0, tmp) {
+                    ReadOnce::Closed => return None,
+                    ReadOnce::Read | ReadOnce::Drained => {}
+                }
+                if *hung_up {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+async fn run_reader(
+    read_half: OwnedReadHalf,
+    ctx: Arc<ServerCtx>,
+    role: ClientRole,
+    high_tx: mpsc::Sender<OutboundFrame>,
+    normal_tx: mpsc::Sender<OutboundFrame>,
+    cancel: ConnCancel,
+) -> (ReaderExit, OwnedReadHalf) {
+    let mut rbuf = ReaderBuf::default();
+    let mut hung_up = false;
+    let mut tmp = [0u8; 8192];
+
+    // 1. Handshake phase (bounded by `handshake_timeout`).
+    let hs_deadline = Instant::now() + ctx.handshake_timeout;
+    let hello = loop {
+        match rbuf.next_frame() {
+            Ok(Some((binary, payload))) => {
                 if binary {
-                    return false;
+                    return (ReaderExit::Abort, read_half);
                 }
                 let Ok(hello) = serde_json::from_slice::<Hello>(&payload) else {
-                    return false;
+                    return (ReaderExit::Abort, read_half);
                 };
-                if hello.proto != PROTO_VERSION {
-                    dwarn!(
-                        "daemon",
-                        "rejecting client {} (proto {} != {PROTO_VERSION})",
-                        hello.client,
-                        hello.proto
-                    );
-                    let _ = conn.enqueue_json(&HelloAck {
-                        proto: PROTO_VERSION,
-                        server: format!("incompatible (want {PROTO_VERSION})"),
-                        caps: None,
-                    });
-                    conn.close_after_flush = true;
-                    return true;
-                }
-                ddebug!("daemon", "client connected: {}", hello.client);
-                if !conn.enqueue_json(&HelloAck {
-                    proto: PROTO_VERSION,
-                    server: format!("protoagentd/{}", protoagent_protocol::VERSION),
-                    caps: Some(
-                        protoagent_protocol::cap::ALL
-                            .iter()
-                            .map(|c| c.to_string())
-                            .collect(),
-                    ),
-                }) {
-                    return false;
-                }
-                conn.state = ConnState::Control { in_flight: None };
+                rbuf.compact();
+                break hello;
             }
-            ConnState::Control { in_flight } => {
-                if binary {
-                    return false;
+            Ok(None) => {
+                match read_next(
+                    &read_half,
+                    &mut rbuf,
+                    &mut hung_up,
+                    &cancel,
+                    Some(hs_deadline),
+                    0,
+                    &mut tmp,
+                )
+                .await
+                {
+                    ReadEvent::Data => continue,
+                    ReadEvent::Closed | ReadEvent::Cancelled | ReadEvent::TimedOut => {
+                        return (ReaderExit::Abort, read_half);
+                    }
                 }
-                let wire = match WireRequest::from_slice(&payload) {
-                    Ok(w) => w,
+            }
+            Err(()) => return (ReaderExit::Abort, read_half),
+        }
+    };
+
+    if hello.proto != PROTO_VERSION {
+        dwarn!(
+            "daemon",
+            "rejecting client {} (proto {} != {PROTO_VERSION})",
+            hello.client,
+            hello.proto
+        );
+        let ack = HelloAck {
+            proto: PROTO_VERSION,
+            server: format!("incompatible (want {PROTO_VERSION})"),
+            caps: None,
+        };
+        if let Some(frame) = encode_json(&ack, true) {
+            let _ = send_high(&high_tx, frame, &cancel).await;
+        }
+        return (ReaderExit::FlushWriter, read_half);
+    }
+
+    ddebug!("daemon", "client connected: {}", hello.client);
+    let ack = HelloAck {
+        proto: PROTO_VERSION,
+        server: format!("protoagentd/{}", protoagent_protocol::VERSION),
+        caps: Some(
+            protoagent_protocol::cap::ALL
+                .iter()
+                .map(|c| c.to_string())
+                .collect(),
+        ),
+    };
+    let Some(ack_frame) = encode_json(&ack, false) else {
+        return (ReaderExit::Abort, read_half);
+    };
+    if !send_high(&high_tx, ack_frame, &cancel).await {
+        return (ReaderExit::Abort, read_half);
+    }
+
+    // 2. Control phase.
+    loop {
+        let (binary, payload) = match rbuf.next_frame() {
+            Ok(Some(f)) => f,
+            Ok(None) => {
+                rbuf.compact();
+                match read_next(
+                    &read_half,
+                    &mut rbuf,
+                    &mut hung_up,
+                    &cancel,
+                    None,
+                    0,
+                    &mut tmp,
+                )
+                .await
+                {
+                    ReadEvent::Data => continue,
+                    ReadEvent::Closed | ReadEvent::Cancelled | ReadEvent::TimedOut => {
+                        return (ReaderExit::Abort, read_half);
+                    }
+                }
+            }
+            Err(()) => return (ReaderExit::Abort, read_half),
+        };
+        if binary {
+            return (ReaderExit::Abort, read_half);
+        }
+
+        let wire = match WireRequest::from_slice(&payload) {
+            Ok(w) => w,
+            Err(e) => {
+                let frame = encode_response(&err(0, &e.to_string()));
+                if !send_high(&high_tx, frame, &cancel).await {
+                    return (ReaderExit::Abort, read_half);
+                }
+                continue;
+            }
+        };
+        let req_id = wire.id;
+        // Check role inline only for loop-handled streaming upgrades (pure in-memory);
+        // regular RPCs check role inside `dispatch_cancellable_with_role` on the worker pool
+        // so `Request::Handoff`'s `read_assignment` disk read never stalls Tokio workers.
+        let action = match wire.action {
+            req @ (Request::Watch | Request::WatchDelta | Request::Attach { .. }) => {
+                match super::dispatch::check_role(&ctx.manager, req, &role) {
+                    Ok(req) => req,
+                    Err(mut resp) => {
+                        resp.id = req_id;
+                        if !send_high(&high_tx, encode_response(&resp), &cancel).await {
+                            return (ReaderExit::Abort, read_half);
+                        }
+                        continue;
+                    }
+                }
+            }
+            req => req,
+        };
+
+        match action {
+            Request::Watch => {
+                let ok_frame = encode_response(&ServerResponse {
+                    id: req_id,
+                    ok: true,
+                    ..Default::default()
+                });
+                if !send_high(&high_tx, ok_frame, &cancel).await {
+                    return (ReaderExit::Abort, read_half);
+                }
+                drop(normal_tx);
+                let pump = tokio::spawn(run_watch_pump(
+                    Arc::clone(&ctx.manager),
+                    high_tx,
+                    cancel.clone(),
+                ));
+                let exit =
+                    drain_until_disconnect(&read_half, &mut hung_up, &cancel, &mut tmp).await;
+                cancel.cancel();
+                let _ = pump.await;
+                return (exit, read_half);
+            }
+            Request::WatchDelta => {
+                let ok_frame = encode_response(&ServerResponse {
+                    id: req_id,
+                    ok: true,
+                    ..Default::default()
+                });
+                if !send_high(&high_tx, ok_frame, &cancel).await {
+                    return (ReaderExit::Abort, read_half);
+                }
+                drop(normal_tx);
+                let pump = tokio::spawn(run_watch_delta_pump(
+                    Arc::clone(&ctx),
+                    high_tx,
+                    cancel.clone(),
+                ));
+                let exit =
+                    drain_until_disconnect(&read_half, &mut hung_up, &cancel, &mut tmp).await;
+                cancel.cancel();
+                let _ = pump.await;
+                return (exit, read_half);
+            }
+            Request::Attach {
+                name,
+                after_off,
+                feed,
+                mode,
+            } => {
+                let session = match ctx.manager.reg.get(&name) {
+                    Ok(s) => s,
                     Err(e) => {
-                        conn.enqueue_response(&err(0, &e.to_string()));
+                        let mut resp = error_response(&e);
+                        resp.id = req_id;
+                        if !send_high(&high_tx, encode_response(&resp), &cancel).await {
+                            return (ReaderExit::Abort, read_half);
+                        }
                         continue;
                     }
                 };
-                let req_id = wire.id;
-                // Only check role inline for loop-handled streaming upgrades (pure in-memory);
-                // regular RPCs check role inside `dispatch_cancellable_with_role` on a worker
-                // so `Request::Handoff`'s `read_assignment` disk read never stalls the event loop.
-                let action = match wire.action {
-                    req @ (Request::Watch | Request::WatchDelta | Request::Attach { .. }) => {
-                        match super::dispatch::check_role(manager, req, &conn.role) {
-                            Ok(req) => req,
-                            Err(mut resp) => {
-                                resp.id = req_id;
-                                conn.enqueue_response(&resp);
-                                continue;
-                            }
-                        }
-                    }
-                    req => req,
+                let hub_notify = Arc::new(Notify::new());
+                let wake_fn: Arc<dyn Fn() + Send + Sync> = {
+                    let n = Arc::clone(&hub_notify);
+                    Arc::new(move || n.notify_one())
                 };
-                match action {
-                    Request::Watch => {
-                        conn.enqueue_response(&ServerResponse {
-                            id: req_id,
-                            ok: true,
-                            ..Default::default()
-                        });
-                        let seen = manager.reg.generation();
-                        let bytes = manager.watch_update(seen);
-                        let _ = conn.enqueue_arc_frame(Arc::clone(&bytes), false);
-                        conn.state = ConnState::Watch {
-                            last: Some(bytes),
-                            last_written: Instant::now(),
-                        };
-                        return true;
+                let job_cancel = Arc::new(AtomicBool::new(false));
+                let mut cancel_guard = CancelOnDrop::new(Arc::clone(&job_cancel));
+                let (reply_tx, reply_rx) = oneshot::channel();
+                let job = WorkerJob::Attach(AttachJob {
+                    session: Arc::clone(&session),
+                    after_off,
+                    feed,
+                    wake: wake_fn,
+                    cancel: job_cancel,
+                    reply: reply_tx,
+                });
+                if ctx.pool.try_submit(job).is_err() {
+                    cancel_guard.disarm();
+                    let frame = encode_response(&err(req_id, "daemon busy, try again"));
+                    if !send_high(&high_tx, frame, &cancel).await {
+                        return (ReaderExit::Abort, read_half);
                     }
-                    Request::WatchDelta => {
-                        conn.enqueue_response(&ServerResponse {
-                            id: req_id,
-                            ok: true,
-                            ..Default::default()
-                        });
-                        let seen = manager.reg.generation();
-                        let snap = manager.watch_snapshot(seen);
-                        let _ = conn.enqueue_arc_frame(Arc::clone(&snap.snapshot_bytes), false);
-                        conn.state = ConnState::WatchDelta {
-                            last: snap,
-                            last_written: Instant::now(),
-                        };
-                        return true;
-                    }
-                    Request::Attach {
-                        name,
-                        after_off,
-                        feed,
-                        mode,
-                    } => {
-                        let session = match manager.reg.get(&name) {
-                            Ok(s) => s,
-                            Err(e) => {
-                                let mut resp = error_response(&e);
-                                resp.id = req_id;
-                                conn.enqueue_response(&resp);
-                                continue;
-                            }
-                        };
-                        let cancel = Arc::new(AtomicBool::new(false));
-                        let job = WorkerJob::Attach(AttachJob {
-                            token: tok,
-                            req_id,
-                            session,
-                            after_off,
-                            feed,
-                            mode,
-                            wake: Arc::clone(wake_fn),
-                            cancel: Arc::clone(&cancel),
-                        });
-                        match pool.try_submit(job) {
-                            Ok(()) => {
-                                *in_flight = Some(cancel);
-                                return true;
-                            }
-                            Err(j) => {
-                                conn.enqueue_response(&err(j.req_id(), "daemon busy, try again"));
-                            }
-                        }
-                    }
-                    req => {
-                        let cancel = Arc::new(AtomicBool::new(false));
-                        let job = WorkerJob::Rpc(Box::new(RpcJob {
-                            token: tok,
-                            req_id,
-                            req,
-                            role: conn.role.clone(),
-                            cancel: Arc::clone(&cancel),
-                            manager: Arc::clone(manager),
-                        }));
-                        match pool.try_submit(job) {
-                            Ok(()) => {
-                                *in_flight = Some(cancel);
-                                return true;
-                            }
-                            Err(j) => {
-                                conn.enqueue_response(&err(j.req_id(), "daemon busy, try again"));
-                            }
-                        }
-                    }
-                }
-            }
-            ConnState::Attach {
-                session,
-                mode,
-                parked,
-                ..
-            } => {
-                if *mode == AttachMode::ReadOnly {
                     continue;
                 }
-                if binary {
-                    match attach_input(manager, session, &payload) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                            *parked = Some(payload);
-                            return true;
+                rbuf.compact();
+                let Some(prepared) = await_reply_reading_socket(
+                    &read_half,
+                    &mut rbuf,
+                    &mut hung_up,
+                    &cancel,
+                    reply_rx,
+                    &mut tmp,
+                )
+                .await
+                else {
+                    return (ReaderExit::Abort, read_half);
+                };
+                cancel_guard.disarm();
+                let mut sub_guard = SubGuard::new(Arc::clone(&session), prepared.sub_id);
+
+                // Send the Attach ok ack on `normal_tx` (after dropping `high_tx`) so the ok ack
+                // and every Attach preamble/live frame form one strict FIFO lane; `recv_prioritized`
+                // still drains any earlier control reply on `high_rx` first.
+                drop(high_tx);
+                let ok_frame = encode_response(&ServerResponse {
+                    id: req_id,
+                    ok: true,
+                    ..Default::default()
+                });
+                if !send_normal_cancel(&normal_tx, ok_frame, &cancel).await {
+                    return (ReaderExit::Abort, read_half);
+                }
+
+                let status = session.status();
+                if status != Status::Running {
+                    // Emit tail + final status cleanly and drop `SubGuard` immediately.
+                    drop(sub_guard);
+                    let code = session.snapshot().exit_code;
+                    let ok =
+                        send_attach_preamble(&normal_tx, &prepared, after_off, &cancel, None).await;
+                    if ok {
+                        if let Some(frame) = encode_json(
+                            &AttachEvent::Status {
+                                status: status.as_str().into(),
+                                exit_code: code,
+                            },
+                            true,
+                        ) {
+                            let _ = send_normal_cancel(&normal_tx, frame, &cancel).await;
                         }
-                        // the agent is gone: the hub still brings its last output and status
-                        Err(_) => {}
                     }
-                } else if *mode == AttachMode::Interactive {
-                    if let Ok(ev) = serde_json::from_slice::<super::ResizeMsg>(&payload) {
-                        let _ = session.resize(ev.cols, ev.rows);
+                    return (ReaderExit::FlushWriter, read_half);
+                }
+
+                sub_guard.disarm();
+                let sub_guard = SubGuard::new(Arc::clone(&session), prepared.sub_id);
+                let pump = tokio::spawn(run_attach_pump(
+                    prepared,
+                    after_off,
+                    sub_guard,
+                    hub_notify,
+                    normal_tx,
+                    cancel.clone(),
+                ));
+                let exit = run_attach_input(
+                    &read_half,
+                    &mut AttachReadState {
+                        rbuf: &mut rbuf,
+                        hung_up: &mut hung_up,
+                        tmp: &mut tmp,
+                    },
+                    &ctx.manager,
+                    &session,
+                    mode,
+                    &cancel,
+                )
+                .await;
+                if matches!(exit, ReaderExit::Abort) {
+                    cancel.cancel();
+                }
+                let _ = pump.await;
+                return (exit, read_half);
+            }
+            req => {
+                let job_cancel = Arc::new(AtomicBool::new(false));
+                let mut cancel_guard = CancelOnDrop::new(Arc::clone(&job_cancel));
+                let (reply_tx, reply_rx) = oneshot::channel();
+                let job = WorkerJob::Rpc(Box::new(RpcJob {
+                    req_id,
+                    req,
+                    role: role.clone(),
+                    cancel: job_cancel,
+                    manager: Arc::clone(&ctx.manager),
+                    reply: reply_tx,
+                }));
+                if let Err(j) = ctx.pool.try_submit(job) {
+                    cancel_guard.disarm();
+                    let frame = encode_response(&err(j.req_id(), "daemon busy, try again"));
+                    if !send_high(&high_tx, frame, &cancel).await {
+                        return (ReaderExit::Abort, read_half);
+                    }
+                    continue;
+                }
+                let Some(resp) = await_reply_reading_socket(
+                    &read_half,
+                    &mut rbuf,
+                    &mut hung_up,
+                    &cancel,
+                    reply_rx,
+                    &mut tmp,
+                )
+                .await
+                else {
+                    return (ReaderExit::Abort, read_half);
+                };
+                cancel_guard.disarm();
+                if !send_high(&high_tx, encode_response(&resp), &cancel).await {
+                    return (ReaderExit::Abort, read_half);
+                }
+            }
+        }
+    }
+}
+
+async fn drain_until_disconnect(
+    read_half: &OwnedReadHalf,
+    hung_up: &mut bool,
+    cancel: &ConnCancel,
+    tmp: &mut [u8],
+) -> ReaderExit {
+    loop {
+        if *hung_up || cancel.is_cancelled() {
+            return ReaderExit::Abort;
+        }
+        match race2(cancel.cancelled(), read_half.ready(Interest::READABLE)).await {
+            Either::A(()) | Either::B(Err(_)) => return ReaderExit::Abort,
+            Either::B(Ok(ready)) => {
+                *hung_up |= ready.is_read_closed();
+                match read_half.try_read(tmp) {
+                    Ok(0) => return ReaderExit::Abort,
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        if *hung_up {
+                            return ReaderExit::Abort;
+                        }
+                    }
+                    Err(_) => return ReaderExit::Abort,
+                }
+            }
+        }
+    }
+}
+
+async fn run_watch_pump(
+    manager: Arc<Manager>,
+    high_tx: mpsc::Sender<OutboundFrame>,
+    cancel: ConnCancel,
+) {
+    let mut watch_rx: watch::Receiver<u64> = manager.reg.subscribe_watch();
+    let seen = manager.reg.generation();
+    let initial = manager.watch_update(seen);
+    let mut last: Option<Arc<[u8]>> = Some(Arc::clone(&initial));
+    if !send_high(&high_tx, OutboundFrame::new(initial, false, false), &cancel).await {
+        return;
+    }
+    let mut next_hb = Instant::now() + WATCH_HEARTBEAT;
+    loop {
+        let changed = watch_rx.changed();
+        let hb = tokio::time::sleep_until(next_hb);
+        match race2(cancel.cancelled(), race2(changed, hb)).await {
+            Either::A(()) => return,
+            Either::B(Either::A(Ok(()))) => {
+                let cur_gen = manager.reg.generation();
+                let bytes = manager.watch_update(cur_gen);
+                if last.as_ref() != Some(&bytes) {
+                    last = Some(Arc::clone(&bytes));
+                    next_hb = Instant::now() + WATCH_HEARTBEAT;
+                    if !send_high(&high_tx, OutboundFrame::new(bytes, false, false), &cancel).await
+                    {
+                        return;
                     }
                 }
             }
-            ConnState::Watch { .. } | ConnState::WatchDelta { .. } => return true,
+            Either::B(Either::A(Err(_))) => return,
+            Either::B(Either::B(())) => {
+                let cur_gen = manager.reg.generation();
+                let bytes = manager.watch_update(cur_gen);
+                last = Some(Arc::clone(&bytes));
+                next_hb = Instant::now() + WATCH_HEARTBEAT;
+                if !send_high(&high_tx, OutboundFrame::new(bytes, false, false), &cancel).await {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn run_watch_delta_pump(
+    ctx: Arc<ServerCtx>,
+    high_tx: mpsc::Sender<OutboundFrame>,
+    cancel: ConnCancel,
+) {
+    let mut watch_rx: watch::Receiver<u64> = ctx.manager.reg.subscribe_watch();
+    let seen = ctx.manager.reg.generation();
+    let mut last = ctx.manager.watch_snapshot(seen);
+    if !send_high(
+        &high_tx,
+        OutboundFrame::new(Arc::clone(&last.snapshot_bytes), false, false),
+        &cancel,
+    )
+    .await
+    {
+        return;
+    }
+    let mut next_hb = Instant::now() + WATCH_HEARTBEAT;
+    loop {
+        let changed = watch_rx.changed();
+        let hb = tokio::time::sleep_until(next_hb);
+        match race2(cancel.cancelled(), race2(changed, hb)).await {
+            Either::A(()) => return,
+            Either::B(Either::A(Ok(()))) => {
+                let _ = *watch_rx.borrow_and_update();
+                let cur_gen = ctx.manager.reg.generation();
+                if cur_gen <= last.gen {
+                    continue;
+                }
+                let (snap, delta) = ctx
+                    .watch_delta_cache
+                    .delta_for(&ctx.manager, cur_gen, &last);
+                last = snap;
+                if let Some(bytes) = delta {
+                    next_hb = Instant::now() + WATCH_HEARTBEAT;
+                    if !send_high(&high_tx, OutboundFrame::new(bytes, false, false), &cancel).await
+                    {
+                        return;
+                    }
+                }
+            }
+            Either::B(Either::A(Err(_))) => return,
+            Either::B(Either::B(())) => {
+                next_hb = Instant::now() + WATCH_HEARTBEAT;
+                if !send_high(
+                    &high_tx,
+                    OutboundFrame::new(Arc::clone(&ctx.ping_bytes), false, false),
+                    &cancel,
+                )
+                .await
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Streams the initial attach preamble (`Gap`, `Size`, `32 KiB` tail chunks, `TailEnd`).
+/// When `live` is `Some`, every frame races `hub_notify` and checks `rx.is_lagged()` so a
+/// stalled client evicted for `LAG_LIMIT` drops promptly instead of waiting for `WRITE_TIMEOUT`.
+async fn send_attach_preamble(
+    normal_tx: &mpsc::Sender<OutboundFrame>,
+    prepared: &PreparedAttach,
+    after_off: u64,
+    cancel: &ConnCancel,
+    live: Option<(&Notify, &HubRx)>,
+) -> bool {
+    let send = |frame: OutboundFrame| async {
+        match live {
+            Some((hub_notify, rx)) => {
+                send_attach_frame(normal_tx, frame, cancel, hub_notify, rx).await
+            }
+            None => send_normal_cancel(normal_tx, frame, cancel).await,
+        }
+    };
+    if prepared.replay == Replay::Gap {
+        if let Some(frame) = encode_json(&AttachEvent::Gap { dropped: after_off }, false) {
+            if !send(frame).await {
+                return false;
+            }
+        }
+    }
+    if let Some((cols, rows)) = prepared.size {
+        if let Some(frame) = encode_json(&AttachEvent::Size { cols, rows }, false) {
+            if !send(frame).await {
+                return false;
+            }
+        }
+    }
+    for chunk in prepared.tail.chunks(32 * 1024) {
+        if !send(OutboundFrame::new(Arc::from(chunk), true, false)).await {
+            return false;
+        }
+    }
+    if let Some(frame) = encode_json(
+        &AttachEvent::TailEnd {
+            offset: prepared.total,
+        },
+        false,
+    ) {
+        if !send(frame).await {
+            return false;
+        }
+    }
+    true
+}
+
+async fn run_attach_pump(
+    prepared: PreparedAttach,
+    after_off: u64,
+    _sub_guard: SubGuard,
+    hub_notify: Arc<Notify>,
+    normal_tx: mpsc::Sender<OutboundFrame>,
+    cancel: ConnCancel,
+) {
+    if !send_attach_preamble(
+        &normal_tx,
+        &prepared,
+        after_off,
+        &cancel,
+        Some((&hub_notify, &prepared.rx)),
+    )
+    .await
+    {
+        cancel.cancel();
+        return;
+    }
+    let rx = prepared.rx;
+
+    loop {
+        if rx.is_lagged() || cancel.is_cancelled() {
+            cancel.cancel();
+            return;
+        }
+        let mut notified = std::pin::pin!(hub_notify.notified());
+        notified.as_mut().enable();
+        if rx.is_lagged() {
+            cancel.cancel();
+            return;
+        }
+        match rx.try_recv() {
+            Ok(HubEvent::Status(status, exit_code)) => {
+                if let Some(frame) = encode_json(&AttachEvent::Status { status, exit_code }, true) {
+                    let _ = send_normal_cancel(&normal_tx, frame, &cancel).await;
+                }
+                // Do not call `cancel.cancel()`: let the writer flush `Status` and close cleanly.
+                return;
+            }
+            Ok(HubEvent::Size(cols, rows)) => {
+                if let Some(frame) = encode_json(&AttachEvent::Size { cols, rows }, false) {
+                    if !send_attach_frame(&normal_tx, frame, &cancel, &hub_notify, &rx).await {
+                        cancel.cancel();
+                        return;
+                    }
+                }
+            }
+            Ok(HubEvent::Output(data)) => {
+                let (frame, ctl) = if data.len() < super::BATCH {
+                    match rx.try_recv() {
+                        Ok(HubEvent::Output(second)) => {
+                            let mut next = Some(HubEvent::Output(second));
+                            let queued = || next.take().or_else(|| rx.try_recv().ok());
+                            let mut batch_buf = Vec::with_capacity(data.len() * 2);
+                            batch_buf.extend_from_slice(&data);
+                            let ctl = batch(&mut batch_buf, queued);
+                            (Arc::from(batch_buf), ctl)
+                        }
+                        Ok(ctl) => (data, Some(ctl)),
+                        Err(_) => (data, None),
+                    }
+                } else {
+                    (data, None)
+                };
+                if rx.is_lagged() {
+                    cancel.cancel();
+                    return;
+                }
+                if !send_attach_frame(
+                    &normal_tx,
+                    OutboundFrame::new(frame, true, false),
+                    &cancel,
+                    &hub_notify,
+                    &rx,
+                )
+                .await
+                {
+                    cancel.cancel();
+                    return;
+                }
+                match ctl {
+                    Some(HubEvent::Status(status, exit_code)) => {
+                        if let Some(frame) =
+                            encode_json(&AttachEvent::Status { status, exit_code }, true)
+                        {
+                            let _ = send_normal_cancel(&normal_tx, frame, &cancel).await;
+                        }
+                        return;
+                    }
+                    Some(HubEvent::Size(cols, rows)) => {
+                        if let Some(frame) = encode_json(&AttachEvent::Size { cols, rows }, false) {
+                            if !send_attach_frame(&normal_tx, frame, &cancel, &hub_notify, &rx)
+                                .await
+                            {
+                                cancel.cancel();
+                                return;
+                            }
+                        }
+                    }
+                    Some(HubEvent::Output(_)) | None => {}
+                }
+            }
+            Err(TryRecvError::Disconnected) => {
+                cancel.cancel();
+                return;
+            }
+            Err(TryRecvError::Empty) => {
+                if matches!(race2(cancel.cancelled(), notified).await, Either::A(())) {
+                    return;
+                }
+            }
         }
     }
 }
@@ -1440,133 +1789,313 @@ fn attach_input(manager: &Manager, session: &Session, data: &[u8]) -> std::io::R
     Ok(())
 }
 
-/// Retries the parked input of an attached client and, once it is taken, what came after it.
-/// Returns `false` if the connection should be closed.
-fn resume_input(
-    tok: Token,
-    conn: &mut Conn,
-    manager: &Arc<Manager>,
-    pool: &WorkerPool,
-    wake_fn: &Arc<dyn Fn() + Send + Sync>,
-) -> bool {
-    let ConnState::Attach {
-        session, parked, ..
-    } = &mut conn.state
-    else {
-        return true;
-    };
-    let Some(data) = parked.take() else {
-        return true;
-    };
-    match attach_input(manager, session, &data) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::WouldBlock => {
-            *parked = Some(data);
-            return true;
-        }
-        Err(_) => {} // as in `process_incoming`
-    }
-    process_incoming(tok, conn, manager, pool, wake_fn)
+struct AttachReadState<'a> {
+    rbuf: &'a mut ReaderBuf,
+    hung_up: &'a mut bool,
+    tmp: &'a mut [u8],
 }
 
-/// Drains live `Hub` events for an attached client without blocking, respecting write backpressure
-/// and disconnecting immediately if the subscriber fell behind `LAG_LIMIT`.
-/// Returns `false` if the connection should be dropped right away.
-fn drain_attach_hub(conn: &mut Conn) -> bool {
-    let mut queued_frames: Vec<(Arc<[u8]>, bool)> = Vec::new();
-    let mut closed = false;
-    let lagged = match &conn.state {
-        ConnState::Attach { rx, .. } => {
-            if rx.is_lagged() {
-                return false;
+async fn run_attach_input(
+    read_half: &OwnedReadHalf,
+    io: &mut AttachReadState<'_>,
+    manager: &Manager,
+    session: &Session,
+    mode: AttachMode,
+    cancel: &ConnCancel,
+) -> ReaderExit {
+    let mut parked: Option<Vec<u8>> = None;
+    let in_passes = mode != AttachMode::ReadOnly;
+
+    loop {
+        if cancel.is_cancelled() {
+            return ReaderExit::Abort;
+        }
+
+        if let Some(data) = parked.take() {
+            match attach_input(manager, session, &data) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if *io.hung_up || check_read_closed_nonblocking(read_half) {
+                        return ReaderExit::Abort;
+                    }
+                    parked = Some(data);
+                    if matches!(
+                        race2(
+                            cancel.cancelled(),
+                            tokio::time::sleep(PARKED_RETRY_INTERVAL)
+                        )
+                        .await,
+                        Either::A(())
+                    ) {
+                        return ReaderExit::Abort;
+                    }
+                    continue;
+                }
+                // The agent is gone: the hub pump still delivers its final output and status.
+                Err(_) => {}
             }
-            let mut budget = ATTACH_WRITE_BACKPRESSURE.saturating_sub(conn.write_bytes);
-            let mut hit_lag = false;
-            while budget > 0 {
-                let ev = match rx.try_recv() {
-                    Ok(ev) => ev,
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => return false,
-                };
-                match ev {
-                    HubEvent::Status(status, exit_code) => {
-                        if let Ok(bytes) =
-                            serde_json::to_vec(&AttachEvent::Status { status, exit_code })
-                        {
-                            queued_frames.push((bytes.into(), false));
-                        }
-                        closed = true;
+        }
+
+        let mut attach_frames = 0usize;
+        let mut hit_frame_cap = false;
+        while attach_frames < ATTACH_FRAMES_PASS {
+            let Ok(opt) = io.rbuf.next_frame() else {
+                return ReaderExit::Abort;
+            };
+            let Some((binary, payload)) = opt else {
+                break;
+            };
+            attach_frames += 1;
+            if mode == AttachMode::ReadOnly {
+                continue;
+            }
+            if binary {
+                match attach_input(manager, session, &payload) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        parked = Some(payload);
                         break;
                     }
-                    HubEvent::Size(cols, rows) => {
-                        if let Ok(bytes) = serde_json::to_vec(&AttachEvent::Size { cols, rows }) {
-                            budget = budget.saturating_sub(bytes.len() + 5);
-                            queued_frames.push((bytes.into(), false));
-                        }
-                    }
-                    HubEvent::Output(data) => {
-                        let (frame, ctl) = if data.len() < super::BATCH {
-                            match rx.try_recv() {
-                                Ok(HubEvent::Output(second)) => {
-                                    let mut next = Some(HubEvent::Output(second));
-                                    let queued = || next.take().or_else(|| rx.try_recv().ok());
-                                    let mut batch_buf = Vec::with_capacity(data.len() * 2);
-                                    batch_buf.extend_from_slice(&data);
-                                    let ctl = batch(&mut batch_buf, queued);
-                                    (Arc::from(batch_buf), ctl)
-                                }
-                                Ok(ctl) => (data, Some(ctl)),
-                                Err(_) => (data, None),
-                            }
-                        } else {
-                            (data, None)
-                        };
-                        if rx.is_lagged() {
-                            hit_lag = true;
-                            break;
-                        }
-                        budget = budget.saturating_sub(frame.len() + 5);
-                        queued_frames.push((frame, true));
-                        match ctl {
-                            Some(HubEvent::Status(status, exit_code)) => {
-                                if let Ok(bytes) =
-                                    serde_json::to_vec(&AttachEvent::Status { status, exit_code })
-                                {
-                                    queued_frames.push((bytes.into(), false));
-                                }
-                                closed = true;
-                                break;
-                            }
-                            Some(HubEvent::Size(cols, rows)) => {
-                                if let Ok(bytes) =
-                                    serde_json::to_vec(&AttachEvent::Size { cols, rows })
-                                {
-                                    budget = budget.saturating_sub(bytes.len() + 5);
-                                    queued_frames.push((bytes.into(), false));
-                                }
-                            }
-                            Some(HubEvent::Output(_)) | None => {}
-                        }
-                    }
+                    Err(_) => {}
+                }
+            } else if mode == AttachMode::Interactive {
+                if let Ok(ev) = serde_json::from_slice::<super::ResizeMsg>(&payload) {
+                    let _ = session.resize(ev.cols, ev.rows);
                 }
             }
-            hit_lag || rx.is_lagged()
         }
-        _ => return true,
-    };
-    if lagged {
-        return false;
-    }
-    for (bytes, binary) in queued_frames {
-        let _ = conn.enqueue_arc_frame(bytes, binary);
-    }
-    if closed {
-        if let ConnState::Attach {
-            close_after_flush, ..
-        } = &mut conn.state
+        if attach_frames == ATTACH_FRAMES_PASS && io.rbuf.has_frame() {
+            hit_frame_cap = true;
+        }
+        io.rbuf.compact();
+
+        if parked.is_some() {
+            continue;
+        }
+        if hit_frame_cap {
+            tokio::task::yield_now().await;
+            continue;
+        }
+        if in_passes && io.rbuf.has_frame() {
+            tokio::task::yield_now().await;
+            continue;
+        }
+
+        match read_next(
+            read_half,
+            io.rbuf,
+            io.hung_up,
+            cancel,
+            None,
+            if in_passes { ATTACH_READ_PASS } else { 0 },
+            io.tmp,
+        )
+        .await
         {
-            *close_after_flush = true;
+            ReadEvent::Data => {
+                if in_passes && io.rbuf.len() >= ATTACH_READ_PASS && io.rbuf.has_frame() {
+                    tokio::task::yield_now().await;
+                }
+            }
+            ReadEvent::Closed | ReadEvent::Cancelled | ReadEvent::TimedOut => {
+                return ReaderExit::Abort;
+            }
         }
     }
-    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recv_prioritized_drains_high_lane_before_normal_lane() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("current_thread rt");
+        rt.block_on(async {
+            let (high_tx, mut high_rx) = mpsc::channel(4);
+            let (normal_tx, mut normal_rx) = mpsc::channel(4);
+
+            normal_tx
+                .send(OutboundFrame::new(Arc::from(b"n1".as_slice()), true, false))
+                .await
+                .unwrap();
+            normal_tx
+                .send(OutboundFrame::new(Arc::from(b"n2".as_slice()), true, false))
+                .await
+                .unwrap();
+            high_tx
+                .send(OutboundFrame::new(
+                    Arc::from(b"h1".as_slice()),
+                    false,
+                    false,
+                ))
+                .await
+                .unwrap();
+            high_tx
+                .send(OutboundFrame::new(
+                    Arc::from(b"h2".as_slice()),
+                    false,
+                    false,
+                ))
+                .await
+                .unwrap();
+
+            let mut order = Vec::new();
+            let mut stashed_normal = None;
+            drop(high_tx);
+            drop(normal_tx);
+            while let Some(frame) =
+                recv_prioritized(&mut high_rx, &mut normal_rx, &mut stashed_normal).await
+            {
+                order.push(String::from_utf8(frame.payload.to_vec()).unwrap());
+            }
+            assert_eq!(order, vec!["h1", "h2", "n1", "n2"]);
+        });
+    }
+
+    #[test]
+    fn recv_prioritized_never_inverts_high_before_normal_under_multithread_contention() {
+        const ITERS: usize = 50_000;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .expect("multi_thread rt");
+        rt.block_on(async {
+            for iter in 0..ITERS {
+                let (high_tx, mut high_rx) = mpsc::channel(4);
+                let (normal_tx, mut normal_rx) = mpsc::channel(4);
+                let producer = tokio::spawn(async move {
+                    high_tx
+                        .send(OutboundFrame::new(
+                            Arc::from(b"ok".as_slice()),
+                            false,
+                            false,
+                        ))
+                        .await
+                        .unwrap();
+                    normal_tx
+                        .send(OutboundFrame::new(
+                            Arc::from(b"data".as_slice()),
+                            true,
+                            false,
+                        ))
+                        .await
+                        .unwrap();
+                });
+                let mut stashed_normal = None;
+                let first = recv_prioritized(&mut high_rx, &mut normal_rx, &mut stashed_normal)
+                    .await
+                    .expect("first frame");
+                let second = recv_prioritized(&mut high_rx, &mut normal_rx, &mut stashed_normal)
+                    .await
+                    .expect("second frame");
+                producer.await.unwrap();
+                assert_eq!(
+                    &*first.payload, b"ok",
+                    "normal frame overtook high frame on iteration {iter}"
+                );
+                assert_eq!(&*second.payload, b"data");
+            }
+        });
+    }
+
+    #[test]
+    fn watch_delta_cache_keys_by_snapshot_identity_and_never_regresses_gen() {
+        let dir = std::env::temp_dir().join(format!("pa-wdc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        let manager = Manager::new(dir.clone(), std::process::id() as i32);
+
+        let info = protoagent_protocol::SessionInfo {
+            name: "foo".into(),
+            status: Status::Running,
+            ..Default::default()
+        };
+        let make_snap = |id: u64, gen: u64, sessions: Vec<protoagent_protocol::SessionInfo>| {
+            Arc::new(WatchSnapshot {
+                id,
+                gen,
+                sessions: Arc::new(sessions),
+                projects_gen: gen,
+                health_rev: gen,
+                machine_rev: gen,
+                github_rev: 1,
+                linear_rev: 1,
+                snapshot_bytes: Arc::from(b"{}".as_slice()),
+            })
+        };
+
+        // Two distinct snapshots share gen=1 (simulating concurrent watch_snapshot callers
+        // racing across a registry update), while gen=2 already contains "foo".
+        let s1_empty = make_snap(10, 1, vec![]);
+        let s1_foo = make_snap(11, 1, vec![info.clone()]);
+        let session = Arc::new(Session::new(
+            "foo",
+            "claude",
+            "claude",
+            info,
+            None,
+            &dir.join("logs"),
+        ));
+        manager
+            .reg
+            .sessions
+            .write()
+            .unwrap()
+            .insert("foo".into(), session);
+        manager.reg.notify();
+        let g2 = manager.reg.generation();
+        assert!(g2 >= 1);
+
+        let cache = WatchDeltaCache::default();
+        // Seed `cache` with `cur_gen = g2` by computing against `s1_foo` first:
+        // diff(s1_foo -> s2_foo) has no session change (only revisions changed if g2 != 1),
+        // or specifically match revisions so `computed` is `None`.
+        let s2_foo = make_snap(12, 2, vec![manager.list()[0].clone()]);
+        {
+            let mut guard = cache.inner.lock().unwrap();
+            guard.snap = Some(Arc::clone(&s2_foo));
+            guard.deltas.clear();
+        }
+        let s1_foo_same_rev = Arc::new(WatchSnapshot {
+            id: s1_foo.id,
+            gen: s1_foo.gen,
+            sessions: Arc::clone(&s2_foo.sessions),
+            projects_gen: s2_foo.projects_gen,
+            health_rev: s2_foo.health_rev,
+            machine_rev: s2_foo.machine_rev,
+            github_rev: s2_foo.github_rev,
+            linear_rev: s2_foo.linear_rev,
+            snapshot_bytes: Arc::clone(&s1_foo.snapshot_bytes),
+        });
+        let (_, late_delta) = cache.delta_for(&manager, 2, &s1_foo_same_rev);
+        assert!(
+            late_delta.is_none(),
+            "s1_foo_same_rev -> s2_foo should cache None for id=11"
+        );
+
+        // Client holding s1_empty (same gen=1, different id=10) must NOT hit id=11's None cache.
+        let (got_snap, client_delta) = cache.delta_for(&manager, 2, &s1_empty);
+        assert_eq!(got_snap.id, s2_foo.id);
+        let bytes = client_delta.expect("s1_empty must receive Delta containing foo");
+        let frame: WatchDeltaFrame = serde_json::from_slice(&bytes).expect("decode delta");
+        match frame {
+            WatchDeltaFrame::Delta { changed, .. } => {
+                assert!(
+                    changed.iter().any(|s| s.name == "foo"),
+                    "missing foo in delta: {changed:?}"
+                );
+            }
+            other => panic!("expected Delta, got {other:?}"),
+        }
+
+        // Calling delta_for with an older cur_gen=1 must never overwrite cached cur_gen=2 backwards.
+        let (mono_snap, _) = cache.delta_for(&manager, 1, &s1_empty);
+        assert_eq!(mono_snap.id, s2_foo.id);
+        assert_eq!(mono_snap.gen, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

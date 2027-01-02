@@ -1,7 +1,7 @@
 # Component: `daemon` — session supervisor
 
 Milestone: M1 (core) / M2 (stats) / 4.5 (isolation) / M5 (health in UI)
-Dependencies: portable-pty, nix (signal, process, fs: waitpid, killpg), libc,
+Dependencies: tokio (network edge only: `rt-multi-thread`, `net`, `io-util`, `time`, `sync` — no `process`, `signal`, `fs`, or `full`), portable-pty, nix (signal, process, fs: waitpid, killpg), libc,
 signal-hook, crossbeam-channel, alacritty_terminal (session screen), thiserror,
 serde_json, anyhow; core (profiles, budgets, stats, detect, extract, store, pipeline), protocol,
 sys (processes, subreaper, `peek_exited`)
@@ -14,10 +14,10 @@ implements the lifecycle, isolation (4.5), output streaming to subscribers, the 
 watch stream, the health API, the "waiting for user" state via agent hooks (`notify`), and the
 pipelines engine (`pipelines/`, see pipeline.md) with its intake from ticket queues (`triggers.rs`).
 
-**Important:** No async runtime — only `std::thread`. Agents are spawned via
-portable-pty (`sh -c <cmd>`, setsid → pgid = pid), and exits are reaped by a single
-`waitpid(-1)` reaper thread; `tokio::process` with its SIGCHLD driver would
-conflict with this loop.
+**Important:** `tokio` runs strictly at the Unix-socket network edge (`server/`); session I/O,
+`reaper`, `watchdog`, and blocking RPC workers use dedicated `std::thread` pools. Agents are
+spawned via portable-pty (`sh -c <cmd>`, setsid → pgid = pid), and exits are reaped by a single
+`waitpid(-1)` reaper thread; `tokio::process` and `tokio::signal` remain forbidden (`ARCH-02`).
 
 ## Data Structures
 
@@ -59,9 +59,8 @@ in create/ensure/fork is under `Manager::spawn_lock`.
 | `discover-<name>` (per session without id) | discover agent session id → sessions.json + assignment file | while running (500ms/2s/5s backoff) |
 | `reaper` (single) | blocking `waitpid(-1)`; ECHILD → sleep 500ms | exit code → `exits`; leader exited → SIGTERM to group, after 1s SIGKILL; ZOMBIES=0 |
 | `watchdog` (single) | RSS/pids/CPU/disk/shmem by session's own cgroup or by sid (`sys::processes`); agent tmp dir every 10s; prune `exits`; notify watchers | 1 sec tick |
-| `mio-server` (single) | non-blocking `mio` event loop for all client sockets (handshake, control, `Watch`, `Attach` live output & input) with zero per-connection or per-attach threads (Option 1 chosen over `tokio` to preserve `ARCHITECTURE.md` §1.5 and isolate `waitpid(-1)`) | up to `MAX_CONNS = 512` sockets |
-| `watch-notifier` (single) | waits on `Registry::wait_change` and wakes the `mio` loop via coalesced `LoopWaker` | — |
-| `rpc-worker-*` (bounded pool) | executes blocking control RPCs (`fs`, `git`, `github`, `control`, etc.) with cooperative cancellation for `FindFiles` / `SearchFiles` when the client disconnects | `clamp(cores, 4, 16)` threads, queue 256 |
+| `net-tokio` (pool, `clamp(cores, 2, 4)`) | `tokio` Unix socket server (`server/event_loop.rs`) running per-connection owned reader + two-lane prioritized writer tasks (high: handshake, RPC replies, `Watch`/`WatchDelta`; normal: `Attach` frames), `CtlHub` dynamic listener updates over `tokio::sync::mpsc`, and `Watch`/`WatchDelta` driven by `Registry::subscribe_watch` (`tokio::sync::watch`) | up to `MAX_CONNS = 512` sockets |
+| `rpc-fast-*` / `rpc-io-*` (bounded dual-lane pool) | executes blocking control RPCs (`fs`, `git`, `github`, `control`, etc.) and cold `Attach` preparation (`server/worker_pool.rs`), returning replies via `tokio::sync::oneshot` with cooperative cancellation for `FindFiles` / `SearchFiles` on disconnect; exposes atomic queue depth and in-flight counts for `Health::runtime` | `fast`: `clamp(cores/2, 2, 4)`, `io`: `clamp(cores, 4, 16)`, queue 256 per lane |
 | `engine` (single) | sole writer of `run.json`: events (handoff, actions, session state) → `pipeline::next` → actions; pipeline.md | woken by message, registry change, or 1s tick |
 | `pipeline-watch` (single) | registry changes → `engine` | — |
 | `trigger-loop` (single) | polls the queues of trusted `triggers.toml` files, claims items and starts runs (`triggers.rs`, "Triggers" below) | 10 s tick; requests time out after 30 s, `git push` after 60 s |
@@ -491,7 +490,10 @@ requests, and a sandboxed step cannot reach `~/.protoagent/trusted/`.
 ## Health API
 
 `health()` → `pid`, `budget_mode`, `sessions`, `zombies` (session leaders in
-Z state), `daemon_rss_kb`. Per-session metrics (`rss_kb`, `peak_kb`, `pids`,
+Z state), `daemon_rss_kb`, `halted`, and optional `runtime: RuntimeMetrics` (populated by
+`server/dispatch.rs` from `tokio::runtime::Handle::metrics()` — `num_workers`, `num_alive_tasks`,
+`global_queue_depth` — plus `worker_pool.rs` `rpc_fast_*` / `rpc_io_*` queue depth and in-flight
+counts; zero `tokio_unstable` flags). Per-session metrics (`rss_kb`, `peak_kb`, `pids`,
 `cpu_ms`, `cpu_pct`, `disk_*`, `shmem_kb`, `scope`, `tmp_*`, `out_bytes`) are
 in `SessionInfo` of `list` / `watch` responses. Machine-wide load is the `machine` request.
 Displayed in the UI.

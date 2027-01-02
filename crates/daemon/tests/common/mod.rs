@@ -18,7 +18,7 @@ pub fn temp_home(prefix: &str) -> PathBuf {
     home
 }
 
-/// Serves `manager` on `sock` via the daemon's non-blocking `mio` event loop.
+/// Serves `manager` on `sock` via the daemon's `tokio` Unix socket server.
 pub fn listen(manager: &Arc<Manager>, sock: &Path) {
     let listener = UnixListener::bind(sock).unwrap();
     let manager = Arc::clone(manager);

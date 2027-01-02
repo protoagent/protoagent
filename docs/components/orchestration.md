@@ -323,7 +323,7 @@ Each item is a separate issue, branch, PR, `./scripts/ci.sh`. A/B references are
 | # | What | Depends on | Test |
 |---|---|---|---|
 | O0 | Sandbox policy & verification: Linux `bwrap` required (explicit error if missing, no fallback); macOS Seatbelt allows Keychain while `gh` token lives in `~/.protoagent/gh-token` (`0600`) | **done** (Wave 5) |
-| O1 | Per-session `<home>/ctl/<session>.sock`, `PROTOAGENT_CTL`, dynamic `mio` registration (`server/ctl.rs`), CLI routes through `PROTOAGENT_CTL` | **done** (Wave 5) |
+| O1 | Per-session `<home>/ctl/<session>.sock`, `PROTOAGENT_CTL`, dynamic `tokio::sync::mpsc` registration (`server/ctl.rs`), CLI routes through `PROTOAGENT_CTL` | **done** (Wave 5) |
 | O1b | Session sandbox (`crates/sys/src/sandbox.rs`), `sandbox: Option<bool>` on `Profile`/`Step`/`Assignment`, secret-free env allowlist | **done** (Wave 5) |
 | O2 | Role-scoped permissions (`ClientRole::Human` vs `Step`): `Approve`/`Skip`/`RunStart(trust)`/`GithubMerge`/`Watch`/`Attach`/foreign `Handoff` return `ERR_DENIED` on `ctl.sock`; step `Handoff` denied on main socket | **done** (Wave 5) |
 | O3 | `pipelines check`; diff in trust dialog; A4 | A4 | broken TOML → `SpecError` with step; role edit invalidates trust |

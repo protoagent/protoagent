@@ -122,6 +122,12 @@ disk changed since it was opened), and `ERR_TOO_LARGE = "too_large"` (serialized
 (bounded driver command queue full or non-control stdin reached `STDIN_USER_SOFT_LIMIT = 2 MiB`);
 on client — `DaemonError` / `is_not_found()` / `is_conflict()` / `is_too_large()` / `is_unsupported()`. Unparseable request → response with `id: 0`. `list_files`, `find_files`, and
 `git_repo_status` also apply a 2 MiB estimated JSON byte budget so large listings stay below `MAX_FRAME`.
+- `health` returns `Health { pid, budget_mode, sessions, zombies, daemon_rss_kb, halted, runtime? }`.
+  Optional `runtime: RuntimeMetrics` (`#[serde(default, skip_serializing_if = "Option::is_none")]`)
+  reports stable Tokio network-edge metrics (`num_workers`, `num_alive_tasks`, `global_queue_depth`)
+  and dual-lane `worker_pool.rs` counters (`rpc_fast_queue_depth`, `rpc_fast_in_flight`,
+  `rpc_io_queue_depth`, `rpc_io_in_flight`). Older daemons omit `runtime` (reads as `None`).
+
 `ok` to `input` means "queued": the agent may not have read it, and loses it if it dies first. An
 agent that is 4 MB behind gets no more: `input`, `session_permission` and `session_control` then fail
 at once with "the agent is not reading its input" and leave no trace, so they can be sent again.
@@ -512,8 +518,9 @@ To prevent head-of-line (HoL) blocking when a noisy PTY floods output:
 ## Per-session Control Socket (`ctl.sock`) and `ERR_DENIED`
 
 Pipeline step sessions receive a dedicated socket path in `PROTOAGENT_CTL`
-(`<home>/ctl/<session>.sock`, dir `0700`, socket `0600`), registered on the daemon's `mio` event
-loop (`crates/daemon/src/server/ctl.rs`). On `ctl.sock` (`ClientRole::Step`), only `handoff`,
+(`<home>/ctl/<session>.sock`, dir `0700`, socket `0600`), registered dynamically on the daemon's
+`tokio` Unix socket server over a bounded `tokio::sync::mpsc` channel with FIFO overflow
+(`crates/daemon/src/server/ctl.rs`). On `ctl.sock` (`ClientRole::Step`), only `handoff`,
 `notify`, and `hook` for that session's own name are accepted; every other request (including
 `watch`, `watch_delta`, `attach`, `run_action`, `run_start`, `github_merge`, and foreign `handoff`)
 returns `ERR_DENIED` (`protoagent_protocol::is_denied`). Over the main daemon socket

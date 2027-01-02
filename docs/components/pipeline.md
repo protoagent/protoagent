@@ -353,7 +353,7 @@ Design, security and limits: `fleet.md`, "Pipeline steps on another node". In th
 conn thread: Event (RunStart→Recover, RunAction) ──┐
 conn thread: Durable(Handoff, ack) ────────────────┤
 conn thread: Delete(reply) ────────────────────────┤  bounded(256)
-pipeline-watch: reg.wait_change → Wake ────────────┼────────────────────▶ engine thread
+pipeline-watch: reg.wait_lifecycle_change → Wake ──────────┼────────────────────▶ engine thread
                                                    │                       │ next(run, event) (core, pure)
 worker completions (Done, internal) ───────────────┼───────────────────────▶ write run.json if changed
 1 s select timeout ────────────────────────────────┘                       ├─ inline: Notify, Input, WriteFeedback

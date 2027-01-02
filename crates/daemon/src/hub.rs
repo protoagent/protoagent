@@ -35,8 +35,16 @@ struct Sub {
     pending: Arc<AtomicUsize>,
     /// set when evicted for exceeding `LAG_LIMIT` so `HubRx` stops without draining stale frames
     lagged: Arc<AtomicBool>,
-    /// optional coalesced wakeup callback (e.g. `mio::Waker`)
+    /// optional coalesced wakeup callback (e.g. `tokio::sync::Notify`)
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl Drop for Sub {
+    fn drop(&mut self) {
+        // Wake awaiting attach tasks on eviction, unsubscribe, or Hub drop.
+        // Callbacks are lock-free `Notify::notify_one()` handles that never re-enter `Hub::subs`.
+        self.wake();
+    }
 }
 
 impl Sub {

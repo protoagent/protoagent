@@ -1,4 +1,4 @@
-//! Integration and stress tests for the daemon's non-blocking `mio` event loop,
+//! Integration and stress tests for the daemon's `tokio` Unix socket server,
 //! bounded RPC worker pool, cooperative cancellation, and batched halt.
 
 mod common;
@@ -35,7 +35,7 @@ fn five_hundred_concurrent_clients_keep_threads_bounded() {
         nofile >= 2048,
         "test requires RLIMIT_NOFILE >= 2048, got {nofile}"
     );
-    let home = common::temp_home("pa-mio-500");
+    let home = common::temp_home("pa-net-500");
     let sock = home.join("daemon.sock");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
@@ -61,7 +61,7 @@ fn five_hundred_concurrent_clients_keep_threads_bounded() {
             512,
             server_stop,
         )
-        .expect("mio event loop");
+        .expect("tokio unix server");
     });
 
     manager
@@ -103,7 +103,7 @@ fn five_hundred_concurrent_clients_keep_threads_bounded() {
 
     if let (Some(before), Some(after)) = (threads_before, thread_count()) {
         // AttachStream spawns 1 client-side reader thread per test client (50 of them);
-        // server threads themselves stay flat (mio-server + watch-notifier + bounded pool).
+        // server threads themselves stay flat (net-tokio workers + bounded rpc pool).
         // Even counting the 50 client-side reader threads, growth is far below MAX_CONNS (512).
         let delta = after.saturating_sub(before);
         assert!(
@@ -131,7 +131,7 @@ enum Client {
 
 #[test]
 fn disconnected_search_client_does_not_wedge_event_loop() {
-    let home = common::temp_home("pa-mio-cancel");
+    let home = common::temp_home("pa-net-cancel");
     let sock = home.join("daemon.sock");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
@@ -154,7 +154,7 @@ fn disconnected_search_client_does_not_wedge_event_loop() {
             64,
             server_stop,
         )
-        .expect("mio event loop");
+        .expect("tokio unix server");
     });
 
     // Fire SearchFiles requests and immediately drop sockets to trigger cooperative cancellation.
@@ -195,7 +195,7 @@ fn disconnected_search_client_does_not_wedge_event_loop() {
 
 #[test]
 fn halt_stops_multiple_running_sessions_batched() {
-    let home = common::temp_home("pa-mio-halt");
+    let home = common::temp_home("pa-net-halt");
     let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
     manager.start_background_tasks();
     let workdir = home.join("work");
