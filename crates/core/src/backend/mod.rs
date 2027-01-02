@@ -6,12 +6,19 @@
 //! [`HeadlessProtocol`], [`HookAdapter`]). Adding a new coding agent adds one module here
 //! and one arm in [`backend`] and [`store_for_detect`].
 
+pub mod hooks;
+
 mod acp;
 mod agy;
 mod claude;
 mod codex;
 mod generic;
 mod opencode;
+
+pub use hooks::{
+    all_hook_adapters, hook_adapter_for, HookAsker, HookConfigFormat, HookExitPolicy, HookSignal,
+    ParsedHook,
+};
 
 use crate::activity::{Activity, Subagent};
 use crate::agent::{AgentCaps, AgentKind, PromptArg};
@@ -293,10 +300,33 @@ pub trait HeadlessProtocol: Sync {
     }
 }
 
-/// Profile command template hook placeholder expansion (e.g. `{hooks}`, `{codex_hooks}`).
+/// Per-agent PTY hook adapter: optional CLI placeholder expansion, config metadata/rendering,
+/// event allowlist, and fail-safe redacted payload parsing.
 pub trait HookAdapter: Sync {
-    fn placeholder(&self) -> &'static str;
-    fn expand(&self) -> String;
+    /// Canonical lowercase agent identifier (e.g. `"claude"`, `"gemini"`, `"codex"`).
+    fn agent_name(&self) -> &'static str;
+    /// Optional command template placeholder (e.g. `"{hooks}"`, `"{codex_hooks}"`).
+    fn placeholder(&self) -> &'static str {
+        ""
+    }
+    /// Expanded CLI arguments for [`Self::placeholder`] (empty when no CLI injection exists).
+    fn expand(&self) -> String {
+        String::new()
+    }
+    /// Configuration file format consumed by this agent's hook engine.
+    fn config_format(&self) -> HookConfigFormat;
+    /// Standard project/user hook configuration file paths.
+    fn config_paths(&self) -> &'static [&'static str];
+    /// Exit-code / failure semantics for command hooks.
+    fn exit_policy(&self) -> HookExitPolicy;
+    /// Whether native hook payloads carry a dedicated subagent identifier field.
+    fn supports_subagent_id(&self) -> bool;
+    /// Exact allowlist of hook event names supported by this adapter.
+    fn events(&self) -> &'static [&'static str];
+    /// Renders a fail-safe hook configuration snippet calling `hook_cmd`.
+    fn render_config(&self, hook_cmd: &str) -> String;
+    /// Parses one JSON object payload into a validated, redacted [`ParsedHook`].
+    fn parse_payload(&self, v: &serde_json::Value) -> Option<ParsedHook>;
 }
 
 /// Returns the static backend implementation for `kind`.

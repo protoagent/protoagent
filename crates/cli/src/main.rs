@@ -102,6 +102,11 @@ enum Cmd {
         /// Optional JSON payload passed as a CLI argument (Codex `notify`).
         payload: Option<String>,
     },
+    /// inspect supported PTY HookAdapters and render fail-safe native hook configs
+    Hooks {
+        #[command(subcommand)]
+        cmd: HooksCmd,
+    },
     /// `halt on` stops every session of the daemon and blocks all starts until `halt off`;
     /// without an argument prints whether work is halted
     Halt {
@@ -203,6 +208,24 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum HooksCmd {
+    /// list supported PTY HookAdapters, event counts, exit policies, and skipped agents
+    List {
+        /// Output adapter metadata as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// print a fail-safe native hook config snippet for an agent (no daemon required)
+    Config {
+        /// Agent name (claude, codex, gemini, qwen, kimi, cursor, vibe)
+        agent: String,
+        /// Optional hook command override (defaults to fail-safe `protoagent hook`)
+        #[arg(long)]
+        cmd: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum TriggersCmd {
     /// parse the file, check that the pipelines it names exist, and print whether it is trusted;
     /// exits 1 if the file is missing or wrong. Works without a daemon
@@ -296,12 +319,46 @@ fn main() {
     }
 }
 
+const MAX_HOOK_STDIN_BYTES: usize = 1024 * 1024;
+
+/// Reads stdin up to [`MAX_HOOK_STDIN_BYTES`], dropping oversized or blank payloads fail-safely.
+fn read_bounded_stdin() -> std::io::Result<Option<String>> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::io::stdin()
+        .take((MAX_HOOK_STDIN_BYTES + 1) as u64)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_HOOK_STDIN_BYTES {
+        return Ok(None);
+    }
+    let raw = String::from_utf8_lossy(&buf).into_owned();
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(raw))
+}
+
 fn hook_cmd(payload: Option<String>) -> Result<()> {
-    let Some(raw) = payload else {
-        return notify("wait", None);
-    };
+    use std::io::IsTerminal;
     let Ok(name) = std::env::var("PROTOAGENT_SESSION") else {
         return Ok(()); // not started by protoagent
+    };
+    let raw = match payload {
+        Some(raw) => {
+            if raw.len() > MAX_HOOK_STDIN_BYTES || raw.trim().is_empty() {
+                return Ok(());
+            }
+            raw
+        }
+        None => {
+            if std::io::stdin().is_terminal() {
+                return Ok(());
+            }
+            let Some(raw) = read_bounded_stdin()? else {
+                return Ok(());
+            };
+            raw
+        }
     };
     let mut conn = Connection::connect()?;
     let hook = protoagent_protocol::Request::Hook {
@@ -318,7 +375,7 @@ fn hook_cmd(payload: Option<String>) -> Result<()> {
 }
 
 fn notify(kind: &str, message: Option<String>) -> Result<()> {
-    use std::io::{IsTerminal, Read};
+    use std::io::IsTerminal;
     let Ok(name) = std::env::var("PROTOAGENT_SESSION") else {
         return Ok(()); // not started by protoagent
     };
@@ -328,8 +385,9 @@ fn notify(kind: &str, message: Option<String>) -> Result<()> {
         None if !std::io::stdin().is_terminal() => {
             // a hook's JSON (also from `notify --kind` of a session started by an older
             // build): the daemon reads it
-            let mut raw = String::new();
-            std::io::stdin().read_to_string(&mut raw)?;
+            let Some(raw) = read_bounded_stdin()? else {
+                return Ok(());
+            };
             let hook = protoagent_protocol::Request::Hook {
                 name: name.clone(),
                 raw: raw.clone(),
@@ -773,31 +831,104 @@ fn print_json(v: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+fn hooks_cmd(cmd: HooksCmd) -> Result<()> {
+    use protoagent_core::backend::hooks::is_cline_profile;
+    use protoagent_core::backend::{all_hook_adapters, hook_adapter_for};
+
+    match cmd {
+        HooksCmd::List { json } => {
+            let adapters = all_hook_adapters();
+            if json {
+                let items: Vec<serde_json::Value> = adapters
+                    .iter()
+                    .map(|a| {
+                        serde_json::json!({
+                            "agent": a.agent_name(),
+                            "format": a.config_format().as_str(),
+                            "events": a.events().len(),
+                            "exit_policy": a.exit_policy().as_str(),
+                            "subagent_id": a.supports_subagent_id(),
+                            "config_paths": a.config_paths(),
+                            "placeholder": (!a.placeholder().is_empty()).then_some(a.placeholder()),
+                        })
+                    })
+                    .collect();
+                print_json(&serde_json::json!({
+                    "adapters": items,
+                    "skipped": [{
+                        "agent": "cline",
+                        "reason": "upstream Cline 3.0.77 ignores CLINE_HOOKS_DIR / --hooks-dir",
+                    }],
+                }))
+            } else {
+                println!(
+                    "{:<8} {:<6} {:>6}  {:<24} {:<8} PATHS / INJECTION",
+                    "AGENT", "FORMAT", "EVENTS", "EXIT POLICY", "SUBAGENT"
+                );
+                for a in adapters {
+                    let mut where_parts: Vec<&str> = a.config_paths().to_vec();
+                    if !a.placeholder().is_empty() {
+                        where_parts.push(a.placeholder());
+                    }
+                    let loc = if where_parts.is_empty() {
+                        "HooksToml sources".to_string()
+                    } else {
+                        where_parts.join(", ")
+                    };
+                    println!(
+                        "{:<8} {:<6} {:>6}  {:<24} {:<8} {}",
+                        a.agent_name(),
+                        a.config_format().as_str(),
+                        a.events().len(),
+                        a.exit_policy().as_str(),
+                        if a.supports_subagent_id() {
+                            "yes"
+                        } else {
+                            "no"
+                        },
+                        loc,
+                    );
+                }
+                println!(
+                    "skipped: cline (upstream Cline 3.0.77 ignores CLINE_HOOKS_DIR / --hooks-dir)"
+                );
+                println!(
+                    "Run `protoagent hooks config <agent>` to print a fail-safe config snippet."
+                );
+                Ok(())
+            }
+        }
+        HooksCmd::Config { agent, cmd } => {
+            if is_cline_profile(&agent) {
+                bail!("cline hooks are intentionally skipped (CLINE_HOOKS_DIR is unread in upstream Cline 3.0.77)");
+            }
+            let Some(adapter) = hook_adapter_for(&agent) else {
+                let supported: Vec<&str> =
+                    all_hook_adapters().iter().map(|a| a.agent_name()).collect();
+                bail!(
+                    "unknown hook adapter \"{agent}\" (supported: {})",
+                    supported.join(", ")
+                );
+            };
+            println!("{}", adapter.render_config(cmd.as_deref().unwrap_or("")));
+            Ok(())
+        }
+    }
+}
+
 /// For a daemon without `Request::Hook`: the hook as an old `Notify` (kind, message, someone
 /// other than the main agent asks), or `None` for a hook an old daemon cannot express.
 fn hook_fallback(raw: &str) -> Option<(&'static str, String, bool)> {
-    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let text = |k: &str| v[k].as_str().unwrap_or_default().to_string();
-    let worker = v["agent_id"].as_str().is_some_and(|a| !a.is_empty())
-        || ["worker_permission_prompt", "agent_needs_input"]
-            .contains(&v["notification_type"].as_str().unwrap_or_default());
-    let Some(event) = v["hook_event_name"].as_str() else {
-        if v["type"].as_str() == Some("agent-turn-complete") {
-            return Some(("stop", text("last-assistant-message"), false));
+    use protoagent_core::backend::hooks::{parse_hook_payload, HookAsker, HookSignal};
+    let sig = parse_hook_payload(None, raw)?.signal?;
+    match sig {
+        HookSignal::Prompt { asker, message } => {
+            Some(("wait", message, !matches!(asker, HookAsker::Main)))
         }
-        return None;
-    };
-    Some(match event {
-        "Notification" => ("wait", text("message"), worker),
-        "PermissionRequest" => (
-            "wait",
-            format!("Claude needs your permission to use {}", text("tool_name")),
-            worker,
-        ),
-        "Stop" => ("stop", text("last_assistant_message"), false),
-        "UserPromptSubmit" => ("clear", String::new(), false),
-        _ => return None,
-    })
+        HookSignal::TurnEnd { message } => Some(("stop", message, false)),
+        HookSignal::Submit => Some(("clear", String::new(), false)),
+        HookSignal::Denied { .. } | HookSignal::AgentDone { .. } => None,
+    }
 }
 
 #[cfg(test)]
@@ -866,7 +997,7 @@ mod hook_tests {
         assert_eq!(hook_fallback(stop), Some(("stop", "Done?".into(), false)));
         let codex = r#"{"type":"agent-turn-complete","last-assistant-message":"All done"}"#;
         let (kind, msg, worker) = hook_fallback(codex).expect("codex fallback");
-        assert_eq!((kind, msg.as_str(), worker), ("stop", "All done", false));
+        assert_eq!((kind, msg.as_str(), worker), ("stop", "", false));
         assert_eq!(
             serde_json::from_value::<protoagent_protocol::NotifyKind>(serde_json::json!(kind))
                 .expect("valid NotifyKind"),
@@ -880,6 +1011,31 @@ mod hook_tests {
             None,
             "an old daemon would end the main turn"
         );
+        let gemini =
+            r#"{"hook_event_name":"AfterAgent","session_id":"g1","prompt_response":"Done."}"#;
+        assert_eq!(hook_fallback(gemini), Some(("stop", String::new(), false)));
+        let qwen = r#"{"hook_event_name":"PermissionRequest","agent_id":"a2","tool_name":"Shell","source_type":"cli"}"#;
+        assert_eq!(
+            hook_fallback(qwen),
+            Some((
+                "wait",
+                "Qwen needs your permission to use Shell".into(),
+                true
+            ))
+        );
+        let kimi = r#"{"hook_event_name":"TurnStarted","session_id":"k1","session_title":"Task"}"#;
+        assert_eq!(hook_fallback(kimi), Some(("clear", String::new(), false)));
+        let cursor = r#"{"hook_event_name":"beforeSubmitPrompt","conversation_id":"c1"}"#;
+        assert_eq!(hook_fallback(cursor), Some(("clear", String::new(), false)));
+        let vibe = r#"{"hook_event_name":"notification","notification_type":"question_asked","message":"Bearer secretval123"}"#;
+        let (kind, msg, worker) = hook_fallback(vibe).expect("vibe fallback");
+        assert_eq!((kind, worker), ("wait", false));
+        assert!(msg.contains("[REDACTED]"), "{msg}");
+        assert!(!msg.contains("secretval123"), "{msg}");
+        let codex14 = r#"{"hook_event_name":"interrupt","thread_id":"t1","reason":"cancelled"}"#;
+        assert_eq!(hook_fallback(codex14), Some(("stop", String::new(), false)));
+        let cline = r#"{"clineVersion":"3.0.77","hookName":"TaskComplete","taskId":"t1"}"#;
+        assert_eq!(hook_fallback(cline), None);
     }
 }
 
@@ -1133,6 +1289,7 @@ impl Cmd {
             Cmd::Init { .. }
             | Cmd::Notify { .. }
             | Cmd::Hook { .. }
+            | Cmd::Hooks { .. }
             | Cmd::Handoff { .. }
             | Cmd::Move { .. }
             | Cmd::Triggers { .. }
@@ -1200,6 +1357,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Signal { name, sig } => signal(&mut connect()?, &wd, &name, sig),
         Cmd::Halt { to } => halt(&mut connect()?, to.as_deref()),
         Cmd::Notify { .. } | Cmd::Hook { .. } => Ok(()), // handled in main: always exit 0
+        Cmd::Hooks { cmd } => hooks_cmd(cmd),
         Cmd::Handoff {
             blocked,
             verdict,
@@ -1836,6 +1994,8 @@ mod tests {
         for args in [
             &["init"][..],
             &["notify"],
+            &["hooks", "list"],
+            &["hooks", "config", "gemini"],
             &["handoff"],
             &["triggers", "check"],
             &["triggers", "trust"],

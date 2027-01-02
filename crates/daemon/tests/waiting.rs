@@ -242,3 +242,337 @@ kind = "none"
 
     manager.delete("o").unwrap();
 }
+
+#[test]
+fn multi_agent_hooks_drive_turn_state_and_redact_secrets() {
+    let home = common::temp_home("pa-hooks-multi");
+    let sock = home.join("daemon.sock");
+    let manager = Arc::new(Manager::new(home.clone(), std::process::id() as i32));
+    manager.start_background_tasks();
+    common::listen(&manager, &sock);
+    let workdir = home.join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+    // Place stub overrides in the home layer so builtin profiles can replace `launch` with sleep.
+    let agents = home.join("agents.d");
+    std::fs::create_dir_all(&agents).unwrap();
+
+    for prof in [
+        "gemini", "qwen", "kimi", "cursor", "vibe", "codex", "cline", "my-codex",
+    ] {
+        std::fs::write(
+            agents.join(format!("{prof}.toml")),
+            format!("name = \"{prof}\"\nlaunch = \"sleep 60\"\n\n[detect]\nkind = \"none\"\n"),
+        )
+        .unwrap();
+        manager
+            .create(
+                &format!("s-{prof}"),
+                prof,
+                &workdir.to_string_lossy(),
+                None,
+                BTreeMap::new(),
+            )
+            .unwrap();
+    }
+
+    let mut conn = Connection::connect_to(&sock).unwrap();
+    let wait =
+        |conn: &mut Connection, name: &str, what: &str, ok: &dyn Fn(&SessionInfo) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let list = conn.list().unwrap();
+                let s = list
+                    .iter()
+                    .find(|s| s.name == name)
+                    .unwrap_or_else(|| panic!("session {name}"));
+                if ok(s) {
+                    return s.clone();
+                }
+                assert!(Instant::now() < deadline, "{name} {what}: {s:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+    let send_hook = |conn: &mut Connection, name: &str, raw: &str| {
+        conn.call(&Request::Hook {
+            name: name.into(),
+            raw: raw.into(),
+        })
+        .unwrap();
+    };
+
+    // Gemini: BeforeAgent -> Notification with secret redacted -> AfterAgent.
+    send_hook(
+        &mut conn,
+        "s-gemini",
+        r#"{"hook_event_name":"BeforeAgent","session_id":"gem-1"}"#,
+    );
+    wait(&mut conn, "s-gemini", "BeforeAgent", &|s| {
+        !s.idle && s.agent_session_id == "gem-1"
+    });
+    send_hook(
+        &mut conn,
+        "s-gemini",
+        r#"{"hook_event_name":"Notification","message":"Cookie: a=1; session=supersecret99"}"#,
+    );
+    let gs = wait(&mut conn, "s-gemini", "redacted Notification", &|s| {
+        !s.waiting_since.is_empty()
+    });
+    assert!(gs.waiting_msg.contains("[REDACTED]"), "{}", gs.waiting_msg);
+    assert!(
+        !gs.waiting_msg.contains("supersecret99"),
+        "{}",
+        gs.waiting_msg
+    );
+    send_hook(
+        &mut conn,
+        "s-gemini",
+        r#"{"hook_event_name":"AfterAgent","prompt_response":"All done."}"#,
+    );
+    wait(&mut conn, "s-gemini", "AfterAgent", &|s| {
+        s.idle && s.waiting_since.is_empty()
+    });
+
+    // Qwen: subagent PermissionRequest survives main Stop until SubagentStop.
+    send_hook(
+        &mut conn,
+        "s-qwen",
+        r#"{"hook_event_name":"PermissionRequest","agent_id":"sub-1","tool_name":"Shell"}"#,
+    );
+    let qs = wait(&mut conn, "s-qwen", "PermissionRequest", &|s| {
+        !s.waiting_since.is_empty()
+    });
+    assert_eq!(qs.waiting_msg, "Qwen needs your permission to use Shell");
+    send_hook(
+        &mut conn,
+        "s-qwen",
+        r#"{"hook_event_name":"Stop","session_id":"qwen-root","last_assistant_message":"Waiting."}"#,
+    );
+    wait(&mut conn, "s-qwen", "Stop keeps subagent wait", &|s| {
+        s.idle && !s.waiting_since.is_empty() && s.agent_session_id == "qwen-root"
+    });
+    send_hook(
+        &mut conn,
+        "s-qwen",
+        r#"{"hook_event_name":"SubagentStop","agent_id":"sub-1"}"#,
+    );
+    wait(&mut conn, "s-qwen", "SubagentStop clears wait", &|s| {
+        s.idle && s.waiting_since.is_empty()
+    });
+
+    // Kimi: agent_name prompt cleared by PermissionResult deny.
+    send_hook(
+        &mut conn,
+        "s-kimi",
+        r#"{"hook_event_name":"PermissionRequest","agent_name":"rev","tool_name":"Edit"}"#,
+    );
+    wait(&mut conn, "s-kimi", "PermissionRequest", &|s| {
+        !s.waiting_since.is_empty()
+    });
+    send_hook(
+        &mut conn,
+        "s-kimi",
+        r#"{"hook_event_name":"PermissionResult","agent_name":"rev","decision":"deny"}"#,
+    );
+    wait(&mut conn, "s-kimi", "PermissionResult deny", &|s| {
+        s.waiting_since.is_empty()
+    });
+
+    // Cursor: root binding, invalid session_id rejected, stop idles.
+    send_hook(
+        &mut conn,
+        "s-cursor",
+        r#"{"hook_event_name":"beforeSubmitPrompt","conversation_id":"cur-1"}"#,
+    );
+    wait(&mut conn, "s-cursor", "beforeSubmitPrompt", &|s| {
+        !s.idle && s.agent_session_id == "cur-1"
+    });
+    send_hook(
+        &mut conn,
+        "s-cursor",
+        r#"{"hook_event_name":"beforeSubmitPrompt","session_id":"--last"}"#,
+    );
+    send_hook(
+        &mut conn,
+        "s-cursor",
+        r#"{"hook_event_name":"beforeSubmitPrompt","session_id":"../escape"}"#,
+    );
+    send_hook(
+        &mut conn,
+        "s-cursor",
+        r#"{"hook_event_name":"stop","last_assistant_message":"Done."}"#,
+    );
+    let cs = wait(&mut conn, "s-cursor", "stop", &|s| s.idle);
+    assert_eq!(cs.agent_session_id, "cur-1");
+
+    // Vibe: child approval survives root post_agent until child post_agent.
+    send_hook(
+        &mut conn,
+        "s-vibe",
+        r#"{"hook_event_name":"notification","notification_type":"approval_requested","parent_session_id":"root","agent_name":"child-v"}"#,
+    );
+    wait(&mut conn, "s-vibe", "child approval", &|s| {
+        !s.waiting_since.is_empty()
+    });
+    send_hook(
+        &mut conn,
+        "s-vibe",
+        r#"{"hook_event_name":"post_agent","session_id":"vibe-1","response":"Done."}"#,
+    );
+    wait(&mut conn, "s-vibe", "root post_agent keeps child", &|s| {
+        s.idle && !s.waiting_since.is_empty() && s.agent_session_id == "vibe-1"
+    });
+    send_hook(
+        &mut conn,
+        "s-vibe",
+        r#"{"hook_event_name":"post_agent","parent_session_id":"root","agent_name":"child-v"}"#,
+    );
+    wait(&mut conn, "s-vibe", "child post_agent clears", &|s| {
+        s.idle && s.waiting_since.is_empty()
+    });
+
+    // Codex: 14-event hooks + legacy notify backwards-compatibility.
+    send_hook(
+        &mut conn,
+        "s-codex",
+        r#"{"hook_event_name":"permissionRequest","tool_name":"shell"}"#,
+    );
+    wait(&mut conn, "s-codex", "permissionRequest", &|s| {
+        !s.waiting_since.is_empty()
+    });
+    send_hook(
+        &mut conn,
+        "s-codex",
+        r#"{"hook_event_name":"interrupt","thread_id":"cx-1","reason":"stopped"}"#,
+    );
+    wait(&mut conn, "s-codex", "interrupt", &|s| {
+        s.idle && s.waiting_since.is_empty() && s.agent_session_id == "cx-1"
+    });
+    send_hook(
+        &mut conn,
+        "s-codex",
+        r#"{"type":"agent-turn-complete","thread-id":"cx-2","last-assistant-message":"All done."}"#,
+    );
+    wait(&mut conn, "s-codex", "legacy notify", &|s| {
+        s.idle && s.agent_session_id == "cx-2"
+    });
+
+    // Malformed JSON, unknown events, foreign profile hooks, and Cline payloads are ignored.
+    for ignored in [
+        "not json",
+        r#"{"hook_event_name":"TotallyUnknown"}"#,
+        r#"{"hook_event_name":"Stop","session_id":"foreign-claude","last_assistant_message":"x"}"#,
+        r#"{"clineVersion":"3.0.77","hookName":"TaskComplete","taskId":"t1"}"#,
+    ] {
+        send_hook(&mut conn, "s-gemini", ignored);
+    }
+    let gs_after = wait(&mut conn, "s-gemini", "still idle", &|s| s.idle);
+    assert_eq!(gs_after.agent_session_id, "gem-1");
+
+    // Cline session ignores stray Claude Stop completely.
+    send_hook(
+        &mut conn,
+        "s-cline",
+        r#"{"hook_event_name":"Stop","session_id":"cline-leak","last_assistant_message":"bad"}"#,
+    );
+    std::thread::sleep(Duration::from_millis(80));
+    let cl_after = wait(&mut conn, "s-cline", "cline unchanged", &|s| !s.idle);
+    assert_eq!(cl_after.agent_session_id, "");
+
+    // Custom my-codex receives Codex stop with workspace_roots + thread_id (not misclassified as Cursor).
+    send_hook(
+        &mut conn,
+        "s-my-codex",
+        r#"{"hook_event_name":"stop","thread_id":"cx-custom","workspace_roots":["/repo"],"last_assistant_message":"Done."}"#,
+    );
+    wait(&mut conn, "s-my-codex", "my-codex stop", &|s| {
+        s.idle && s.agent_session_id == "cx-custom"
+    });
+
+    // Qwen ignores idle_prompt/auth_success notifications and child StopFailure does not idle main.
+    send_hook(
+        &mut conn,
+        "s-qwen",
+        r#"{"hook_event_name":"UserPromptSubmit","session_id":"qwen-root"}"#,
+    );
+    wait(&mut conn, "s-qwen", "qwen busy", &|s| !s.idle);
+    send_hook(
+        &mut conn,
+        "s-qwen",
+        r#"{"hook_event_name":"Notification","notification_type":"idle_prompt","message":"idle"}"#,
+    );
+    send_hook(
+        &mut conn,
+        "s-qwen",
+        r#"{"hook_event_name":"Notification","notification_type":"auth_success","message":"ok"}"#,
+    );
+    send_hook(
+        &mut conn,
+        "s-qwen",
+        r#"{"hook_event_name":"StopFailure","agent_id":"sub-q","session_id":"child-q"}"#,
+    );
+    std::thread::sleep(Duration::from_millis(80));
+    let q_still = wait(&mut conn, "s-qwen", "still busy", &|s| !s.idle);
+    assert!(q_still.waiting_since.is_empty());
+    assert_eq!(q_still.agent_session_id, "qwen-root");
+
+    // Vibe keeps closing question after post_agent followed by notification turn_completed.
+    send_hook(
+        &mut conn,
+        "s-vibe",
+        r#"{"hook_event_name":"post_agent","session_id":"vibe-2","last_assistant_message":"Merge it now?"}"#,
+    );
+    send_hook(
+        &mut conn,
+        "s-vibe",
+        r#"{"hook_event_name":"notification","notification_type":"turn_completed"}"#,
+    );
+    std::thread::sleep(Duration::from_millis(80));
+    let v_after = wait(&mut conn, "s-vibe", "keeps closing question", &|s| {
+        s.idle && !s.waiting_since.is_empty()
+    });
+    assert_eq!(v_after.waiting_msg, "Merge it now?");
+
+    // Empty-password URL token and multi-line TurnEnd secrets are never surfaced.
+    send_hook(
+        &mut conn,
+        "s-gemini",
+        r#"{"hook_event_name":"Notification","message":"https://SEC11:@api.stripe.com/v1"}"#,
+    );
+    let gs_url = wait(&mut conn, "s-gemini", "redacts empty-pass url", &|s| {
+        !s.waiting_since.is_empty() && s.waiting_msg.contains("stripe.com")
+    });
+    assert!(
+        gs_url.waiting_msg.contains("[REDACTED]"),
+        "{}",
+        gs_url.waiting_msg
+    );
+    assert!(
+        !gs_url.waiting_msg.contains("SEC11"),
+        "{}",
+        gs_url.waiting_msg
+    );
+
+    send_hook(
+        &mut conn,
+        "s-gemini",
+        r#"{"hook_event_name":"AfterAgent","prompt_response":"tokens:\n  - MULTILINESEC\n\nMerge it now?"}"#,
+    );
+    let gs_ml = wait(
+        &mut conn,
+        "s-gemini",
+        "multiline TurnEnd keeps only question",
+        &|s| s.idle && !s.waiting_since.is_empty() && s.waiting_msg == "Merge it now?",
+    );
+    assert_eq!(gs_ml.waiting_msg, "Merge it now?");
+    assert!(
+        !gs_ml.waiting_msg.contains("MULTILINESEC"),
+        "{}",
+        gs_ml.waiting_msg
+    );
+
+    for prof in [
+        "gemini", "qwen", "kimi", "cursor", "vibe", "codex", "cline", "my-codex",
+    ] {
+        manager.delete(&format!("s-{prof}")).unwrap();
+    }
+}

@@ -1280,11 +1280,30 @@ impl Manager {
         )
     }
 
-    /// `protoagent hook`: an agent hook's JSON as the agent sent it (Claude Code or Codex CLI).
+    /// `protoagent hook`: an agent hook's JSON as the agent sent it (Claude Code, Codex, Gemini,
+    /// Qwen, Kimi, Cursor, or Vibe; Cline is intentionally skipped).
     pub fn hook(&self, name: &str, raw: &str) -> anyhow::Result<()> {
-        let (sid, ev) = crate::hooks::parse_hook(raw);
+        let s = self.reg.get(name)?;
+        let Some((sid, ev, source, event_name)) =
+            crate::hooks::parse_hook_details(Some(&s.profile_name), raw)
+        else {
+            ddebug!(
+                "hook",
+                "{name}: ignored hook payload={}",
+                crate::hooks::redact_for_log(raw)
+            );
+            return Ok(());
+        };
+        ddebug!(
+            "hook",
+            "{name}: source={source} event={event_name} sid={} has_ev={}",
+            sid.is_some(),
+            ev.is_some()
+        );
         if let Some(sid) = sid {
-            self.follow_session_id(name, &sid)?;
+            if let Err(e) = self.follow_session_id(name, &sid) {
+                dwarn!("hook", "{name}: follow_session_id failed: {e:#}");
+            }
         }
         self.turn_event(name, ev)
     }
