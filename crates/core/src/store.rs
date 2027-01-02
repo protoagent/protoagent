@@ -222,7 +222,7 @@ impl Store {
         let mut a = a.clone();
         a.touch_updated();
         let data = serde_json::to_vec_pretty(&a)?;
-        crate::paths::atomic_write(&self.path(&a.id), &data)
+        crate::paths::atomic_write_durable(&self.path(&a.id), &data)
     }
 
     pub fn list(&self) -> Result<Vec<Assignment>> {

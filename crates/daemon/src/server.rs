@@ -9,7 +9,6 @@ use protoagent_core::github;
 use serde::Serialize;
 use serde_json::value::RawValue;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 /// Control response serialized directly from pre-encoded JSON `RawValue` data without building
@@ -120,12 +119,7 @@ pub fn run() -> anyhow::Result<()> {
             .expect("signals");
             if let Some(sig) = signals.forever().next() {
                 dinfo!("daemon", "signal {sig}, stopping sessions");
-                // snapshot with running → the next start will resume them (resume-on-start)
-                manager.reg.persist_now();
-                manager.shutdown.store(true, Ordering::SeqCst);
-                manager.stop_all_running();
-                manager.ctl.close_all();
-                let _ = std::fs::remove_file(&sock);
+                manager.shutdown_gracefully(Some(&sock));
                 std::process::exit(0);
             }
         });
@@ -171,8 +165,11 @@ fn wrap_assignment(
     manager: &Manager,
     r: anyhow::Result<protoagent_core::store::Assignment>,
 ) -> ServerResponse {
-    // a failed request may have written too (worktree added, session started)
-    manager.reg.projects_changed();
+    // Success paths notify from `assignments.rs`; a failed request may have written partially
+    // (worktree added, session started).
+    if r.is_err() {
+        manager.reg.projects_changed();
+    }
     answer(r)
 }
 
@@ -479,7 +476,7 @@ mod tests {
         Response, PROTO_VERSION,
     };
     use std::io::Read;
-    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 

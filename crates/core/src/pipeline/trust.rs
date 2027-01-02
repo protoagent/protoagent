@@ -3,7 +3,7 @@
 //! the copy the human confirmed, stored in `<home>/trusted/<key>.json`. `triggers.toml` is
 //! confirmed the same way, in a record of its own.
 
-use crate::paths::atomic_write;
+use crate::paths::atomic_write_durable;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -301,7 +301,7 @@ pub fn trusted(home: &Path, t: &Trusted) -> bool {
 
 /// Remembers the snapshot as confirmed, replacing the previous one for this pipeline.
 pub fn trust(home: &Path, t: &Trusted) -> Result<()> {
-    atomic_write(&record(home, &t.path), &serde_json::to_vec_pretty(t)?)
+    atomic_write_durable(&record(home, &t.path), &serde_json::to_vec_pretty(t)?)
 }
 
 /// What the human confirms for `.protoagent/triggers.toml`: its text. The pipelines it names are
@@ -330,7 +330,7 @@ pub fn triggers_trusted(home: &Path, t: &TrustedTriggers) -> bool {
 
 /// Remembers the text as confirmed, replacing the previous one for this project.
 pub fn trust_triggers(home: &Path, t: &TrustedTriggers) -> Result<()> {
-    atomic_write(&record(home, &t.path), &serde_json::to_vec_pretty(t)?)
+    atomic_write_durable(&record(home, &t.path), &serde_json::to_vec_pretty(t)?)
 }
 
 #[cfg(test)]

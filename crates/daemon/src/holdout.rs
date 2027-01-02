@@ -86,7 +86,10 @@ impl Holdout {
     }
 
     pub(crate) fn save(&self, home: &Path, assignment: &str) -> anyhow::Result<()> {
-        protoagent_core::paths::atomic_write(&file(home, assignment), &serde_json::to_vec(self)?)
+        protoagent_core::paths::atomic_write_durable(
+            &file(home, assignment),
+            &serde_json::to_vec(self)?,
+        )
     }
 
     /// None if the session has no record; a damaged one is an error.

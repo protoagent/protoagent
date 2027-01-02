@@ -269,6 +269,8 @@ preserving Codex's existing PTY + `notify` fallback when `headless = false`. The
   4 MiB tail for driver sessions on large logs.
 
 Log rotation happens in `append` when a segment overflows; there is no separate tick.
+`RotatingLog::rotate()` updates `<id>.log.dropped` via `paths::atomic_write_nosync` so no `fsync`
+runs while holding `session.log`.
 
 ## Session Lifecycle
 
@@ -353,8 +355,11 @@ move). The file survives daemon restarts. `off` — the file is deleted. Clients
   `PR_SET_CHILD_SUBREAPER`; macOS has no subreaper — see macos.md).
 - `sessions.json`: all `running` → `stopped`, screen is restored from the log tail
   (512KB); after bind — resume-on-start in a separate thread.
-- SIGTERM/SIGINT: snapshot with `running` is written, further persistence is disabled,
-  all sessions are stopped in parallel, socket is removed → the next startup will bring them back up.
+- `SIGTERM`/`SIGINT`: `Manager::shutdown_gracefully` latches `shutdown`, synchronously persists
+  `sessions.json` (with `running` sessions for resume-on-start) and any debounced
+  `turn_recovery.json` via `atomic_write_durable`, flushes live driver `WireRing`s, stops all
+  running sessions in parallel, flushes every session's `RotatingLog` `BufWriter`, drains queued
+  `"blob-io"` wire-ring writes, closes `ctl.sock` listeners, and removes the daemon socket.
 
 ## Isolation (see PLAN 4.5)
 
@@ -384,8 +389,19 @@ move). The file survives daemon restarts. `off` — the file is deleted. Clients
 
 ## Persistence
 
-- `sessions.json` — v1 format (frozen), written atomically (tmp+rename) on every
-  mutation; a corrupted file is moved aside to `.bad` and never overwritten.
+- `sessions.json` (v1 format, frozen) and `turn_recovery.json` are written via
+  `paths::atomic_write_durable` (file `fsync` + rename + parent-dir `fsync`); a corrupted file is
+  moved aside to `.bad` and never overwritten.
+- `Registry::persist()`, `persist_debounced()`, and `persist_now()` do not bump `projects_gen` or
+  wake watchers; project-data mutations emit `projects_changed()` explicitly (`assignments.rs`
+  outside `assign_lock`, `finalize_session`, `run_start`, `Engine::write_run`, and
+  `delete_run_files`), while session-only lifecycle changes emit `Registry::notify()`.
+  Turn start (`in_progress_turn = true`) persists immediately on `registry-persist` so `kill -9`
+  mid-turn reconciles with `TurnReplace`; clean turn ends (`in_progress_turn = false`) are
+  debounced (`PERSIST_DEBOUNCE_MS = 2_000`) and flush immediately on `fail_refused_write`, session
+  shutdown/EOF, `Registry` drop, and daemon `SIGTERM`/`SIGINT`. `Registry` declares
+  `persist_worker` before `sessions` and separates `PersistWorkerInner` from the drop handle so
+  dropping the last `Registry` wakes, flushes, and joins `registry-persist` without leaking.
 - Resume policy: `auto` by default; `PROTOAGENT_RESUME_ON_START=manual`
   disables it. Assignment deleted → session is not restarted.
 

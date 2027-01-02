@@ -571,7 +571,7 @@ fn write_with(home: &Path, nodes: Vec<Node>, local: Look) -> Result<()> {
         nodes,
         local,
     };
-    crate::paths::atomic_write(
+    crate::paths::atomic_write_durable(
         &crate::paths::nodes_file(home),
         &serde_json::to_vec_pretty(&file)?,
     )

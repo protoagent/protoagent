@@ -702,7 +702,7 @@ impl Engine {
                 changed |= run.record_spend(assignment, reading);
             }
             if changed {
-                write_run(path, &run);
+                write_run(&self.m.reg, path, &run);
             }
         }
     }
@@ -1166,7 +1166,7 @@ impl Engine {
             old != *run
         });
         if changed {
-            write_run(path, run);
+            write_run(&self.m.reg, path, run);
         }
     }
 
@@ -1175,7 +1175,7 @@ impl Engine {
         paths.sort();
         let res = serde_json::to_vec_pretty(&paths)
             .map_err(anyhow::Error::from)
-            .and_then(|d| protoagent_core::paths::atomic_write(&self.runs_json, &d));
+            .and_then(|d| protoagent_core::paths::atomic_write_durable(&self.runs_json, &d));
         if let Err(e) = res {
             dwarn!("engine", "write runs.json: {e:#}");
         }
@@ -1187,7 +1187,7 @@ impl Engine {
             return;
         };
         f(run);
-        write_run(path, run);
+        write_run(&self.m.reg, path, run);
     }
 
     /// Runs fast actions inline and offloads blocking ones to worker pools, keeping per-run
@@ -2089,12 +2089,13 @@ impl Engine {
     }
 }
 
-fn write_run(path: &Path, run: &Run) {
+fn write_run(reg: &crate::registry::Registry, path: &Path, run: &Run) {
     let res = serde_json::to_vec_pretty(run)
         .map_err(anyhow::Error::from)
-        .and_then(|d| protoagent_core::paths::atomic_write(path, &d));
-    if let Err(e) = res {
-        dwarn!("engine", "write {}: {e:#}", path.display());
+        .and_then(|d| protoagent_core::paths::atomic_write_durable(path, &d));
+    match res {
+        Ok(()) => reg.projects_changed(),
+        Err(e) => dwarn!("engine", "write {}: {e:#}", path.display()),
     }
 }
 

@@ -42,11 +42,15 @@ Home is `PROTOAGENT_HOME` or `~/.protoagent`, permissions 0700 (`paths::ensure_h
 and socket).
 
 Invariants: path validation (canonicalize/is_dir/has `.protoagent`), id = 8 hex, names
-are unique within a folder (daemon appends ` (2)`, via `unique_name`); writes are atomic
-(unique tmp + fsync + rename); there is no global index of assignments — their list is read
-from project folders. An unparseable JSON state file is not overwritten — it is moved aside to
-`<file>.bad` (`read_json_or_set_aside`). Only the daemon writes assignment files; clients
-read `Store` and mutate via `core::client::daemon`.
+are unique within a folder (daemon appends ` (2)`, via `unique_name`); writes use three atomic
+tiers in `paths.rs`: `atomic_write_nosync` (tmp + rename, no `fsync`, for derived hot-path
+metadata such as `.log.dropped`), `atomic_write` (tmp + file `fsync` + rename), and
+`atomic_write_durable` (tmp + file `fsync` + rename + parent-dir `fsync`, for critical
+crash-recovery state such as `sessions.json`, `turn_recovery.json`, assignments, `run.json`,
+`runs.json`, trust records, `nodes.json`, and holdout manifests). There is no global index of
+assignments — their list is read from project folders. An unparseable JSON state file is not
+overwritten — it is moved aside to `<file>.bad` (`read_json_or_set_aside`). Only the daemon writes
+assignment files; clients read `Store` and mutate via `core::client::daemon`.
 
 ## Agent profiles (TOML, layers)
 

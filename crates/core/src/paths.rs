@@ -148,9 +148,30 @@ pub fn agy_transcript_path(id: &str) -> PathBuf {
         .join("transcript.jsonl")
 }
 
-/// Atomic file write (tmp + rename), removing the temporary file on failure.
-pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
+enum AtomicSync {
+    None,
+    File,
+    FileAndParentDir,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_FILE_SYNCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TEST_DIR_SYNCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    #[cfg(test)]
+    TEST_DIR_SYNCS.with(|c| c.set(c.get() + 1));
+    std::fs::File::open(dir)?.sync_all()
+}
+
+fn atomic_write_with_sync(path: &Path, data: &[u8], sync: AtomicSync) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
     // unique tmp: concurrent writers to the same file do not interfere with each other
@@ -162,16 +183,41 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let res = (|| -> Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(data)?;
-        // without it a power cut after the rename can leave an empty file in place of the old one
-        f.sync_all()?;
+        if matches!(sync, AtomicSync::File | AtomicSync::FileAndParentDir) {
+            // without it a power cut after the rename can leave an empty file in place of the old one
+            #[cfg(test)]
+            TEST_FILE_SYNCS.with(|c| c.set(c.get() + 1));
+            f.sync_all()?;
+        }
         drop(f);
         std::fs::rename(&tmp, path)?;
+        if matches!(sync, AtomicSync::FileAndParentDir) {
+            sync_parent_dir(path)?;
+        }
         Ok(())
     })();
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     res
+}
+
+/// Atomic file write (tmp + rename) with no `fsync`, removing the temporary file on failure.
+/// Use only for derived, reconstructible metadata on hot paths (e.g. `.log.dropped`).
+pub fn atomic_write_nosync(path: &Path, data: &[u8]) -> Result<()> {
+    atomic_write_with_sync(path, data, AtomicSync::None)
+}
+
+/// Atomic file write (tmp + file `fsync` + rename), removing the temporary file on failure.
+pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    atomic_write_with_sync(path, data, AtomicSync::File)
+}
+
+/// Crash-durable atomic file write (tmp + file `fsync` + rename + parent-directory `fsync`),
+/// removing the temporary file on failure. Use for critical state files that must survive power
+/// loss or abrupt daemon crashes.
+pub fn atomic_write_durable(path: &Path, data: &[u8]) -> Result<()> {
+    atomic_write_with_sync(path, data, AtomicSync::FileAndParentDir)
 }
 
 /// Reads a JSON state file. A file that does not parse (cut short by a crash or a power cut)
@@ -237,5 +283,58 @@ mod tests {
         let logs = super::session_logs(std::path::Path::new("/logs"), "abc");
         assert!(logs.contains(&std::path::PathBuf::from("/logs/abc.stderr")));
         assert!(logs.contains(&std::path::PathBuf::from("/logs/abc.wire.jsonl")));
+    }
+
+    #[test]
+    fn atomic_write_tiers_sync_file_and_parent_dir_as_specified() {
+        let reset = || {
+            super::TEST_FILE_SYNCS.with(|c| c.set(0));
+            super::TEST_DIR_SYNCS.with(|c| c.set(0));
+        };
+        let counts = || {
+            (
+                super::TEST_FILE_SYNCS.with(std::cell::Cell::get),
+                super::TEST_DIR_SYNCS.with(std::cell::Cell::get),
+            )
+        };
+
+        let dir = std::env::temp_dir().join(format!("pa-atomic-tiers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("state.json");
+
+        reset();
+        super::atomic_write_nosync(&file, b"v1").unwrap();
+        assert_eq!(counts(), (0, 0));
+        assert_eq!(std::fs::read(&file).unwrap(), b"v1");
+
+        reset();
+        super::atomic_write(&file, b"v2").unwrap();
+        assert_eq!(counts(), (1, 0));
+        assert_eq!(std::fs::read(&file).unwrap(), b"v2");
+
+        reset();
+        super::atomic_write_durable(&file, b"v3").unwrap();
+        assert_eq!(counts(), (1, 1));
+        assert_eq!(std::fs::read(&file).unwrap(), b"v3");
+
+        // Error cleanup leaves no .tmp.* files behind across tiers.
+        let target_dir = dir.join("is-dir");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        assert!(super::atomic_write_nosync(&target_dir, b"x").is_err());
+        assert!(super::atomic_write_durable(&target_dir, b"x").is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+
+        // Relative filename with empty parent resolves parent to `.` without failing.
+        let rel = std::path::Path::new("state.json");
+        assert_eq!(rel.parent(), Some(std::path::Path::new("")));
+        assert!(rel.parent().filter(|p| !p.as_os_str().is_empty()).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
