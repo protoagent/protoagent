@@ -1742,6 +1742,10 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         let denied_s = denied.to_string_lossy().into_owned();
+        let denied_canon = fs::canonicalize(&denied)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
 
         let effective = build_terminal_sandbox_policy(&fs_pol, &sb_pol);
         let sbpl = protoagent_sys::sandbox::macos_seatbelt_profile(&effective);
@@ -1765,15 +1769,34 @@ mod tests {
             &caller_env,
         )
         .expect("sandboxed command");
-        assert!(boxed
-            .args
-            .windows(3)
-            .any(|w| w == ["--ro-bind", &wd_canon, &wd_canon]));
-        assert!(boxed
-            .args
-            .windows(3)
-            .any(|w| w == ["--ro-bind", &extra_canon, &extra_canon]));
-        assert!(boxed.args.windows(2).any(|w| w == ["--tmpfs", &denied_s]));
+        if boxed.program.ends_with("sandbox-exec") {
+            assert_eq!(boxed.args.first().map(String::as_str), Some("-p"));
+            let prof = boxed.args.get(1).expect("sandbox-exec profile arg");
+            assert!(
+                prof.contains(&format!("(deny file-write* (subpath \"{wd_canon}\"))")),
+                "sandbox-exec profile must deny writes to read_only_workdir: {prof}"
+            );
+            assert!(
+                prof.contains(&format!("(deny file-write* (subpath \"{extra_canon}\"))")),
+                "sandbox-exec profile must deny writes to additional_directories: {prof}"
+            );
+            assert!(
+                prof.contains(&format!(
+                    "(deny file-read* file-write* (subpath \"{denied_canon}\"))"
+                )),
+                "sandbox-exec profile must deny access to denylist dir: {prof}"
+            );
+        } else {
+            assert!(boxed
+                .args
+                .windows(3)
+                .any(|w| w == ["--ro-bind", &wd_canon, &wd_canon]));
+            assert!(boxed
+                .args
+                .windows(3)
+                .any(|w| w == ["--ro-bind", &extra_canon, &extra_canon]));
+            assert!(boxed.args.windows(2).any(|w| w == ["--tmpfs", &denied_s]));
+        }
         assert!(
             !boxed.args.iter().any(|a| a.contains("ctl.sock")),
             "ctl_sock must not be bound into terminal command: {:?}",
@@ -1815,6 +1838,7 @@ mod tests {
             .expect("live bwrap");
             let out = protoagent_sys::output(
                 Command::new(&live_boxed.program)
+                    .current_dir(&cwd)
                     .args(&live_boxed.args)
                     .env_clear()
                     .envs(live_boxed.env),
