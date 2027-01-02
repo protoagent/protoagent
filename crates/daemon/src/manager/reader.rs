@@ -221,6 +221,7 @@ struct OutEntry {
     extractor: protoagent_core::extract::Extractor,
     headless_scan: HeadlessStreamScanner,
     driver: Option<crate::driver_runtime::DriverRuntime>,
+    policy_ctx: Option<protoagent_core::policy::PolicyContext>,
     pid: i32,
     since_flush: Instant,
     /// True once `poll` returned `POLLNVAL` (or `POLLHUP` without `POLLIN` followed by
@@ -251,6 +252,104 @@ enum ReadOutcome {
     WouldBlock,
     BudgetExhausted,
     Eof,
+}
+
+/// Evaluates a headless `stream-json` `can_use_tool` request against [`PermissionPolicy`] when the
+/// session is unattended or launched in bypass mode, replying directly on stdin for `AutoAllow`
+/// and `AutoDeny`. Returns `false` when the prompt must remain pending for a human (interactive
+/// tools, `AskHuman`, missing child, or write failure).
+fn try_auto_answer_headless_ask(
+    session: &Session,
+    policy_ctx: Option<&protoagent_core::policy::PolicyContext>,
+    request_id: &str,
+    tool_name: &str,
+    input: &serde_json::Value,
+) -> bool {
+    if matches!(tool_name, "AskUserQuestion" | "ExitPlanMode") {
+        return false;
+    }
+    let Some(ctx) = policy_ctx else {
+        return false;
+    };
+    if !(ctx.bypass || ctx.unattended) {
+        return false;
+    }
+    let options = [protoagent_protocol::events::PermissionOption {
+        option_id: "allow".into(),
+        name: "Allow".into(),
+        kind: "allow_once".into(),
+        scope: protoagent_protocol::PermissionScope::Once,
+    }];
+    let (answer, denied_reason) = match protoagent_core::policy::PermissionPolicy::evaluate(
+        tool_name, tool_name, input, &options, ctx,
+    ) {
+        protoagent_core::policy::PolicyVerdict::AutoAllow { .. } => {
+            let updated = if input.is_object() {
+                input.clone()
+            } else {
+                serde_json::json!({})
+            };
+            (
+                protoagent_core::feed::Answer::Allow {
+                    input: updated,
+                    save: None,
+                },
+                None,
+            )
+        }
+        protoagent_core::policy::PolicyVerdict::AutoDeny { reason } => {
+            (protoagent_core::feed::Answer::deny(reason), Some(reason))
+        }
+        protoagent_core::policy::PolicyVerdict::AskHuman => return false,
+    };
+    let line = serde_json::json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": answer,
+        },
+    });
+    let line = format!("{line}\n");
+    // Clone the child handle and drop `session.child` before reserving/writing stdin.
+    let child = session.child.lock().unwrap().clone();
+    let Some(child) = child else {
+        dwarn!(
+            "daemon",
+            "{}: cannot auto-answer {tool_name} ({request_id}): no live child",
+            session.name
+        );
+        return false;
+    };
+    let sent = child
+        .reserve_input_up_to(line.len(), usize::MAX)
+        .and_then(|room| room.send(line.as_bytes()));
+    match sent {
+        Ok(()) => {
+            if let Some(reason) = denied_reason {
+                dwarn!(
+                    "daemon",
+                    "{}: auto-denied headless {tool_name} ({request_id}): {reason}",
+                    session.name
+                );
+            } else {
+                ddebug!(
+                    "daemon",
+                    "{}: auto-allowed headless {tool_name} ({request_id})",
+                    session.name
+                );
+            }
+            true
+        }
+        Err(e) => {
+            dwarn!(
+                "daemon",
+                "{}: failed to auto-answer headless {tool_name} ({request_id}): {e}",
+                session.name
+            );
+            false
+        }
+    }
 }
 
 /// Processes one chunk read from a session's PTY or headless stdout pipe.
@@ -315,11 +414,23 @@ fn handle_chunk(entry: &mut OutEntry, data: &[u8]) {
                         reg.notify();
                     }
                 }
-                HeadlessEvent::Ask(id, tool) => {
-                    session.asks.lock().unwrap().insert(id);
-                    let msg = format!("Allow {tool}?");
-                    if session.on_turn(Event::Prompt(Asker::Main, msg)) {
-                        reg.notify();
+                HeadlessEvent::Ask {
+                    request_id,
+                    tool_name,
+                    input,
+                } => {
+                    if !try_auto_answer_headless_ask(
+                        session,
+                        entry.policy_ctx.as_ref(),
+                        &request_id,
+                        &tool_name,
+                        &input,
+                    ) {
+                        session.asks.lock().unwrap().insert(request_id);
+                        let msg = format!("Allow {tool_name}?");
+                        if session.on_turn(Event::Prompt(Asker::Main, msg)) {
+                            reg.notify();
+                        }
                     }
                 }
                 HeadlessEvent::Cancel(id) => {
@@ -1015,6 +1126,7 @@ impl Manager {
         child: &PtyChild,
         profile: &Profile,
         driver: Option<crate::driver_runtime::DriverRuntime>,
+        policy_ctx: Option<protoagent_core::policy::PolicyContext>,
     ) -> anyhow::Result<()> {
         let session = Arc::clone(session);
         let reg = self.reg.clone();
@@ -1052,6 +1164,7 @@ impl Manager {
             extractor,
             headless_scan,
             driver,
+            policy_ctx,
             pid,
             since_flush: Instant::now(),
             nval: false,
@@ -1080,6 +1193,7 @@ impl Manager {
             extractor,
             headless_scan,
             driver: Some(driver),
+            policy_ctx: None,
             pid,
             since_flush: Instant::now(),
             nval: false,
@@ -1125,6 +1239,7 @@ mod tests {
             extractor: Extractor::disabled(session.extracted_path.clone()),
             headless_scan: HeadlessStreamScanner::new(session.kind, true),
             driver: None,
+            policy_ctx: None,
             pid,
             since_flush: Instant::now(),
             nval: false,
@@ -1286,7 +1401,11 @@ mod tests {
                   {\"type\":\"control_cancel_request\",\"request_id\":\"r1\"}\n"
             ),
             vec![
-                HeadlessEvent::Ask("r1".into(), "Bash".into()),
+                HeadlessEvent::Ask {
+                    request_id: "r1".into(),
+                    tool_name: "Bash".into(),
+                    input: serde_json::Value::Null,
+                },
                 HeadlessEvent::Cancel("r1".into()),
             ]
         );
@@ -1619,5 +1738,274 @@ mod tests {
 
         shard.shutdown_and_join();
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    fn headless_claude_entry(
+        tag: &str,
+        policy_ctx: Option<protoagent_core::policy::PolicyContext>,
+        with_cat_child: bool,
+    ) -> (
+        OutEntry,
+        Option<std::fs::File>,
+        Option<Arc<PtyChild>>,
+        Arc<Session>,
+        PathBuf,
+    ) {
+        let home = temp(tag);
+        let reg = Registry::new(home.clone());
+        let child = with_cat_child.then(|| {
+            PtyChild::spawn_pipes_with_sandbox(
+                "cat",
+                home.to_str().unwrap(),
+                &std::collections::BTreeMap::new(),
+                None,
+                |_| {},
+            )
+            .expect("spawn cat loopback")
+        });
+        let cat_out = child.as_ref().map(|c| {
+            let f = c.take_reader_file().expect("cat stdout");
+            crate::pty::set_nonblocking(&f).expect("nonblocking cat stdout");
+            f
+        });
+        let pid = child.as_ref().map_or(40_001, |c| c.pid);
+        let (rx, _tx) = std::io::pipe().unwrap();
+        crate::pty::set_nonblocking(&rx).unwrap();
+        let file = std::fs::File::from(std::os::fd::OwnedFd::from(rx));
+        let info = SessionInfo {
+            workdir: home.display().to_string(),
+            status: Status::Running,
+            pid,
+            ..Default::default()
+        };
+        let session = Arc::new(Session {
+            headless: true,
+            kind: protoagent_core::agent::AgentKind::Claude,
+            ..Session::new("c", "claude", "claude", info, child.clone(), &home)
+        });
+        let entry = OutEntry {
+            file: Some(file),
+            session: Arc::clone(&session),
+            reg,
+            assign_lock: AssignLocks::default(),
+            extractor: Extractor::disabled(session.extracted_path.clone()),
+            headless_scan: HeadlessStreamScanner::new(
+                protoagent_core::agent::AgentKind::Claude,
+                true,
+            ),
+            driver: None,
+            policy_ctx,
+            pid,
+            since_flush: Instant::now(),
+            nval: false,
+        };
+        (entry, cat_out, child, session, home)
+    }
+
+    fn read_line_with_timeout(file: &mut std::fs::File, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while Instant::now() < deadline {
+            match file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.contains(&b'\n') {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => panic!("unexpected read error: {e}"),
+            }
+        }
+        String::from_utf8(buf).expect("valid utf8 control_response")
+    }
+
+    fn cleanup_cat_child(child: Option<Arc<PtyChild>>, home: &Path) {
+        if let Some(c) = child {
+            let pid = c.pid;
+            c.kill();
+            let _ = nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(pid), None);
+        }
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn headless_claude_bypass_auto_allows_safety_check_bash() {
+        let ctx = protoagent_core::policy::PolicyContext {
+            cwd: PathBuf::from("/tmp"),
+            allowed_paths: vec![PathBuf::from("/tmp")],
+            unattended: true,
+            max_auto_scope: protoagent_protocol::PermissionScope::Once,
+            bypass: true,
+        };
+        let (mut entry, cat_out, child, session, home) =
+            headless_claude_entry("claude-auto-allow", Some(ctx), true);
+        let mut cat_out = cat_out.unwrap();
+        let line = serde_json::json!({
+            "type": "control_request",
+            "request_id": "req-safe",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "Bash",
+                "input": { "command": "rm -f $S/*.log $S/r[1-5]", "timeout": 600000 },
+                "decision_reason_type": "safetyCheck",
+                "classifier_approvable": false
+            }
+        });
+        handle_chunk(&mut entry, format!("{line}\n").as_bytes());
+        let reply_line = read_line_with_timeout(&mut cat_out, Duration::from_secs(2));
+        let reply: serde_json::Value =
+            serde_json::from_str(reply_line.trim_end()).expect("valid json reply");
+        assert_eq!(reply["type"], "control_response");
+        assert_eq!(reply["response"]["subtype"], "success");
+        assert_eq!(reply["response"]["request_id"], "req-safe");
+        assert_eq!(reply["response"]["response"]["behavior"], "allow");
+        assert_eq!(
+            reply["response"]["response"]["updatedInput"],
+            line["request"]["input"]
+        );
+        assert!(session.asks.lock().unwrap().is_empty());
+        assert!(session.snapshot().waiting_since.is_empty());
+        cleanup_cat_child(child, &home);
+    }
+
+    #[test]
+    fn headless_claude_bypass_auto_denies_denylisted_bash() {
+        let ctx = protoagent_core::policy::PolicyContext {
+            cwd: PathBuf::from("/tmp"),
+            allowed_paths: vec![PathBuf::from("/tmp")],
+            unattended: true,
+            max_auto_scope: protoagent_protocol::PermissionScope::Once,
+            bypass: true,
+        };
+        let (mut entry, cat_out, child, session, home) =
+            headless_claude_entry("claude-auto-deny", Some(ctx), true);
+        let mut cat_out = cat_out.unwrap();
+        let line = serde_json::json!({
+            "type": "control_request",
+            "request_id": "req-deny",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "Bash",
+                "input": { "command": "rm -rf /tmp/scratch" }
+            }
+        });
+        handle_chunk(&mut entry, format!("{line}\n").as_bytes());
+        let reply_line = read_line_with_timeout(&mut cat_out, Duration::from_secs(2));
+        let reply: serde_json::Value =
+            serde_json::from_str(reply_line.trim_end()).expect("valid json reply");
+        assert_eq!(reply["response"]["request_id"], "req-deny");
+        assert_eq!(reply["response"]["response"]["behavior"], "deny");
+        assert!(reply["response"]["response"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("recursive forced delete"));
+        assert!(session.asks.lock().unwrap().is_empty());
+        assert!(session.snapshot().waiting_since.is_empty());
+        cleanup_cat_child(child, &home);
+    }
+
+    #[test]
+    fn headless_claude_bypass_keeps_interactive_tools_pending() {
+        let ctx = protoagent_core::policy::PolicyContext {
+            cwd: PathBuf::from("/tmp"),
+            allowed_paths: vec![PathBuf::from("/tmp")],
+            unattended: true,
+            max_auto_scope: protoagent_protocol::PermissionScope::Once,
+            bypass: true,
+        };
+        for tool in ["AskUserQuestion", "ExitPlanMode"] {
+            let (mut entry, cat_out, child, session, home) = headless_claude_entry(
+                &format!("claude-interactive-{tool}"),
+                Some(ctx.clone()),
+                true,
+            );
+            let mut cat_out = cat_out.unwrap();
+            let line = serde_json::json!({
+                "type": "control_request",
+                "request_id": format!("req-{tool}"),
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": tool,
+                    "input": {}
+                }
+            });
+            handle_chunk(&mut entry, format!("{line}\n").as_bytes());
+            let mut probe = [0u8; 64];
+            assert!(matches!(
+                cat_out.read(&mut probe),
+                Err(e) if e.kind() == ErrorKind::WouldBlock
+            ));
+            assert!(session
+                .asks
+                .lock()
+                .unwrap()
+                .contains(&format!("req-{tool}")));
+            assert!(!session.snapshot().waiting_since.is_empty());
+            cleanup_cat_child(child, &home);
+        }
+    }
+
+    #[test]
+    fn headless_claude_non_bypass_keeps_bash_pending() {
+        let ctx = protoagent_core::policy::PolicyContext {
+            cwd: PathBuf::from("/tmp"),
+            allowed_paths: vec![PathBuf::from("/tmp")],
+            unattended: false,
+            max_auto_scope: protoagent_protocol::PermissionScope::Once,
+            bypass: false,
+        };
+        let (mut entry, cat_out, child, session, home) =
+            headless_claude_entry("claude-no-bypass", Some(ctx), true);
+        let mut cat_out = cat_out.unwrap();
+        let line = serde_json::json!({
+            "type": "control_request",
+            "request_id": "req-ask",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "Bash",
+                "input": { "command": "rm -f $S/*.log" }
+            }
+        });
+        handle_chunk(&mut entry, format!("{line}\n").as_bytes());
+        let mut probe = [0u8; 64];
+        assert!(matches!(
+            cat_out.read(&mut probe),
+            Err(e) if e.kind() == ErrorKind::WouldBlock
+        ));
+        assert!(session.asks.lock().unwrap().contains("req-ask"));
+        assert!(!session.snapshot().waiting_since.is_empty());
+        cleanup_cat_child(child, &home);
+    }
+
+    #[test]
+    fn headless_claude_bypass_missing_child_falls_back_to_pending_ask() {
+        let ctx = protoagent_core::policy::PolicyContext {
+            cwd: PathBuf::from("/tmp"),
+            allowed_paths: vec![PathBuf::from("/tmp")],
+            unattended: true,
+            max_auto_scope: protoagent_protocol::PermissionScope::Once,
+            bypass: true,
+        };
+        let (mut entry, _cat_out, child, session, home) =
+            headless_claude_entry("claude-no-child", Some(ctx), false);
+        let line = serde_json::json!({
+            "type": "control_request",
+            "request_id": "req-orphan",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "Bash",
+                "input": { "command": "rm -f $S/*.log" }
+            }
+        });
+        handle_chunk(&mut entry, format!("{line}\n").as_bytes());
+        assert!(session.asks.lock().unwrap().contains("req-orphan"));
+        assert!(!session.snapshot().waiting_since.is_empty());
+        cleanup_cat_child(child, &home);
     }
 }

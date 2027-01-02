@@ -461,24 +461,23 @@ impl Manager {
             session.queue_echo(line.as_bytes());
             session.user_input(line.as_bytes());
         }
+        let bypass = assignment
+            .as_ref()
+            .is_some_and(|a| assignment_has_bypass(&a.args, profile));
+        let policy_ctx = protoagent_core::policy::PolicyContext {
+            cwd: PathBuf::from(&cwd),
+            allowed_paths: vec![PathBuf::from(&cwd)],
+            unattended: assignment.as_ref().is_some_and(|a| !a.run.is_empty()),
+            max_auto_scope: protoagent_protocol::PermissionScope::Once,
+            bypass,
+        };
+        let headless_policy_ctx = (headless && !use_driver).then(|| policy_ctx.clone());
 
         let build_driver_rt =
             |mailbox: Arc<crate::driver_runtime::DriverMailbox>,
              channel: crate::channel::SessionChannel| {
                 let cfg = profile.acp.clone().unwrap_or_default();
                 let driver = protoagent_core::driver::create_driver(cfg.transport, &cfg);
-                let bypass = assignment.as_ref().is_some_and(|a| {
-                    let matches_cfg = !cfg.bypass_args.is_empty()
-                        && cfg.bypass_args.iter().all(|b| a.args.contains(b));
-                    let matches_profile = profile
-                        .kind()
-                        .caps()
-                        .permissions
-                        .map(|p| p.bypass)
-                        .is_some_and(|b| !b.is_empty() && a.args.iter().any(|arg| arg == b));
-                    let matches_generic_bypass = a.args.iter().any(|arg| arg == "--bypass");
-                    matches_cfg || matches_profile || matches_generic_bypass
-                });
                 let start_ctx = protoagent_core::driver::StartContext {
                     cwd: PathBuf::from(&cwd),
                     resume_id: (!session_id.is_empty()).then(|| session_id.clone()),
@@ -495,13 +494,6 @@ impl Manager {
                     read_only_workdir,
                     required_mcp_transports: step_required_mcp_transports.clone(),
                     now_ms: crate::driver_runtime::now_unix_ms(),
-                };
-                let policy_ctx = protoagent_core::policy::PolicyContext {
-                    cwd: PathBuf::from(&cwd),
-                    allowed_paths: vec![PathBuf::from(&cwd)],
-                    unattended: assignment.as_ref().is_some_and(|a| !a.run.is_empty()),
-                    max_auto_scope: protoagent_protocol::PermissionScope::Once,
-                    bypass,
                 };
                 let (pricing, _) = protoagent_core::pricing::PricingCatalog::load(&self.reg.home);
                 let mut fs_policy = crate::fs_workers::FsPathPolicy::new(
@@ -522,7 +514,7 @@ impl Manager {
                         channel,
                         mailbox,
                         start_ctx,
-                        policy_ctx,
+                        policy_ctx: policy_ctx.clone(),
                         pricing,
                         max_usd: step_max_usd,
                         model_name,
@@ -559,7 +551,13 @@ impl Manager {
                         crate::channel::SessionChannel::DedicatedPipe(Arc::clone(child)),
                     )
                 });
-                if let Err(e) = self.spawn_reader_with_driver(&session, child, profile, driver_rt) {
+                if let Err(e) = self.spawn_reader_with_driver(
+                    &session,
+                    child,
+                    profile,
+                    driver_rt,
+                    headless_policy_ctx,
+                ) {
                     // nothing would drain its PTY and the session is not registered: stop the agent
                     child.kill();
                     self.ctl.close(name);
@@ -901,6 +899,35 @@ fn extract_config_prefix(args: &[String], flag: &str, prefix: &str) -> Option<St
         }
     }
     None
+}
+
+/// Returns true if `args` launch `profile` in permission-bypass mode.
+///
+/// Checks `profile.acp.bypass_args`, the profile family's declared `permissions.bypass` flag,
+/// the generic `"--bypass"` flag, and the last `--permission-mode` value (`bypassPermissions`,
+/// accepting both `--permission-mode <val>` and `--permission-mode=<val>`).
+pub(super) fn assignment_has_bypass(args: &[String], profile: &Profile) -> bool {
+    let matches_cfg = profile.acp.as_ref().is_some_and(|cfg| {
+        !cfg.bypass_args.is_empty() && cfg.bypass_args.iter().all(|b| args.contains(b))
+    });
+    let matches_profile = profile
+        .kind()
+        .caps()
+        .permissions
+        .map(|p| p.bypass)
+        .is_some_and(|b| !b.is_empty() && args.iter().any(|arg| arg == b));
+    let matches_generic_bypass = args.iter().any(|arg| arg == "--bypass");
+    let mut last_permission_mode: Option<&str> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--permission-mode" {
+            last_permission_mode = iter.next().map(String::as_str);
+        } else if let Some(val) = arg.strip_prefix("--permission-mode=") {
+            last_permission_mode = Some(val);
+        }
+    }
+    let matches_permission_mode = last_permission_mode == Some("bypassPermissions");
+    matches_cfg || matches_profile || matches_generic_bypass || matches_permission_mode
 }
 
 /// Builds the headless command line for an ACP / canonical-RPC profile from `[acp]`.
@@ -1464,5 +1491,61 @@ mod tests {
 
         let mut never = || false;
         assert!(!sleep_unless_stopped(Duration::from_millis(10), &mut never));
+    }
+
+    #[test]
+    fn assignment_has_bypass_handles_permission_mode_and_bypass_flags() {
+        let claude = Profile::builtin("claude").expect("builtin claude profile");
+        let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+        assert!(assignment_has_bypass(
+            &s(&["--permission-mode", "bypassPermissions"]),
+            &claude
+        ));
+        assert!(assignment_has_bypass(
+            &s(&["--permission-mode=bypassPermissions"]),
+            &claude
+        ));
+        assert!(assignment_has_bypass(
+            &s(&["--dangerously-skip-permissions"]),
+            &claude
+        ));
+        assert!(assignment_has_bypass(&s(&["--bypass"]), &claude));
+        assert!(!assignment_has_bypass(
+            &s(&["--permission-mode", "acceptEdits"]),
+            &claude
+        ));
+        assert!(!assignment_has_bypass(
+            &s(&[
+                "--permission-mode",
+                "bypassPermissions",
+                "--permission-mode",
+                "default",
+            ]),
+            &claude
+        ));
+        assert!(!assignment_has_bypass(
+            &s(&[
+                "--permission-mode=bypassPermissions",
+                "--permission-mode=plan",
+            ]),
+            &claude
+        ));
+        assert!(assignment_has_bypass(
+            &s(&[
+                "--permission-mode",
+                "default",
+                "--permission-mode=bypassPermissions",
+            ]),
+            &claude
+        ));
+        assert!(!assignment_has_bypass(
+            &s(&[
+                "--permission-mode",
+                "bypassPermissions",
+                "--permission-mode"
+            ]),
+            &claude
+        ));
     }
 }
