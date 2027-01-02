@@ -378,7 +378,7 @@ impl Manager {
             if info.status == Status::Running {
                 was_running.push(info.assignment_id.clone().unwrap_or(info.name.clone()));
                 info.status = Status::Stopped;
-                info.exit_code = -1;
+                info.exit_code = protoagent_protocol::EXIT_UNKNOWN;
                 info.pid = 0;
             }
             let assignment_id = info
@@ -2080,6 +2080,32 @@ mod tests {
         assert_eq!(acked.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert!(m.flush_wire_rings(Some("missing")).is_err());
 
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn load_persisted_unknown_exit_code_is_not_decoded_as_signal() {
+        let home = std::env::temp_dir().join(format!("pa-load-unknown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let info = SessionInfo {
+            name: "a".into(),
+            status: Status::Running,
+            pid: 999_999,
+            ..Default::default()
+        };
+        std::fs::write(
+            protoagent_core::paths::sessions_file(&home),
+            serde_json::to_vec(&vec![info]).unwrap(),
+        )
+        .unwrap();
+        let m = Manager::new(home.clone(), std::process::id() as i32);
+        m.load_persisted();
+        let s = m.reg.get("a").unwrap().snapshot();
+        assert_eq!(s.status, Status::Stopped);
+        assert_eq!(s.exit_code, protoagent_protocol::EXIT_UNKNOWN);
+        assert_eq!(protoagent_protocol::exit_signal_name(s.exit_code), None);
+        assert_eq!(protoagent_protocol::format_exit_reason(s.exit_code), "-1");
         let _ = std::fs::remove_dir_all(&home);
     }
 }

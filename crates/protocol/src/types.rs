@@ -222,6 +222,55 @@ impl Status {
     }
 }
 
+/// Exit code the daemon records when the real one is unknown (daemon restart in
+/// `load_persisted`, reaper exit-wait timeout, peer disconnect). Not `-SIGHUP`.
+pub const EXIT_UNKNOWN: i32 = -1;
+
+/// Returns `true` when `exit_code` represents a `SIGINT` termination (`-2` or `128 + 2 = 130`).
+pub fn is_sigint_exit(exit_code: i32) -> bool {
+    matches!(exit_code, -2 | 130)
+}
+
+/// Maps an exit code encoded as `-sig` (`exit_code < EXIT_UNKNOWN`) or POSIX `128 + sig`
+/// (`129..=143`) to a POSIX-universal signal name whose numeric value is identical on Linux and
+/// macOS. [`EXIT_UNKNOWN`] (`-1`) is reserved as the daemon's unknown-exit sentinel and is not
+/// mapped to `SIGHUP` (`129` still maps to `SIGHUP`).
+pub fn exit_signal_name(exit_code: i32) -> Option<&'static str> {
+    let sig = if exit_code < EXIT_UNKNOWN {
+        exit_code.unsigned_abs()
+    } else if (129..=143).contains(&exit_code) {
+        (exit_code - 128) as u32
+    } else {
+        return None;
+    };
+    match sig {
+        1 => Some("SIGHUP"),
+        2 => Some("SIGINT"),
+        3 => Some("SIGQUIT"),
+        4 => Some("SIGILL"),
+        6 => Some("SIGABRT"),
+        8 => Some("SIGFPE"),
+        9 => Some("SIGKILL"),
+        11 => Some("SIGSEGV"),
+        13 => Some("SIGPIPE"),
+        14 => Some("SIGALRM"),
+        15 => Some("SIGTERM"),
+        _ => None,
+    }
+}
+
+/// Formats an exit code as a compact human-readable token (signal name, `signal N` for
+/// `exit_code < EXIT_UNKNOWN`, or numeric). [`EXIT_UNKNOWN`] (`-1`) formats as `"-1"`.
+pub fn format_exit_reason(exit_code: i32) -> String {
+    if let Some(sig) = exit_signal_name(exit_code) {
+        sig.to_string()
+    } else if exit_code < EXIT_UNKNOWN {
+        format!("signal {}", exit_code.unsigned_abs())
+    } else {
+        exit_code.to_string()
+    }
+}
+
 /// Category of a client-specific storage location on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

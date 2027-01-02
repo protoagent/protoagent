@@ -796,10 +796,11 @@ fn view_of(app: &App, session: &SessionKey) -> Option<SessionView> {
 
 /// The header note of an exited session; a failed one is read-only (`key_resumes`).
 fn exit_note(status: &str, code: i32) -> String {
+    let reason = protoagent_protocol::format_exit_reason(code);
     if crate::termworker::key_resumes(status) {
-        format!("{status} ({code}) — press any key to resume")
+        format!("{status} ({reason}) — press any key to resume")
     } else {
-        format!("{status} ({code}) — read-only")
+        format!("{status} ({reason}) — read-only")
     }
 }
 
@@ -849,36 +850,64 @@ fn pane_head_with_bg<'a>(app: &'a App, key: &'a SessionKey, base_bg: iced::Color
     let tag_idx = app.tab_color(key);
     let tag_rgb = tag_idx.and_then(theme::tag_color);
     let (project_name, node_host) = session_origin(app, key);
-    let conn = match app.ws.terms.get(key).map(|t| &t.conn) {
-        Some(Conn::Connected) => None,
-        Some(Conn::Exited { status, code }) => Some(exit_note(status, *code)),
-        Some(Conn::Lost) => Some("reconnecting…".into()),
-        _ => Some("connecting…".into()),
-    };
     let head: El = match view_of(app, key) {
         Some(v) => {
-            // Connection state (and Restart button when failed) on the right side.
+            // Variant C exited headers: stopped shows a quiet Resume button with tooltip,
+            // failed shows Read-only + primary Restart; non-live states keep status text.
             // Remote node details live on the clickable node chip in the subtitle.
-            let right: Option<El> = conn.map(|s| -> El {
-                let note: El = t(s, T_BODY, FG_3).into();
-                match app.ws.terms.get(key) {
-                    Some(TermScreen {
-                        conn: Conn::Exited { status, .. },
-                        project,
-                        ..
-                    }) if !crate::termworker::key_resumes(status) => {
-                        let restart = Msg::Session(SessionMsg::Restart {
-                            project: project.clone(),
-                            session: key.clone(),
-                        });
-                        row![note, btn("Restart", Kind::Primary, true, None, restart)]
+            let right: Option<El> = match app.ws.terms.get(key).map(|t| (&t.project, &t.conn)) {
+                Some((_, Conn::Connected)) => None,
+                Some((project, Conn::Exited { status, .. })) => {
+                    let action = Msg::Session(SessionMsg::Restart {
+                        project: project.clone(),
+                        session: key.clone(),
+                    });
+                    if crate::termworker::key_resumes(status) {
+                        let tip = components::boxed(
+                            container(t(
+                                "Resume session (or press any key)",
+                                theme::T_CAP,
+                                theme::FG_2,
+                            ))
+                            .padding([SP1, SP2]),
+                            OVERLAY,
+                            LINE_2,
+                            theme::R_M,
+                        );
+                        Some(
+                            iced::widget::tooltip(
+                                btn("Resume", Kind::Normal, true, None, action),
+                                tip,
+                                iced::widget::tooltip::Position::Bottom,
+                            )
+                            .gap(SP1)
+                            .snap_within_viewport(true)
+                            .into(),
+                        )
+                    } else {
+                        Some(
+                            row![
+                                t("Read-only", T_META, FG_3),
+                                btn("Restart", Kind::Primary, true, None, action),
+                            ]
                             .spacing(SP2)
                             .align_y(Alignment::Center)
-                            .into()
+                            .into(),
+                        )
                     }
-                    _ => note,
                 }
-            });
+                Some((_, Conn::Lost)) => Some(t("reconnecting…", T_BODY, FG_3).into()),
+                _ => Some(t("connecting…", T_BODY, FG_3).into()),
+            };
+            let stopped_sig = match app.ws.terms.get(key).map(|t| &t.conn) {
+                Some(Conn::Exited { status, code })
+                    if v.state == crate::data::SessionState::Stopped
+                        && crate::termworker::key_resumes(status) =>
+                {
+                    protoagent_protocol::exit_signal_name(*code)
+                }
+                _ => None,
+            };
 
             let mark = components::state_mark_sized(v.state, theme::MARK_HEAD);
             let sub = theme::T_CAP;
@@ -887,6 +916,9 @@ fn pane_head_with_bg<'a>(app: &'a App, key: &'a SessionKey, base_bg: iced::Color
                 .align_y(Alignment::Center);
             if !v.age.is_empty() {
                 cap = cap.push(t(v.age.clone(), sub, FG_3));
+            }
+            if let Some(sig) = stopped_sig {
+                cap = cap.push(t(format!("· {sig}"), sub, FG_3));
             }
             if !v.why.is_empty() {
                 cap = cap.push(fit(v.why.clone(), sub, theme::FG_2, SANS));
@@ -946,13 +978,18 @@ fn pane_head_with_bg<'a>(app: &'a App, key: &'a SessionKey, base_bg: iced::Color
             }
             r.into()
         }
-        None => row![
-            fit(id.to_string(), T_BODY, FG, SANS),
-            t(conn.unwrap_or_default(), T_META, FG_3)
-        ]
-        .spacing(SP3)
-        .align_y(Alignment::Center)
-        .into(),
+        None => {
+            let conn = match app.ws.terms.get(key).map(|t| &t.conn) {
+                Some(Conn::Connected) => String::new(),
+                Some(Conn::Exited { status, code }) => exit_note(status, *code),
+                Some(Conn::Lost) => "reconnecting…".into(),
+                _ => "connecting…".into(),
+            };
+            row![fit(id.to_string(), T_BODY, FG, SANS), t(conn, T_META, FG_3)]
+                .spacing(SP3)
+                .align_y(Alignment::Center)
+                .into()
+        }
     };
     let at = Some((key.clone(), crate::app::MenuAt::Head));
     let open = app.rail.row_menu == at;
@@ -1214,7 +1251,26 @@ mod tests {
     #[test]
     fn a_failed_pane_does_not_offer_a_key() {
         assert_eq!(exit_note("failed", 1), "failed (1) — read-only");
-        assert!(exit_note("stopped", 0).ends_with("press any key to resume"));
+        assert_eq!(exit_note("failed", -1), "failed (-1) — read-only");
+        assert_eq!(exit_note("failed", -9), "failed (SIGKILL) — read-only");
+        assert_eq!(exit_note("failed", 137), "failed (SIGKILL) — read-only");
+        assert_eq!(exit_note("failed", -42), "failed (signal 42) — read-only");
+        assert_eq!(
+            exit_note("stopped", -1),
+            "stopped (-1) — press any key to resume"
+        );
+        assert_eq!(
+            exit_note("stopped", -2),
+            "stopped (SIGINT) — press any key to resume"
+        );
+        assert_eq!(
+            exit_note("stopped", 130),
+            "stopped (SIGINT) — press any key to resume"
+        );
+        assert_eq!(
+            exit_note("stopped", 0),
+            "stopped (0) — press any key to resume"
+        );
     }
 
     #[test]

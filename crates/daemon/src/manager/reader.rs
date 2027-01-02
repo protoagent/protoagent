@@ -621,7 +621,7 @@ fn drain_pending_exits(pending: &mut Vec<PendingExit>, now: Instant) {
     while i < pending.len() {
         let code = pending[i].reg.try_exit(pending[i].pid).or_else(|| {
             if now >= pending[i].deadline {
-                Some(-1)
+                Some(protoagent_protocol::EXIT_UNKNOWN)
             } else {
                 None
             }

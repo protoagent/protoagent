@@ -342,6 +342,16 @@ ensure: running → as-is; stopped → start with O_APPEND (log/history are NOT 
 
 Statuses: `running | stopped | failed | restarting`.
 
+In `Session::finalize_with` (`registry.rs`), `user_stopped`, `exit_code == 0`, and interactive PTY
+`SIGINT` (`!self.headless && protoagent_protocol::is_sigint_exit(exit_code)`, i.e. `-2` / `130`)
+resolve to `Status::Stopped`, while headless `SIGINT` without `user_stopped` and all other
+non-zero or signal exits resolve to `Status::Failed`. The raw `exit_code` is always passed
+unmodified into `set_status` / `SessionInfo`, attach `Status` events, and `*.stats.json`, so
+pipeline `StepKind::Run` steps (which check `exit_code` directly) still fail on `SIGINT`.
+`protoagent_protocol::EXIT_UNKNOWN` (`-1`, written by `load_persisted` on daemon restart, reaper
+exit-wait timeout, and peer disconnect) is reserved as an unknown-exit sentinel and is not decoded
+as `-SIGHUP` (`129` still maps to `SIGHUP`).
+
 **Halt** (`Request::Halt`, `Manager::halt`): "stop all work". `on` — file `<home>/halted` is written
 under `spawn_lock`, all running sessions are stopped in parallel; while the file exists,
 `spawn_session` rejects any launch (create, ensure/open, restart, resume-on-start, pipeline steps,

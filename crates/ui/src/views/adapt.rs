@@ -88,9 +88,15 @@ fn format_loop_interval(secs: u64) -> String {
 pub fn why(state: SessionState, info: Option<&SessionInfo>, pr: Option<&PrView>) -> String {
     match state {
         SessionState::Waiting => info.map_or_else(String::new, |i| i.waiting_msg.clone()),
-        SessionState::Error => {
-            info.map_or_else(String::new, |i| format!("Exited with code {}", i.exit_code))
-        }
+        SessionState::Error => info.map_or_else(String::new, |i| {
+            if let Some(sig) = protoagent_protocol::exit_signal_name(i.exit_code) {
+                format!("Killed by {sig}")
+            } else if i.exit_code < protoagent_protocol::EXIT_UNKNOWN {
+                format!("Killed by signal {}", i.exit_code.unsigned_abs())
+            } else {
+                format!("Exited with code {}", i.exit_code)
+            }
+        }),
         SessionState::Ready => pr.map_or_else(String::new, |p| {
             format!(
                 "PR #{} {}",
@@ -297,6 +303,55 @@ mod tests {
             why(SessionState::Error, Some(&i), None),
             "Exited with code 101"
         );
+        let with_code = |exit_code| SessionInfo {
+            exit_code,
+            ..Default::default()
+        };
+        assert_eq!(
+            why(SessionState::Error, Some(&with_code(-9)), None),
+            "Killed by SIGKILL"
+        );
+        assert_eq!(
+            why(SessionState::Error, Some(&with_code(137)), None),
+            "Killed by SIGKILL"
+        );
+        assert_eq!(
+            why(SessionState::Error, Some(&with_code(-11)), None),
+            "Killed by SIGSEGV"
+        );
+        assert_eq!(
+            why(SessionState::Error, Some(&with_code(139)), None),
+            "Killed by SIGSEGV"
+        );
+        assert_eq!(
+            why(SessionState::Error, Some(&with_code(-15)), None),
+            "Killed by SIGTERM"
+        );
+        assert_eq!(
+            why(SessionState::Error, Some(&with_code(143)), None),
+            "Killed by SIGTERM"
+        );
+        assert_eq!(
+            why(SessionState::Error, Some(&with_code(-42)), None),
+            "Killed by signal 42"
+        );
+        assert_eq!(
+            why(SessionState::Error, Some(&with_code(i32::MIN)), None),
+            "Killed by signal 2147483648"
+        );
+        assert_eq!(
+            why(SessionState::Error, Some(&with_code(-1)), None),
+            "Exited with code -1"
+        );
+        assert_eq!(
+            why(SessionState::Error, Some(&with_code(129)), None),
+            "Killed by SIGHUP"
+        );
+        assert_eq!(
+            why(SessionState::Error, Some(&with_code(1)), None),
+            "Exited with code 1"
+        );
+        assert_eq!(why(SessionState::Error, None, None), "");
     }
 
     #[test]

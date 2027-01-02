@@ -1754,6 +1754,19 @@ enum AttachInput {
     Resize(u16, u16),
 }
 
+fn format_attach_status(status: &str, exit_code: i32) -> String {
+    if let Some(sig) = protoagent_protocol::exit_signal_name(exit_code) {
+        format!("[protoagent] session: {status} ({sig})")
+    } else if exit_code < protoagent_protocol::EXIT_UNKNOWN {
+        format!(
+            "[protoagent] session: {status} (signal {})",
+            exit_code.unsigned_abs()
+        )
+    } else {
+        format!("[protoagent] session: {status} (exit code {exit_code})")
+    }
+}
+
 fn attach_loop(
     assignment_id: &str,
     mut stream: protoagent_protocol::client::AttachStream,
@@ -1786,7 +1799,7 @@ fn attach_loop(
         }
         match stream.pump(&mut stdout) {
             Ok(Some(AttachEvent::Status { status, exit_code })) => {
-                println!("\r\n[protoagent] session: {status} (exit code {exit_code})");
+                println!("\r\n{}", format_attach_status(&status, exit_code));
                 return Ok(());
             }
             // cursor expired — full tail follows: clear screen
@@ -2083,6 +2096,54 @@ mod tests {
                 run_id: "r1".into(),
             }),
             "aborted"
+        );
+    }
+
+    #[test]
+    fn format_attach_status_formats_signals_and_exit_codes() {
+        assert_eq!(
+            format_attach_status("stopped", -2),
+            "[protoagent] session: stopped (SIGINT)"
+        );
+        assert_eq!(
+            format_attach_status("stopped", 130),
+            "[protoagent] session: stopped (SIGINT)"
+        );
+        assert_eq!(
+            format_attach_status("failed", -9),
+            "[protoagent] session: failed (SIGKILL)"
+        );
+        assert_eq!(
+            format_attach_status("failed", 137),
+            "[protoagent] session: failed (SIGKILL)"
+        );
+        assert_eq!(
+            format_attach_status("failed", -42),
+            "[protoagent] session: failed (signal 42)"
+        );
+        assert_eq!(
+            format_attach_status("failed", i32::MIN),
+            "[protoagent] session: failed (signal 2147483648)"
+        );
+        assert_eq!(
+            format_attach_status("stopped", -1),
+            "[protoagent] session: stopped (exit code -1)"
+        );
+        assert_eq!(
+            format_attach_status("failed", -1),
+            "[protoagent] session: failed (exit code -1)"
+        );
+        assert_eq!(
+            format_attach_status("failed", 129),
+            "[protoagent] session: failed (SIGHUP)"
+        );
+        assert_eq!(
+            format_attach_status("stopped", 0),
+            "[protoagent] session: stopped (exit code 0)"
+        );
+        assert_eq!(
+            format_attach_status("failed", 1),
+            "[protoagent] session: failed (exit code 1)"
         );
     }
 }

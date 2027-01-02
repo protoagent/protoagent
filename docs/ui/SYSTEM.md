@@ -82,14 +82,14 @@ Inside project agent-configuration views (`views/project/config.rs`, `views/proj
 **StateWord** — state label in the state color, 12/600. The only colored text.
 
 **SessionRow** — one function, four variants. Slots in truncation order:
-1 StateMark · 2 title (ellipsis) · 3 StateWord + age · 4 "why" — single token (agent's question, current action, `PR #47 review required`, `Exited with code 1`) · 5 secondary (agent, branch, subagents) · 6 Ctrl number · 7 actions.
+1 StateMark · 2 title (ellipsis) · 3 StateWord + age · 4 "why" — single token (agent's question, current action, `PR #47 review required`, `Killed by SIGKILL`, `Exited with code 1`) · 5 secondary (agent, branch, subagents) · 6 Ctrl number · 7 actions.
 
 | Variant | Where | Slots |
 |---|---|---|
 | compact | rail | 1, 2, badges (role `person`; loop: `ICON_XS` `sync` in `--fg-3` + `T_CAP` `600` `--fg-2` interval with `SP_XS` gap when known, else `ICON_S` `sync` in `--fg-2`), age (waiting/error only), agent emblem (right, before Ctrl number), 6. Second line under title (`--t-meta`, toggle in settings, default on): `↳ N agents` — running subagents only; CPU / RAM — only above configured threshold, bold `-t`. Nothing to say — single line |
 | standard | sessions table, Today | all; in table, action follows state: Answer / Restart / Review + terminal; for quiet `done` sessions with no age or "why", second line is omitted; empty CPU bar `< 0.5%` is not drawn |
 | queue | queue | queue row |
-| header | inspector (while session has no summary), peek, terminal pane | 1, 2 (`--t-head`), 3, 4 (`--t-cap`); always two lines, fixed height (`44px` inspector/peek; `48px` terminal pane with `MARK_HEAD` 28px mark, compact neutral `project` and clickable remote `node` chips in the subtitle, and optional session tag 3px left accent bar + `TAB_HEAD_TINT` 7% fill). Right side of terminal pane: connection state (and Restart when failed), ✕ (Close) and 🗑 (Delete…) buttons, rest in `⋯`; CPU and RAM are in the inspector's Resources tab |
+| header | inspector (while session has no summary), peek, terminal pane | 1, 2 (`--t-head`), 3, 4 (`--t-cap`); always two lines, fixed height (`44px` inspector/peek; `48px` terminal pane with `MARK_HEAD` 28px mark, compact neutral `project` and clickable remote `node` chips in the subtitle, optional `· <SIG>` in `--t-cap` `--fg-3` after age when stopped by a known signal — omitted on `exit 0` — and optional session tag 3px left accent bar + `TAB_HEAD_TINT` 7% fill). Right side of terminal pane: when `stopped`, quiet `Resume` (`Kind::Normal`) button with hover tooltip (`"Resume session (or press any key)"`); when `failed`, `Read-only` (`--t-meta`, `--fg-3`) + primary `Restart` (`Kind::Primary`); `reconnecting…` / `connecting…` when not live; plus ✕ (Close) and 🗑 (Delete…) buttons, rest in `⋯`; CPU and RAM are in the inspector's Resources tab |
 
 **Session summary** — replaces header in the inspector when present: `--t-meta` `--fg-2` wrapped text, up to 4 lines (`SUMMARY_LINES`), `--s3` / `--s4` padding. Does not repeat title or state: the selected table row and rail show those. If no summary exists or it is disabled in settings — header as usual.
 
