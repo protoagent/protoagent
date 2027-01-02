@@ -2578,23 +2578,56 @@ mod tests {
         fs::create_dir_all(&cwd).unwrap();
         fs::create_dir_all(&pa_home).unwrap();
         let mgr = Manager::new(pa_home, std::process::id() as i32);
-        mgr.start_background_tasks();
         let mb = Arc::new(DriverMailbox::new());
         let mut tm = TerminalManager::new(policy_for(&cwd, false), None);
 
-        // Write slightly more than TERMINAL_READ_BUDGET (64 KiB) so post-exit draining must
-        // keep reading past a single streaming budget to preserve the trailing bytes.
-        let (rx, mut tx) = io::pipe().unwrap();
-        crate::pty::set_nonblocking(&rx).unwrap();
+        // Use a pre-populated regular file instead of an OS pipe + writer thread: Linux/macOS
+        // default pipe capacity (<= 64 KiB) is at most TERMINAL_READ_BUDGET, so writing
+        // TERMINAL_READ_BUDGET + 512 bytes from a background thread and joining after a single
+        // nonblocking poll_exits() deadlocks whenever poll_exits() runs before the writer fills
+        // the pipe. Reading from a regular file is deterministic, zero-thread, and zero-sleep.
         let payload_len = TERMINAL_READ_BUDGET + 512;
-        let writer = std::thread::spawn(move || {
-            let mut data = vec![b'B'; TERMINAL_READ_BUDGET];
-            data.extend_from_slice(&vec![b'C'; 508]);
-            data.extend_from_slice(b"TAIL");
-            let _ = std::io::Write::write_all(&mut tx, &data);
-        });
-        // Give writer a brief window to fill the pipe buffer before polling exit.
-        std::thread::sleep(Duration::from_millis(20));
+        let mut payload = Vec::with_capacity(payload_len);
+        payload.resize(TERMINAL_READ_BUDGET, b'B');
+        payload.extend(std::iter::repeat_n(b'C', 508));
+        payload.extend_from_slice(b"TAIL");
+        let payload_path = root.join("post-exit-output.bin");
+        fs::write(&payload_path, &payload).unwrap();
+
+        // Check 1 (streaming fairness contrast): while a terminal is still running, one
+        // on_pipe_ready() call stays bounded to TERMINAL_READ_BUDGET and leaves the rest open.
+        tm.key_to_id.insert(2, "term-stream".into());
+        tm.terminals.insert(
+            "term-stream".into(),
+            TerminalEntry {
+                key: 2,
+                pid: 999_002,
+                pgid: 999_002,
+                pipe: Some(fs::File::open(&payload_path).unwrap()),
+                output: TerminalOutputRing::new(MAX_TERMINAL_OUTPUT_BYTES),
+                exit_status: None,
+                waiters: Vec::new(),
+                force_kill_at: None,
+                watching_exit: false,
+                pgid_dead: false,
+            },
+        );
+        tm.on_pipe_ready(2);
+        {
+            let stream_entry = tm.terminals.get("term-stream").unwrap();
+            assert_eq!(
+                stream_entry.output.as_string().len(),
+                TERMINAL_READ_BUDGET,
+                "streaming read must stay bounded to TERMINAL_READ_BUDGET"
+            );
+            assert!(
+                stream_entry.pipe.is_some(),
+                "streaming read must leave remaining bytes for the next tick"
+            );
+        }
+
+        // Check 2 (post-exit full drain invariant): poll_exits() must drain past 64 KiB to EOF
+        // in one shot before terminal/output is ever called.
         let pid = 999_001;
         mgr.reg.record_exit(pid, 0);
         tm.key_to_id.insert(1, "term-1".into());
@@ -2604,7 +2637,7 @@ mod tests {
                 key: 1,
                 pid,
                 pgid: pid,
-                pipe: Some(fs::File::from(std::os::fd::OwnedFd::from(rx))),
+                pipe: Some(fs::File::open(&payload_path).unwrap()),
                 output: TerminalOutputRing::new(MAX_TERMINAL_OUTPUT_BYTES),
                 exit_status: None,
                 waiters: vec![HostCallId(10)],
@@ -2614,8 +2647,26 @@ mod tests {
             },
         );
         let resolved = tm.poll_exits(&mgr.reg, Instant::now());
-        writer.join().unwrap();
         assert_eq!(resolved.len(), 1);
+        {
+            let entry = tm.terminals.get("term-1").unwrap();
+            assert!(
+                entry.pipe.is_none(),
+                "poll_exits must drain the pipe to EOF in a single pass"
+            );
+            let drained = entry.output.as_string();
+            assert_eq!(
+                drained.len(),
+                payload_len,
+                "poll_exits must drain past 64 KiB read budget"
+            );
+            assert!(
+                drained.ends_with("TAIL"),
+                "trailing bytes must not be dropped"
+            );
+        }
+
+        // Check 3 (RPC response): terminal/output returns the full drained tail and exitStatus.
         let out = tm
             .handle_call(
                 HostCallId(11),
@@ -2632,6 +2683,7 @@ mod tests {
                 let s = v["output"].as_str().unwrap();
                 assert_eq!(s.len(), payload_len, "must drain past 64 KiB read budget");
                 assert!(s.ends_with("TAIL"), "trailing bytes must not be dropped");
+                assert_eq!(v["exitStatus"]["exitCode"], 0);
             }
             other => panic!("{other:?}"),
         }
