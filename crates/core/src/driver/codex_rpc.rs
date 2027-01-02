@@ -29,6 +29,33 @@ use std::collections::{HashMap, HashSet, VecDeque};
 /// on `item/completed` without unbounded growth).
 const MAX_STREAMED_MESSAGE_IDS: usize = 256;
 
+/// Fallback post-ack compaction completion timeout when `handshake_timeout_ms == 0`.
+const DEFAULT_COMPACT_COMPLETION_TIMEOUT_MS: u64 = 60_000;
+
+/// Upper bound on abandoned turn IDs retained after compaction timeouts.
+const MAX_ABANDONED_TURN_IDS: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CompactState {
+    /// No compaction in progress.
+    Idle,
+    /// `thread/compact/start` RPC sent; awaiting `{}` ack (covered by RPC table timeout).
+    AwaitingAck {
+        had_prior_turn: bool,
+        compact_turn_started: bool,
+        compact_turn_id: Option<String>,
+    },
+    /// `thread/compact/start` acked with `{}`; awaiting async compaction completion
+    /// (`contextCompaction` `item/completed`, legacy `thread/compacted`, compaction
+    /// `turn/completed`, or completion deadline).
+    Running {
+        deadline_ms: u64,
+        had_prior_turn: bool,
+        compact_turn_started: bool,
+        compact_turn_id: Option<String>,
+    },
+}
+
 /// Handshake lifecycle phase of [`CodexAppServerDriver`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodexHandshakePhase {
@@ -118,7 +145,10 @@ pub struct CodexAppServerDriver {
     handshake_error: Option<(String, TurnErrorKind)>,
     pending_interrupt: bool,
     interrupt_in_flight: bool,
-    compact_in_flight: bool,
+    compact_state: CompactState,
+    abandoned_turn_ids: VecDeque<String>,
+    abandoned_anonymous_turns: usize,
+    expect_late_compact_completion: bool,
     model: Option<String>,
     effort: Option<String>,
     approval_policy: Option<String>,
@@ -154,7 +184,10 @@ impl CodexAppServerDriver {
             handshake_error: None,
             pending_interrupt: false,
             interrupt_in_flight: false,
-            compact_in_flight: false,
+            compact_state: CompactState::Idle,
+            abandoned_turn_ids: VecDeque::new(),
+            abandoned_anonymous_turns: 0,
+            expect_late_compact_completion: false,
             model: None,
             effort: None,
             approval_policy: None,
@@ -185,6 +218,41 @@ impl CodexAppServerDriver {
         self.active_turn_id.as_deref()
     }
 
+    fn is_compact_in_flight(&self) -> bool {
+        !matches!(self.compact_state, CompactState::Idle)
+    }
+
+    fn compact_completion_timeout_ms(&self) -> u64 {
+        if self.cfg.handshake_timeout_ms == 0 {
+            DEFAULT_COMPACT_COMPLETION_TIMEOUT_MS
+        } else {
+            self.cfg.handshake_timeout_ms.saturating_mul(6)
+        }
+    }
+
+    fn clear_compact_prior_turn(&mut self) {
+        match &mut self.compact_state {
+            CompactState::AwaitingAck { had_prior_turn, .. }
+            | CompactState::Running { had_prior_turn, .. } => {
+                *had_prior_turn = false;
+            }
+            CompactState::Idle => {}
+        }
+    }
+
+    fn remember_abandoned_turn(&mut self, turn_id: Option<String>) {
+        if let Some(tid) = turn_id.filter(|s| !s.is_empty()) {
+            if !self.abandoned_turn_ids.iter().any(|x| x == &tid) {
+                if self.abandoned_turn_ids.len() >= MAX_ABANDONED_TURN_IDS {
+                    self.abandoned_turn_ids.pop_front();
+                }
+                self.abandoned_turn_ids.push_back(tid);
+            }
+        } else {
+            self.abandoned_anonymous_turns = self.abandoned_anonymous_turns.saturating_add(1);
+        }
+    }
+
     fn reset_state(&mut self) {
         self.splitter = LineSplitter::default();
         self.rpc = RpcCorrelationTable::default();
@@ -198,7 +266,10 @@ impl CodexAppServerDriver {
         self.handshake_error = None;
         self.pending_interrupt = false;
         self.interrupt_in_flight = false;
-        self.compact_in_flight = false;
+        self.compact_state = CompactState::Idle;
+        self.abandoned_turn_ids.clear();
+        self.abandoned_anonymous_turns = 0;
+        self.expect_late_compact_completion = false;
         self.model = None;
         self.effort = None;
         self.pending_prompts.clear();
@@ -225,6 +296,8 @@ impl CodexAppServerDriver {
             supports_subagents: true,
             has_approval_gate: true,
             can_compact: true,
+            mcp_http: false,
+            mcp_sse: false,
         }
     }
 
@@ -493,6 +566,7 @@ impl CodexAppServerDriver {
                         return;
                     }
                     self.finish_turn_state(out);
+                    self.clear_compact_prior_turn();
                     if err_kind == TurnErrorKind::Auth {
                         self.auth_blocked = true;
                         out.push(DriverAction::EmitFeed {
@@ -535,7 +609,7 @@ impl CodexAppServerDriver {
                     );
                 }
                 PendingRpc::ThreadCompact => {
-                    self.compact_in_flight = false;
+                    self.compact_state = CompactState::Idle;
                     Self::emit_notice(
                         None,
                         "warning",
@@ -566,6 +640,7 @@ impl CodexAppServerDriver {
             PendingRpc::TurnStart => {
                 if self.turn_start_rpc_id == Some(id) {
                     self.turn_start_rpc_id = None;
+                    self.expect_late_compact_completion = false;
                     if self.turn_active {
                         if let Some(tid) = extract_turn_id(&result) {
                             self.active_turn_id = Some(tid);
@@ -580,7 +655,23 @@ impl CodexAppServerDriver {
                 self.interrupt_in_flight = false;
             }
             PendingRpc::ThreadCompact => {
-                self.compact_in_flight = false;
+                // `thread/compact/start` acks `{}` immediately while compaction runs
+                // asynchronously via `turn/*` + `contextCompaction` (or legacy `thread/compacted`).
+                if let CompactState::AwaitingAck {
+                    had_prior_turn,
+                    compact_turn_started,
+                    compact_turn_id,
+                } = self.compact_state.clone()
+                {
+                    self.compact_state = CompactState::Running {
+                        deadline_ms: self
+                            .now_ms
+                            .saturating_add(self.compact_completion_timeout_ms()),
+                        had_prior_turn,
+                        compact_turn_started,
+                        compact_turn_id,
+                    };
+                }
             }
             PendingRpc::TurnSteer => {}
         }
@@ -598,6 +689,45 @@ impl CodexAppServerDriver {
                     .and_then(Value::as_str)
                     .and_then(parse_version_from_user_agent)
             });
+
+        if !self.ctx.required_mcp_transports.is_empty() {
+            let caps = Self::capabilities();
+            let unsupported: Vec<&str> = self
+                .ctx
+                .required_mcp_transports
+                .iter()
+                .map(String::as_str)
+                .filter(|t| !caps.supports_mcp_transport(t, self.cfg.drops_mcp_servers))
+                .collect();
+            if !unsupported.is_empty() {
+                let msg = format!(
+                    "agent does not support required MCP transport(s): {}",
+                    unsupported.join(", ")
+                );
+                let had_prompts = !self.pending_prompts.is_empty();
+                self.fail_handshake(
+                    "Codex MCP transport check failed",
+                    msg.clone(),
+                    TurnErrorKind::ProtocolFatal,
+                    out,
+                );
+                if !had_prompts {
+                    out.push(DriverAction::EmitFeed {
+                        scope_id: None,
+                        event: CanonicalEvent::TurnEnd {
+                            stop_reason: "mcp_unsupported".into(),
+                            error: Some(format!("Codex MCP transport check failed: {msg}")),
+                            error_kind: Some(TurnErrorKind::ProtocolFatal),
+                            usage: None,
+                        },
+                    });
+                    out.push(DriverAction::Turn(TurnSignal::Ended {
+                        stop_reason: "mcp_unsupported".into(),
+                    }));
+                }
+                return;
+            }
+        }
 
         Self::send_notification("initialized", None, out);
 
@@ -801,6 +931,7 @@ impl CodexAppServerDriver {
     fn flush_pending_prompt(&mut self, out: &mut Vec<DriverAction>) {
         if self.phase != CodexHandshakePhase::Ready
             || self.auth_blocked
+            || self.is_compact_in_flight()
             || self.turn_active
             || self.turn_start_rpc_id.is_some()
         {
@@ -1115,7 +1246,7 @@ impl CodexAppServerDriver {
                 }
             }
             SessionControl::Compact => {
-                if self.compact_in_flight {
+                if self.is_compact_in_flight() {
                     return;
                 }
                 let Some(tid) = self.thread_id.clone() else {
@@ -1138,7 +1269,11 @@ impl CodexAppServerDriver {
                     )
                     .is_some()
                 {
-                    self.compact_in_flight = true;
+                    self.compact_state = CompactState::AwaitingAck {
+                        had_prior_turn: self.turn_active || self.turn_start_rpc_id.is_some(),
+                        compact_turn_started: false,
+                        compact_turn_id: None,
+                    };
                 } else {
                     Self::emit_notice(
                         None,
@@ -1241,7 +1376,36 @@ impl CodexAppServerDriver {
                     });
                     return;
                 }
-                if let Some(tid) = extract_turn_id(params) {
+                let tid = extract_turn_id(params);
+                if tid
+                    .as_deref()
+                    .is_some_and(|id| self.abandoned_turn_ids.iter().any(|old| old == id))
+                {
+                    return;
+                }
+                if !self.turn_active && self.turn_start_rpc_id.is_none() {
+                    match &mut self.compact_state {
+                        CompactState::AwaitingAck {
+                            had_prior_turn,
+                            compact_turn_started,
+                            compact_turn_id,
+                        }
+                        | CompactState::Running {
+                            had_prior_turn,
+                            compact_turn_started,
+                            compact_turn_id,
+                            ..
+                        } if !*had_prior_turn => {
+                            *compact_turn_started = true;
+                            *compact_turn_id = tid.clone();
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(tid) = tid {
+                    if self.turn_start_rpc_id.is_some() || !self.is_compact_in_flight() {
+                        self.expect_late_compact_completion = false;
+                    }
                     self.active_turn_id = Some(tid);
                 }
                 if !self.turn_started_emitted {
@@ -1268,6 +1432,29 @@ impl CodexAppServerDriver {
                             summary: None,
                         },
                     });
+                    return;
+                }
+                let completed_turn_id = extract_turn_id(params);
+                if let Some(ref cid) = completed_turn_id {
+                    if let Some(pos) = self.abandoned_turn_ids.iter().position(|old| old == cid) {
+                        self.abandoned_turn_ids.remove(pos);
+                        return;
+                    }
+                    if let Some(ref active) = self.active_turn_id {
+                        if active != cid {
+                            return;
+                        }
+                    } else if self.expect_late_compact_completion
+                        && self.turn_start_rpc_id.is_some()
+                    {
+                        self.expect_late_compact_completion = false;
+                        return;
+                    }
+                } else if self.abandoned_anonymous_turns > 0 {
+                    self.abandoned_anonymous_turns -= 1;
+                    return;
+                } else if self.expect_late_compact_completion && self.turn_start_rpc_id.is_some() {
+                    self.expect_late_compact_completion = false;
                     return;
                 }
                 let usage = turn_obj
@@ -1307,6 +1494,33 @@ impl CodexAppServerDriver {
                     _ => ("end_turn".to_string(), None, None),
                 };
 
+                let clear_compact = match &mut self.compact_state {
+                    CompactState::Idle => false,
+                    CompactState::AwaitingAck {
+                        had_prior_turn,
+                        compact_turn_started,
+                        compact_turn_id,
+                    }
+                    | CompactState::Running {
+                        had_prior_turn,
+                        compact_turn_started,
+                        compact_turn_id,
+                        ..
+                    } => {
+                        let matches_compact_id = compact_turn_id.is_some()
+                            && completed_turn_id.is_some()
+                            && *compact_turn_id == completed_turn_id;
+                        if *compact_turn_started || matches_compact_id || !*had_prior_turn {
+                            true
+                        } else {
+                            *had_prior_turn = false;
+                            false
+                        }
+                    }
+                };
+                if clear_compact {
+                    self.compact_state = CompactState::Idle;
+                }
                 self.finish_turn_state(out);
                 if error_kind.as_ref() == Some(&TurnErrorKind::Auth) {
                     self.auth_blocked = true;
@@ -1387,7 +1601,14 @@ impl CodexAppServerDriver {
             "item/started" => {
                 let item = params.get("item").unwrap_or(params);
                 let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-                if matches!(item_type, "agentMessage" | "reasoning" | "userMessage") {
+                if matches!(
+                    item_type,
+                    "agentMessage"
+                        | "reasoning"
+                        | "userMessage"
+                        | "contextCompaction"
+                        | "context_compaction"
+                ) {
                     return;
                 }
                 let id = item
@@ -1509,6 +1730,52 @@ impl CodexAppServerDriver {
                         }
                     }
                     "reasoning" | "userMessage" => {}
+                    "contextCompaction" | "context_compaction" => {
+                        let before_tokens = item
+                            .get("beforeTokens")
+                            .or_else(|| item.get("before_tokens"))
+                            .or_else(|| params.get("beforeTokens"))
+                            .or_else(|| params.get("before_tokens"))
+                            .and_then(Value::as_u64);
+                        let after_tokens = item
+                            .get("afterTokens")
+                            .or_else(|| item.get("after_tokens"))
+                            .or_else(|| params.get("afterTokens"))
+                            .or_else(|| params.get("after_tokens"))
+                            .and_then(Value::as_u64);
+                        let summary = item
+                            .get("summary")
+                            .or_else(|| params.get("summary"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let is_root = scope_id.is_none();
+                        out.push(DriverAction::EmitFeed {
+                            scope_id,
+                            event: CanonicalEvent::Compaction {
+                                before_tokens,
+                                after_tokens,
+                                summary,
+                            },
+                        });
+                        if is_root {
+                            let in_compact_turn = self.turn_active
+                                && self.turn_start_rpc_id.is_none()
+                                && matches!(
+                                    self.compact_state,
+                                    CompactState::AwaitingAck {
+                                        compact_turn_started: true,
+                                        ..
+                                    } | CompactState::Running {
+                                        compact_turn_started: true,
+                                        ..
+                                    }
+                                );
+                            if !in_compact_turn {
+                                self.compact_state = CompactState::Idle;
+                                self.flush_pending_prompt(out);
+                            }
+                        }
+                    }
                     "commandExecution" => {
                         let status = item
                             .get("status")
@@ -1848,7 +2115,7 @@ impl CodexAppServerDriver {
                 }
             }
             "thread/compacted" => {
-                self.compact_in_flight = false;
+                let is_root = scope_id.is_none();
                 let before_tokens = params
                     .get("beforeTokens")
                     .or_else(|| params.get("before_tokens"))
@@ -1869,6 +2136,10 @@ impl CodexAppServerDriver {
                         summary,
                     },
                 });
+                if is_root {
+                    self.compact_state = CompactState::Idle;
+                    self.flush_pending_prompt(out);
+                }
             }
             "serverRequest/resolved" => {
                 let Some(rid_val) = params.get("requestId").or_else(|| params.get("id")) else {
@@ -2298,6 +2569,7 @@ impl SessionDriver for CodexAppServerDriver {
                     // far longer than `handshake_timeout_ms`.
                     if self.active_turn_id.is_none() {
                         self.finish_turn_state(out);
+                        self.clear_compact_prior_turn();
                         out.push(DriverAction::EmitFeed {
                             scope_id: None,
                             event: CanonicalEvent::TurnEnd {
@@ -2318,7 +2590,7 @@ impl SessionDriver for CodexAppServerDriver {
                     Self::emit_notice(None, "warning", "Codex turn/interrupt timed out", out);
                 }
                 PendingRpc::ThreadCompact => {
-                    self.compact_in_flight = false;
+                    self.compact_state = CompactState::Idle;
                     Self::emit_notice(None, "warning", "Codex thread/compact/start timed out", out);
                 }
                 PendingRpc::TurnSteer => {
@@ -2332,6 +2604,39 @@ impl SessionDriver for CodexAppServerDriver {
         }
         if freed_slot {
             self.retry_deferred_after_rpc_slot(out);
+        }
+        if let CompactState::Running {
+            deadline_ms,
+            compact_turn_started,
+            compact_turn_id,
+            ..
+        } = self.compact_state.clone()
+        {
+            if now_ms >= deadline_ms {
+                self.compact_state = CompactState::Idle;
+                if compact_turn_started && self.turn_active && self.turn_start_rpc_id.is_none() {
+                    let abandoned_id = compact_turn_id.or_else(|| self.active_turn_id.clone());
+                    self.remember_abandoned_turn(abandoned_id);
+                    self.finish_turn_state(out);
+                    out.push(DriverAction::Turn(TurnSignal::Ended {
+                        stop_reason: "compact_timeout".into(),
+                    }));
+                } else if let Some(tid) = compact_turn_id {
+                    self.remember_abandoned_turn(Some(tid));
+                } else {
+                    self.expect_late_compact_completion = true;
+                }
+                Self::emit_notice(
+                    None,
+                    "warning",
+                    format!(
+                        "Codex thread compaction did not complete within {} ms; resuming queued prompts",
+                        self.compact_completion_timeout_ms()
+                    ),
+                    out,
+                );
+                self.flush_pending_prompt(out);
+            }
         }
     }
 
@@ -2540,6 +2845,10 @@ impl SessionDriver for CodexAppServerDriver {
 
     fn on_shutdown(&mut self, out: &mut Vec<DriverAction>) {
         self.pending_prompts.clear();
+        self.compact_state = CompactState::Idle;
+        self.abandoned_turn_ids.clear();
+        self.abandoned_anonymous_turns = 0;
+        self.expect_late_compact_completion = false;
         self.cancel_pending_requests(out);
         if self.turn_active {
             self.pending_interrupt = true;
@@ -4228,7 +4537,7 @@ mod tests {
             },
             &mut out,
         );
-        assert!(!drv.compact_in_flight);
+        assert!(!drv.is_compact_in_flight());
         assert!(out.iter().any(|a| matches!(
             a,
             DriverAction::EmitFeed {
@@ -4641,17 +4950,29 @@ mod tests {
         assert_eq!(drv.pending_prompts.len(), 2);
 
         // 2. Auth error on turn/completed also holds queued prompts even after another RPC slot
-        //    frees.
+        //    frees. Send `p1` first so it starts the active turn cleanly behind the compact
+        //    barrier.
         let (mut drv2, _) = ready_driver();
         out.clear();
+        drv2.on_command(
+            DriverCommand::Prompt {
+                text: "p1".into(),
+                images: vec![],
+            },
+            &mut out,
+        );
         drv2.on_command(
             DriverCommand::Control {
                 control: SessionControl::Compact,
             },
             &mut out,
         );
-        let compact_id = sent_frames(&out)[0]["id"].as_u64().expect("compact rpc id");
-        for text in ["p1", "p2", "p3"] {
+        let compact_id = sent_frames(&out)
+            .iter()
+            .find(|f| f["method"] == "thread/compact/start")
+            .and_then(|f| f["id"].as_u64())
+            .expect("compact rpc id");
+        for text in ["p2", "p3"] {
             drv2.on_command(
                 DriverCommand::Prompt {
                     text: text.into(),
@@ -4856,5 +5177,569 @@ mod tests {
             DriverAction::Turn(TurnSignal::Ended { stop_reason }) if stop_reason == "error"
         )));
         assert!(out.iter().any(|a| matches!(a, DriverAction::CloseStdin)));
+    }
+
+    #[test]
+    fn compact_barrier_blocks_turn_start_until_thread_compacted_flushes() {
+        let (mut drv, _) = ready_driver();
+        let mut out = Vec::new();
+        drv.on_command(
+            DriverCommand::Control {
+                control: SessionControl::Compact,
+            },
+            &mut out,
+        );
+        assert!(drv.is_compact_in_flight());
+        let compact_id = sent_frames(&out)
+            .iter()
+            .find(|f| f["method"] == "thread/compact/start")
+            .and_then(|f| f["id"].as_u64())
+            .expect("compact rpc id");
+
+        out.clear();
+        drv.on_command(
+            DriverCommand::Prompt {
+                text: "after compact".into(),
+                images: vec![],
+            },
+            &mut out,
+        );
+        assert!(
+            sent_frames(&out)
+                .iter()
+                .all(|f| f["method"] != "turn/start"),
+            "turn/start must wait behind compact barrier: {:?}",
+            sent_frames(&out)
+        );
+
+        // Immediate `{}` ack must NOT release the latch.
+        out.clear();
+        feed_json(
+            &mut drv,
+            &json!({ "id": compact_id, "result": {} }),
+            &mut out,
+        );
+        assert!(drv.is_compact_in_flight());
+        assert!(
+            sent_frames(&out)
+                .iter()
+                .all(|f| f["method"] != "turn/start"),
+            "immediate compact ack must not flush queued prompt: {:?}",
+            sent_frames(&out)
+        );
+
+        feed_json(
+            &mut drv,
+            &json!({ "method": "thread/compacted", "params": { "threadId": "thr-1" } }),
+            &mut out,
+        );
+        assert!(!drv.is_compact_in_flight());
+        assert!(
+            sent_frames(&out)
+                .iter()
+                .any(|f| f["method"] == "turn/start"),
+            "thread/compacted must flush queued prompt: {:?}",
+            sent_frames(&out)
+        );
+    }
+
+    #[test]
+    fn compact_ack_first_waits_for_context_compaction_turn_error_or_timeout() {
+        let start_compact = |drv: &mut CodexAppServerDriver| -> u64 {
+            let mut out = Vec::new();
+            drv.on_command(
+                DriverCommand::Control {
+                    control: SessionControl::Compact,
+                },
+                &mut out,
+            );
+            let id = sent_frames(&out)
+                .iter()
+                .find(|f| f["method"] == "thread/compact/start")
+                .and_then(|f| f["id"].as_u64())
+                .expect("compact rpc id");
+            drv.on_command(
+                DriverCommand::Prompt {
+                    text: "continuation".into(),
+                    images: vec![],
+                },
+                &mut out,
+            );
+            assert!(sent_frames(&out)
+                .iter()
+                .all(|f| f["method"] != "turn/start"));
+            id
+        };
+
+        // 1. Real ack-first order: {} ack -> turn/started -> item/started(contextCompaction)
+        //    -> item/completed(contextCompaction) -> turn/completed.
+        let (mut drv, _) = ready_driver();
+        let cid = start_compact(&mut drv);
+        let mut out = Vec::new();
+        feed_json(&mut drv, &json!({ "id": cid, "result": {} }), &mut out);
+        assert!(drv.is_compact_in_flight());
+        assert!(sent_frames(&out)
+            .iter()
+            .all(|f| f["method"] != "turn/start"));
+
+        feed_json(
+            &mut drv,
+            &json!({ "method": "turn/started", "params": { "threadId": "thr-1", "turn": { "id": "cmp-t1" } } }),
+            &mut out,
+        );
+        feed_json(
+            &mut drv,
+            &json!({ "method": "item/started", "params": { "threadId": "thr-1", "item": { "id": "cc-1", "type": "contextCompaction" } } }),
+            &mut out,
+        );
+        assert!(
+            !out.iter().any(|a| matches!(
+                a,
+                DriverAction::EmitFeed {
+                    event: CanonicalEvent::ToolCall { .. },
+                    ..
+                }
+            )),
+            "contextCompaction item/started must not emit a bogus ToolCall"
+        );
+        feed_json(
+            &mut drv,
+            &json!({ "method": "item/completed", "params": { "threadId": "thr-1", "item": { "id": "cc-1", "type": "contextCompaction", "beforeTokens": 8000, "afterTokens": 1200 } } }),
+            &mut out,
+        );
+        assert!(out.iter().any(|a| matches!(
+            a,
+            DriverAction::EmitFeed {
+                event: CanonicalEvent::Compaction {
+                    before_tokens: Some(8000),
+                    after_tokens: Some(1200),
+                    ..
+                },
+                ..
+            }
+        )));
+        // Still waiting for the wrapping compaction turn to complete.
+        assert!(drv.is_compact_in_flight());
+        assert!(sent_frames(&out)
+            .iter()
+            .all(|f| f["method"] != "turn/start"));
+
+        feed_json(
+            &mut drv,
+            &json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": "cmp-t1", "status": "completed" } } }),
+            &mut out,
+        );
+        assert!(!drv.is_compact_in_flight());
+        assert!(sent_frames(&out)
+            .iter()
+            .any(|f| f["method"] == "turn/start"));
+
+        // 2. Standalone contextCompaction item/completed (no wrapping turn/started) flushes immediately.
+        let (mut drv, _) = ready_driver();
+        let cid = start_compact(&mut drv);
+        out.clear();
+        feed_json(&mut drv, &json!({ "id": cid, "result": {} }), &mut out);
+        assert!(sent_frames(&out)
+            .iter()
+            .all(|f| f["method"] != "turn/start"));
+        feed_json(
+            &mut drv,
+            &json!({ "method": "item/completed", "params": { "threadId": "thr-1", "item": { "id": "cc-2", "type": "contextCompaction" } } }),
+            &mut out,
+        );
+        assert!(!drv.is_compact_in_flight());
+        assert!(sent_frames(&out)
+            .iter()
+            .any(|f| f["method"] == "turn/start"));
+
+        // 3. Compaction turn/started + turn/completed without contextCompaction item flushes.
+        let (mut drv, _) = ready_driver();
+        let cid = start_compact(&mut drv);
+        out.clear();
+        feed_json(&mut drv, &json!({ "id": cid, "result": {} }), &mut out);
+        feed_json(
+            &mut drv,
+            &json!({ "method": "turn/started", "params": { "threadId": "thr-1", "turn": { "id": "cmp-t3" } } }),
+            &mut out,
+        );
+        assert!(sent_frames(&out)
+            .iter()
+            .all(|f| f["method"] != "turn/start"));
+        feed_json(
+            &mut drv,
+            &json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": "cmp-t3", "status": "completed" } } }),
+            &mut out,
+        );
+        assert!(!drv.is_compact_in_flight());
+        assert!(sent_frames(&out)
+            .iter()
+            .any(|f| f["method"] == "turn/start"));
+
+        // 4. RPC error and pre-ack timeout both clear latch and flush queued prompt.
+        let (mut drv, _) = ready_driver();
+        let cid = start_compact(&mut drv);
+        out.clear();
+        feed_json(
+            &mut drv,
+            &json!({ "id": cid, "error": { "code": -32603, "message": "compact failed" } }),
+            &mut out,
+        );
+        assert!(!drv.is_compact_in_flight());
+        assert!(sent_frames(&out)
+            .iter()
+            .any(|f| f["method"] == "turn/start"));
+
+        let (mut drv, _) = ready_driver();
+        let _cid = start_compact(&mut drv);
+        out.clear();
+        drv.on_tick(drv.now_ms + drv.cfg.handshake_timeout_ms + 1, &mut out);
+        assert!(!drv.is_compact_in_flight());
+        assert!(sent_frames(&out)
+            .iter()
+            .any(|f| f["method"] == "turn/start"));
+
+        // 5. Post-ack completion timeout (without and with a hung compaction turn) clears latch
+        //    and resumes queued prompt.
+        for with_turn in [false, true] {
+            let (mut drv, _) = ready_driver();
+            let cid = start_compact(&mut drv);
+            out.clear();
+            feed_json(&mut drv, &json!({ "id": cid, "result": {} }), &mut out);
+            if with_turn {
+                feed_json(
+                    &mut drv,
+                    &json!({ "method": "turn/started", "params": { "threadId": "thr-1", "turn": { "id": "hung-t" } } }),
+                    &mut out,
+                );
+            }
+            assert!(sent_frames(&out)
+                .iter()
+                .all(|f| f["method"] != "turn/start"));
+            let deadline = drv.now_ms + drv.compact_completion_timeout_ms();
+            drv.on_tick(deadline.saturating_sub(1), &mut out);
+            assert!(drv.is_compact_in_flight());
+            assert!(sent_frames(&out)
+                .iter()
+                .all(|f| f["method"] != "turn/start"));
+
+            drv.on_tick(deadline, &mut out);
+            assert!(!drv.is_compact_in_flight());
+            assert!(sent_frames(&out)
+                .iter()
+                .any(|f| f["method"] == "turn/start"));
+            if with_turn {
+                assert!(out.iter().any(|a| matches!(
+                    a,
+                    DriverAction::Turn(TurnSignal::Ended { stop_reason }) if stop_reason == "compact_timeout"
+                )));
+            }
+        }
+
+        // 6. Prior active user turn completing while compact is in flight must NOT release the latch.
+        let (mut drv, _) = ready_driver();
+        out.clear();
+        drv.on_command(
+            DriverCommand::Prompt {
+                text: "prior".into(),
+                images: vec![],
+            },
+            &mut out,
+        );
+        let cid = start_compact(&mut drv);
+        out.clear();
+        feed_json(
+            &mut drv,
+            &json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": "prior-t", "status": "completed" } } }),
+            &mut out,
+        );
+        feed_json(&mut drv, &json!({ "id": cid, "result": {} }), &mut out);
+        assert!(drv.is_compact_in_flight());
+        assert!(
+            sent_frames(&out)
+                .iter()
+                .all(|f| f["method"] != "turn/start"),
+            "prior user turn completing must not flush queued continuation: {:?}",
+            sent_frames(&out)
+        );
+        feed_json(
+            &mut drv,
+            &json!({ "method": "item/completed", "params": { "threadId": "thr-1", "item": { "id": "cc-6", "type": "contextCompaction" } } }),
+            &mut out,
+        );
+        assert!(!drv.is_compact_in_flight());
+        assert!(sent_frames(&out)
+            .iter()
+            .any(|f| f["method"] == "turn/start"));
+    }
+
+    #[test]
+    fn post_initialize_mcp_check_fails_fast_with_and_without_queued_prompt() {
+        for queue_prompt in [false, true] {
+            let mut drv = CodexAppServerDriver::new(AcpProfileCfg::default());
+            let mut out = Vec::new();
+            drv.on_start(
+                &StartContext {
+                    cwd: PathBuf::from("/repo"),
+                    required_mcp_transports: vec!["http".into()],
+                    now_ms: 1000,
+                    ..Default::default()
+                },
+                &mut out,
+            );
+            if queue_prompt {
+                drv.on_command(
+                    DriverCommand::Prompt {
+                        text: "queued".into(),
+                        images: vec![],
+                    },
+                    &mut out,
+                );
+            }
+            out.clear();
+            feed_json(
+                &mut drv,
+                &json!({ "id": 1, "result": { "version": "1.0.0" } }),
+                &mut out,
+            );
+            assert_eq!(drv.phase, CodexHandshakePhase::Failed);
+            assert!(sent_frames(&out)
+                .iter()
+                .all(|f| f["method"] != "thread/start" && f["method"] != "turn/start"));
+            assert!(out.iter().any(|a| matches!(
+                a,
+                DriverAction::EmitFeed {
+                    event: CanonicalEvent::TurnEnd {
+                        error_kind: Some(TurnErrorKind::ProtocolFatal),
+                        ..
+                    },
+                    ..
+                }
+            )));
+            assert!(out.iter().any(|a| matches!(a, DriverAction::CloseStdin)));
+        }
+    }
+
+    #[test]
+    fn late_turn_completed_after_compact_timeout_does_not_end_new_user_turn() {
+        let start_compact_with_two_prompts = |drv: &mut CodexAppServerDriver| -> u64 {
+            let mut out = Vec::new();
+            drv.on_command(
+                DriverCommand::Control {
+                    control: SessionControl::Compact,
+                },
+                &mut out,
+            );
+            let cid = sent_frames(&out)
+                .iter()
+                .find(|f| f["method"] == "thread/compact/start")
+                .and_then(|f| f["id"].as_u64())
+                .expect("compact rpc id");
+            for text in ["user-1", "user-2"] {
+                drv.on_command(
+                    DriverCommand::Prompt {
+                        text: text.into(),
+                        images: vec![],
+                    },
+                    &mut out,
+                );
+            }
+            out.clear();
+            feed_json(drv, &json!({ "id": cid, "result": {} }), &mut out);
+            cid
+        };
+
+        let assert_ignored = |out: &[DriverAction], drv: &CodexAppServerDriver, ctx: &str| {
+            assert!(
+                !out.iter().any(|a| matches!(
+                    a,
+                    DriverAction::EmitFeed {
+                        event: CanonicalEvent::TurnEnd { .. },
+                        ..
+                    }
+                )),
+                "{ctx}: stale turn/completed must not emit TurnEnd: {out:?}"
+            );
+            assert!(
+                !out.iter()
+                    .any(|a| matches!(a, DriverAction::Turn(TurnSignal::Ended { .. }))),
+                "{ctx}: stale turn/completed must not emit TurnSignal::Ended: {out:?}"
+            );
+            assert!(
+                sent_frames(out).iter().all(|f| f["method"] != "turn/start"),
+                "{ctx}: stale turn/completed must not send concurrent turn/start: {:?}",
+                sent_frames(out)
+            );
+            assert!(drv.turn_active, "{ctx}: new user turn must stay active");
+            assert_eq!(
+                drv.pending_prompts.len(),
+                1,
+                "{ctx}: user-2 must stay queued"
+            );
+        };
+
+        for status in ["completed", "interrupted"] {
+            // 1. Before the new user turn's ID is known (active_turn_id == None, turn_start_rpc_id.is_some()).
+            let (mut drv, _) = ready_driver();
+            start_compact_with_two_prompts(&mut drv);
+            let mut out = Vec::new();
+            feed_json(
+                &mut drv,
+                &json!({ "method": "turn/started", "params": { "threadId": "thr-1", "turn": { "id": "hung-t" } } }),
+                &mut out,
+            );
+            let deadline = drv.now_ms + drv.compact_completion_timeout_ms();
+            out.clear();
+            drv.on_tick(deadline, &mut out);
+            let u1_rpc = sent_frames(&out)
+                .iter()
+                .find(|f| f["method"] == "turn/start")
+                .and_then(|f| f["id"].as_u64())
+                .expect("user-1 turn/start sent after compact timeout");
+            assert!(drv.active_turn_id().is_none());
+            assert!(drv.turn_start_rpc_id.is_some());
+
+            // Late turn/started and turn/completed for the abandoned compaction turn are ignored.
+            out.clear();
+            feed_json(
+                &mut drv,
+                &json!({ "method": "turn/started", "params": { "threadId": "thr-1", "turn": { "id": "hung-t" } } }),
+                &mut out,
+            );
+            assert!(
+                drv.active_turn_id().is_none(),
+                "late turn/started for abandoned turn must not set active_turn_id ({status})"
+            );
+            feed_json(
+                &mut drv,
+                &json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": "hung-t", "status": status } } }),
+                &mut out,
+            );
+            assert_ignored(&out, &drv, &format!("before-id/{status}"));
+
+            // Real user-1 reply + completion finishes user-1 and flushes user-2.
+            out.clear();
+            feed_json(
+                &mut drv,
+                &json!({ "id": u1_rpc, "result": { "turn": { "id": "user-t1" } } }),
+                &mut out,
+            );
+            feed_json(
+                &mut drv,
+                &json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": "user-t1", "status": "completed" } } }),
+                &mut out,
+            );
+            assert!(out.iter().any(|a| matches!(
+                a,
+                DriverAction::EmitFeed {
+                    event: CanonicalEvent::TurnEnd { stop_reason, .. },
+                    ..
+                } if stop_reason == "end_turn"
+            )));
+            assert!(sent_frames(&out)
+                .iter()
+                .any(|f| f["method"] == "turn/start"));
+            assert_eq!(drv.pending_prompts.len(), 0);
+
+            // 2. After the new user turn's ID is known (active_turn_id == Some("user-t1")).
+            let (mut drv, _) = ready_driver();
+            start_compact_with_two_prompts(&mut drv);
+            out.clear();
+            feed_json(
+                &mut drv,
+                &json!({ "method": "turn/started", "params": { "threadId": "thr-1", "turn": { "id": "hung-t" } } }),
+                &mut out,
+            );
+            let deadline = drv.now_ms + drv.compact_completion_timeout_ms();
+            out.clear();
+            drv.on_tick(deadline, &mut out);
+            let u1_rpc = sent_frames(&out)
+                .iter()
+                .find(|f| f["method"] == "turn/start")
+                .and_then(|f| f["id"].as_u64())
+                .expect("user-1 turn/start");
+            out.clear();
+            feed_json(
+                &mut drv,
+                &json!({ "id": u1_rpc, "result": { "turn": { "id": "user-t1" } } }),
+                &mut out,
+            );
+            assert_eq!(drv.active_turn_id(), Some("user-t1"));
+
+            out.clear();
+            feed_json(
+                &mut drv,
+                &json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": "hung-t", "status": status } } }),
+                &mut out,
+            );
+            feed_json(
+                &mut drv,
+                &json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": "other-stale", "status": status } } }),
+                &mut out,
+            );
+            assert_ignored(&out, &drv, &format!("after-id/{status}"));
+            assert_eq!(drv.active_turn_id(), Some("user-t1"));
+
+            out.clear();
+            feed_json(
+                &mut drv,
+                &json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": "user-t1", "status": "completed" } } }),
+                &mut out,
+            );
+            assert!(out.iter().any(|a| matches!(
+                a,
+                DriverAction::EmitFeed {
+                    event: CanonicalEvent::TurnEnd { stop_reason, .. },
+                    ..
+                } if stop_reason == "end_turn"
+            )));
+            assert!(sent_frames(&out)
+                .iter()
+                .any(|f| f["method"] == "turn/start"));
+            assert_eq!(drv.pending_prompts.len(), 0);
+
+            // 3. Compaction timed out before any turn/started arrived (compact_turn_started == false).
+            let (mut drv, _) = ready_driver();
+            start_compact_with_two_prompts(&mut drv);
+            let deadline = drv.now_ms + drv.compact_completion_timeout_ms();
+            out.clear();
+            drv.on_tick(deadline, &mut out);
+            let u1_rpc = sent_frames(&out)
+                .iter()
+                .find(|f| f["method"] == "turn/start")
+                .and_then(|f| f["id"].as_u64())
+                .expect("user-1 turn/start");
+            assert!(drv.expect_late_compact_completion);
+
+            out.clear();
+            feed_json(
+                &mut drv,
+                &json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": "late-cmp", "status": status } } }),
+                &mut out,
+            );
+            assert_ignored(&out, &drv, &format!("no-turn-started/{status}"));
+
+            out.clear();
+            feed_json(
+                &mut drv,
+                &json!({ "id": u1_rpc, "result": { "turn": { "id": "user-t1" } } }),
+                &mut out,
+            );
+            feed_json(
+                &mut drv,
+                &json!({ "method": "turn/completed", "params": { "threadId": "thr-1", "turn": { "id": "user-t1", "status": "completed" } } }),
+                &mut out,
+            );
+            assert!(out.iter().any(|a| matches!(
+                a,
+                DriverAction::EmitFeed {
+                    event: CanonicalEvent::TurnEnd { stop_reason, .. },
+                    ..
+                } if stop_reason == "end_turn"
+            )));
+            assert!(sent_frames(&out)
+                .iter()
+                .any(|f| f["method"] == "turn/start"));
+            assert_eq!(drv.pending_prompts.len(), 0);
+        }
     }
 }

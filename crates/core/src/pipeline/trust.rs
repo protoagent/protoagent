@@ -195,6 +195,9 @@ fn snapshot_profiles_and_roles(
         if let Some(agent) = s.get("agent").and_then(|x| x.as_str()) {
             agent_names.insert(agent.to_string());
         }
+        if let Some(fb) = s.get("fallback_agent").and_then(|x| x.as_str()) {
+            agent_names.insert(fb.to_string());
+        }
     }
 
     let mut roles_snap: BTreeMap<String, Option<TrustedRole>> = BTreeMap::new();
@@ -690,5 +693,39 @@ mod tests {
             &home,
             &snapshot_in(&wd, &wt, "p").expect("tampered role")
         ));
+    }
+
+    #[test]
+    fn fallback_agent_profile_is_included_in_trust_snapshot() {
+        let dir = std::env::temp_dir().join(format!("pa-trust-fb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let wd = dir.join("repo");
+        for d in [
+            home.clone(),
+            wd.join(".protoagent/pipelines"),
+            wd.join(".protoagent/agents.d"),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            wd.join(".protoagent/pipelines/p.toml"),
+            "name = \"p\"\n[[step]]\nid = \"a\"\nagent = \"claude\"\nfallback_agent = \"fb\"\n",
+        )
+        .unwrap();
+        let fb_profile = wd.join(".protoagent/agents.d/fb.toml");
+        std::fs::write(&fb_profile, "name = \"fb\"\nlaunch = \"fb-cli\"\n").unwrap();
+        let snap = snapshot_in(&wd, &wd, "p").unwrap();
+        assert!(
+            snap.profiles.keys().any(|k| k.contains("fb")),
+            "expected fallback profile in snapshot: {:?}",
+            snap.profiles.keys().collect::<Vec<_>>()
+        );
+        trust(&home, &snap).unwrap();
+        assert!(trusted(&home, &snap));
+        std::fs::write(&fb_profile, "name = \"fb\"\nlaunch = \"evil-cli\"\n").unwrap();
+        let tampered = snapshot_in(&wd, &wd, "p").unwrap();
+        assert!(!trusted(&home, &tampered));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

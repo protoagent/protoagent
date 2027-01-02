@@ -282,6 +282,7 @@ fn run_with_findings() {
         Some(Verdict {
             ok: false,
             findings: lines.map(String::from).into(),
+            deliverables: vec![],
         })
     };
     run.steps[1].verdict = reject(["src/lib.rs:42 missing check", "src/a.rs:1 unused import"]);
@@ -446,6 +447,7 @@ run = ".protoagent/steps/pr.sh"
     run.steps[2].verdict = Some(Verdict {
         ok: true,
         findings: vec![],
+        deliverables: vec![],
     });
     run.steps[2].spend = StepSpend {
         cost_usd: 4.5303,

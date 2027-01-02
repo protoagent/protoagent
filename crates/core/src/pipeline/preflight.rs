@@ -206,6 +206,81 @@ pub fn check_pipeline(
     )
 }
 
+/// Validates MCP transport compatibility for every local step declaring `required_mcp_transports`,
+/// covering both the primary agent profile and any configured `fallback_agent`.
+pub fn check_mcp_transports(
+    pipeline: &Pipeline,
+    roles: &[Role],
+    profiles: &[Profile],
+) -> Vec<PreflightIssue> {
+    let mut issues = Vec::new();
+    for step in &pipeline.steps {
+        if step.node.is_some() || step.required_mcp_transports.is_empty() {
+            continue;
+        }
+        for tr in &step.required_mcp_transports {
+            if !super::spec::ALLOWED_MCP_TRANSPORTS.contains(&tr.as_str()) {
+                issues.push(PreflightIssue {
+                    level: PreflightLevel::Error,
+                    step: step.id.clone(),
+                    message: format!(
+                        "unknown MCP transport `{tr}`; expected one of {}",
+                        super::spec::ALLOWED_MCP_TRANSPORTS.join(", ")
+                    ),
+                });
+            }
+        }
+        let primary = match &step.kind {
+            StepKind::Role { role } => find_role(roles, role).map(|r| r.agent.as_str()),
+            StepKind::Agent { agent, .. } => Some(agent.as_str()),
+            StepKind::Run { .. } | StepKind::Gate { .. } => None,
+        };
+        let candidates = primary.into_iter().chain(step.fallback_agent.as_deref());
+        for agent in candidates {
+            let Ok(prof) = resolve(profiles, agent) else {
+                issues.push(PreflightIssue {
+                    level: PreflightLevel::Error,
+                    step: step.id.clone(),
+                    message: format!("unknown agent profile `{agent}`"),
+                });
+                continue;
+            };
+            if let Some(acp) = prof.acp.as_ref() {
+                if acp.drops_mcp_servers {
+                    issues.push(PreflightIssue {
+                        level: PreflightLevel::Error,
+                        step: step.id.clone(),
+                        message: format!(
+                            "profile `{agent}` drops mcpServers, cannot satisfy required_mcp_transports ({})",
+                            step.required_mcp_transports.join(", ")
+                        ),
+                    });
+                    continue;
+                }
+                if let Some(supported) = acp.supported_mcp_transports.as_deref() {
+                    let missing: Vec<&str> = step
+                        .required_mcp_transports
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|req| !supported.iter().any(|s| s == req))
+                        .collect();
+                    if !missing.is_empty() {
+                        issues.push(PreflightIssue {
+                            level: PreflightLevel::Error,
+                            step: step.id.clone(),
+                            message: format!(
+                                "profile `{agent}` does not support required_mcp_transports ({})",
+                                missing.join(", ")
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    issues
+}
+
 /// Testable core of [`check_pipeline`] accepting injected binary, version, and env probes.
 pub fn check_pipeline_with(
     pipeline: &Pipeline,
@@ -215,7 +290,7 @@ pub fn check_pipeline_with(
     version_of: impl Fn(&str) -> Option<String>,
     env_present: impl Fn(&str) -> bool,
 ) -> Vec<PreflightIssue> {
-    let mut issues = Vec::new();
+    let mut issues = check_mcp_transports(pipeline, roles, profiles);
     let sandbox_ok = protoagent_sys::sandbox::sandbox_runtime_available();
 
     for step in &pipeline.steps {
@@ -250,18 +325,6 @@ pub fn check_pipeline_with(
                             level: PreflightLevel::Warning,
                             step: step.id.clone(),
                             message,
-                        });
-                    }
-                    if !step.required_mcp_transports.is_empty()
-                        && prof.acp.as_ref().is_some_and(|a| a.drops_mcp_servers)
-                    {
-                        issues.push(PreflightIssue {
-                            level: PreflightLevel::Error,
-                            step: step.id.clone(),
-                            message: format!(
-                                "profile `{agent}` drops mcpServers, cannot satisfy required_mcp_transports ({})",
-                                step.required_mcp_transports.join(", ")
-                            ),
                         });
                     }
                     let bin = prof
@@ -313,12 +376,77 @@ pub fn check_pipeline_with(
                     }
                 }
                 Err(_) => {
+                    if step.required_mcp_transports.is_empty() {
+                        issues.push(PreflightIssue {
+                            level: PreflightLevel::Error,
+                            step: step.id.clone(),
+                            message: format!("unknown agent profile `{agent}`"),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(fb) = step.fallback_agent.as_deref() {
+            match resolve(profiles, fb) {
+                Ok(prof) => {
+                    let bin = prof
+                        .acp
+                        .as_ref()
+                        .and_then(|a| a.binary.as_deref())
+                        .filter(|b| !b.is_empty())
+                        .or_else(|| prof.launch.split_whitespace().next())
+                        .unwrap_or("");
+                    let found = bin.is_empty() || bin == "sh" || bin_found(bin);
+                    let detected_ver = if found && !bin.is_empty() && bin != "sh" {
+                        prof.acp
+                            .as_ref()
+                            .and_then(|a| a.min_cli_version.as_deref())
+                            .and_then(|_| version_of(bin))
+                    } else {
+                        None
+                    };
+                    match check_profile_readiness(
+                        &prof,
+                        found,
+                        detected_ver.as_deref(),
+                        &env_present,
+                    ) {
+                        ProfileReadiness::Ready => {}
+                        ProfileReadiness::NotInstalled(missing) => {
+                            issues.push(PreflightIssue {
+                                level: PreflightLevel::Warning,
+                                step: step.id.clone(),
+                                message: format!(
+                                    "fallback client binary `{missing}` not found in PATH"
+                                ),
+                            });
+                        }
+                        ProfileReadiness::OutdatedCli { found, min } => {
+                            issues.push(PreflightIssue {
+                                level: PreflightLevel::Error,
+                                step: step.id.clone(),
+                                message: format!(
+                                    "Outdated fallback CLI `{bin}` ({found}); requires >= {min}"
+                                ),
+                            });
+                        }
+                        ProfileReadiness::LoginNeeded(hint) => {
+                            issues.push(PreflightIssue {
+                                level: PreflightLevel::Warning,
+                                step: step.id.clone(),
+                                message: format!("Login needed for fallback `{fb}` ({hint})"),
+                            });
+                        }
+                    }
+                }
+                Err(_) if step.required_mcp_transports.is_empty() => {
                     issues.push(PreflightIssue {
                         level: PreflightLevel::Error,
                         step: step.id.clone(),
-                        message: format!("unknown agent profile `{agent}`"),
+                        message: format!("unknown fallback agent profile `{fb}`"),
                     });
                 }
+                Err(_) => {}
             }
         }
 
@@ -540,5 +668,71 @@ required_mcp_transports = ["stdio"]
         assert!(issues.iter().any(|i| i.step == "cln"
             && i.level == PreflightLevel::Warning
             && i.message.contains("Login needed")));
+    }
+
+    #[test]
+    fn check_mcp_transports_checks_primary_fallback_and_skips_remote() {
+        let mut drop_prof = Profile::builtin("claude").unwrap();
+        drop_prof.name = "dropper".into();
+        drop_prof.acp = Some(crate::acp::AcpProfileCfg {
+            drops_mcp_servers: true,
+            ..Default::default()
+        });
+
+        let mut stdio_only = Profile::builtin("claude").unwrap();
+        stdio_only.name = "stdio-only".into();
+        stdio_only.acp = Some(crate::acp::AcpProfileCfg {
+            supported_mcp_transports: Some(vec!["stdio".into()]),
+            ..Default::default()
+        });
+
+        let mut full = Profile::builtin("claude").unwrap();
+        full.name = "full-mcp".into();
+        full.acp = Some(crate::acp::AcpProfileCfg {
+            supported_mcp_transports: Some(vec!["stdio".into(), "http".into()]),
+            ..Default::default()
+        });
+
+        let profiles = vec![drop_prof, stdio_only, full];
+        let p = super::super::spec::parse_with_profiles(
+            r#"
+name = "mcp"
+[[step]]
+id = "ok"
+agent = "full-mcp"
+fallback_agent = "full-mcp"
+required_mcp_transports = ["stdio", "http"]
+
+[[step]]
+id = "drop"
+agent = "dropper"
+required_mcp_transports = ["stdio"]
+
+[[step]]
+id = "fb-bad"
+agent = "full-mcp"
+fallback_agent = "stdio-only"
+required_mcp_transports = ["http"]
+
+[[step]]
+id = "remote"
+agent = "dropper"
+node = "gpu"
+required_mcp_transports = ["http"]
+"#,
+            &[],
+            &profiles,
+        )
+        .unwrap();
+
+        let issues = check_mcp_transports(&p, &[], &profiles);
+        assert!(!issues.iter().any(|i| i.step == "ok"), "{issues:?}");
+        assert!(!issues.iter().any(|i| i.step == "remote"), "{issues:?}");
+        assert!(issues
+            .iter()
+            .any(|i| i.step == "drop" && i.message.contains("drops mcpServers")));
+        assert!(issues.iter().any(|i| i.step == "fb-bad"
+            && i.message.contains("stdio-only")
+            && i.message.contains("http")));
     }
 }

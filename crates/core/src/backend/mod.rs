@@ -407,6 +407,46 @@ pub(crate) fn format_default_cmd_suffix(
     out
 }
 
+/// Parses a canonical `protoagent_acp_v1` `turn_end` event line into a [`StepResult`].
+pub(super) fn parse_canonical_step_result(line: &str) -> Option<StepResult> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let env: protoagent_protocol::events::CanonicalEnvelope = serde_json::from_str(trimmed).ok()?;
+    if env.proto != "acp" {
+        return None;
+    }
+    match env.event {
+        protoagent_protocol::events::CanonicalEvent::TurnEnd {
+            stop_reason,
+            error,
+            error_kind,
+            usage,
+        } => {
+            let is_error = error.is_some()
+                || error_kind.is_some()
+                || matches!(
+                    stop_reason.as_str(),
+                    "error"
+                        | "auth_required"
+                        | "mcp_unsupported"
+                        | "loop_aborted"
+                        | "budget_exceeded"
+                );
+            Some(StepResult {
+                subtype: stop_reason,
+                is_error,
+                cost_usd: usage.and_then(|u| u.cost_usd).unwrap_or(0.0),
+                turns: 1,
+                secs: 0,
+                denials: 0,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Returns sorted regular files under `dir`, recursively (skipping symlinks).
 pub(crate) fn walk_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();

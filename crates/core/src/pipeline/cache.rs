@@ -34,6 +34,10 @@ struct KeyInput<'a> {
     id: &'a str,
     kind: &'a StepKind,
     model: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_intent: Option<crate::acp::ModelIntent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<crate::acp::EffortTier>,
     verdict: bool,
     headless: bool,
     sandbox: Option<bool>,
@@ -74,6 +78,8 @@ impl CacheKey {
             id: &s.id,
             kind: &s.kind,
             model: s.model.as_deref(),
+            model_intent: s.model_intent,
+            effort: s.effort,
             verdict: s.verdict,
             headless: s.headless,
             sandbox: s.sandbox,

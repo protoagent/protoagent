@@ -512,7 +512,7 @@ pub fn filter_merged_findings<'a>(
 mod tests {
     use super::*;
     use protoagent_core::pipeline::verdict::Verdict;
-    use protoagent_core::pipeline::{RunState, StepRun, StepState};
+    use protoagent_core::pipeline::{RunState, StepRun};
 
     #[test]
     fn all_presets_parse_cleanly() {
@@ -547,30 +547,14 @@ mod tests {
     fn audit_run() -> Run {
         let pipeline =
             parse(&PipelinePreset::ParallelAuditAndFix.to_toml("audit"), &[]).expect("parse");
-        let mut steps: Vec<StepRun> = pipeline
-            .steps
-            .iter()
-            .map(|_| StepRun {
-                attempt: 0,
-                state: StepState::Pending,
-                prev_assignment: None,
-                pending_input: None,
-                has_handoff: None,
-                waiting_since: String::new(),
-                tree: String::new(),
-                skipped: false,
-                verdict: None,
-                spend: Default::default(),
-                last_feedback_hash: String::new(),
-                unverified: vec![],
-            })
-            .collect();
+        let mut steps: Vec<StepRun> = vec![StepRun::default(); pipeline.steps.len()];
         steps[1].verdict = Some(Verdict {
             ok: false,
             findings: vec![
                 "src/lib.rs:42 missing check".into(),
                 "src/a.rs:1 claude nit".into(),
             ],
+            deliverables: vec![],
         });
         steps[2].verdict = Some(Verdict {
             ok: false,
@@ -578,6 +562,7 @@ mod tests {
                 "src/lib.rs:44 bounds issue".into(),
                 "src/b.rs:5 codex nit".into(),
             ],
+            deliverables: vec![],
         });
         Run {
             v: 1,

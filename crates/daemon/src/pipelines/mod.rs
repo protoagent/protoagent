@@ -16,7 +16,7 @@ use crate::manager::Manager;
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 pub(crate) use engine::over;
 use engine::Engine;
-use protoagent_core::pipeline::{self, trust, Event, Run, RunState, StepKind, StepRun, StepState};
+use protoagent_core::pipeline::{self, trust, Event, Run, RunState, StepKind, StepRun};
 use protoagent_core::store::{new_id, Store};
 use protoagent_protocol::{now_rfc3339, RunVerb};
 use std::path::{Path, PathBuf};
@@ -122,7 +122,8 @@ impl Manager {
     pub fn pipelines(&self, workdir: &str) -> anyhow::Result<serde_json::Value> {
         let wd = canonical(&self.reg.home, workdir)?;
         let roles = protoagent_core::roles::load(&wd.to_string_lossy());
-        let list: Vec<_> = pipeline::list(&wd, &roles)
+        let (profiles, _) = protoagent_core::profiles::load_all(&self.reg.home, Some(&wd));
+        let list: Vec<_> = pipeline::list_with_profiles(&wd, &roles, &profiles)
             .into_iter()
             .map(|(name, r)| match r {
                 Ok(p) => serde_json::json!({ "name": name, "pipeline": p }),
@@ -136,8 +137,10 @@ impl Manager {
     /// confirmed it.
     pub(crate) fn pipeline_ready(&self, workdir: &Path, name: &str) -> anyhow::Result<()> {
         let roles = protoagent_core::roles::load(&workdir.to_string_lossy());
+        let wd_buf = workdir.to_path_buf();
+        let (profiles, _) = protoagent_core::profiles::load_all(&self.reg.home, Some(&wd_buf));
         let snap = trust::snapshot(workdir, name)?;
-        pipeline::parse(&snap.toml, &roles)?;
+        pipeline::parse_with_profiles(&snap.toml, &roles, &profiles)?;
         anyhow::ensure!(
             trust::trusted(&self.reg.home, &snap),
             "pipeline \"{name}\" is not trusted"
@@ -161,13 +164,25 @@ impl Manager {
         let wd = canonical(&self.reg.home, workdir)?;
         let wds = wd.to_string_lossy().to_string();
         let roles = protoagent_core::roles::load(&wds);
+        let (profiles, _) = protoagent_core::profiles::load_all(&self.reg.home, Some(&wd));
         let snap = trust::snapshot(&wd, name)?;
-        let spec = pipeline::parse(&snap.toml, &roles)?;
+        let spec = pipeline::parse_with_profiles(&snap.toml, &roles, &profiles)?;
         if trust {
             trust::trust(&self.reg.home, &snap)?;
         } else if !trust::trusted(&self.reg.home, &snap) {
             return Err(Untrusted(untrusted_text(name, &spec, &snap)).into());
         }
+        let mcp_errors: Vec<String> =
+            pipeline::preflight::check_mcp_transports(&spec, &roles, &profiles)
+                .into_iter()
+                .filter(|i| i.level == pipeline::preflight::PreflightLevel::Error)
+                .map(|i| format!("step `{}`: {}", i.step, i.message))
+                .collect();
+        anyhow::ensure!(
+            mcp_errors.is_empty(),
+            "pipeline \"{name}\" MCP transport check failed:\n  {}",
+            mcp_errors.join("\n  ")
+        );
         let created_at = now_rfc3339();
         let mut history = Vec::new();
         if !spec.worktree {
@@ -209,23 +224,7 @@ impl Manager {
             v: 1,
             id,
             roles: pipeline::resolve_roles(&spec, &roles),
-            steps: vec![
-                StepRun {
-                    attempt: 0,
-                    state: StepState::Pending,
-                    pending_input: None,
-                    prev_assignment: None,
-                    has_handoff: None,
-                    waiting_since: String::new(),
-                    tree: String::new(),
-                    skipped: false,
-                    verdict: None,
-                    spend: Default::default(),
-                    last_feedback_hash: String::new(),
-                    unverified: vec![],
-                };
-                spec.steps.len()
-            ],
+            steps: vec![StepRun::default(); spec.steps.len()],
             pipeline: spec,
             workdir: wds,
             worktree: String::new(),
@@ -325,6 +324,7 @@ impl Manager {
                 let v = protoagent_core::pipeline::verdict::Verdict {
                     ok: hv.ok,
                     findings: hv.findings,
+                    deliverables: hv.deliverables,
                 };
                 protoagent_core::pipeline::verdict::validate(&v)?;
                 Some(v)

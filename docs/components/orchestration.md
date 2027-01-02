@@ -88,6 +88,29 @@ pipelines; session env — `PROTOAGENT_SESSION`, `PROTOAGENT_HOME`.
   adds `AcpProfileCfg::intents` (`ModelIntentMap`) and `drops_mcp_servers` for upcoming pipeline
   cost tracking, error reactions, permission policy, and cross-agent handoffs (Wave 0B+).
 
+**AI pipeline governors & error reactions (Wave 3B):**
+- **Concurrency governor:** optional `max_concurrent_agents` in pipeline TOML (`Pipeline`) and
+  `<home>/config.toml` (top-level or `[pipeline]`, rejecting `0`); the stricter limit caps active
+  local agent steps (`StepState::Running` and in-flight `OpenStep`, never `Done`) via a FIFO wait
+  queue without throttling shell, gate, or remote steps.
+- **MCP transport fail-fast:** `required_mcp_transports` (allowlist: `stdio`, `http`, `sse`) is
+  validated at preflight and `run_start` (failing before creating `run_dir` when a primary or
+  `fallback_agent` profile has `drops_mcp_servers` or omits a required transport), and again
+  post-`initialize` inside `AcpDriver` (`mcpCapabilities`, blocking with `ProtocolFatal`).
+- **Portable model/effort intents:** optional `model_intent` (`fast` | `balanced` | `deep`) and
+  `effort` (`low` | `medium` | `high` | `max`) resolve via `AcpProfileCfg::intents` without
+  overriding explicit `--model`/`--effort`/`-c model_reasoning_effort=` flags.
+- **`TurnErrorKind` reactions (headless steps):** `RateLimit` retries up to 3 times with bounded
+  backoff (`retry_after`) before pausing; `ProviderOverloaded` switches to `fallback_agent` or
+  `fallback_model` (in-place `SetModel` when alive, fresh restart when stopped) or pauses;
+  `ContextOverflow` triggers `session/compact` when supported, else writes `context-<step>.md`
+  (`PortableHandoff`) and restarts fresh; `LoopAborted`, `BudgetExceeded`, `Auth`, and
+  `ProtocolFatal` pause immediately bypassing `on_fail`; `ToolFailure` follows `on_fail`.
+- **Cross-agent `PortableHandoff` & deliverables:** `context = "handoff:<step>"` (with optional
+  `handoff_max_bytes`, default 16 KiB) writes `portable-handoff-<step>.md` from canonical logs
+  (stripping `ThoughtDelta`) and overrides `{handoff}`. `verdict.rs` / `HandoffVerdict` accept
+  optional validated `deliverables` (up to 32 entries) alongside `ok`/`reject` + findings.
+
 **Decisions:**
 1. **Context is passed via artifacts, not history.** The handoff file remains the primary channel
    (as in Claude Code agent teams: a teammate does not inherit the lead's history). Conversation fork is

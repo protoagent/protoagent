@@ -67,6 +67,7 @@ impl Manager {
         let mut ctl_sock: Option<std::path::PathBuf> = None;
         let mut read_only_workdir = false;
         let mut step_max_usd: Option<f64> = None;
+        let mut step_required_mcp_transports: Vec<String> = Vec::new();
         let user_home = std::env::var_os("HOME")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| self.reg.home.clone());
@@ -128,6 +129,8 @@ impl Manager {
                             .position(|s| s.state.assignment() == Some(a.id.as_str()))
                     }?;
                     read_only_workdir = r.pipeline.steps[idx].parallel.is_some();
+                    step_required_mcp_transports =
+                        r.pipeline.steps[idx].required_mcp_transports.clone();
                     r.steps.get(idx).map(|s| s.attempt)
                 })
                 .unwrap_or(0);
@@ -414,6 +417,7 @@ impl Manager {
                     local_epoch: 0,
                     bypass,
                     read_only_workdir,
+                    required_mcp_transports: step_required_mcp_transports,
                     now_ms: crate::driver_runtime::now_unix_ms(),
                 };
                 let policy_ctx = protoagent_core::policy::PolicyContext {

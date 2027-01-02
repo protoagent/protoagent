@@ -1,8 +1,9 @@
 //! Structured review verdicts (`V4` in `docs/components/verification.md`): strict validation
 //! for both CLI flags (`--verdict`/`--finding`) and structured JSON findings files in `run_dir`.
 
+use protoagent_protocol::HandoffDeliverable as Deliverable;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Component, Path};
 
 /// Maximum number of findings allowed on a single verdict.
 pub const MAX_FINDINGS: usize = 50;
@@ -10,6 +11,12 @@ pub const MAX_FINDINGS: usize = 50;
 pub const MAX_FINDING_BYTES: usize = 2048;
 /// Maximum byte size accepted for a findings file.
 pub const MAX_FINDINGS_FILE_BYTES: u64 = 128 * 1024;
+/// Maximum number of structured deliverables allowed on a single verdict.
+pub const MAX_DELIVERABLES: usize = 32;
+/// Maximum UTF-8 byte length of a deliverable `path` or `summary` field.
+pub const MAX_DELIVERABLE_FIELD_BYTES: usize = 2048;
+/// Maximum UTF-8 byte length of a deliverable `label` field.
+pub const MAX_DELIVERABLE_LABEL_BYTES: usize = 256;
 
 /// Validated verdict recorded on a pipeline step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +25,8 @@ pub struct Verdict {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub findings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deliverables: Vec<Deliverable>,
 }
 
 impl Verdict {
@@ -188,6 +197,8 @@ pub struct FindingsFile {
     pub verdict: Option<String>,
     #[serde(default)]
     pub findings: Vec<RawFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deliverables: Vec<Deliverable>,
 }
 
 /// Why a verdict input was rejected.
@@ -221,6 +232,10 @@ pub enum VerdictError {
     MissingVerdict,
     #[error("conflicting verdicts: CLI `--verdict {cli}` != file `verdict: {file}`")]
     ConflictingVerdict { cli: String, file: String },
+    #[error("too many deliverables ({count} > max {max})")]
+    TooManyDeliverables { count: usize, max: usize },
+    #[error("deliverable #{index} is invalid: {reason}")]
+    InvalidDeliverable { index: usize, reason: String },
 }
 
 /// Parses strictly `"ok"` → `true` or `"reject"` → `false`.
@@ -257,6 +272,92 @@ pub fn validate(v: &Verdict) -> Result<(), VerdictError> {
                 max: MAX_FINDING_BYTES,
             });
         }
+    }
+    if v.deliverables.len() > MAX_DELIVERABLES {
+        return Err(VerdictError::TooManyDeliverables {
+            count: v.deliverables.len(),
+            max: MAX_DELIVERABLES,
+        });
+    }
+    for (i, d) in v.deliverables.iter().enumerate() {
+        validate_deliverable(i + 1, d)?;
+    }
+    Ok(())
+}
+
+fn validate_deliverable(index: usize, d: &Deliverable) -> Result<(), VerdictError> {
+    let invalid = |reason: String| VerdictError::InvalidDeliverable { index, reason };
+    let kind_ok = (1..=64).contains(&d.kind.len())
+        && d.kind
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+    if !kind_ok {
+        return Err(invalid(format!(
+            "kind `{}` must be 1..=64 bytes matching [a-z0-9_-]+",
+            d.kind
+        )));
+    }
+    let label = d.label.trim();
+    if label.is_empty() || d.label.len() > MAX_DELIVERABLE_LABEL_BYTES {
+        return Err(invalid(format!(
+            "label must be non-empty and at most {MAX_DELIVERABLE_LABEL_BYTES} bytes"
+        )));
+    }
+    if d.label.bytes().any(|b| b.is_ascii_control()) {
+        return Err(invalid("label must not contain control characters".into()));
+    }
+    let mut has_payload = false;
+    if let Some(ref path) = d.path {
+        if path.is_empty() || path.len() > MAX_DELIVERABLE_FIELD_BYTES {
+            return Err(invalid(format!(
+                "path must be non-empty and at most {MAX_DELIVERABLE_FIELD_BYTES} bytes"
+            )));
+        }
+        if path.contains('\0') {
+            return Err(invalid("path must not contain NUL bytes".into()));
+        }
+        let p = Path::new(path);
+        if p.is_absolute()
+            || p.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            return Err(invalid(format!(
+                "path `{path}` must be relative and must not contain `..`"
+            )));
+        }
+        has_payload = true;
+    }
+    if let Some(ref summary) = d.summary {
+        if summary.len() > MAX_DELIVERABLE_FIELD_BYTES {
+            return Err(invalid(format!(
+                "summary exceeds size limit ({} > max {MAX_DELIVERABLE_FIELD_BYTES} bytes)",
+                summary.len()
+            )));
+        }
+        if !summary.trim().is_empty() {
+            has_payload = true;
+        }
+    }
+    if let Some(ref sha) = d.sha256 {
+        let hex_ok = sha.len() == 64
+            && sha
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !hex_ok {
+            return Err(invalid(
+                "sha256 must be 64 lowercase hexadecimal characters".into(),
+            ));
+        }
+        has_payload = true;
+    }
+    if !has_payload {
+        return Err(invalid(
+            "deliverable must include at least one of path, non-empty summary, or sha256".into(),
+        ));
     }
     Ok(())
 }
@@ -341,11 +442,20 @@ pub fn from_inputs(
         (None, Some(b)) => b,
         (None, None) => return Err(VerdictError::MissingVerdict),
     };
-    let mut findings: Vec<String> = file
-        .map(|f| f.findings.into_iter().map(|r| r.to_line()).collect())
+    let (mut findings, deliverables): (Vec<String>, Vec<Deliverable>) = file
+        .map(|f| {
+            (
+                f.findings.into_iter().map(|r| r.to_line()).collect(),
+                f.deliverables,
+            )
+        })
         .unwrap_or_default();
     findings.extend(cli_findings.iter().cloned());
-    let verdict = Verdict { ok, findings };
+    let verdict = Verdict {
+        ok,
+        findings,
+        deliverables,
+    };
     validate(&verdict)?;
     Ok(verdict)
 }
@@ -507,5 +617,106 @@ mod tests {
         assert_eq!(merged[0].found_by.len(), 2);
         assert!(!merged[1].consensus);
         assert!(!merged[2].consensus);
+    }
+
+    #[test]
+    fn verdict_deliverables_legacy_roundtrip_and_strict_validation() {
+        let legacy: Verdict = serde_json::from_str(r#"{"ok":true}"#).unwrap();
+        assert!(legacy.ok && legacy.findings.is_empty() && legacy.deliverables.is_empty());
+
+        let dir = std::env::temp_dir().join(format!("pa-verdict-deliv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fp = dir.join("findings.json");
+        std::fs::write(
+            &fp,
+            serde_json::to_vec(&serde_json::json!({
+                "verdict": "ok",
+                "deliverables": [{
+                    "kind": "report",
+                    "label": "Audit summary",
+                    "path": "docs/audit.md",
+                    "summary": "No blockers",
+                    "sha256": "a".repeat(64)
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let v = from_inputs(Some("ok"), &[], Some((&fp, Some(&dir)))).unwrap();
+        assert_eq!(v.deliverables.len(), 1);
+        assert_eq!(v.deliverables[0].kind, "report");
+
+        // Unknown field inside deliverable is rejected by deny_unknown_fields.
+        let bad_fp = dir.join("bad.json");
+        std::fs::write(
+            &bad_fp,
+            r#"{"verdict":"ok","deliverables":[{"kind":"report","label":"x","summary":"ok","extra":1}]}"#,
+        )
+        .unwrap();
+        assert!(load_findings_file(&bad_fp, Some(&dir)).is_err());
+
+        let good = || Deliverable {
+            kind: "patch".into(),
+            label: "Diff".into(),
+            path: Some("src/lib.rs".into()),
+            summary: None,
+            sha256: None,
+        };
+        assert!(validate(&Verdict {
+            ok: true,
+            findings: vec![],
+            deliverables: vec![good(); MAX_DELIVERABLES + 1],
+        })
+        .is_err());
+        let bad_cases = [
+            Deliverable {
+                kind: "Bad Kind".into(),
+                ..good()
+            },
+            Deliverable {
+                label: "bad\nlabel".into(),
+                ..good()
+            },
+            Deliverable {
+                label: "   ".into(),
+                ..good()
+            },
+            Deliverable {
+                path: Some("/etc/passwd".into()),
+                ..good()
+            },
+            Deliverable {
+                path: Some("../escape".into()),
+                ..good()
+            },
+            Deliverable {
+                path: Some("a\0b".into()),
+                ..good()
+            },
+            Deliverable {
+                sha256: Some("ZZZZ".into()),
+                path: None,
+                ..good()
+            },
+            Deliverable {
+                path: None,
+                summary: Some("  ".into()),
+                sha256: None,
+                ..good()
+            },
+        ];
+        for d in bad_cases {
+            assert!(
+                validate(&Verdict {
+                    ok: true,
+                    findings: vec![],
+                    deliverables: vec![d.clone()],
+                })
+                .is_err(),
+                "expected invalid deliverable: {d:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

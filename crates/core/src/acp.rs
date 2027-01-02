@@ -53,6 +53,48 @@ impl AcpAuthMatcher {
     }
 }
 
+/// Portable model capability tier used in pipeline step specs and mapped via [`ModelIntentMap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelIntent {
+    Fast,
+    Balanced,
+    Deep,
+}
+
+impl ModelIntent {
+    /// Canonical lowercase key used in TOML and [`ModelIntentMap::models`].
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::Deep => "deep",
+        }
+    }
+}
+
+/// Portable reasoning-effort tier used in pipeline step specs and mapped via [`ModelIntentMap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffortTier {
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+impl EffortTier {
+    /// Canonical lowercase key used in TOML and [`ModelIntentMap::efforts`].
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+}
+
 /// Optional per-profile mapping from portable model/effort intents to vendor option values.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelIntentMap {
@@ -60,6 +102,30 @@ pub struct ModelIntentMap {
     pub models: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub efforts: BTreeMap<String, String>,
+}
+
+impl ModelIntentMap {
+    /// Resolves a portable [`ModelIntent`] to a vendor model identifier, if mapped.
+    pub fn resolve_model(&self, intent: ModelIntent) -> Option<&str> {
+        self.models
+            .get(intent.as_str())
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Resolves a portable [`EffortTier`] only when explicitly mapped in this profile.
+    pub fn resolve_effort_mapped(&self, tier: EffortTier) -> Option<&str> {
+        self.efforts
+            .get(tier.as_str())
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Resolves a portable [`EffortTier`], falling back to the canonical tier name.
+    pub fn resolve_effort(&self, tier: EffortTier) -> &str {
+        self.resolve_effort_mapped(tier)
+            .unwrap_or_else(|| tier.as_str())
+    }
 }
 
 fn default_acp_transport() -> HeadlessTransport {
@@ -103,6 +169,9 @@ pub struct AcpProfileCfg {
     /// True for CLIs that silently drop `mcpServers` in `session/new` (e.g. Cline 3.0.77).
     #[serde(default)]
     pub drops_mcp_servers: bool,
+    /// Optional explicit allowlist of supported MCP transports (e.g. `["stdio", "http"]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_mcp_transports: Option<Vec<String>>,
     /// Optional minimum CLI version required for ACP support (e.g. `"2026.12"` for `cursor-agent`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_cli_version: Option<String>,
@@ -125,6 +194,7 @@ impl Default for AcpProfileCfg {
             enable_terminal_callbacks: false,
             intents: ModelIntentMap::default(),
             drops_mcp_servers: false,
+            supported_mcp_transports: None,
             min_cli_version: None,
         }
     }
@@ -218,6 +288,7 @@ pub fn normalize_capabilities(init_result: &Value) -> SessionCapabilities {
 
     let session_caps = get_obj("sessionCapabilities", "session_capabilities");
     let prompt_caps = get_obj("promptCapabilities", "prompt_capabilities");
+    let mcp_caps = get_obj("mcpCapabilities", "mcp_capabilities");
 
     let can_resume =
         session_caps["resume"].is_object() || session_caps["resume"].as_bool() == Some(true);
@@ -244,6 +315,8 @@ pub fn normalize_capabilities(init_result: &Value) -> SessionCapabilities {
         supports_subagents,
         has_approval_gate: true,
         can_compact,
+        mcp_http: get_bool(mcp_caps, "http", "http"),
+        mcp_sse: get_bool(mcp_caps, "sse", "sse"),
     }
 }
 

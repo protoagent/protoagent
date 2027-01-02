@@ -26,6 +26,12 @@ fn step(id: &str, kind: StepKind) -> Step {
         parallel: None,
         join: protoagent_core::pipeline::JoinPolicy::Collect,
         model: None,
+        model_intent: None,
+        effort: None,
+        fallback_agent: None,
+        fallback_model: None,
+        context: None,
+        handoff_max_bytes: None,
         cacheable: false,
         holdout_dir: None,
         node: None,
@@ -75,6 +81,7 @@ fn new_run(steps: Vec<Step>) -> Run {
             worktree: false,
             max_minutes: 240,
             max_usd: None,
+            max_concurrent_agents: None,
             steps,
         },
         roles: vec![],
@@ -85,23 +92,7 @@ fn new_run(steps: Vec<Step>) -> Run {
         tree: String::new(),
         state: RunState::Running,
         cursor: 0,
-        steps: vec![
-            StepRun {
-                attempt: 0,
-                state: StepState::Pending,
-                pending_input: None,
-                prev_assignment: None,
-                has_handoff: None,
-                waiting_since: String::new(),
-                tree: String::new(),
-                skipped: false,
-                verdict: None,
-                spend: Default::default(),
-                last_feedback_hash: String::new(),
-                unverified: vec![],
-            };
-            n
-        ],
+        steps: vec![StepRun::default(); n],
         history: vec![],
         created_at: T0.into(),
         now: String::new(),
@@ -179,6 +170,9 @@ fn kinds(acts: &[Action]) -> Vec<&'static str> {
             Action::Stop { .. } => "stop",
             Action::WriteFeedback { .. } => "feedback",
             Action::Notify(_) => "notify",
+            Action::Compact { .. } => "compact",
+            Action::SetModel { .. } => "set_model",
+            Action::WritePortableHandoff { .. } => "portable_handoff",
         })
         .collect()
 }
@@ -897,6 +891,7 @@ fn steps_after_the_loop_target_are_told_to_run_again() {
         verdict: Verdict {
             ok: false,
             findings: vec!["x.rs:10 unwrap".into()],
+            deliverables: vec![],
         },
     };
     let (r, _) = next(&r, &rejected);
@@ -1386,6 +1381,7 @@ fn verdict_step_enforces_verdict_and_routes_findings_to_feedback() {
         verdict: Verdict {
             ok: false,
             findings: vec!["x.rs:10 unwrap".into(), "missing test".into()],
+            deliverables: vec![],
         },
     };
     let (r2, _) = next(&r2, &rej_ev);
@@ -1408,6 +1404,7 @@ fn verdict_step_enforces_verdict_and_routes_findings_to_feedback() {
         verdict: Verdict {
             ok: true,
             findings: vec![],
+            deliverables: vec![],
         },
     };
     let (r3, _) = next(&r3, &ok_ev);
@@ -1479,6 +1476,12 @@ fn parallel_group_fans_out_waits_for_join_and_aggregates_handoffs_and_findings()
         parallel: None,
         join: protoagent_core::pipeline::JoinPolicy::Collect,
         model: Some("opus".into()),
+        model_intent: None,
+        effort: None,
+        fallback_agent: None,
+        fallback_model: None,
+        context: None,
+        handoff_max_bytes: None,
         cacheable: false,
         holdout_dir: None,
         node: None,
@@ -1528,6 +1531,7 @@ fn parallel_group_fans_out_waits_for_join_and_aggregates_handoffs_and_findings()
             verdict: protoagent_core::pipeline::verdict::Verdict {
                 ok: false,
                 findings: vec!["b.rs:20 codex issue".into()],
+                deliverables: vec![],
             },
         },
     );
@@ -1546,6 +1550,7 @@ fn parallel_group_fans_out_waits_for_join_and_aggregates_handoffs_and_findings()
             verdict: protoagent_core::pipeline::verdict::Verdict {
                 ok: false,
                 findings: vec!["a.rs:10 claude issue".into()],
+                deliverables: vec![],
             },
         },
     );
@@ -2259,6 +2264,7 @@ fn cache_hit_closes_a_pending_step_and_advances() {
         verdict: Some(Verdict {
             ok: true,
             findings: vec![],
+            deliverables: vec![],
         }),
         unverified: vec![],
     };
@@ -2309,6 +2315,7 @@ fn reject(finding: &str) -> Event {
         verdict: protoagent_core::pipeline::verdict::Verdict {
             ok: false,
             findings: vec![finding.into()],
+            deliverables: vec![],
         },
     }
 }
@@ -2499,6 +2506,7 @@ fn retry_blocked_when_tree_unchanged_after_verdict_reject() {
         verdict: protoagent_core::pipeline::verdict::Verdict {
             ok: false,
             findings: vec!["policy.rs:10 bypass".into()],
+            deliverables: vec![],
         },
     };
     let (r, _) = next(&r, &rej_ev);
@@ -2523,4 +2531,494 @@ fn retry_blocked_when_tree_unchanged_after_verdict_reject() {
             .any(|act| matches!(act, Action::OpenStep { step: 1, .. })),
         "expected OpenStep for retry, got {acts:?}"
     );
+}
+
+fn turn_err(
+    i: usize,
+    kind: protoagent_protocol::events::TurnErrorKind,
+    message: &str,
+    can_compact: bool,
+    session_alive: bool,
+) -> Event {
+    Event::TurnError {
+        assignment: a(i),
+        kind,
+        message: message.into(),
+        can_compact,
+        session_alive,
+    }
+}
+
+#[test]
+fn turn_error_rate_limit_retries_with_backoff_then_pauses_bypassing_on_fail() {
+    use protoagent_protocol::events::TurnErrorKind;
+    let r = new_run(vec![agent("plan"), on_fail(agent("impl"), "plan", 3)]);
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, _) = drive(&r, handoff(0));
+    let (r, _) = next(&r, &Event::Now(T0.into()));
+
+    // First rate limit: retry 1 with 12s Retry-After backoff.
+    let (r, _) = next(
+        &r,
+        &turn_err(
+            1,
+            TurnErrorKind::RateLimit {
+                retry_after_ms: Some(12_000),
+            },
+            "429",
+            false,
+            true,
+        ),
+    );
+    assert_eq!(r.state, RunState::Running);
+    assert_eq!(r.steps[1].rate_limit_retries, 1);
+    assert_eq!(r.steps[1].retry_after, "2026-11-05T10:00:12Z");
+    assert!(r.steps[1].pending_input.is_some());
+
+    // Idle session before backoff elapsed must NOT deliver pending_input yet.
+    let (r, acts) = next(
+        &r,
+        &Event::Session {
+            assignment: a(1),
+            alive: true,
+            idle: true,
+            waiting: false,
+            exit_code: None,
+        },
+    );
+    assert!(acts.is_empty(), "must wait for retry_after: {acts:?}");
+
+    // Advance clock past retry_after -> Input delivered and retry_after cleared.
+    let (r, _) = next(&r, &Event::Now("2026-11-05T10:00:12Z".into()));
+    let (r, acts) = next(
+        &r,
+        &Event::Session {
+            assignment: a(1),
+            alive: true,
+            idle: true,
+            waiting: false,
+            exit_code: None,
+        },
+    );
+    assert_eq!(kinds(&acts), ["input"]);
+    assert!(r.steps[1].retry_after.is_empty());
+
+    // Retries 2 and 3 still allowed; 4th pauses bypassing on_fail.
+    let (r, _) = next(
+        &r,
+        &turn_err(
+            1,
+            TurnErrorKind::RateLimit {
+                retry_after_ms: None,
+            },
+            "429",
+            false,
+            true,
+        ),
+    );
+    assert_eq!(r.steps[1].rate_limit_retries, 2);
+    let (r, _) = next(
+        &r,
+        &turn_err(
+            1,
+            TurnErrorKind::RateLimit {
+                retry_after_ms: None,
+            },
+            "429",
+            false,
+            true,
+        ),
+    );
+    assert_eq!(r.steps[1].rate_limit_retries, 3);
+    let (r, _) = next(
+        &r,
+        &turn_err(
+            1,
+            TurnErrorKind::RateLimit {
+                retry_after_ms: None,
+            },
+            "429",
+            false,
+            true,
+        ),
+    );
+    assert_eq!(r.state, RunState::Paused);
+    assert_eq!(r.cursor, 1, "must pause in place, bypassing on_fail");
+}
+
+#[test]
+fn turn_error_provider_overloaded_handles_fallback_agent_model_and_exhaustion() {
+    use protoagent_protocol::events::TurnErrorKind;
+    // fallback_agent restarts with unique_name=true (auto-disambiguated) and clears retry/pending state.
+    let mut s = on_fail(agent("impl"), "plan", 3);
+    s.fallback_agent = Some("codex".into());
+    s.fallback_model = Some("gpt-5".into());
+    let r = new_run(vec![agent("plan"), s]);
+    let (r, _) = drive(&r, Event::Recover);
+    let (mut r, _) = drive(&r, handoff(0));
+    r.steps[1].rate_limit_retries = 2;
+    r.steps[1].retry_after = "2026-11-05T10:05:00Z".into();
+    r.steps[1].pending_input = Some("stale".into());
+    let (r, acts) = next(
+        &r,
+        &turn_err(1, TurnErrorKind::ProviderOverloaded, "503", false, true),
+    );
+    assert!(r.steps[1].fallback_used);
+    assert_eq!(r.steps[1].rate_limit_retries, 0);
+    assert!(r.steps[1].retry_after.is_empty());
+    assert!(r.steps[1].pending_input.is_none());
+    let created = acts.iter().find_map(|x| match x {
+        Action::CreateStep { step: 1, spec } => Some(spec),
+        _ => None,
+    });
+    let spec = created.expect("CreateStep for fallback_agent");
+    assert_eq!(spec.agent, "codex");
+    assert!(spec.unique_name);
+
+    // Exhausted fallback pauses immediately bypassing on_fail.
+    let (mut running, _) = drive(&r, Event::Recover);
+    running.steps[1].state = running_state(1);
+    let (paused, _) = next(
+        &running,
+        &turn_err(1, TurnErrorKind::ProviderOverloaded, "503", false, true),
+    );
+    assert_eq!(paused.state, RunState::Paused);
+    assert_eq!(paused.cursor, 1);
+
+    // fallback_model alive -> Action::SetModel; dead -> fresh CreateStep clearing pending_input.
+    let mut m = agent("impl");
+    m.fallback_model = Some("sonnet".into());
+    let r2 = new_run(vec![m]);
+    let (r2, _) = drive(&r2, Event::Recover);
+    let (r2_alive, acts) = next(
+        &r2,
+        &turn_err(0, TurnErrorKind::ProviderOverloaded, "503", false, true),
+    );
+    assert!(r2_alive.steps[0].fallback_used);
+    assert!(acts
+        .iter()
+        .any(|x| matches!(x, Action::SetModel { model, .. } if model == "sonnet")));
+
+    let mut r2_dead = r2;
+    r2_dead.steps[0].pending_input = Some("stale".into());
+    r2_dead.steps[0].retry_after = "2026-11-05T10:05:00Z".into();
+    r2_dead.steps[0].rate_limit_retries = 2;
+    let (r2_dead, acts) = next(
+        &r2_dead,
+        &turn_err(0, TurnErrorKind::ProviderOverloaded, "503", false, false),
+    );
+    assert!(r2_dead.steps[0].pending_input.is_none());
+    assert!(r2_dead.steps[0].retry_after.is_empty());
+    assert_eq!(r2_dead.steps[0].rate_limit_retries, 0);
+    assert!(acts
+        .iter()
+        .any(|x| matches!(x, Action::CreateStep { step: 0, spec } if spec.unique_name)));
+}
+
+fn running_state(i: usize) -> StepState {
+    StepState::Running {
+        assignment: a(i),
+        since: T0.into(),
+    }
+}
+
+#[test]
+fn turn_error_context_overflow_compacts_or_writes_context_file_then_pauses() {
+    use protoagent_protocol::events::TurnErrorKind;
+    let r = new_run(vec![agent("impl")]);
+    let (r, _) = drive(&r, Event::Recover);
+
+    // can_compact + alive -> Action::Compact.
+    let (compacting, acts) = next(
+        &r,
+        &turn_err(0, TurnErrorKind::ContextOverflow, "too long", true, true),
+    );
+    assert!(compacting.steps[0].overflow_recovered);
+    assert!(acts.iter().any(|x| matches!(x, Action::Compact { .. })));
+
+    // Second overflow exhausts recovery and pauses.
+    let (paused, _) = next(
+        &compacting,
+        &turn_err(
+            0,
+            TurnErrorKind::ContextOverflow,
+            "still too long",
+            true,
+            true,
+        ),
+    );
+    assert_eq!(paused.state, RunState::Paused);
+
+    // Non-compactable -> WritePortableHandoff to context-<step>.md + fresh restart with hint.
+    let (restarted, acts) = next(
+        &r,
+        &turn_err(0, TurnErrorKind::ContextOverflow, "too long", false, true),
+    );
+    assert!(restarted.steps[0].overflow_recovered);
+    assert!(restarted.steps[0]
+        .context_file
+        .ends_with("/context-impl.md"));
+    assert!(acts.iter().any(|x| matches!(
+        x,
+        Action::WritePortableHandoff { dest, .. } if dest.ends_with("/context-impl.md")
+    )));
+    let spec = acts
+        .iter()
+        .find_map(|x| match x {
+            Action::CreateStep { step: 0, spec } => Some(spec),
+            _ => None,
+        })
+        .expect("CreateStep on overflow restart");
+    assert!(spec.unique_name);
+    assert!(spec.prompt.contains("context-impl.md"), "{}", spec.prompt);
+}
+
+#[test]
+fn turn_error_terminal_kinds_bypass_on_fail_tool_failure_loops_cancelled_noop_and_resets() {
+    use protoagent_protocol::events::TurnErrorKind;
+    let terminal = [
+        TurnErrorKind::LoopAborted,
+        TurnErrorKind::BudgetExceeded,
+        TurnErrorKind::Auth,
+        TurnErrorKind::ProtocolFatal,
+    ];
+    for kind in terminal {
+        let r = new_run(vec![agent("plan"), on_fail(agent("impl"), "plan", 3)]);
+        let (r, _) = drive(&r, Event::Recover);
+        let (r, _) = drive(&r, handoff(0));
+        let orig_assignment = r.steps[1].state.assignment().unwrap().to_string();
+        let (paused, acts) = next(&r, &turn_err(1, kind.clone(), "fatal", false, true));
+        assert_eq!(paused.state, RunState::Paused, "{kind:?}");
+        assert_eq!(paused.cursor, 1, "{kind:?} must bypass on_fail");
+        if kind == TurnErrorKind::ProtocolFatal {
+            assert!(
+                acts.iter().any(
+                    |a| matches!(a, Action::Stop { assignment } if assignment == &orig_assignment)
+                ),
+                "ProtocolFatal must stop the broken session: {acts:?}"
+            );
+            assert!(matches!(
+                &paused.steps[1].state,
+                StepState::Failed { assignment: Some(a), .. } if a == &orig_assignment
+            ));
+
+            // Retry must start a fresh assignment (not reopen the dying/blocked session).
+            let (retried, retry_acts) = next(&paused, &Event::Retry);
+            assert!(retry_acts
+                .iter()
+                .any(|a| matches!(a, Action::CreateStep { step: 1, .. })));
+            assert!(!retry_acts
+                .iter()
+                .any(|a| matches!(a, Action::OpenStep { step: 1, .. })));
+            assert!(retried.steps[1]
+                .replaced_assignments
+                .contains(&orig_assignment));
+            assert!(retried.steps[1].pending_input.is_none());
+
+            // Replay from ProtocolFatal must also start a fresh assignment.
+            let (replayed, replay_acts) = next(
+                &paused,
+                &Event::Replay {
+                    step: 1,
+                    feedback: String::new(),
+                    now: "2026-01-01T00:00:05Z".into(),
+                },
+            );
+            assert!(replay_acts.iter().any(
+                |a| matches!(a, Action::Stop { assignment } if assignment == &orig_assignment)
+            ));
+            assert!(replay_acts
+                .iter()
+                .any(|a| matches!(a, Action::CreateStep { step: 1, .. })));
+            assert!(!replay_acts
+                .iter()
+                .any(|a| matches!(a, Action::OpenStep { step: 1, .. })));
+            assert!(replayed.steps[1]
+                .replaced_assignments
+                .contains(&orig_assignment));
+            assert!(replayed.steps[1].pending_input.is_none());
+        }
+    }
+
+    // ToolFailure follows on_fail; Cancelled is a no-op.
+    let r = new_run(vec![agent("plan"), on_fail(agent("impl"), "plan", 3)]);
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, _) = drive(&r, handoff(0));
+    let (same, acts) = next(
+        &r,
+        &turn_err(1, TurnErrorKind::Cancelled, "cancelled", false, true),
+    );
+    assert_eq!(same, r);
+    assert!(acts.is_empty());
+    let (back, _) = next(
+        &r,
+        &turn_err(1, TurnErrorKind::ToolFailure, "tool boom", false, true),
+    );
+    assert_eq!(back.cursor, 0);
+
+    // Retry, Replay, and go_back_from reset all StepRun recovery latches.
+    let mut dirty = back;
+    dirty.state = RunState::Paused;
+    dirty.steps[0].state = StepState::Failed {
+        assignment: Some(a(0)),
+        reason: "x".into(),
+    };
+    dirty.steps[0].rate_limit_retries = 2;
+    dirty.steps[0].retry_after = "2026-11-05T10:05:00Z".into();
+    dirty.steps[0].fallback_used = true;
+    dirty.steps[0].overflow_recovered = true;
+    dirty.steps[0].context_file = "/tmp/context-plan.md".into();
+    let (retried, _) = next(&dirty, &Event::Retry);
+    assert_eq!(retried.steps[0].rate_limit_retries, 0);
+    assert!(retried.steps[0].retry_after.is_empty());
+    assert!(!retried.steps[0].fallback_used);
+    assert!(!retried.steps[0].overflow_recovered);
+    assert!(retried.steps[0].context_file.is_empty());
+
+    let (replayed, _) = next(
+        &dirty,
+        &Event::Replay {
+            step: 0,
+            feedback: String::new(),
+            now: T0.into(),
+        },
+    );
+    assert_eq!(replayed.steps[0].rate_limit_retries, 0);
+    assert!(!replayed.steps[0].fallback_used);
+    assert!(!replayed.steps[0].overflow_recovered);
+    assert!(replayed.steps[0].context_file.is_empty());
+
+    // context = "handoff:<target>" emits WritePortableHandoff and overrides {handoff}.
+    let mut s2 = agent("review");
+    s2.context = Some("handoff:plan".into());
+    s2.handoff_max_bytes = Some(512);
+    let r = new_run(vec![agent("plan"), s2]);
+    let (r, _) = drive(&r, Event::Recover);
+    let (_, acts) = drive(&r, handoff(0));
+    assert!(acts.iter().any(|x| matches!(
+        x,
+        Action::WritePortableHandoff {
+            step: 1,
+            from_step_id,
+            dest,
+            max_bytes: 512,
+            ..
+        } if from_step_id == "plan" && dest.ends_with("/portable-handoff-plan.md")
+    )));
+    let spec = acts
+        .iter()
+        .find_map(|x| match x {
+            Action::CreateStep { step: 1, spec } => Some(spec),
+            _ => None,
+        })
+        .expect("CreateStep for review");
+    assert!(
+        spec.prompt.contains("portable-handoff-plan.md"),
+        "{}",
+        spec.prompt
+    );
+}
+
+#[test]
+fn fallback_agent_drops_primary_args_persists_across_recover_and_overflow_reissues_write() {
+    use protoagent_protocol::events::TurnErrorKind;
+    // Role with vendor-specific Claude args switching to fallback_agent `codex`.
+    let mut s = Step {
+        id: "impl".into(),
+        kind: StepKind::Role {
+            role: "coder".into(),
+        },
+        ..agent("impl")
+    };
+    s.fallback_agent = Some("codex".into());
+    s.fallback_model = Some("gpt-5".into());
+    let mut r = new_run(vec![s]);
+    r.roles = vec![Role {
+        id: "coder".into(),
+        name: "coder".into(),
+        agent: "claude".into(),
+        args: vec![
+            "--model".into(),
+            "opus".into(),
+            "--permission-mode".into(),
+            "acceptEdits".into(),
+        ],
+        prompt: "Do work".into(),
+        ..Default::default()
+    }];
+    let (r, _) = drive(&r, Event::Recover);
+    let (r, acts) = next(
+        &r,
+        &turn_err(0, TurnErrorKind::ProviderOverloaded, "503", false, true),
+    );
+    assert_eq!(r.steps[0].active_agent.as_deref(), Some("codex"));
+    assert_eq!(r.steps[0].active_model.as_deref(), Some("gpt-5"));
+    let fb_spec = acts
+        .iter()
+        .find_map(|x| match x {
+            Action::CreateStep { step: 0, spec } => Some(spec),
+            _ => None,
+        })
+        .expect("CreateStep for fallback_agent");
+    assert_eq!(fb_spec.agent, "codex");
+    assert!(!fb_spec
+        .args
+        .iter()
+        .any(|a| a == "opus" || a == "--permission-mode"));
+    assert!(fb_spec.args.windows(2).any(|w| w == ["--model", "gpt-5"]));
+
+    // Recover while Pending keeps persisted fallback agent/model.
+    let (r_rec, acts) = next(&r, &Event::Recover);
+    let rec_spec = acts
+        .iter()
+        .find_map(|x| match x {
+            Action::CreateStep { step: 0, spec } => Some(spec),
+            _ => None,
+        })
+        .expect("CreateStep on Recover");
+    assert_eq!(rec_spec.agent, "codex");
+    assert!(rec_spec.args.windows(2).any(|w| w == ["--model", "gpt-5"]));
+
+    // ContextOverflow on the running fallback restarts using the fallback agent/model and
+    // persists context_source_assignment so Recover while Pending re-issues WritePortableHandoff.
+    let (r_run, _) = drive(&r_rec, Event::Recover);
+    let (r_ov, acts) = next(
+        &r_run,
+        &turn_err(0, TurnErrorKind::ContextOverflow, "too long", false, true),
+    );
+    assert_eq!(
+        r_ov.steps[0].context_source_assignment.as_deref(),
+        Some("a0")
+    );
+    let ov_spec = acts
+        .iter()
+        .find_map(|x| match x {
+            Action::CreateStep { step: 0, spec } => Some(spec),
+            _ => None,
+        })
+        .expect("CreateStep on overflow");
+    assert_eq!(ov_spec.agent, "codex");
+    assert!(ov_spec.args.windows(2).any(|w| w == ["--model", "gpt-5"]));
+
+    let (_, acts) = next(&r_ov, &Event::Recover);
+    assert!(
+        acts.iter().any(|x| matches!(
+            x,
+            Action::WritePortableHandoff {
+                step: 0,
+                from_assignment,
+                dest,
+                ..
+            } if from_assignment == "a0" && dest.ends_with("/context-impl.md")
+        )),
+        "expected WritePortableHandoff on Recover while Pending: {acts:?}"
+    );
+    let rec_ov_spec = acts
+        .iter()
+        .find_map(|x| match x {
+            Action::CreateStep { step: 0, spec } => Some(spec),
+            _ => None,
+        })
+        .expect("CreateStep on overflow Recover");
+    assert_eq!(rec_ov_spec.agent, "codex");
 }

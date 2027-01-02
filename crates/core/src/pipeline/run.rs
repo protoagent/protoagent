@@ -402,6 +402,66 @@ pub struct StepRun {
     /// checks the step passed without running them, from its `unverified-<step>.txt`
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unverified: Vec<String>,
+    /// bounded retry count consumed by `TurnErrorKind::RateLimit` reactions
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub rate_limit_retries: u32,
+    /// RFC 3339 timestamp until which a rate-limited retry waits before sending `pending_input`
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub retry_after: String,
+    /// true once a `ProviderOverloaded` fallback agent/model was consumed for this step attempt
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fallback_used: bool,
+    /// true once `ContextOverflow` recovery (compact or `PortableHandoff`) ran for this attempt
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overflow_recovered: bool,
+    /// path to the intra-step `context-<step>.md` portable handoff written on `ContextOverflow`
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub context_file: String,
+    /// assignment whose log feeds `context_file` if `Recover` must rewrite it while `Pending`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_source_assignment: Option<String>,
+    /// persisted fallback agent override active for this step attempt
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_agent: Option<String>,
+    /// persisted fallback model override active for this step attempt
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_model: Option<String>,
+    /// assignment ids intentionally replaced on fresh fallback/overflow restarts (never reused
+    /// as crash orphans, still deleted on `RunDelete`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaced_assignments: Vec<String>,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+impl Default for StepRun {
+    fn default() -> Self {
+        Self {
+            attempt: 0,
+            state: StepState::Pending,
+            pending_input: None,
+            prev_assignment: None,
+            has_handoff: None,
+            waiting_since: String::new(),
+            tree: String::new(),
+            skipped: false,
+            verdict: None,
+            spend: StepSpend::default(),
+            last_feedback_hash: String::new(),
+            unverified: Vec::new(),
+            rate_limit_retries: 0,
+            retry_after: String::new(),
+            fallback_used: false,
+            overflow_recovered: false,
+            context_file: String::new(),
+            context_source_assignment: None,
+            active_agent: None,
+            active_model: None,
+            replaced_assignments: Vec::new(),
+        }
+    }
 }
 
 /// Times are RFC 3339.

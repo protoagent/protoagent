@@ -407,6 +407,7 @@ fn handoff(
         Some(protoagent_protocol::HandoffVerdict {
             ok: v.ok,
             findings: v.findings,
+            deliverables: v.deliverables,
         })
     } else {
         None

@@ -18,6 +18,7 @@ pub mod unverified;
 pub mod verdict;
 pub mod waves;
 
+pub use crate::acp::{EffortTier, ModelIntent};
 pub use next::{
     group_range, hand_over, headless, next, render_prompt, run_dir, HEADLESS_CONTRACT,
     STEP_CONTRACT,
@@ -27,8 +28,9 @@ pub use run::{
     StepResult, StepRun, StepSpend, StepState, MAX_LINKS, MAX_LINK_KEY_BYTES, MAX_LINK_VALUE_BYTES,
 };
 pub use spec::{
-    duration_opt, list, mtimes, parse, resolve_roles, JoinPolicy, Pipeline, SpecError, Step,
-    StepKind,
+    duration_opt, list, list_with_profiles, load_node_config, mtimes, parse, parse_with_profiles,
+    resolve_roles, resolve_step_intent, JoinPolicy, NodePipelineConfig, Pipeline, SpecError, Step,
+    StepKind, ALLOWED_MCP_TRANSPORTS,
 };
 
 use protoagent_protocol::NewAssignment;
@@ -111,6 +113,14 @@ pub enum Event {
         assignment: String,
         items: Vec<String>,
     },
+    /// typed turn error reported by a driver-backed headless session
+    TurnError {
+        assignment: String,
+        kind: protoagent_protocol::events::TurnErrorKind,
+        message: String,
+        can_compact: bool,
+        session_alive: bool,
+    },
     /// the daemon restarted; re-issue what a crash may have lost
     Recover,
 }
@@ -146,4 +156,21 @@ pub enum Action {
     },
     /// a line for the daemon log; needs-me reads gates and pauses from the run itself
     Notify(String),
+    /// request context compaction on a running headless session
+    Compact {
+        assignment: String,
+    },
+    /// switch model on a running headless session (fallback on `ProviderOverloaded`)
+    SetModel {
+        assignment: String,
+        model: String,
+    },
+    /// build a bounded cross-agent `PortableHandoff` file (strips `ThoughtDelta`)
+    WritePortableHandoff {
+        step: usize,
+        from_assignment: String,
+        from_step_id: String,
+        dest: String,
+        max_bytes: usize,
+    },
 }

@@ -1,9 +1,109 @@
 //! Pipeline spec: the TOML a project keeps in `.protoagent/pipelines/<name>.toml`.
 
+use crate::acp::{EffortTier, ModelIntent};
+use crate::profiles::Profile;
 use crate::roles::Role;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};
 use std::time::Duration;
+
+/// Allowed MCP transport names accepted in `Step::required_mcp_transports`.
+pub const ALLOWED_MCP_TRANSPORTS: [&str; 3] = ["stdio", "http", "sse"];
+
+/// Node-level pipeline governor settings read from `<home>/config.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodePipelineConfig {
+    /// Maximum simultaneous local agent steps across all active runs on this node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_agents: Option<usize>,
+}
+
+/// Loads node-level pipeline governor configuration from `<home>/config.toml`.
+///
+/// Accepts either top-level `max_concurrent_agents` or `[pipeline].max_concurrent_agents`.
+/// Missing/malformed files fall back to defaults; `0` is rejected with a warning so it can
+/// never deadlock agent scheduling.
+pub fn load_node_config(home: &Path) -> NodePipelineConfig {
+    let path = home.join("config.toml");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return NodePipelineConfig::default();
+    };
+    let table: toml::Table = match text.parse() {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("[pipeline] ignoring malformed {}: {e}", path.display());
+            return NodePipelineConfig::default();
+        }
+    };
+    let raw = table
+        .get("pipeline")
+        .and_then(|v| v.get("max_concurrent_agents"))
+        .or_else(|| table.get("max_concurrent_agents"));
+    let max_concurrent_agents = match raw {
+        None => None,
+        Some(v) => match v.as_integer().and_then(|n| usize::try_from(n).ok()) {
+            Some(n) if n >= 1 => Some(n),
+            _ => {
+                eprintln!(
+                    "[pipeline] ignoring invalid max_concurrent_agents `{v}` in {} (expected integer >= 1)",
+                    path.display()
+                );
+                None
+            }
+        },
+    };
+    NodePipelineConfig {
+        max_concurrent_agents,
+    }
+}
+
+/// Resolves effective `(model, effort)` for a pipeline step against `profile`'s
+/// `acp.intents` table without overriding explicit `--model` or `--effort` flags already
+/// present in `existing_args`.
+pub fn resolve_step_intent(
+    profile: &Profile,
+    step: &Step,
+    existing_args: &[String],
+) -> (Option<String>, Option<String>) {
+    let has_flag = |flag: &str| {
+        let prefix = format!("{flag}=");
+        existing_args
+            .iter()
+            .any(|a| a == flag || a.starts_with(&prefix))
+    };
+    let has_model = has_flag("--model");
+    let has_effort = has_flag("--effort")
+        || existing_args.windows(2).any(|w| {
+            w[0] == "-c"
+                && w[1].starts_with("model_reasoning_effort=")
+                && w[1].len() > "model_reasoning_effort=".len()
+        });
+    let model = if has_model {
+        None
+    } else {
+        step.model.clone().or_else(|| {
+            step.model_intent.and_then(|intent| {
+                profile
+                    .acp
+                    .as_ref()
+                    .and_then(|a| a.intents.resolve_model(intent))
+                    .map(str::to_string)
+            })
+        })
+    };
+    let effort = if has_effort {
+        None
+    } else {
+        step.effort.map(|tier| {
+            profile
+                .acp
+                .as_ref()
+                .map(|a| a.intents.resolve_effort(tier).to_string())
+                .unwrap_or_else(|| tier.as_str().to_string())
+        })
+    };
+    (model, effort)
+}
 
 fn default_max_minutes() -> u32 {
     240
@@ -41,6 +141,9 @@ pub struct Pipeline {
     /// cost limit of one execution of the run, in USD; compared with the cost the agents report
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_usd: Option<f64>,
+    /// Optional per-pipeline limit on simultaneous local agent steps (shell/gate steps are never throttled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_agents: Option<usize>,
     #[serde(rename = "step")]
     pub steps: Vec<Step>,
 }
@@ -89,6 +192,24 @@ pub struct Step {
     /// Optional model override passed to the agent backend's `CliAdapter::model_args`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Optional portable model capability intent resolved via `AcpProfileCfg::intents`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_intent: Option<ModelIntent>,
+    /// Optional portable reasoning-effort tier resolved via `AcpProfileCfg::intents`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<EffortTier>,
+    /// Optional fallback agent profile used once on `TurnErrorKind::ProviderOverloaded`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_agent: Option<String>,
+    /// Optional fallback model used once on `TurnErrorKind::ProviderOverloaded`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_model: Option<String>,
+    /// Optional cross-step context selector (`"handoff:<earlier-step-id>"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    /// Optional byte budget cap for `PortableHandoff` rendering on this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_max_bytes: Option<usize>,
     /// a pass is reused by later runs on the same tree, base, spec, script and role ([`super::cache`])
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cacheable: bool,
@@ -197,6 +318,26 @@ pub enum SpecError {
     NodeHoldout(String),
     #[error("invalid max_usd `{0}`, expected a number > 0")]
     BadMaxUsd(String),
+    #[error("invalid max_concurrent_agents `{0}`, expected an integer >= 1")]
+    BadMaxConcurrentAgents(String),
+    #[error("step `{0}`: model_intent is only valid on agent/role steps")]
+    ModelIntentNotAgent(String),
+    #[error("step `{0}`: effort is only valid on agent/role steps")]
+    EffortNotAgent(String),
+    #[error("step `{0}`: fallback_agent/fallback_model are only valid on agent/role steps")]
+    FallbackNotAgent(String),
+    #[error("step `{step}`: invalid fallback_agent `{value}`, expected a non-empty profile name without whitespace")]
+    BadFallbackAgent { step: String, value: String },
+    #[error("step `{0}`: required_mcp_transports is only valid on agent/role steps")]
+    McpNotAgent(String),
+    #[error("step `{step}`: invalid MCP transport `{value}`, expected one of stdio, http, sse")]
+    BadMcpTransport { step: String, value: String },
+    #[error("step `{0}`: context is only valid on agent/role steps")]
+    ContextNotAgent(String),
+    #[error("step `{step}`: invalid context `{value}`, expected `handoff:<earlier-step-id>`")]
+    BadContext { step: String, value: String },
+    #[error("step `{step}`: invalid handoff_max_bytes `{value}`, expected an integer >= 1")]
+    BadHandoffMaxBytes { step: String, value: String },
 }
 
 const KINDS: [&str; 4] = ["role", "agent", "run", "gate"];
@@ -239,12 +380,32 @@ fn toml_err(e: toml::de::Error) -> SpecError {
     SpecError::Toml(e.to_string())
 }
 
+fn resolve_step_agent_caps(agent: &str, profiles: &[Profile]) -> &'static crate::agent::AgentCaps {
+    if let Some(p) = profiles.iter().find(|p| p.name == agent) {
+        return p.kind().caps();
+    }
+    if let Some(p) = Profile::builtin(agent) {
+        return p.kind().caps();
+    }
+    crate::agent::AgentKind::from_name(agent).caps()
+}
+
+/// Parses and validates using `profiles` (when provided) to resolve agent families for
+/// `headless` validation and defaults.
+pub fn parse(toml: &str, roles: &[Role]) -> Result<Pipeline, SpecError> {
+    parse_with_profiles(toml, roles, &[])
+}
+
 /// Parses and validates: unique ids, one kind per step, `on_fail` names an earlier step,
 /// `role` exists in `roles` (id or name), timeouts > 0. Fills defaults: `max_attempts = 3`
 /// where `on_fail` is set, `timeout` agent 120m / run 30m.
 ///
 /// Two passes: the raw `toml::Table` gives step-named errors that `untagged` cannot, then serde.
-pub fn parse(toml: &str, roles: &[Role]) -> Result<Pipeline, SpecError> {
+pub fn parse_with_profiles(
+    toml: &str,
+    roles: &[Role],
+    profiles: &[Profile],
+) -> Result<Pipeline, SpecError> {
     let table: toml::Table = toml.parse().map_err(toml_err)?;
     let raw_steps = match table.get("step") {
         None => return Err(SpecError::NoSteps),
@@ -258,7 +419,18 @@ pub fn parse(toml: &str, roles: &[Role]) -> Result<Pipeline, SpecError> {
             return Err(SpecError::BadMaxUsd(v.to_string()));
         }
     }
+    if let Some(v) = table.get("max_concurrent_agents") {
+        if !v
+            .as_integer()
+            .and_then(|n| usize::try_from(n).ok())
+            .is_some_and(|n| n >= 1)
+        {
+            return Err(SpecError::BadMaxConcurrentAgents(v.to_string()));
+        }
+    }
     let mut seen: Vec<&str> = Vec::new();
+    let mut seen_meta: Vec<(&str, bool, Option<&str>)> = Vec::new();
+    let mut pending_contexts: Vec<(&str, &str, Option<&str>)> = Vec::new();
     let mut explicit_headless: Vec<bool> = Vec::with_capacity(raw_steps.len());
     let mut closed_groups: Vec<&str> = Vec::new();
     let mut cur_group: Option<&str> = None;
@@ -293,7 +465,7 @@ pub fn parse(toml: &str, roles: &[Role]) -> Result<Pipeline, SpecError> {
         if t.get("headless").and_then(|v| v.as_bool()) == Some(true) {
             let agent = (t.get("agent").and_then(|v| v.as_str()))
                 .or_else(|| find_role(roles, t.get("role")?.as_str()?).map(|r| r.agent.as_str()));
-            if !agent.is_some_and(|a| crate::agent::AgentKind::from_name(a).caps().headless) {
+            if !agent.is_some_and(|a| resolve_step_agent_caps(a, profiles).headless) {
                 return Err(SpecError::HeadlessNotClaude(id.into()));
             }
         }
@@ -330,8 +502,89 @@ pub fn parse(toml: &str, roles: &[Role]) -> Result<Pipeline, SpecError> {
         {
             return Err(SpecError::VerdictNotAgent(id.into()));
         }
-        if t.contains_key("model") && !t.contains_key("role") && !t.contains_key("agent") {
+        let is_agent_kind = t.contains_key("role") || t.contains_key("agent");
+        if t.contains_key("model") && !is_agent_kind {
             return Err(SpecError::ModelNotAgent(id.into()));
+        }
+        if t.contains_key("model_intent") && !is_agent_kind {
+            return Err(SpecError::ModelIntentNotAgent(id.into()));
+        }
+        if t.contains_key("effort") && !is_agent_kind {
+            return Err(SpecError::EffortNotAgent(id.into()));
+        }
+        if (t.contains_key("fallback_agent") || t.contains_key("fallback_model")) && !is_agent_kind
+        {
+            return Err(SpecError::FallbackNotAgent(id.into()));
+        }
+        if let Some(v) = t.get("fallback_agent") {
+            let ok = v.as_str().is_some_and(|s| {
+                !s.is_empty()
+                    && !s
+                        .bytes()
+                        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            });
+            if !ok {
+                return Err(SpecError::BadFallbackAgent {
+                    step: id.into(),
+                    value: v.as_str().map_or_else(|| v.to_string(), str::to_owned),
+                });
+            }
+        }
+        if let Some(v) = t.get("required_mcp_transports") {
+            if !is_agent_kind {
+                return Err(SpecError::McpNotAgent(id.into()));
+            }
+            let arr = v.as_array().ok_or_else(|| {
+                SpecError::Toml(format!(
+                    "step `{id}`: `required_mcp_transports` must be an array of strings"
+                ))
+            })?;
+            for item in arr {
+                let tr = item.as_str().ok_or_else(|| SpecError::BadMcpTransport {
+                    step: id.into(),
+                    value: item.to_string(),
+                })?;
+                if !ALLOWED_MCP_TRANSPORTS.contains(&tr) {
+                    return Err(SpecError::BadMcpTransport {
+                        step: id.into(),
+                        value: tr.to_string(),
+                    });
+                }
+            }
+        }
+        if let Some(v) = t.get("context") {
+            if !is_agent_kind {
+                return Err(SpecError::ContextNotAgent(id.into()));
+            }
+            let ctx = v.as_str().ok_or_else(|| SpecError::BadContext {
+                step: id.into(),
+                value: v.to_string(),
+            })?;
+            let Some(target) = ctx.strip_prefix("handoff:") else {
+                return Err(SpecError::BadContext {
+                    step: id.into(),
+                    value: ctx.to_string(),
+                });
+            };
+            if !seen.contains(&target) {
+                return Err(SpecError::BadContext {
+                    step: id.into(),
+                    value: ctx.to_string(),
+                });
+            }
+            pending_contexts.push((id, ctx, Some(target)));
+        }
+        if let Some(v) = t.get("handoff_max_bytes") {
+            if !v
+                .as_integer()
+                .and_then(|n| usize::try_from(n).ok())
+                .is_some_and(|n| n >= 1)
+            {
+                return Err(SpecError::BadHandoffMaxBytes {
+                    step: id.into(),
+                    value: v.to_string(),
+                });
+            }
         }
         if t.get("cacheable").and_then(|v| v.as_bool()) == Some(true) && t.contains_key("gate") {
             return Err(SpecError::CacheableGate(id.into()));
@@ -404,6 +657,27 @@ pub fn parse(toml: &str, roles: &[Role]) -> Result<Pipeline, SpecError> {
                 });
             }
         }
+        if let Some((_, ctx, Some(target))) = pending_contexts
+            .last()
+            .copied()
+            .filter(|(sid, _, _)| *sid == id)
+        {
+            let Some((_, target_is_gate, target_group)) =
+                seen_meta.iter().copied().find(|(sid, _, _)| *sid == target)
+            else {
+                return Err(SpecError::BadContext {
+                    step: id.into(),
+                    value: ctx.to_string(),
+                });
+            };
+            if target_is_gate || (step_group.is_some() && target_group == step_group) {
+                return Err(SpecError::BadContext {
+                    step: id.into(),
+                    value: ctx.to_string(),
+                });
+            }
+        }
+        seen_meta.push((id, t.contains_key("gate"), step_group));
         seen.push(id);
     }
     let mut p: Pipeline = toml::Value::Table(table).try_into().map_err(toml_err)?;
@@ -422,8 +696,7 @@ pub fn parse(toml: &str, roles: &[Role]) -> Result<Pipeline, SpecError> {
                 StepKind::Role { role } => find_role(roles, role).map(|r| r.agent.as_str()),
                 StepKind::Run { .. } | StepKind::Gate { .. } => None,
             };
-            s.headless =
-                agent.is_some_and(|a| crate::agent::AgentKind::from_name(a).caps().headless);
+            s.headless = agent.is_some_and(|a| resolve_step_agent_caps(a, profiles).headless);
         }
         if s.on_fail.is_some() && s.max_attempts.is_none() {
             s.max_attempts = Some(DEFAULT_MAX_ATTEMPTS);
@@ -441,7 +714,18 @@ pub fn parse(toml: &str, roles: &[Role]) -> Result<Pipeline, SpecError> {
 
 /// `<workdir>/.protoagent/pipelines/*.toml` by file stem, sorted; a missing dir gives none.
 /// An unreadable file is reported as `SpecError::Toml`.
+/// Lists and parses `.protoagent/pipelines/*.toml` without external profiles.
 pub fn list(workdir: &Path, roles: &[Role]) -> Vec<(String, Result<Pipeline, SpecError>)> {
+    list_with_profiles(workdir, roles, &[])
+}
+
+/// Lists and parses `.protoagent/pipelines/*.toml` using `profiles` so custom `family = "acp"`
+/// profiles resolve `headless = true` consistently with `run_start`.
+pub fn list_with_profiles(
+    workdir: &Path,
+    roles: &[Role],
+    profiles: &[Profile],
+) -> Vec<(String, Result<Pipeline, SpecError>)> {
     let Ok(rd) = std::fs::read_dir(workdir.join(".protoagent/pipelines")) else {
         return Vec::new();
     };
@@ -452,7 +736,7 @@ pub fn list(workdir: &Path, roles: &[Role]) -> Vec<(String, Result<Pipeline, Spe
             let name = p.file_stem()?.to_string_lossy().into_owned();
             let res = std::fs::read_to_string(&p)
                 .map_err(|e| SpecError::Toml(format!("{}: {e}", p.display())))
-                .and_then(|text| parse(&text, roles));
+                .and_then(|text| parse_with_profiles(&text, roles, profiles));
             Some((name, res))
         })
         .collect();
@@ -799,5 +1083,252 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn wave3b_knobs_validation_and_v1_compat() {
+        use super::*;
+        // Legacy v1 TOML still parses with all Wave 3B fields defaulted.
+        let legacy = r#"
+name = "legacy"
+[[step]]
+id = "impl"
+agent = "claude"
+"#;
+        let p = parse(legacy, &[]).unwrap();
+        assert_eq!(p.max_concurrent_agents, None);
+        assert_eq!(p.steps[0].model_intent, None);
+        assert_eq!(p.steps[0].effort, None);
+        assert_eq!(p.steps[0].fallback_agent, None);
+        assert_eq!(p.steps[0].fallback_model, None);
+        assert_eq!(p.steps[0].context, None);
+        assert_eq!(p.steps[0].handoff_max_bytes, None);
+        assert!(p.steps[0].required_mcp_transports.is_empty());
+
+        // Full Wave 3B knobs parse cleanly.
+        let full = r#"
+name = "full"
+max_concurrent_agents = 2
+[[step]]
+id = "plan"
+agent = "claude"
+model_intent = "balanced"
+effort = "high"
+fallback_agent = "codex"
+fallback_model = "gpt-5"
+required_mcp_transports = ["stdio", "http"]
+
+[[step]]
+id = "impl"
+agent = "codex"
+context = "handoff:plan"
+handoff_max_bytes = 4096
+"#;
+        let p = parse(full, &[]).unwrap();
+        assert_eq!(p.max_concurrent_agents, Some(2));
+        assert_eq!(p.steps[0].model_intent, Some(ModelIntent::Balanced));
+        assert_eq!(p.steps[0].effort, Some(EffortTier::High));
+        assert_eq!(p.steps[0].fallback_agent.as_deref(), Some("codex"));
+        assert_eq!(p.steps[0].fallback_model.as_deref(), Some("gpt-5"));
+        assert_eq!(
+            p.steps[0].required_mcp_transports,
+            vec!["stdio".to_string(), "http".to_string()]
+        );
+        assert_eq!(p.steps[1].context.as_deref(), Some("handoff:plan"));
+        assert_eq!(p.steps[1].handoff_max_bytes, Some(4096));
+
+        // Reject invalid values.
+        assert!(matches!(
+            parse(
+                "name=\"x\"\nmax_concurrent_agents=0\n[[step]]\nid=\"a\"\nrun=\"true\"\n",
+                &[]
+            ),
+            Err(SpecError::BadMaxConcurrentAgents(_))
+        ));
+        assert!(matches!(
+            parse("name=\"x\"\n[[step]]\nid=\"a\"\nagent=\"claude\"\nrequired_mcp_transports=[\"ws\"]\n", &[]),
+            Err(SpecError::BadMcpTransport { .. })
+        ));
+        assert!(matches!(
+            parse("name=\"x\"\n[[step]]\nid=\"a\"\nrun=\"true\"\nrequired_mcp_transports=[\"stdio\"]\n", &[]),
+            Err(SpecError::McpNotAgent(_))
+        ));
+        assert!(matches!(
+            parse(
+                "name=\"x\"\n[[step]]\nid=\"a\"\nagent=\"claude\"\ncontext=\"handoff:missing\"\n",
+                &[]
+            ),
+            Err(SpecError::BadContext { .. })
+        ));
+        assert!(matches!(
+            parse("name=\"x\"\n[[step]]\nid=\"a\"\nagent=\"claude\"\ncontext=\"handoff:b\"\n[[step]]\nid=\"b\"\nagent=\"codex\"\n", &[]),
+            Err(SpecError::BadContext { .. })
+        ));
+        assert!(matches!(
+            parse(
+                "name=\"x\"\n[[step]]\nid=\"a\"\nagent=\"claude\"\ncontext=\"raw\"\n",
+                &[]
+            ),
+            Err(SpecError::BadContext { .. })
+        ));
+        assert!(matches!(
+            parse(
+                "name=\"x\"\n[[step]]\nid=\"a\"\nrun=\"true\"\ncontext=\"handoff:a\"\n",
+                &[]
+            ),
+            Err(SpecError::ContextNotAgent(_))
+        ));
+        assert!(matches!(
+            parse(
+                "name=\"x\"\n[[step]]\nid=\"a\"\nagent=\"claude\"\nhandoff_max_bytes=0\n",
+                &[]
+            ),
+            Err(SpecError::BadHandoffMaxBytes { .. })
+        ));
+        assert!(matches!(
+            parse(
+                "name=\"x\"\n[[step]]\nid=\"a\"\nrun=\"true\"\nmodel_intent=\"fast\"\n",
+                &[]
+            ),
+            Err(SpecError::ModelIntentNotAgent(_))
+        ));
+        assert!(matches!(
+            parse(
+                "name=\"x\"\n[[step]]\nid=\"a\"\nrun=\"true\"\neffort=\"low\"\n",
+                &[]
+            ),
+            Err(SpecError::EffortNotAgent(_))
+        ));
+        assert!(matches!(
+            parse(
+                "name=\"x\"\n[[step]]\nid=\"a\"\nrun=\"true\"\nfallback_agent=\"codex\"\n",
+                &[]
+            ),
+            Err(SpecError::FallbackNotAgent(_))
+        ));
+    }
+
+    #[test]
+    fn load_node_config_supports_top_level_pipeline_section_and_rejects_zero() {
+        use super::*;
+        let dir = std::env::temp_dir().join(format!("pa-node-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(load_node_config(&dir).max_concurrent_agents, None);
+
+        let cfg = dir.join("config.toml");
+        std::fs::write(&cfg, "max_concurrent_agents = 3\n").unwrap();
+        assert_eq!(load_node_config(&dir).max_concurrent_agents, Some(3));
+
+        std::fs::write(&cfg, "[pipeline]\nmax_concurrent_agents = 2\n").unwrap();
+        assert_eq!(load_node_config(&dir).max_concurrent_agents, Some(2));
+
+        std::fs::write(&cfg, "[pipeline]\nmax_concurrent_agents = 0\n").unwrap();
+        assert_eq!(load_node_config(&dir).max_concurrent_agents, None);
+
+        std::fs::write(&cfg, "not valid = [toml").unwrap();
+        assert_eq!(load_node_config(&dir).max_concurrent_agents, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_step_intent_maps_intents_and_preserves_explicit_flags() {
+        use super::*;
+        let mut prof = Profile::builtin("claude").unwrap();
+        let mut acp = crate::acp::AcpProfileCfg::default();
+        acp.intents
+            .models
+            .insert("deep".into(), "vendor-deep".into());
+        acp.intents.efforts.insert("high".into(), "xhigh".into());
+        prof.acp = Some(acp);
+
+        let p = parse(
+            "name=\"x\"\n[[step]]\nid=\"s\"\nagent=\"claude\"\nmodel_intent=\"deep\"\neffort=\"high\"\n",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_step_intent(&prof, &p.steps[0], &[]),
+            (Some("vendor-deep".into()), Some("xhigh".into()))
+        );
+        // Explicit flags win and are not overridden.
+        assert_eq!(
+            resolve_step_intent(
+                &prof,
+                &p.steps[0],
+                &["--model".into(), "explicit".into(), "--effort=low".into()]
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            resolve_step_intent(
+                &prof,
+                &p.steps[0],
+                &["-c".into(), "model_reasoning_effort=medium".into()]
+            ),
+            (Some("vendor-deep".into()), None)
+        );
+        // Unmapped intent returns None model, canonical effort fallback.
+        let p2 = parse(
+            "name=\"x\"\n[[step]]\nid=\"s\"\nagent=\"claude\"\nmodel_intent=\"fast\"\neffort=\"low\"\n",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_step_intent(&prof, &p2.steps[0], &[]),
+            (None, Some("low".into()))
+        );
+    }
+
+    #[test]
+    fn parse_with_profiles_marks_custom_acp_headless_and_keeps_opencode_false() {
+        use super::*;
+        let custom = Profile {
+            name: "my-acp".into(),
+            family: Some(crate::agent::AgentKind::Acp),
+            launch: "my-acp".into(),
+            ..Default::default()
+        };
+        let p = parse_with_profiles(
+            "name=\"x\"\n[[step]]\nid=\"a\"\nagent=\"my-acp\"\n[[step]]\nid=\"b\"\nagent=\"opencode\"\n",
+            &[],
+            std::slice::from_ref(&custom),
+        )
+        .unwrap();
+        assert!(
+            p.steps[0].headless,
+            "custom family=acp must default headless"
+        );
+        assert!(!p.steps[1].headless, "opencode must remain non-headless");
+
+        // `context = "handoff:<target>"` rejects Gate and same-parallel-group targets.
+        assert!(matches!(
+            parse(
+                "name=\"x\"\n[[step]]\nid=\"g\"\ngate=\"ok?\"\n[[step]]\nid=\"a\"\nagent=\"claude\"\ncontext=\"handoff:g\"\n",
+                &[],
+            ),
+            Err(SpecError::BadContext { .. })
+        ));
+        assert!(matches!(
+            parse(
+                "name=\"x\"\n[[step]]\nid=\"a\"\nagent=\"claude\"\nparallel=\"p\"\n[[step]]\nid=\"b\"\nagent=\"codex\"\nparallel=\"p\"\ncontext=\"handoff:a\"\n",
+                &[],
+            ),
+            Err(SpecError::BadContext { .. })
+        ));
+
+        // `list_with_profiles` accepts custom family=acp with explicit `headless = true`.
+        let dir = std::env::temp_dir().join(format!("pa-list-prof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".protoagent/pipelines")).unwrap();
+        std::fs::write(
+            dir.join(".protoagent/pipelines/acp.toml"),
+            "name=\"acp\"\n[[step]]\nid=\"a\"\nagent=\"my-acp\"\nheadless=true\n",
+        )
+        .unwrap();
+        let listed = list_with_profiles(&dir, &[], &[custom]);
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].1.is_ok(), "{:?}", listed[0].1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
