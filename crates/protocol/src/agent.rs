@@ -20,7 +20,7 @@ pub enum AgentKind {
 }
 
 /// Headless wire transport used by a profile or driver.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HeadlessTransport {
     #[default]

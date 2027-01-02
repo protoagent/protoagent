@@ -175,6 +175,11 @@ pub struct AcpProfileCfg {
     /// Optional minimum CLI version required for ACP support (e.g. `"2026.12"` for `cursor-agent`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_cli_version: Option<String>,
+    /// When `true`, compatible headless sessions share one server OS process via
+    /// `SessionChannel::MultiplexedPeer` keyed by `MultiplexKey`. Defaults to `false`, keeping
+    /// `SessionChannel::DedicatedPipe` as the default for non-multiplexed profiles.
+    #[serde(default)]
+    pub multiplex: bool,
 }
 
 impl Default for AcpProfileCfg {
@@ -196,6 +201,7 @@ impl Default for AcpProfileCfg {
             drops_mcp_servers: false,
             supported_mcp_transports: None,
             min_cli_version: None,
+            multiplex: false,
         }
     }
 }

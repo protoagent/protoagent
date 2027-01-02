@@ -232,70 +232,139 @@ impl Manager {
                 Some(c) => c.transport != protoagent_protocol::agent::HeadlessTransport::StreamJson,
                 None => kind.config_client_name() == "acp",
             };
+        let use_multiplex = use_driver && profile.acp.as_ref().is_some_and(|c| c.multiplex);
         let discover_from = (!use_driver && session_id.is_empty())
             .then(|| protoagent_core::detect::snapshot(profile, &cwd))
             .filter(|_| profile.detect.kind != protoagent_core::profiles::DetectKind::None);
         let echo =
             Arc::<crate::lock_order::Ranked<Vec<u8>, { crate::lock_order::ECHO }>>::default();
-        let spawned = if headless {
+        let (child_opt, mux_acquired) = if use_multiplex {
+            let mut shared_env = merged_env.clone();
+            // Never include per-session name in the shared server environment or key hash.
+            shared_env.remove("PROTOAGENT_SESSION");
             for (k, v) in protoagent_core::backend::backend(kind).cli().headless_env() {
-                merged_env.insert((*k).into(), (*v).into());
+                shared_env.insert((*k).into(), (*v).into());
             }
-            std::fs::create_dir_all(&self.reg.logs_dir)?;
-            let mut file = std::fs::File::create(self.reg.logs_dir.join(format!("{name}.stderr")))?;
-            const MAX_STDERR_FILE_BYTES: u64 = 16 * 1024 * 1024;
-            let mut stderr_written = 0u64;
-            let lines = Arc::clone(&echo);
-            PtyChild::spawn_pipes_with_sandbox(
+            let fallback_ro: Vec<PathBuf> =
+                holdout.iter().filter_map(|h| h.read_only.clone()).collect();
+            let fallback_deny: Vec<PathBuf> =
+                holdout.as_ref().map(Holdout::hidden).unwrap_or_default();
+            let transport = profile
+                .acp
+                .as_ref()
+                .map_or(protoagent_protocol::agent::HeadlessTransport::Acp, |c| {
+                    c.transport
+                });
+            let mux_key = crate::channel::MultiplexKey {
+                profile: profile.name.clone(),
+                transport,
+                command: cmdline.clone(),
+                cwd: PathBuf::from(&cwd),
+                read_only_workdir,
+                sandbox_policy_hash: crate::channel::hash_sandbox_policy(
+                    sandbox_policy.as_ref(),
+                    &profile.sandbox_writable,
+                    &profile.sandbox_env,
+                    &fallback_ro,
+                    &fallback_deny,
+                ),
+                env_hash: crate::channel::hash_env(&shared_env),
+            };
+            let init_timeout = profile
+                .acp
+                .as_ref()
+                .map(|c| c.handshake_timeout_ms)
+                .filter(|&ms| ms > 0)
+                .map(Duration::from_millis)
+                .unwrap_or(crate::channel::DEFAULT_INIT_HANDSHAKE_TIMEOUT);
+            let acquire_opts = crate::channel::AcquireOpts {
+                stderr_path: Some(self.reg.logs_dir.join(format!("{name}.stderr"))),
+                init_timeout,
+            };
+            let acquired = match self.shared_servers.acquire_with_opts(
+                mux_key,
                 &cmdline,
                 &cwd,
-                &merged_env,
+                &shared_env,
                 sandbox_policy.as_ref(),
-                move |line| {
-                    use std::io::Write;
-                    // shortcut: a stderr line waits for the agent's next stdout line to show,
-                    // fine while every warning comes before a reply; flush on a timer if not
-                    if stderr_written < MAX_STDERR_FILE_BYTES {
-                        let room = (MAX_STDERR_FILE_BYTES - stderr_written) as usize;
-                        let slice = &line[..line.len().min(room)];
-                        if file.write_all(slice).is_ok() {
-                            stderr_written += slice.len() as u64;
-                        }
-                    }
-                    let ndjson = protoagent_core::feed::stderr_line(line);
-                    crate::registry::push_bounded_echo(
-                        &mut lines.lock().unwrap(),
-                        ndjson.as_bytes(),
-                        crate::registry::MAX_ECHO_BYTES,
-                    );
-                },
-            )
-        } else {
-            PtyChild::spawn_with_sandbox(
-                &cmdline,
-                &cwd,
-                &merged_env,
-                80,
-                24,
-                sandbox_policy.as_ref(),
-            )
-        };
-        let child = match spawned {
-            Ok(c) => c,
-            Err(e) => {
-                self.ctl.close(name);
-                return Err(e);
-            }
-        };
-        if !use_driver {
-            if let Some(line) = &first_input {
-                if let Err(e) = child.write(line.as_bytes()) {
-                    child.kill();
+                acquire_opts,
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
                     self.ctl.close(name);
-                    return Err(e.into());
+                    return Err(e);
+                }
+            };
+            (None, Some(acquired))
+        } else {
+            let spawned = if headless {
+                for (k, v) in protoagent_core::backend::backend(kind).cli().headless_env() {
+                    merged_env.insert((*k).into(), (*v).into());
+                }
+                std::fs::create_dir_all(&self.reg.logs_dir)?;
+                let mut file =
+                    std::fs::File::create(self.reg.logs_dir.join(format!("{name}.stderr")))?;
+                const MAX_STDERR_FILE_BYTES: u64 = 16 * 1024 * 1024;
+                let mut stderr_written = 0u64;
+                let lines = Arc::clone(&echo);
+                PtyChild::spawn_pipes_with_sandbox(
+                    &cmdline,
+                    &cwd,
+                    &merged_env,
+                    sandbox_policy.as_ref(),
+                    move |line| {
+                        use std::io::Write;
+                        // shortcut: a stderr line waits for the agent's next stdout line to show,
+                        // fine while every warning comes before a reply; flush on a timer if not
+                        if stderr_written < MAX_STDERR_FILE_BYTES {
+                            let room = (MAX_STDERR_FILE_BYTES - stderr_written) as usize;
+                            let slice = &line[..line.len().min(room)];
+                            if file.write_all(slice).is_ok() {
+                                stderr_written += slice.len() as u64;
+                            }
+                        }
+                        let ndjson = protoagent_core::feed::stderr_line(line);
+                        crate::registry::push_bounded_echo(
+                            &mut lines.lock().unwrap(),
+                            ndjson.as_bytes(),
+                            crate::registry::MAX_ECHO_BYTES,
+                        );
+                    },
+                )
+            } else {
+                PtyChild::spawn_with_sandbox(
+                    &cmdline,
+                    &cwd,
+                    &merged_env,
+                    80,
+                    24,
+                    sandbox_policy.as_ref(),
+                )
+            };
+            let child = match spawned {
+                Ok(c) => c,
+                Err(e) => {
+                    self.ctl.close(name);
+                    return Err(e);
+                }
+            };
+            if !use_driver {
+                if let Some(line) = &first_input {
+                    if let Err(e) = child.write(line.as_bytes()) {
+                        child.kill();
+                        self.ctl.close(name);
+                        return Err(e.into());
+                    }
                 }
             }
-        }
+            (Some(child), None)
+        };
+
+        let spawned_pid = child_opt
+            .as_ref()
+            .map(|c| c.pid)
+            .or_else(|| mux_acquired.as_ref().map(|(h, _)| h.pid()))
+            .unwrap_or(0);
 
         // a new run replaces the session's info: the user's colour and recovery anchor stay
         let prev_session = self.reg.get(name).ok();
@@ -318,7 +387,7 @@ impl Manager {
             },
             status: Status::Running,
             exit_code: 0,
-            pid: child.pid,
+            pid: spawned_pid,
             started_at: protoagent_protocol::now_rfc3339(),
             finished_at: String::new(),
             profile: Some(profile.name.clone()),
@@ -334,12 +403,17 @@ impl Manager {
         };
         let driver_mailbox =
             use_driver.then(|| Arc::new(crate::driver_runtime::DriverMailbox::new()));
+        let (mux_handle, peer_control) = match mux_acquired {
+            Some((h, pc)) => (Some(h), Some(pc)),
+            None => (None, None),
+        };
         let session = Arc::new(Session {
             detect_dir: profile.detect.dir.clone(),
             detect_db: profile.detect.db.clone(),
             headless,
             kind,
             echo,
+            peer_control: crate::lock_order::Ranked::new(peer_control),
             driver_mailbox: driver_mailbox.clone(),
             turn_recovery: crate::lock_order::Ranked::new(prev_recovery.clone()),
             ..Session::new(
@@ -347,7 +421,7 @@ impl Manager {
                 &profile.name,
                 &cmdline,
                 info,
-                Some(child),
+                child_opt,
                 &self.reg.logs_dir,
             )
         });
@@ -384,11 +458,10 @@ impl Manager {
             session.queue_echo(line.as_bytes());
             session.user_input(line.as_bytes());
         }
-        // the child is cloned out: `spawn_reader` reads `info`, and the lock order is
-        // info, then child (`Registry` doc comment)
-        let child = session.child.lock().unwrap().clone();
-        if let Some(child) = child.as_ref() {
-            let driver_rt = driver_mailbox.map(|mailbox| {
+
+        let build_driver_rt =
+            |mailbox: Arc<crate::driver_runtime::DriverMailbox>,
+             channel: crate::channel::SessionChannel| {
                 let cfg = profile.acp.clone().unwrap_or_default();
                 let driver = protoagent_core::driver::create_driver(cfg.transport, &cfg);
                 let bypass = assignment.as_ref().is_some_and(|a| {
@@ -413,11 +486,11 @@ impl Manager {
                         .filter(|s| !s.is_empty())
                         .map(str::to_string),
                     blobs_dir: self.blobs.session_dir(name).ok(),
-                    recovery: prev_recovery,
+                    recovery: prev_recovery.clone(),
                     local_epoch: 0,
                     bypass,
                     read_only_workdir,
-                    required_mcp_transports: step_required_mcp_transports,
+                    required_mcp_transports: step_required_mcp_transports.clone(),
                     now_ms: crate::driver_runtime::now_unix_ms(),
                 };
                 let policy_ctx = protoagent_core::policy::PolicyContext {
@@ -443,7 +516,7 @@ impl Manager {
                 crate::driver_runtime::DriverRuntime::new(
                     crate::driver_runtime::DriverRuntimeInit {
                         driver,
-                        channel: crate::channel::SessionChannel::DedicatedPipe(Arc::clone(child)),
+                        channel,
                         mailbox,
                         start_ctx,
                         policy_ctx,
@@ -457,16 +530,42 @@ impl Manager {
                         wire_log_path: Some(self.reg.logs_dir.join(format!("{name}.wire.jsonl"))),
                     },
                 )
-            });
-            if let Err(e) = self.spawn_reader_with_driver(&session, child, profile, driver_rt) {
-                // nothing would drain its PTY and the session is not registered: stop the agent
-                child.kill();
+            };
+
+        let mut registered_pid = None;
+        if let Some(handle) = mux_handle {
+            let shared_pid = handle.pid();
+            let mailbox = driver_mailbox.expect("multiplexed session requires driver_mailbox");
+            let driver_rt = build_driver_rt(
+                mailbox,
+                crate::channel::SessionChannel::MultiplexedPeer(handle),
+            );
+            if let Err(e) = self.spawn_reader_for_multiplex(&session, shared_pid, driver_rt) {
+                // Dropping `driver_rt` detaches only this peer; sibling sessions stay alive.
                 self.ctl.close(name);
                 return Err(e);
             }
+        } else {
+            // the child is cloned out: `spawn_reader` reads `info`, and the lock order is
+            // info, then child (`Registry` doc comment)
+            let child = session.child.lock().unwrap().clone();
+            if let Some(child) = child.as_ref() {
+                let driver_rt = driver_mailbox.map(|mailbox| {
+                    build_driver_rt(
+                        mailbox,
+                        crate::channel::SessionChannel::DedicatedPipe(Arc::clone(child)),
+                    )
+                });
+                if let Err(e) = self.spawn_reader_with_driver(&session, child, profile, driver_rt) {
+                    // nothing would drain its PTY and the session is not registered: stop the agent
+                    child.kill();
+                    self.ctl.close(name);
+                    return Err(e);
+                }
+                registered_pid = Some(child.pid);
+            }
         }
 
-        let registered_pid = child.as_ref().map(|c| c.pid);
         self.reg
             .sessions
             .write()
