@@ -16,7 +16,11 @@ pub const DEFAULT_SOFT_REPEAT: usize = 3;
 /// Default repeated identical-error count triggering a hard abort.
 pub const DEFAULT_HARD_REPEAT: usize = 4;
 /// Default maximum tool calls permitted within one turn before hard abort.
-pub const DEFAULT_MAX_TOOL_CALLS: usize = 150;
+///
+/// Set to 400 so legitimate workspace-wide refactors and lint sweeps can finish in a single turn
+/// while keeping a monotonic backstop alongside repeated-error detection (`window_size = 16`,
+/// `soft_repeat = 3`, `hard_repeat = 4`) and run-level `max_usd` / `max_minutes` limits.
+pub const DEFAULT_MAX_TOOL_CALLS: usize = 400;
 /// Maximum normalized error bytes hashed into `error_output_hash_64`.
 const ERROR_HASH_PREFIX_BYTES: usize = 512;
 
@@ -442,14 +446,20 @@ mod tests {
         );
 
         let mut cap = LoopDetector::new();
-        for i in 0..149 {
+        for i in 0..(DEFAULT_MAX_TOOL_CALLS - 1) {
             assert_eq!(
                 cap.record_tool_outcome("read", &format!("file-{i}"), false, "", true),
                 LoopVerdict::Continue
             );
         }
         assert!(matches!(
-            cap.record_tool_outcome("read", "file-149", false, "", true),
+            cap.record_tool_outcome(
+                "read",
+                &format!("file-{}", DEFAULT_MAX_TOOL_CALLS - 1),
+                false,
+                "",
+                true
+            ),
             LoopVerdict::HardAbort {
                 kind: TurnErrorKind::LoopAborted,
                 ..
