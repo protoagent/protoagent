@@ -761,6 +761,9 @@ pub const HEADLESS_TAIL: usize = 16 * 1024 * 1024;
 /// master are not ranked.
 #[derive(Clone)]
 pub struct Registry {
+    /// Declared first so Rust drops it before `sessions`, `persist_lock`, and `shutdown`;
+    /// `PersistWorker::drop` flushes and joins `registry-persist` while those remain alive.
+    persist_worker: Arc<PersistWorker>,
     pub sessions: Arc<RankedRwLock<HashMap<String, Arc<Session>>, { lock_order::SESSIONS }>>,
     /// pid → live session for O(1) reaper lookup (updated on spawn, exit finalize, and delete).
     pub pid_index: Arc<Ranked<HashMap<i32, Arc<Session>>, { lock_order::LEAF }>>,
@@ -779,7 +782,6 @@ pub struct Registry {
     pub shutdown: Arc<AtomicBool>,
     /// snapshot+write sessions.json one at a time — a later snapshot is not overwritten by an earlier one.
     persist_lock: Arc<Ranked<(), { lock_order::PERSIST }>>,
-    persist_worker: Arc<PersistWorker>,
     /// `(all_gen, lifecycle_gen)` generations; watchers wait on `all_gen` while `pipeline-watch`
     /// waits on `lifecycle_gen` so pure metrics pushes do not wake the pipeline engine.
     changes: Arc<(
@@ -797,24 +799,39 @@ pub struct Registry {
     linear_rev: Arc<AtomicU64>,
 }
 
+/// Debounce window coalescing turn-end `sessions.json` / `turn_recovery.json` writes so rapid
+/// turn completions do not trigger a durable `fsync` per turn.
+const PERSIST_DEBOUNCE_MS: u64 = 2_000;
+
 #[derive(Default)]
 struct PersistQueue {
     dirty: bool,
+    due_at: Option<std::time::Instant>,
     stopped: bool,
     writes: u64,
 }
 
-struct PersistWorker {
+struct PersistWorkerInner {
     state: Mutex<PersistQueue>,
     cv: std::sync::Condvar,
+    debounce_ms: AtomicU64,
+}
+
+/// Outer drop handle separated from `PersistWorkerInner` so the background thread holds only
+/// `Arc<PersistWorkerInner>` and never prevents `PersistWorker::drop` from running.
+struct PersistWorker {
+    inner: Arc<PersistWorkerInner>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl PersistWorker {
     fn new() -> Self {
         Self {
-            state: Mutex::new(PersistQueue::default()),
-            cv: std::sync::Condvar::new(),
+            inner: Arc::new(PersistWorkerInner {
+                state: Mutex::new(PersistQueue::default()),
+                cv: std::sync::Condvar::new(),
+                debounce_ms: AtomicU64::new(PERSIST_DEBOUNCE_MS),
+            }),
             thread: Mutex::new(None),
         }
     }
@@ -823,9 +840,10 @@ impl PersistWorker {
 impl Drop for PersistWorker {
     fn drop(&mut self) {
         {
-            let mut q = self.state.lock().unwrap();
+            let mut q = self.inner.state.lock().unwrap();
             q.stopped = true;
-            self.cv.notify_all();
+            q.due_at = None;
+            self.inner.cv.notify_all();
         }
         if let Some(h) = self.thread.lock().unwrap().take() {
             let _ = h.join();
@@ -837,9 +855,15 @@ fn write_sessions_snapshot(
     sessions: &RankedRwLock<HashMap<String, Arc<Session>>, { lock_order::SESSIONS }>,
     persist_lock: &Ranked<(), { lock_order::PERSIST }>,
     home: &std::path::Path,
-    worker: &PersistWorker,
+    worker: &PersistWorkerInner,
+    skip_if_shutdown: Option<&AtomicBool>,
 ) {
     let _guard = persist_lock.lock().unwrap();
+    // Background writes must never overwrite the pre-stop Running snapshot after SIGTERM latches
+    // `shutdown` and calls `persist_now()`.
+    if skip_if_shutdown.is_some_and(|s| s.load(Ordering::SeqCst)) {
+        return;
+    }
     let (mut infos, recoveries): (
         Vec<SessionInfo>,
         std::collections::BTreeMap<String, protoagent_core::acp::TurnRecoveryState>,
@@ -858,7 +882,7 @@ fn write_sessions_snapshot(
     };
     infos.sort_by(|a, b| a.name.cmp(&b.name));
     if let Ok(data) = serde_json::to_vec_pretty(&infos) {
-        let _ = protoagent_core::paths::atomic_write(
+        let _ = protoagent_core::paths::atomic_write_durable(
             &protoagent_core::paths::sessions_file(home),
             &data,
         );
@@ -867,7 +891,7 @@ fn write_sessions_snapshot(
     let rec_path = home.join("turn_recovery.json");
     if !recoveries.is_empty() {
         if let Ok(data) = serde_json::to_vec(&recoveries) {
-            let _ = protoagent_core::paths::atomic_write(&rec_path, &data);
+            let _ = protoagent_core::paths::atomic_write_durable(&rec_path, &data);
         }
     }
 }
@@ -875,6 +899,7 @@ fn write_sessions_snapshot(
 impl Registry {
     pub fn new(home: PathBuf) -> Self {
         Self {
+            persist_worker: Arc::new(PersistWorker::new()),
             sessions: Arc::new(RankedRwLock::new(HashMap::new())),
             pid_index: Arc::default(),
             exits: Arc::default(),
@@ -882,7 +907,6 @@ impl Registry {
             home,
             shutdown: Arc::new(AtomicBool::new(false)),
             persist_lock: Arc::new(Ranked::new(())),
-            persist_worker: Arc::new(PersistWorker::new()),
             changes: Arc::default(),
             watch_gen: Arc::new(tokio::sync::watch::channel(0u64).0),
             projects_gen: Arc::default(),
@@ -1154,29 +1178,75 @@ impl Registry {
              .1
     }
 
+    fn persist_debounce(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(
+            self.persist_worker
+                .inner
+                .debounce_ms
+                .load(Ordering::Relaxed),
+        )
+    }
+
+    #[cfg(test)]
+    pub fn set_persist_debounce(&self, d: std::time::Duration) {
+        self.persist_worker
+            .inner
+            .debounce_ms
+            .store(d.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub fn persist_writes(&self) -> u64 {
+        self.persist_worker.inner.state.lock().unwrap().writes
+    }
+
     /// sessions.json (v1 format). Not written during shutdown (see `shutdown`).
-    /// Coalesces burst updates onto a lazy background writer thread; use `persist_now()`
-    /// when a synchronous flush is required (e.g. shutdown).
+    /// Coalesces burst updates onto a lazy background writer thread without bumping
+    /// `projects_gen` or waking watchers; callers that changed session state call `notify()`.
+    /// Use `persist_now()` when a synchronous flush is required (e.g. shutdown).
     pub fn persist(&self) {
         if self.shutdown.load(Ordering::SeqCst) {
             return;
         }
-        // every change to the registry ends in a persist: watchers learn about it here
-        self.projects_changed();
         {
-            let mut q = self.persist_worker.state.lock().unwrap();
+            let mut q = self.persist_worker.inner.state.lock().unwrap();
             q.dirty = true;
+            q.due_at = None;
         }
         if self.ensure_persist_worker() {
-            self.persist_worker.cv.notify_one();
+            self.persist_worker.inner.cv.notify_one();
         }
     }
 
+    /// Schedules a debounced background `sessions.json` / `turn_recovery.json` write without
+    /// bumping `projects_gen` or waking watchers. Repeated calls while dirty keep the earliest
+    /// deadline so continuous bursts still flush within the debounce window.
+    pub fn persist_debounced(&self) {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        let should_notify = {
+            let mut q = self.persist_worker.inner.state.lock().unwrap();
+            if q.dirty {
+                false
+            } else {
+                q.dirty = true;
+                q.due_at = Some(std::time::Instant::now() + self.persist_debounce());
+                true
+            }
+        };
+        if self.ensure_persist_worker() && should_notify {
+            self.persist_worker.inner.cv.notify_one();
+        }
+    }
+
+    /// Synchronously flushes `sessions.json` and `turn_recovery.json` without bumping
+    /// `projects_gen` or waking watchers.
     pub fn persist_now(&self) {
-        self.projects_changed();
         {
-            let mut q = self.persist_worker.state.lock().unwrap();
+            let mut q = self.persist_worker.inner.state.lock().unwrap();
             q.dirty = false;
+            q.due_at = None;
         }
         self.write_snapshot();
     }
@@ -1186,7 +1256,8 @@ impl Registry {
             &self.sessions,
             &self.persist_lock,
             &self.home,
-            &self.persist_worker,
+            &self.persist_worker.inner,
+            None,
         );
     }
 
@@ -1195,34 +1266,53 @@ impl Registry {
         if slot.is_some() {
             return true;
         }
-        let worker = Arc::downgrade(&self.persist_worker);
+        let inner = Arc::clone(&self.persist_worker.inner);
         let sessions = Arc::downgrade(&self.sessions);
         let persist_lock = Arc::clone(&self.persist_lock);
+        let shutdown = Arc::clone(&self.shutdown);
         let home = self.home.clone();
         match std::thread::Builder::new()
             .name("registry-persist".into())
             .spawn(move || loop {
-                let Some(w) = worker.upgrade() else {
-                    break;
-                };
                 let should_write = {
-                    let mut q = w.state.lock().unwrap();
-                    while !q.dirty && !q.stopped {
-                        q = w.cv.wait(q).unwrap();
+                    let mut q = inner.state.lock().unwrap();
+                    loop {
+                        if !q.dirty {
+                            if q.stopped {
+                                break false;
+                            }
+                            q = inner.cv.wait(q).unwrap();
+                            continue;
+                        }
+                        if q.stopped {
+                            q.dirty = false;
+                            q.due_at = None;
+                            break true;
+                        }
+                        match q.due_at {
+                            None => {
+                                q.dirty = false;
+                                break true;
+                            }
+                            Some(due) => {
+                                let now = std::time::Instant::now();
+                                if now >= due {
+                                    q.dirty = false;
+                                    q.due_at = None;
+                                    break true;
+                                }
+                                q = inner.cv.wait_timeout(q, due - now).unwrap().0;
+                            }
+                        }
                     }
-                    if q.stopped && !q.dirty {
-                        break;
-                    }
-                    q.dirty = false;
-                    true
                 };
                 if !should_write {
-                    continue;
+                    break;
                 }
                 let Some(sess_arc) = sessions.upgrade() else {
                     break;
                 };
-                write_sessions_snapshot(&sess_arc, &persist_lock, &home, &w);
+                write_sessions_snapshot(&sess_arc, &persist_lock, &home, &inner, Some(&shutdown));
             }) {
             Ok(handle) => {
                 *slot = Some(handle);
@@ -1383,11 +1473,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let reg = Registry::new(dir.clone());
         let gen0 = reg.projects_gen();
+        let all0 = reg.generation();
 
         for _ in 0..25 {
             reg.persist();
         }
-        assert_eq!(reg.projects_gen(), gen0 + 25);
+        assert_eq!(
+            reg.projects_gen(),
+            gen0,
+            "persist must not bump projects_gen"
+        );
+        assert_eq!(reg.generation(), all0, "persist must not wake watchers");
 
         // Wait up to 1s for the coalesced background write to land.
         let file = protoagent_core::paths::sessions_file(&dir);
@@ -1399,25 +1495,167 @@ mod tests {
             file.exists(),
             "coalesced persist should write sessions.json"
         );
-        let writes = reg.persist_worker.state.lock().unwrap().writes;
+        let writes = reg.persist_worker.inner.state.lock().unwrap().writes;
         assert!(
             writes <= 3,
             "expected burst of 25 persist() calls to coalesce, got {writes} writes"
         );
 
-        // Synchronous flush works immediately even during shutdown.
+        // Synchronous flush works immediately even during shutdown without bumping generations.
         reg.shutdown.store(true, Ordering::SeqCst);
-        let before = reg.persist_worker.state.lock().unwrap().writes;
+        let before = reg.persist_worker.inner.state.lock().unwrap().writes;
         reg.persist();
         assert_eq!(
-            reg.persist_worker.state.lock().unwrap().writes,
+            reg.persist_worker.inner.state.lock().unwrap().writes,
             before,
             "persist() is a no-op during shutdown"
         );
         reg.persist_now();
-        assert_eq!(reg.persist_worker.state.lock().unwrap().writes, before + 1);
+        assert_eq!(
+            reg.persist_worker.inner.state.lock().unwrap().writes,
+            before + 1
+        );
+        assert_eq!(
+            reg.projects_gen(),
+            gen0,
+            "persist_now must not bump projects_gen"
+        );
+        assert_eq!(reg.generation(), all0, "persist_now must not wake watchers");
 
         drop(reg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_debounced_coalesces_window_promotes_on_persist_and_flushes_on_persist_now() {
+        let dir = std::env::temp_dir().join(format!("pa-persist-debounce-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg = Registry::new(dir.clone());
+        reg.set_persist_debounce(std::time::Duration::from_millis(600));
+        let p0 = reg.projects_gen();
+        let g0 = reg.generation();
+        let l0 = reg.changes.0.lock().unwrap().1;
+
+        for _ in 0..20 {
+            reg.persist_debounced();
+        }
+        assert_eq!(reg.projects_gen(), p0);
+        assert_eq!(reg.generation(), g0);
+        assert_eq!(
+            reg.wait_lifecycle_change(l0, std::time::Duration::from_millis(10)),
+            l0
+        );
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert_eq!(
+            reg.persist_writes(),
+            0,
+            "debounced burst must wait for debounce window"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while reg.persist_writes() == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            reg.persist_writes(),
+            1,
+            "burst of 20 debounced calls must coalesce into 1 write"
+        );
+
+        // persist() promotes a pending debounced write to immediate.
+        reg.set_persist_debounce(std::time::Duration::from_secs(10));
+        let before = reg.persist_writes();
+        reg.persist_debounced();
+        reg.persist();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while reg.persist_writes() == before && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(reg.persist_writes(), before + 1);
+
+        // persist_now() flushes a pending debounced write immediately.
+        let before = reg.persist_writes();
+        reg.persist_debounced();
+        reg.persist_now();
+        assert_eq!(reg.persist_writes(), before + 1);
+        assert!(!reg.persist_worker.inner.state.lock().unwrap().dirty);
+
+        // Background write skips once shutdown is latched.
+        let before = reg.persist_writes();
+        reg.shutdown.store(true, Ordering::SeqCst);
+        write_sessions_snapshot(
+            &reg.sessions,
+            &reg.persist_lock,
+            &reg.home,
+            &reg.persist_worker.inner,
+            Some(&reg.shutdown),
+        );
+        assert_eq!(
+            reg.persist_writes(),
+            before,
+            "background snapshot must not overwrite state after shutdown latch"
+        );
+        assert_eq!(reg.projects_gen(), p0);
+        assert_eq!(reg.generation(), g0);
+
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_flushes_pending_debounced_state_and_joins_worker() {
+        let dir = std::env::temp_dir().join(format!("pa-persist-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg = Registry::new(dir.clone());
+        reg.set_persist_debounce(std::time::Duration::from_secs(60));
+        let info = SessionInfo {
+            name: "s-drop".into(),
+            workdir: dir.display().to_string(),
+            status: Status::Stopped,
+            ..Default::default()
+        };
+        let session = Arc::new(Session::new("s-drop", "claude", "claude", info, None, &dir));
+        session.turn_recovery.lock().unwrap().base_turn_idx = 3;
+        reg.sessions
+            .write()
+            .unwrap()
+            .insert("s-drop".into(), session);
+
+        // Holding `inner` does not keep the outer `PersistWorker` drop handle alive.
+        let inner = Arc::clone(&reg.persist_worker.inner);
+        reg.persist_debounced();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let sessions_path = protoagent_core::paths::sessions_file(&dir);
+        let rec_path = dir.join("turn_recovery.json");
+        assert!(!sessions_path.exists());
+        assert!(!rec_path.exists());
+        assert_eq!(inner.state.lock().unwrap().writes, 0);
+
+        let t0 = std::time::Instant::now();
+        drop(reg);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "Registry::drop must wake and join registry-persist promptly"
+        );
+        let st = inner.state.lock().unwrap();
+        assert!(st.stopped, "PersistWorker::drop must stop worker thread");
+        assert_eq!(
+            st.writes, 1,
+            "Registry::drop must flush pending debounced state exactly once"
+        );
+        drop(st);
+
+        let saved_sessions: Vec<SessionInfo> =
+            serde_json::from_slice(&std::fs::read(&sessions_path).unwrap()).unwrap();
+        assert_eq!(saved_sessions.len(), 1);
+        assert_eq!(saved_sessions[0].name, "s-drop");
+
+        let saved_rec: std::collections::BTreeMap<String, protoagent_core::acp::TurnRecoveryState> =
+            serde_json::from_slice(&std::fs::read(&rec_path).unwrap()).unwrap();
+        assert_eq!(saved_rec.get("s-drop").unwrap().base_turn_idx, 3);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

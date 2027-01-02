@@ -246,12 +246,13 @@ impl Manager {
         };
         // the engine does not know this path yet, so it is not a second writer
         let path = dir.join("run.json");
-        protoagent_core::paths::atomic_write(&path, &serde_json::to_vec_pretty(&run)?)?;
+        protoagent_core::paths::atomic_write_durable(&path, &serde_json::to_vec_pretty(&run)?)?;
         // Recover starts the first step (§4)
         if let Err(e) = self.engine.send(Msg::Event(path, Event::Recover)) {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(e);
         }
+        self.reg.projects_changed();
         Ok(serde_json::to_value(run)?)
     }
 

@@ -167,13 +167,13 @@ impl Manager {
             run.branch = order.branch.clone();
             run.created_at = now_rfc3339();
             run.tree = tree::fingerprint(&order.top).unwrap_or_default();
-            protoagent_core::paths::atomic_write(
+            protoagent_core::paths::atomic_write_durable(
                 &Order::path(&self.reg.home, &token),
                 &serde_json::to_vec(&order)?,
             )?;
             // the engine does not know this path yet, so it is not a second writer
             let path = run_dir.join("run.json");
-            protoagent_core::paths::atomic_write(&path, &serde_json::to_vec_pretty(&run)?)?;
+            protoagent_core::paths::atomic_write_durable(&path, &serde_json::to_vec_pretty(&run)?)?;
             dinfo!("engine", "step {token} of another node: {laps}");
             self.engine.send(Msg::Event(path, Event::Recover))
         })();

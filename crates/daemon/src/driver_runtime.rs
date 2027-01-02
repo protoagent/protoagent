@@ -497,6 +497,14 @@ impl TerminalCreateQueue {
     }
 }
 
+/// Waiters notified when an explicit live wire flush completes on `"blob-io"`, with a `closed`
+/// latch so callers arriving after `DriverRuntime::drop` return immediately instead of hanging.
+#[derive(Default)]
+struct FlushWireQueue {
+    waiters: Vec<crossbeam_channel::Sender<std::io::Result<()>>>,
+    closed: bool,
+}
+
 /// Lock order: `blob_replies`, `terminal_creates`, `host_replies`, `flush_wire_acks`, and
 /// `commands` are `lock_order::LEAF` and are never nested.
 pub struct DriverMailbox {
@@ -513,8 +521,7 @@ pub struct DriverMailbox {
     /// Bounded host callback replies (`MAX_INFLIGHT_HOST_CALLS = 32`).
     pub host_replies: Ranked<VecDeque<HostReply>, { lock_order::LEAF }>,
     /// Waiters notified when an explicit live wire flush completes on `"blob-io"`.
-    flush_wire_acks:
-        Ranked<Vec<crossbeam_channel::Sender<std::io::Result<()>>>, { lock_order::LEAF }>,
+    flush_wire_acks: Ranked<FlushWireQueue, { lock_order::LEAF }>,
     /// Bounded user commands (`MAX_PENDING_COMMANDS = 16`); returns [`DriverBusy`] when full.
     pub commands: Ranked<VecDeque<DriverCommand>, { lock_order::LEAF }>,
     wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -535,7 +542,7 @@ impl DriverMailbox {
             blob_replies: Ranked::new(VecDeque::with_capacity(MAX_INFLIGHT_BLOB_REPLIES)),
             terminal_creates: Ranked::new(TerminalCreateQueue::new()),
             host_replies: Ranked::new(VecDeque::with_capacity(MAX_INFLIGHT_HOST_CALLS)),
-            flush_wire_acks: Ranked::new(Vec::new()),
+            flush_wire_acks: Ranked::new(FlushWireQueue::default()),
             commands: Ranked::new(VecDeque::with_capacity(MAX_PENDING_COMMANDS)),
             wake: Mutex::new(None),
         }
@@ -612,9 +619,18 @@ impl DriverMailbox {
     }
 
     /// Requests an off-shard wire-ring flush and notifies `done` when finished.
+    /// If the runtime has already closed this mailbox, resolves immediately with `Ok(())`.
     pub fn request_wire_flush_ack(&self, done: crossbeam_channel::Sender<std::io::Result<()>>) {
-        self.flush_wire_acks.lock().unwrap().push(done);
-        self.flush_wire.store(true, Ordering::Release);
+        {
+            let mut q = self.flush_wire_acks.lock().unwrap();
+            if q.closed {
+                drop(q);
+                let _ = done.send(Ok(()));
+                return;
+            }
+            q.waiters.push(done);
+            self.flush_wire.store(true, Ordering::Release);
+        }
         self.wake();
     }
 
@@ -622,7 +638,20 @@ impl DriverMailbox {
     pub(crate) fn take_wire_flush_acks(
         &self,
     ) -> Vec<crossbeam_channel::Sender<std::io::Result<()>>> {
-        std::mem::take(&mut *self.flush_wire_acks.lock().unwrap())
+        self.drain_flush_wire_acks()
+    }
+
+    fn drain_flush_wire_acks(&self) -> Vec<crossbeam_channel::Sender<std::io::Result<()>>> {
+        std::mem::take(&mut self.flush_wire_acks.lock().unwrap().waiters)
+    }
+
+    fn close_and_drain_flush_wire_acks(
+        &self,
+    ) -> Vec<crossbeam_channel::Sender<std::io::Result<()>>> {
+        let mut q = self.flush_wire_acks.lock().unwrap();
+        q.closed = true;
+        self.flush_wire.store(false, Ordering::Release);
+        std::mem::take(&mut q.waiters)
     }
 
     /// Schedules a timer tick at `now_ms` (coalesced atomic, never blocked by full `commands`).
@@ -775,6 +804,7 @@ pub struct DriverRuntime {
     start_ctx: StartContext,
     started: bool,
     shutdown_done: bool,
+    recovery_unflushed: bool,
 }
 
 impl Drop for DriverRuntime {
@@ -785,6 +815,9 @@ impl Drop for DriverRuntime {
         drop(dropped);
         // Detach any multiplexed peer without affecting sibling sessions.
         self.channel.detach();
+        for tx in self.mailbox.close_and_drain_flush_wire_acks() {
+            let _ = tx.send(Ok(()));
+        }
     }
 }
 
@@ -860,6 +893,20 @@ impl DriverRuntime {
             start_ctx: init.start_ctx,
             started: false,
             shutdown_done: false,
+            recovery_unflushed: false,
+        }
+    }
+
+    fn mark_recovery_dirty(&mut self, session: &Arc<Session>, reg: &Registry, immediate: bool) {
+        *session.turn_recovery.lock().unwrap() = self.recovery.clone();
+        // Turn start (`in_progress_turn == true`) must hit disk immediately so a kill -9 mid-turn
+        // triggers `TurnReplace` on `session/load`; only clean turn ends are debounced.
+        if immediate || self.shutdown_done || self.recovery.in_progress_turn {
+            self.recovery_unflushed = false;
+            reg.persist();
+        } else {
+            self.recovery_unflushed = true;
+            reg.persist_debounced();
         }
     }
 
@@ -1301,8 +1348,7 @@ impl DriverRuntime {
         reg.notify();
         if self.recovery.in_progress_turn {
             self.recovery.in_progress_turn = false;
-            *session.turn_recovery.lock().unwrap() = self.recovery.clone();
-            reg.persist();
+            self.mark_recovery_dirty(session, reg, true);
         }
         self.channel.close_stdin();
         self.channel.terminate();
@@ -1413,6 +1459,10 @@ impl DriverRuntime {
             self.process_actions(session, reg, assign_lock);
             // Always detach multiplexed peers after shutdown (no-op for dedicated pipes).
             self.channel.detach();
+            if self.recovery_unflushed {
+                self.recovery_unflushed = false;
+                reg.persist();
+            }
         }
 
         // 2a. Isolated blob spill replies (never starved by fs-callbacks).
@@ -1502,15 +1552,9 @@ impl DriverRuntime {
             self.process_actions(session, reg, assign_lock);
         }
 
-        // 2c. Explicit live wire-ring flush requested by `protoagent doctor`.
+        // 2c. Explicit live wire-ring flush requested by `protoagent doctor` / shutdown.
         if self.mailbox.flush_wire.swap(false, Ordering::AcqRel) {
-            let acks: Vec<_> = self
-                .mailbox
-                .flush_wire_acks
-                .lock()
-                .unwrap()
-                .drain(..)
-                .collect();
+            let acks = self.mailbox.drain_flush_wire_acks();
             self.submit_wire_flush(acks);
         }
 
@@ -1630,6 +1674,14 @@ impl DriverRuntime {
             self.process_actions(session, reg, assign_lock);
         }
         self.channel.detach();
+        if self.recovery_unflushed {
+            self.recovery_unflushed = false;
+            reg.persist();
+        }
+        if self.mailbox.flush_wire.swap(false, Ordering::AcqRel) {
+            let acks = self.mailbox.drain_flush_wire_acks();
+            self.submit_wire_flush(acks);
+        }
     }
 
     fn push_pending_spill_event(
@@ -1801,8 +1853,7 @@ impl DriverRuntime {
             self.submit_wire_flush(Vec::new());
         }
         if eval.recovery_dirty {
-            *session.turn_recovery.lock().unwrap() = self.recovery.clone();
-            reg.persist();
+            self.mark_recovery_dirty(session, reg, false);
         }
         for msg in eval.prompt_events {
             if session.on_turn(Event::Prompt(Asker::Main, msg)) {
@@ -2500,10 +2551,9 @@ impl DriverRuntime {
             self.submit_wire_flush(Vec::new());
         }
 
-        // Coalesced off-shard TurnRecoveryState persistence (zero atomic_write/fsync on shard).
+        // Coalesced debounced off-shard TurnRecoveryState persistence (zero atomic_write/fsync on shard).
         if recovery_dirty {
-            *session.turn_recovery.lock().unwrap() = self.recovery.clone();
-            reg.persist();
+            self.mark_recovery_dirty(session, reg, false);
         }
 
         // Non-log side effects outside `session.log`.
@@ -2809,6 +2859,7 @@ fn record_agent_session_id(
             sid
         );
         reg.persist();
+        reg.notify();
         // Offload the one-time assignment file update (`Store::save` uses atomic_write/fsync)
         // so `out-mux-<k>` never calls `atomic_write` or `fsync`.
         let home = reg.home.clone();
@@ -5837,6 +5888,250 @@ for line in sys.stdin:
             "WireRing leaked extension_ui_response value: {wire_joined}"
         );
         child.kill();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn turn_end_persistence_is_debounced_without_bumping_projects_gen_and_flushes_on_eof() {
+        let home = temp_home("turn-debounce");
+        let TestRuntime {
+            mut rt,
+            session,
+            reg,
+            next_actions,
+            ..
+        } = make_runtime(&home, None, PolicyContext::default());
+        let assign_lock = AssignLocks::default();
+        reg.set_persist_debounce(std::time::Duration::from_secs(5));
+        reg.sessions
+            .write()
+            .unwrap()
+            .insert(session.name.clone(), Arc::clone(&session));
+        let p0 = reg.projects_gen();
+        let g0 = reg.generation();
+
+        // Drive two turns via process_actions.
+        for text in ["turn-one", "turn-two"] {
+            next_actions.lock().unwrap().extend([
+                DriverAction::Turn(TurnSignal::Started),
+                DriverAction::EmitFeed {
+                    scope_id: None,
+                    event: CanonicalEvent::TextDelta {
+                        message_id: Some("m".into()),
+                        text: text.into(),
+                    },
+                },
+                DriverAction::Turn(TurnSignal::Ended {
+                    stop_reason: "end_turn".into(),
+                }),
+            ]);
+            rt.ensure_started(&session, &reg, &assign_lock);
+            rt.on_stdout(b"x", &session, &reg, &assign_lock);
+        }
+
+        // Also drive a turn completion via drain_ready_spill_prefix.
+        rt.pending_spill_fifo
+            .push_back(PendingSpillItem::SpillBarrier {
+                spill_id: SpillId(1),
+                resolved: Some(vec![(
+                    None,
+                    CanonicalEvent::TextDelta {
+                        message_id: Some("m".into()),
+                        text: "turn-three".into(),
+                    },
+                )]),
+            });
+        rt.pending_spill_fifo
+            .push_back(PendingSpillItem::Turn(TurnSignal::Started));
+        rt.pending_spill_fifo.push_back(PendingSpillItem::Feed {
+            scope_id: None,
+            event: Box::new(CanonicalEvent::TextDelta {
+                message_id: Some("m3".into()),
+                text: "turn-three".into(),
+            }),
+        });
+        rt.pending_spill_fifo
+            .push_back(PendingSpillItem::Turn(TurnSignal::Ended {
+                stop_reason: "end_turn".into(),
+            }));
+        rt.drain_ready_spill_prefix(&session, &reg, &assign_lock);
+
+        // Wait briefly so an immediate (non-debounced) persist() would already have flushed.
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert_eq!(
+            reg.projects_gen(),
+            p0,
+            "turn end must not bump projects_gen"
+        );
+        assert_eq!(
+            reg.persist_writes(),
+            0,
+            "turn ends must stay debounced inside the debounce window"
+        );
+        assert!(rt.recovery_unflushed);
+        assert!(
+            !home.join("turn_recovery.json").exists(),
+            "debounced turn_recovery.json should not be flushed yet"
+        );
+
+        // Session EOF must promote the debounced write immediately without waiting 200ms.
+        rt.on_eof(&session, &reg, &assign_lock);
+        assert!(!rt.recovery_unflushed);
+        let rec_path = home.join("turn_recovery.json");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while !rec_path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(rec_path.exists(), "on_eof must flush turn_recovery.json");
+        let saved: std::collections::BTreeMap<String, TurnRecoveryState> =
+            serde_json::from_slice(&std::fs::read(&rec_path).unwrap()).unwrap();
+        let state = saved.get("s1").expect("s1 recovery state");
+        assert!(!state.in_progress_turn);
+        assert_eq!(state.turn_fingerprints.len(), 3);
+        assert_eq!(reg.projects_gen(), p0);
+        // Only the turn signals may bump generation (never persist itself).
+        assert!(reg.generation() >= g0);
+
+        session.child.lock().unwrap().as_ref().unwrap().kill();
+        drop(rt);
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn wire_flush_ack_flushes_on_eof_and_never_hangs_after_drop() {
+        let home = temp_home("wire-ack-eof");
+        let TestRuntime {
+            mut rt,
+            session,
+            reg,
+            ..
+        } = make_runtime(&home, None, PolicyContext::default());
+        let assign_lock = AssignLocks::default();
+        let mailbox = Arc::clone(rt.mailbox());
+        let wire_path = home.join("s1.wire.jsonl");
+
+        rt.record_stdout_wire(b"{\"jsonrpc\":\"2.0\",\"method\":\"hello\"}\n", 123);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        mailbox.request_wire_flush_ack(tx);
+
+        rt.on_eof(&session, &reg, &assign_lock);
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(1))
+                .expect("on_eof must ack pending wire flush")
+                .ok(),
+            Some(())
+        );
+        let dumped = std::fs::read_to_string(&wire_path).unwrap();
+        assert!(dumped.contains("hello"), "expected wire frame: {dumped}");
+
+        // Pending ack queued before Drop resolves immediately when runtime drops.
+        let (tx_drop, rx_drop) = crossbeam_channel::bounded(1);
+        mailbox.request_wire_flush_ack(tx_drop);
+        session.child.lock().unwrap().as_ref().unwrap().kill();
+        drop(rt);
+        assert_eq!(
+            rx_drop
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .expect("drop must resolve pending wire flush ack")
+                .ok(),
+            Some(())
+        );
+
+        // New ack arriving after Drop resolves immediately instead of hanging.
+        let (tx_after, rx_after) = crossbeam_channel::bounded(1);
+        mailbox.request_wire_flush_ack(tx_after);
+        assert_eq!(
+            rx_after
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .expect("post-drop request_wire_flush_ack must return immediately")
+                .ok(),
+            Some(())
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn turn_start_persists_immediately_while_turn_end_stays_debounced() {
+        let home = temp_home("turn-start-immediate");
+        let TestRuntime {
+            mut rt,
+            session,
+            reg,
+            next_actions,
+            ..
+        } = make_runtime(&home, None, PolicyContext::default());
+        let assign_lock = AssignLocks::default();
+        reg.set_persist_debounce(std::time::Duration::from_secs(5));
+        reg.sessions
+            .write()
+            .unwrap()
+            .insert(session.name.clone(), Arc::clone(&session));
+        let p0 = reg.projects_gen();
+        let rec_path = home.join("turn_recovery.json");
+
+        // Turn start alone must persist immediately inside the 5s debounce window.
+        next_actions
+            .lock()
+            .unwrap()
+            .push(DriverAction::Turn(TurnSignal::Started));
+        rt.ensure_started(&session, &reg, &assign_lock);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !rec_path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            rec_path.exists(),
+            "turn start must persist turn_recovery.json immediately"
+        );
+        let saved_start: std::collections::BTreeMap<String, TurnRecoveryState> =
+            serde_json::from_slice(&std::fs::read(&rec_path).unwrap()).unwrap();
+        assert!(
+            saved_start.get("s1").expect("s1").in_progress_turn,
+            "persisted start state must set in_progress_turn=true"
+        );
+        assert_eq!(reg.projects_gen(), p0);
+        let writes_after_start = reg.persist_writes();
+
+        // Turn end stays debounced inside the debounce window.
+        next_actions.lock().unwrap().extend([
+            DriverAction::EmitFeed {
+                scope_id: None,
+                event: CanonicalEvent::TextDelta {
+                    message_id: Some("m".into()),
+                    text: "answer".into(),
+                },
+            },
+            DriverAction::Turn(TurnSignal::Ended {
+                stop_reason: "end_turn".into(),
+            }),
+        ]);
+        rt.on_stdout(b"x", &session, &reg, &assign_lock);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert_eq!(
+            reg.persist_writes(),
+            writes_after_start,
+            "turn end must remain debounced inside the debounce window"
+        );
+        assert_eq!(reg.projects_gen(), p0);
+
+        // EOF flushes the debounced turn end immediately.
+        rt.on_eof(&session, &reg, &assign_lock);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while reg.persist_writes() == writes_after_start && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let saved_end: std::collections::BTreeMap<String, TurnRecoveryState> =
+            serde_json::from_slice(&std::fs::read(&rec_path).unwrap()).unwrap();
+        let st = saved_end.get("s1").expect("s1");
+        assert!(!st.in_progress_turn);
+        assert_eq!(st.turn_fingerprints.len(), 1);
+
+        session.child.lock().unwrap().as_ref().unwrap().kill();
+        drop(rt);
+        drop(reg);
         let _ = std::fs::remove_dir_all(&home);
     }
 }

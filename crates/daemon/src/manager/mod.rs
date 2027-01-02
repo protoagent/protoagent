@@ -936,12 +936,16 @@ impl Manager {
         }
         self.blobs.delete_session(name);
         let removed = self.reg.sessions.write().unwrap().remove(name);
+        let was_removed = removed.is_some();
         if let Some(s) = removed {
             if let Some(pid) = s.child.lock().unwrap().as_ref().map(|c| c.pid) {
                 self.reg.unregister_pid(pid, &s);
             }
         }
         self.persist();
+        if was_removed {
+            self.reg.notify();
+        }
         Ok(())
     }
 
@@ -1002,6 +1006,7 @@ impl Manager {
                 .read()
                 .unwrap()
                 .values()
+                .filter(|s| s.status() == Status::Running)
                 .cloned()
                 .collect()
         };
@@ -1026,6 +1031,49 @@ impl Manager {
             }
         }
         Ok(())
+    }
+
+    /// Flushes every session's `RotatingLog` `BufWriter` without holding `sessions.read()`.
+    pub fn flush_all_logs(&self) {
+        let sessions: Vec<Arc<Session>> = self
+            .reg
+            .sessions
+            .read()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        for s in sessions {
+            s.log.lock().unwrap().flush();
+        }
+    }
+
+    /// Graceful daemon shutdown (used by the `SIGTERM`/`SIGINT` handler and tests):
+    /// 1. latches `shutdown` so background `registry-persist` cannot overwrite the snapshot,
+    /// 2. synchronously flushes `sessions.json` (keeping running sessions for resume-on-start)
+    ///    and any debounced `turn_recovery.json` via `atomic_write_durable`,
+    /// 3. flushes live driver `WireRing`s before stopping processes,
+    /// 4. stops all running sessions,
+    /// 5. flushes every session's `RotatingLog` `BufWriter`,
+    /// 6. drains queued `"blob-io"` wire-ring / spill writes,
+    /// 7. closes `ctl.sock` listeners and removes the daemon socket file.
+    pub fn shutdown_gracefully(&self, sock: Option<&Path>) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.reg.persist_now();
+        let _ = self.flush_wire_rings(None);
+        self.stop_all_running();
+        self.flush_all_logs();
+        if !self
+            .fs_workers
+            .blob_io
+            .flush_pending(Duration::from_secs(2))
+        {
+            dwarn!("daemon", "shutdown: timed out draining blob-io worker");
+        }
+        self.ctl.close_all();
+        if let Some(sock) = sock {
+            let _ = std::fs::remove_file(sock);
+        }
     }
 
     pub fn session_write(&self, name: &str, data: &[u8]) -> anyhow::Result<()> {
@@ -1351,6 +1399,8 @@ impl Manager {
         }
         if changed {
             self.reg.projects_changed();
+        } else {
+            self.reg.notify();
         }
         Ok(())
     }

@@ -386,12 +386,12 @@ fn handle_chunk(entry: &mut OutEntry, data: &[u8]) {
                             sid
                         );
                         reg.persist();
+                        let mut changed = false;
                         let workdir = session.workdir.to_string_lossy().to_string();
                         if let Ok(store) =
                             protoagent_core::store::Store::open_in(&reg.home, &workdir)
                         {
                             let proj_lock = assign_lock.for_project(&store.workdir);
-                            let mut changed = false;
                             {
                                 let _guard = proj_lock.lock().unwrap();
                                 if let Ok(mut a) = store.get(&session.name) {
@@ -402,9 +402,11 @@ fn handle_chunk(entry: &mut OutEntry, data: &[u8]) {
                                     }
                                 }
                             }
-                            if changed {
-                                reg.projects_changed();
-                            }
+                        }
+                        if changed {
+                            reg.projects_changed();
+                        } else {
+                            reg.notify();
                         }
                     }
                 }
@@ -543,6 +545,9 @@ fn finalize_session(session: &Arc<Session>, reg: &Registry, pid: i32, code: i32)
     });
     reg.unregister_pid(pid, session);
     reg.persist(); // stopped/failed sessions are not resumed on the next start
+                   // Exit writes `<id>.stats.json` (changing ProjectSnapshot peaks/cpu_hist/data_bytes) and
+                   // updates session lifecycle for Watch/WatchDelta/`pipeline-watch`.
+    reg.projects_changed();
 }
 
 fn submit_exit_wire_flush(

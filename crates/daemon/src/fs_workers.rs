@@ -63,6 +63,7 @@ pub struct WireFlushJob {
 pub enum BlobIoJob {
     Spill(BlobSpillJob),
     FlushWire(WireFlushJob),
+    Fence(Sender<()>),
 }
 
 /// Dedicated single-thread `"blob-io"` worker for off-shard SHA-256, atomic blob persistence,
@@ -137,6 +138,9 @@ impl BlobIoWorker {
                                 let _ = done.send(cloned);
                             }
                         }
+                        BlobIoJob::Fence(done) => {
+                            let _ = done.send(());
+                        }
                     }
                 }
             })?;
@@ -154,6 +158,27 @@ impl BlobIoWorker {
     /// Non-blocking wire-ring flush submission from `out-mux-<k>` (zero fs I/O on shard).
     pub fn try_submit_wire_flush(&self, job: WireFlushJob) -> Result<(), WorkerDispatchError> {
         self.try_send_job(BlobIoJob::FlushWire(job))
+    }
+
+    /// Waits up to `timeout` for all previously queued `"blob-io"` jobs to finish.
+    pub fn flush_pending(&self, timeout: std::time::Duration) -> bool {
+        let Some(tx) = self.tx.as_ref() else {
+            return true;
+        };
+        let deadline = std::time::Instant::now() + timeout;
+        let (done_tx, done_rx) = bounded::<()>(1);
+        if tx
+            .send_timeout(
+                BlobIoJob::Fence(done_tx),
+                deadline.saturating_duration_since(std::time::Instant::now()),
+            )
+            .is_err()
+        {
+            return false;
+        }
+        done_rx
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .is_ok()
     }
 
     fn try_send_job(&self, job: BlobIoJob) -> Result<(), WorkerDispatchError> {
@@ -1029,6 +1054,38 @@ mod tests {
             blobs.session_dir("running").unwrap().exists(),
             "running session blobs must stay pinned"
         );
+
+        drop(workers);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn blob_io_flush_pending_waits_for_queued_wire_flush_jobs() {
+        let root = temp_dir("flush_pending");
+        let logs = root.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let blobs = Arc::new(BlobStore::new(logs.clone()));
+        let workers = FsWorkers::spawn(blobs, no_active()).unwrap();
+        let wire_path = logs.join("s1.wire.jsonl");
+
+        for i in 0..8u32 {
+            workers
+                .blob_io
+                .try_submit_wire_flush(WireFlushJob {
+                    path: wire_path.clone(),
+                    chunk: format!("{{\"seq\":{i}}}\n").into_bytes(),
+                    disk_max_bytes: 1024 * 1024,
+                    done: Vec::new(),
+                })
+                .unwrap();
+        }
+        assert!(
+            workers.blob_io.flush_pending(Duration::from_secs(2)),
+            "flush_pending must wait for queued WireFlushJobs"
+        );
+        let content = fs::read_to_string(&wire_path).unwrap();
+        assert_eq!(content.lines().count(), 8);
+        assert!(content.contains("\"seq\":7"));
 
         drop(workers);
         let _ = fs::remove_dir_all(&root);

@@ -146,7 +146,7 @@ impl RotatingLog {
         if let Ok(md) = std::fs::metadata(self.segment_name(self.keep as u64)) {
             self.dropped += md.len();
             self.archived = self.archived.saturating_sub(md.len());
-            let _ = protoagent_core::paths::atomic_write(
+            let _ = protoagent_core::paths::atomic_write_nosync(
                 &self.dropped_name(),
                 self.dropped.to_string().as_bytes(),
             );
@@ -539,5 +539,53 @@ mod tests {
         assert_eq!(RotatingLog::stream_segments_tail(&shrunk, 10, |_| {}), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_writes_dropped_without_fsync_under_log_lock() {
+        let dir = std::env::temp_dir().join(format!("pa-log-nofsync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut log = RotatingLog::new(dir.join("s"), dir.clone());
+        log.max_size = 10;
+        let mut prev = 0u64;
+        for i in 0..16u8 {
+            log.append(&[b'a' + i; 8]);
+            let cur = log.total_len();
+            assert!(cur > prev, "total_len must remain monotonic");
+            prev = cur;
+        }
+        let dropped_text = std::fs::read_to_string(dir.join("s.log.dropped")).unwrap();
+        let dropped: u64 = dropped_text.trim().parse().expect("valid dropped integer");
+        assert_eq!(dropped, log.dropped);
+        assert!(dropped > 0);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        log.flush();
+        let reopened = RotatingLog::new(dir.join("s"), dir.clone());
+        assert_eq!(reopened.total_len(), log.total_len());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Guard against reintroducing fsync under session.log in non-test code.
+        let src = include_str!("log.rs");
+        let prod = src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("log.rs has #[cfg(test)]");
+        assert!(
+            prod.contains("atomic_write_nosync"),
+            "RotatingLog::rotate must use atomic_write_nosync"
+        );
+        assert!(
+            !prod.contains("atomic_write(")
+                && !prod.contains("atomic_write_durable(")
+                && !prod.contains(".sync_all(")
+                && !prod.contains(".sync_data("),
+            "RotatingLog non-test code must not fsync under session.log"
+        );
     }
 }

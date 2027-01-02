@@ -162,7 +162,9 @@ impl Manager {
         let saved = store.save(&a);
         // saved: `taken_names` sees it on disk; failed: the name is free again
         creating.remove(&unique);
+        drop(creating);
         saved?;
+        self.reg.projects_changed();
         Ok(a)
     }
 
@@ -178,15 +180,19 @@ impl Manager {
             BTreeMap::new(),
         )?;
         let proj_lock = self.assign_lock.for_project(&store.workdir);
-        let _guard = proj_lock.lock().unwrap();
-        let mut a = store.get(&a.id)?;
-        if a.agent_session_id.is_empty() && !info.agent_session_id.is_empty() {
-            a.agent_session_id = info.agent_session_id;
-        }
-        a.last_opened_at = now_rfc3339();
-        a.status = AssignmentStatus::Running;
-        a.moved_to.clear();
-        store.save(&a)?;
+        let a = {
+            let _guard = proj_lock.lock().unwrap();
+            let mut a = store.get(&a.id)?;
+            if a.agent_session_id.is_empty() && !info.agent_session_id.is_empty() {
+                a.agent_session_id = info.agent_session_id;
+            }
+            a.last_opened_at = now_rfc3339();
+            a.status = AssignmentStatus::Running;
+            a.moved_to.clear();
+            store.save(&a)?;
+            a
+        };
+        self.reg.projects_changed();
         Ok(a)
     }
 
@@ -198,41 +204,45 @@ impl Manager {
     ) -> anyhow::Result<Assignment> {
         let store = Store::open_in(&self.reg.home, workdir)?;
         let proj_lock = self.assign_lock.for_project(&store.workdir);
-        let creating = proj_lock.lock().unwrap();
-        let mut a = store.get(key)?;
-        if let Some(name) = patch.name {
-            let name = name.trim();
-            anyhow::ensure!(!name.is_empty(), "assignment name is empty");
-            // a create adding its worktree outside the lock has reserved its name
-            let reserved = creating.contains(name);
-            anyhow::ensure!(
-                name == a.name || !(store.name_taken(name) || reserved),
-                "name \"{name}\" is already taken"
-            );
-            a.name = name.to_string();
-        }
-        if let Some(adhoc) = patch.adhoc {
-            a.adhoc = adhoc;
-        }
-        if let Some(sid) = patch.agent_session_id {
-            a.agent_session_id = sid;
-        }
-        if let Some(role) = patch.role {
-            a.role = role;
-        }
-        if let Some(closed) = patch.closed {
-            a.closed = closed;
-        }
-        if let Some(title) = patch.title {
-            a.title = title.trim().to_string();
-        }
-        if let Some(to) = patch.moved_to {
-            a.moved_to = to;
-        }
-        if let Some(args) = patch.args {
-            a.args = args;
-        }
-        store.save(&a)?;
+        let a = {
+            let creating = proj_lock.lock().unwrap();
+            let mut a = store.get(key)?;
+            if let Some(name) = patch.name {
+                let name = name.trim();
+                anyhow::ensure!(!name.is_empty(), "assignment name is empty");
+                // a create adding its worktree outside the lock has reserved its name
+                let reserved = creating.contains(name);
+                anyhow::ensure!(
+                    name == a.name || !(store.name_taken(name) || reserved),
+                    "name \"{name}\" is already taken"
+                );
+                a.name = name.to_string();
+            }
+            if let Some(adhoc) = patch.adhoc {
+                a.adhoc = adhoc;
+            }
+            if let Some(sid) = patch.agent_session_id {
+                a.agent_session_id = sid;
+            }
+            if let Some(role) = patch.role {
+                a.role = role;
+            }
+            if let Some(closed) = patch.closed {
+                a.closed = closed;
+            }
+            if let Some(title) = patch.title {
+                a.title = title.trim().to_string();
+            }
+            if let Some(to) = patch.moved_to {
+                a.moved_to = to;
+            }
+            if let Some(args) = patch.args {
+                a.args = args;
+            }
+            store.save(&a)?;
+            a
+        };
+        self.reg.projects_changed();
         Ok(a)
     }
 
@@ -245,19 +255,23 @@ impl Manager {
             .then(|| remove_worktree(&a).err())
             .flatten();
         let proj_lock = self.assign_lock.for_project(&store.workdir);
-        let _guard = proj_lock.lock().unwrap();
-        let mut gone = store.delete(&a.id)?;
-        crate::holdout::Holdout::remove(&self.reg.home, &a.id);
-        match kept {
-            Some(why) => dwarn!(
-                "daemon",
-                "assignment {}: worktree {} kept: {why:#}",
-                a.id,
-                a.worktree
-            ),
-            None if a.run.is_empty() => gone.worktree.clear(),
-            None => {}
-        }
+        let gone = {
+            let _guard = proj_lock.lock().unwrap();
+            let mut gone = store.delete(&a.id)?;
+            crate::holdout::Holdout::remove(&self.reg.home, &a.id);
+            match kept {
+                Some(why) => dwarn!(
+                    "daemon",
+                    "assignment {}: worktree {} kept: {why:#}",
+                    a.id,
+                    a.worktree
+                ),
+                None if a.run.is_empty() => gone.worktree.clear(),
+                None => {}
+            }
+            gone
+        };
+        self.reg.projects_changed();
         Ok(gone)
     }
 }

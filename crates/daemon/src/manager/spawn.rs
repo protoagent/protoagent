@@ -575,6 +575,7 @@ impl Manager {
         if let Some(pid) = registered_pid {
             self.reg.register_pid(pid, Arc::clone(&session));
         }
+        self.reg.notify();
         if let Some(marker) = discover_from {
             self.spawn_discovery(&session, profile.clone(), marker, cwd);
         }

@@ -657,6 +657,7 @@ pub(super) fn delete_run_files(
         .parent()
         .ok_or_else(|| anyhow::anyhow!("bad run path"))?;
     std::fs::remove_dir_all(dir)?;
+    m.reg.projects_changed();
     Ok(())
 }
 
